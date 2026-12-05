@@ -1,6 +1,6 @@
 # Releasing Facet
 
-Releases are built on the maintainer's PC and uploaded to a draft GitHub release with the [GitHub CLI](https://cli.github.com) (`gh`). GitHub Actions (`.github/workflows/ci.yml`) runs `cargo xtask check` and a release build on every push to `main` and every pull request; the release itself is built here. The one release file is the installer, `facet-setup-X.Y.Z.exe`, next to `SHA256SUMS.txt` and its minisign signature `SHA256SUMS.txt.minisig`.
+Releases are built on the maintainer's PC and uploaded to a draft GitHub release with the [GitHub CLI](https://cli.github.com) (`gh`). GitHub Actions (`.github/workflows/ci.yml`) runs the parts of `cargo xtask check` as separate jobs (rustfmt, clippy and the licence list, the tests with a JUnit report) and builds the installer as a test artifact on every push to `main` and every pull request. Tests that need a GPU's video engine or real-hardware timing are left out there (`.config/nextest.toml`) and run here. `.github/workflows/advisories.yml` checks the dependencies against the RustSec advisory database weekly and whenever `Cargo.lock` changes. The release itself is built, signed and uploaded here; CI's installer is never published. The one release file is the installer, `facet-setup-X.Y.Z.exe`, next to `SHA256SUMS.txt` and its minisign signature `SHA256SUMS.txt.minisig`.
 
 You need Inno Setup 6, `gh` signed in to the repository, minisign 0.12 or later, Git Bash (for the signing script) and the release key (`packaging/keys/README.md`).
 

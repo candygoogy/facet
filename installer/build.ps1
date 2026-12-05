@@ -21,6 +21,9 @@
     Inno Setup's command-line compiler. Defaults to $env:SNIP_ISCC when it is set, otherwise
     to Inno Setup 6's usual place under Program Files (x86).
 
+.PARAMETER SkipCheck
+    Leaves out `cargo xtask check`, for a build whose checks already ran (CI runs them as
+    jobs of their own).
 .PARAMETER CargoLock
     The build-lock script. Defaults to $env:SNIP_CARGO_LOCK. Skipped when it is empty, the
     file is missing or Git for Windows' bash is missing.
@@ -34,7 +37,8 @@ param(
     [string]$Iscc = $(if ($env:SNIP_ISCC) { $env:SNIP_ISCC }
         else { Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }),
 
-    [string]$CargoLock = $env:SNIP_CARGO_LOCK
+    [string]$CargoLock = $env:SNIP_CARGO_LOCK,
+    [switch]$SkipCheck
 )
 
 Set-StrictMode -Version 2.0
@@ -113,8 +117,13 @@ try {
     }
     Write-Host "Facet $version"
 
-    Write-Host '== cargo xtask check'
-    Invoke-Cargo -Heavy -Arguments @('xtask', 'check')
+    if ($SkipCheck) {
+        Write-Host '== cargo xtask check: skipped (-SkipCheck)'
+    }
+    else {
+        Write-Host '== cargo xtask check'
+        Invoke-Cargo -Heavy -Arguments @('xtask', 'check')
+    }
 
     Write-Host '== release build (C runtime linked in)'
     $env:RUSTFLAGS = '-C target-feature=+crt-static'

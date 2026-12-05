@@ -15,13 +15,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Every test runs even after one fails (.config/nextest.toml).
+  # Every test runs even after one fails, and nextest writes a JUnit report (.config/nextest.toml).
   NEXTEST_PROFILE: ci
 
+# The jobs together are `cargo xtask check` (rustfmt, clippy, tests, licences), split so each
+# failure shows on its own, plus the installer as the release builds it.
 jobs:
   # Nothing in the repository points at a developer's machine. The pattern is written with
   # character classes so this file doesn't match it.
   paths:
+    name: No local paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -29,7 +32,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: No local paths
+      - name: Search the tracked files
         shell: bash
         run: |
           if git grep -nIiE 'D:[\\/]+Work[s]pace'; then
@@ -37,12 +40,10 @@ jobs:
             exit 1
           fi
 
-  # The same check as before every commit: rustfmt, clippy with warnings as errors, the
-  # workspace's tests under nextest, and the dependencies' licences (`cargo xtask check`).
-  # Tests that need a real desktop, a monitor or a sound device are `#[ignore]`d and don't run.
-  check:
+  fmt:
+    name: rustfmt
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,23 +52,105 @@ jobs:
       # Installs the toolchain and components named in rust-toolchain.toml.
       - name: Rust toolchain
         shell: bash
-        run: |
-          rustup toolchain install
-          rustup show active-toolchain
-          cargo --version
+        run: rustup toolchain install && cargo --version
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy and licences
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install && cargo --version
 
       # Only main's runs save the build cache; pull requests restore main's.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Every dependency's licence is on the permissive list in xtask/src/licences.rs.
+      - name: cargo xtask licences
+        run: cargo xtask licences
+
+  # Tests that need a real desktop, a monitor or a sound device are `#[ignore]`d and don't run.
+  test:
+    name: tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install && cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
         with:
           tool: nextest
 
-      - name: cargo xtask check
-        run: cargo xtask check
+      - name: cargo nextest
+        run: cargo nextest run --workspace --locked
 
-      # The three programs as the installer ships them.
-      - name: Release build
-        run: cargo build --release --locked -p snip-core -p snip-ui -p snip-video
+      - name: Upload the JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: junit
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+
+  # The setup program exactly as RELEASING.md builds it, kept for two weeks. It is a test
+  # build: releases are built, signed and uploaded by hand.
+  installer:
+    name: installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install && cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: installer
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+
+      - name: Build the installer
+        shell: pwsh
+        run: .\installer\build.ps1 -SkipCheck
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: facet-setup
+          path: target/installer/facet-setup-*.exe
+          if-no-files-found: error
+          retention-days: 14

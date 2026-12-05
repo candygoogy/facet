@@ -1,4 +1,19 @@
-# Test runner settings. CI selects the `ci` profile (NEXTEST_PROFILE in .github/workflows/ci.yml)
-# so one failing test does not hide the others.
+# Test runner settings. CI selects the `ci` profile (NEXTEST_PROFILE in .github/workflows/ci.yml).
 [profile.ci]
+# Every test runs even after one fails, so one failure does not hide the others.
 fail-fast = false
+# GitHub's Windows runners have no GPU: Direct3D falls back to the software rasterizer, which
+# has no video device and draws several times slower. Left out there, and run on a PC:
+# - tests that encode or decode video need ID3D11VideoDevice;
+# - timing tests whose bounds are set for real hardware.
+default-filter = '''
+not (
+    test(/^demo::gif::tests::/)
+    | test(=renderer::with_device_recovers_with_video_support)
+    | test(=long_stroke_paints_fast)
+)
+'''
+
+# Written to target/nextest/ci/junit.xml; CI keeps it as an artifact.
+[profile.ci.junit]
+path = "junit.xml"

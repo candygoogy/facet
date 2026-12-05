@@ -1,0 +1,11 @@
+# Keeps the pinned GitHub Actions current. Rust dependencies are updated by hand, with
+# `cargo xtask check` (licences included) before each commit.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
