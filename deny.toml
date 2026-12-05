@@ -1,0 +1,9 @@
+# cargo-deny, run by .github/workflows/advisories.yml (licences are checked by `cargo xtask
+# check`). Vulnerabilities in any dependency fail the run; an unmaintained crate fails it only
+# when Facet's own crates use it directly, since an indirect one can only go with its parent.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"

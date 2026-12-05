@@ -26,7 +26,7 @@ What I like about Snipping Tool is that it does what I ask and nothing else. Wha
 
 Each tool was measured over 40 key presses with `cargo xtask bench`, which presses the key with `SendInput` and stops the clock when Desktop Duplication delivers the first frame showing the tool's dimmed screen. Both tools ran at normal priority on the same idle PC: AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300. (In Snipping Tool's run, only the measuring program itself was at below-normal priority.) After a selection, Facet's capture reaches the clipboard in 3.2 ms (median).
 
-Some things are left out on purpose, so look elsewhere if you need one of them: cloud upload and sharing, scrolling capture, pinning a capture to the screen, AI features, automatic updates, and languages other than English.
+Not in Facet yet: scrolling capture, pinning a capture to the screen, and languages other than English. Some of these may come, and ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues) (see [CONTRIBUTING.md](CONTRIBUTING.md)). A few things stay out for good, because Facet never goes online: no telemetry, no cloud upload or sharing, no AI services and no automatic updates.
 
 ## Install
 
