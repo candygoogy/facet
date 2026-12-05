@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Nothing in the repository points at a developer's machine. The pattern is written with
+  # character classes so this file doesn't match it.
+  paths:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: No local paths
+        shell: bash
+        run: |
+          if git grep -nIiE 'D:[\\/]+Work[s]pace'; then
+            echo "::error::Remove the local paths listed above."
+            exit 1
+          fi
+
+  # The same check as before every commit: rustfmt, clippy with warnings as errors, the
+  # workspace's tests under nextest, and the dependencies' licences (`cargo xtask check`).
+  # Tests that need a real desktop, a monitor or a sound device are `#[ignore]`d and don't run.
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs the toolchain and components named in rust-toolchain.toml.
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          cargo --version
+
+      # Only main's runs save the build cache; pull requests restore main's.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: nextest
+
+      - name: cargo xtask check
+        run: cargo xtask check
+
+      # The three programs as the installer ships them.
+      - name: Release build
+        run: cargo build --release --locked -p snip-core -p snip-ui -p snip-video

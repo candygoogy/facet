@@ -1,6 +1,6 @@
 # Releasing Facet
 
-Releases are built on the maintainer's PC and uploaded to a draft GitHub release with the [GitHub CLI](https://cli.github.com) (`gh`). There is no CI. The one release file is the installer, `facet-setup-X.Y.Z.exe`, next to `SHA256SUMS.txt` and its minisign signature `SHA256SUMS.txt.minisig`.
+Releases are built on the maintainer's PC and uploaded to a draft GitHub release with the [GitHub CLI](https://cli.github.com) (`gh`). GitHub Actions (`.github/workflows/ci.yml`) runs `cargo xtask check` and a release build on every push to `main` and every pull request; the release itself is built here. The one release file is the installer, `facet-setup-X.Y.Z.exe`, next to `SHA256SUMS.txt` and its minisign signature `SHA256SUMS.txt.minisig`.
 
 You need Inno Setup 6, `gh` signed in to the repository, minisign 0.12 or later, Git Bash (for the signing script) and the release key (`packaging/keys/README.md`).
 
