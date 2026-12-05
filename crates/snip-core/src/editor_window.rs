@@ -6770,12 +6770,16 @@ mod tests {
             let button = centre(e.control_rect(ControlId::ColorPick).unwrap());
             send(&e, WM_MOUSEMOVE, 0, button);
             let mut s = e.state.borrow_mut();
+            // The blend starts during this paint. Read before it, the blend is still to run
+            // however long the paint takes (a loaded or locked PC once made it outlast the
+            // 83 ms); read after it, the end is surely past.
+            let before = Instant::now();
             s.paint_now().unwrap();
-            let now = Instant::now();
+            let after = Instant::now();
             let row = s.markup.shown_toolbar().unwrap().rect;
-            assert_eq!(s.row_looks.running(now), on);
+            assert_eq!(s.row_looks.running(before), on);
             assert_eq!(s.parts.contains(&row), on, "{:?}", s.parts);
-            assert!(!s.row_looks.running(now + snip_render::BUTTON_BLEND));
+            assert!(!s.row_looks.running(after + snip_render::BUTTON_BLEND));
         }
     }
 

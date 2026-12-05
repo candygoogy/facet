@@ -104,8 +104,10 @@ fn white(layout: &Layout) -> snip_geometry::Bitmap {
 fn the_overlay_opens_before_the_pointer_free_picture_and_swaps_it_in() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     let mut frozen = grey_frozen(&mut overlay, &layout);
+    // Late enough that the first frames are counted before it comes, on a slow runner too
+    // (with 30 ms GitHub's once swapped it in before them).
     frozen
-        .clean_later(0, Some(white(&layout)), Duration::from_millis(30))
+        .clean_later(0, Some(white(&layout)), Duration::from_secs(1))
         .unwrap();
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, false)
@@ -119,6 +121,10 @@ fn the_overlay_opens_before_the_pointer_free_picture_and_swaps_it_in() {
         let frozen = state.session.as_ref().and_then(|s| s.frozen.as_ref());
         frozen.is_some_and(|f| !f.clean_pending())
     };
+    assert!(
+        !swapped(&overlay),
+        "the picture came before the first frames were counted"
+    );
     assert!(run_until(&mut overlay, Duration::from_secs(5), swapped));
     settle_frames(&mut overlay);
     let state = overlay.state.borrow();

@@ -1580,6 +1580,10 @@ pub struct App {
     tool_due: Option<ToolName>,
     paused: bool,
     use_keys: bool,
+    /// Tests that open an overlay on a real desktop ignore the session's own notices (a
+    /// lock, the display going to sleep), which would close it halfway through.
+    #[cfg(test)]
+    ignore_system_closes: bool,
     /// First run is done: until it is, Core takes no key and changes no
     /// Windows setting. Decided at start from the file as it was; then it only turns on,
     /// when the first-run page's "Done" writes `first_run_done = true`.
@@ -1815,6 +1819,8 @@ impl App {
             remembered: None,
             paused: false,
             use_keys: keys,
+            #[cfg(test)]
+            ignore_system_closes: false,
             first_run_done,
             ui,
             freeze,
@@ -3049,6 +3055,10 @@ impl App {
             // Closed as Esc closes it; `drain` then takes the result, which turns the hook's
             // key routing off, and dropping the session puts the priorities back. Sessions
             // made ahead may be for monitors or a desktop that are gone.
+            #[cfg(test)]
+            Event::CloseOverlay(reason) if self.ignore_system_closes => {
+                info!(?reason, "test: the session's notice is ignored");
+            }
             Event::CloseOverlay(reason) => {
                 self.drop_warm(DropReason::Changed);
                 if let Some(overlay) = self.overlay.as_mut() {
@@ -7056,8 +7066,9 @@ preview_seconds = {preview}
             display_hold: Box::new(|_| {}),
         };
         let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
-        // Windows sends the display's state as soon as Core asks for it; with the screen
-        // asleep that notice closes an open overlay, so it is read before one opens.
+        // A locked PC or a sleeping display sends notices that close an open overlay, at
+        // any time during the test: they are not what it is about.
+        app.ignore_system_closes = true;
         app.run_pending();
         let registered = app.key_registrations();
         assert!(held(BEFORE) && !held(AFTER));
