@@ -413,7 +413,11 @@ pub fn flyout(
                     (ControlId::ZoomActual, true),
                 ],
                 FlyoutKind::More { save: true } => {
-                    vec![(ControlId::MoreSave, true), (ControlId::MoreFolder, true)]
+                    vec![
+                        (ControlId::MoreSave, true),
+                        (ControlId::MoreFolder, true),
+                        (ControlId::MoreSettings, true),
+                    ]
                 }
                 FlyoutKind::Context { delete, undo, redo } => {
                     let mut ids = vec![(ControlId::MenuCopy, true), (ControlId::MenuSaveAs, true)];
@@ -435,7 +439,10 @@ pub fn flyout(
                 ]
                 .map(|i| (ControlId::TextMenu(i), true))
                 .to_vec(),
-                _ => vec![(ControlId::MoreFolder, true)],
+                _ => vec![
+                    (ControlId::MoreFolder, true),
+                    (ControlId::MoreSettings, true),
+                ],
             };
             let w = px(MENU_WIDTH);
             let mut y = px(MENU_PAD);

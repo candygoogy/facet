@@ -281,6 +281,8 @@ impl Default for EditorOptions {
 pub enum EditorRequest {
     /// Open the screenshots folder ("Open screenshots folder" in More).
     OpenFolder,
+    /// Open Facet's Settings ("Settings" in More).
+    OpenSettings,
     /// The colour picker's "Copy on click" switch was turned to this: remember it.
     PickerCopyOnClick(bool),
 }
@@ -2401,6 +2403,10 @@ impl State {
             ControlId::MoreFolder => {
                 close(self);
                 self.requests.push(EditorRequest::OpenFolder);
+            }
+            ControlId::MoreSettings => {
+                close(self);
+                self.requests.push(EditorRequest::OpenSettings);
             }
             ControlId::MenuCopy => {
                 close(self);

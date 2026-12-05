@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use snip_core::{Editor, EditorOptions, MAX_ZOOM};
+use snip_core::{Editor, EditorOptions, EditorRequest, MAX_ZOOM};
 use snip_draw::Object;
 use snip_geometry::{Bitmap, Point, PointF, Rect, Size};
 use snip_render::{ControlId, FlyoutKind};
@@ -193,6 +193,16 @@ fn a_file_saved_after_opening_names_an_untitled_editor() {
     // An editor that already has a file (the user saved it elsewhere first) keeps it.
     e.file_saved(PathBuf::from(r"D:\other\later.png"));
     assert_eq!(e.title(), "Screenshot 2026-11-26 101500.png - Facet");
+}
+
+/// "Settings" in More asks Core for the Settings window, as Snipping Tool's "…" menu has it.
+#[test]
+fn more_menu_opens_settings() {
+    let e = hidden(pattern(400, 300));
+    click(&e, ControlId::More);
+    click(&e, ControlId::MoreSettings);
+    assert_eq!(e.flyout(), None);
+    assert_eq!(e.take_requests(), vec![EditorRequest::OpenSettings]);
 }
 
 /// A folder of this test program's own under cargo's temporary folder (never C:'s temp).

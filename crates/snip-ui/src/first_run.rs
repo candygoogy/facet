@@ -51,7 +51,7 @@ use crate::widgets::smooth_scroll::SmoothScroll;
 /// The page's title.
 pub const TITLE: &str = "Welcome to Facet";
 /// The line under it.
-pub const INTRO: &str = "Choose which keys Facet takes over. You can change them any time.";
+pub const INTRO: &str = "Choose which keys Facet takes over. To change them later, open Facet from Start, then \u{2026} > Settings.";
 /// The first group's header.
 pub const KEYS: &str = "Keys";
 /// The second group's header.
@@ -83,14 +83,14 @@ const HINT_STRONG: &str = "MS-SCREENCLIP";
 /// See [`DONE_SELECTOR`]: the line that says the choices could not be written.
 pub const PROBLEM_SELECTOR: &str = "first-run-problem";
 
-/// The window's height with three key rows: the header (104), the content (Keys 26, three
+/// The window's height with three key rows: the header (124), the content (Keys 26, three
 /// rows 212, Everywhere 46, two rows and the hint 180, the gaps between them 12, 16 below),
 /// the footer (65) and the page's top edge (1). A sum of the parts alone leaves out the
 /// 4-DIP gaps around the section headers and the edges. Each further key row (Record, while
 /// recording is on) adds its 68 and a gap, so the page still fits.
-const BASE_HEIGHT: f32 = 662.0;
-/// The header's height: 28 above, the title (36) and its line (20), 20 below.
-const HEADER_H: f32 = 104.0;
+const BASE_HEIGHT: f32 = 682.0;
+/// The header's height: 28 above, the title (36) and its two lines (40), 20 below.
+const HEADER_H: f32 = 124.0;
 
 /// The window's height for `s`: the page fits it without scrolling.
 pub fn window_height(s: &Settings) -> f32 {

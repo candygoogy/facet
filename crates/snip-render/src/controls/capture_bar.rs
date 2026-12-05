@@ -81,6 +81,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::More => ("More", '\u{E712}'),
         ControlId::MoreSave => ("Save", '\u{E74E}'),
         ControlId::MoreFolder => ("Open screenshots folder", '\u{E838}'),
+        ControlId::MoreSettings => ("Settings", '\u{E713}'),
         ControlId::Swatch(i) => (super::toolbar::swatch_name(i), '\u{0}'),
         ControlId::Thickness => ("Thickness", '\u{0}'),
         // `BlurButtonTooltip`; PortraitBlur.

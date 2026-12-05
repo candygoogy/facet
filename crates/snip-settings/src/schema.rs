@@ -246,8 +246,9 @@ pub struct TextRecognition {
     /// Text recognition is available. Default on.
     pub enabled: bool,
     /// The Text extractor's "Automatically copy text": the area's text goes to the
-    /// clipboard when the drag ends and the overlay closes. Default on; the
-    /// switch on its capture bar writes it.
+    /// clipboard when the drag ends and the overlay closes. Default off, as in Snipping
+    /// Tool: the words stay highlighted to pick what to copy. The switch on its capture
+    /// bar writes it.
     pub extractor_auto_copy: bool,
     /// The Text extractor's "Remove line breaks": the text it copies is one line, the lines
     /// joined by spaces. Default on; the switch on its capture bar writes it.
@@ -258,7 +259,7 @@ impl Default for TextRecognition {
     fn default() -> Self {
         Self {
             enabled: true,
-            extractor_auto_copy: true,
+            extractor_auto_copy: false,
             extractor_remove_line_breaks: true,
         }
     }
@@ -786,11 +787,11 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.shortcuts.screenshot.to_string(), "Win+Shift+S");
         assert_eq!(s.shortcuts.record.to_string(), "Win+Shift+R");
-        // Win+Shift+T, taken over, both switches on.
+        // Win+Shift+T, taken over; the words are picked by hand, as in Snipping Tool.
         assert_eq!(s.shortcuts.text_extractor.to_string(), "Win+Shift+T");
         assert!(s.shortcuts.take_text_key);
         assert!(
-            s.text.enabled && s.text.extractor_auto_copy && s.text.extractor_remove_line_breaks
+            s.text.enabled && !s.text.extractor_auto_copy && s.text.extractor_remove_line_breaks
         );
         assert!(
             s.screenshots.quick_markup
@@ -882,7 +883,7 @@ mod tests {
              [shortcuts]\nextra_record = \"Ctrl+Alt+F10\"\ntake_text_key = false\n\
              text_extractor = \"Ctrl+Alt+T\"\n\
              [recording]\nfps = 30\nafter_stop = \"notify\"\nauto_save = false\n\
-             [text]\nextractor_auto_copy = false\nextractor_remove_line_breaks = false\n",
+             [text]\nextractor_auto_copy = true\nextractor_remove_line_breaks = false\n",
         );
         let mut want = Settings::default();
         let w = &mut want.screenshots;
@@ -907,7 +908,7 @@ mod tests {
         want.recording.fps = 30;
         want.recording.after_stop = AfterStop::Notify;
         want.recording.auto_save = false;
-        want.text.extractor_auto_copy = false;
+        want.text.extractor_auto_copy = true;
         want.text.extractor_remove_line_breaks = false;
         assert_eq!(s, Ok(want));
     }

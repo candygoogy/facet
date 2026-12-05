@@ -50,7 +50,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .dependent()
-            .description("Text extractor: the text goes to the clipboard as soon as it is read"),
+            .description(
+                "Text extractor: the text goes to the clipboard as soon as it is read. Off, you pick the words to copy",
+            ),
             enabled,
         )
         .row_if(

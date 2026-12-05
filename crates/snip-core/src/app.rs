@@ -2896,7 +2896,7 @@ impl App {
     }
 
     /// Answers the editor windows' requests (the screenshots folder, which the asking
-    /// window says it could not open; the picker's "Copy on click") and lets go of the
+    /// window says it could not open; Settings; the picker's "Copy on click") and lets go of the
     /// ones the user closed.
     fn serve_editors(&mut self) {
         let requests: Vec<(usize, EditorRequest)> = self
@@ -2914,6 +2914,9 @@ impl App {
                             editor.folder_failed();
                         }
                     }
+                }
+                EditorRequest::OpenSettings => {
+                    self.on_command(Command::Window(UiWindow::Settings));
                 }
                 EditorRequest::PickerCopyOnClick(on) => self.remember_copy_on_click(on),
             }
