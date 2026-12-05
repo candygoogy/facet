@@ -29,6 +29,16 @@ fn notification_keys() -> [String; 2] {
         .map(|id| format!(r"{NOTIFICATION_SETTINGS}\{id}"))
 }
 
+/// Whether Windows has had a notification from Facet: it lists a program in its
+/// notification settings (priority notifications included) only from its first
+/// notification on, under a key named by the app ID. Read only: the key is Windows' own.
+pub fn has_notified(store: &dyn Store) -> bool {
+    store
+        .subkeys(NOTIFICATION_SETTINGS)
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(notification::APP_ID))
+}
+
 /// The Run value names of Facet and of the copy named snip.
 fn startup_names() -> [&'static str; 2] {
     [footprint::STARTUP.value, LEGACY_RUN_NAME]
@@ -92,9 +102,55 @@ pub(crate) fn footprint(fp: &mut Footprint) {
     }
 }
 
+/// Whether Task Manager's Startup apps has Facet turned off, so Windows skips its Run value
+/// at sign-in whatever Facet's own setting says. The value's first byte is odd when off.
+pub fn startup_off_in_windows() -> bool {
+    let Some(subkey) = crate::journal::hkcu_subkey(STARTUP_APPROVED) else {
+        return false;
+    };
+    crate::journal::reg_read(subkey, footprint::STARTUP.value)
+        .is_some_and(|(_, bytes)| startup_bytes_off(&bytes))
+}
+
+/// See [`startup_off_in_windows`]: 2 or 6 is on, 3 or 7 off.
+fn startup_bytes_off(bytes: &[u8]) -> bool {
+    bytes.first().is_some_and(|b| b & 1 == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Holds subkey names only.
+    struct Keys(Vec<(&'static str, &'static str)>);
+
+    impl Store for Keys {
+        fn read(&self, _key: &str, _value: &str) -> Option<String> {
+            None
+        }
+        fn write(&mut self, _key: &str, _value: &str, _data: Option<&str>) {}
+        fn subkeys(&self, key: &str) -> Vec<String> {
+            let parent = self.0.iter().filter(|(p, _)| p.eq_ignore_ascii_case(key));
+            parent.map(|(_, k)| (*k).to_owned()).collect()
+        }
+    }
+
+    #[test]
+    fn notified_only_once_windows_keeps_facets_own_key() {
+        assert!(!has_notified(&Keys(vec![])));
+        // Another app's key, and the copy named snip's, are not Facet's.
+        let others = vec![
+            (
+                NOTIFICATION_SETTINGS,
+                "Microsoft.ScreenSketch_8wekyb3d8bbwe!App",
+            ),
+            (NOTIFICATION_SETTINGS, notification::LEGACY_APP_ID),
+        ];
+        assert!(!has_notified(&Keys(others.clone())));
+        let mut with_facet = others;
+        with_facet.push((NOTIFICATION_SETTINGS, "facet.capture"));
+        assert!(has_notified(&Keys(with_facet)));
+    }
 
     #[test]
     fn paths_match_but_for_case_and_slashes_only() {
@@ -106,5 +162,14 @@ mod tests {
             r"C:\Users\u\AppData\Local\Programs\Facet\facet.exe.old"
         ));
         assert!(!same_path(exe, r"D:\Facet\facet.exe"));
+    }
+
+    #[test]
+    fn task_manager_s_odd_first_byte_is_off() {
+        assert!(!super::startup_bytes_off(&[2, 0, 0, 0]));
+        assert!(!super::startup_bytes_off(&[6, 0]));
+        assert!(super::startup_bytes_off(&[3, 0, 0, 0]));
+        assert!(super::startup_bytes_off(&[7]));
+        assert!(!super::startup_bytes_off(&[]));
     }
 }

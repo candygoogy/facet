@@ -109,9 +109,19 @@ pub const NOT_RUNNING: &str = "Facet isn\u{2019}t running and couldn\u{2019}t be
 /// The paused InfoBar's title, message and action.
 pub const PAUSED_TITLE: &str = "Shortcuts paused";
 /// See [`PAUSED_TITLE`].
-pub const PAUSED_MESSAGE: &str = "Facet\u{2019}s keys do nothing until you resume them.";
+pub const PAUSED_MESSAGE: &str =
+    "Facet\u{2019}s shortcuts are off until you resume them or Facet restarts.";
+/// "…": ends Core, as the tray menu's Quit Facet (the tray icon is off by default).
+pub const QUIT: &str = "Quit Facet";
 /// See [`PAUSED_TITLE`].
 pub const RESUME: &str = "Resume";
+/// The InfoBar while first run isn't done (Core takes no key until then): title, message
+/// and action, which opens the Welcome page. Settings shows the same bar.
+pub const SETUP_TITLE: &str = "Setup isn\u{2019}t finished";
+/// See [`SETUP_TITLE`].
+pub const SETUP_MESSAGE: &str = "Facet\u{2019}s keys do nothing until you finish setup.";
+/// See [`SETUP_TITLE`].
+pub const FINISH_SETUP: &str = "Finish setup";
 /// The stage's headline.
 pub const HEADLINE: &str = "Capture anything on your screen";
 
@@ -190,6 +200,10 @@ pub const SCENE_SELECTOR: &str = "home-scene";
 pub const PAUSED_SELECTOR: &str = "home-paused";
 /// See [`NEW_SELECTOR`]: the paused InfoBar's Resume.
 pub const RESUME_SELECTOR: &str = "home-resume";
+/// See [`NEW_SELECTOR`]: the InfoBar while first run isn't done.
+pub const SETUP_SELECTOR: &str = "home-setup";
+/// See [`NEW_SELECTOR`]: that bar's "Finish setup".
+pub const FINISH_SETUP_SELECTOR: &str = "home-finish-setup";
 /// See [`NEW_SELECTOR`]: the stage's Ctrl+N hint, "in this window".
 pub const NEW_KEY_SELECTOR: &str = "home-keys-here";
 /// See [`NEW_SELECTOR`]: the InfoBar as it slides, coming or going.
@@ -233,6 +247,8 @@ type OpenSettings = Rc<dyn Fn(&mut Window, &mut App)>;
 enum Bar {
     /// Something went wrong (Core can't be reached).
     Problem(SharedString),
+    /// First run isn't done: Core takes no key.
+    Setup,
     /// The shortcuts are paused.
     Paused,
 }
@@ -262,6 +278,8 @@ pub struct Home {
     mode: Option<ModeName>,
     /// Core's shortcuts are paused, as Core last said; `None` until it answers.
     paused: Option<bool>,
+    /// First run is done, as Core last said; `None` until it answers.
+    setup_done: Option<bool>,
     /// Core's state is being asked (starting Core if need be): a second ask waits for it.
     asking: bool,
     /// The bar another one replaced, fading out under it.
@@ -336,6 +354,7 @@ impl Home {
             remembered: ModeName::Rectangle,
             mode: None,
             paused: None,
+            setup_done: None,
             asking: false,
             bar_leaving: None,
             bar_last: None,
@@ -421,6 +440,9 @@ impl Home {
     fn current_bar(&self) -> Option<Bar> {
         if let Some(problem) = &self.problem {
             return Some(Bar::Problem(problem.clone()));
+        }
+        if self.setup_done == Some(false) {
+            return Some(Bar::Setup);
         }
         (self.paused == Some(true)).then_some(Bar::Paused)
     }
@@ -561,13 +583,19 @@ impl Home {
     fn show_status(&mut self, status: Option<Reply>, cx: &mut Context<Self>) {
         self.change(
             |home| match status {
-                Some(Reply::Status { paused, .. }) => {
+                Some(Reply::Status {
+                    paused,
+                    first_run_done,
+                    ..
+                }) => {
                     home.problem = None;
                     home.paused = Some(paused);
+                    home.setup_done = Some(first_run_done);
                 }
                 _ => {
                     home.problem = Some(NOT_RUNNING.into());
                     home.paused = None;
+                    home.setup_done = None;
                 }
             },
             cx,
@@ -650,6 +678,7 @@ impl Home {
         let home = cx.entity().downgrade();
         let paused = self.paused;
         let open_settings = Rc::clone(&self.open_settings);
+        let core = Arc::clone(&self.core);
         MenuButton::new("more", MORE, MORE_NAME)
             .focus(&self.more_focus)
             .debug_selector(|| MORE_SELECTOR.into())
@@ -678,6 +707,17 @@ impl Home {
                             .glyph(glyph::SETTINGS)
                             .on_select(move |window, cx| open(window, cx)),
                     ),
+                    MenuEntry::Separator,
+                    // Core asks about unsaved editors before it ends; this window closes.
+                    MenuEntry::Item(MenuItem::new(QUIT).glyph(glyph::POWER).on_select({
+                        let core = Arc::clone(&core);
+                        move |_, cx| {
+                            if let Err(e) = core.send(Request::Quit) {
+                                warn!("quit not sent: {e:?}");
+                            }
+                            cx.quit();
+                        }
+                    })),
                 ]
             })
             .into_any_element()
@@ -925,6 +965,14 @@ impl Home {
                     this.debug_selector(|| PROBLEM_SELECTOR.into())
                 })
                 .child(InfoBar::new(Severity::Critical, problem)),
+            Bar::Setup => div()
+                .when(showing, |this| {
+                    this.debug_selector(|| SETUP_SELECTOR.into())
+                })
+                .child(setup_bar(
+                    "finish-setup",
+                    showing.then_some(FINISH_SETUP_SELECTOR),
+                )),
             Bar::Paused => {
                 let resume = PushButton::new("resume")
                     .label(RESUME)
@@ -952,6 +1000,23 @@ impl Home {
     }
 }
 
+/// The InfoBar while first run isn't done, with "Finish setup", which opens the Welcome
+/// page; Home and Settings show the same. Its button is found by tests as `selector`, and
+/// takes no input without one (the bar fading away under another).
+pub(crate) fn setup_bar(id: &'static str, selector: Option<&'static str>) -> InfoBar {
+    let finish = PushButton::new(id)
+        .label(FINISH_SETUP)
+        .kind(ButtonKind::Standard)
+        .on_click(|_, _, cx| crate::app::open_welcome(cx));
+    let finish = match selector {
+        Some(selector) => finish.test_selector(selector),
+        None => finish.inert(),
+    };
+    InfoBar::new(Severity::Caution, SETUP_MESSAGE)
+        .title(SETUP_TITLE)
+        .action(finish)
+}
+
 /// The countdown line's last changes: the delay it shows, and the one before, for a
 /// cross-fade from one delay's line to another's.
 #[derive(Clone, Copy, Default)]
@@ -976,10 +1041,11 @@ impl CountdownStep {
     }
 }
 
-/// "Starts after a `secs`-second countdown"; after a change from another delay, the old
+/// "New screenshot waits `secs` seconds" (only a screenshot waits); after a change from
+/// another delay, the old
 /// line fades out over the new as the new fades in (83 ms, decelerate).
 fn countdown_line(secs: u8, step: CountdownStep) -> AnyElement {
-    let line = |secs: u8| SharedString::from(format!("Starts after a {secs}-second countdown"));
+    let line = |secs: u8| SharedString::from(format!("New screenshot waits {secs} seconds"));
     if step.turns == 0 || step.secs != secs {
         return div().child(line(secs)).into_any_element();
     }

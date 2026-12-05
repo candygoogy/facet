@@ -32,6 +32,7 @@ use crate::main_window::{self, MainWindow};
 use crate::measure;
 use crate::theme::{self, Theme, theme_from_system};
 use crate::{Ask, Kind, Open, parse_ask};
+use snip_ipc::Reply;
 use snip_settings::Settings;
 
 /// How long the program stays, idle, once its last window has closed.
@@ -300,6 +301,9 @@ fn follow_theme(cx: &mut App) {
 /// or opens it (with the settings read ahead, if given, else read now).
 fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, cx: &mut App) {
     let kind = open.kind();
+    if matches!(open, Open::Home | Open::Settings(_)) {
+        welcome_if_setup_due(cx);
+    }
     if bring_forward(open, cx) {
         return;
     }
@@ -320,6 +324,42 @@ fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, c
             let linger = cx.global::<State>().linger;
             go_idle(linger, cx);
         }
+    }
+}
+
+/// Opens the Welcome page in front of the main window when Core says first run isn't done:
+/// Facet takes no key until then, so opening Facet brings the page back rather than
+/// waiting silently. Core's state is asked off the UI thread; a Core that doesn't answer
+/// opens the page itself as it starts (Home and Settings start it).
+fn welcome_if_setup_due(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let due = cx
+            .background_executor()
+            .spawn(async move { setup_due(CoreClient::new().status()) })
+            .await;
+        if due {
+            cx.update(|cx| show(Open::FirstRun, None, None, cx));
+        }
+    })
+    .detach();
+}
+
+/// Whether Core's `status` says first run isn't done.
+pub(crate) fn setup_due(status: Option<Reply>) -> bool {
+    matches!(
+        status,
+        Some(Reply::Status {
+            first_run_done: false,
+            ..
+        })
+    )
+}
+
+/// Opens the Welcome page, or brings it forward: Home's and Settings' "Finish setup". Views
+/// made without the program around them (tests) open nothing.
+pub(crate) fn open_welcome(cx: &mut App) {
+    if cx.has_global::<State>() {
+        cx.defer(|cx| show(Open::FirstRun, None, None, cx));
     }
 }
 

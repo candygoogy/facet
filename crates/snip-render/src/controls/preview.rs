@@ -3,7 +3,7 @@
 //!
 //! The look is a picture card:
 //! the capture on top, below it a status icon (built like a WinUI InfoBar's), two lines of
-//! text and a close button, then "Mark-up and share" (and "Save elsewhere" first when the
+//! text and a close button, then "Mark up" (and "Save elsewhere" first when the
 //! save failed). Sizes are DIPs.
 //!
 //! A saved screen recording has the same card in a recording layout: its
@@ -34,6 +34,9 @@ use snip_win::{SaveFailure, WinError};
 pub enum PreviewNote {
     /// All went well.
     None,
+    /// All went well, and Save as (Ctrl+S) saved it where the user chose; not an
+    /// auto-save, so the line about automatic save would mislead.
+    SavedAs,
     /// The picture is not on the clipboard.
     CopyFailed,
     /// Auto-save failed; the card offers "Save elsewhere".
@@ -62,6 +65,9 @@ pub enum PreviewNote {
     ClipSaved {
         /// What went wrong while it recorded, if anything.
         warning: Option<ClipWarning>,
+        /// The clip is a temporary copy (auto-save off): it was copied, never saved, so the
+        /// card offers Open and Copy only, in one row.
+        temporary: bool,
     },
     /// A recording ended with a message: its title and line, with no picture
     /// and no button.
@@ -106,7 +112,7 @@ impl ClipWarning {
 /// What became of a card. Each card ends with exactly one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewAction {
-    /// "Mark-up and share", or a click on the card outside its buttons (as Snipping
+    /// "Mark up", or a click on the card outside its buttons (as Snipping
     /// Tool's notification): open the picture in the editor.
     Open,
     /// The "Save elsewhere" button.
@@ -177,8 +183,9 @@ const STATUS_EXCLAMATION: &str = "\u{F13C}";
 const CLOSE_GLYPH: &str = "\u{E711}";
 const PEN_GLYPH: &str = "\u{E70F}";
 
-/// Snipping Tool's `MarkupAndShareToast`.
-pub const MARKUP_AND_SHARE: &str = "Mark-up and share";
+/// Snipping Tool's `MarkupAndShareToast` says "Mark-up and share"; Facet shares nothing,
+/// so the button says what it does.
+pub const MARKUP_AND_SHARE: &str = "Mark up";
 /// Not in Snipping Tool.
 pub const SAVE_ELSEWHERE: &str = "Save elsewhere";
 /// A saved recording's title (Snipping Tool's `ScreenRecordingSaved`), on the card and in
@@ -291,6 +298,12 @@ fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
             message: saved_line(auto_save),
             message_lines: 1,
         },
+        PreviewNote::SavedAs => Content {
+            status: Status::Success,
+            title: "Screenshot copied to clipboard",
+            message: "Saved where you chose.",
+            message_lines: 1,
+        },
         // Snipping Tool's `ErrorCopyToClipboard`.
         PreviewNote::CopyFailed => Content {
             status: Status::Caution,
@@ -325,7 +338,7 @@ fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
             },
             message_lines: 2,
         },
-        PreviewNote::ClipSaved { warning: None } => {
+        PreviewNote::ClipSaved { warning: None, .. } => {
             let (title, message) = clip_saved_lines(auto_save);
             Content {
                 status: Status::Success,
@@ -334,7 +347,10 @@ fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
                 message_lines: 2,
             }
         }
-        PreviewNote::ClipSaved { warning: Some(w) } | PreviewNote::ClipMessage(w) => Content {
+        PreviewNote::ClipSaved {
+            warning: Some(w), ..
+        }
+        | PreviewNote::ClipMessage(w) => Content {
             status: Status::Caution,
             title: w.title,
             message: w.line,
@@ -360,6 +376,10 @@ fn has_media(note: &PreviewNote) -> bool {
 fn button_rows(note: &PreviewNote) -> u8 {
     match note {
         PreviewNote::ClipMessage { .. } => 0,
+        // A temporary clip has no folder to open: Open and Copy share one row.
+        PreviewNote::ClipSaved {
+            temporary: true, ..
+        } => 1,
         // "Open screen recordings folder" does not fit a third of the card: it has its own row.
         PreviewNote::ClipSaved { .. } => 2,
         _ => 1,
@@ -453,7 +473,11 @@ pub fn fit_clip_lines(
     note: &mut PreviewNote,
     scale_percent: u32,
 ) -> Result<(), WinError> {
-    let (PreviewNote::ClipMessage(w) | PreviewNote::ClipSaved { warning: Some(w) }) = note else {
+    let (PreviewNote::ClipMessage(w)
+    | PreviewNote::ClipSaved {
+        warning: Some(w), ..
+    }) = note
+    else {
         return Ok(());
     };
     // The room is the same with a picture and without.
@@ -721,8 +745,8 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
     };
     let buttons = if matches!(note, PreviewNote::ClipMessage { .. }) {
         Vec::new()
-    } else if matches!(note, PreviewNote::ClipSaved { .. }) {
-        vec![
+    } else if let PreviewNote::ClipSaved { temporary, .. } = note {
+        let mut buttons = vec![
             button(
                 PreviewAction::Open,
                 left,
@@ -739,7 +763,9 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
                 CLIP_COPY,
                 None,
             ),
-            button_in(
+        ];
+        if !temporary {
+            buttons.push(button_in(
                 1.0,
                 PreviewAction::Folder,
                 left,
@@ -747,8 +773,9 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
                 false,
                 CLIP_FOLDER,
                 None,
-            ),
-        ]
+            ));
+        }
+        buttons
     } else if matches!(note, PreviewNote::SaveFailed { .. }) {
         vec![
             button(
@@ -1579,7 +1606,10 @@ mod tests {
     /// side, and "Open screen recordings folder" under them; a click elsewhere opens the clip.
     #[test]
     fn a_saved_recording_has_three_buttons() {
-        let saved = PreviewNote::ClipSaved { warning: None };
+        let saved = PreviewNote::ClipSaved {
+            warning: None,
+            temporary: false,
+        };
         assert_eq!(card_height_dip(&saved), 376.0);
         let l = preview_layout(rect(0, 0, 360, 376), 100, &saved);
         assert_eq!(l.media, rect(8, 8, 352, 200));
@@ -1619,6 +1649,7 @@ mod tests {
             saved.clone(),
             PreviewNote::ClipSaved {
                 warning: Some(ClipWarning::new("", LONG)),
+                temporary: false,
             },
             PreviewNote::None,
             PreviewNote::CopyFailed,
@@ -1636,6 +1667,29 @@ mod tests {
         }
     }
 
+    /// A temporary recording's card (auto-save off: copied, never saved) has Open and Copy
+    /// side by side as a saved one has, and no "Open screen recordings folder": one row of
+    /// buttons, the card a row shorter.
+    #[test]
+    fn a_temporary_recording_has_no_folder_button() {
+        let copied = PreviewNote::ClipSaved {
+            warning: None,
+            temporary: true,
+        };
+        assert_eq!(card_height_dip(&copied), 336.0);
+        let l = preview_layout(rect(0, 0, 360, 336), 100, &copied);
+        assert_eq!(l.media, rect(8, 8, 352, 200));
+        let got: Vec<_> = l.buttons.iter().map(|b| (b.action, b.rect)).collect();
+        assert_eq!(
+            got,
+            [
+                (PreviewAction::Open, rect(16, 288, 176, 320)),
+                (PreviewAction::Copy, rect(184, 288, 344, 320)),
+            ]
+        );
+        assert_eq!(l.hit(Point { x: 100, y: 330 }), Some(PreviewAction::Open));
+    }
+
     /// Longer than any card's room.
     const LONG: &str = "word word word word word word word word word word word word word word \
                         word word word word word word word word word word word word word word \
@@ -1651,6 +1705,7 @@ mod tests {
                 "Make sure your audio device is on, isn\u{2019}t being used by another app, and \
                  Facet can use it.",
             )),
+            temporary: false,
         };
         // Three lines of warning: 20 DIPs more than the plain card.
         assert_eq!(card_height_dip(&note), 396.0);
@@ -1730,13 +1785,25 @@ mod tests {
             "Couldn\u{2019}t copy that image. Automatically saved to screenshots folder."
         );
         assert_eq!(
-            preview_announcement(&PreviewNote::ClipSaved { warning: None }, true),
+            preview_announcement(
+                &PreviewNote::ClipSaved {
+                    warning: None,
+                    temporary: false
+                },
+                true
+            ),
             "Screen recording saved. Screen recordings are automatically saved to your Screen \
              Recordings folder"
         );
         // Auto-save off: the clip was copied, not saved.
         assert_eq!(
-            preview_announcement(&PreviewNote::ClipSaved { warning: None }, false),
+            preview_announcement(
+                &PreviewNote::ClipSaved {
+                    warning: None,
+                    temporary: true
+                },
+                false
+            ),
             "Screen recording copied to clipboard. Automatic save is turned off. This copy is \
              deleted after a day."
         );

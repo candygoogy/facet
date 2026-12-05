@@ -46,6 +46,7 @@ fn fake_core() -> (Server, String) {
             version: "test".into(),
             always: Always::Off,
             failed_shortcuts: vec![],
+            first_run_done: true,
         },
         _ => Reply::Ok,
     })
@@ -163,8 +164,8 @@ fn the_more_menu_turns_the_same_window_to_settings_and_back(cx: &mut TestAppCont
     assert!(present(cx, home::MORE_SELECTOR.into()));
 
     click(cx, home::MORE_SELECTOR.into());
-    // The menu has the focus: up wraps to its last item, Settings.
-    cx.simulate_keystrokes("up enter");
+    // The menu has the focus: up wraps to its last item, Quit Facet; Settings is above it.
+    cx.simulate_keystrokes("up up enter");
     draw(cx);
     settle(cx);
     assert_eq!(view(cx, &main), View::Settings);

@@ -212,7 +212,7 @@ impl Preview {
     ///
     /// `on_action` is called exactly once, on this thread, after the window is gone: with
     /// the action of a click (the close button gives `Dismissed`), or with `Dismissed`
-    /// when the card timed out. "Mark-up and share" and a click on the rest of the card
+    /// when the card timed out. "Mark up" and a click on the rest of the card
     /// give `Open`. `renderer` makes the window's target; the
     /// card does not keep it ([`Preview::on_frame`] lends it again for the picture). The
     /// window is the one waiting in `slot`, or a new one; it goes back there when the card
@@ -1164,7 +1164,7 @@ mod tests {
         assert!(!voice.hover(None));
         assert!(voice.hover(Some("Close")));
         assert!(!voice.hover(Some("Close")));
-        assert!(voice.hover(Some("Mark-up and share")));
+        assert!(voice.hover(Some("Mark up")));
         assert!(voice.hover(None));
         assert!(!voice.hover(None));
         assert!(!voice.appear());

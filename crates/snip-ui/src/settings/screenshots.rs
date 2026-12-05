@@ -215,14 +215,17 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         switch_card(
             model,
             "screenshots.copied_toast",
-            "Show \u{201c}Screenshot copied to clipboard\u{201d}",
+            "Show \u{201c}copied\u{201d} messages",
             |s| s.screenshots.copied_toast,
             |s, v| s.screenshots.copied_toast = v,
             false,
             cx,
         )
         .icon(glyph::BELL)
-        .description("At the top of the screen, also after Alt+PrtScn copies a window")
+        .description(
+            "At the top of the screen when a screenshot, text or a colour is copied, also \
+             after Alt+PrtScn",
+        )
         .into_any_element(),
     );
     out.push(
@@ -418,16 +421,15 @@ fn folder_more(
         .into_any_element()
 }
 
-/// Opens the save folder in Explorer; one that isn't there yet says so.
+/// Opens the save folder in Explorer, making it first if it isn't there yet (Facet would
+/// at the first save); one that can't be made says so.
 fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
-    if path.is_dir() {
-        cx.open_with_system(path);
-    } else {
-        model.update(cx, |m, cx| {
-            m.problem =
-                Some("The folder isn\u{2019}t there yet: Facet makes it at the first save".into());
+    match std::fs::create_dir_all(path) {
+        Ok(()) => cx.open_with_system(path),
+        Err(e) => model.update(cx, |m, cx| {
+            m.problem = Some(format!("Couldn\u{2019}t open the folder: {e}").into());
             cx.notify();
-        });
+        }),
     }
 }
 

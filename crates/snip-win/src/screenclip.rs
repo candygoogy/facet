@@ -25,8 +25,8 @@ pub const PROGID: &str = "Facet.screenclip";
 pub const CHOOSE_SNIP: &str =
     "In Windows Settings \u{203a} Apps \u{203a} Default apps, choose Facet for MS-SCREENCLIP.";
 /// What the user still has to do after switching off while Windows still opens the link in
-/// snip.
-pub const CHOOSE_SNIPPING_TOOL: &str = "In Windows Settings \u{203a} Apps \u{203a} Default apps, choose Snipping Tool for MS-SCREENCLIP again.";
+/// snip. Snipping Tool may not be installed, so it is named only as an example.
+pub const CHOOSE_SNIPPING_TOOL: &str = "In Windows Settings \u{203a} Apps \u{203a} Default apps, choose another app for MS-SCREENCLIP, such as Snipping Tool.";
 /// Windows Settings at snip's page of Default apps (Default apps itself where Windows does
 /// not know that query).
 pub const DEFAULT_APPS_PAGE: &str = "ms-settings:defaultapps?registeredAppUser=Facet";
@@ -213,6 +213,19 @@ pub fn status(store: &dyn Store) -> AlwaysStatus {
         (true, false) => AlwaysStatus::NeedsUserStep(CHOOSE_SNIP),
         (false, true) => AlwaysStatus::NeedsUserStep(CHOOSE_SNIPPING_TOOL),
         (false, false) => AlwaysStatus::Off,
+    }
+}
+
+/// Where the switch stands against the state the settings ask for (`wanted`): a step is
+/// asked of the user only on the way to that state. Switched on but not registered yet
+/// (Core applies the switch only once first run is done) is [`AlwaysStatus::Off`], even
+/// while Windows' remembered choice still names [`PROGID`] from an earlier install;
+/// switched off while registered but not chosen is off as well.
+pub fn status_toward(store: &dyn Store, wanted: bool) -> AlwaysStatus {
+    match status(store) {
+        AlwaysStatus::NeedsUserStep(CHOOSE_SNIPPING_TOOL) if wanted => AlwaysStatus::Off,
+        AlwaysStatus::NeedsUserStep(CHOOSE_SNIP) if !wanted => AlwaysStatus::Off,
+        other => other,
     }
 }
 
@@ -543,6 +556,30 @@ mod tests {
         assert_eq!(
             disable(&mut journal, &mut store),
             AlwaysStatus::NeedsUserStep(CHOOSE_SNIPPING_TOOL)
+        );
+    }
+
+    #[test]
+    fn the_step_shown_leads_to_the_state_the_switch_asks_for() {
+        let file = TempJournal::new("status-toward");
+        let mut store = FakeStore::default();
+        // Windows still remembers Facet from an earlier install; Facet isn't registered.
+        choose(&mut store, 1, PROGID);
+        assert_eq!(
+            status_toward(&store, false),
+            AlwaysStatus::NeedsUserStep(CHOOSE_SNIPPING_TOOL)
+        );
+        // Switched on but not applied yet: never "choose Snipping Tool again".
+        assert_eq!(status_toward(&store, true), AlwaysStatus::Off);
+        let mut journal = file.open();
+        enable(&mut journal, &mut store, EXE);
+        assert_eq!(status_toward(&store, true), AlwaysStatus::Active);
+        // Registered, chosen elsewhere, and switched off (not applied yet): no step either.
+        choose(&mut store, 1, "AppXfeq5vwnakrw6cy02kzhq8ekhhsremh62");
+        assert_eq!(status_toward(&store, false), AlwaysStatus::Off);
+        assert_eq!(
+            status_toward(&store, true),
+            AlwaysStatus::NeedsUserStep(CHOOSE_SNIP)
         );
     }
 }

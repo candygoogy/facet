@@ -178,7 +178,7 @@ fn scan_text_shows_only_with_text_enabled() {
     assert_eq!(snip_ocr::calls(), calls);
 }
 
-/// "Mark-up and share" while the capture's auto-save still runs opens the editor at
+/// "Mark up" while the capture's auto-save still runs opens the editor at
 /// once, untitled; the file's name comes when the save ends.
 #[test]
 fn a_file_saved_after_opening_names_an_untitled_editor() {

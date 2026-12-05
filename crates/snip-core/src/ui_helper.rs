@@ -50,8 +50,22 @@ pub fn start_ui(window: UiWindow) -> Result<(), WinError> {
     let words = [window.word().to_owned()];
     open(
         || snip_win::forward_to_running(&instance, &words),
-        || spawn(window),
+        || in_front(|| snip_win::allow_foreground(ASFW_ANY), || spawn(window)),
     )
+}
+
+/// `AllowSetForegroundWindow`'s "any process": the helper about to start has no process id
+/// yet.
+const ASFW_ANY: u32 = u32::MAX;
+
+/// Starts a helper whose window must come to the front: `grant` first hands on this
+/// program's right to the foreground (which a launch from the Start menu or a key, or the
+/// tray menu's click, gave it), then `start` starts the helper. A process started by one
+/// that only holds the right, without a window in front, doesn't inherit it; handed on
+/// first, the right lasts until the user's next input.
+fn in_front<T>(grant: impl FnOnce(), start: impl FnOnce() -> T) -> T {
+    grant();
+    start()
 }
 
 /// `warm`: starts the helper with `spawn` unless `running` says a copy runs, which needs no
@@ -135,6 +149,16 @@ mod tests {
         }
         // A start that fails is the caller's to report.
         assert!(open(|| Ok(false), || Err(failed())).is_err());
+    }
+
+    #[test]
+    fn the_right_to_the_foreground_is_handed_on_before_the_helper_starts() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        in_front(
+            || steps.borrow_mut().push("grant"),
+            || steps.borrow_mut().push("start"),
+        );
+        assert_eq!(*steps.borrow(), ["grant", "start"]);
     }
 
     #[test]

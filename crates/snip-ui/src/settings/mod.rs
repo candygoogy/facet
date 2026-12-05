@@ -36,6 +36,7 @@ use gpui_component::v_flex;
 use snip_geometry::design::menu::SLIDE;
 use snip_ipc::{Always, Reply, Request};
 use snip_settings::Settings;
+use snip_win::RegistryStore;
 use tracing::warn;
 
 use crate::Page;
@@ -55,7 +56,8 @@ use crate::widgets::tooltip::{tip, tip_delay};
 
 pub(crate) use general::{START_AT_SIGN_IN, START_AT_SIGN_IN_DESCRIPTION};
 pub use shortcuts::{
-    KeySource, Listening, always_line, always_selector, failed_line, failed_selector,
+    ALWAYS_AFTER_SETUP, KEY_AFTER_SETUP, KeySource, Listening, always_line, always_selector,
+    failed_line, failed_selector,
 };
 pub(crate) use shortcuts::{PRINT_SCREEN_DESCRIPTION, PRINT_SCREEN_TITLE, Which, spaced};
 
@@ -77,6 +79,11 @@ const PAGE_PAD_X: f32 = 34.0;
 /// Test lookup (`VisualTestContext::debug_bounds`) of the line that says a change could not
 /// be written; recorded only in test builds.
 pub const PROBLEM_SELECTOR: &str = "settings-problem";
+
+/// Test lookup of the bar shown while first run isn't done, and of its "Finish setup".
+pub const SETUP_SELECTOR: &str = "settings-setup";
+/// See [`SETUP_SELECTOR`].
+pub const FINISH_SETUP_SELECTOR: &str = "settings-finish-setup";
 
 /// Test lookup of the back button, shown when Settings shares the window with Home.
 pub const BACK_SELECTOR: &str = "settings-back";
@@ -209,6 +216,11 @@ pub(crate) struct Model {
     answered: bool,
     /// Core did not answer the last time it was asked.
     core_down: bool,
+    /// First run is done, as Core last said; `None` until it answers.
+    setup_done: Option<bool>,
+    /// Windows has had a notification from Facet, so lists it in its notification
+    /// settings; `None` until read.
+    notified: Option<bool>,
     /// Why the last change could not be written.
     problem: Option<SharedString>,
     /// Changes shown but not yet handed to a write.
@@ -232,6 +244,8 @@ pub(crate) struct Model {
     always: Option<Always>,
     /// The shortcuts Core could not register, as Core last said (their text).
     failed: Vec<String>,
+    /// Core's keyboard hook is installed and alive (its last status); `None` until asked.
+    hook_alive: Option<bool>,
     /// The shortcut being recorded, if any.
     recording: Option<shortcuts::Recording>,
     /// How many recordings have started: each one's id, so keys still on their way from
@@ -253,6 +267,8 @@ impl Model {
             paused: None,
             answered: false,
             core_down: false,
+            setup_done: None,
+            notified: None,
             problem: None,
             queued: Vec::new(),
             writing: None,
@@ -265,6 +281,7 @@ impl Model {
             version_copied: None,
             always: None,
             failed: Vec::new(),
+            hook_alive: None,
             recording: None,
             recordings: 0,
             key_source: shortcuts::keyboard(),
@@ -400,17 +417,22 @@ impl Model {
                 paused,
                 always,
                 failed_shortcuts,
+                first_run_done,
+                hook_alive,
                 ..
             }) => {
+                self.hook_alive = Some(hook_alive);
                 self.paused = Some(paused);
                 self.answered = true;
                 self.core_down = false;
+                self.setup_done = Some(first_run_done);
                 self.always = Some(always);
                 self.failed = failed_shortcuts;
             }
             _ => {
                 self.paused = None;
                 self.core_down = true;
+                self.setup_done = None;
                 self.always = None;
                 self.failed.clear();
             }
@@ -430,6 +452,55 @@ impl Model {
                 .spawn(async move { pause_shortcuts(&*core, pause) })
                 .await;
             let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+        })
+        .detach();
+    }
+
+    /// Reads off the UI thread whether Windows has had a notification from Facet.
+    fn check_notified(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |model, cx| {
+            let notified = cx
+                .background_executor()
+                .spawn(async move { snip_win::windows_records::has_notified(&RegistryStore) })
+                .await;
+            let _ = model.update(cx, |m, cx| {
+                if m.notified != Some(notified) {
+                    m.notified = Some(notified);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens Windows' Notifications page, where priority notifications are set. Windows
+    /// lists Facet there only once it has had a notification from it: until then Core is
+    /// asked for one first, and the page opens once Windows has taken it (or after
+    /// [`NOTIFIED_WAIT`]). Off the UI thread.
+    pub(crate) fn open_priority_settings(&mut self, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        cx.spawn(async move |model, cx| {
+            let notified = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = RegistryStore;
+                    if !snip_win::windows_records::has_notified(&store) {
+                        match core.send(Request::FirstNotification) {
+                            Ok(Reply::Ok) => wait_until_notified(&store),
+                            Ok(other) => warn!("settings: no first notification: {other:?}"),
+                            Err(e) => warn!("settings: no first notification: {e:?}"),
+                        }
+                    }
+                    if let Err(e) = snip_win::open_address(general::NOTIFICATION_SETTINGS) {
+                        warn!("settings: cannot open Windows' notification settings: {e}");
+                    }
+                    snip_win::windows_records::has_notified(&store)
+                })
+                .await;
+            let _ = model.update(cx, |m, cx| {
+                m.notified = Some(notified);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -478,6 +549,19 @@ impl Model {
                     "Videos > Screen Recordings".to_owned()
                 })
         })
+    }
+}
+
+/// How long the priority notifications button waits for Windows to list Facet after its
+/// first notification, before it opens Windows' page anyway.
+const NOTIFIED_WAIT: Duration = Duration::from_millis(1500);
+
+/// Waits until Windows lists Facet in its notification settings, at most
+/// [`NOTIFIED_WAIT`]. Blocks: off the UI thread.
+fn wait_until_notified(store: &RegistryStore) {
+    let end = Instant::now() + NOTIFIED_WAIT;
+    while !snip_win::windows_records::has_notified(store) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -538,13 +622,17 @@ impl SettingsWindow {
                 this.model.update(cx, |m, cx| {
                     m.reload(cx);
                     m.ask_status(false, cx);
+                    m.check_notified(cx);
                 });
             } else {
                 // The recorder takes the whole keyboard: never while the user is elsewhere.
                 this.model.update(cx, |m, cx| m.stop_recording(cx));
             }
         });
-        model.update(cx, |m, cx| m.ask_status(true, cx));
+        model.update(cx, |m, cx| {
+            m.ask_status(true, cx);
+            m.check_notified(cx);
+        });
         SettingsWindow {
             model,
             page_ix: page_index(page),
@@ -807,6 +895,7 @@ impl Render for SettingsWindow {
             .enumerate()
             .map(|(ix, card)| staggered(card, ix + 1, rows_since))
             .collect();
+        let setup_due = self.model.read(cx).setup_done == Some(false);
         let problem = self.model.read(cx).problem.clone();
         let showing = problem.is_some();
         // The bar keeps its words while it folds away.
@@ -910,6 +999,27 @@ impl Render for SettingsWindow {
                     .child(glow(380.0, -40.0, 420.0, bloom_colour.opacity(bloom_alpha))),
             )
             .children(leaving)
+            // While first run isn't done, Home's bar, unfolding above the page's title and
+            // folding away once "Done" has been pressed.
+            .child(Fold::new(
+                "settings-setup",
+                setup_due,
+                Some(
+                    div()
+                        .when(setup_due, |this| {
+                            this.debug_selector(|| SETUP_SELECTOR.into())
+                        })
+                        .w_full()
+                        .max_w(px(PAGE_MAX_W))
+                        .px(px(PAGE_PAD_X))
+                        .pt(px(16.0))
+                        .child(crate::home::setup_bar(
+                            "settings-finish-setup",
+                            setup_due.then_some(FINISH_SETUP_SELECTOR),
+                        ))
+                        .into_any_element(),
+                ),
+            ))
             .child(staggered(
                 page_in(
                     title_block(page, cx).debug_selector(move || page_selector(page)),

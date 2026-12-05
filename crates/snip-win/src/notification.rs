@@ -17,7 +17,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager, ToastNotifier};
+use windows::UI::Notifications::{
+    NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
+};
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_POINTER};
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject,
@@ -314,7 +316,18 @@ impl Toasts {
 
     /// Shows the notification `xml` ([`toast_xml`]) for the capture `tag`, replacing one
     /// with the same tag. Returns once Windows has taken it.
+    /// Windows takes a notification it won't show (Facet's turned off in Settings, or all
+    /// of them, or by policy) without an error, so it is asked first: an error then lets
+    /// the caller show the corner card instead.
     pub fn show(&self, xml: &str, tag: &str) -> Result<(), WinError> {
+        if let Ok(setting) = self.notifier.Setting()
+            && setting != NotificationSetting::Enabled
+        {
+            return Err(WinError::new(
+                "notifications: turned off in Windows",
+                setting.0,
+            ));
+        }
         let doc = XmlDocument::new().map_err(|e| WinError::from_win("notifications: xml", &e))?;
         doc.LoadXml(&HSTRING::from(xml))
             .map_err(|e| WinError::from_win("notifications: LoadXml", &e))?;
@@ -537,7 +550,7 @@ mod tests {
             title: "Screenshot copied to clipboard",
             message: "Automatic save is turned off.",
             image: Some((path, "Snipped screen area")),
-            buttons: &[("Mark-up and share", "open:abc:7")],
+            buttons: &[("Mark up", "open:abc:7")],
         });
         assert_eq!(
             xml,
@@ -546,7 +559,7 @@ mod tests {
              src=\"file:///C:/Users/A%20B/AppData/Local/snip/notifications/1-7.png\" \
              alt=\"Snipped screen area\"/><text>Screenshot copied to clipboard</text>\
              <text>Automatic save is turned off.</text></binding></visual><actions><action activationType=\"foreground\" \
-             content=\"Mark-up and share\" arguments=\"open:abc:7\"/></actions>\
+             content=\"Mark up\" arguments=\"open:abc:7\"/></actions>\
              <audio silent=\"true\"/></toast>"
         );
     }

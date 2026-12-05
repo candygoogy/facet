@@ -1,11 +1,14 @@
 //! The first-run page: shown once, on a fresh install, while
 //! Core takes no key. It offers the switches that take each key over from Windows,
 //! "Start at sign-in" and, once, whether Win+Shift+S should open snip over administrator
-//! windows too (a switch, on at first, its Default apps hint folding out under it). Nothing is written until "Done": then the choices and
-//! `[general] first_run_done = true` go into the settings file in one write through the
-//! shared writer, Core is told, and the window closes. Core then takes its keys; with the
-//! offer at Yes it registers the link and opens Default apps. Closing the window without
-//! "Done" writes nothing, and the page shows again at Core's next start.
+//! windows too (a switch, on at first, its Default apps hint folding out under it). Nothing is
+//! written until the page ends: "Done", the window's close button, Alt+F4 and Esc all write
+//! the choices as the page shows them (the defaults, unless the user changed some) and
+//! `[general] first_run_done = true` in one write through the shared writer, Core is told,
+//! and the window closes. Core then takes its keys; with the offer at Yes it registers the
+//! link and opens Default apps. If "Done" can't write, the page says so and stays; a close
+//! that can't write still closes, and the page shows again at Core's next start (and when
+//! Facet is opened), as it does after a first run cut short by a crash.
 //!
 //! Layout: the settings window's restrained
 //! page light behind a 104-DIP header (the icon, the title, the line under it), the choices
@@ -22,8 +25,9 @@ use std::time::Instant;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, ElementId, FocusHandle, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Render,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Window, div, px,
 };
 use snip_settings::{Edit, Settings};
 use tracing::warn;
@@ -53,11 +57,12 @@ pub const KEYS: &str = "Keys";
 /// The second group's header.
 pub const EVERYWHERE: &str = "Everywhere";
 /// The Print screen key's row.
-pub const PRINT_SCREEN: &str = "Print screen key";
+pub const PRINT_SCREEN: &str = PRINT_SCREEN_TITLE;
 /// The one-time offer (`[shortcuts] always_win_shift_s`), a switch.
-pub const OFFER: &str = "Also over administrator windows";
+pub const OFFER: &str = "Always use this tool for Win+Shift+S";
 /// The line under it.
-pub const OFFER_DESCRIPTION: &str = "Windows asks you to confirm Facet once, in Default apps";
+pub const OFFER_DESCRIPTION: &str =
+    "Also over administrator windows. Windows asks you to confirm Facet once, in Default apps";
 /// The sentence beside "Done".
 pub const UNDONE: &str =
     "Snipping Tool stays installed. Turning a switch off later undoes what Facet changed.";
@@ -134,6 +139,8 @@ pub struct FirstRunPage {
     body_scroll: ScrollHandle,
     /// Why "Done" could not write the choices.
     problem: Option<SharedString>,
+    /// The choices were written: the window's closing writes nothing more.
+    written: bool,
     /// When the entrance began: `None` before the first frame, `Some(None)` when there is
     /// none (Animation effects off).
     entered: Option<Option<Instant>>,
@@ -147,13 +154,33 @@ impl FirstRunPage {
         choices.shortcuts.always_win_shift_s = true;
         let done_focus = cx.focus_handle().tab_stop(true);
         done_focus.focus(window, cx);
+        // The close button and Alt+F4 take the choices as they stand, as "Done" does.
+        let page = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = page.update(cx, |page, _| page.write_on_close());
+            true
+        });
         FirstRunPage {
             store,
             choices,
             done_focus,
             body_scroll: ScrollHandle::new(),
             problem: None,
+            written: false,
             entered: None,
+        }
+    }
+
+    /// The window closes without "Done": the choices as they stand are written, as "Done"
+    /// writes them. The window closes even when they can't be.
+    fn write_on_close(&mut self) {
+        if self.written {
+            return;
+        }
+        let edits = self.edits();
+        match self.store.write(&edits, |s| s.general.first_run_done) {
+            Ok(()) => self.written = true,
+            Err(e) => warn!("first run: choices not written as the page closed: {e}"),
         }
     }
 
@@ -194,7 +221,10 @@ impl FirstRunPage {
     fn done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let edits = self.edits();
         match self.store.write(&edits, |s| s.general.first_run_done) {
-            Ok(()) => window.remove_window(),
+            Ok(()) => {
+                self.written = true;
+                window.remove_window();
+            }
             Err(e) => {
                 warn!("first run: choices not written: {e}");
                 self.problem = Some(format!("Couldn\u{2019}t save your choices: {e}").into());
@@ -368,6 +398,15 @@ impl Render for FirstRunPage {
             cx,
         );
         div()
+            .id("first-run-page")
+            // Esc ends the page as the close button does: the choices are taken.
+            .on_key_down(cx.listener(|page, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" && e.keystroke.modifiers == Modifiers::none() {
+                    cx.stop_propagation();
+                    page.write_on_close();
+                    window.remove_window();
+                }
+            }))
             .relative()
             .flex()
             .flex_col()

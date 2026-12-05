@@ -395,8 +395,14 @@ pub fn always_line(always: &Always) -> String {
     }
 }
 
-/// Test lookup of the "always" switch's state: `on`, `needs-step`, `off`, `failed`, or
-/// `unknown` while Core hasn't said.
+/// The "always" switch's line while it is on and first run isn't done: Core applies it with
+/// the rest of the setup.
+pub const ALWAYS_AFTER_SETUP: &str = "Applies when you finish setup";
+/// The screenshot key's line while first run isn't done.
+pub const KEY_AFTER_SETUP: &str = "Works once you finish setup";
+
+/// Test lookup of the "always" switch's state: `on`, `needs-step`, `off`, `failed`,
+/// `after-setup` while first run isn't done, or `unknown` while Core hasn't said.
 pub fn always_selector(state: &str) -> String {
     format!("shortcuts-always-{state}")
 }
@@ -471,10 +477,16 @@ fn key_status(m: &Model) -> (KeyState, &'static str) {
         return (KeyState::Warn, NOT_RUNNING);
     }
     if !s.shortcuts.take_screenshot_key {
-        return (
-            KeyState::Warn,
-            "Left to Windows while its switch below is off",
-        );
+        // Windows then opens the key's link, which "Always use this tool" sends to Facet.
+        let line = if s.shortcuts.always_win_shift_s {
+            "Off, but Windows still sends it to Facet: Always use this tool is on"
+        } else {
+            "Left to Windows while its switch below is off"
+        };
+        return (KeyState::Warn, line);
+    }
+    if m.setup_done == Some(false) {
+        return (KeyState::Warn, KEY_AFTER_SETUP);
     }
     if m.failed.contains(&key) {
         return (
@@ -482,11 +494,19 @@ fn key_status(m: &Model) -> (KeyState, &'static str) {
             "Couldn\u{2019}t be set up: another program may be using it",
         );
     }
+    // The screenshot key always goes through the hook: one that is down (its watchdog puts
+    // it back) is not "Active".
+    if m.paused == Some(false) && m.hook_alive == Some(false) {
+        return (
+            KeyState::Warn,
+            "Not working right now: Facet is setting the keys up again",
+        );
+    }
     match m.paused {
         None => (KeyState::Asking, "Checking\u{2026}"),
         Some(true) => (
             KeyState::Warn,
-            "Paused: Windows has the keys until you resume in General",
+            "Paused until you resume in General or Facet restarts",
         ),
         Some(false)
             if key == "Win+Shift+S"
@@ -857,9 +877,14 @@ fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
     let title = "Always use this tool for Win+Shift+S";
     let explain = "Win+Shift+S opens Facet also over administrator windows";
     let on = m.settings().shortcuts.always_win_shift_s;
+    // Until first run is done Core changes no Windows setting: the switch waits for the
+    // setup, and no step in Windows is asked for meanwhile.
+    let setup_due = m.setup_done == Some(false);
     // The switch says what was asked; the line adds what Windows does only where that
     // differs, or where Windows needs the user.
     let description: SharedString = match &m.always {
+        _ if setup_due && on => format!("{explain}. {ALWAYS_AFTER_SETUP}").into(),
+        _ if setup_due => explain.into(),
         Some(Always::On) if !on => format!("{explain}. Windows still has it on").into(),
         Some(Always::Off) if on => format!("{explain}. Not on in Windows yet").into(),
         Some(a @ (Always::NeedsUserStep { .. } | Always::Failed { .. })) => {
@@ -867,7 +892,11 @@ fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
         }
         _ => explain.into(),
     };
-    let state = always_state(m.always.as_ref());
+    let state = if setup_due {
+        "after-setup"
+    } else {
+        always_state(m.always.as_ref())
+    };
     let needs_step = state == "needs-step";
     let set = model.clone();
     SettingsCard::new("shortcuts.always.card", title)

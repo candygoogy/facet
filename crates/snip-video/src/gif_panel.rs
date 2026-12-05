@@ -20,8 +20,6 @@ use snip_media::{
 };
 use snip_render::{Bar, ControlId, ControlState, GifPanelState, gif_panel};
 
-/// The toast when a GIF is exported or copied.
-pub const GIF_DONE: &str = "Done";
 /// The toast when it cannot be (Facet's, as the spec words it).
 pub const GIF_FAILED: &str = "Can\u{2019}t export this";
 /// The data folder's folder Copy writes its GIFs into, and how many it keeps.

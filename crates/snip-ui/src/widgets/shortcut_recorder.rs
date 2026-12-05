@@ -217,8 +217,18 @@ fn key_of(vk: u16) -> Option<Key> {
     }
 }
 
+/// The Print screen key alone, as the PrtScn take-over binds it.
+const PLAIN_PRINT_SCREEN: Shortcut = Shortcut {
+    ctrl: false,
+    alt: false,
+    shift: false,
+    win: false,
+    key: Key::PrintScreen,
+};
+
 /// Pairs of settings (by key name, such as `screenshot` and `extra_record`) that hold the
-/// same shortcut, in the order the settings file lists them. Only keys in use can clash: a
+/// same shortcut, in the order the settings file lists them (plain PrtScn as
+/// `PrtScn`). Only keys in use can clash: a
 /// key whose take-over switch is off is Windows', and so is the Text extractor's while text
 /// recognition is off, and the recording keys are while recording is off.
 pub fn conflicts(s: &Settings) -> Vec<(String, String)> {
@@ -227,6 +237,9 @@ pub fn conflicts(s: &Settings) -> Vec<(String, String)> {
     let live = |on: bool, key: Shortcut| on.then_some(key);
     let held: Vec<(&str, Shortcut)> = [
         ("screenshot", live(k.take_screenshot_key, k.screenshot)),
+        // Plain PrtScn while Facet takes it over; the hook takes the first match, so a
+        // shortcut set to it would leave one of the two dead.
+        ("PrtScn", live(k.take_print_screen, PLAIN_PRINT_SCREEN)),
         // Hidden while recording is off, and left alone by Core meanwhile.
         ("record", live(recording && k.take_record_key, k.record)),
         (
@@ -367,6 +380,19 @@ mod tests {
         assert!(conflicts(&s).is_empty());
         s.text.enabled = true;
         s.shortcuts.take_text_key = false;
+        assert!(conflicts(&s).is_empty());
+    }
+
+    #[test]
+    fn plain_print_screen_clashes_while_facet_takes_it() {
+        let mut s = Settings::default();
+        s.shortcuts.take_print_screen = true;
+        s.shortcuts.extra_screenshot = Some(PLAIN_PRINT_SCREEN);
+        assert_eq!(
+            conflicts(&s),
+            [("PrtScn".to_owned(), "extra_screenshot".to_owned())]
+        );
+        s.shortcuts.take_print_screen = false;
         assert!(conflicts(&s).is_empty());
     }
 

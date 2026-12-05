@@ -248,3 +248,41 @@ fn the_page_fits_its_window_without_scrolling(cx: &mut TestAppContext) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Closing the window (its close button, Alt+F4) or Esc takes the choices as they stand,
+/// as "Done" does: the same write, and Core told once.
+#[gpui::test]
+fn closing_writes_what_done_writes(cx: &mut TestAppContext) {
+    let run = |tag: &str, end: fn(&mut VisualTestContext), cx: &mut TestAppContext| {
+        let core = Told::default();
+        let (dir, path) = scratch(tag, FRESH);
+        let cx = open(cx, &path, &core);
+        click(cx, &setting_selector("shortcuts.take_print_screen"));
+        end(cx);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(core.requests(), [Request::SettingsChanged], "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+        text
+    };
+    let done = run("close-done", press_done, cx);
+    let closed = run(
+        "close-button",
+        |cx| {
+            assert!(cx.simulate_close(), "the window closes");
+            // A second close (the window going) writes nothing more.
+            assert!(cx.simulate_close());
+        },
+        cx,
+    );
+    let esc = run(
+        "close-esc",
+        |cx| {
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        },
+        cx,
+    );
+    assert!(done.contains("first_run_done = true\n"), "{done:?}");
+    assert_eq!(closed, done);
+    assert_eq!(esc, done);
+}

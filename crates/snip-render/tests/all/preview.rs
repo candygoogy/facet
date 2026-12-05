@@ -183,8 +183,21 @@ fn preview_pictures() {
         // A saved screen recording; the picture stands for its thumbnail.
         (
             "clip-saved",
-            PreviewNote::ClipSaved { warning: None },
+            PreviewNote::ClipSaved {
+                warning: None,
+                temporary: false,
+            },
             true,
+            None,
+        ),
+        // Auto-save off: copied, never saved, so no folder button and one row.
+        (
+            "clip-copied",
+            PreviewNote::ClipSaved {
+                warning: None,
+                temporary: true,
+            },
+            false,
             None,
         ),
         // Saved after a problem: the warning, with the picture and the buttons kept.
@@ -196,6 +209,7 @@ fn preview_pictures() {
                     "Make sure your audio device is on, isn\u{2019}t being used by another \
                            app, and Facet can use it.",
                 )),
+                temporary: false,
             },
             true,
             None,

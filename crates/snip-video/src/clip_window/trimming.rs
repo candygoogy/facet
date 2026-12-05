@@ -556,6 +556,12 @@ impl State {
                 // It finished as it was cancelled: no file, as cancelled.
                 drop_elsewhere("facet-clip-trim", RemoveOnDrop(path));
             }
+            // A temporary clip (auto-save off) was copied, never saved: its trimmed copy
+            // takes its place on the clipboard.
+            TrimEnd::Saved(path) if self.bar_state.temporary => {
+                self.open_trimmed(path.clone(), now);
+                self.copy_file(path);
+            }
             TrimEnd::Saved(path) => {
                 self.open_trimmed(path, now);
                 self.show_toast(ToastKind::Done, SAVED);

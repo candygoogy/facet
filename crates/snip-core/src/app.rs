@@ -205,6 +205,14 @@ const READY_TITLE: PCWSTR = w!("snip ready");
 /// Where the numbers of recordings' notices start: far above any capture's, so the two
 /// never share a notification's tag or a picture's name.
 const CLIP_IDS: u64 = 1 << 40;
+/// The number of the notification that lets Windows list Facet in its notification
+/// settings ([`App::send_first_notification`]): above every capture's and recording's.
+const FIRST_NOTIFICATION_ID: u64 = u64::MAX;
+/// What that notification says.
+const FIRST_NOTIFICATION_TITLE: &str = "Facet can now be added to priority notifications";
+/// See [`FIRST_NOTIFICATION_TITLE`].
+const FIRST_NOTIFICATION_LINE: &str =
+    "Choose it in Windows\u{2019} settings to see its notifications during Do Not Disturb.";
 /// How often a settings file that cannot be read (locked, for example) is tried again.
 const SETTINGS_RETRIES: u8 = 4;
 /// The wait between two such tries.
@@ -1041,7 +1049,7 @@ struct EditorFrom {
     file_coming: bool,
 }
 
-/// "Mark-up and share" (or a click on the card,) on the card of `last`. This is the
+/// "Mark up" (or a click on the card,) on the card of `last`. This is the
 /// only way a PrtScn capture or a game's instant capture reaches the editor.
 fn editor_from_card(last: &LastCapture) -> EditorFrom {
     EditorFrom {
@@ -1091,10 +1099,21 @@ impl LastCapture {
             hidden.clone()
         } else if self.black {
             PreviewNote::MaybeProtected
+        } else if !self.auto_save && self.saved.is_some() {
+            PreviewNote::SavedAs
         } else {
             PreviewNote::None
         }
     }
+}
+
+/// The toast when text (a colour's value, extracted text) can't go on the clipboard: the
+/// clip window's words.
+fn copy_failed_toast() -> ToastSays {
+    ToastSays::Say(
+        snip_render::ToastKind::Problem,
+        crate::record_flow::COPY_FAILED_TITLE,
+    )
 }
 
 /// Whether the drawing hides part of the picture (a blur, a redaction): then the picture
@@ -1534,12 +1553,16 @@ fn window_copy_says(hidden: Option<&snip_win::HiddenWindow>) -> ToastSays {
 /// with a problem to report. What is hidden is still logged where it happens.
 fn preview_wanted(note: &PreviewNote, screenshots: &Screenshots) -> bool {
     match note {
-        PreviewNote::None | PreviewNote::ClipSaved { warning: None } => screenshots.preview,
+        PreviewNote::None | PreviewNote::SavedAs | PreviewNote::ClipSaved { warning: None, .. } => {
+            screenshots.preview
+        }
         PreviewNote::CopyFailed
         | PreviewNote::SaveFailed { .. }
         | PreviewNote::MaybeProtected
         | PreviewNote::HidesItself { .. }
-        | PreviewNote::ClipSaved { warning: Some(_) }
+        | PreviewNote::ClipSaved {
+            warning: Some(_), ..
+        }
         | PreviewNote::ClipMessage { .. } => screenshots.preview_errors,
     }
 }
@@ -1631,7 +1654,7 @@ pub struct App {
     routing: RoutingState,
     /// Desktop Duplication sessions made while the screenshot key's modifiers are held.
     warm: Warm<WarmDuplication>,
-    /// The open editor windows, each on its own picture ("Mark-up and share").
+    /// The open editor windows, each on its own picture ("Mark up").
     editors: Vec<Editor>,
     /// Core asking the editors with unsaved edits, one after the other, before it quits or
     /// the session ends ([`App::advance_unsaved`]).
@@ -1696,7 +1719,7 @@ impl App {
             display_hold,
         } = options;
         let _ = std::fs::create_dir_all(&data_dir);
-        crate::record_flow::sweep_temporary_at_start(&data_dir);
+        crate::record_flow::sweep_temporary_soon(&data_dir);
         let settings_dir = settings_path.parent().map(Path::to_path_buf);
         if let Some(dir) = &settings_dir {
             let _ = std::fs::create_dir_all(dir);
@@ -2220,7 +2243,13 @@ impl App {
     /// Acts on a command line forwarded by a later launch, or given to this one.
     pub fn on_command(&mut self, command: Command) {
         match command {
-            Command::Start => {}
+            // Started again while first run isn't done: the Welcome page comes back, so
+            // Facet never waits silently for it.
+            Command::Start => {
+                if !self.first_run_done {
+                    self.open_ui(UiWindow::FirstRun);
+                }
+            }
             Command::Capture { mode, delay } => match delay {
                 Some(seconds) if !self.busy() => {
                     self.delay_pending = true;
@@ -2971,6 +3000,14 @@ impl App {
             .as_ref()
             .and_then(Overlay::activation)
             .is_some_and(|a| a == Activation::Unfocused);
+        // No hook (paused, or every key left to Windows, with the overlay or countdown
+        // started another way): one with no keys of its own routes Esc and the overlay's
+        // keys all the same, as the countdown and the overlay promise. It stays until the
+        // keys are installed again.
+        if (wanted || escape_only) && self.keys.routing.is_none() && self.use_keys {
+            info!("keyboard hook: one for routing only");
+            self.hook_with(Vec::new());
+        }
         let routing = self.keys.routing.as_ref().map(|r| r as &dyn RouteKeys);
         if self.routing.sync(routing, wanted, escape_only) {
             warn!("overlay without the focus, but no keyboard hook: no keys");
@@ -3083,9 +3120,11 @@ impl App {
             .is_some_and(|h| h.lock().unwrap_or_else(PoisonError::into_inner).is_alive())
     }
 
-    /// Where the "Always use this tool for Win+Shift+S" switch stands.
+    /// Where the "Always use this tool for Win+Shift+S" switch stands, against what the
+    /// settings ask for: the step it names leads to that state.
     pub(crate) fn always_status(&self) -> AlwaysStatus {
-        screenclip::status(self.system.borrow().store.as_ref())
+        let wanted = self.settings.shortcuts.always_win_shift_s;
+        screenclip::status_toward(self.system.borrow().store.as_ref(), wanted)
     }
 
     /// Opens the Text extractor's overlay for snip-ui, as a command line's capture opens
@@ -3143,7 +3182,10 @@ impl App {
             Err(RecordRefusal::AlreadyRunning) => self.say_already_running(),
             Err(RecordRefusal::NoFolder) => self.show_endings(vec![Ending::Message {
                 title: crate::record_flow::STOPPED_TITLE,
-                line: crate::record_flow::WRITE_FAILED,
+                line: crate::record_flow::failed_line(
+                    snip_ipc::StopReason::WriteFailed,
+                    !self.settings.recording.auto_save,
+                ),
             }]),
             Err(RecordRefusal::NoHelper | RecordRefusal::BadJob) => {
                 self.show_endings(vec![Ending::Message {
@@ -3284,15 +3326,22 @@ impl App {
                     thumbnail,
                     mut warning,
                 } => {
-                    if copied == Some(false) && warning.is_none() {
-                        warning = Some(snip_render::ClipWarning::new(
-                            crate::record_flow::COPY_FAILED_TITLE,
-                            crate::record_flow::COPY_FAILED,
+                    if copied == Some(false) {
+                        // A warning that says the clip was copied no longer does; the
+                        // toast says the copy failed.
+                        warning = Some(warning.map_or(
+                            snip_render::ClipWarning::new(
+                                crate::record_flow::COPY_FAILED_TITLE,
+                                crate::record_flow::COPY_FAILED,
+                            ),
+                            crate::record_flow::not_copied,
                         ));
                     }
+                    let temporary = copied.is_some();
                     let screenshots = &self.settings.screenshots;
+                    let note = |warning| PreviewNote::ClipSaved { warning, temporary };
                     if let Some(w) = warning
-                        && !preview_wanted(&PreviewNote::ClipSaved { warning }, screenshots)
+                        && !preview_wanted(&note(warning), screenshots)
                     {
                         info!(
                             title = w.title,
@@ -3303,9 +3352,7 @@ impl App {
                     // A clip that is neither saved nor copied has no plain notice: the
                     // toast says the copy failed.
                     let plain_but_not_copied = copied == Some(false) && warning.is_none();
-                    if plain_but_not_copied
-                        || !preview_wanted(&PreviewNote::ClipSaved { warning }, screenshots)
-                    {
+                    if plain_but_not_copied || !preview_wanted(&note(warning), screenshots) {
                         continue;
                     }
                     let id = self.next_clip;
@@ -3336,7 +3383,12 @@ impl App {
                     }
                 }
                 Ending::Message { title, line } => {
-                    let note = PreviewNote::ClipMessage(snip_render::ClipWarning::new(title, line));
+                    let mut w = snip_render::ClipWarning::new(title, line);
+                    if copied == Some(false) {
+                        w = crate::record_flow::not_copied(w);
+                    }
+                    let (title, line) = (w.title, w.line);
+                    let note = PreviewNote::ClipMessage(w);
                     if !preview_wanted(&note, &self.settings.screenshots) {
                         info!(title, "record: message not shown (preview_errors off)");
                         continue;
@@ -3382,13 +3434,43 @@ impl App {
         }
     }
 
+    /// Shows one plain notification, so Windows lists Facet in its notification settings
+    /// (it lists a program only once it has shown a notification of it): for Settings'
+    /// priority notifications button, before it opens Windows' page. Shown whatever the
+    /// preview style is; false when this run can't show notifications.
+    pub(crate) fn send_first_notification(&mut self) -> bool {
+        let Some(notifier) = self.notifier.as_mut().filter(|n| n.available()) else {
+            info!("first notification: notifications are unavailable");
+            return false;
+        };
+        notifier.show(Notice {
+            capture: FIRST_NOTIFICATION_ID,
+            note: PreviewNote::None,
+            auto_save: false,
+            picture: Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })),
+            copied_at: None,
+            clip: Some(ClipNotice::Message {
+                title: FIRST_NOTIFICATION_TITLE,
+                line: FIRST_NOTIFICATION_LINE,
+            }),
+        });
+        info!("first notification: handed to Windows");
+        true
+    }
+
     /// Shows a recording's notice on the corner card, in its recording layout with the card's motion and `preview_seconds`. One card shows at a time: a
     /// capture's card showing goes.
     fn show_clip_card(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
         let (note, thumbnail) = match clip {
             ClipNotice::Saved {
                 thumbnail, warning, ..
-            } => (PreviewNote::ClipSaved { warning }, thumbnail),
+            } => (
+                PreviewNote::ClipSaved {
+                    warning,
+                    temporary: !auto_save,
+                },
+                thumbnail,
+            ),
             ClipNotice::Message { title, line } => (
                 PreviewNote::ClipMessage(snip_render::ClipWarning::new(title, line)),
                 None,
@@ -3487,7 +3569,11 @@ impl App {
             }
             self.show_endings(vec![Ending::Toast {
                 problem: true,
-                text: crate::record_flow::CANNOT_OPEN,
+                text: if gone {
+                    crate::record_flow::CLIP_GONE
+                } else {
+                    crate::record_flow::CLIP_ELSEWHERE
+                },
             }]);
             return;
         }
@@ -3506,7 +3592,17 @@ impl App {
                         ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED),
                     );
                 }
-                Err(e) => warn!("notification: cannot copy the clip: {e:?}"),
+                Err(e) => {
+                    warn!("notification: cannot copy the clip: {e:?}");
+                    let area = self.toast_area();
+                    self.show_toast(
+                        area,
+                        ToastSays::Say(
+                            snip_render::ToastKind::Problem,
+                            crate::record_flow::COPY_FAILED_TITLE,
+                        ),
+                    );
+                }
             },
             Click::SaveElsewhere => {}
         }
@@ -3884,7 +3980,10 @@ impl App {
                     self.waiting.toast = Some((at, ToastSays::ColourCopied));
                 }
             }
-            Err(e) => warn!("colour picker: cannot copy the value: {e}"),
+            Err(e) => {
+                warn!("colour picker: cannot copy the value: {e}");
+                self.waiting.toast = Some((at, copy_failed_toast()));
+            }
         }
     }
 
@@ -3900,7 +3999,10 @@ impl App {
                     self.waiting.toast = Some((at, ToastSays::TextCopied));
                 }
             }
-            Err(e) => warn!("text extractor: cannot copy the text: {e}"),
+            Err(e) => {
+                warn!("text extractor: cannot copy the text: {e}");
+                self.waiting.toast = Some((at, copy_failed_toast()));
+            }
         }
     }
 
@@ -4475,8 +4577,10 @@ impl App {
             PreviewNote::CopyFailed => last.copy_failed = true,
             PreviewNote::MaybeProtected => last.black = true,
             note @ PreviewNote::HidesItself { .. } => last.hidden = Some(note),
-            PreviewNote::None | PreviewNote::ClipSaved { .. } | PreviewNote::ClipMessage { .. } => {
-            }
+            PreviewNote::None
+            | PreviewNote::SavedAs
+            | PreviewNote::ClipSaved { .. }
+            | PreviewNote::ClipMessage { .. } => {}
         }
         info!(
             capture = n.capture,
@@ -4510,6 +4614,15 @@ impl App {
             info!(
                 capture,
                 earlier_run, "notification: that capture is no longer kept; nothing opens"
+            );
+            // As a recording's notice says when its clip is gone.
+            let area = self.toast_area();
+            self.show_toast(
+                area,
+                ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::record_flow::CANNOT_OPEN,
+                ),
             );
             return;
         }
@@ -4803,6 +4916,7 @@ impl App {
         if done_now
             || old.shortcuts != self.settings.shortcuts
             || old.text.enabled != self.settings.text.enabled
+            || old.recording.enabled != self.settings.recording.enabled
         {
             self.install_keys();
         }
@@ -5034,6 +5148,11 @@ impl App {
         if hooked.is_empty() {
             return;
         }
+        self.hook_with(hooked);
+    }
+
+    /// Installs a keyboard hook for `hooked` (none: routing only) and its watchdog.
+    fn hook_with(&mut self, hooked: Bindings) {
         self.key_registrations += 1;
         match KeyboardHook::install(hooked.clone(), hook_sink(self.mailbox.clone())) {
             Ok(hook) => {

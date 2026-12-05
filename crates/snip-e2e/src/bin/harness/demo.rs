@@ -746,6 +746,7 @@ fn clip(d: &mut Demo) -> Result<(), String> {
                 busy: None,
                 kept_ms: 3000,
                 kept_frames: 180,
+                temporary: false,
             },
         )
     };

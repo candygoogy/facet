@@ -296,7 +296,7 @@ impl ModeName {
 #[serde(rename_all = "lowercase")]
 pub enum Notification {
     /// A Windows notification, as Snipping Tool's: the two lines, the picture and
-    /// "Mark-up and share"; Windows decides where and how long, and keeps it in the
+    /// "Mark up"; Windows decides where and how long, and keeps it in the
     /// notification centre.
     #[default]
     Windows,

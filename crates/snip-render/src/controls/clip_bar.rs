@@ -1,8 +1,8 @@
 //! The clip window's bar, on the
 //! window's Mica under the timeline: Play, the time, Volume; at the right Trim and Create
 //! GIF with their labels, then Copy, Save as and the folder as icons, and Delete apart at
-//! the end. In trim mode, Cancel and Apply take the right side. And the volume flyout over
-//! the Volume button.
+//! the end; a temporary clip (auto-save off) has no folder and no Delete. In trim mode,
+//! Cancel and Apply take the right side. And the volume flyout over the Volume button.
 //!
 //! Buttons are the bars' (a 44-DIP row, 36-DIP icon buttons);
 //! Cancel and Apply are WinUI buttons as the corner card's. Layout is pure.
@@ -148,6 +148,9 @@ pub struct ClipBarState {
     pub kept_ms: u64,
     /// In trim mode, the kept part's length in frames.
     pub kept_frames: u64,
+    /// The clip is a temporary copy (auto-save off): it was never saved, so the bar has no
+    /// folder to open and nothing to delete, and ends with Save as.
+    pub temporary: bool,
 }
 
 /// `ms` to the millisecond, as trim mode shows a time: "0:07.567", "1:02:03.075".
@@ -277,22 +280,30 @@ pub fn clip_bar(area: Rect, scale_percent: u32, state: &ClipBarState) -> Bar {
     controls.push(volume);
 
     // From the right edge: Delete, a divider, the folder, Save as and Copy, a divider,
-    // Create GIF and Trim.
+    // Create GIF and Trim. A temporary clip starts at Save as.
     let mut right = area.right;
     let divider_room = Metrics::at(scale_percent).divider_room();
-    let mut tail = vec![at(
-        ControlId::ClipDelete,
-        ControlState::Normal,
-        right - icon,
-        icon,
-        icon,
-    )];
-    right -= icon + divider_room;
-    for id in [
-        ControlId::ClipFolder,
-        ControlId::ClipSaveAs,
-        ControlId::ClipCopy,
-    ] {
+    let mut tail = Vec::new();
+    if !state.temporary {
+        tail.push(at(
+            ControlId::ClipDelete,
+            ControlState::Normal,
+            right - icon,
+            icon,
+            icon,
+        ));
+        right -= icon + divider_room;
+    }
+    let icons: &[ControlId] = if state.temporary {
+        &[ControlId::ClipSaveAs, ControlId::ClipCopy]
+    } else {
+        &[
+            ControlId::ClipFolder,
+            ControlId::ClipSaveAs,
+            ControlId::ClipCopy,
+        ]
+    };
+    for &id in icons {
         tail.push(at(id, ControlState::Normal, right - icon, icon, icon));
         right -= icon + gap;
     }
@@ -818,6 +829,7 @@ mod tests {
             busy: None,
             kept_ms: 0,
             kept_frames: 0,
+            temporary: false,
         }
     }
 
@@ -889,6 +901,39 @@ mod tests {
         let ids: Vec<ControlId> = trimming.controls.iter().map(|c| c.id).collect();
         assert_eq!(ids, [ClipPlay, TrimCancel, TrimApply]);
         assert_eq!(trimming.controls[2].state, ControlState::Disabled);
+    }
+
+    /// A temporary clip (auto-save off) has no folder and no Delete: Save as ends the row
+    /// at its right edge, the rest where it is for a saved clip.
+    #[test]
+    fn a_temporary_clip_s_bar_ends_with_save_as() {
+        let area = Rect {
+            left: 16,
+            top: 400,
+            right: 666,
+            bottom: 444,
+        };
+        let bar = clip_bar(
+            area,
+            100,
+            &ClipBarState {
+                temporary: true,
+                ..state()
+            },
+        );
+        let ids: Vec<ControlId> = bar.controls.iter().map(|c| c.id).collect();
+        use ControlId::*;
+        assert_eq!(
+            ids,
+            [
+                ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipCopy, ClipSaveAs
+            ]
+        );
+        assert_eq!(bar.controls[5].rect.right, 666);
+        let room = Metrics::at(100).divider_room();
+        assert_eq!(bar.controls[4].rect.left - bar.controls[3].rect.right, room);
+        let saved = clip_bar(area, 100, &state());
+        assert_eq!(bar.controls[..2], saved.controls[..2]);
     }
 
     #[test]

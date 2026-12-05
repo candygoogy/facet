@@ -562,14 +562,6 @@ pub fn delete_clip(
     }
 }
 
-/// Deletes a clip of the temporary recordings folder, off the window's thread: `release`
-/// lets go of the file, then `remove` deletes it for good, unasked and without the Recycle
-/// Bin (the clip was never saved; it is on the clipboard at most).
-pub fn delete_temporary(path: &Path, release: impl FnOnce(), remove: RemoveFile<'_>) -> DeleteEnd {
-    release();
-    delete_for_good(path, remove)
-}
-
 /// The time under the pointer on the timeline, to the hundredth: "0:18.40", "1:02:03.07".
 pub fn timeline_time(ms: u64) -> String {
     format!("{}.{:02}", format_elapsed(ms), (ms % 1000) / 10)
@@ -594,6 +586,13 @@ fn drop_elsewhere<T: Send + 'static>(name: &str, value: T) {
         // The value went with the closure, dropped here.
         warn!("clip: no thread for {name} ({e}); dropped here");
     }
+}
+
+/// Whether the window does `a` for its clip: a temporary clip (auto-save off) was never
+/// saved, so it has no folder to open and nothing to delete (its copy goes by itself after
+/// a day), and the Delete key does nothing for it either.
+pub fn offered(a: ClipAction, temporary: bool) -> bool {
+    !(temporary && matches!(a, ClipAction::OpenFolder | ClipAction::Delete))
 }
 
 /// The action of the clip bar's (or the volume flyout's) button `id`.
@@ -1433,6 +1432,10 @@ impl State {
         let animate = snip_win::animations_enabled();
         let (tx, rx) = mpsc::channel();
         let layout = clip_layout(client, scale);
+        // A clip of the temporary recordings folder (auto-save off) was never saved: its bar
+        // has no folder and no Delete.
+        let temporary =
+            crate::link::data_dir().is_some_and(|data| snip_ipc::is_temporary_clip(&path, &data));
         let bar_state = ClipBarState {
             playing: false,
             muted: false,
@@ -1443,6 +1446,7 @@ impl State {
             busy: None,
             kept_ms: 0,
             kept_frames: 0,
+            temporary,
         };
         let bar = clip_bar(layout.bar, scale, &bar_state);
         let mut anims = BarAnimations::new(animate);
@@ -2764,6 +2768,10 @@ impl State {
 
     /// Does `a`, asked for from the keyboard (`keys`) or with the mouse.
     fn act(&mut self, a: ClipAction, now: Instant, keys: bool) {
+        if !offered(a, self.bar_state.temporary) {
+            info!(?a, "clip: not offered for a temporary clip");
+            return;
+        }
         info!(?a, "clip");
         match a {
             ClipAction::PlayPause => self.play_pause(now),
@@ -2868,7 +2876,11 @@ impl State {
         if self.preparing() {
             return;
         }
-        let path = self.path.clone();
+        self.copy_file(self.path.clone());
+    }
+
+    /// Puts `path` on the clipboard as a file; the toast says how it went.
+    pub(super) fn copy_file(&mut self, path: PathBuf) {
         let _ = self.spawn("facet-clip-copy", move || {
             let r = snip_output::copy_files(&[path]);
             if let Err(e) = &r {
@@ -2884,6 +2896,12 @@ impl State {
             return;
         }
         let path = self.path.clone();
+        // The clip's own name, as the GIF's Export suggests it.
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(SUGGESTED_NAME)
+            .to_owned();
         let owner = self.hwnd.0 as isize;
         let folder = snip_win::recordings_folder(&crate::link::settings().recording.folder)
             .unwrap_or_else(|_| path.parent().map(Path::to_path_buf).unwrap_or_default());
@@ -2899,7 +2917,7 @@ impl State {
         self.saving = true;
         self.relayout_bar();
         self.saving = self.spawn("facet-clip-save", move || {
-            let Some(to) = snip_output::save_video_dialog(owner, SUGGESTED_NAME, &folder) else {
+            let Some(to) = snip_output::save_video_dialog(owner, &name, &folder) else {
                 drop(save);
                 return Done::Saved(None);
             };
@@ -2950,8 +2968,8 @@ impl State {
 
     /// Delete: the players let go of the file, then a worker moves it to the Recycle Bin and
     /// reports back ([`Self::deleted`]). Never deleted for good unasked: where the Recycle
-    /// Bin cannot take the file, the window asks first, as File Explorer does. A clip of the
-    /// temporary recordings folder (auto-save off) is removed at once: it was never saved.
+    /// Bin cannot take the file, the window asks first, as File Explorer does. A temporary
+    /// clip has none ([`offered`]).
     fn delete(&mut self, now: Instant) {
         if self.delete_held() {
             info!("clip: Delete waits for the work on the file");
@@ -2975,24 +2993,18 @@ impl State {
         // Said yes to deleting for good earlier in this window (a removal that failed then):
         // not asked again.
         let for_good = self.delete_ask.said_delete();
-        let temporary =
-            crate::link::data_dir().is_some_and(|data| snip_ipc::is_temporary_clip(&path, &data));
         let spawned = self.spawn("facet-clip-delete", move || {
             let release = move || {
                 drop(player);
                 drop(strip);
             };
             let remove = |p: &Path| std::fs::remove_file(p);
-            let end = if temporary {
-                delete_temporary(&path, release, &remove)
-            } else {
-                delete_clip(
-                    &path,
-                    release,
-                    &snip_win::recycle_file,
-                    for_good.then_some(&remove as RemoveFile<'_>),
-                )
-            };
+            let end = delete_clip(
+                &path,
+                release,
+                &snip_win::recycle_file,
+                for_good.then_some(&remove as RemoveFile<'_>),
+            );
             Done::Deleted(end, resume)
         });
         if !spawned {
@@ -4150,21 +4162,19 @@ mod tests {
         assert_eq!(*log.borrow(), ["player released", "recycle", "removed"]);
     }
 
-    /// A temporary clip's Delete lets the player go, then removes the file for good: no
-    /// Recycle Bin, no question; the window closes.
+    /// A temporary clip (auto-save off) offers no folder and no Delete, by button or by the
+    /// Delete key; the rest it offers as a saved clip does.
     #[test]
-    fn a_temporary_clip_is_removed_for_good_unasked() {
-        use std::cell::RefCell;
-        let clip = Path::new("D:/data/Recordings (temporary)/Screen Recording 1.mp4");
-        let log = RefCell::new(Vec::new());
-        let remove = |p: &Path| {
-            assert_eq!(p, clip);
-            log.borrow_mut().push("removed");
-            Ok(())
-        };
-        let end = delete_temporary(clip, || log.borrow_mut().push("player released"), &remove);
-        assert_eq!(delete_next(end), DeleteNext::Close);
-        assert_eq!(*log.borrow(), ["player released", "removed"]);
+    fn a_temporary_clip_offers_no_folder_and_no_delete() {
+        use ClipAction::*;
+        let delete = clip_key(VK_DELETE.0, false, false).unwrap();
+        assert!(!offered(delete, true));
+        assert!(offered(delete, false));
+        assert!(!offered(OpenFolder, true));
+        assert!(offered(OpenFolder, false));
+        for a in [PlayPause, Trim, Gif, Copy, SaveAs] {
+            assert!(offered(a, true), "{a:?}");
+        }
     }
 
     #[test]
@@ -4200,6 +4210,7 @@ mod tests {
             busy: None,
             kept_ms: 0,
             kept_frames: 0,
+            temporary: false,
         }
     }
 

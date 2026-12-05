@@ -272,6 +272,7 @@ fn trim_mode_pictures() {
             busy: None,
             kept_ms: 667,
             kept_frames: 40,
+            temporary: false,
         };
         let bar = clip_bar(rect(16, 112, 664, 156), 100, &trim);
         paint_clip_bar(&mut p, &bar, &trim, &look(dark, None, &backdrop));
@@ -304,6 +305,7 @@ fn clip_bar_pictures() {
             busy: None,
             kept_ms: 0,
             kept_frames: 0,
+            temporary: false,
         };
         // Paused, Trim under the pointer, Play with the keyboard focus.
         let mut bar = clip_bar(rect(16, 10, 664, 54), 100, &paused);
@@ -352,6 +354,43 @@ fn clip_bar_pictures() {
     }
 }
 
+/// A temporary clip's bar (auto-save off): no folder and no Delete, Save as at the right
+/// edge, the divider between Create GIF and Copy kept.
+#[test]
+fn clip_bar_temporary_pictures() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let backdrop = Backdrop::new(0.0);
+    for (dark, theme) in THEMES {
+        let mut t = r.offscreen(Size { w: 680, h: 64 }).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear(mica(dark));
+        let temporary = ClipBarState {
+            playing: false,
+            muted: false,
+            volume: 0.72,
+            position_ms: 12_400,
+            duration_ms: 42_000,
+            trimming: false,
+            busy: None,
+            kept_ms: 0,
+            kept_frames: 0,
+            temporary: true,
+        };
+        let mut bar = clip_bar(rect(16, 10, 664, 54), 100, &temporary);
+        bar.controls
+            .iter_mut()
+            .find(|c| c.id == ControlId::ClipSaveAs)
+            .unwrap()
+            .state = ControlState::Hovered;
+        paint_clip_bar(&mut p, &bar, &temporary, &look(dark, None, &backdrop));
+        p.finish().unwrap();
+        assert_picture(
+            &format!("clip-bar-temporary-{theme}"),
+            &t.read_back().unwrap(),
+        );
+    }
+}
+
 #[test]
 fn clip_bar_picture_at_150_percent() {
     let r = Renderer::new(Backend::Software).unwrap();
@@ -369,6 +408,7 @@ fn clip_bar_picture_at_150_percent() {
         busy: None,
         kept_ms: 0,
         kept_frames: 0,
+        temporary: false,
     };
     let mut bar = clip_bar(rect(24, 15, 976, 81), 150, &paused);
     bar.controls

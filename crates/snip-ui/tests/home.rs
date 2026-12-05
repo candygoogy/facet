@@ -41,6 +41,8 @@ struct FakeCore {
     _server: Server,
     seen: Arc<Mutex<Vec<Request>>>,
     paused: Arc<AtomicBool>,
+    /// First run is done, as the fake says (at first it is).
+    setup_done: Arc<AtomicBool>,
     pipe: String,
 }
 
@@ -51,6 +53,8 @@ impl FakeCore {
         let log = Arc::clone(&seen);
         let paused = Arc::new(AtomicBool::new(false));
         let says = Arc::clone(&paused);
+        let setup_done = Arc::new(AtomicBool::new(true));
+        let done = Arc::clone(&setup_done);
         let server = Server::listen(&pipe, move |r| match r {
             Request::Status => Reply::Status {
                 paused: says.load(Ordering::Relaxed),
@@ -59,6 +63,7 @@ impl FakeCore {
                 version: "test".into(),
                 always: Always::Off,
                 failed_shortcuts: vec![],
+                first_run_done: done.load(Ordering::Relaxed),
             },
             other => {
                 log.lock().unwrap().push(other);
@@ -70,6 +75,7 @@ impl FakeCore {
             _server: server,
             seen,
             paused,
+            setup_done,
             pipe,
         }
     }
@@ -393,8 +399,8 @@ fn the_more_menu_opens_the_settings(cx: &mut TestAppContext) {
 
     let more = cx.debug_bounds(home::MORE_SELECTOR).expect("a More button");
     click(cx, more);
-    // The menu has the focus: up wraps to its last item, Settings.
-    cx.simulate_keystrokes("up enter");
+    // The menu has the focus: up wraps to its last item, Quit Facet; Settings is above it.
+    cx.simulate_keystrokes("up up enter");
     draw(cx);
 
     assert_eq!(opened.load(Ordering::Relaxed), 1);
@@ -513,6 +519,27 @@ fn activation_shows_the_keys_and_the_pause_as_they_are_now(cx: &mut TestAppConte
     assert!(cx.debug_bounds(keys("Win+Shift+S")).is_none());
     assert!(cx.debug_bounds(home::PAUSED_SELECTOR).is_some());
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// While first run isn't done the setup bar shows, with "Finish setup", over the paused bar;
+/// once Core says it is done, it goes when the window is next active.
+#[gpui::test]
+fn the_setup_bar_shows_until_first_run_is_done(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    core.setup_done.store(false, Ordering::Relaxed);
+    core.paused.store(true, Ordering::Relaxed);
+    let cx = open(cx, core.link(), settings("setup-bar", false));
+    assert!(cx.debug_bounds(home::SETUP_SELECTOR).is_some());
+    assert!(cx.debug_bounds(home::FINISH_SETUP_SELECTOR).is_some());
+    assert!(cx.debug_bounds(home::PAUSED_SELECTOR).is_none());
+
+    cx.deactivate_window();
+    core.setup_done.store(true, Ordering::Relaxed);
+    core.paused.store(false, Ordering::Relaxed);
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    assert!(cx.debug_bounds(home::SETUP_SELECTOR).is_none());
+    assert!(cx.debug_bounds(home::FINISH_SETUP_SELECTOR).is_none());
 }
 
 /// The stage shows New's Ctrl+N beside the global keys, labelled "in this window", on their
@@ -768,6 +795,7 @@ impl CoreLink for GoingAway {
                 version: "test".into(),
                 always: Always::Off,
                 failed_shortcuts: vec![],
+                first_run_done: true,
             }),
             Request::Resume => {
                 self.resumes.fetch_add(1, Ordering::Relaxed);

@@ -440,7 +440,7 @@ fn ctrl_key(w: &ClipWindow, letter: u8) {
 }
 
 /// Ctrl+G opens the GIF panel; Export (its Save dialog answered with a scratch path)
-/// writes a GIF there, the panel closes and the window's toast says "Done".
+/// writes a GIF there, the panel closes and the window's toast says "File saved".
 #[test]
 #[ignore = "desktop: shows a window over the test pattern and sends keys; run with --ignored when the user is away"]
 fn ctrl_g_exports_a_gif_and_says_done() {
@@ -469,7 +469,7 @@ fn ctrl_g_exports_a_gif_and_says_done() {
     ));
     w.press_gif(ControlId::GifExport);
     let done = run_until(&w, Duration::from_secs(20), |w| {
-        w.toast_text().as_deref() == Some("Done")
+        w.toast_text().as_deref() == Some(snip_video::clip_window::SAVED)
     });
     assert!(done, "{:?}", w.toast_text());
     assert!(run_until(&w, Duration::from_secs(1), |w| !w.gif_panel_open()));
@@ -538,7 +538,7 @@ fn gif_copy_puts_one_gif_on_the_clipboard() {
     });
     assert!(copied, "{:?}", snip_output::read_files());
     assert!(run_until(&w, Duration::from_secs(1), |w| {
-        w.toast_text().as_deref() == Some("Done")
+        w.toast_text().as_deref() == Some(snip_video::clip_window::COPIED)
     }));
     assert!(std::fs::read(&expected).unwrap().starts_with(b"GIF89a"));
     drop(w);

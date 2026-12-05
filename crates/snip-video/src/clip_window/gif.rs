@@ -18,8 +18,8 @@ use snip_render::{GIF_WIDTHS, GifPanelState, gif_too_long_dialog, paint_gif_too_
 use super::temp_work::TempWorker;
 use super::trimming::RemoveOnDrop;
 use crate::gif_panel::{
-    COPIES_KEPT, COPY_FOLDER, GIF_DONE, GIF_FAILED, GifPanel, copy_path, gif_name, keep_newest,
-    remember, remembered,
+    COPIES_KEPT, COPY_FOLDER, GIF_FAILED, GifPanel, copy_path, gif_name, keep_newest, remember,
+    remembered,
 };
 
 /// Size estimates a window keeps (clip, range and width each).
@@ -706,13 +706,22 @@ impl State {
         let shown = work.percent.map(|p| (work.copying, p));
         match end {
             GifEnd::Done(_) | GifEnd::Copied(_) => {
+                // The video's own words: saved for Export, copied for Copy.
+                let said = if matches!(end, GifEnd::Copied(_)) {
+                    crate::clip_window::COPIED
+                } else {
+                    crate::clip_window::SAVED
+                };
                 // The progress row glides to full as the panel closes.
                 self.gif.work_ghost = Some((work.copying, 100));
                 self.gif.progress_chase.set(1.0, now, self.animate);
                 self.relayout_gif();
                 self.close_gif(now);
-                self.show_toast(ToastKind::Done, GIF_DONE);
+                self.show_toast(ToastKind::Done, said);
                 return;
+            }
+            GifEnd::Failed if work.copying => {
+                self.show_toast(ToastKind::Problem, crate::clip_window::COPY_FAILED)
             }
             GifEnd::Failed => self.show_toast(ToastKind::Problem, GIF_FAILED),
             GifEnd::Cancelled => {}

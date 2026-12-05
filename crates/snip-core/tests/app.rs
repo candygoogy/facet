@@ -684,6 +684,9 @@ fn a_fresh_install_takes_nothing_until_first_run_is_done() {
     app.on_command(Command::Resume);
     assert_eq!(sb.journal(), Vec::<String>::new());
     assert_eq!(store.read(PRINT_SCREEN_KEY, PRINT_SCREEN_VALUE), None);
+    // Facet started again meanwhile: the page comes back rather than Core waiting silently.
+    app.on_command(Command::Start);
+    assert_eq!(launches.asked(), [UiWindow::FirstRun, UiWindow::FirstRun]);
 
     press_done(&sb, &mut app);
     assert!(app.first_run_done());
@@ -695,7 +698,8 @@ fn a_fresh_install_takes_nothing_until_first_run_is_done() {
     let journal = sb.journal();
     assert!(journal.iter().any(|id| id == "print-screen"), "{journal:?}");
     assert!(journal.iter().any(|id| id == "startup"), "{journal:?}");
-    assert_eq!(launches.asked().len(), 1, "the page was asked for once");
+    app.on_command(Command::Start);
+    assert_eq!(launches.asked().len(), 2, "no page once first run is done");
     drop(app);
 }
 
@@ -1186,8 +1190,8 @@ fn a_helper_that_exits_while_recording_stops_the_recording() {
         shown.all(),
         [snip_core::ClipNotice::Message {
             title: "Recording stopped",
-            line: "Something happened, and we\u{2019}ve stopped recording. Your progress was \
-                   saved.",
+            line: "Something happened, and we\u{2019}ve stopped recording. Wait a bit, then \
+                   try again.",
         }]
     );
     // The next recording starts the helper again.
@@ -1536,7 +1540,13 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
     });
     assert!(shown.all().is_empty(), "no Windows notification");
     let (id, note) = app.clip_card().expect("the card shows");
-    assert_eq!(note, PreviewNote::ClipSaved { warning: None });
+    assert_eq!(
+        note,
+        PreviewNote::ClipSaved {
+            warning: None,
+            temporary: false
+        }
+    );
     let card = snip_geometry::Rect {
         left: 0,
         top: 0,
@@ -1648,10 +1658,65 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     });
     assert_eq!(*copied.lock().unwrap(), std::slice::from_ref(&clip));
     let (id, note) = app.clip_card().expect("the card shows");
-    assert_eq!(note, snip_core::PreviewNote::ClipSaved { warning: None });
+    assert_eq!(
+        note,
+        snip_core::PreviewNote::ClipSaved {
+            warning: None,
+            temporary: true
+        }
+    );
+    // Copied, never saved: no folder to open, so Open and Copy only.
+    let card = snip_geometry::Rect {
+        left: 0,
+        top: 0,
+        right: 360,
+        bottom: 336,
+    };
+    let actions: Vec<_> = snip_render::preview_layout(card, 100, &note)
+        .buttons
+        .iter()
+        .map(|b| b.action)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            snip_core::PreviewAction::Open,
+            snip_core::PreviewAction::Copy
+        ]
+    );
     // Its Copy button reaches the clip in the temporary folder.
     app.on_clip_card(id, snip_core::PreviewAction::Copy);
     assert_eq!(copied.lock().unwrap().len(), 2);
+
+    // Stopped early by a fault: the card says the progress was copied, not saved.
+    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
+    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
+        helper.jobs().len() == 2
+    }));
+    let clip = helper.jobs()[1].out_path.clone();
+    app.on_recording_state(recording(4000));
+    std::fs::write(&clip, b"clip").unwrap();
+    app.on_recording_state(snip_ipc::RecState::Finished {
+        path: clip.clone(),
+        duration_ms: 4000,
+        stopped: snip_ipc::StopReason::EncoderFailed,
+        without_sound: false,
+        thumbnail: None,
+        opened: false,
+    });
+    assert_eq!(copied.lock().unwrap().len(), 3);
+    let (_, note) = app.clip_card().expect("the card shows");
+    assert_eq!(
+        note,
+        snip_core::PreviewNote::ClipSaved {
+            warning: Some(snip_render::ClipWarning::new(
+                "Recording stopped",
+                "Something happened, and we\u{2019}ve stopped recording. Your progress was \
+                 copied to the clipboard.",
+            )),
+            temporary: true
+        }
+    );
 
     snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
     app.on_recording_state(snip_ipc::RecState::Failed {
@@ -1659,7 +1724,7 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     });
     assert_eq!(
         copied.lock().unwrap().len(),
-        2,
+        3,
         "a failed recording copies nothing"
     );
 }
@@ -1705,7 +1770,8 @@ fn a_clip_saved_without_sound_shows_one_card_with_the_warning_and_the_actions() 
     assert_eq!(
         note,
         PreviewNote::ClipSaved {
-            warning: Some(warning)
+            warning: Some(warning),
+            temporary: false
         }
     );
     let card = snip_geometry::Rect {

@@ -37,6 +37,7 @@ fn status() -> Reply {
         version: "test".into(),
         always: Always::Off,
         failed_shortcuts: vec![],
+        first_run_done: true,
     }
 }
 

@@ -212,6 +212,11 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
                 status(a)
             })
             .unwrap_or_else(|| refused(CLOSING)),
+        Request::FirstNotification => match app.call(App::send_first_notification) {
+            Some(true) => Reply::Ok,
+            Some(false) => refused("Windows notifications are unavailable"),
+            None => refused(CLOSING),
+        },
         Request::Status => app
             .call(|a| {
                 a.retry_failed_keys();
@@ -247,6 +252,7 @@ fn status(app: &App) -> Reply {
             .iter()
             .map(ToString::to_string)
             .collect(),
+        first_run_done: app.first_run_done(),
     }
 }
 

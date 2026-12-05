@@ -212,6 +212,7 @@ mod tests {
             version: "1".into(),
             always: Always::NeedsUserStep { step: "x".into() },
             failed_shortcuts: vec!["a".into()],
+            first_run_done: true,
         };
         assert_eq!(decode_reply(&body_of(encode_reply(&r))), Ok(r));
     }

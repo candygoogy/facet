@@ -62,7 +62,7 @@ const QUIET_POLL: Duration = Duration::from_millis(10);
 /// What a click on a notification asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Click {
-    /// The body or "Mark-up and share": the editor on the capture.
+    /// The body or "Mark up": the editor on the capture.
     Open,
     /// "Save elsewhere", after a failed save.
     SaveElsewhere,
@@ -158,7 +158,7 @@ pub struct Notice {
 
 /// The toast XML for `n`, from the run `session`, with the picture file `image` (none when
 /// it could not be written): the card's two lines, the picture, and
-/// "Mark-up and share" ("Save elsewhere" first after a failed save, as on the card). Pure.
+/// "Mark up" ("Save elsewhere" first after a failed save, as on the card). Pure.
 pub(crate) fn notice_xml(n: &Notice, session: &str, image: Option<&Path>) -> String {
     match &n.clip {
         Some(ClipNotice::Saved { warning, .. }) => {
@@ -167,16 +167,22 @@ pub(crate) fn notice_xml(n: &Notice, session: &str, image: Option<&Path>) -> Str
             let copy = launch_args(session, n.capture, Click::CopyFile);
             let (title, message) =
                 warning.map_or(clip_saved_lines(n.auto_save), |w| (w.title, w.line));
+            // Auto-save off: the clip was copied, never saved, so there is no folder to open.
+            let buttons: &[(&str, &str)] = if n.auto_save {
+                &[
+                    (CLIP_OPEN, &open),
+                    (CLIP_FOLDER, &folder),
+                    (CLIP_COPY, &copy),
+                ]
+            } else {
+                &[(CLIP_OPEN, &open), (CLIP_COPY, &copy)]
+            };
             return toast_xml(&ToastText {
                 launch: &open,
                 title,
                 message,
                 image: image.map(|p| (p, CLIP_PICTURE_DESCRIPTION)),
-                buttons: &[
-                    (CLIP_OPEN, &open),
-                    (CLIP_FOLDER, &folder),
-                    (CLIP_COPY, &copy),
-                ],
+                buttons,
             });
         }
         Some(ClipNotice::Message { title, line }) => {
@@ -738,9 +744,10 @@ mod tests {
         ));
         // The path itself never goes into the notification.
         assert!(!xml.contains("Screen Recording 1"));
-        assert!(!xml.contains("Mark-up and share"));
+        assert!(!xml.contains("Mark up"));
 
-        // Auto-save off: the clip was copied, and nothing claims it was saved.
+        // Auto-save off: the clip was copied, nothing claims it was saved, and there is no
+        // folder to open.
         n.auto_save = false;
         let xml = notice_xml(&n, "s", Some(picture));
         assert!(
@@ -751,7 +758,9 @@ mod tests {
             "<text>Automatic save is turned off. This copy is deleted after a day.</text>"
         ));
         assert!(!xml.contains("saved"), "{xml}");
+        assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
         assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+        assert!(!xml.contains("folder:s:7"), "{xml}");
     }
 
     /// `s` as the notification's XML writes it.
@@ -781,6 +790,7 @@ mod tests {
             let xml = notice_xml(&n, "s", Some(Path::new(r"D:\data\notifications\s-7.png")));
             let card = PreviewNote::ClipSaved {
                 warning: Some(warning),
+                temporary: false,
             };
             let (title, line) = snip_render::preview_lines(&card, true);
             assert_eq!((title, line), (warning.title, warning.line));
@@ -866,7 +876,7 @@ mod tests {
              alt=\"Snipped screen area\"/>"
         ));
         assert!(xml.contains("launch=\"open:s:7\""));
-        assert!(xml.contains("content=\"Mark-up and share\" arguments=\"open:s:7\""));
+        assert!(xml.contains("content=\"Mark up\" arguments=\"open:s:7\""));
         assert!(!xml.contains("Save elsewhere"));
         let off = notice_xml(&notice(PreviewNote::None, false), "s", None);
         assert!(off.contains("<text>Automatic save is turned off.</text>"));
@@ -884,7 +894,7 @@ mod tests {
         assert!(xml.contains("<text>Couldn\u{2019}t automatically save screenshot</text>"));
         assert!(xml.contains("<text>Free up some disk space, then try again.</text>"));
         let save = xml.find("content=\"Save elsewhere\" arguments=\"save:s:7\"");
-        let open = xml.find("content=\"Mark-up and share\"");
+        let open = xml.find("content=\"Mark up\"");
         assert!(save.is_some() && save < open, "{xml}");
         assert!(!xml.contains("disk full"));
         let copy = notice_xml(&notice(PreviewNote::CopyFailed, false), "s", None);

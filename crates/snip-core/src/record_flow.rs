@@ -34,6 +34,13 @@ pub(crate) const DISK_FULL: &str = "Free up some disk space, then try again.";
 pub(crate) const WRITE_FAILED: &str = "Facet can\u{2019}t save your video in the current save \
                                        location. Change your default save location to a \
                                        folder you can use, then record again.";
+/// The same with auto-save off: the file was going to Facet's temporary folder, which no
+/// setting names.
+pub(crate) const WRITE_FAILED_TEMPORARY: &str = "Facet can\u{2019}t write your video to its \
+                                                 temporary folder. Free up some disk space, \
+                                                 then record again.";
+/// A recording of a window that was closed.
+pub(crate) const TARGET_CLOSED: &str = "The window you were recording was closed.";
 pub(crate) const DISPLAY_LOST: &str =
     "A display has been disconnected. Check the connection, then try again.";
 pub(crate) const ENCODER_FAILED: &str =
@@ -56,6 +63,15 @@ const DLL_NOT_FOUND_EXIT: u32 = 0xC000_0135;
 pub(crate) const WITHOUT_SOUND_TITLE: &str = "Your video was saved without sound";
 pub(crate) const WITHOUT_SOUND: &str = "Make sure your audio device is on, isn\u{2019}t being used \
                                         by another app, and Facet can use it.";
+/// With auto-save off a clip is copied, never saved: the lines above that say it was saved
+/// say it was copied instead.
+pub(crate) const PROGRESS_COPIED: &str = "Something happened, and we\u{2019}ve stopped recording. \
+                                          Your progress was copied to the clipboard.";
+pub(crate) const WITHOUT_SOUND_COPIED_TITLE: &str = "Your video was copied without sound";
+/// The same when the copy failed too (the top toast says so): nothing claims a copy.
+pub(crate) const STOPPED_NOT_COPIED: &str =
+    "Something happened, and we\u{2019}ve stopped recording.";
+pub(crate) const AUDIO_FAILED_TITLE: &str = "Problem with recording audio";
 /// A clip made with auto-save off that could not go on the clipboard: the clip window's
 /// words, and what is left to do (the clip is in the temporary folder).
 pub(crate) const COPY_FAILED_TITLE: &str = "Couldn\u{2019}t copy to clipboard";
@@ -69,6 +85,11 @@ pub(crate) use snip_ipc::ALREADY_RUNNING;
 pub(crate) const RECORDING_OFF: &str = "Recording is off in the settings";
 /// A clip that could not be opened (the helper ending as it was asked, or not starting).
 pub(crate) const CANNOT_OPEN: &str = "Facet could not do that";
+/// A notice's clip that was deleted or moved since.
+pub(crate) const CLIP_GONE: &str = "That recording isn\u{2019}t there any more";
+/// A notice's clip saved in the recordings folder used before it was changed: Facet acts
+/// only on clips in the current one.
+pub(crate) const CLIP_ELSEWHERE: &str = "That recording is outside the recordings folder now";
 /// How long Core's exit waits for the helper to close the file of a recording under way.
 pub(crate) const FINISH_WAIT: Duration = Duration::from_secs(3);
 /// How long after the overlay shows its Record side the helper is started ahead of the job:
@@ -225,6 +246,8 @@ pub(crate) struct Recorder {
     /// The temporary recordings folder of the data folder of the last start: a clip
     /// finished in it was made with auto-save off and goes on the clipboard.
     temporary: Option<PathBuf>,
+    /// The last start had auto-save off: its file was going to the temporary folder.
+    copying: bool,
 }
 
 impl Recorder {
@@ -254,6 +277,7 @@ impl Recorder {
             unreported: None,
             resent: false,
             temporary: None,
+            copying: false,
         }
     }
 
@@ -494,7 +518,9 @@ impl Recorder {
             "record: job sent"
         );
         self.phase = Phase::Starting;
+        sweep_temporary_soon(data_dir);
         self.temporary = Some(temporary);
+        self.copying = !r.auto_save;
         self.mic_told = false;
         self.thumbnail = Some(job.thumbnail_path.clone());
         self.unreported = Some(job.clone());
@@ -603,20 +629,14 @@ impl Recorder {
                     ours
                 });
                 self.phase = Phase::Idle;
-                // One notice says it all: the clip's actions stay with its warning. A stop
-                // says more than missing sound.
-                let stop = finished_line(stopped).map(|line| ClipWarning::new(STOPPED_TITLE, line));
-                let no_sound =
-                    without_sound.then(|| ClipWarning::new(WITHOUT_SOUND_TITLE, WITHOUT_SOUND));
-                if stop.is_some() && no_sound.is_some() {
-                    info!("record: also saved without sound; the stop is what the notice says");
-                }
-                let warning = stop.or(no_sound);
-                if self
+                // Auto-save off: the clip is copied from the temporary folder, never saved.
+                let copied = self
                     .temporary
                     .as_ref()
-                    .is_some_and(|folder| snip_ipc::clip_path_allowed(&path, folder))
-                {
+                    .is_some_and(|folder| snip_ipc::clip_path_allowed(&path, folder));
+                // One notice says it all: the clip's actions stay with its warning.
+                let warning = finished_warning(stopped, without_sound, copied);
+                if copied {
                     shown.push(Ending::Copy { path: path.clone() });
                 }
                 if opened {
@@ -652,7 +672,7 @@ impl Recorder {
                 self.phase = Phase::Idle;
                 shown.push(Ending::Message {
                     title: failed_title(reason),
-                    line: failed_line(reason),
+                    line: failed_line(reason, self.copying),
                 });
             }
         }
@@ -698,9 +718,10 @@ impl Recorder {
             "record: facet-video.exe ended during a recording"
         );
         self.phase = Phase::Idle;
+        // No report came, so no clip is known: nothing claims the progress was kept.
         vec![Ending::Message {
             title: STOPPED_TITLE,
-            line: HELPER_CRASHED,
+            line: FAILED,
         }]
     }
 
@@ -882,10 +903,11 @@ pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime) -> usize {
     removed
 }
 
-/// At Core's start: removes the clips of the temporary recordings folder of `data_dir`
-/// over a day old ([`sweep_temporary`]), on a thread of its own. No folder (auto-save never
+/// At Core's start and at each recording's: removes the clips of the temporary recordings
+/// folder of `data_dir` over a day old ([`sweep_temporary`]), on a thread of its own, so the
+/// promise holds while Facet runs for days. No folder (auto-save never
 /// turned off): nothing starts.
-pub(crate) fn sweep_temporary_at_start(data_dir: &Path) {
+pub(crate) fn sweep_temporary_soon(data_dir: &Path) {
     let folder = snip_ipc::temporary_recordings_folder(data_dir);
     if !folder.is_dir() {
         return;
@@ -930,16 +952,48 @@ pub(crate) fn target_for(selection: &RecordSelection) -> Result<Target, RecordRe
     }
 }
 
-/// The line of a clip that was saved but stopped by something else than the user.
-fn finished_line(stopped: StopReason) -> Option<&'static str> {
+/// The line of a clip that was saved (or, `copied`, copied with auto-save off) but stopped
+/// by something else than the user.
+fn finished_line(stopped: StopReason, copied: bool) -> Option<&'static str> {
     match stopped {
-        StopReason::User | StopReason::TargetClosed => None,
+        StopReason::User => None,
+        StopReason::TargetClosed => Some(TARGET_CLOSED),
         StopReason::DiskFull => Some(DISK_FULL),
         StopReason::WriteFailed => Some(WRITE_FAILED),
         StopReason::DisplayLost => Some(DISPLAY_LOST),
+        StopReason::EncoderFailed | StopReason::HelperCrashed if copied => Some(PROGRESS_COPIED),
         StopReason::EncoderFailed => Some(ENCODER_FAILED),
         StopReason::HelperCrashed => Some(HELPER_CRASHED),
         StopReason::NoMediaFeatures => Some(NO_MEDIA),
+    }
+}
+
+/// What a finished clip's notice warns of, if anything: a stop by something else than the
+/// user, else missing sound (a stop says more). `copied`: auto-save was off, so the clip
+/// was copied, and the words say so rather than "saved".
+fn finished_warning(stopped: StopReason, without_sound: bool, copied: bool) -> Option<ClipWarning> {
+    let stop = finished_line(stopped, copied).map(|line| ClipWarning::new(STOPPED_TITLE, line));
+    let title = if copied {
+        WITHOUT_SOUND_COPIED_TITLE
+    } else {
+        WITHOUT_SOUND_TITLE
+    };
+    let no_sound = without_sound.then(|| ClipWarning::new(title, WITHOUT_SOUND));
+    if stop.is_some() && no_sound.is_some() {
+        info!("record: also without sound; the stop is what the notice says");
+    }
+    stop.or(no_sound)
+}
+
+/// `w` for a clip whose copy to the clipboard failed (auto-save off): a warning that says
+/// the clip was copied says only what went wrong while it recorded; others stay.
+pub(crate) fn not_copied(w: ClipWarning) -> ClipWarning {
+    if w.line == PROGRESS_COPIED {
+        ClipWarning::new(w.title, STOPPED_NOT_COPIED)
+    } else if w.title == WITHOUT_SOUND_COPIED_TITLE {
+        ClipWarning::new(AUDIO_FAILED_TITLE, w.line)
+    } else {
+        w
     }
 }
 
@@ -952,10 +1006,13 @@ fn failed_title(reason: StopReason) -> &'static str {
 }
 
 /// The line of a recording that left no clip.
-fn failed_line(reason: StopReason) -> &'static str {
+/// `copying`: auto-save was off, so the file was going to the temporary folder, not the
+/// save location.
+pub(crate) fn failed_line(reason: StopReason, copying: bool) -> &'static str {
     match reason {
         StopReason::NoMediaFeatures => NO_MEDIA,
         StopReason::DiskFull => DISK_FULL,
+        StopReason::WriteFailed if copying => WRITE_FAILED_TEMPORARY,
         StopReason::WriteFailed => WRITE_FAILED,
         StopReason::DisplayLost => DISPLAY_LOST,
         StopReason::User
@@ -969,7 +1026,7 @@ fn failed_line(reason: StopReason) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Each of the seven messages a recording can end with fits the corner card's room,
+    /// Each message a recording can end with fits the corner card's room,
     /// title on one line and line on the lines it is given, at 100, 125 and 150 %, both as
     /// a message and as a saved clip's warning: none ends with "…". Measured with the
     /// renderer's own text layout (software, nothing shown).
@@ -979,6 +1036,8 @@ mod tests {
         let messages = [
             (STOPPED_TITLE, DISK_FULL),
             (STOPPED_TITLE, WRITE_FAILED),
+            (STOPPED_TITLE, WRITE_FAILED_TEMPORARY),
+            (STOPPED_TITLE, TARGET_CLOSED),
             (STOPPED_TITLE, DISPLAY_LOST),
             (STOPPED_TITLE, ENCODER_FAILED),
             (STOPPED_TITLE, HELPER_CRASHED),
@@ -986,6 +1045,10 @@ mod tests {
             (NO_MEDIA_TITLE, NO_MEDIA),
             (WITHOUT_SOUND_TITLE, WITHOUT_SOUND),
             (COPY_FAILED_TITLE, COPY_FAILED),
+            (STOPPED_TITLE, PROGRESS_COPIED),
+            (STOPPED_TITLE, STOPPED_NOT_COPIED),
+            (WITHOUT_SOUND_COPIED_TITLE, WITHOUT_SOUND),
+            (AUDIO_FAILED_TITLE, WITHOUT_SOUND),
         ];
         let Ok(renderer) = Renderer::new(Backend::Software) else {
             panic!("no software renderer");
@@ -1002,6 +1065,7 @@ mod tests {
                 PreviewNote::ClipMessage(warning),
                 PreviewNote::ClipSaved {
                     warning: Some(warning),
+                    temporary: false,
                 },
             ];
             for scale in [100, 125, 150] {
@@ -1016,6 +1080,44 @@ mod tests {
             }
         }
         assert!(p.finish().is_ok());
+    }
+
+    /// A clip that stopped early or lost its sound says it was saved with auto-save on, and
+    /// copied with it off; should the copy fail too, it claims neither.
+    #[test]
+    fn a_copied_clip_s_warning_never_says_saved() {
+        let line = |w: Option<ClipWarning>| w.map(|w| (w.title, w.line));
+        for stop in [StopReason::EncoderFailed, StopReason::HelperCrashed] {
+            let saved = finished_warning(stop, false, false);
+            assert_eq!(line(saved), Some((STOPPED_TITLE, ENCODER_FAILED)));
+            let copied = finished_warning(stop, false, true);
+            assert_eq!(line(copied), Some((STOPPED_TITLE, PROGRESS_COPIED)));
+            let failed = copied.map(not_copied);
+            assert_eq!(line(failed), Some((STOPPED_TITLE, STOPPED_NOT_COPIED)));
+        }
+        let saved = finished_warning(StopReason::User, true, false);
+        assert_eq!(line(saved), Some((WITHOUT_SOUND_TITLE, WITHOUT_SOUND)));
+        let copied = finished_warning(StopReason::User, true, true);
+        assert_eq!(
+            line(copied),
+            Some((WITHOUT_SOUND_COPIED_TITLE, WITHOUT_SOUND))
+        );
+        assert_eq!(
+            line(copied.map(not_copied)),
+            Some((AUDIO_FAILED_TITLE, WITHOUT_SOUND))
+        );
+        // A stop says more than missing sound; the rest say nothing of saving either way.
+        let both = finished_warning(StopReason::DisplayLost, true, true);
+        assert_eq!(line(both), Some((STOPPED_TITLE, DISPLAY_LOST)));
+        assert_eq!(both.map(not_copied), both);
+        assert_eq!(finished_warning(StopReason::User, false, true), None);
+        for w in [
+            PROGRESS_COPIED,
+            STOPPED_NOT_COPIED,
+            WITHOUT_SOUND_COPIED_TITLE,
+        ] {
+            assert!(!w.contains("saved"), "{w}");
+        }
     }
 
     /// The start's clean-up of the temporary recordings folder removes a file over a day
@@ -1400,7 +1502,7 @@ mod tests {
             shown,
             [Ending::Message {
                 title: STOPPED_TITLE,
-                line: HELPER_CRASHED,
+                line: FAILED,
             }]
         );
         assert_eq!(a.starts(), 2);
@@ -1410,8 +1512,17 @@ mod tests {
 
     #[test]
     fn the_saved_clip_s_message_follows_why_it_stopped() {
-        assert_eq!(finished_line(StopReason::User), None);
-        assert_eq!(finished_line(StopReason::DiskFull), Some(DISK_FULL));
-        assert_eq!(failed_line(StopReason::EncoderFailed), FAILED);
+        assert_eq!(finished_line(StopReason::User, false), None);
+        assert_eq!(finished_line(StopReason::DiskFull, false), Some(DISK_FULL));
+        assert_eq!(failed_line(StopReason::EncoderFailed, false), FAILED);
+        assert_eq!(
+            finished_line(StopReason::TargetClosed, false),
+            Some(TARGET_CLOSED)
+        );
+        assert_eq!(failed_line(StopReason::WriteFailed, false), WRITE_FAILED);
+        assert_eq!(
+            failed_line(StopReason::WriteFailed, true),
+            WRITE_FAILED_TEMPORARY
+        );
     }
 }

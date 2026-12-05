@@ -219,7 +219,11 @@ fn main() -> ExitCode {
     // Tried again in the background while it cannot listen.
     let server = keep_ipc(Arc::new(app.handle()));
     guard.on_args(app.command_sender());
-    app.on_command(command);
+    // A plain start has done its work: the first-run page, if due, opened with Core. Only
+    // a later launch's plain start opens it again.
+    if command != Command::Start {
+        app.on_command(command);
+    }
     if let Command::Screenclip(_) = command {
         print_switch();
     }

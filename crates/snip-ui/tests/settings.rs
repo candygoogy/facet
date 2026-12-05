@@ -19,8 +19,8 @@ use snip_settings::{AfterStop, ModeName, Notification, Settings};
 use snip_ui::Page;
 use snip_ui::client::{CoreClient, CoreLink, SettingsStore};
 use snip_ui::settings::{
-    KeySource, Listening, SettingsWindow, always_selector, failed_selector, nav_selector,
-    page_selector, setting_selector,
+    FINISH_SETUP_SELECTOR, KeySource, Listening, SETUP_SELECTOR, SettingsWindow, always_selector,
+    failed_selector, nav_selector, page_selector, setting_selector,
 };
 use snip_ui::widgets::shortcut_recorder::RecorderEvent;
 
@@ -52,6 +52,10 @@ impl FakeCore {
     }
 
     fn with_status(always: Always, failed_shortcuts: Vec<String>) -> FakeCore {
+        FakeCore::with_state(always, failed_shortcuts, true)
+    }
+
+    fn with_state(always: Always, failed_shortcuts: Vec<String>, first_run_done: bool) -> FakeCore {
         let pipe = random_name();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
@@ -63,6 +67,7 @@ impl FakeCore {
                 version: "test".into(),
                 always: always.clone(),
                 failed_shortcuts: failed_shortcuts.clone(),
+                first_run_done,
             },
             other => {
                 log.lock().unwrap().push(other);
@@ -409,11 +414,12 @@ fn the_preview_rows_fold_when_both_preview_switches_are_off(cx: &mut TestAppCont
         Some("[screenshots]\npreview = false\npreview_errors = true\nnotification = \"card\"\n"),
     );
     let cx = open_tall(cx, &core, &path, Page::General);
-    let shared = [
-        "screenshots.notification",
-        "screenshots.notification_priority",
-        "screenshots.preview_seconds",
-    ];
+    // Do Not Disturb holds back Windows notifications only: no row for it with the card.
+    assert!(
+        cx.debug_bounds(leak(setting_selector("screenshots.notification_priority")))
+            .is_none()
+    );
+    let shared = ["screenshots.notification", "screenshots.preview_seconds"];
     let rows: Vec<&str> = ["screenshots.preview", "screenshots.preview_errors"]
         .into_iter()
         .chain(shared)
@@ -557,6 +563,33 @@ always_win_shift_s = true
         cx.debug_bounds(leak(setting_selector("shortcuts.default_apps")))
             .is_some()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Before first run is done the switch, on, waits for the setup: no step in Windows is
+/// asked for (not even one Core still reports), and the setup bar shows above the page.
+#[gpui::test]
+fn before_setup_the_always_switch_waits_for_it(cx: &mut TestAppContext) {
+    let stale = Always::NeedsUserStep {
+        step: snip_win::screenclip::CHOOSE_SNIPPING_TOOL.into(),
+    };
+    let core = FakeCore::with_state(stale, vec![], false);
+    let (dir, path) = scratch(
+        "always-before-setup",
+        Some("[shortcuts]\nalways_win_shift_s = true\n"),
+    );
+    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+
+    assert!(
+        cx.debug_bounds(leak(always_selector("after-setup")))
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.default_apps")))
+            .is_none()
+    );
+    assert!(cx.debug_bounds(SETUP_SELECTOR).is_some());
+    assert!(cx.debug_bounds(FINISH_SETUP_SELECTOR).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

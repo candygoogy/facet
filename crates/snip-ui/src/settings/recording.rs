@@ -28,6 +28,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let r = &m.settings().recording;
     let off = !r.enabled;
+    let record_key = super::spaced(&m.settings().shortcuts.record.to_string());
     // `fps` is checked to be 30 or 60 when the file is read; this only keeps the list honest.
     let odd_rate = (!FRAME_RATES.iter().any(|(v, _)| *v == r.fps))
         .then(|| SharedString::from(format!("{} frames/second", r.fps)));
@@ -64,11 +65,14 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         "Automatically save screen recordings",
         |s| s.recording.auto_save,
         |s, v| s.recording.auto_save = v,
-        false,
+        off,
         cx,
     )
     .icon(glyph::SAVE)
-    .description("To the folder above. Off copies each one to the clipboard and keeps it a day");
+    .description(
+        "To the folder above, not copied. Off copies each one to the clipboard and keeps it a \
+         day",
+    );
 
     let enabled = switch_card(
         model,
@@ -80,7 +84,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     )
     .icon(glyph::VIDEO)
-    .description("Off hides recording everywhere and leaves Win + Shift + R to Windows");
+    .description(format!(
+        "Off hides recording everywhere and leaves {record_key} to Windows"
+    ));
 
     // `RecordingWithSystemAudioByDefault`, `RecordingWithMicrophoneByDefault`.
     let system_sound = switch_card(

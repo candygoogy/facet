@@ -1685,7 +1685,7 @@ fn hover_card(pid: u32) -> Result<isize, String> {
     Ok(h)
 }
 
-/// Clicks "Mark-up and share" (`on_button`) or the picture (a click outside its
+/// Clicks "Mark up" (`on_button`) or the picture (a click outside its
 /// buttons opens the editor too) of card `h` ([`hover_card`]), once its entrance has ended:
 /// it rises into place, logging [`CARD_AT_REST`] (`cards_before` such lines were there
 /// before the capture). Returns when the click was released.
@@ -1708,7 +1708,7 @@ fn click_card(
             .buttons
             .iter()
             .find(|b| b.action == snip_render::PreviewAction::Open)
-            .ok_or("no Mark-up and share on the card")?;
+            .ok_or("no Mark up on the card")?;
         centre_of(b.rect)
     } else {
         centre_of(layout.media)
@@ -1871,7 +1871,7 @@ fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
 
 /// Auto-save on or off, Quick markup off: a 400 x 300 rectangle, then the corner card.
 /// With auto-save on, the file is there right after the release and is the plain pattern;
-/// "Mark-up and share" opens an editor titled after it (within 100 ms, provisional); a
+/// "Mark up" opens an editor titled after it (within 100 ms, provisional); a
 /// line drawn there and More -> Save write it into the same file, with no second file.
 /// With auto-save off: no file, and a click on the card's picture opens "Untitled - Facet".
 fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), String> {
@@ -1952,7 +1952,7 @@ fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), Stri
     closed
 }
 
-/// Plain PrtScn with `print_screen_full_screen` on (auto-save off): the whole screen at once, then "Mark-up and share" opens
+/// Plain PrtScn with `print_screen_full_screen` on (auto-save off): the whole screen at once, then "Mark up" opens
 /// an untitled editor on it, whose Ctrl+C gives the whole screen's pattern back.
 fn run_print_screen_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     ctx.write_settings_with("rectangle", true, false, true)?;

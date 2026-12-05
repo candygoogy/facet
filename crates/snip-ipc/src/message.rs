@@ -38,6 +38,10 @@ pub enum Request {
     },
     /// Ask for Core's state.
     Status,
+    /// Show one plain notification if Windows has never had one from Facet, so Windows
+    /// lists Facet in its notification settings; answered `Ok` once it is handed to
+    /// Windows, `Refused` when Core can't show notifications.
+    FirstNotification,
     /// From `facet-video.exe`: the recording's state, sent on every change.
     RecordingState {
         /// Where the recording is.
@@ -65,6 +69,9 @@ pub enum Reply {
         always: Always,
         /// Shortcuts that could not be registered.
         failed_shortcuts: Vec<String>,
+        /// The first-run page's "Done" has been pressed: until then Core takes no key and
+        /// changes no Windows setting.
+        first_run_done: bool,
     },
     /// Not done, and why.
     Refused {

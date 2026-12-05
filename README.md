@@ -6,7 +6,7 @@ A free, open-source replacement for Windows 11's Snipping Tool, written in Rust.
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart with Quick markup, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.1.0, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
+**Status:** version 0.1.1, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
 
 ## Why Facet
 
@@ -36,7 +36,7 @@ Facet needs Windows 11 22H2 or later on an x64 PC.
 2. Run it. It installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and asks for no administrator rights.
 3. The installer is not code-signed, so Windows SmartScreen shows "Windows protected your PC". Click **More info**, then **Run anyway**. To be sure the file is the one that was published, [verify your download](#verify-your-download) first.
 
-Facet starts when Setup finishes and shows a Welcome page, where you choose which keys it takes over and whether it starts at sign-in. Until you click Done there, it takes no key and changes no Windows setting. Later, open Facet from the Start menu for its Home window (start a capture, with a delay if you like) and its Settings.
+Facet starts when Setup finishes and shows a Welcome page, where you choose which keys it takes over and whether it starts at sign-in. Until you click Done or close the page, which applies the choices on it the same way, it takes no key and changes no Windows setting. If setup is ever cut short, Home and Settings say so and offer to finish it. Later, open Facet from the Start menu for its Home window (start a capture, with a delay if you like) and its Settings.
 
 To remove it, use Windows' Installed apps. The uninstaller puts back every Windows setting Facet changed and asks whether to delete your Facet settings too.
 
@@ -52,7 +52,7 @@ To remove it, use Windows' Installed apps. The uninstaller puts back every Windo
 
 On the capture screen, Enter or Ctrl+C copies the selection, Ctrl+S saves it under a name you choose, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
 
-Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" hands every key back to Windows until you resume.
+Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" turns Facet's keys off until you resume or Facet restarts.
 
 Keys pressed over a window that runs as administrator never reach Facet, which does not run as administrator itself. To have Win+Shift+S open Facet there too, switch on "Always use this tool for Win+Shift+S" on the same page and pick Facet in Windows' Default apps.
 
@@ -125,7 +125,7 @@ After Stop, the recording opens in a clip window. There you can play it, trim it
 
 ### Windows integration
 
-Home, Settings and the editor use Windows 11's Mica backdrop. Everything follows dark and light mode and your accent colour as they change, and respects Windows' "Animation effects" setting. Captures are sharp on monitors with different scaling, and captures of HDR screens are converted to standard (SDR) colours. The capture screen's bars work from the keyboard and are announced by Narrator. A tray icon is available and off by default.
+Home, Settings and the editor use Windows 11's Mica backdrop. Everything follows dark and light mode and your accent colour as they change, and respects Windows' "Animation effects" setting. Captures are sharp on monitors with different scaling, and captures of HDR screens are converted to standard (SDR) colours. The capture screen's bars work from the keyboard and are announced by Narrator. A tray icon is available and off by default; Quit Facet is in its menu and in Home's "…" menu.
 
 <p align="center">
   <img src="docs/images/settings.gif" width="720" alt="Facet's Home window with the capture modes and a delay menu; its More menu opens Settings, which slides in on the General page, and the back arrow returns to Home.">
@@ -145,10 +145,11 @@ What Facet keeps on your PC:
 | `%LOCALAPPDATA%\Facet\journal.toml` | The old value of each Windows setting Facet changed, so it can be put back |
 | `%LOCALAPPDATA%\Facet\logs` | Daily log files, seven kept, and a crash log. They can contain file paths. Window titles, recognised text and clipboard contents are not logged |
 | `%LOCALAPPDATA%\Facet\notifications` | The picture a Windows notification shows, deleted when Facet exits |
+| `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Recordings made with automatic save off, which the clipboard holds as files. Each is deleted after a day |
 | `%LOCALAPPDATA%\Facet\gif` | The last three GIFs you copied from a clip window, because the clipboard holds them as files |
 | Your Screenshots folder, and `Videos\Screen Recordings` | Screenshots (if auto-save is on) and recordings. Both folders can be changed in Settings |
 
-Facet keeps no history of your captures. The Windows settings it can change are all per-user: the switch that gives PrtScn to Snipping Tool, a start-up entry, the handler for its own notifications and, only if you ask for it, the handler for Windows' `ms-screenclip:` links (the "Always use this tool" switch above).
+Facet keeps no history of your captures. The Windows settings it can change are all per-user: the switch that gives PrtScn to Snipping Tool, a start-up entry, the handler for its own notifications and, while the "Always use this tool" switch above is on (the Welcome page offers it), the handler for Windows' `ms-screenclip:` links.
 
 ## Verify your download
 
