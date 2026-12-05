@@ -17,7 +17,7 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | `cargo xtask demo [--only <take,...>] [--out <folder>]` | Films the README's GIFs and stills over a demo backdrop of its own (about ten minutes; any real input stops it). `--help` lists the takes |
 | `installer\build.ps1` | Builds the setup program into `target\installer` (needs Inno Setup 6) |
 
-Every pull request runs the same checks on GitHub Actions (`.github/workflows/ci.yml`), each as its own job, and builds the installer. GitHub's runners have no GPU, so the few tests that need a video engine or real-hardware timing are left out there (`.config/nextest.toml`); `cargo xtask check` on your PC runs them. Dependencies are checked against the RustSec advisory database weekly (`deny.toml`), and Dependabot proposes grouped updates on Mondays.
+Every pull request runs the same checks on GitHub Actions (`.github/workflows/ci.yml`), each as its own job, and builds the installer. GitHub's runners have no GPU, so the few tests that need a video engine or real-hardware timing are left out there (`.config/nextest.toml`); `cargo xtask check` on your PC runs them. Dependencies are checked against the RustSec advisory database weekly (`deny.toml`).
 
 `e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. The desktop tests are marked `#[ignore = "desktop: ..."]`:
 
