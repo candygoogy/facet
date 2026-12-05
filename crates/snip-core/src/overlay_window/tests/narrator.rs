@@ -87,3 +87,18 @@ fn a_ui_automation_client_finds_the_close_button_on_the_overlay() {
             .any(|(name, _)| name == crate::uia::OVERLAY_TOOLBAR)
     );
 }
+
+/// The messages every mouse movement brings that change nothing UI Automation sees (raw
+/// input, the pointer's shape) do not rebuild the provider's model; the ones that may do.
+#[test]
+fn raw_input_and_the_pointer_shape_do_not_sync_ui_automation() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER,
+    };
+    for msg in [WM_INPUT, WM_SETCURSOR, WM_GETOBJECT] {
+        assert!(!uia_may_change(msg), "{msg:#x}");
+    }
+    for msg in [WM_MOUSEMOVE, WM_LBUTTONUP, WM_KEYDOWN, WM_TIMER] {
+        assert!(uia_may_change(msg), "{msg:#x}");
+    }
+}

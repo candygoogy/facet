@@ -90,6 +90,7 @@ use crate::command::{Command, Switch, UiWindow, link_is_echo, mode_from_name, pa
 use crate::editor_window::{Editor, EditorOptions, EditorRequest};
 use crate::frame_pacing::log_entrance_frames;
 use crate::frame_trace;
+use crate::idle_trim::{self, IdleTrim};
 use crate::notify::{
     Click, ClipNotice, Kept, KeptCaptures, Notice, Notifier, NotifierFactory, no_notifier,
     parse_launch, windows_notifier,
@@ -233,6 +234,9 @@ const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 /// The hidden window's timer that ends the wait for Windows' Alt+PrtScn copy
 /// ([`WINDOW_COPY_WAIT`] after the key) and removes the clipboard listener.
 const WINDOW_COPY_TIMER: usize = 0x5351;
+/// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
+/// after the last drawing).
+const IDLE_TRIM_TIMER: usize = 0x5352;
 
 /// How the screen is frozen: `snip_capture::freeze_quick` in the product, with the Desktop
 /// Duplication sessions made ahead when there are any (a freeze that does not use them
@@ -1658,6 +1662,8 @@ pub struct App {
     routing: RoutingState,
     /// Desktop Duplication sessions made while the screenshot key's modifiers are held.
     warm: Warm<WarmDuplication>,
+    /// When the renderer gives back the memory it keeps between drawings.
+    idle_trim: IdleTrim,
     /// The open editor windows, each on its own picture ("Mark up").
     editors: Vec<Editor>,
     /// Core asking the editors with unsaved edits, one after the other, before it quits or
@@ -1862,6 +1868,7 @@ impl App {
             last_hook_trigger: None,
             routing: RoutingState::default(),
             warm: Warm::default(),
+            idle_trim: IdleTrim::default(),
             editors: Vec::new(),
             unsaved_round: None,
             device_generation: renderer.as_ref().map_or(0, |r| r.generation()),
@@ -1895,6 +1902,7 @@ impl App {
         if app.overlay.is_some() {
             app.warm_overlay("start");
         }
+        app.schedule_idle_trim();
         SYSTEM.set(Some(Rc::clone(&app.system)));
         MAILBOX.set(Some(app.mailbox.clone()));
         // Lock, unlock and disconnect notices for the hidden window (WM_WTSSESSION_CHANGE);
@@ -2742,6 +2750,8 @@ impl App {
             self.on_tool_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == WINDOW_COPY_TIMER {
             self.end_window_copy_wait();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == IDLE_TRIM_TIMER {
+            self.on_idle_trim_timer();
         } else if !wake {
             // SAFETY: `msg` came from GetMessageW or PeekMessageW on this thread.
             unsafe {
@@ -2781,6 +2791,67 @@ impl App {
         self.follow_device();
         self.renew_retired_overlay();
         self.schedule_tool_write();
+        self.schedule_idle_trim();
+    }
+
+    /// Whether a window that draws with the renderer is open, or a capture or recording is
+    /// under way ([`IdleTrim::on_turn`]).
+    fn renderer_in_use(&self) -> bool {
+        // The overlay covers its lens; `reading` and the stage cover a picture read back from
+        // the renderer's device and its copy, before the toast and the card show.
+        self.delay_pending
+            || self.reading.is_some()
+            || self.stage.holds_windows()
+            || self
+                .overlay
+                .as_ref()
+                .is_some_and(|o| o.is_open() || o.is_fading())
+            || !self.editors.is_empty()
+            || self.preview.as_ref().is_some_and(Preview::is_open)
+            || self.toast.as_ref().is_some_and(Toast::is_open)
+            || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
+            || self.recorder.active()
+    }
+
+    /// Sets or kills [`IDLE_TRIM_TIMER`] as [`IdleTrim::on_turn`] says. Only a few fields
+    /// are read here, after every message.
+    fn schedule_idle_trim(&mut self) {
+        if self.renderer.is_none() || !idle_trim::enabled() {
+            return;
+        }
+        let in_use = self.renderer_in_use();
+        match self.idle_trim.on_turn(in_use) {
+            // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
+            // it. If it fails, the memory is only kept until the next idle turn's timer.
+            idle_trim::Timer::Set => unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    IDLE_TRIM_TIMER,
+                    idle_trim::DELAY.as_millis() as u32,
+                    None,
+                );
+            },
+            // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+            idle_trim::Timer::Kill => unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER);
+            },
+            idle_trim::Timer::Keep => {}
+        }
+    }
+
+    /// [`IDLE_TRIM_TIMER`] ran out: the renderer gives back what it keeps between drawings
+    /// if nothing has drawn since ([`idle_trim`]).
+    fn on_idle_trim_timer(&mut self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER) };
+        if !self.idle_trim.on_timer(self.renderer_in_use()) {
+            return;
+        }
+        if let Some(renderer) = self.renderer.as_ref() {
+            let started = Instant::now();
+            renderer.trim_idle(0, true);
+            info!(ms = ms_since(started), "renderer: idle memory given back");
+        }
     }
 
     /// The overlay's windows were retired as they hid ([`Overlay::retired`]: left out of

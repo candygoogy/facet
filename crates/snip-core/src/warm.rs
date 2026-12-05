@@ -26,7 +26,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// On unless the variable says off.
-fn switch_on(value: Option<&str>) -> bool {
+pub(crate) fn switch_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
         let v = v.trim();
         v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")

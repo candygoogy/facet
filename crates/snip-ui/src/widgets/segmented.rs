@@ -4,7 +4,8 @@
 //! move the choice, as in WinUI.
 //!
 //! A new choice opens to show its name while the last one closes to its icon, and the
-//! thumb slides between them over the motion table's 250 ms on decelerate, as the capture bar's
+//! thumb slides between them over the motion table's 250 ms (on the open curve: under way at
+//! once, a soft landing; a name shows only once its segment is mostly open), as the capture bar's
 //! Photo/Video pill. Every width is known before layout (the names are measured),
 //! so the fill never waits a frame for the layout to report where a segment went.
 
@@ -21,7 +22,7 @@ use gpui_base::transition;
 
 use crate::theme::{FONT_TEXT, palette, text_width};
 use crate::widgets::controls::{focus_ring, shows_focus};
-use crate::widgets::motion::{glide, hover_fade, set_hover};
+use crate::widgets::motion::{hover_fade, set_hover, settle};
 use crate::widgets::tooltip::{tip, tip_delay};
 
 /// What choosing a segment does, with its index.
@@ -132,7 +133,7 @@ impl RenderOnce for Segmented {
         for (ix, s) in self.segments.iter().enumerate() {
             let full = CLOSED + ICON_GAP + label_width(s.label, window);
             let end = if ix == selected { full } else { CLOSED };
-            let w: f32 = transition(key(&id, format!("w{ix}")), end, glide(MOVE), window, cx);
+            let w: f32 = transition(key(&id, format!("w{ix}")), end, settle(MOVE), window, cx);
             widths.push(w);
             ends.push(end);
             opens.push(((w - CLOSED) / (full - CLOSED)).clamp(0.0, 1.0));
@@ -144,7 +145,7 @@ impl RenderOnce for Segmented {
         let left: f32 = ends[..selected].iter().map(|w| w + GAP).sum();
         let right = left + ends.get(selected).copied().unwrap_or(CLOSED);
         let mut edge = |what: &str, target: f32| -> f32 {
-            transition(key(&id, what.to_owned()), target, glide(MOVE), window, cx)
+            transition(key(&id, what.to_owned()), target, settle(MOVE), window, cx)
         };
         let fill_l = edge("l", left);
         let fill_r = edge("r", right);
@@ -263,7 +264,7 @@ impl RenderOnce for Segmented {
                             div()
                                 .flex_none()
                                 .when(on, |this| this.font_weight(FontWeight::SEMIBOLD))
-                                .opacity(open)
+                                .opacity(label_opacity(open))
                                 .child(label),
                         )
                     })
@@ -274,13 +275,29 @@ impl RenderOnce for Segmented {
     }
 }
 
+/// How opaque a segment's name is when `open` of it shows (0 closed to its icon, 1 open):
+/// hidden until 60 % shows, then easing in, so a name cut mid-word is never seen.
+fn label_opacity(open: f32) -> f32 {
+    let x = ((open - 0.6) / 0.4).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{
         Context, IntoElement, Render, TestAppContext, VisualTestContext, Window, div, prelude::*,
     };
 
-    use super::{MOVE, Segment, Segmented, THUMB_SELECTOR};
+    use super::{MOVE, Segment, Segmented, THUMB_SELECTOR, label_opacity};
+
+    /// A name is hidden while its segment is cut to less than 60 %, whole when open.
+    #[test]
+    fn a_half_open_segment_shows_no_name() {
+        assert_eq!(label_opacity(0.0), 0.0);
+        assert_eq!(label_opacity(0.6), 0.0);
+        assert!(label_opacity(0.8) > 0.4 && label_opacity(0.8) < 0.6);
+        assert_eq!(label_opacity(1.0), 1.0);
+    }
 
     const SEGMENTS: [&str; 3] = ["seg-a", "seg-b", "seg-c"];
 

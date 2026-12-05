@@ -2,7 +2,7 @@
 //! follows the pointer with one short fade ([`HOVER_FADE`], the same for cards, buttons, the
 //! navigation, menus' buttons and the segmented control), and a control that comes and goes
 //! in a row of controls by unfolding from its middle ([`InlineReveal`], over [`REVEAL`]), or in
-//! a column by unfolding downwards to its measured height ([`Fold`], over [`FOLD`]). What moves
+//! a column by unfolding downwards to its measured height ([`Fold`], over [`FOLD_OPEN`]). What moves
 //! rides the renderer's curves: a [`glide`] on decelerate over the table's durations, which a
 //! new target mid-way continues from where the value got to. Each eases only while its target
 //! changes, so nothing runs at rest, and the first frame of an element adopts its state
@@ -40,9 +40,53 @@ pub const NORMAL: Duration = Duration::from_millis(table::NORMAL_MS);
 /// renderer's 250 ms, as the capture bar's Photo/Video pill.
 pub const REVEAL: Duration = NORMAL;
 
-/// How long a block that folds in or out of a column takes (a dependent row, a hint, a bar):
-/// the table's 167 ms, as command surfaces (the coordinator's ruling on m3).
-pub const FOLD: Duration = FAST;
+/// How long a block takes to unfold into a column (a dependent row, a hint, a bar): Fluent's
+/// "normal", on [`open`]. The page below moves with it, so it eases in gently instead of
+/// jumping and lands without a long creep.
+pub const FOLD_OPEN: Duration = NORMAL;
+/// How long a block takes to fold away, on [`move_curve`]: a little quicker than it opens.
+pub const FOLD_CLOSE: Duration = Duration::from_millis(200);
+
+/// How a folding block moves towards `shown`: [`FOLD_OPEN`] on [`open`] as it unfolds,
+/// [`FOLD_CLOSE`] on [`move_curve`] as it folds away. A turn mid-way continues from where it
+/// got to, on the new direction's curve.
+pub fn fold_glide(shown: bool) -> Transition {
+    if shown {
+        Transition::new(FOLD_OPEN).easing(open())
+    } else {
+        Transition::new(FOLD_CLOSE).easing(move_curve())
+    }
+}
+
+/// How opaque a folding block's content is at `v` of its travel (0 folded, 1 open): nothing
+/// until a quarter of the room is made, all of it from 85 %, so half-clipped lines are not
+/// sharp. The same span going either way.
+pub fn fold_opacity(v: f32) -> f32 {
+    ((v - 0.25) / 0.6).clamp(0.0, 1.0)
+}
+
+/// What opens into the page (a fold, a page coming in): `cubic-bezier(0.2, 0, 0.1, 1)`,
+/// under way within a frame or two (10 % at ~22 ms of 250) and a soft landing, where
+/// [`decelerate`] jumps a third of the way in its first frame and creeps at the end.
+pub fn open() -> Easing {
+    Easing::CubicBezier {
+        x1: 0.2,
+        y1: 0.0,
+        x2: 0.1,
+        y2: 1.0,
+    }
+}
+
+/// What moves or leaves while the page moves with it (a fold closing, a page going):
+/// `cubic-bezier(0.33, 0, 0.67, 1)`, an even ease in and out.
+pub fn move_curve() -> Easing {
+    Easing::CubicBezier {
+        x1: 0.33,
+        y1: 0.0,
+        x2: 0.67,
+        y2: 1.0,
+    }
+}
 
 /// How a value moves to a new target over `span`, as the renderer moves things: on
 /// [`decelerate`], so it is well under way in the first frames and lands exactly at the end.
@@ -77,6 +121,22 @@ pub fn list_reveal() -> Easing {
 /// [`decelerate`] as a plain function, for GPUI's own `Animation`.
 pub fn decelerate_at(t: f32) -> f32 {
     decelerate().sample(t)
+}
+
+/// A value that settles to a new place in the page over `span` on [`open`] (a thumb, a
+/// segment's width): under way at once, with a soft landing.
+pub fn settle(span: Duration) -> Transition {
+    Transition::new(span).easing(open())
+}
+
+/// [`open`] as a plain function, for GPUI's own `Animation`.
+pub fn open_at(t: f32) -> f32 {
+    open().sample(t)
+}
+
+/// [`move_curve`] as a plain function, for GPUI's own `Animation`.
+pub fn move_at(t: f32) -> f32 {
+    move_curve().sample(t)
 }
 
 /// [`accelerate`] as a plain function, for GPUI's own `Animation`.
@@ -319,7 +379,7 @@ impl RenderOnce for Fold {
         let v: f32 = transition(
             ElementId::from((self.id.clone(), "fold")),
             if self.shown { 1.0_f32 } else { 0.0 },
-            glide(FOLD),
+            fold_glide(self.shown),
             window,
             cx,
         );
@@ -346,8 +406,13 @@ impl RenderOnce for Fold {
             .max_h(px(full * v))
             .mt(px(-self.gap * (1.0 - v)))
             .overflow_hidden()
-            .opacity((v * 1.5).min(1.0))
             .on_children_prepainted(measure_height(height))
-            .child(div().flex_none().w_full().child(child))
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .opacity(fold_opacity(v))
+                    .child(child),
+            )
     }
 }

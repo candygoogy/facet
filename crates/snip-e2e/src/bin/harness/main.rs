@@ -8,6 +8,7 @@
 //!                [--unfocused]
 //! harness bench  --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder> --out <file>
 //!                [--runs 100] [--idle-minutes 60] [--tool snip|snipping-tool] [--unfocused]
+//!                [--gap-seconds N]
 //! harness smooth --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                [--out <file>] [--only <name,...>] [--no-recorder] [--unfocused]
 //! harness rec-test --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
@@ -21,6 +22,10 @@
 //!
 //! `soak` (`soak.rs`) takes over the screen only with `--active`. `demo` (`demo.rs`) films
 //! the README's takes over the demo backdrop (`cargo xtask demo`).
+//!
+//! `bench --gap-seconds N` waits N seconds before each key press, with no input, once
+//! snip's overlay, toast and card are gone: past Core's idle trim (10 s after the last
+//! drawing), each press measures the overlay after the renderer gave its memory back.
 //!
 //! All four take over the screen, the keyboard and the clipboard: run them only when nobody
 //! uses the PC. The pattern covers every monitor before any key is pressed, so only the pattern
@@ -65,7 +70,7 @@ use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
 const USAGE: &str = "usage: harness e2e|bench|smooth|rec-test|soak|demo --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
-                     [--tool snip|snipping-tool] [--only <name,...>] [--no-recorder] \
+                     [--tool snip|snipping-tool] [--gap-seconds N] [--only <name,...>] [--no-recorder] \
                      [--unfocused] [--seconds N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
@@ -110,6 +115,9 @@ struct Args {
     out: Option<PathBuf>,
     runs: u32,
     idle_minutes: u32,
+    /// `bench`: seconds of idle, with no input, before each key press (0: the short pause
+    /// the benchmark always had).
+    gap_seconds: u32,
     snipping_tool: bool,
     /// `smooth`: only the scenarios whose names contain one of these.
     only: Vec<String>,
@@ -125,7 +133,11 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+/// [`parse_args`] on the arguments after the program's name.
+fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let command = it.next().ok_or(USAGE)?;
     let mut args = Args {
         command,
@@ -135,6 +147,7 @@ fn parse_args() -> Result<Args, String> {
         out: None,
         runs: 100,
         idle_minutes: 60,
+        gap_seconds: 0,
         snipping_tool: false,
         only: Vec::new(),
         no_recorder: false,
@@ -196,6 +209,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--idle-minutes" => {
                 args.idle_minutes = value.parse().map_err(|_| "--idle-minutes takes a number")?;
+            }
+            "--gap-seconds" => {
+                args.gap_seconds = value
+                    .parse()
+                    .map_err(|_| "--gap-seconds takes a whole number of seconds")?;
             }
             "--tool" => match value.as_str() {
                 "snip" => args.snipping_tool = false,
@@ -2099,10 +2117,21 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
                 sys::wait_for(Duration::from_secs(3), || {
                     !sys::any_visible(s.pid(), "snip-overlay")
                 });
+                if args.gap_seconds > 0 {
+                    // The idle trim's timer starts once nothing draws: the toast and the
+                    // card closed too.
+                    sys::wait_for(Duration::from_secs(15), || {
+                        ["snip-overlay", "snip.toast", "snip.preview"]
+                            .iter()
+                            .all(|class| !sys::any_visible(s.pid(), class))
+                    });
+                }
                 std::thread::sleep(Duration::from_millis(300));
             }
             None => std::thread::sleep(Duration::from_millis(1500)),
         }
+        // No input and nothing drawn during the gap (`--gap-seconds`).
+        std::thread::sleep(Duration::from_secs(u64::from(args.gap_seconds)));
         sys::empty_clipboard();
         let seq0 = sys::clipboard_sequence();
         sys::move_to(p.left + 100, p.top + 100);
@@ -2170,9 +2199,10 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
     let mut lines = vec![
         header,
         format!(
-            "tool={tool} runs={} monitors={}",
+            "tool={tool} runs={} monitors={} gap_s={}",
             args.runs,
-            ctx.layout.monitors().len()
+            ctx.layout.monitors().len(),
+            args.gap_seconds
         ),
     ];
     let stat = |name: &str, v: &[f64]| match median_p95(v) {
@@ -2272,6 +2302,19 @@ fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_takes_a_gap_in_whole_seconds_and_has_none_by_default() {
+        let parse = |extra: &[&str]| {
+            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
+            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
+        };
+        assert_eq!(parse(&[]).unwrap().gap_seconds, 0);
+        assert_eq!(parse(&["--gap-seconds", "15"]).unwrap().gap_seconds, 15);
+        assert!(parse(&["--gap-seconds", "-1"]).is_err());
+        assert!(parse(&["--gap-seconds", "1.5"]).is_err());
+        assert!(parse(&["--gap-seconds"]).is_err());
+    }
 
     /// Core's bar has the Snip and Record switch, which moves More tools;
     /// the harness's model lacked it and clicked beside it.

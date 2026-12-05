@@ -33,7 +33,6 @@ use gpui::{
 use gpui_base::{Transition, transition};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::v_flex;
-use snip_geometry::design::menu::SLIDE;
 use snip_ipc::{Always, Reply, Request};
 use snip_settings::Settings;
 use snip_win::RegistryStore;
@@ -67,10 +66,15 @@ const NAV_WIDTH: f32 = 220.0;
 const SELECT_WIDTH: f32 = 200.0;
 /// Maximum content width of a settings page so switches stay near their labels on wide monitors.
 const PAGE_MAX_W: f32 = 1000.0;
-/// How long a page takes to settle in when another is chosen.
-const PAGE_IN: Duration = crate::widgets::motion::FAST;
+/// How long a page takes to settle in when another is chosen, after [`PAGE_IN_DELAY`].
+const PAGE_IN: Duration = Duration::from_millis(200);
+/// How long the new page waits before it comes in: the page left is then at ~14 %, so the
+/// two never show their text at once.
+const PAGE_IN_DELAY: Duration = Duration::from_millis(40);
+/// How far a page rises as it comes in, in DIPs.
+const PAGE_RISE: f32 = 10.0;
 /// How long the page left takes to fade out under the new one.
-const PAGE_OUT: Duration = crate::widgets::motion::HOVER_FADE;
+const PAGE_OUT: Duration = Duration::from_millis(90);
 /// How long the page's ambient light cross-fades to the new tile hue.
 const BLOOM_FADE: Duration = crate::widgets::motion::NORMAL;
 /// The page's padding left and right, and the cards' room for their focus rings.
@@ -135,7 +139,8 @@ fn page_title(page: Page) -> &'static str {
 }
 
 /// `part` of a page (its title, its body) settling in after the `switched`th page change:
-/// 8 DIPs up into place as it fades in (167 ms, decelerate), over the page left fading out.
+/// once the page left is nearly gone ([`PAGE_IN_DELAY`]), [`PAGE_RISE`] up into place on
+/// [`open`](crate::widgets::motion::open) over [`PAGE_IN`], opaque within its first 60 %.
 /// The first page is simply there, as is a page Settings was entered at (changes up to the
 /// `quiet`th): the drill in brings that one in.
 fn page_in(part: Div, key: &'static str, switched: usize, quiet: usize) -> AnyElement {
@@ -144,13 +149,24 @@ fn page_in(part: Div, key: &'static str, switched: usize, quiet: usize) -> AnyEl
     }
     part.with_animation(
         (key, switched),
-        Animation::new(PAGE_IN).with_easing(crate::widgets::motion::decelerate_at),
-        |this, t| this.opacity(t).top(px(SLIDE * (1.0 - t))),
+        Animation::new(PAGE_IN_DELAY + PAGE_IN).with_easing(page_in_at),
+        |this, t| {
+            this.opacity((t / 0.6).min(1.0))
+                .top(px(PAGE_RISE * (1.0 - t)))
+        },
     )
     .into_any_element()
 }
 
-/// The page left when another was chosen: it fades out over [`PAGE_OUT`] (decelerate) under
+/// How far a page coming in is at `t` of [`PAGE_IN_DELAY`] and [`PAGE_IN`] together: still
+/// for the delay, then on [`open`](crate::widgets::motion::open).
+fn page_in_at(t: f32) -> f32 {
+    let total = (PAGE_IN_DELAY + PAGE_IN).as_secs_f32();
+    let x = ((t * total - PAGE_IN_DELAY.as_secs_f32()) / PAGE_IN.as_secs_f32()).clamp(0.0, 1.0);
+    crate::widgets::motion::open_at(x)
+}
+
+/// The page left when another was chosen: it fades out over [`PAGE_OUT`] (decelerate: most of it at once) under
 /// the new one coming in, so the layer is never empty between them.
 struct LeavingPage {
     /// Its position in [`shown_pages`].
@@ -956,8 +972,8 @@ impl Render for SettingsWindow {
                         .child(div().h(px(1.0)).bg(p.divider.opacity(edge))),
                 )
             });
-        // A new page settles in: its title and body rise 8 DIPs as they fade in, together
-        // (167 ms, decelerate), while the page left fades out under them (83 ms).
+        // A new page settles in: once the page left has nearly faded (90 ms), its title and
+        // body rise 10 DIPs as they fade in, together (40 ms in, 200 ms).
         let quiet = self.quiet_switches;
         let page_area = page_in(page_area, "page-in", switched, quiet);
         let out = self.leaving.as_ref().and_then(|l| {

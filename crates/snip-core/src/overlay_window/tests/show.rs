@@ -69,10 +69,11 @@ fn the_picture_layer_is_a_surface_unless_the_switch_asks_for_the_swap_chain() {
         let surface = picture_layer() == PictureLayer::Surface;
         assert_eq!(w.picture.is_surface(), surface);
         assert!(w.picture_shown && w.marks.presented.is_some());
-        // Painted while hidden; a surface keeps it once the window shows, so no second 4K
-        // painting goes to the graphics card before the marks' first visible frame. A
-        // swap chain shows nothing presented while hidden: painted again.
-        assert_eq!(w.picture_paints, if surface { 1 } else { 2 });
+        // Each layer is painted once: a surface while hidden (it keeps the picture once the
+        // window shows), a swap chain once shown (it shows nothing presented while hidden);
+        // the marks once shown, with no hidden 4K frame of theirs before it.
+        assert_eq!(w.picture_paints, 1);
+        assert_eq!(state.paints, 2, "the picture and the marks, once each");
     }
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);

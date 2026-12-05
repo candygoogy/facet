@@ -20,17 +20,14 @@
 //! activation or focus, a cancelled mode, a display or DPI change, and the capture's end.
 //!
 //! The pure part (the position, the gain, the clamp, when slow mode is on) has no Windows
-//! calls; [`Clip`], [`RawInput`], [`read_raw`] and [`monitor_near`] make them.
+//! calls; [`Clip`], [`RawInput`] and [`read_raw`] make them.
 
 use std::time::Instant;
 
 use snip_geometry::{Point, Rect};
 use snip_settings::MagnifierMode;
 use tracing::info;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
     RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE,
@@ -253,12 +250,18 @@ pub(super) fn clamp_to(v: (f64, f64), m: Rect) -> (f64, f64) {
 /// dropping it releases it.
 #[derive(Debug, Default)]
 pub(super) struct Clip {
-    set: bool,
+    /// The pixel the pointer is pinned to; `None` when Facet set no clip.
+    at: Option<Point>,
 }
 
 impl Clip {
-    /// Pins the pointer to the pixel `p`; false when Windows refused.
+    /// Pins the pointer to the pixel `p`; false when Windows refused. Already pinned there,
+    /// Windows is not asked again: at a quarter of the speed most raw reports leave the
+    /// pixel as it was.
     pub(super) fn pin(&mut self, p: Point) -> bool {
+        if self.at == Some(p) {
+            return true;
+        }
         let r = RECT {
             left: p.x,
             top: p.y,
@@ -268,7 +271,7 @@ impl Clip {
         // SAFETY: `r` is a live local; the call copies it.
         match unsafe { ClipCursor(Some(&r)) } {
             Ok(()) => {
-                self.set = true;
+                self.at = Some(p);
                 true
             }
             Err(e) => {
@@ -281,7 +284,7 @@ impl Clip {
 
     /// Frees the pointer, if Facet pinned it.
     pub(super) fn release(&mut self) {
-        if !std::mem::take(&mut self.set) {
+        if self.at.take().is_none() {
             return;
         }
         // SAFETY: plain call; no rectangle frees the pointer.
@@ -381,26 +384,6 @@ pub(super) fn read_raw(lp: LPARAM) -> Option<RawMove> {
         dx: m.lLastX,
         dy: m.lLastY,
         absolute: m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0,
-    })
-}
-
-/// The bounds of the monitor nearest `p` (physical pixels: Facet is per-monitor aware).
-pub(super) fn monitor_near(p: Point) -> Option<Rect> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain values; `info` is a live MONITORINFO with its size set.
-    let ok = unsafe {
-        let monitor = MonitorFromPoint(POINT { x: p.x, y: p.y }, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info).as_bool()
-    };
-    let r = info.rcMonitor;
-    ok.then_some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
     })
 }
 
@@ -525,7 +508,9 @@ impl State {
                     x: x.round() as i32,
                     y: y.round() as i32,
                 };
-                let monitor = monitor_near(near).unwrap_or(self.layout.nearest(near).bounds);
+                // The overlay's layout is Windows' monitors as they are: a display change
+                // ends slow mode, and the overlay with it.
+                let monitor = self.layout.nearest(near).bounds;
                 self.slow.settle(clamp_to((x, y), monitor));
                 if let Some(p) = self.slow.target()
                     && !self.clip.pin(p)
@@ -713,12 +698,15 @@ mod tests {
     #[test]
     #[ignore = "desktop: pins the real pointer with ClipCursor; run with --ignored when the user is away"]
     fn the_pin_holds_the_pointer_and_its_release_frees_it() {
+        use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetCursorPos};
         let mut p = POINT::default();
         // SAFETY: a live local.
         unsafe { GetCursorPos(&mut p) }.unwrap();
         let at = Point { x: p.x, y: p.y };
         let mut clip = Clip::default();
+        assert!(clip.pin(at));
+        // Pinned there again (Windows not asked): still pinned.
         assert!(clip.pin(at));
         let mut r = RECT::default();
         // SAFETY: a live local.

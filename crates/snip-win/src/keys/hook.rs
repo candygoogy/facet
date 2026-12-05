@@ -46,6 +46,9 @@ pub(crate) struct HookShared {
     pub(crate) installed: AtomicBool,
     /// Self-test key events the callback has seen; the watchdog compares it over time.
     pub(crate) selftests_seen: AtomicU32,
+    /// Every other key event the callback has seen: while they come, the hook is plainly
+    /// alive and the watchdog sends no self-test key.
+    pub(crate) events_seen: AtomicU32,
     /// The last self-test was not seen: Windows has probably removed the hook.
     pub(crate) missed: AtomicBool,
     /// The overlay's keys go to it ([`KeyRouting::set`]).
@@ -370,6 +373,7 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
             state.shared.selftests_seen.fetch_add(1, Ordering::AcqRel);
             return true;
         }
+        state.shared.events_seen.fetch_add(1, Ordering::Relaxed);
         let ev = KeyEvent {
             vk: u16::try_from(k.vkCode).unwrap_or(0),
             down,

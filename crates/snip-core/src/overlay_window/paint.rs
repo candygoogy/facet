@@ -61,6 +61,19 @@ impl State {
         self.paint_windows(Taker::Input, |_| true, |_, _, _| Go::Always)
     }
 
+    /// Paints the windows while they are still hidden, as a show begins: a picture surface
+    /// keeps this capture's picture once its window shows, so it is painted now, and the
+    /// dim's bands are set. Nothing else: a frame a swap chain presents while its window is
+    /// hidden is never shown (flip model), so the marks layer (and a picture swap chain)
+    /// paints its first frame once the windows are visible, with no 4K frame of the marks
+    /// queued on the graphics card before it.
+    pub(super) fn paint_hidden(&mut self) -> Result<(), WinError> {
+        self.pictures_only = true;
+        let painted = self.paint();
+        self.pictures_only = false;
+        painted
+    }
+
     /// Paints the windows `pick` chooses, as things are now, and presents them. A window
     /// painted while something moves (the menu opening, a button's look) stays stale, so it
     /// gets the next frame too.
@@ -110,6 +123,7 @@ impl State {
         let trace_on = frame_trace::on();
         let shown_check = self.shown_check;
         let frame_drawn_now = self.frame_drawn;
+        let pictures_only = self.pictures_only;
         // The misses this drag's frames show feed the late latch's margin.
         let latching = self.latches() && self.latch.timer.is_some();
         let now = Instant::now();
@@ -416,13 +430,15 @@ impl State {
             let key = frame_key(
                 selection, &s.bar, strip, &markup, focus, dim, &motion, exiting, picking,
             );
-            let picture_due = !w.picture_shown;
+            let picture_due = !w.picture_shown && (!pictures_only || w.picture.is_surface());
             // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
             // flyout) and fades out on the compositor with the dim: no frames of ours. Not
             // while the Text extractor's glow holds the windows: its "Text copied" toast
             // comes in at once over its bar, which fades out meanwhile ([`QUICK_LEAVE`]),
             // so they cross-fade instead of stacking.
-            let marks_due = if exiting && !held {
+            let marks_due = if pictures_only {
+                false
+            } else if exiting && !held {
                 w.marks.presented.is_none()
             } else {
                 w.marks.presented.is_none() || w.marks.shown_key != Some(key)

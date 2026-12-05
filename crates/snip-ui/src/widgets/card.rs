@@ -22,8 +22,8 @@ use crate::theme::{Palette, TypeRamp as _, palette};
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::{glyph, glyph::CHEVRON_RIGHT};
 use crate::widgets::motion::{
-    FAST, FOLD, MeasuredHeight, decelerate, decelerate_at, faded, folded_height, glide, hover_fade,
-    measure_height, mix, set_hover,
+    FAST, MeasuredHeight, decelerate, decelerate_at, faded, fold_glide, fold_opacity,
+    folded_height, hover_fade, measure_height, mix, set_hover,
 };
 use crate::widgets::scene::glow;
 
@@ -381,7 +381,7 @@ impl RenderOnce for CardGroup {
             let v: f32 = transition(
                 ElementId::from((card.id.clone(), "row-fold")),
                 if shown { 1.0_f32 } else { 0.0 },
-                glide(FOLD),
+                fold_glide(shown),
                 window,
                 cx,
             );
@@ -400,49 +400,81 @@ impl RenderOnce for CardGroup {
             })
             .collect();
         let foot = foot_row(&folds);
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .children(kept.into_iter().zip(folds).enumerate().map(
-                |(i, ((card, v, height), (_, full)))| {
-                    let card = card.joint(match (i, n) {
-                        (_, 1) => Joint::Alone,
-                        (0, _) => Joint::First,
-                        (i, n) if i + 1 == n => Joint::Last,
-                        _ => Joint::Middle,
-                    });
-                    let card = match foot {
-                        Some((at, f)) if at == i => card.foot(f),
-                        _ => card,
-                    };
-                    let Some(height) = height else {
-                        return card.into_any_element();
-                    };
-                    if v >= 1.0 {
-                        return div()
-                            .flex_none()
-                            .w_full()
-                            .on_children_prepainted(measure_height(height))
-                            .child(card)
-                            .into_any_element();
-                    }
-                    // Moving: clipped from the top, so its lower edge (and the group's rounded
-                    // foot) shows while it slides out from under the row above.
-                    div()
-                        .flex()
-                        .flex_col()
-                        .justify_end()
-                        .w_full()
-                        .max_h(px(full * v))
-                        .overflow_hidden()
-                        .opacity((v * 1.5).min(1.0))
-                        .on_children_prepainted(measure_height(height))
-                        .child(div().flex_none().w_full().child(card))
-                        .into_any_element()
-                },
-            ))
+        let moving: Vec<bool> = kept
+            .iter()
+            .map(|(_, v, h)| h.is_some() && *v < 1.0)
+            .collect();
+        let mut rows: Vec<Option<AnyElement>> = Vec::with_capacity(n);
+        for (i, (card, v, height)) in kept.into_iter().enumerate() {
+            let card = card.joint(match (i, n) {
+                (_, 1) => Joint::Alone,
+                (0, _) => Joint::First,
+                (i, n) if i + 1 == n => Joint::Last,
+                _ => Joint::Middle,
+            });
+            let card = match foot {
+                Some((at, f)) if at == i => card.foot(f),
+                _ => card,
+            };
+            let element = match &height {
+                // Moving: at its full height inside its run's clip, its text fading.
+                Some(h) if moving[i] => div()
+                    .flex_none()
+                    .w_full()
+                    .opacity(fold_opacity(v))
+                    .on_children_prepainted(measure_height(h.clone()))
+                    .child(card)
+                    .into_any_element(),
+                Some(h) => div()
+                    .flex_none()
+                    .w_full()
+                    .on_children_prepainted(measure_height(h.clone()))
+                    .child(card)
+                    .into_any_element(),
+                None => card.into_any_element(),
+            };
+            rows.push(Some(element));
+        }
+        let mut children: Vec<AnyElement> = Vec::with_capacity(n);
+        for run in runs(&moving) {
+            if !moving[run.start] {
+                children.extend(rows[run].iter_mut().filter_map(Option::take));
+                continue;
+            }
+            // Rows that move together are clipped as one block, from the top, so the block
+            // slides out from under the row above as one drawer (each clipped alone, two
+            // rows at once showed two half rows stacked).
+            let room: f32 = run.clone().map(|i| folds[i].1 * folds[i].0).sum();
+            children.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .w_full()
+                    .max_h(px(room))
+                    .overflow_hidden()
+                    .children(rows[run].iter_mut().filter_map(Option::take))
+                    .into_any_element(),
+            );
+        }
+        div().flex().flex_col().w_full().children(children)
     }
+}
+
+/// The runs of rows that move (`true`) or rest (`false`) one after the other, in order: each
+/// run of moving rows is clipped as one block.
+fn runs(moving: &[bool]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 1..=moving.len() {
+        if i == moving.len() || moving[i] != moving[start] {
+            if i > start {
+                out.push(start..i);
+            }
+            start = i;
+        }
+    }
+    out
 }
 
 /// The row that keeps a rounded foot while the rows below it unfold or fold, and how much of
@@ -664,7 +696,17 @@ mod tests {
     };
     use gpui_component::Root;
 
-    use super::{SettingsCard, foot_row};
+    use super::{SettingsCard, foot_row, runs};
+
+    /// Rows that move together make one run, clipped as one block; rows at rest between
+    /// them split the runs.
+    #[test]
+    fn moving_rows_next_to_each_other_fold_as_one_block() {
+        assert_eq!(runs(&[false, true, true]), vec![0..1, 1..3]);
+        assert_eq!(runs(&[true, false, true]), vec![0..1, 1..2, 2..3]);
+        assert_eq!(runs(&[false, false]), vec![0..2]);
+        assert!(runs(&[]).is_empty());
+    }
 
     /// A window holding one card that is a link, counting its clicks.
     struct Host(Rc<Cell<u32>>);

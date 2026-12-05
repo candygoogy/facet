@@ -6,7 +6,7 @@ A free, open-source replacement for Windows 11's Snipping Tool, written in Rust.
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart with Quick markup, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.1.1, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
+**Status:** version 0.1.2, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
 
 ## Why Facet
 

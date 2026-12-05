@@ -379,6 +379,17 @@ const WM_OVERLAY_CLEAN: u32 = WM_APP + 0x43;
 /// ([`State::scan_hidden`]): its result is in.
 const WM_OVERLAY_HIDDEN: u32 = WM_APP + 0x44;
 
+/// Whether handling `msg` may change what UI Automation sees of the overlay (its bars,
+/// the focus, the selection), so the provider's model syncs after it. Not after a
+/// `WM_GETOBJECT` (it syncs as it answers), nor after the messages every mouse movement
+/// brings that change nothing it shows: `WM_INPUT` (the slow pointer's raw reports, which
+/// only move the pointer: the `WM_MOUSEMOVE` that follows syncs) and `WM_SETCURSOR` (the
+/// pointer's shape). Up to thousands a second with a fast mouse, each would rebuild the
+/// model while a client listens.
+fn uia_may_change(msg: u32) -> bool {
+    !matches!(msg, WM_GETOBJECT | WM_INPUT | WM_SETCURSOR)
+}
+
 /// The overlay: hidden windows kept ready, shown over a frozen screen.
 ///
 /// Use it on one thread, the one that runs its message loop. After each dispatched message,
@@ -973,6 +984,9 @@ struct State {
     /// The time spent in presents since [`State::show`] last reset it, for
     /// [`ShowSteps::present_ms`].
     presenting: Duration,
+    /// [`State::paint_hidden`] runs: only the picture layers that keep what is painted while
+    /// hidden are painted (surfaces), and the dim's bands set; no marks.
+    pictures_only: bool,
     /// Of `presenting`, the waits for the graphics card before the marks came, for
     /// [`ShowSteps::unveil_wait_ms`].
     unveil_wait: Duration,
@@ -1171,6 +1185,7 @@ impl Overlay {
             shown_check: window_shown,
             has_shown: false,
             presenting: Duration::ZERO,
+            pictures_only: false,
             unveil_wait: Duration::ZERO,
             frame_drawn,
             show_steps: None,
@@ -2318,9 +2333,11 @@ impl State {
             w.unveil_tries = 0;
             w.unveil_waited = Duration::ZERO;
         }
-        // The first frame is painted before the windows appear, and again once they are
-        // visible (a flip-model swap chain shows nothing presented while hidden).
-        self.paint()?;
+        // Before the windows appear only what a hidden window keeps is painted: the picture
+        // into its surface, and the dim's bands. The marks layer, a flip-model swap chain,
+        // shows nothing presented while its window is hidden (nor does a picture swap chain):
+        // its first frame is painted once the windows are visible.
+        self.paint_hidden()?;
         if let Some(s) = &mut self.session {
             s.pacing = animating.then(FramePacing::default);
         }
@@ -2352,15 +2369,6 @@ impl State {
             }
             if w.monitor.id == monitor.id {
                 focus_window = Some(w.hwnd);
-            }
-            // A flip-model swap chain shows nothing presented while its window was hidden:
-            // the next frame is presented whole. A surface keeps what was painted into it,
-            // this capture's picture, painted above: only the marks layer paints again, with
-            // no 4K picture queued on the graphics card before it.
-            if w.picture.is_surface() {
-                w.forget_marks();
-            } else {
-                w.forget_frames();
             }
         }
         // Now the dim rises: the next frames paint both layers, and the compositor fades the
@@ -3153,7 +3161,7 @@ impl State {
         let result = self.handle_message(hwnd, msg, wp, lp);
         self.update_slow_pointer();
         // Narrator, once a client asked: a release or a key's end says the size held back.
-        if self.uia.served() && msg != WM_GETOBJECT {
+        if self.uia.served() && uia_may_change(msg) {
             self.sync_uia(matches!(msg, WM_LBUTTONUP | WM_KEYUP | WM_SYSKEYUP));
         }
         result

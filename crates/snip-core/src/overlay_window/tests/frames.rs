@@ -9,13 +9,9 @@ fn the_dim_fades_in_and_out_without_frames_of_ours() {
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
         .unwrap();
-    // The picture and the marks before the windows would show, and again once they do;
-    // not the picture when it is a surface, which keeps it.
-    let shown = if picture_layer() == PictureLayer::Surface {
-        3
-    } else {
-        4
-    };
+    // The picture and the marks once each: a picture surface before the windows would
+    // show (it keeps it), the rest once they do.
+    let shown = 2;
     assert_eq!(paints(&overlay), shown);
     assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
     assert!(overlay.state.borrow().windows[0].fade.is_some());

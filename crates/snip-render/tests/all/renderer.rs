@@ -17,6 +17,7 @@ use windows::core::Interface;
 
 const RED: [u8; 4] = [0, 0, 255, 255];
 const WHITE: [u8; 4] = [255, 255, 255, 255];
+const GREY: [u8; 4] = [0x80, 0x80, 0x80, 255];
 
 fn rectf(left: f32, top: f32, right: f32, bottom: f32) -> RectF {
     RectF {
@@ -125,6 +126,40 @@ fn primitives_on(r: &Renderer) -> Bitmap {
 #[test]
 fn primitives_picture() {
     assert_picture("primitives", &primitives());
+}
+
+/// Core trims its idle renderer (`trim_idle`): a target and an image made before
+/// paint the same after it, and so does a new target.
+#[test]
+fn a_trimmed_renderer_paints_the_same() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let before = primitives_on(&r);
+    let mut kept = r.offscreen(Size { w: 96, h: 64 }).unwrap();
+    let mut picture = Bitmap::new(Size { w: 8, h: 8 });
+    for px in picture.bgra.as_chunks_mut::<4>().0 {
+        *px = GREY;
+    }
+    let image = r.image(&picture).unwrap();
+    r.trim_idle(0, true);
+    assert_eq!(primitives_on(&r).bgra, before.bgra);
+    let mut p = kept.begin().unwrap();
+    paint_primitives(&mut p);
+    p.finish().unwrap();
+    assert_eq!(kept.read_back().unwrap().bgra, before.bgra);
+    let mut t = r.offscreen(Size { w: 8, h: 8 }).unwrap();
+    let mut p = t.begin().unwrap();
+    p.bitmap(
+        &image,
+        Rect {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        },
+        rectf(0.0, 0.0, 8.0, 8.0),
+    );
+    p.finish().unwrap();
+    assert_all(&t.read_back().unwrap(), GREY);
 }
 
 /// The video helper's renderer: made on a device made elsewhere, here a fresh

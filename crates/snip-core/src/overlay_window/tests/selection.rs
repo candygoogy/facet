@@ -223,19 +223,14 @@ fn with_animation_effects_off_the_dim_shows_at_once_without_a_fade() {
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
         .unwrap();
-    // Before the windows would show, and once they do: the picture and the marks (not the
-    // picture again when it is a surface, which keeps it), the dim at once with no fade.
-    let shown = if picture_layer() == PictureLayer::Surface {
-        3
-    } else {
-        4
-    };
-    assert_eq!(paints(&overlay), shown);
+    // The picture and the marks once each (a picture surface before the windows would
+    // show, the rest once they do), the dim at once with no fade.
+    assert_eq!(paints(&overlay), 2);
     assert_eq!(stage(&overlay), Some(Stage::Settled));
     assert!(overlay.state.borrow().windows[0].fade.is_none());
     assert!(overlay.frame_waits().is_none());
     // Closing hides at once.
     overlay.state.borrow_mut().finish(OverlayResult::Cancelled);
     assert!(!overlay.is_fading());
-    assert_eq!(paints(&overlay), shown);
+    assert_eq!(paints(&overlay), 2);
 }

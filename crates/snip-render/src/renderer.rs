@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
-    IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
+    IDXGIDevice3, IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
     IDXGISwapChainMedia,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
@@ -423,6 +423,28 @@ impl Renderer {
     /// and images made at another generation are on a device that is gone.
     pub fn generation(&self) -> u64 {
         self.generation.get()
+    }
+
+    /// Lets go of what Direct2D keeps for drawing that has not been used for `unused_ms`
+    /// (`ID2D1Device::ClearResources`) and, when `driver`, of the buffers the graphics
+    /// driver keeps for the device's next work (`IDXGIDevice3::Trim`, after unbinding the
+    /// immediate context's state as it requires). For a renderer with nothing on screen.
+    pub fn trim_idle(&self, unused_ms: u32, driver: bool) {
+        let dev = self.dev();
+        // SAFETY: live devices of this thread; plain calls that only release memory.
+        unsafe {
+            dev.d2d.ClearResources(unused_ms);
+            if !driver {
+                return;
+            }
+            if let Ok(context) = dev.d3d.GetImmediateContext() {
+                context.ClearState();
+                context.Flush();
+            }
+            if let Ok(dxgi) = dev.d3d.cast::<IDXGIDevice3>() {
+                dxgi.Trim();
+            }
+        }
     }
 
     /// How many devices were made on this thread so far (each [`Renderer::new`] and each

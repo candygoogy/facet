@@ -1,7 +1,8 @@
 //! Keeps the keyboard hook alive .
 //!
 //! Every 30 s it injects a tagged self-test key and re-installs the hook when the hook has
-//! not seen it within 2 s. It also re-installs the hook on every unlock, resume from sleep
+//! not seen it within 2 s. Not when the hook has seen other keys since the last time: it
+//! is alive then, and the user's typing gets no injected key in between. It also re-installs the hook on every unlock, resume from sleep
 //! and display change without waiting for a self-test. No self-test runs while the session
 //! is locked, another desktop has the input, or an elevated window has the focus: injected
 //! input cannot reach the hook then. Nor while a modifier key is held, so a self-test never
@@ -56,6 +57,8 @@ struct Dog {
     locked: bool,
     /// A self-test is out: the seen-counter before it was sent.
     pending: Option<u32>,
+    /// The hook's other events counted at the last self-test time ([`HookShared::events_seen`]).
+    events_at_tick: u32,
 }
 
 thread_local! {
@@ -78,6 +81,7 @@ impl Watchdog {
             // and its self-test key would wake the display every 30 s (2026-11-26).
             locked: session_is_locked(),
             pending: None,
+            events_at_tick: 0,
         };
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -251,12 +255,22 @@ fn after_check(seen_before: Option<u32>, seen_now: u32) -> Outcome {
     }
 }
 
+/// Whether the hook needs a self-test key: not when it has seen other key events since the
+/// last self-test time (`before`, the count then; `now`, the count now).
+fn selftest_needed(before: u32, now: u32) -> bool {
+    before == now
+}
+
 fn start_selftest(hwnd: HWND) {
     // No dog (its state busy or gone): no self-test.
-    let Some((pending, locked)) = with_dog(|d| Some((d.pending.is_some(), d.locked))) else {
+    let Some((pending, locked, alive)) = with_dog(|d| {
+        let now = d.shared.events_seen.load(Ordering::Relaxed);
+        let before = std::mem::replace(&mut d.events_at_tick, now);
+        Some((d.pending.is_some(), d.locked, !selftest_needed(before, now)))
+    }) else {
         return;
     };
-    if !may_selftest(pending, locked, &NOW) {
+    if alive || !may_selftest(pending, locked, &NOW) {
         return;
     }
     let before = with_dog(|d| d.shared.selftests_seen.load(Ordering::Acquire));
@@ -408,6 +422,15 @@ mod tests {
         assert!(!locked_from_flags(WTS_SESSIONSTATE_UNLOCK as i32));
         // Unknown (WTS_SESSIONSTATE_UNKNOWN, -1): treated as unlocked, as before.
         assert!(!locked_from_flags(-1));
+    }
+
+    /// Keys seen since the last self-test time prove the hook alive: no key is injected
+    /// while the user types. With none seen, the self-test goes out as before.
+    #[test]
+    fn keys_seen_since_the_last_tick_skip_the_selftest() {
+        assert!(selftest_needed(7, 7));
+        assert!(!selftest_needed(7, 8));
+        assert!(!selftest_needed(u32::MAX, 0), "the count wraps");
     }
 
     const CLEAR: Now = Now {
