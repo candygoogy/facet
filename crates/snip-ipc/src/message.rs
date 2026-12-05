@@ -1,0 +1,94 @@
+//! The request and reply types.
+
+use serde::{Deserialize, Serialize};
+use snip_settings::ModeName;
+
+use crate::video::RecState;
+
+/// What snip-ui (or `facet.exe`) asks Core to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+pub enum Request {
+    /// Start a capture; `delay_seconds` is 0, 3, 5 or 10.
+    Capture {
+        /// The selection mode, or the remembered one.
+        mode: Option<ModeName>,
+        /// Seconds to wait first.
+        delay_seconds: u8,
+    },
+    /// Open the text extractor overlay (Win+Shift+T).
+    TextExtractor,
+    /// Start a recording.
+    Record {
+        /// The selection mode, or the remembered one.
+        mode: Option<ModeName>,
+    },
+    /// Pause the shortcuts.
+    Pause,
+    /// Resume the shortcuts.
+    Resume,
+    /// Quit Core.
+    Quit,
+    /// The settings file changed; read it again.
+    SettingsChanged,
+    /// Switch the "always" setting on or off; answered with `Status`.
+    Screenclip {
+        /// The wanted state.
+        on: bool,
+    },
+    /// Ask for Core's state.
+    Status,
+    /// From `facet-video.exe`: the recording's state, sent on every change.
+    RecordingState {
+        /// Where the recording is.
+        state: RecState,
+    },
+}
+
+/// Core's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+pub enum Reply {
+    /// Done.
+    Ok,
+    /// Core's state.
+    Status {
+        /// Shortcuts are paused.
+        paused: bool,
+        /// A recording is running.
+        recording: bool,
+        /// The keyboard hook is alive.
+        hook_alive: bool,
+        /// Core's version.
+        version: String,
+        /// The "always" switch's state.
+        always: Always,
+        /// Shortcuts that could not be registered.
+        failed_shortcuts: Vec<String>,
+    },
+    /// Not done, and why.
+    Refused {
+        /// The reason, for the user.
+        reason: String,
+    },
+}
+
+/// The state of the "always use snip for Win+Shift+S" switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "state")]
+pub enum Always {
+    /// Not registered.
+    Off,
+    /// Registered and chosen.
+    On,
+    /// Only the user can finish it, in Windows Settings.
+    NeedsUserStep {
+        /// What to do.
+        step: String,
+    },
+    /// A value could not be written or put back.
+    Failed {
+        /// What went wrong.
+        why: String,
+    },
+}

@@ -1,0 +1,2238 @@
+//! The recorder: the frame source, the video writer and sound joined into one recording, with
+//! pause, stop and discard.
+//!
+//! [`Recorder::prepare`] does the slow part while the countdown shows: Media Foundation, the
+//! encoder, the Graphics Capture session (and the HDR shader on an HDR monitor) on a frame
+//! thread, the sound devices on a sound thread. [`Armed::start`] at 0 only starts the clocks.
+//! Both threads stamp with the same pause events, each applying an event when its own
+//! timeline reaches the event's time, so the frames (taken at once) and the sound (read
+//! [`READ_BEHIND`] late) leave out the same span. The sound goes to the frame thread, which
+//! owns the writer (Graphics Capture and the writer stay on the thread that made them).
+//!
+//! The recording stops by itself on a closed window, a lost display, a full disk (checked
+//! once a second against [`MIN_FREE_BYTES`]), a write error or an encoder error: the file is
+//! finished, remuxed and kept, and the callback given to [`Armed::start`] says why.
+
+#![allow(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use snip_geometry::Size;
+use snip_ipc::{RecordJob, StopReason};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::core::HSTRING;
+
+use crate::audio::{
+    self, AudioCapture, AudioSourceState, Endpoints, MicLevel, READ_BEHIND, Silent,
+};
+use crate::device::{GraphicsDevice, MediaError, SourceFrame, dev_err};
+use crate::encoder::{EncoderKind, MfRuntime, VideoWriter};
+use crate::remux::remux_unless;
+use crate::source::{Interrupter, Source, SourceEvent};
+use crate::timeline::{PauseClock, TICKS_PER_SECOND, TOO_SHORT, Ticks, frame_duration};
+
+/// Under this much free space on the clip's disk the recording stops by itself (`DiskFull`).
+pub const MIN_FREE_BYTES: u64 = 500 * 1024 * 1024;
+/// The thumbnail is the first frame fitted inside this size (never enlarged).
+pub const THUMBNAIL_MAX: Size = Size { w: 728, h: 364 };
+/// How often free space is checked; the first check is this long after the start.
+const FREE_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// How often the sound thread reads.
+const SOUND_STEP: Duration = Duration::from_millis(20);
+/// At Stop, the longest the sound thread waits past the stop time for the last packets (a
+/// capture thread empties WASAPI every 10 ms) before its final read; it reads as soon as
+/// every source's sound reaches the stop time ([`AudioCapture::caught_up`]).
+const STOP_SETTLE: Ticks = TICKS_PER_SECOND / 10;
+/// At Stop, a source that has given no packet for this long is taken as idle (system sound
+/// gives none while nothing plays): its sound is all in.
+const STOP_QUIET: Ticks = TICKS_PER_SECOND / 20;
+/// How often the sound thread looks whether the last packets are in at Stop.
+const STOP_POLL: Ticks = TICKS_PER_SECOND / 200;
+/// How long the frame thread waits at Stop for the sound thread's last block. Re-opening a
+/// device blocks the sound thread for up to 2 s per source.
+const SOUND_DONE_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait on the source while the encoder is made; the encoder thread ends it sooner.
+const PRIME_WAIT_MS: u32 = 50;
+/// At Start, at most this many frames already waiting are taken before frame 0 is written
+/// (the pool holds two; a minimised window's source repeats its last frame on every call).
+const START_DRAIN: usize = 8;
+
+/// What a finished recording gives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    /// The clip.
+    pub path: PathBuf,
+    /// Time recorded, pauses left out.
+    pub duration: Ticks,
+    /// Frames the encoder took.
+    pub frames_written: u64,
+    /// Frames dropped because the encoder was still busy.
+    pub frames_dropped: u64,
+    /// The encoder used.
+    pub encoder: EncoderKind,
+    /// Sound was asked for but a source was lost ("Your video was saved without sound").
+    pub without_sound: bool,
+    /// The thumbnail PNG (`job.thumbnail_path`), when it could be written.
+    pub thumbnail: Option<PathBuf>,
+    /// How long the remux at Stop took.
+    pub remux_ms: u32,
+    /// Frame 0's capture time minus the start (negative: the newest frame from before the
+    /// start, the screen as it still was then); `None` when no frame came.
+    pub first_frame_at: Option<Ticks>,
+}
+
+/// What the recorder asks of the system, stubbed in tests.
+pub struct RecorderHooks {
+    /// Free bytes for this process on the disk holding the given folder.
+    pub free_bytes: Box<dyn Fn(&Path) -> u64 + Send>,
+    /// The sound devices; `None` for Windows' default ones.
+    pub endpoints: Option<Box<dyn Endpoints>>,
+}
+
+impl Default for RecorderHooks {
+    /// Windows' free space and sound devices.
+    fn default() -> Self {
+        RecorderHooks {
+            free_bytes: Box::new(disk_free_bytes),
+            endpoints: None,
+        }
+    }
+}
+
+/// Free bytes available to this process on the disk holding `folder`; `u64::MAX` when
+/// Windows cannot say (a failed check never stops a recording).
+fn disk_free_bytes(folder: &Path) -> u64 {
+    let mut free = 0u64;
+    // A share's name (`\\server\share\`) must end in a backslash; any folder may.
+    let mut name = folder.as_os_str().to_os_string();
+    if !name.to_string_lossy().ends_with(['\\', '/']) {
+        name.push("\\");
+    }
+    // SAFETY: the name is a valid wide string for the call; the out pointer is valid.
+    match unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(name.as_os_str()),
+            Some(&mut free),
+            None,
+            None,
+        )
+    } {
+        Ok(()) => free,
+        Err(e) => {
+            tracing::warn!("free space of {} unknown: {e}", folder.display());
+            u64::MAX
+        }
+    }
+}
+
+/// Called once, on the frame thread, when the recording stops by itself.
+type OnStop = Box<dyn Fn(StopReason) + Send>;
+
+/// To the frame thread.
+enum ToFrames {
+    Start(Ticks, OnStop),
+    Pause(Ticks),
+    Resume(Ticks),
+    Stop(Ticks),
+    Discard,
+    /// Mixed sound at a media time, from the sound thread.
+    Sound(Vec<f32>, Ticks),
+    /// The sound thread's last block is sent; whether a wanted source was lost.
+    SoundDone(bool),
+}
+
+/// To the sound thread.
+enum ToSound {
+    Start(Ticks),
+    Pause(Ticks),
+    Resume(Ticks),
+    SetSound(bool, bool),
+    Stop(Ticks),
+    Discard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Toggle {
+    Pause,
+    Resume,
+}
+
+/// A [`PauseClock`] fed pause and resume events ahead of time: each is applied when the
+/// timeline being stamped reaches it, so a thread that runs behind real time (sound) leaves
+/// out the same span as one that does not (frames).
+#[derive(Debug, Clone)]
+struct Stamper {
+    start: Ticks,
+    clock: PauseClock,
+    /// Media time at the last pause.
+    held: Ticks,
+    pending: VecDeque<(Ticks, Toggle)>,
+    last_event: Ticks,
+}
+
+impl Stamper {
+    fn new(start: Ticks) -> Stamper {
+        Stamper {
+            start,
+            clock: PauseClock::start(start),
+            held: 0,
+            pending: VecDeque::new(),
+            last_event: start,
+        }
+    }
+
+    /// Queues an event; events keep their order in time.
+    fn push(&mut self, at: Ticks, toggle: Toggle) {
+        let at = at.max(self.last_event);
+        self.last_event = at;
+        self.pending.push_back((at, toggle));
+    }
+
+    fn next_event_at(&self) -> Option<Ticks> {
+        self.pending.front().map(|e| e.0)
+    }
+
+    /// Applies the events up to `t`.
+    fn advance(&mut self, t: Ticks) {
+        while let Some(&(at, toggle)) = self.pending.front()
+            && at <= t
+        {
+            self.pending.pop_front();
+            match toggle {
+                Toggle::Pause => {
+                    if let Some(m) = self.clock.media_time(at) {
+                        self.held = m;
+                    }
+                    self.clock.pause(at);
+                }
+                Toggle::Resume => self.clock.resume(at),
+            }
+        }
+    }
+
+    /// Media time of capture time `t`; `None` before the start or while paused.
+    fn media_time(&mut self, t: Ticks) -> Option<Ticks> {
+        self.advance(t);
+        if t < self.start {
+            return None;
+        }
+        self.clock.media_time(t)
+    }
+
+    /// Time recorded up to `t`.
+    fn elapsed_at(&mut self, t: Ticks) -> Ticks {
+        self.advance(t);
+        self.peek_elapsed(t)
+    }
+
+    /// [`Stamper::elapsed_at`] for a stamper with nothing pending (the owner's).
+    fn peek_elapsed(&self, t: Ticks) -> Ticks {
+        self.clock
+            .media_time(t.max(self.start))
+            .unwrap_or(self.held)
+    }
+}
+
+/// Reads sound from the last read position `pos` up to `until`, cut at each pause and resume
+/// before `until`, and hands each kept block to `send` with its media time.
+fn pump(
+    capture: &mut AudioCapture,
+    st: &mut Stamper,
+    pos: &mut Ticks,
+    until: Ticks,
+    send: &mut dyn FnMut(Vec<f32>, Ticks),
+) {
+    loop {
+        let next = st.next_event_at().filter(|&e| e <= until);
+        let end = next.unwrap_or(until);
+        if end > *pos {
+            let from = *pos;
+            let samples = capture.read(end);
+            *pos = end;
+            if !samples.is_empty()
+                && let Some(m) = st.media_time(from)
+            {
+                send(samples, m);
+            }
+        }
+        match next {
+            Some(e) => st.advance(e),
+            None => break,
+        }
+    }
+}
+
+fn publish(slot: &Mutex<AudioSourceState>, state: AudioSourceState) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = state;
+}
+
+/// The sound thread: opens the sources (blocking up to 2 s each), reads [`READ_BEHIND`]
+/// behind real time and sends the sound, pauses cut out, to the frame thread; at Stop one
+/// final read up to the stop time.
+fn sound_thread(
+    mut capture: AudioCapture,
+    rx: Receiver<ToSound>,
+    out: Sender<ToFrames>,
+    mic: Arc<Mutex<AudioSourceState>>,
+) {
+    let mut st: Option<Stamper> = None;
+    let mut pos: Ticks = 0;
+    let mut stop_at: Option<Ticks> = None;
+    let mut send = |v: Vec<f32>, m: Ticks| {
+        let _ = out.send(ToFrames::Sound(v, m));
+    };
+    loop {
+        let first = match rx.recv_timeout(SOUND_STEP) {
+            Ok(m) => Some(m),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        for m in first.into_iter().chain(rx.try_iter()) {
+            match m {
+                ToSound::Start(at) => {
+                    // Sound from before the start is thrown away.
+                    let _ = capture.read(at);
+                    pos = at;
+                    st = Some(Stamper::new(at));
+                }
+                ToSound::Pause(at) => st.iter_mut().for_each(|s| s.push(at, Toggle::Pause)),
+                ToSound::Resume(at) => st.iter_mut().for_each(|s| s.push(at, Toggle::Resume)),
+                ToSound::SetSound(system, microphone) => capture.set_enabled(system, microphone),
+                ToSound::Stop(at) => stop_at = Some(stop_at.map_or(at, |s: Ticks| s.min(at))),
+                ToSound::Discard => return,
+            }
+        }
+        publish(&mic, capture.microphone_state());
+        let Some(s) = st.as_mut() else {
+            if stop_at.is_some() {
+                let _ = out.send(ToFrames::SoundDone(false));
+                return;
+            }
+            // Armed: keep the captured sound from piling up.
+            let _ = capture.read(audio::now() - READ_BEHIND);
+            continue;
+        };
+        let Some(mut at) = stop_at else {
+            pump(
+                &mut capture,
+                s,
+                &mut pos,
+                audio::now() - READ_BEHIND,
+                &mut send,
+            );
+            continue;
+        };
+        // Wait for the last packets, until every source's sound reaches the stop time; an
+        // earlier stop (the frame thread's) still counts.
+        let waited_from = Instant::now();
+        loop {
+            let wait = at + STOP_SETTLE - audio::now();
+            if wait <= 0 || capture.caught_up(at, STOP_QUIET) {
+                break;
+            }
+            match rx.recv_timeout(ticks_to_duration(wait.min(STOP_POLL))) {
+                Ok(ToSound::Stop(t)) => at = at.min(t),
+                Ok(ToSound::Discard) => return,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(ticks_to_duration(wait.min(STOP_POLL)));
+                }
+            }
+        }
+        tracing::info!(
+            ms = waited_from.elapsed().as_millis() as u64,
+            "recording stop: the last sound is in"
+        );
+        pump(&mut capture, s, &mut pos, at, &mut send);
+        let _ = out.send(ToFrames::SoundDone(capture.lost_sound()));
+        return;
+    }
+}
+
+fn ticks_to_duration(t: Ticks) -> Duration {
+    Duration::from_nanos(u64::try_from(t.max(0)).unwrap_or(0) * 100)
+}
+
+/// What the frame thread sees.
+enum Event<F> {
+    Frame(F),
+    Closed,
+    DisplayLost,
+    Other,
+}
+
+/// Frames for the frame thread: the Graphics Capture source, or a script in tests.
+trait Feed {
+    type Frame;
+    fn next(&mut self, timeout_ms: u32) -> Option<Event<Self::Frame>>;
+    fn capture_time(frame: &Self::Frame) -> Ticks;
+}
+
+impl Feed for Source {
+    type Frame = SourceFrame;
+
+    fn next(&mut self, timeout_ms: u32) -> Option<Event<SourceFrame>> {
+        Source::next(self, timeout_ms).map(|e| match e {
+            SourceEvent::Frame(f) => Event::Frame(f),
+            SourceEvent::TargetClosed => Event::Closed,
+            SourceEvent::DisplayLost => Event::DisplayLost,
+            SourceEvent::TargetMinimised | SourceEvent::TargetRestored => Event::Other,
+        })
+    }
+
+    fn capture_time(frame: &SourceFrame) -> Ticks {
+        frame.capture_time
+    }
+}
+
+/// Where the frame thread writes: the video writer, or a recording stand-in in tests.
+trait Out {
+    type Frame;
+    /// Writes a frame; `false` when the encoder had no room and dropped it.
+    fn frame(&mut self, f: &Self::Frame, media: Ticks) -> Result<bool, MediaError>;
+    fn sound(&mut self, samples: &[f32], media: Ticks) -> Result<(), MediaError>;
+    /// Closes the file.
+    fn finish(&mut self) -> Result<(), MediaError>;
+    /// Called just before [`Out::finish`] for a clip that is kept: work that can run while
+    /// the file is finished starts here.
+    fn finishing(&mut self) {}
+}
+
+/// How the frame thread ended.
+#[derive(Debug)]
+enum Ended {
+    Kept(Done),
+    TooShort,
+    Discarded,
+}
+
+#[derive(Debug)]
+struct Done {
+    duration: Ticks,
+    written: u64,
+    dropped: u64,
+    /// `None` when the sound thread's last block never came.
+    lost_sound: Option<bool>,
+    first_frame_at: Option<Ticks>,
+    reason: StopReason,
+}
+
+/// How the owner wants the clip ended once it is finished (`Ctx::ending`).
+const KEEP: u8 = 0;
+/// The `Recorder` was dropped: finish the file, skip the remux (the fragmented clip plays).
+const FINISH_ONLY: u8 = 1;
+/// Discarded: stop any remux at once and remove the clip and the thumbnail.
+const DISCARD: u8 = 2;
+
+/// What the frame thread runs with.
+struct Ctx {
+    rx: Receiver<ToFrames>,
+    sound: Sender<ToSound>,
+    free_bytes: Box<dyn Fn(&Path) -> u64 + Send>,
+    path: PathBuf,
+    fps: u8,
+    /// [`KEEP`], [`FINISH_ONLY`] or [`DISCARD`], set by the owner.
+    ending: Arc<AtomicU8>,
+    /// The first frame written, for the owner ([`Recorder::first_frame`]).
+    first: Arc<Mutex<Option<SharedTexture>>>,
+}
+
+/// A texture handed from the frame thread to the owner.
+#[derive(Clone)]
+struct SharedTexture(ID3D11Texture2D);
+
+// SAFETY: a Direct3D 11 texture is free-threaded, and the recording's device is
+// multithread-protected (`GraphicsDevice::on`); the frame thread never writes to this one
+// after it is shared.
+unsafe impl Send for SharedTexture {}
+
+/// Why a write failed: the disk is full (Windows said so, or free space is under the
+/// limit), the file is gone (its disk or folder went away), or else the encoder.
+fn classify(e: &MediaError, free_low: bool, file_present: bool) -> StopReason {
+    match e {
+        MediaError::Disk(_) => StopReason::DiskFull,
+        _ if free_low => StopReason::DiskFull,
+        _ if !file_present => StopReason::WriteFailed,
+        _ => StopReason::EncoderFailed,
+    }
+}
+
+/// Takes every message waiting for the frame thread: pauses and resumes for the stamper,
+/// sound for the writer, a stop. `true` when told to discard.
+fn take_messages<O: Out>(
+    rx: &Receiver<ToFrames>,
+    st: &mut Stamper,
+    out: &mut O,
+    stop: &mut Option<(Ticks, StopReason)>,
+    sound_done: &mut Option<bool>,
+    on_error: &dyn Fn(&MediaError) -> Option<(Ticks, StopReason)>,
+) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(ToFrames::Pause(at)) => st.push(at, Toggle::Pause),
+            Ok(ToFrames::Resume(at)) => st.push(at, Toggle::Resume),
+            Ok(ToFrames::Stop(at)) => {
+                stop.get_or_insert((at, StopReason::User));
+            }
+            Ok(ToFrames::Discard) => return true,
+            Ok(ToFrames::Sound(v, m)) => {
+                if let Err(e) = out.sound(&v, m)
+                    && stop.is_none()
+                {
+                    *stop = on_error(&e);
+                }
+            }
+            Ok(ToFrames::SoundDone(lost)) => *sound_done = Some(lost),
+            Ok(ToFrames::Start(..)) => {}
+            Err(TryRecvError::Empty) => return false,
+            // The owner is gone without a word: stop and keep the file.
+            Err(TryRecvError::Disconnected) => {
+                stop.get_or_insert((audio::now(), StopReason::User));
+                return false;
+            }
+        }
+    }
+}
+
+/// What the frame thread saw of the source while the encoder was made.
+struct Primed<F> {
+    /// The newest frame.
+    held: Option<F>,
+    /// The target closed or its display went.
+    gone: Option<StopReason>,
+}
+
+impl<F> Default for Primed<F> {
+    fn default() -> Self {
+        Primed {
+            held: None,
+            gone: None,
+        }
+    }
+}
+
+/// Takes every frame the source sends until `ready` says the encoder is made, keeping the
+/// newest. Graphics Capture's pool has two buffers and captures nothing while both are full,
+/// so a pool left alone during the set-up would lose any change after its first frames, and
+/// frame 0 would show the screen from before it. Each wait on the source is ended at once by
+/// the encoder thread when it is done (an `Interrupter`), so the encoder's end is seen without
+/// waiting for the timer's tick; `PRIME_WAIT_MS` only bounds a wait nobody ends.
+fn prime<F: Feed>(feed: &mut F, ready: impl Fn() -> bool) -> Primed<F::Frame> {
+    let mut p = Primed::default();
+    while !ready() {
+        if p.gone.is_some() {
+            // The source says so again on every call at once: no longer polled.
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        match feed.next(PRIME_WAIT_MS) {
+            Some(Event::Frame(f)) => p.held = Some(f),
+            Some(Event::Closed) => p.gone = Some(StopReason::TargetClosed),
+            Some(Event::DisplayLost) => p.gone = Some(StopReason::DisplayLost),
+            Some(Event::Other) | None => {}
+        }
+    }
+    p
+}
+
+/// The frame thread's work from the countdown to the closed file: holds the newest frame
+/// while armed, writes frames at their media times once started, follows pauses, writes the
+/// sound the sound thread sends, checks free space, stops on Stop or by itself, waits for the
+/// last sound and finishes the file.
+fn run<F: Feed, O: Out<Frame = F::Frame>>(
+    feed: &mut F,
+    out: &mut O,
+    ctx: &Ctx,
+    primed: Primed<F::Frame>,
+) -> Result<Ended, MediaError> {
+    let frame_ticks = frame_duration(ctx.fps);
+    let timeout_ms = u32::try_from(frame_ticks / 10_000).unwrap_or(16).max(1);
+    // Armed: keep the newest frame, the screen as it is at the start.
+    let mut held: Option<F::Frame> = primed.held;
+    let mut sound_done: Option<bool> = None;
+    // The target closed or its display went during the countdown. The source says so again
+    // on every call at once, so it is no longer polled; the recording stops at the start.
+    let mut gone: Option<StopReason> = primed.gone;
+    let wait = Duration::from_millis(u64::from(timeout_ms));
+    let (start, on_stop) = loop {
+        let msg = if gone.is_some() {
+            match ctx.rx.recv_timeout(wait) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Ok(Ended::Discarded),
+            }
+        } else {
+            match ctx.rx.try_recv() {
+                Ok(m) => Some(m),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return Ok(Ended::Discarded),
+            }
+        };
+        match msg {
+            Some(ToFrames::Start(at, cb)) => break (at, cb),
+            Some(ToFrames::SoundDone(lost)) => sound_done = Some(lost),
+            Some(ToFrames::Discard | ToFrames::Stop(_)) => return Ok(Ended::Discarded),
+            Some(_) | None => {}
+        }
+        if gone.is_none() {
+            match feed.next(timeout_ms) {
+                Some(Event::Frame(f)) => held = Some(f),
+                Some(Event::Closed) => gone = Some(StopReason::TargetClosed),
+                Some(Event::DisplayLost) => gone = Some(StopReason::DisplayLost),
+                Some(Event::Other) | None => {}
+            }
+        }
+    };
+
+    // Frame 0, written at once: the newest frame at or after the start among those already
+    // waiting, else the newest from before it (the screen as it is: the pool was kept
+    // drained, so no change since is missing). Frames still waiting from before it are
+    // older and go.
+    if gone.is_none() {
+        for _ in 0..START_DRAIN {
+            match feed.next(0) {
+                Some(Event::Frame(f)) => {
+                    let newer = F::capture_time(&f) >= start;
+                    held = Some(f);
+                    if newer {
+                        break;
+                    }
+                }
+                Some(Event::Closed) => gone = Some(StopReason::TargetClosed),
+                Some(Event::DisplayLost) => gone = Some(StopReason::DisplayLost),
+                Some(Event::Other) => continue,
+                None => break,
+            }
+            if gone.is_some() {
+                break;
+            }
+        }
+    }
+
+    let mut st = Stamper::new(start);
+    let fps = i128::from(ctx.fps);
+    let tps = i128::from(TICKS_PER_SECOND);
+    let mut last_slot: Option<i64> = None;
+    let (mut written, mut dropped) = (0u64, 0u64);
+    let mut first_frame_at: Option<Ticks> = None;
+    // The newest frame written (frame 0 included): written again at Stop, so a still screen
+    // at the end does not cut the video track short.
+    let mut latest: Option<F::Frame> = None;
+    let mut next_free = Instant::now() + FREE_CHECK_EVERY;
+    let folder = ctx.path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let free_low = || (ctx.free_bytes)(&folder) < MIN_FREE_BYTES;
+    let failed = |e: &MediaError| {
+        tracing::warn!("recording write failed: {e}");
+        classify(e, free_low(), ctx.path.exists())
+    };
+    let stop_by_itself = |reason: StopReason| {
+        let at = audio::now();
+        tracing::info!(?reason, "the recording stops by itself");
+        let _ = ctx.sound.send(ToSound::Stop(at));
+        on_stop(reason);
+        Some((at, reason))
+    };
+    let on_error = |e: &MediaError| stop_by_itself(failed(e));
+    let mut stop: Option<(Ticks, StopReason)> = gone.and_then(&stop_by_itself);
+    // Writes one frame at most once per frame slot, as the writer would.
+    let mut write = |out: &mut O, f: &F::Frame, media: Ticks| -> Result<(), MediaError> {
+        let slot = ((i128::from(media.max(0)) * fps + tps / 2) / tps) as i64;
+        if last_slot.is_some_and(|l| slot <= l) {
+            return Ok(());
+        }
+        if out.frame(f, media)? {
+            written += 1;
+            last_slot = Some(slot);
+            first_frame_at.get_or_insert(F::capture_time(f) - start);
+        } else {
+            dropped += 1;
+        }
+        Ok(())
+    };
+
+    // Frame 0 now; with no frame yet at all, the first one to come is frame 0.
+    let mut opened = false;
+    // Where the last frame from before the start that came after frame 0 went in.
+    let mut late_media: Ticks = 0;
+    if let Some(h) = held.take() {
+        opened = true;
+        if let Err(e) = write(out, &h, 0)
+            && stop.is_none()
+        {
+            stop = stop_by_itself(failed(&e));
+        }
+        latest = Some(h);
+    }
+
+    while stop.is_none() {
+        if take_messages(&ctx.rx, &mut st, out, &mut stop, &mut sound_done, &on_error) {
+            return Ok(Ended::Discarded);
+        }
+        if stop.is_some() {
+            break;
+        }
+        if Instant::now() >= next_free {
+            next_free += FREE_CHECK_EVERY;
+            if free_low() {
+                stop = stop_by_itself(StopReason::DiskFull);
+                break;
+            }
+        }
+        let event = feed.next(timeout_ms);
+        // A pause, resume or stop asked while the source waited counts before this frame is
+        // stamped.
+        if take_messages(&ctx.rx, &mut st, out, &mut stop, &mut sound_done, &on_error) {
+            return Ok(Ended::Discarded);
+        }
+        let wrote = match event {
+            Some(Event::Frame(f)) => {
+                let t = F::capture_time(&f);
+                if stop.is_some_and(|(at, _)| t >= at) {
+                    Ok(())
+                } else if !opened {
+                    // No frame had come by the start: this one is frame 0.
+                    opened = true;
+                    let wrote = write(out, &f, 0);
+                    latest = Some(f);
+                    wrote
+                } else if t < start {
+                    // Captured before the start but handed over after frame 0 went in (the
+                    // capture's delivery latency): newer than frame 0, it is the screen at the
+                    // start, so it follows frame 0 at the next frame slot. Older ones go.
+                    if latest.as_ref().is_some_and(|l| F::capture_time(l) < t) {
+                        late_media += frame_ticks;
+                        let wrote = write(out, &f, late_media);
+                        latest = Some(f);
+                        wrote
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    let wrote = match st.media_time(t) {
+                        Some(m) => write(out, &f, m),
+                        None => Ok(()),
+                    };
+                    latest = Some(f);
+                    wrote
+                }
+            }
+            Some(Event::Closed | Event::DisplayLost) if stop.is_some() => Ok(()),
+            Some(Event::Closed) => {
+                stop = stop_by_itself(StopReason::TargetClosed);
+                Ok(())
+            }
+            Some(Event::DisplayLost) => {
+                stop = stop_by_itself(StopReason::DisplayLost);
+                Ok(())
+            }
+            Some(Event::Other) | None => Ok(()),
+        };
+        if let Err(e) = wrote
+            && stop.is_none()
+        {
+            stop = stop_by_itself(failed(&e));
+        }
+    }
+
+    let Some((at, reason)) = stop else {
+        return Ok(Ended::Discarded);
+    };
+    let duration = st.elapsed_at(at);
+    if !st.clock.is_paused()
+        && let Some(f) = latest
+        && let Err(e) = write(out, &f, (duration - frame_ticks).max(0))
+    {
+        tracing::warn!("the last frame was not written: {e}");
+    }
+    let stopping = Instant::now();
+    let deadline = stopping + SOUND_DONE_WAIT;
+    while sound_done.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match ctx.rx.recv_timeout(left) {
+            Ok(ToFrames::Sound(v, m)) => {
+                if let Err(e) = out.sound(&v, m) {
+                    tracing::warn!("the last sound was not written: {e}");
+                }
+            }
+            Ok(ToFrames::SoundDone(lost)) => sound_done = Some(lost),
+            Ok(ToFrames::Discard) => return Ok(Ended::Discarded),
+            Ok(_) => {}
+            Err(_) => {
+                tracing::warn!("the sound thread did not finish in time");
+                break;
+            }
+        }
+    }
+    let sound_ms = stopping.elapsed().as_millis() as u64;
+    if duration >= TOO_SHORT {
+        out.finishing();
+    }
+    let finalizing = Instant::now();
+    let finished = out.finish();
+    tracing::info!(
+        sound_ms,
+        finalize_ms = finalizing.elapsed().as_millis() as u64,
+        "recording stop: the file is finished"
+    );
+    if duration < TOO_SHORT {
+        return Ok(Ended::TooShort);
+    }
+    if let Err(e) = finished {
+        // A fragmented file plays up to its last fragment: keep it if it is there.
+        tracing::warn!("finishing the clip failed: {e}");
+        if !ctx.path.exists() {
+            return Err(e);
+        }
+    }
+    Ok(Ended::Kept(Done {
+        duration,
+        written,
+        dropped,
+        lost_sound: sound_done,
+        first_frame_at,
+        reason,
+    }))
+}
+
+/// The first frame read back from the graphics card: BGRA rows, `stride` bytes apart.
+struct Picture {
+    bgra: Vec<u8>,
+    stride: usize,
+    size: Size,
+}
+
+/// The video writer, keeping a copy of the first frame for the thumbnail.
+struct WriterOut {
+    writer: Option<VideoWriter>,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    /// A copy of the first frame written, shared with the owner as well.
+    first: Option<(ID3D11Texture2D, Size)>,
+    shared: Arc<Mutex<Option<SharedTexture>>>,
+    thumbnail_path: PathBuf,
+    /// The thumbnail being written ([`Out::finishing`]).
+    thumbnail: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl WriterOut {
+    fn new(
+        writer: VideoWriter,
+        g: &GraphicsDevice,
+        shared: Arc<Mutex<Option<SharedTexture>>>,
+        thumbnail_path: PathBuf,
+    ) -> Result<WriterOut, MediaError> {
+        let device = g.device().clone();
+        // SAFETY: a plain getter on a live device.
+        let context = unsafe { device.GetImmediateContext() }
+            .map_err(|e| dev_err("GetImmediateContext", &e))?;
+        Ok(WriterOut {
+            writer: Some(writer),
+            device,
+            context,
+            first: None,
+            shared,
+            thumbnail_path,
+            thumbnail: None,
+        })
+    }
+
+    fn keep_first(&mut self, t: &ID3D11Texture2D) -> Result<(), MediaError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a plain getter on a live texture.
+        unsafe { t.GetDesc(&mut desc) };
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+        let copy = texture_like(&self.device, &desc)?;
+        // SAFETY: both textures are live on this device with the same size and format.
+        unsafe { self.context.CopyResource(&copy, t) };
+        let size = Size {
+            w: desc.Width,
+            h: desc.Height,
+        };
+        *self.shared.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(SharedTexture(copy.clone()));
+        self.first = Some((copy, size));
+        Ok(())
+    }
+
+    /// The first frame's pixels, read back now.
+    fn first_frame(&self) -> Option<Picture> {
+        let (first, size) = self.first.as_ref()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a plain getter on a live texture.
+        unsafe { first.GetDesc(&mut desc) };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let staging = match texture_like(&self.device, &desc) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("the first frame could not be read back: {e}");
+                return None;
+            }
+        };
+        // SAFETY: both textures are live on this device with the same size and format.
+        unsafe { self.context.CopyResource(&staging, first) };
+        let staging = &staging;
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the staging texture is BGRA at `size`; `RowPitch * Height` bytes are
+        // readable while it is mapped, and it is unmapped right after the copy.
+        unsafe {
+            if let Err(e) = self
+                .context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
+            {
+                tracing::warn!("the first frame could not be read back: {e}");
+                return None;
+            }
+            let len = m.RowPitch as usize * size.h as usize;
+            let bgra = std::slice::from_raw_parts(m.pData.cast::<u8>(), len).to_vec();
+            self.context.Unmap(staging, 0);
+            Some(Picture {
+                bgra,
+                stride: m.RowPitch as usize,
+                size: *size,
+            })
+        }
+    }
+}
+
+impl Out for WriterOut {
+    type Frame = SourceFrame;
+
+    fn frame(&mut self, f: &SourceFrame, media: Ticks) -> Result<bool, MediaError> {
+        let w = self.writer.as_mut().ok_or(MediaError::Cancelled)?;
+        let before = w.dropped_busy();
+        w.write_frame(f, media)?;
+        let taken = w.dropped_busy() == before;
+        if taken
+            && self.first.is_none()
+            && let Err(e) = self.keep_first(&f.texture)
+        {
+            tracing::warn!("no thumbnail: {e}");
+        }
+        Ok(taken)
+    }
+
+    fn sound(&mut self, samples: &[f32], media: Ticks) -> Result<(), MediaError> {
+        match self.writer.as_mut() {
+            Some(w) => w.write_audio(samples, media),
+            None => Ok(()),
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), MediaError> {
+        match self.writer.take() {
+            Some(w) => w.finish(),
+            None => Ok(()),
+        }
+    }
+
+    /// The thumbnail is written on a thread of its own while the file is finished.
+    fn finishing(&mut self) {
+        let Some(p) = self.first_frame() else {
+            return;
+        };
+        let path = self.thumbnail_path.clone();
+        self.thumbnail = std::thread::Builder::new()
+            .name("facet-rec-thumbnail".into())
+            .spawn(move || write_thumbnail(&p, &path))
+            .ok();
+    }
+}
+
+/// A new texture made from `desc`.
+fn texture_like(
+    device: &ID3D11Device,
+    desc: &D3D11_TEXTURE2D_DESC,
+) -> Result<ID3D11Texture2D, MediaError> {
+    let mut t = None;
+    // SAFETY: the description is valid and the out pointer lives through the call.
+    unsafe { device.CreateTexture2D(desc, None, Some(&mut t)) }
+        .map_err(|e| dev_err("CreateTexture2D", &e))?;
+    t.ok_or(MediaError::Unsupported("no texture"))
+}
+
+/// The largest size with `src`'s aspect ratio inside `max`; `src` itself when it fits.
+fn fit_inside(src: Size, max: Size) -> Size {
+    if src.w <= max.w && src.h <= max.h {
+        return src;
+    }
+    let (sw, sh) = (u64::from(src.w), u64::from(src.h));
+    let (mw, mh) = (u64::from(max.w), u64::from(max.h));
+    let (w, h) = if mw * sh <= mh * sw {
+        (mw, (sh * mw + sw / 2) / sw)
+    } else {
+        ((sw * mh + sh / 2) / sh, mh)
+    };
+    Size {
+        w: u32::try_from(w.max(1)).unwrap_or(1),
+        h: u32::try_from(h.max(1)).unwrap_or(1),
+    }
+}
+
+/// `p` scaled to `to` (not larger than `p`) as RGB rows: each pixel the average of the
+/// pixels it covers.
+fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
+    let (sw, sh) = (p.size.w as usize, p.size.h as usize);
+    let (dw, dh) = (to.w as usize, to.h as usize);
+    let mut out = Vec::with_capacity(dw * dh * 3);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return out;
+    }
+    let span = |i: usize, n: usize, len: usize| {
+        let a = i * len / n;
+        (a, ((i + 1) * len / n).max(a + 1).min(len))
+    };
+    let mut sums = vec![[0u32; 3]; dw];
+    for y in 0..dh {
+        let (y0, y1) = span(y, dh, sh);
+        sums.iter_mut().for_each(|s| *s = [0; 3]);
+        let mut counts = vec![0u32; dw];
+        for row in y0..y1 {
+            let line = &p.bgra[row * p.stride..];
+            for (x, (s, c)) in sums.iter_mut().zip(counts.iter_mut()).enumerate() {
+                let (x0, x1) = span(x, dw, sw);
+                for px in line[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                    s[0] += u32::from(px[2]);
+                    s[1] += u32::from(px[1]);
+                    s[2] += u32::from(px[0]);
+                }
+                *c += (x1 - x0) as u32;
+            }
+        }
+        for (s, c) in sums.iter().zip(&counts) {
+            let c = (*c).max(1);
+            out.extend(s.iter().map(|v| ((v + c / 2) / c) as u8));
+        }
+    }
+    out
+}
+
+/// Writes `p` fitted inside [`THUMBNAIL_MAX`] as a PNG at `path`.
+fn write_thumbnail(p: &Picture, path: &Path) -> Result<(), String> {
+    let size = fit_inside(p.size, THUMBNAIL_MAX);
+    let rgb = downscale_rgb(p, size);
+    let mut png_bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png_bytes, size.w, size.h);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, png_bytes).map_err(|e| e.to_string())
+}
+
+/// The remux's time limit: 15 s, plus 1 s per 20 MB.
+fn remux_timeout(bytes: u64) -> Duration {
+    Duration::from_secs(15 + bytes / (20 * 1024 * 1024))
+}
+
+/// How the remux at Stop went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remux {
+    Done,
+    /// Not tried: the disk has no room for the copy; the fragmented clip is kept.
+    Skipped,
+    /// Not done or given up because the owner asked (dropped or discarded).
+    Cancelled,
+    /// Tried and failed; the fragmented clip is kept.
+    Failed,
+}
+
+/// Rewrites the clip as a plain MP4, unless its disk lacks room for the copy the remux
+/// writes beside it (the clip's size plus [`MIN_FREE_BYTES`]): after a `DiskFull` stop the
+/// copy would fill the disk to the last byte.
+/// Given up at once when `cancelled` returns true.
+fn remux_if_room(
+    path: &Path,
+    free_bytes: &dyn Fn(&Path) -> u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Remux {
+    let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let free = free_bytes(folder);
+    if free < bytes.saturating_add(MIN_FREE_BYTES) {
+        tracing::warn!(
+            free,
+            clip = bytes,
+            "no room for the remux's copy; the fragmented clip is kept"
+        );
+        return Remux::Skipped;
+    }
+    match remux_unless(path, remux_timeout(bytes), cancelled) {
+        Ok(()) => Remux::Done,
+        Err(MediaError::Cancelled) => Remux::Cancelled,
+        Err(e) => {
+            tracing::warn!("remux failed, the fragmented clip is kept: {e}");
+            Remux::Failed
+        }
+    }
+}
+
+/// Removes a clip that is not kept; the writer may let go of the file a moment late.
+fn remove_clip(path: &Path) {
+    for _ in 0..10 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    tracing::warn!("{} could not be removed", path.display());
+}
+
+/// The graphics device lent to the encoder thread while the frame thread keeps capturing.
+struct SharedDevice<'a>(&'a GraphicsDevice);
+
+// SAFETY: a Direct3D 11 device is free-threaded, and this one is multithread-protected
+// (`GraphicsDevice::on`), so its immediate context is safe to share; Media Foundation's
+// DXGI device manager is made to be shared between threads (it locks the device itself).
+// The frame thread only reads the capture with it while the encoder thread makes the writer.
+unsafe impl Send for SharedDevice<'_> {}
+
+/// Tells the frame thread the encoder thread is done, when dropped: sets `done`, then ends
+/// the frame thread's wait on the source.
+struct EncoderDone<'a> {
+    done: &'a AtomicBool,
+    wake: Interrupter,
+}
+
+impl Drop for EncoderDone<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.wake.interrupt();
+    }
+}
+
+/// The writer the encoder thread made, handed to the frame thread.
+struct MadeWriter(VideoWriter);
+
+// SAFETY: the sink writer and the Direct3D objects in the writer are free-threaded and were
+// made in the multithreaded COM apartment, which the frame thread is in too (`MfRuntime`);
+// the writer is moved, never shared: one thread uses it at a time.
+unsafe impl Send for MadeWriter {}
+
+/// The frame thread: prepares the source and the writer, reports ready, runs the recording,
+/// then remuxes and writes the thumbnail (at the same time).
+fn frame_thread(
+    device: ID3D11Device,
+    job: RecordJob,
+    ctx: Ctx,
+    ready: Sender<Result<EncoderKind, MediaError>>,
+) -> Result<Summary, MediaError> {
+    // This thread uses the writer the encoder thread makes: in the same (multithreaded) COM
+    // apartment, with Media Foundation started for as long as it runs.
+    let _mf = match MfRuntime::start() {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return Err(MediaError::Cancelled);
+        }
+    };
+    let prepared = GraphicsDevice::on(&device).and_then(|g| {
+        // Capture starts first; the encoder is made on a thread of its own meanwhile, while
+        // this one keeps the capture pool drained (see `prime`).
+        let mut source = Source::open(&job.target, job.pointer, &g)?;
+        let size = source.video_size();
+        let done = AtomicBool::new(false);
+        let (made, primed) = std::thread::scope(|s| {
+            let shared = SharedDevice(&g);
+            let (path, fps) = (&job.out_path, job.fps);
+            let signal = EncoderDone {
+                done: &done,
+                wake: source.interrupter(),
+            };
+            let maker = std::thread::Builder::new()
+                .name("facet-rec-encoder".into())
+                .spawn_scoped(s, move || {
+                    // Says so when dropped: done, failed or unwinding.
+                    let _signal = signal;
+                    let g = shared;
+                    VideoWriter::create(path, size, fps, g.0).map(MadeWriter)
+                });
+            let Ok(maker) = maker else {
+                return (Err(MediaError::Encoder("no encoder thread".into())), None);
+            };
+            if let Err(e) = source.prepare_converter() {
+                tracing::warn!("the HDR conversion is made on the first frame instead: {e}");
+            }
+            let primed = prime(&mut source, || {
+                done.load(Ordering::SeqCst) || maker.is_finished()
+            });
+            let made = maker
+                .join()
+                .unwrap_or_else(|_| Err(MediaError::Encoder("the encoder thread failed".into())));
+            (made, Some(primed))
+        });
+        let writer = made?.0;
+        let kind = writer.kind();
+        let first = Arc::clone(&ctx.first);
+        let out = match WriterOut::new(writer, &g, first, job.thumbnail_path.clone()) {
+            Ok(o) => o,
+            Err(e) => {
+                remove_clip(&job.out_path);
+                return Err(e);
+            }
+        };
+        Ok((source, out, kind, primed.unwrap_or_default()))
+    });
+    let (mut source, mut out, kind, primed) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return Err(MediaError::Cancelled);
+        }
+    };
+    let _ = ready.send(Ok(kind));
+    let ended = run(&mut source, &mut out, &ctx, primed);
+    source.close();
+    let done = match ended {
+        Ok(Ended::Kept(d)) => d,
+        Ok(Ended::TooShort) => {
+            drop(out);
+            remove_clip(&job.out_path);
+            return Err(MediaError::TooShort);
+        }
+        Ok(Ended::Discarded) => {
+            drop(out);
+            remove_clip(&job.out_path);
+            return Err(MediaError::Cancelled);
+        }
+        Err(e) => {
+            // No clip: no thumbnail either.
+            if let Some(t) = out.thumbnail.take() {
+                let _ = t.join();
+                remove_clip(&job.thumbnail_path);
+            }
+            return Err(e);
+        }
+    };
+    let ending = || ctx.ending.load(Ordering::SeqCst);
+    let thumbnail = out.thumbnail.take();
+    drop(out);
+    // Discarded while the clip was being finished: no remux, no thumbnail.
+    if ending() == DISCARD || ctx.rx.try_iter().any(|m| matches!(m, ToFrames::Discard)) {
+        remove_clip(&job.out_path);
+        if let Some(t) = thumbnail {
+            let _ = t.join();
+            remove_clip(&job.thumbnail_path);
+        }
+        return Err(MediaError::Cancelled);
+    }
+    let t0 = Instant::now();
+    let remux = if ending() == KEEP {
+        remux_if_room(&job.out_path, ctx.free_bytes.as_ref(), &|| ending() != KEEP)
+    } else {
+        Remux::Cancelled
+    };
+    let remux_ms = u32::try_from(t0.elapsed().as_millis()).unwrap_or(u32::MAX);
+    let thumbnail_wait = Instant::now();
+    let thumbnail = match thumbnail.map(JoinHandle::join) {
+        Some(Ok(Ok(()))) => Some(job.thumbnail_path.clone()),
+        Some(Ok(Err(e))) => {
+            tracing::warn!("no thumbnail: {e}");
+            None
+        }
+        _ => None,
+    };
+    if ending() == DISCARD {
+        remove_clip(&job.out_path);
+        remove_clip(&job.thumbnail_path);
+        return Err(MediaError::Cancelled);
+    }
+    tracing::info!(
+        reason = ?done.reason,
+        written = done.written,
+        dropped = done.dropped,
+        ?remux,
+        remux_ms,
+        thumbnail_wait_ms = thumbnail_wait.elapsed().as_millis() as u64,
+        "recording finished"
+    );
+    Ok(Summary {
+        path: job.out_path,
+        duration: done.duration,
+        frames_written: done.written,
+        frames_dropped: done.dropped,
+        encoder: kind,
+        without_sound: done
+            .lost_sound
+            .unwrap_or(job.system_sound || job.microphone),
+        thumbnail,
+        remux_ms,
+        first_frame_at: done.first_frame_at,
+    })
+}
+
+/// The owner's ends of both threads.
+struct Link {
+    frames: Sender<ToFrames>,
+    sound: Sender<ToSound>,
+    thread: Option<JoinHandle<Result<Summary, MediaError>>>,
+    sound_thread: Option<JoinHandle<()>>,
+    mic: Arc<Mutex<AudioSourceState>>,
+    /// How loud the microphone is now (the sound thread writes it).
+    mic_level: MicLevel,
+    /// Capture time of a stop by itself; `i64::MAX` while recording.
+    stopped_at: Arc<AtomicI64>,
+    out_path: PathBuf,
+    thumbnail_path: PathBuf,
+    /// Shared with the frame thread (`Ctx::ending`).
+    ending: Arc<AtomicU8>,
+    /// Shared with the frame thread (`Ctx::first`).
+    first: Arc<Mutex<Option<SharedTexture>>>,
+}
+
+impl Link {
+    /// Throws the recording away and waits until its files are gone; a remux under way is
+    /// given up at once.
+    fn discard(&mut self) {
+        self.ending.store(DISCARD, Ordering::SeqCst);
+        let _ = self.sound.send(ToSound::Discard);
+        let _ = self.frames.send(ToFrames::Discard);
+        let _ = self.join();
+        remove_clip(&self.out_path);
+        // A recording that stopped by itself may have written its thumbnail already.
+        remove_clip(&self.thumbnail_path);
+    }
+
+    /// Waits for both threads (each wait is bounded: the sound thread's device opens time
+    /// out, the frame thread waits for the sound at most `SOUND_DONE_WAIT`) and gives the
+    /// frame thread's result.
+    fn join(&mut self) -> Result<Summary, MediaError> {
+        let r = match self.thread.take().map(JoinHandle::join) {
+            Some(Ok(r)) => r,
+            _ => Err(MediaError::Encoder("the frame thread failed".into())),
+        };
+        if let Some(t) = self.sound_thread.take() {
+            let _ = t.join();
+        }
+        r
+    }
+
+    /// Asks both threads to stop at `at`.
+    fn stop_at(&self, at: Ticks) {
+        let _ = self.frames.send(ToFrames::Stop(at));
+        let _ = self.sound.send(ToSound::Stop(at));
+    }
+}
+
+/// A recording prepared during the countdown; dropping it throws it away.
+pub struct Armed {
+    link: Option<Link>,
+}
+
+impl Armed {
+    /// Starts the clocks: time 0 is now. `on_stopped_by_itself` is called (once) when the
+    /// recording stops without being asked; call [`Recorder::stop`] then for the summary.
+    ///
+    /// The callback runs on the frame thread, which finishes the clip after it returns: it
+    /// must only pass the reason on (post a message, send on a channel) and never block, above
+    /// all never wait for the owner's thread, which may be in `stop()` or a drop waiting for
+    /// the frame thread (a deadlock).
+    pub fn start(mut self, on_stopped_by_itself: impl Fn(StopReason) + Send + 'static) -> Recorder {
+        let at = audio::now();
+        let link = self.link.take();
+        if let Some(l) = &link {
+            let stopped_at = Arc::clone(&l.stopped_at);
+            let cb: OnStop = Box::new(move |reason| {
+                stopped_at.store(audio::now(), Ordering::SeqCst);
+                on_stopped_by_itself(reason);
+            });
+            let _ = l.frames.send(ToFrames::Start(at, cb));
+            let _ = l.sound.send(ToSound::Start(at));
+        }
+        let mic_level = link
+            .as_ref()
+            .map_or_else(MicLevel::default, |l| l.mic_level.clone());
+        Recorder {
+            link,
+            timing: Stamper::new(at),
+            mic_level,
+        }
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        if let Some(mut l) = self.link.take() {
+            l.discard();
+        }
+    }
+}
+
+/// A running recording.
+pub struct Recorder {
+    link: Option<Link>,
+    /// The owner's own clock, for [`Recorder::elapsed`].
+    timing: Stamper,
+    mic_level: MicLevel,
+}
+
+impl Recorder {
+    /// Prepares a recording of `job` while the countdown shows: Media Foundation, the
+    /// encoder and the file, the Graphics Capture session and the sound devices. Blocks
+    /// until all are ready (the sound devices may take up to 2 s).
+    pub fn prepare(
+        job: &RecordJob,
+        device: &GraphicsDevice,
+        hooks: RecorderHooks,
+    ) -> Result<Armed, MediaError> {
+        let t0 = Instant::now();
+        let (frames_tx, frames_rx) = mpsc::channel();
+        let (sound_tx, sound_rx) = mpsc::channel();
+        let (sound_ready_tx, sound_ready) = mpsc::channel();
+        let mic = Arc::new(Mutex::new(AudioSourceState::Silent(Silent::Off)));
+        let mic_level = MicLevel::default();
+        let (system, microphone) = (job.system_sound, job.microphone);
+        let endpoints = hooks.endpoints;
+        let sound_thread = {
+            let (out, mic) = (frames_tx.clone(), Arc::clone(&mic));
+            let level = mic_level.clone();
+            std::thread::Builder::new()
+                .name("facet-rec-sound".into())
+                .spawn(move || {
+                    let capture = match endpoints {
+                        Some(e) => AudioCapture::open_with(e, system, microphone),
+                        None => AudioCapture::open(system, microphone),
+                    }
+                    .with_mic_level(level);
+                    publish(&mic, capture.microphone_state());
+                    let _ = sound_ready_tx.send(());
+                    sound_thread(capture, sound_rx, out, mic);
+                })
+                .map_err(|e| MediaError::Audio(format!("sound thread: {e}")))?
+        };
+        let (ready_tx, ready) = mpsc::channel();
+        let ending = Arc::new(AtomicU8::new(KEEP));
+        let first = Arc::new(Mutex::new(None));
+        let ctx = Ctx {
+            rx: frames_rx,
+            sound: sound_tx.clone(),
+            free_bytes: hooks.free_bytes,
+            path: job.out_path.clone(),
+            fps: job.fps,
+            ending: Arc::clone(&ending),
+            first: Arc::clone(&first),
+        };
+        let (d, j) = (device.device().clone(), job.clone());
+        let thread = std::thread::Builder::new()
+            .name("facet-rec-frames".into())
+            .spawn(move || frame_thread(d, j, ctx, ready_tx));
+        let thread = match thread {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = sound_tx.send(ToSound::Discard);
+                let _ = sound_thread.join();
+                return Err(MediaError::Encoder(format!("frame thread: {e}")));
+            }
+        };
+        let mut link = Link {
+            frames: frames_tx,
+            sound: sound_tx,
+            thread: Some(thread),
+            sound_thread: Some(sound_thread),
+            mic,
+            mic_level,
+            stopped_at: Arc::new(AtomicI64::new(i64::MAX)),
+            out_path: job.out_path.clone(),
+            thumbnail_path: job.thumbnail_path.clone(),
+            ending,
+            first,
+        };
+        let kind = match ready.recv() {
+            Ok(Ok(kind)) => kind,
+            Ok(Err(e)) => {
+                let _ = link.sound.send(ToSound::Discard);
+                let _ = link.join();
+                return Err(e);
+            }
+            Err(_) => {
+                link.discard();
+                return Err(MediaError::Encoder("the frame thread ended".into()));
+            }
+        };
+        let _ = sound_ready.recv();
+        tracing::info!(
+            prepare_ms = t0.elapsed().as_millis() as u64,
+            encoder = ?kind,
+            "recording prepared"
+        );
+        Ok(Armed { link: Some(link) })
+    }
+
+    /// Pauses; the paused time is left out of the clip.
+    pub fn pause(&mut self) {
+        self.toggle(Toggle::Pause);
+    }
+
+    /// Resumes after [`Recorder::pause`].
+    pub fn resume(&mut self) {
+        self.toggle(Toggle::Resume);
+    }
+
+    fn toggle(&mut self, t: Toggle) {
+        let at = audio::now();
+        self.timing.push(at, t);
+        self.timing.advance(at);
+        if let Some(l) = &self.link {
+            let (f, s) = match t {
+                Toggle::Pause => (ToFrames::Pause(at), ToSound::Pause(at)),
+                Toggle::Resume => (ToFrames::Resume(at), ToSound::Resume(at)),
+            };
+            let _ = l.frames.send(f);
+            let _ = l.sound.send(s);
+        }
+    }
+
+    /// The record bar's sound switches, live. The sound thread opens and closes the devices,
+    /// so this never blocks.
+    pub fn set_sound(&mut self, system_sound: bool, microphone: bool) {
+        if let Some(l) = &self.link {
+            let _ = l.sound.send(ToSound::SetSound(system_sound, microphone));
+        }
+    }
+
+    /// Time recorded so far, pauses left out (held after the recording stopped by itself).
+    pub fn elapsed(&self) -> Ticks {
+        let stopped = self
+            .link
+            .as_ref()
+            .map_or(i64::MAX, |l| l.stopped_at.load(Ordering::SeqCst));
+        self.timing.peek_elapsed(audio::now().min(stopped))
+    }
+
+    /// The first frame written, once it is: a BGRA texture on the recording's graphics
+    /// device that shaders can read, the clip's size. The clip opens on this frame, so it
+    /// stands in for the clip until the clip can play.
+    pub fn first_frame(&self) -> Option<ID3D11Texture2D> {
+        let l = self.link.as_ref()?;
+        let first = l.first.lock().unwrap_or_else(PoisonError::into_inner);
+        first.as_ref().map(|t| t.0.clone())
+    }
+
+    /// How loud the microphone is now, for the record bar's level line ([`MicLevel`]).
+    pub fn mic_level(&self) -> &MicLevel {
+        &self.mic_level
+    }
+
+    /// The microphone's state, for the record bar.
+    pub fn mic_state(&self) -> AudioSourceState {
+        self.link
+            .as_ref()
+            .map_or(AudioSourceState::Silent(Silent::Off), |l| {
+                *l.mic.lock().unwrap_or_else(PoisonError::into_inner)
+            })
+    }
+
+    /// Stops, finishes and remuxes the clip and writes the thumbnail. `Err(TooShort)` and no
+    /// file when under [`TOO_SHORT`] was recorded.
+    ///
+    /// Blocks until all of it is done: the last sound (up to 5 s if the sound thread is stuck
+    /// opening a device) and the remux, which rewrites the whole file (seconds for a long
+    /// clip). Call it off any UI thread.
+    pub fn stop(mut self) -> Result<Summary, MediaError> {
+        let Some(mut l) = self.link.take() else {
+            return Err(MediaError::Cancelled);
+        };
+        l.stop_at(audio::now());
+        l.join()
+    }
+
+    /// Stops and deletes the clip.
+    pub fn discard(mut self) {
+        if let Some(mut l) = self.link.take() {
+            l.discard();
+        }
+    }
+}
+
+impl Drop for Recorder {
+    /// Dropped while recording (the helper is quitting): stop, keep the clip and wait until
+    /// the file is finished, so a process that ends right after still leaves it whole. The
+    /// remux is skipped (a running one is given up): the fragmented clip plays, and a later
+    /// open can remux it. Bounded by the sound wait (at most 5 s) and the file's finish.
+    fn drop(&mut self) {
+        if let Some(mut l) = self.link.take() {
+            l.ending.store(FINISH_ONLY, Ordering::SeqCst);
+            l.stop_at(audio::now());
+            let _ = l.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{AudioStream, Source as SoundSource};
+
+    const S: Ticks = TICKS_PER_SECOND;
+    const MS: Ticks = TICKS_PER_SECOND / 1000;
+
+    #[test]
+    fn stamper_leaves_out_the_pause_even_when_told_early() {
+        let mut st = Stamper::new(10 * S);
+        // Both events are known before the timeline reaches them (the sound thread's case).
+        st.push(12 * S, Toggle::Pause);
+        st.push(14 * S, Toggle::Resume);
+        assert_eq!(st.media_time(9 * S), None);
+        assert_eq!(st.media_time(11 * S), Some(S));
+        assert_eq!(st.media_time(13 * S), None);
+        assert_eq!(st.media_time(15 * S), Some(3 * S));
+        assert_eq!(st.elapsed_at(16 * S), 4 * S);
+        let mut paused = Stamper::new(0);
+        paused.push(2 * S, Toggle::Pause);
+        assert_eq!(paused.elapsed_at(5 * S), 2 * S);
+    }
+
+    /// Sound devices that are all off, on a clock the test sets.
+    struct Silence(Arc<AtomicI64>);
+
+    impl Endpoints for Silence {
+        fn now(&self) -> Ticks {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn open(&mut self, _: SoundSource) -> Result<Box<dyn AudioStream>, Silent> {
+            Err(Silent::NoDevice)
+        }
+        fn default_changed(&mut self, _: SoundSource) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn sound_is_cut_at_the_pause_and_joined_at_the_resume() {
+        let clock = Arc::new(AtomicI64::new(0));
+        let mut capture = AudioCapture::open_with(Box::new(Silence(clock.clone())), false, false);
+        let mut st = Stamper::new(0);
+        let mut pos = 0;
+        let mut blocks = Vec::new();
+        let mut send = |v: Vec<f32>, m: Ticks| blocks.push((v.len() / 2, m));
+        clock.store(S, Ordering::SeqCst);
+        pump(&mut capture, &mut st, &mut pos, S, &mut send);
+        // Pause 1.5 s to 2.5 s, known before the sound is read (sound runs behind).
+        st.push(1_500 * MS, Toggle::Pause);
+        st.push(2_500 * MS, Toggle::Resume);
+        clock.store(3 * S, Ordering::SeqCst);
+        pump(&mut capture, &mut st, &mut pos, 3 * S, &mut send);
+        let rate = i64::from(audio::RATE) as usize;
+        assert_eq!(
+            blocks,
+            vec![(rate, 0), (rate / 2, S), (rate / 2, 1_500 * MS)],
+            "kept blocks (frames, media time)"
+        );
+    }
+
+    /// One step of a scripted frame source.
+    enum Step {
+        Frame(Ticks),
+        Send(ToFrames),
+        Closed,
+        DisplayLost,
+        /// A frame, with a message sent while the source waited for it.
+        FrameWith(Ticks, ToFrames),
+        /// Nothing came this time (no wait).
+        Nothing,
+    }
+
+    struct Script {
+        steps: VecDeque<Step>,
+        tx: Sender<ToFrames>,
+    }
+
+    impl Feed for Script {
+        type Frame = Ticks;
+
+        fn next(&mut self, timeout_ms: u32) -> Option<Event<Ticks>> {
+            match self.steps.pop_front() {
+                Some(Step::Frame(t)) => Some(Event::Frame(t)),
+                Some(Step::Send(m)) => {
+                    let _ = self.tx.send(m);
+                    None
+                }
+                Some(Step::Closed) => Some(Event::Closed),
+                Some(Step::DisplayLost) => Some(Event::DisplayLost),
+                Some(Step::FrameWith(t, m)) => {
+                    let _ = self.tx.send(m);
+                    Some(Event::Frame(t))
+                }
+                Some(Step::Nothing) => None,
+                None => {
+                    std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+                    None
+                }
+            }
+        }
+
+        fn capture_time(frame: &Ticks) -> Ticks {
+            *frame
+        }
+    }
+
+    #[derive(Default)]
+    struct Written {
+        /// (capture time, media time) of each frame taken.
+        frames: Vec<(Ticks, Ticks)>,
+        /// Every n-th frame offered is dropped as if the encoder were busy.
+        busy_every: Option<usize>,
+        /// From the n-th frame offered on, the encoder fails: that frame and the finish.
+        fails_from: Option<usize>,
+        offered: usize,
+        finished: bool,
+    }
+
+    impl Out for Written {
+        type Frame = Ticks;
+
+        fn frame(&mut self, f: &Ticks, media: Ticks) -> Result<bool, MediaError> {
+            self.offered += 1;
+            if self.fails_from.is_some_and(|n| self.offered >= n) {
+                return Err(MediaError::Encoder("the encoder stopped".into()));
+            }
+            if self
+                .busy_every
+                .is_some_and(|n| self.offered.is_multiple_of(n))
+            {
+                return Ok(false);
+            }
+            self.frames.push((*f, media));
+            Ok(true)
+        }
+        fn sound(&mut self, _: &[f32], _: Ticks) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), MediaError> {
+            self.finished = true;
+            match self.fails_from {
+                Some(_) => Err(MediaError::Encoder("cannot finalize".into())),
+                None => Ok(()),
+            }
+        }
+    }
+
+    struct Rig {
+        ctx: Ctx,
+        tx: Sender<ToFrames>,
+        sound: Receiver<ToSound>,
+        stops: Arc<Mutex<Vec<StopReason>>>,
+    }
+
+    fn rig(free: u64) -> Rig {
+        let (tx, rx) = mpsc::channel();
+        let (sound_tx, sound) = mpsc::channel();
+        Rig {
+            ctx: Ctx {
+                rx,
+                sound: sound_tx,
+                free_bytes: Box::new(move |_| free),
+                // Never created: only asked whether it exists after a write error.
+                path: PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../target/tmp/snip-video/unit-never.mp4"
+                )),
+                fps: 60,
+                ending: Arc::new(AtomicU8::new(KEEP)),
+                first: Arc::new(Mutex::new(None)),
+            },
+            tx,
+            sound,
+            stops: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    impl Rig {
+        fn start(&self, at: Ticks) -> Step {
+            let stops = Arc::clone(&self.stops);
+            Step::Send(ToFrames::Start(
+                at,
+                Box::new(move |r| stops.lock().unwrap().push(r)),
+            ))
+        }
+
+        fn run(&self, steps: Vec<Step>, out: &mut Written) -> Ended {
+            // The sound thread's answer to Stop, queued ahead.
+            self.tx.send(ToFrames::SoundDone(false)).unwrap();
+            let mut feed = Script {
+                steps: steps.into(),
+                tx: self.tx.clone(),
+            };
+            run(&mut feed, out, &self.ctx, Primed::default()).unwrap()
+        }
+    }
+
+    /// Graphics Capture's frame pool as the recorder meets it: the screen changes at the
+    /// given times; a change is captured only while the pool has a free buffer (two), so
+    /// changes while nobody takes frames are lost.
+    struct Pool {
+        changes: VecDeque<Ticks>,
+        pool: VecDeque<Ticks>,
+    }
+
+    impl Pool {
+        fn capture_due(&mut self) {
+            let now = audio::now();
+            while self.changes.front().is_some_and(|&t| t <= now) {
+                let Some(t) = self.changes.pop_front() else {
+                    break;
+                };
+                if self.pool.len() < 2 {
+                    self.pool.push_back(t);
+                }
+            }
+        }
+    }
+
+    impl Feed for Pool {
+        type Frame = Ticks;
+
+        fn next(&mut self, timeout_ms: u32) -> Option<Event<Ticks>> {
+            self.capture_due();
+            if self.pool.is_empty() {
+                std::thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(1))));
+                self.capture_due();
+            }
+            self.pool.pop_front().map(Event::Frame)
+        }
+
+        fn capture_time(frame: &Ticks) -> Ticks {
+            *frame
+        }
+    }
+
+    /// Countdown off, the screen changes during the encoder's set-up (the overlay
+    /// fading out) and then stays still. The change must be frame 0: had the pool not been
+    /// drained while the encoder was made, it would have been full and lost the change.
+    #[test]
+    fn a_change_during_the_encoder_set_up_is_frame_0() {
+        let r = rig(u64::MAX);
+        let s0 = audio::now();
+        let mut feed = Pool {
+            // The first capture, two more frames of the overlay fading, the last change.
+            changes: [s0, s0 + 5 * MS, s0 + 10 * MS, s0 + 50 * MS].into(),
+            pool: VecDeque::new(),
+        };
+        // The encoder takes 100 ms.
+        let primed = prime(&mut feed, || audio::now() >= s0 + 100 * MS);
+        let s = audio::now();
+        r.tx.send(ToFrames::SoundDone(false)).unwrap();
+        r.tx.send(ToFrames::Start(s, Box::new(|_| {}))).unwrap();
+        r.tx.send(ToFrames::Stop(s + S)).unwrap();
+        let mut out = Written::default();
+        let Ended::Kept(_) = run(&mut feed, &mut out, &r.ctx, primed).unwrap() else {
+            panic!("not kept");
+        };
+        assert_eq!(
+            out.frames.first(),
+            Some(&(s0 + 50 * MS, 0)),
+            "frame 0 is the screen after its last change"
+        );
+    }
+
+    /// M2: a change captured just before the start but handed over only after the frames
+    /// waiting at the start were taken: newer than frame 0, so it goes in next (slot 1),
+    /// and it is the frame repeated at Stop.
+    #[test]
+    fn a_change_from_before_the_start_handed_over_late_follows_frame_0() {
+        let r = rig(u64::MAX);
+        let s = audio::now();
+        let steps = vec![
+            Step::Frame(s - 300 * MS),
+            r.start(s),
+            // Read at the start: nothing more waiting.
+            Step::Nothing,
+            Step::Frame(s - 4 * MS),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written::default();
+        let Ended::Kept(done) = r.run(steps, &mut out) else {
+            panic!("not kept");
+        };
+        assert_eq!(
+            out.frames,
+            [
+                (s - 300 * MS, 0),
+                (s - 4 * MS, S / 60),
+                (s - 4 * MS, S - S / 60)
+            ],
+            "frame 0, the late change next, and the change again at the end"
+        );
+        assert_eq!(done.first_frame_at, Some(-300 * MS));
+    }
+
+    /// A still screen at the start whose first change comes 105 ms later: the screen at
+    /// the start is still frame 0, and the change goes in at its own time.
+    #[test]
+    fn a_still_start_keeps_its_frame_at_0_when_the_first_change_comes_late() {
+        let r = rig(u64::MAX);
+        let s = audio::now();
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s - 300 * MS),
+            Step::Nothing,
+            Step::Frame(s + 105 * MS),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written::default();
+        let Ended::Kept(done) = r.run(steps, &mut out) else {
+            panic!("not kept");
+        };
+        assert_eq!(
+            out.frames[..2],
+            [(s - 300 * MS, 0), (s + 105 * MS, 105 * MS)],
+            "frame 0, then the change at its time"
+        );
+        assert_eq!(done.first_frame_at, Some(-300 * MS));
+    }
+
+    /// Frames every 1/60 s over `[from, to)`.
+    fn frames(from: Ticks, to: Ticks) -> impl Iterator<Item = Step> {
+        (0..)
+            .map(move |k| from + k * S / 60)
+            .take_while(move |&t| t < to)
+            .map(Step::Frame)
+    }
+
+    #[test]
+    fn a_pause_is_left_out_and_the_start_frame_goes_in_at_zero() {
+        let r = rig(u64::MAX);
+        let s = audio::now();
+        let mut steps = vec![Step::Frame(s - 5 * MS), r.start(s)];
+        steps.extend(frames(s + 3 * MS, s + 2 * S));
+        steps.push(Step::Send(ToFrames::Pause(s + 2 * S)));
+        steps.extend(frames(s + 2 * S + 3 * MS, s + 4 * S));
+        steps.push(Step::Send(ToFrames::Resume(s + 4 * S)));
+        steps.extend(frames(s + 4 * S + 3 * MS, s + 6 * S));
+        steps.push(Step::Send(ToFrames::Stop(s + 6 * S)));
+        let mut out = Written {
+            busy_every: Some(10),
+            ..Written::default()
+        };
+        let Ended::Kept(done) = r.run(steps, &mut out) else {
+            panic!("not kept");
+        };
+        assert_eq!(done.duration, 4 * S);
+        assert_eq!(done.reason, StopReason::User);
+        // The frame held from before the start is dropped: a newer one came in time.
+        assert_eq!(out.frames[0], (s + 3 * MS, 0));
+        assert_eq!(done.first_frame_at, Some(3 * MS));
+        assert!(
+            out.frames
+                .iter()
+                .all(|&(c, _)| c < s + 2 * S || c >= s + 4 * S),
+            "a frame from the pause was written"
+        );
+        let after = out.frames.iter().find(|&&(c, _)| c >= s + 4 * S).unwrap();
+        assert_eq!(after.1, after.0 - s - 2 * S, "media time after the resume");
+        assert!(out.frames.windows(2).all(|w| w[0].1 < w[1].1));
+        assert_eq!(done.written, out.frames.len() as u64);
+        assert!(done.dropped > 0 && done.dropped + done.written == out.offered as u64);
+        assert!(out.finished);
+        assert!(
+            r.stops.lock().unwrap().is_empty(),
+            "a user stop calls no callback"
+        );
+    }
+
+    /// Start was waiting before the frame thread looked at the source: the capture pool
+    /// still holds frames from while the encoder was made, a quarter of a second old.
+    #[test]
+    fn frames_from_before_the_start_are_not_written_once_a_newer_one_comes() {
+        let r = rig(u64::MAX);
+        let s = audio::now();
+        let mut steps = vec![
+            r.start(s),
+            Step::Frame(s - 263 * MS),
+            Step::Frame(s - 247 * MS),
+        ];
+        steps.extend(frames(s + 4 * MS, s + S));
+        steps.push(Step::Send(ToFrames::Stop(s + S)));
+        let mut out = Written::default();
+        let Ended::Kept(done) = r.run(steps, &mut out) else {
+            panic!("not kept");
+        };
+        assert_eq!(
+            out.frames[0],
+            (s + 4 * MS, 0),
+            "the first frame after the start goes in at 0"
+        );
+        assert!(
+            out.frames.iter().all(|&(c, _)| c >= s),
+            "a frame from before the start was written: {:?}",
+            &out.frames[..3]
+        );
+        assert_eq!(done.first_frame_at, Some(4 * MS));
+    }
+
+    /// A still screen sends nothing after the start: its last frame from before the start is
+    /// the screen at 0.
+    #[test]
+    fn a_still_screen_s_frame_from_before_the_start_goes_in_at_zero() {
+        let r = rig(u64::MAX);
+        let s = audio::now() - S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s - 300 * MS),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written::default();
+        let Ended::Kept(done) = r.run(steps, &mut out) else {
+            panic!("not kept");
+        };
+        assert_eq!(out.frames[0], (s - 300 * MS, 0));
+        assert_eq!(done.first_frame_at, Some(-300 * MS));
+    }
+
+    #[test]
+    fn a_closed_window_or_lost_display_stops_by_itself_and_keeps_the_file() {
+        for (event, reason) in [
+            (Step::Closed, StopReason::TargetClosed),
+            (Step::DisplayLost, StopReason::DisplayLost),
+        ] {
+            let r = rig(u64::MAX);
+            let s = audio::now() - S;
+            let mut steps = vec![r.start(s)];
+            steps.extend(frames(s, s + S));
+            steps.push(event);
+            let mut out = Written::default();
+            let Ended::Kept(done) = r.run(steps, &mut out) else {
+                panic!("not kept");
+            };
+            assert_eq!(done.reason, reason);
+            assert_eq!(*r.stops.lock().unwrap(), vec![reason]);
+            assert!(out.finished);
+            assert!(matches!(r.sound.try_recv(), Ok(ToSound::Stop(_))));
+        }
+    }
+
+    /// Encoder fails: the recording stops by itself with the encoder's reason,
+    /// and the file written so far (fragmented, playable up to its last fragment) is kept
+    /// even though closing it fails too.
+    #[test]
+    fn an_encoder_failing_mid_recording_stops_and_keeps_the_file() {
+        let mut r = rig(u64::MAX);
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        r.ctx.path = dir.join(format!("unit-encoder-failed-{}.mp4", std::process::id()));
+        std::fs::write(&r.ctx.path, b"fragments so far").unwrap();
+        let s = audio::now() - S;
+        let mut steps = vec![r.start(s)];
+        steps.extend(frames(s, s + S));
+        let mut out = Written {
+            fails_from: Some(31),
+            ..Written::default()
+        };
+        let ended = r.run(steps, &mut out);
+        let _ = std::fs::remove_file(&r.ctx.path);
+        let Ended::Kept(done) = ended else {
+            panic!("not kept");
+        };
+        assert_eq!(done.reason, StopReason::EncoderFailed);
+        assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::EncoderFailed]);
+        assert_eq!(out.frames.len(), 30, "the frames before the failure");
+        assert!(out.finished, "the file was closed as far as it goes");
+    }
+
+    #[test]
+    fn low_free_space_stops_with_disk_full_within_two_seconds() {
+        let r = rig(100 * 1024 * 1024);
+        let s = audio::now();
+        let t0 = Instant::now();
+        let mut out = Written::default();
+        let Ended::Kept(done) = r.run(vec![r.start(s), Step::Frame(s)], &mut out) else {
+            panic!("not kept");
+        };
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(done.reason, StopReason::DiskFull);
+        assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::DiskFull]);
+        // The screen stayed still: its frame goes in again at the end, so the video track
+        // lasts as long as the recording.
+        assert_eq!(out.frames.len(), 2);
+        assert_eq!(out.frames[1].1, done.duration - S / 60);
+        assert!(out.finished);
+    }
+
+    #[test]
+    fn a_stop_under_half_a_second_is_too_short() {
+        let r = rig(u64::MAX);
+        let s = audio::now();
+        let mut steps = vec![r.start(s)];
+        steps.extend(frames(s, s + 200 * MS));
+        steps.push(Step::Send(ToFrames::Stop(s + 200 * MS)));
+        let mut out = Written::default();
+        assert!(matches!(r.run(steps, &mut out), Ended::TooShort));
+        assert!(out.finished, "the file is closed so it can be removed");
+    }
+
+    #[test]
+    fn discard_while_armed_or_recording_keeps_nothing() {
+        let r = rig(u64::MAX);
+        let mut out = Written::default();
+        let armed = vec![Step::Send(ToFrames::Discard)];
+        assert!(matches!(r.run(armed, &mut out), Ended::Discarded));
+        let r = rig(u64::MAX);
+        let s = audio::now();
+        let mut steps = vec![r.start(s)];
+        steps.extend(frames(s, s + S));
+        steps.push(Step::Send(ToFrames::Discard));
+        assert!(matches!(r.run(steps, &mut out), Ended::Discarded));
+    }
+
+    #[test]
+    fn a_pause_asked_while_the_source_waits_leaves_out_its_frame() {
+        let r = rig(u64::MAX);
+        let s = audio::now() - 3 * S;
+        let mut steps = vec![r.start(s)];
+        steps.extend(frames(s, s + 2 * S));
+        // Captured 5 ms after the pause, handed over before the frame thread read the pause.
+        steps.push(Step::FrameWith(
+            s + 2 * S + 5 * MS,
+            ToFrames::Pause(s + 2 * S),
+        ));
+        steps.push(Step::Send(ToFrames::Stop(s + 3 * S)));
+        let mut out = Written::default();
+        let Ended::Kept(done) = r.run(steps, &mut out) else {
+            panic!("not kept");
+        };
+        assert!(out.frames.iter().all(|&(c, _)| c < s + 2 * S));
+        assert_eq!(done.duration, 2 * S);
+    }
+
+    /// A source whose window closed: it says so at once on every call.
+    struct Closed(Arc<AtomicI64>);
+
+    impl Feed for Closed {
+        type Frame = Ticks;
+
+        fn next(&mut self, _: u32) -> Option<Event<Ticks>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(Event::Closed)
+        }
+
+        fn capture_time(frame: &Ticks) -> Ticks {
+            *frame
+        }
+    }
+
+    #[test]
+    fn a_window_closed_during_the_countdown_is_not_polled_and_stops_at_the_start() {
+        let r = rig(u64::MAX);
+        let calls = Arc::new(AtomicI64::new(0));
+        let mut feed = Closed(Arc::clone(&calls));
+        r.tx.send(ToFrames::SoundDone(false)).unwrap();
+        let (tx, stops) = (r.tx.clone(), Arc::clone(&r.stops));
+        let starter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let cb: OnStop = Box::new(move |reason| stops.lock().unwrap().push(reason));
+            tx.send(ToFrames::Start(audio::now(), cb)).unwrap();
+        });
+        let ended = run(
+            &mut feed,
+            &mut Written::default(),
+            &r.ctx,
+            Primed::default(),
+        )
+        .unwrap();
+        starter.join().unwrap();
+        assert!(matches!(ended, Ended::TooShort));
+        assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::TargetClosed]);
+        assert!(
+            calls.load(Ordering::SeqCst) <= 2,
+            "the closed source was polled {} times",
+            calls.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn the_remux_is_skipped_without_room_for_its_copy() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let clip = dir.join(format!("remux-room-{}.mp4", std::process::id()));
+        /// Deletes the clip even when an assertion fails.
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _gone = Gone(clip.clone());
+        let bytes = vec![7u8; 4096];
+        std::fs::write(&clip, &bytes).unwrap();
+        // Free space under the clip's size plus MIN_FREE_BYTES: not tried, file untouched.
+        let low = MIN_FREE_BYTES + 4095;
+        assert_eq!(
+            remux_if_room(&clip, &move |_| low, &|| false),
+            Remux::Skipped
+        );
+        assert_eq!(std::fs::read(&clip).unwrap(), bytes);
+        // With room it is tried (and fails on a file that is not an MP4; the file stays).
+        assert_eq!(
+            remux_if_room(&clip, &|_| u64::MAX, &|| false),
+            Remux::Failed
+        );
+        assert_eq!(std::fs::read(&clip).unwrap(), bytes);
+        // Discarded meanwhile: given up at once, the file as it was, no temporary.
+        let t0 = Instant::now();
+        assert_eq!(
+            remux_if_room(&clip, &|_| u64::MAX, &|| true),
+            Remux::Cancelled
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(std::fs::read(&clip).unwrap(), bytes);
+        let name = clip.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(std::fs::read_dir(dir).unwrap().flatten().all(|e| {
+            !e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("~{name}."))
+        }));
+    }
+
+    #[test]
+    fn write_errors_name_their_cause() {
+        let enc = MediaError::Encoder("WriteSample video: failed".into());
+        assert_eq!(
+            classify(&MediaError::Disk("full".into()), false, true),
+            StopReason::DiskFull
+        );
+        assert_eq!(classify(&enc, true, true), StopReason::DiskFull);
+        assert_eq!(classify(&enc, false, false), StopReason::WriteFailed);
+        assert_eq!(classify(&enc, false, true), StopReason::EncoderFailed);
+    }
+
+    #[test]
+    fn the_thumbnail_fits_inside_728_by_364() {
+        let sz = |w, h| Size { w, h };
+        assert_eq!(fit_inside(sz(3840, 2160), THUMBNAIL_MAX), sz(647, 364));
+        assert_eq!(fit_inside(sz(1000, 200), THUMBNAIL_MAX), sz(728, 146));
+        assert_eq!(fit_inside(sz(300, 200), THUMBNAIL_MAX), sz(300, 200));
+        // Two grey levels side by side average per covered block.
+        let p = Picture {
+            bgra: [[10u8, 10, 10, 255], [30, 30, 30, 255]].repeat(2).concat(),
+            stride: 8,
+            size: sz(2, 2),
+        };
+        assert_eq!(downscale_rgb(&p, sz(1, 1)), vec![20, 20, 20]);
+    }
+}

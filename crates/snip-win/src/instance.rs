@@ -1,0 +1,448 @@
+//! One running copy per user session. A later launch hands its arguments to the first copy
+//! through a hidden message window and `WM_COPYDATA`, then exits.
+
+use std::cell::RefCell;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HWND, LPARAM, LRESULT,
+    WPARAM,
+};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, DefWindowProcW, FindWindowExW, GetWindowThreadProcessId,
+    HWND_MESSAGE, PostMessageW, PostQuitMessage, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
+    WM_CLOSE, WM_COPYDATA, WM_DESTROY,
+};
+use windows::core::PCWSTR;
+
+use crate::system::{create_window, run_message_loop, wide};
+use crate::{WinError, lock, process};
+
+/// Marks our `WM_COPYDATA` messages: "SNIP".
+const MAGIC: usize = 0x534E_4950;
+/// Largest argument block accepted, in bytes.
+const MAX_BYTES: u32 = 64 * 1024;
+/// How long a later launch looks for the first copy's window, which may still be starting.
+const FIND_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a later launch waits for the first copy to take the arguments.
+const SEND_TIMEOUT_MS: u32 = 5000;
+
+/// The result of [`single_instance`].
+pub enum Launch {
+    /// This is the first copy. Keep the guard for as long as the program runs.
+    First(InstanceGuard),
+    /// Another copy runs and has received the arguments; this one should exit.
+    Forwarded,
+}
+
+/// Held by the first copy. Dropping it closes the message window and lets a new first copy
+/// start.
+pub struct InstanceGuard {
+    window: isize,
+    thread: Option<JoinHandle<()>>,
+    slot: Arc<Mutex<Slot>>,
+    _mutex: OwnedHandle,
+}
+
+/// Arguments that arrived, and who gets them.
+#[derive(Default)]
+struct Slot {
+    handler: Option<Box<dyn Fn(Vec<String>) + Send>>,
+    /// Arguments that arrived before [`InstanceGuard::on_args`] was called.
+    queued: Vec<Vec<String>>,
+}
+
+thread_local! {
+    /// The slot of the message window that lives on this thread.
+    static SLOT: RefCell<Option<Arc<Mutex<Slot>>>> = const { RefCell::new(None) };
+}
+
+/// Claims the instance `name` for this user session, or, if another copy holds it, sends it
+/// `args` and returns [`Launch::Forwarded`].
+pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> {
+    let safe = safe_name(name);
+    let mutex_name = wide(&format!("Local\\snip-instance-{safe}"));
+    let class = wide(&format!("snip-instance-{safe}"));
+    // SAFETY: `mutex_name` is NUL-terminated and outlives the call.
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) }
+        .map_err(|e| WinError::from_win("CreateMutexW", &e))?;
+    // SAFETY: no call between CreateMutexW and this read changes the thread's last error.
+    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // SAFETY: `handle` is a valid handle that nothing else owns.
+    let mutex = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    if existed {
+        drop(mutex);
+        forward(&class, args, FIND_TIMEOUT)?;
+        return Ok(Launch::Forwarded);
+    }
+    InstanceGuard::start(class, mutex).map(Launch::First)
+}
+
+/// Hands `args` to the copy that holds the instance `name`, as a later launch of it would,
+/// without starting a process: `Ok(true)` once that copy took them, `Ok(false)` when no
+/// copy runs, or one runs whose window is not there yet (it is still starting or already
+/// ending: a launch of the program waits for it, or becomes the next first copy). An error
+/// when a copy was found but did not take them.
+pub fn forward_to_running(name: &str, args: &[String]) -> Result<bool, WinError> {
+    if wait_for_instance_free(name, Duration::ZERO) {
+        return Ok(false);
+    }
+    let class = wide(&format!("snip-instance-{}", safe_name(name)));
+    if instance_window(&class).is_none() {
+        return Ok(false);
+    }
+    forward(&class, args, Duration::ZERO).map(|()| true)
+}
+
+/// The message window of the copy that holds the instance of class `class`, if it is there.
+fn instance_window(class: &[u16]) -> Option<HWND> {
+    // SAFETY: `class` is NUL-terminated and outlives the call.
+    unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(class.as_ptr()),
+        )
+    }
+    .ok()
+}
+
+/// `name` with no backslash, which a kernel object name may not hold past its namespace.
+fn safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c == '\\' { '_' } else { c })
+        .collect()
+}
+
+/// How often [`wait_for_instance_free`] looks again.
+const FREE_POLL: Duration = Duration::from_millis(20);
+
+/// Waits up to `timeout` until no copy holds the instance `name`; true once none does.
+///
+/// A copy restarted after a crash calls it before [`single_instance`]: the copy that
+/// crashed started it and is ending, but may not have ended yet, and its arguments would
+/// otherwise go to that copy.
+pub fn wait_for_instance_free(name: &str, timeout: Duration) -> bool {
+    let mutex_name = wide(&format!("Local\\snip-instance-{}", safe_name(name)));
+    let end = Instant::now() + timeout;
+    loop {
+        // SAFETY: `mutex_name` is NUL-terminated and outlives the call.
+        match unsafe {
+            OpenMutexW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                PCWSTR(mutex_name.as_ptr()),
+            )
+        } {
+            Ok(h) => {
+                // SAFETY: `h` was just opened and is not used afterwards.
+                let _ = unsafe { CloseHandle(h) };
+            }
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return true,
+            // Held, by a copy this one may not open: still taken.
+            Err(_) => {}
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(FREE_POLL);
+    }
+}
+
+/// How long [`end_instance`] waits for a process it terminated to be gone.
+const TERMINATED_WAIT: Duration = Duration::from_secs(2);
+
+/// Ends the copy that holds the instance `name` (asked to quit beforehand, through the pipe
+/// or the command line): waits up to `wait` for it to end by itself, then ends its process.
+/// True once no copy holds the instance; at once when none did.
+///
+/// The process is the one that owns the instance's message window, and it is ended only when
+/// its program file has one of the names in `images` (`facet.exe`, and `snip.exe` for the
+/// copy installed under the working name), never when it is this process itself.
+pub fn end_instance(name: &str, images: &[&str], wait: Duration) -> bool {
+    let class = wide(&format!("snip-instance-{}", safe_name(name)));
+    let end = Instant::now() + wait;
+    loop {
+        if wait_for_instance_free(name, Duration::ZERO) {
+            return true;
+        }
+        if let Some(copy) = instance_process(&class) {
+            let left = end.saturating_duration_since(Instant::now());
+            match process::image_is_one_of(&copy, images) {
+                Some(true) => {}
+                Some(false) => return false,
+                // Ending (it answered the quit a moment ago): waited for, never ended, since
+                // whose it is can no longer be told.
+                None => return wait_for_instance_free(name, left.max(TERMINATED_WAIT)),
+            }
+            process::end(&copy, left, TERMINATED_WAIT);
+            // The kernel frees the instance's mutex with the process, a moment later.
+            return wait_for_instance_free(name, TERMINATED_WAIT);
+        }
+        // Held, but its window is not there (yet): a copy that is starting or ending.
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(FREE_POLL);
+    }
+}
+
+/// The process that owns the instance window of class `class`, opened to look at, wait for
+/// and end; `None` when there is no such window or it is this process's own.
+fn instance_process(class: &[u16]) -> Option<OwnedHandle> {
+    let hwnd = instance_window(class)?;
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a live local; a window gone meanwhile leaves it 0.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    process::open(pid)
+}
+
+impl InstanceGuard {
+    /// Calls `f` with the arguments of every later launch, including any that arrived before
+    /// this call. `f` runs on the message window's thread and blocks the later launch until
+    /// it returns, so it should only hand the arguments on.
+    pub fn on_args(&self, f: impl Fn(Vec<String>) + Send + 'static) {
+        let mut slot = lock(&self.slot);
+        for args in std::mem::take(&mut slot.queued) {
+            f(args);
+        }
+        slot.handler = Some(Box::new(f));
+    }
+
+    fn start(class: Vec<u16>, mutex: OwnedHandle) -> Result<Self, WinError> {
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        let (tx, rx) = mpsc::channel();
+        let thread_slot = Arc::clone(&slot);
+        let thread = std::thread::Builder::new()
+            .name("snip-instance".into())
+            .spawn(move || window_thread(&class, thread_slot, &tx))
+            .map_err(|_| WinError::failed("single instance: start the window thread"))?;
+        match rx.recv() {
+            Ok(Ok(window)) => Ok(InstanceGuard {
+                window,
+                thread: Some(thread),
+                slot,
+                _mutex: mutex,
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(WinError::failed("single instance: the window thread ended"))
+            }
+        }
+    }
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: posting to a window handle is safe even if the window is already gone.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(self.window as *mut _)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn window_thread(class: &[u16], slot: Arc<Mutex<Slot>>, ready: &Sender<Result<isize, WinError>>) {
+    SLOT.with_borrow_mut(|s| *s = Some(slot));
+    match create_window(class, Some(instance_proc), true) {
+        Ok(hwnd) => {
+            let _ = ready.send(Ok(hwnd.0 as isize));
+            run_message_loop();
+        }
+        Err(e) => {
+            let _ = ready.send(Err(e));
+        }
+    }
+}
+
+unsafe extern "system" fn instance_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COPYDATA => LRESULT(isize::from(receive(lp))),
+        WM_DESTROY => {
+            // SAFETY: called on the thread that owns the window and its message loop.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: the arguments are the ones Windows passed to this window procedure.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Takes one `WM_COPYDATA`; true when it was ours and was delivered or queued.
+fn receive(lp: LPARAM) -> bool {
+    if lp.0 == 0 {
+        return false;
+    }
+    // SAFETY: for WM_COPYDATA, lParam points to a COPYDATASTRUCT that stays valid until the
+    // window procedure returns.
+    let cds = unsafe { &*(lp.0 as *const COPYDATASTRUCT) };
+    if cds.dwData != MAGIC || cds.cbData > MAX_BYTES || (cds.cbData > 0 && cds.lpData.is_null()) {
+        return false;
+    }
+    let bytes: &[u8] = if cds.cbData == 0 {
+        &[]
+    } else {
+        // SAFETY: Windows copied `cbData` bytes to `lpData` for this process; they stay
+        // valid until the window procedure returns, and are only read here.
+        unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) }
+    };
+    let args = decode(bytes);
+    SLOT.with_borrow(|s| match s {
+        Some(slot) => {
+            let mut slot = lock(slot);
+            match &slot.handler {
+                Some(f) => f(args),
+                None => slot.queued.push(args),
+            }
+            true
+        }
+        None => false,
+    })
+}
+
+/// Sends `args` to the first copy's message window, looking for it for up to `find`.
+fn forward(class: &[u16], args: &[String], find: Duration) -> Result<(), WinError> {
+    let data = encode(args);
+    let size = u32::try_from(data.len())
+        .ok()
+        .filter(|n| *n <= MAX_BYTES)
+        .ok_or(WinError::failed("single instance: arguments too long"))?;
+    let deadline = Instant::now() + find;
+    let hwnd = loop {
+        match instance_window(class) {
+            Some(h) => break h,
+            None if Instant::now() >= deadline => {
+                return Err(WinError::last("single instance: find the running copy"));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    // This launch may hold the right to bring a window to the front (Windows started it for
+    // a key press: the `ms-screenclip:` link); hand it to the running copy, whose
+    // overlay must take the focus, also over an administrator window.
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` was just found; `pid` is a live local. A window gone meanwhile makes
+    // both calls fail harmlessly.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+    let cds = COPYDATASTRUCT {
+        dwData: MAGIC,
+        cbData: size,
+        lpData: data.as_ptr() as *mut _,
+    };
+    let mut result = 0usize;
+    // SAFETY: `cds` and `data` outlive the call; Windows copies the bytes to the receiver
+    // and only reads them.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM((&raw const cds) as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            SEND_TIMEOUT_MS,
+            Some(&mut result),
+        )
+    };
+    if sent.0 == 0 {
+        return Err(WinError::last("single instance: send the arguments"));
+    }
+    if result != 1 {
+        return Err(WinError::failed(
+            "single instance: the running copy refused the arguments",
+        ));
+    }
+    Ok(())
+}
+
+/// Each argument as UTF-8 followed by a NUL byte. Command-line arguments cannot hold NUL.
+fn encode(args: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for a in args {
+        out.extend_from_slice(a.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+fn decode(bytes: &[u8]) -> Vec<String> {
+    let mut args: Vec<String> = bytes
+        .split(|b| *b == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    // What follows the last NUL is empty.
+    args.pop();
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+
+    /// The race behind the flaky `uninstall-cleanup` test (2026-12-02): Core answered the
+    /// quit request and was ending between the window lookup and the look at its program
+    /// file, which then cannot be read; it was taken for another program's.
+    #[test]
+    fn an_ended_copy_reads_as_ending_not_as_another_program() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "exit"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // `child` keeps its handle until dropped, so the id is not reused meanwhile.
+        let copy = process::open(child.id()).unwrap();
+        child.wait().unwrap();
+        assert_eq!(process::image_is_one_of(&copy, &["facet.exe"]), None);
+    }
+
+    /// Core's way to the windows helper: nothing to reach while no copy runs (Core
+    /// then starts one), and the running copy's own handler gets the words, with no process
+    /// started.
+    #[test]
+    fn forward_to_running_reaches_a_running_copy_or_says_none_runs() {
+        let name = format!("forward-test-{}", std::process::id());
+        let words = vec!["settings".to_owned(), "about".to_owned()];
+        assert!(!forward_to_running(&name, &words).unwrap(), "no copy yet");
+
+        let Launch::First(guard) = single_instance(&name, &[]).unwrap() else {
+            panic!("the test's instance is taken");
+        };
+        let (tx, rx) = mpsc::channel();
+        guard.on_args(move |args| {
+            let _ = tx.send(args);
+        });
+        assert!(forward_to_running(&name, &words).unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), words);
+
+        drop(guard);
+        assert!(
+            !forward_to_running(&name, &words).unwrap(),
+            "the copy ended"
+        );
+    }
+}

@@ -1,0 +1,1147 @@
+//! Queries about the system: DPI awareness, look, folders, monitors and the input desktop.
+//! Also the small window helpers the other modules share.
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+
+use snip_geometry::{Layout, Monitor, MonitorId, Rect};
+use windows::Foundation::TypedEventHandler;
+use windows::UI::ViewManagement::{UIColorType, UISettings};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE, HWND,
+    LPARAM, RECT, WIN32_ERROR,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromWindow,
+};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
+    OpenInputDesktop, UOI_NAME,
+};
+use windows::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, AVRT_PRIORITY_HIGH, AttachThreadInput,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
+    GetPriorityClass, GetProcessTimes, GetThreadPriority, IDLE_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, SetPriorityClass, SetThreadPriority,
+    THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
+};
+use windows::Win32::UI::HiDpi::{
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
+    GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Screenshots, FOLDERID_Videos, KF_FLAG_DONT_VERIFY, QUERY_USER_NOTIFICATION_STATE,
+    QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHGetKnownFolderPath,
+    SHQueryUserNotificationState, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
+    GetCursorInfo, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_MESSAGE, IsIconic, MSG, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETMOUSEHOVERTIME,
+    SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
+};
+use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, w};
+
+use crate::{RegistryStore, Store, WinError};
+
+/// Windows' default accent colour, #0078D4, as BGRA. Used when the accent cannot be read.
+const DEFAULT_ACCENT: [u8; 4] = [0xD4, 0x78, 0x00, 0xFF];
+
+/// Makes the process per-monitor DPI aware (version 2), so every coordinate is in physical
+/// pixels. Succeeds as well when the process already has that awareness.
+pub fn set_dpi_awareness() -> Result<(), WinError> {
+    // SAFETY: the argument is a constant context Windows defines.
+    match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // SAFETY: both contexts are valid: one from Windows, one a defined constant.
+            let already = unsafe {
+                AreDpiAwarenessContextsEqual(
+                    GetThreadDpiAwarenessContext(),
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                )
+            };
+            if already.as_bool() {
+                Ok(())
+            } else {
+                Err(WinError::from_win("SetProcessDpiAwarenessContext", &e))
+            }
+        }
+    }
+}
+
+/// Windows' "Animation effects" setting. True when it cannot be read.
+pub fn animations_enabled() -> bool {
+    let mut on = BOOL(1);
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the pointer, which is valid.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || on.as_bool()
+}
+
+/// How long the pointer must rest over something before its tooltip shows: Windows' mouse
+/// hover time (`SPI_GETMOUSEHOVERTIME`), 400 ms when it cannot be read.
+pub fn mouse_hover_time() -> std::time::Duration {
+    let mut ms: u32 = 400;
+    // SAFETY: SPI_GETMOUSEHOVERTIME writes one UINT to the pointer, which is valid.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEHOVERTIME,
+            0,
+            Some((&raw mut ms).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if read.is_err() || ms == 0 {
+        ms = 400;
+    }
+    std::time::Duration::from_millis(u64::from(ms))
+}
+
+/// Runs `f` on this thread inside COM's multithreaded apartment, joined for the call and
+/// left after it: for a thread of snip's own that reads WinRT (`UISettings`) before any
+/// other code on it has chosen an apartment. A thread already in an apartment keeps it.
+pub fn with_mta<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: plain call; balanced by CoUninitialize below when it succeeded.
+    let joined = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let out = f();
+    if joined {
+        // SAFETY: matches the successful CoInitializeEx above, on this thread; `f` has
+        // returned, and what it made of COM's is gone with it.
+        unsafe { CoUninitialize() };
+    }
+    out
+}
+
+/// When this process was created, in microseconds since 1970 (the clock
+/// `GetSystemTimePreciseAsFileTime` reads); `None` when Windows does not say.
+pub fn process_created_unix_us() -> Option<u128> {
+    /// From 1601 (FILETIME's start) to 1970, in 100 ns units.
+    const UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the pseudo handle needs no closing; the four are live locals the call writes.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Some(u128::from(ticks.checked_sub(UNIX_EPOCH_100NS)? / 10))
+}
+
+/// True when Windows' app mode is dark. False when it cannot be read.
+pub fn is_dark_mode() -> bool {
+    RegistryStore
+        .read(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme",
+        )
+        .as_deref()
+        == Some("0")
+}
+
+/// Windows' "Transparency effects" setting (Personalisation > Colours). True when it cannot
+/// be read, as that is Windows' default.
+pub fn transparency_effects_enabled() -> bool {
+    RegistryStore
+        .read(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "EnableTransparency",
+        )
+        .as_deref()
+        != Some("0")
+}
+
+/// Windows' battery saver (energy saver) is on (`SYSTEM_POWER_STATUS::SystemStatusFlag`).
+/// False when it cannot be read.
+pub fn energy_saver_on() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `status` is a live local the call writes into.
+    let read = unsafe { GetSystemPowerStatus(&mut status) };
+    read.is_ok() && status.SystemStatusFlag == 1
+}
+
+/// Whether snip's panels may be acrylic, as WinUI decides for its in-app acrylic: Windows'
+/// "Transparency effects" on and the energy saver off; otherwise they are opaque.
+pub fn acrylic_allowed() -> bool {
+    transparency_effects_enabled() && !energy_saver_on()
+}
+
+/// The shade of Windows' accent colour that WinUI uses for accent glyphs and marks
+/// (AccentTextFillColorPrimary): AccentLight2 in dark mode, AccentDark1 in light mode. As
+/// BGRA; the shades of Windows' default blue when it cannot be read.
+pub fn accent_color_for_theme(dark: bool) -> [u8; 4] {
+    let (kind, fallback) = if dark {
+        (UIColorType::AccentLight2, [0xFF, 0xC2, 0x4C, 0xFF])
+    } else {
+        (UIColorType::AccentDark1, [0xB8, 0x5F, 0x00, 0xFF])
+    };
+    match UISettings::new().and_then(|s| s.GetColorValue(kind)) {
+        Ok(c) => [c.B, c.G, c.R, c.A],
+        Err(_) => fallback,
+    }
+}
+
+/// Windows' accent colour as BGRA, or Windows' default blue when it cannot be read.
+pub fn accent_color() -> [u8; 4] {
+    match UISettings::new().and_then(|s| s.GetColorValue(UIColorType::Accent)) {
+        Ok(c) => [c.B, c.G, c.R, c.A],
+        Err(_) => DEFAULT_ACCENT,
+    }
+}
+
+/// Calls a function each time Windows' colours change (dark or light mode, the accent
+/// colour), for as long as it is kept: `UISettings.ColorValuesChanged`. Dropping it stops
+/// the calls.
+pub struct ColourWatch {
+    settings: UISettings,
+    token: i64,
+}
+
+impl ColourWatch {
+    /// Calls `changed` after each change, on a thread of Windows' choosing, not the caller's.
+    pub fn start(changed: impl Fn() + Send + 'static) -> Result<ColourWatch, WinError> {
+        let settings =
+            UISettings::new().map_err(|e| WinError::from_win("colour watch: UISettings", &e))?;
+        let handler = TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
+            changed();
+            Ok(())
+        });
+        let token = settings
+            .ColorValuesChanged(&handler)
+            .map_err(|e| WinError::from_win("colour watch: ColorValuesChanged", &e))?;
+        Ok(ColourWatch { settings, token })
+    }
+}
+
+impl Drop for ColourWatch {
+    fn drop(&mut self) {
+        let _ = self.settings.RemoveColorValuesChanged(self.token);
+    }
+}
+
+/// Hands `address` (a web link, a `mailto:` or a `tel:` address, or one of snip's own fixed
+/// `ms-settings:` pages) to Windows to open in the program the user chose for it
+/// (`ShellExecuteW` with "open", shown normally). Call it on the UI thread, and only with an
+/// address checked to be one of those kinds: Windows opens whatever it is given. An address
+/// holding a NUL character is refused.
+pub fn open_address(address: &str) -> Result<(), WinError> {
+    if address.is_empty() || address.contains('\0') {
+        return Err(WinError::failed("ShellExecuteW: address"));
+    }
+    let file = HSTRING::from(address);
+    // SAFETY: both strings are live, NUL-terminated wide strings for the call's length
+    // (`w!` is static, `file` lives to the end of the function); no window, parameters or
+    // directory are passed, which ShellExecuteW allows.
+    let done = unsafe { ShellExecuteW(None, w!("open"), &file, None, None, SW_SHOWNORMAL) };
+    // Above 32 is success; 32 or less is an error code (SE_ERR_*, Win32 codes).
+    let code = done.0 as usize;
+    if code > 32 {
+        Ok(())
+    } else {
+        let code = u32::try_from(code).unwrap_or(0);
+        Err(WinError::from_win32("ShellExecuteW", WIN32_ERROR(code)))
+    }
+}
+
+/// Opens an Explorer window on the folder holding `file` with `file` selected
+/// (`SHOpenFolderAndSelectItems`, its item list from `ILCreateFromPathW`). Initialises COM
+/// on the calling thread for the call (single-threaded, as the shell wants); run it on a
+/// worker thread: Explorer may take a moment to answer.
+pub fn show_in_folder(file: &std::path::Path) -> Result<(), WinError> {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let name = HSTRING::from(file.as_os_str());
+    // SAFETY: plain call; balanced by CoUninitialize below when it succeeded.
+    let com =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+    // SAFETY: `name` is a live NUL-terminated wide string for the call; the item list made
+    // is freed once with ILFree. With no child items, the list names the one item to select.
+    let done = unsafe {
+        let item = ILCreateFromPathW(&name);
+        if item.is_null() {
+            Err(WinError::failed("ILCreateFromPathW"))
+        } else {
+            let r = SHOpenFolderAndSelectItems(item, None, 0)
+                .map_err(|e| WinError::new("SHOpenFolderAndSelectItems", e.code().0));
+            ILFree(Some(item.cast_const()));
+            r
+        }
+    };
+    if com {
+        // SAFETY: matches the successful CoInitializeEx above, on this thread.
+        unsafe { CoUninitialize() };
+    }
+    done
+}
+
+/// Writes `text` to the console of the program that started this one (a terminal running
+/// `facet.exe ...`), or to standard output where it was redirected. facet.exe is a windowed
+/// program with no console of its own; this one is let go again afterwards, so closing the
+/// terminal never ends a Core that keeps running. Nothing happens without either.
+pub fn print_to_console(text: &str) {
+    use std::io::Write;
+    // SAFETY: plain calls; a process with no parent console makes AttachConsole fail, which
+    // leaves only a redirected standard output.
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok();
+    // SAFETY: plain call; the handle is only checked, not closed.
+    let std_out =
+        unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+    if std_out {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(text.as_bytes());
+        let _ = out.flush();
+    } else if attached
+        && let Ok(mut console) = std::fs::OpenOptions::new().write(true).open("CONOUT$")
+    {
+        let _ = console.write_all(text.as_bytes());
+    }
+    if attached {
+        // SAFETY: plain call; detaches the console attached above.
+        let _ = unsafe { FreeConsole() };
+    }
+}
+
+/// The Screenshots known folder (normally `Pictures\Screenshots`), following redirection.
+/// The folder may not exist yet.
+pub fn screenshots_folder() -> Result<PathBuf, WinError> {
+    known_folder(&FOLDERID_Screenshots, "SHGetKnownFolderPath(Screenshots)")
+}
+
+/// The Videos known folder, following redirection. The folder may not exist yet.
+pub fn videos_folder() -> Result<PathBuf, WinError> {
+    known_folder(&FOLDERID_Videos, "SHGetKnownFolderPath(Videos)")
+}
+
+/// Where recordings are saved for the setting `setting`: the Screen Recordings folder in the
+/// Videos known folder when it is empty, otherwise the folder it names (an absolute path).
+/// The folder is created if it is missing: for a save.
+pub fn recordings_folder(setting: &str) -> Result<PathBuf, WinError> {
+    let folder = recordings_path(setting)?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|_| WinError::failed("recordings_folder: cannot create the folder"))?;
+    Ok(folder)
+}
+
+/// [`recordings_folder`] without touching the disk: where recordings go, to show it.
+pub fn recordings_path(setting: &str) -> Result<PathBuf, WinError> {
+    recordings_path_in(&videos_folder()?, setting)
+}
+
+/// [`recordings_path`] for a given Videos folder.
+fn recordings_path_in(videos: &std::path::Path, setting: &str) -> Result<PathBuf, WinError> {
+    let setting = setting.trim();
+    if setting.is_empty() {
+        return Ok(videos.join("Screen Recordings"));
+    }
+    let path = PathBuf::from(setting);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(WinError::failed(
+            "recordings_folder: the folder setting is not an absolute path",
+        ))
+    }
+}
+
+fn known_folder(id: &GUID, context: &'static str) -> Result<PathBuf, WinError> {
+    // SAFETY: `id` points to a valid GUID; no token means the current user.
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None) }
+        .map_err(|e| WinError::from_win(context, &e))?;
+    // SAFETY: on success `path` is a NUL-terminated string Windows allocated.
+    let text = OsString::from_wide(unsafe { path.as_wide() });
+    // SAFETY: the string came from SHGetKnownFolderPath, which says to free it this way;
+    // it is not used afterwards.
+    unsafe { CoTaskMemFree(Some(path.0 as *const _)) };
+    Ok(PathBuf::from(text))
+}
+
+/// The monitors and their places on the virtual desktop, in physical pixels. Needs
+/// [`set_dpi_awareness`] first, or Windows reports scaled coordinates.
+pub fn monitors() -> Result<Layout, WinError> {
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the callback only pushes to `handles`, which outlives the call.
+    let listed = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_monitor),
+            LPARAM((&raw mut handles) as isize),
+        )
+    };
+    if !listed.as_bool() {
+        return Err(WinError::last("EnumDisplayMonitors"));
+    }
+    let hdr = hdr_by_device();
+    let mut list = Vec::with_capacity(handles.len());
+    for (index, h) in handles.into_iter().enumerate() {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `info` is a MONITORINFOEXW with cbSize set, which GetMonitorInfoW accepts
+        // through a MONITORINFO pointer.
+        if !unsafe { GetMonitorInfoW(h, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+            return Err(WinError::last("GetMonitorInfoW"));
+        }
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        // SAFETY: `h` came from EnumDisplayMonitors; both pointers are valid.
+        unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+            .map_err(|e| WinError::from_win("GetDpiForMonitor", &e))?;
+        let device = until_nul(&info.szDevice);
+        let r = info.monitorInfo.rcMonitor;
+        let fallback_id = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        list.push(Monitor {
+            id: MonitorId(display_number(&device).unwrap_or(fallback_id)),
+            bounds: Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            scale_percent: ((dpi_x * 100 + 48) / 96).clamp(100, 500),
+            hdr: hdr
+                .iter()
+                .any(|(name, on)| *on && name.eq_ignore_ascii_case(&device)),
+        });
+    }
+    Layout::new(list).map_err(|_| WinError::failed("monitors: Windows reported an invalid layout"))
+}
+
+unsafe extern "system" fn collect_monitor(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+    // SAFETY: `data` is the `&mut Vec<HMONITOR>` that `monitors` passed, alive during the
+    // enumeration and used by nothing else meanwhile.
+    let handles = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+    handles.push(h);
+    BOOL(1)
+}
+
+/// `\\.\DISPLAY3` -> 3.
+fn display_number(device: &str) -> Option<u32> {
+    let digits = device.trim_start_matches(|c: char| !c.is_ascii_digit());
+    digits.parse().ok()
+}
+
+/// For each active display path: its GDI device name and whether HDR is on.
+fn hdr_by_device() -> Vec<(String, bool)> {
+    let Some(paths) = active_paths() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: p.sourceInfo.adapterId,
+                id: p.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the header describes `source`, whose size it states.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+            continue;
+        }
+        let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: p.targetInfo.adapterId,
+                id: p.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the header describes `color`, whose size it states.
+        let hdr = unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } == 0 && {
+            // SAFETY: every bit pattern of the union is a valid u32.
+            let bits = unsafe { color.Anonymous.value };
+            // Bit 1 advancedColorEnabled, bit 2 wideColorEnforced: HDR is "enabled and not
+            // merely wide colour".
+            bits & 0b10 != 0 && bits & 0b100 == 0
+        };
+        out.push((until_nul(&source.viewGdiDeviceName), hdr));
+    }
+    out
+}
+
+fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    for _ in 0..3 {
+        let (mut n_paths, mut n_modes) = (0u32, 0u32);
+        // SAFETY: both pointers are valid.
+        let sized = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes)
+        };
+        if sized != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+        // SAFETY: an all-zero DISPLAYCONFIG_MODE_INFO is a valid value of this plain C struct.
+        let mut modes =
+            vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>() }; n_modes as usize];
+        // SAFETY: the arrays hold the element counts passed with them.
+        let got = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut n_paths,
+                paths.as_mut_ptr(),
+                &mut n_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if got == ERROR_SUCCESS {
+            paths.truncate(n_paths as usize);
+            return Some(paths);
+        }
+        if got != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        // The layout changed between the two calls; ask again.
+    }
+    None
+}
+
+/// False on the lock screen, the secure desktop (UAC, Ctrl+Alt+Del) and any other desktop
+/// than the user's normal one.
+pub fn desktop_is_interactive() -> bool {
+    // SAFETY: plain call; the handle is closed below.
+    let Ok(desk) =
+        (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) })
+    else {
+        return false;
+    };
+    let mut name = [0u16; 64];
+    let mut needed = 0u32;
+    // SAFETY: the buffer and its stated size match; `desk` is a valid desktop handle.
+    let read = unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desk.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            size_of_val(&name) as u32,
+            Some(&mut needed),
+        )
+    };
+    // SAFETY: `desk` came from OpenInputDesktop and is not used afterwards.
+    let _ = unsafe { CloseDesktop(desk) };
+    read.is_ok() && until_nul(&name).eq_ignore_ascii_case("Default")
+}
+
+/// What `SHQueryUserNotificationState` reports, by the name of its `QUNS_*` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationState {
+    /// `QUNS_NOT_PRESENT`: a screen saver runs, the machine is locked, or a non-active
+    /// Fast User Switching session is in progress.
+    NotPresent,
+    /// `QUNS_BUSY`: a full-screen program runs (a borderless game, a browser in F11, a
+    /// video player), or a presentation-mode program.
+    Busy,
+    /// `QUNS_RUNNING_D3D_FULL_SCREEN`: an exclusive full-screen Direct3D program runs.
+    RunningD3dFullScreen,
+    /// `QUNS_PRESENTATION_MODE`: presentation settings are on.
+    PresentationMode,
+    /// `QUNS_ACCEPTS_NOTIFICATIONS`: none of the others.
+    AcceptsNotifications,
+    /// `QUNS_QUIET_TIME`: the first hour after a new user's first sign-in.
+    QuietTime,
+    /// `QUNS_APP`: a Windows Store app is in front.
+    App,
+    /// A value this build does not know.
+    Other(i32),
+    /// The call failed.
+    Unreadable,
+}
+
+impl NotificationState {
+    fn from_quns(state: QUERY_USER_NOTIFICATION_STATE) -> NotificationState {
+        match state {
+            QUNS_NOT_PRESENT => NotificationState::NotPresent,
+            QUNS_BUSY => NotificationState::Busy,
+            QUNS_RUNNING_D3D_FULL_SCREEN => NotificationState::RunningD3dFullScreen,
+            QUNS_PRESENTATION_MODE => NotificationState::PresentationMode,
+            QUNS_ACCEPTS_NOTIFICATIONS => NotificationState::AcceptsNotifications,
+            QUNS_QUIET_TIME => NotificationState::QuietTime,
+            QUNS_APP => NotificationState::App,
+            QUERY_USER_NOTIFICATION_STATE(n) => NotificationState::Other(n),
+        }
+    }
+}
+
+impl std::fmt::Display for NotificationState {
+    /// The `QUNS_*` name, for the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            NotificationState::NotPresent => "QUNS_NOT_PRESENT",
+            NotificationState::Busy => "QUNS_BUSY",
+            NotificationState::RunningD3dFullScreen => "QUNS_RUNNING_D3D_FULL_SCREEN",
+            NotificationState::PresentationMode => "QUNS_PRESENTATION_MODE",
+            NotificationState::AcceptsNotifications => "QUNS_ACCEPTS_NOTIFICATIONS",
+            NotificationState::QuietTime => "QUNS_QUIET_TIME",
+            NotificationState::App => "QUNS_APP",
+            NotificationState::Other(n) => return write!(f, "QUNS({n})"),
+            NotificationState::Unreadable => "unreadable",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Whether a full-screen program is in front, from what Windows reports: an exclusive
+/// full-screen Direct3D program always is; a `QUNS_BUSY` program is when its window covers
+/// its whole monitor (a borderless game, a browser in F11, a video player, or an exclusive
+/// game that Windows reports as busy, as Battlefield 6 does).
+fn is_full_screen_app(state: NotificationState, covers_monitor: bool) -> bool {
+    match state {
+        NotificationState::RunningD3dFullScreen => true,
+        NotificationState::Busy => covers_monitor,
+        _ => false,
+    }
+}
+
+/// Whether `window` covers all of `monitor` (it may reach past it).
+fn covers(window: Rect, monitor: Rect) -> bool {
+    window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
+}
+
+/// What [`full_screen_game_monitor`] read, kept for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullScreenCheck {
+    /// What `SHQueryUserNotificationState` reported.
+    pub state: NotificationState,
+    /// The foreground window covers its whole monitor.
+    pub covers_monitor: bool,
+    /// The pointer is hidden (`GetCursorInfo` flags without `CURSOR_SHOWING`).
+    pub pointer_hidden: bool,
+    /// The bounds of the monitor holding the foreground window (the nearest one), physical
+    /// pixels; `None` without a foreground window or when it cannot be read.
+    pub monitor: Option<Rect>,
+}
+
+impl FullScreenCheck {
+    /// Whether a full-screen program is in front (the rule is on
+    /// [`full_screen_game_monitor`]). The overlay then opens without taking the focus, so
+    /// the program is not minimised.
+    pub fn is_full_screen_app(&self) -> bool {
+        is_full_screen_app(self.state, self.covers_monitor)
+    }
+
+    /// Whether a full-screen game holds the pointer: a full-screen program is in front and
+    /// the pointer is hidden, so nothing could be selected on an overlay.
+    pub fn is_game(&self) -> bool {
+        self.is_full_screen_app() && self.pointer_hidden
+    }
+
+    /// The bounds of the game's monitor when [`FullScreenCheck::is_game`], else `None`: it
+    /// is captured at once, with no overlay.
+    pub fn game_monitor(&self) -> Option<Rect> {
+        self.monitor.filter(|_| self.is_game())
+    }
+}
+
+/// Whether a full-screen program is in front, whether it holds the pointer, and on which
+/// monitor. A full-screen program is in front when `SHQueryUserNotificationState` reports
+/// `QUNS_RUNNING_D3D_FULL_SCREEN`, or reports `QUNS_BUSY` while the foreground window covers
+/// its whole monitor ([`FullScreenCheck::is_full_screen_app`]); it is a game holding the
+/// pointer when the pointer is hidden as well ([`FullScreenCheck::game_monitor`] gives its
+/// monitor). The fields say what was read, for the log. Only reads: no window, focus or setting changes. Needs
+/// [`set_dpi_awareness`] first, or Windows reports scaled coordinates.
+pub fn full_screen_game_monitor() -> FullScreenCheck {
+    // SAFETY: plain call; the state is returned by value.
+    let state = match unsafe { SHQueryUserNotificationState() } {
+        Ok(s) => NotificationState::from_quns(s),
+        Err(_) => NotificationState::Unreadable,
+    };
+    // SAFETY: plain call.
+    let foreground = unsafe { GetForegroundWindow() };
+    let (monitor, covers_monitor) = if foreground.is_invalid() {
+        (None, false)
+    } else {
+        let monitor = monitor_of(foreground);
+        let mut r = RECT::default();
+        // SAFETY: `r` is a live local; a vanished window makes the call fail, which is
+        // checked.
+        let window = unsafe { GetWindowRect(foreground, &mut r) }
+            .ok()
+            .map(|()| Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            });
+        let covered = matches!((window, monitor), (Some(w), Some(m)) if covers(w, m));
+        (monitor, covered)
+    };
+    FullScreenCheck {
+        state,
+        covers_monitor,
+        pointer_hidden: pointer_hidden(),
+        monitor,
+    }
+}
+
+/// Whether the pointer is hidden the way a game hides it: `GetCursorInfo`'s flags are neither
+/// `CURSOR_SHOWING` nor `CURSOR_SUPPRESSED`. A suppressed pointer (the last input came from
+/// touch or a pen) comes back with the next mouse move, so it is not hidden. False when it
+/// cannot be read.
+fn pointer_hidden() -> bool {
+    let mut info = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a CURSORINFO with cbSize set, as the call requires.
+    unsafe { GetCursorInfo(&mut info) }.is_ok() && hidden_flags(info.flags.0)
+}
+
+/// The decision of [`pointer_hidden`] on `GetCursorInfo`'s flags.
+fn hidden_flags(flags: u32) -> bool {
+    flags & (CURSOR_SHOWING.0 | CURSOR_SUPPRESSED.0) == 0
+}
+
+/// The bounds of the monitor holding `window` (the nearest one), physical pixels.
+fn monitor_of(window: HWND) -> Option<Rect> {
+    // SAFETY: an invalid or vanished window handle makes MonitorFromWindow fall back to the
+    // nearest monitor or return null, which is checked.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a MONITORINFO with cbSize set; `monitor` came from Windows.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let r = info.rcMonitor;
+    Some(Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
+}
+
+/// Brings `hwnd` to the foreground and gives it the keyboard focus, by attaching to the
+/// input of the current foreground window's thread for the moment (the method that passed
+/// on 2026-11-07). Call it on the thread that owns `hwnd`. True when `hwnd` is the
+/// foreground window afterwards.
+pub fn take_foreground(hwnd: isize) -> bool {
+    try_foreground(hwnd).ours
+}
+
+/// How a [`try_foreground`] went, step by step, for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForegroundTry {
+    /// The foreground window's thread was another, so its input was attached.
+    pub attach_tried: bool,
+    /// That attachment succeeded.
+    pub attached: bool,
+    /// `SetForegroundWindow` reported success.
+    pub set: bool,
+    /// `hwnd` is the foreground window afterwards.
+    pub ours: bool,
+}
+
+/// [`take_foreground`], telling which step held where it failed.
+pub fn try_foreground(hwnd: isize) -> ForegroundTry {
+    let target = HWND(hwnd as *mut _);
+    // SAFETY: plain calls; an invalid window handle makes them fail, not misbehave. The
+    // input attachment is undone before returning.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let their_thread = GetWindowThreadProcessId(foreground, None);
+        let our_thread = GetCurrentThreadId();
+        let attach_tried = their_thread != 0 && their_thread != our_thread;
+        let attached = attach_tried && AttachThreadInput(our_thread, their_thread, true).as_bool();
+        let set = SetForegroundWindow(target).as_bool();
+        let _ = SetFocus(Some(target));
+        if attached {
+            let _ = AttachThreadInput(our_thread, their_thread, false);
+        }
+        ForegroundTry {
+            attach_tried,
+            attached,
+            set,
+            ours: GetForegroundWindow() == target,
+        }
+    }
+}
+
+/// Lets the process `pid` bring a window to the front, as a launch that hands work to it
+/// must (snip-ui sending Core a capture). Fails harmlessly when this program holds no such
+/// right (it is not in front and did not receive the last input).
+pub fn allow_foreground(pid: u32) {
+    // SAFETY: a plain call with a process id.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
+}
+
+/// Restores `hwnd` if it is minimised, then brings it to the foreground with the keyboard
+/// focus ([`take_foreground`]). For a program that a second launch of itself asked to show
+/// a window it already has: that launch hands over its right to the foreground first
+/// (`single_instance` does). Call it on the thread that owns `hwnd`.
+pub fn bring_to_front(hwnd: isize) -> bool {
+    let target = HWND(hwnd as *mut _);
+    // SAFETY: plain calls; an invalid window handle makes them fail, not misbehave.
+    unsafe {
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+    }
+    take_foreground(hwnd)
+}
+
+/// What `GetThreadPriority` returns on failure (`THREAD_PRIORITY_ERROR_RETURN`, in a
+/// `windows` feature this crate does not otherwise need).
+const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
+
+/// The MMCSS task the UI thread joins while the overlay is open ([`raise_priority`]).
+/// "Games" (Scheduling Category Medium by default: priorities 16 to 22 while its program is
+/// in front, with SystemResponsiveness' share of the processor left to other work) is
+/// meant for a program's frame loop; "Pro Audio" (High, 23 to 26) would sit above nearly
+/// everything for a UI thread that also handles input, and "Capture" is for media capture.
+pub const MMCSS_TASK: &str = "Games";
+
+/// The process's priority class and the calling thread's priority, raised for a while
+/// (see [`raise_priority`]) and put back as they were when dropped, the thread's MMCSS
+/// registration first. Drop it on the thread that made it.
+#[derive(Debug)]
+pub struct PriorityBoost {
+    /// The process's class before, when it was changed.
+    class: Option<PROCESS_CREATION_FLAGS>,
+    /// The thread's priority before, when it was changed.
+    thread: Option<THREAD_PRIORITY>,
+    /// The thread's MMCSS task ([`MMCSS_TASK`]) while it is in it.
+    mmcss: Option<HANDLE>,
+    /// Why the thread could not join the task.
+    mmcss_error: Option<WinError>,
+    /// Whether the thread's priority within the task was raised (`AvSetMmThreadPriority`).
+    mmcss_high: bool,
+}
+
+impl PriorityBoost {
+    /// Whether anything was raised; for the log.
+    pub fn raised(&self) -> (bool, bool) {
+        (self.class.is_some(), self.thread.is_some())
+    }
+
+    /// For the log: whether the thread joined [`MMCSS_TASK`] (with its priority within the
+    /// task raised to High, `true` inside), or why not.
+    pub fn mmcss(&self) -> Result<bool, WinError> {
+        self.mmcss_error.map_or(Ok(self.mmcss_high), Err)
+    }
+}
+
+/// Raises the process to Above Normal and the calling thread to Highest, so the overlay's
+/// frames are not held up behind a busy full-screen game. Neither needs a privilege. A
+/// process already above Above Normal (or a thread already at Highest or above) is left
+/// alone; a change Windows refuses (a job object may cap the priority) is skipped.
+///
+/// The thread also joins the MMCSS task [`MMCSS_TASK`] (`AvSetMmThreadCharacteristicsW`),
+/// at High priority within it (`AvSetMmThreadPriority`): the Multimedia Class Scheduler
+/// then keeps it scheduled ahead of ordinary work, so a refresh does not go without a frame
+/// when another thread holds the processor. MMCSS sets the thread's priority itself while
+/// it is registered; dropping the boost leaves the task first (`AvRevertMmThreadCharacteristics`).
+/// A refusal (the service off, the task missing) is only reported ([`PriorityBoost::mmcss`]).
+pub fn raise_priority() -> PriorityBoost {
+    // SAFETY: pseudo handles of the current process and thread; plain calls.
+    unsafe {
+        let process = GetCurrentProcess();
+        let before = GetPriorityClass(process);
+        let low = [
+            IDLE_PRIORITY_CLASS.0,
+            BELOW_NORMAL_PRIORITY_CLASS.0,
+            NORMAL_PRIORITY_CLASS.0,
+        ];
+        let class = (before != 0 && low.contains(&before))
+            .then_some(PROCESS_CREATION_FLAGS(before))
+            .filter(|_| SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS).is_ok());
+        let thread_handle = GetCurrentThread();
+        let was = GetThreadPriority(thread_handle);
+        let thread = (was != THREAD_PRIORITY_ERROR_RETURN && was < THREAD_PRIORITY_HIGHEST.0)
+            .then_some(THREAD_PRIORITY(was))
+            .filter(|_| SetThreadPriority(thread_handle, THREAD_PRIORITY_HIGHEST).is_ok());
+        let task = wide(MMCSS_TASK);
+        let mut index = 0u32;
+        let joined = AvSetMmThreadCharacteristicsW(PCWSTR(task.as_ptr()), &mut index)
+            .map_err(|e| WinError::from_win("AvSetMmThreadCharacteristicsW", &e));
+        let mmcss_high = joined
+            .as_ref()
+            .is_ok_and(|h| AvSetMmThreadPriority(*h, AVRT_PRIORITY_HIGH).is_ok());
+        PriorityBoost {
+            class,
+            thread,
+            mmcss: joined.ok(),
+            mmcss_error: joined.err(),
+            mmcss_high,
+        }
+    }
+}
+
+impl Drop for PriorityBoost {
+    fn drop(&mut self) {
+        // SAFETY: pseudo handles of the current process and thread; plain calls.
+        unsafe {
+            // Left first, so the thread's own priority is the one MMCSS took over.
+            if let Some(h) = self.mmcss.take() {
+                let _ = AvRevertMmThreadCharacteristics(h);
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = SetThreadPriority(GetCurrentThread(), t);
+            }
+            if let Some(c) = self.class.take() {
+                let _ = SetPriorityClass(GetCurrentProcess(), c);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers for the other modules
+
+/// `s` as UTF-16 with a closing NUL.
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The text before the first NUL.
+fn until_nul(buf: &[u16]) -> String {
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Creates a window of class `class` (registered here if needed) that is never shown. Its
+/// title is the class name. A message-only window gets no broadcasts; a hidden top-level
+/// one gets power and display broadcasts too.
+pub(crate) fn create_window(
+    class: &[u16],
+    proc: WNDPROC,
+    message_only: bool,
+) -> Result<HWND, WinError> {
+    // SAFETY: no module name means this program's own module.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| WinError::from_win("GetModuleHandleW", &e))?;
+    let wc = WNDCLASSW {
+        lpfnWndProc: proc,
+        hInstance: module.into(),
+        lpszClassName: PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    // SAFETY: `wc` is filled in and `class` is NUL-terminated and outlives the class: callers
+    // pass names that stay alive or are registered again with the same text.
+    if unsafe { RegisterClassW(&wc) } == 0 {
+        let e = windows::core::Error::from_thread();
+        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(WinError::from_win("RegisterClassW", &e));
+        }
+    }
+    let parent = message_only.then_some(HWND_MESSAGE);
+    // SAFETY: the class is registered; the strings are NUL-terminated and outlive the call.
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(class.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            None,
+            Some(module.into()),
+            None,
+        )
+    }
+    .map_err(|e| WinError::from_win("CreateWindowExW", &e))
+}
+
+/// Runs this thread's message loop until `WM_QUIT`.
+pub(crate) fn run_message_loop() {
+    let mut msg = MSG::default();
+    // SAFETY: `msg` is valid for each call; the loop ends on WM_QUIT (0) or an error (-1).
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        // SAFETY: `msg` was filled in by GetMessageW.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn suppressed_pointer_is_not_hidden() {
+        assert!(hidden_flags(0));
+        assert!(!hidden_flags(CURSOR_SHOWING.0));
+        assert!(!hidden_flags(CURSOR_SUPPRESSED.0));
+    }
+
+    use super::*;
+
+    #[test]
+    fn recordings_folder_default_is_videos_screen_recordings() {
+        let videos = videos_folder().unwrap();
+        assert_eq!(
+            recordings_path_in(&videos, "").unwrap(),
+            videos.join("Screen Recordings")
+        );
+        // A named folder is used as given, and created if missing.
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/snip-win-recordings");
+        let _ = std::fs::remove_dir_all(&parent);
+        let named = parent.join("clips");
+        let got = recordings_folder(named.to_str().unwrap()).unwrap();
+        assert_eq!(got, named);
+        assert!(named.is_dir());
+        assert!(recordings_folder("clips").is_err());
+    }
+
+    /// Showing where recordings go (the settings page) never makes the folder; only a save
+    /// does.
+    #[test]
+    fn resolving_the_recordings_folder_does_not_create_it() {
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/snip-win-recordings-resolve");
+        let _ = std::fs::remove_dir_all(&parent);
+        let named = parent.join("clips");
+        assert_eq!(recordings_path(named.to_str().unwrap()).unwrap(), named);
+        assert!(!parent.exists(), "nothing is made on the disk");
+        assert!(recordings_path("clips").is_err());
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// Exclusive full screen whatever the window, busy only covering its monitor, no other
+    /// state ever.
+    #[test]
+    fn full_screen_apps_by_notification_state() {
+        use NotificationState::*;
+        for (state, covering, not_covering) in [
+            (RunningD3dFullScreen, true, true),
+            (Busy, true, false),
+            (NotPresent, false, false),
+            (PresentationMode, false, false),
+            (AcceptsNotifications, false, false),
+            (QuietTime, false, false),
+            (App, false, false),
+            (Other(42), false, false),
+            (Unreadable, false, false),
+        ] {
+            assert_eq!(is_full_screen_app(state, true), covering, "{state}");
+            assert_eq!(is_full_screen_app(state, false), not_covering, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_game_is_a_full_screen_app_with_the_pointer_hidden() {
+        let check = |state, covers_monitor, pointer_hidden| FullScreenCheck {
+            state,
+            covers_monitor,
+            pointer_hidden,
+            monitor: None,
+        };
+        let busy = NotificationState::Busy;
+        let exclusive = NotificationState::RunningD3dFullScreen;
+        // Battlefield 6's menu, 2026-11-22: busy, covering, its pointer showing.
+        assert!(check(busy, true, false).is_full_screen_app());
+        assert!(!check(busy, true, false).is_game());
+        assert!(check(busy, true, true).is_game());
+        assert!(check(exclusive, false, true).is_game());
+        assert!(!check(exclusive, false, false).is_game());
+        // A maximised window with the pointer hidden (a video playing) is neither.
+        assert!(!check(busy, false, true).is_full_screen_app());
+        assert!(!check(busy, false, true).is_game());
+    }
+
+    #[test]
+    fn the_game_monitor_needs_a_game_and_a_monitor() {
+        let m = rect(0, 0, 2560, 1440);
+        let exclusive = FullScreenCheck {
+            state: NotificationState::RunningD3dFullScreen,
+            covers_monitor: false,
+            pointer_hidden: true,
+            monitor: None,
+        };
+        assert!(exclusive.is_game());
+        assert_eq!(exclusive.game_monitor(), None);
+        let busy = FullScreenCheck {
+            state: NotificationState::Busy,
+            covers_monitor: true,
+            pointer_hidden: true,
+            monitor: Some(m),
+        };
+        assert_eq!(busy.game_monitor(), Some(m));
+        let f11 = FullScreenCheck {
+            pointer_hidden: false,
+            ..busy
+        };
+        assert_eq!(f11.game_monitor(), None);
+    }
+
+    #[test]
+    fn covering_means_reaching_every_edge_of_the_monitor() {
+        let m = rect(2560, 0, 4480, 1080);
+        assert!(covers(m, m));
+        // Invisible resize borders reach past the monitor.
+        assert!(covers(rect(2552, -8, 4488, 1088), m));
+        // Maximised: the taskbar's strip is left out.
+        assert!(!covers(rect(2552, -8, 4488, 1040), m));
+        assert!(!covers(rect(0, 0, 2560, 1440), m));
+    }
+
+    #[test]
+    fn states_log_by_their_quns_names() {
+        let name = |s| NotificationState::from_quns(s).to_string();
+        assert_eq!(name(QUNS_BUSY), "QUNS_BUSY");
+        assert_eq!(
+            name(QUNS_RUNNING_D3D_FULL_SCREEN),
+            "QUNS_RUNNING_D3D_FULL_SCREEN"
+        );
+        assert_eq!(name(QUERY_USER_NOTIFICATION_STATE(99)), "QUNS(99)");
+    }
+}

@@ -1,0 +1,263 @@
+//! `cargo xtask`: project automation.
+//!
+//! `cargo xtask check` runs the formatter check, the lints, the tests and the licence
+//! check, in that order, and stops at the first failure. The tests run under cargo-nextest
+//! (one process per test, in parallel) when it is installed, else under `cargo test`; doc
+//! tests are skipped either way, as the workspace has none.
+//!
+//! `cargo xtask e2e`, `cargo xtask bench`, `cargo xtask smooth` and `cargo xtask rec-test`
+//! run the end-to-end cases, the benchmark, the smoothness measurement and the recording
+//! test (`e2e.rs`, `bench.rs`, `smooth.rs`, `rec_test.rs`). All four take over the screen:
+//! run them only when nobody uses the PC.
+//! `cargo xtask soak` (`soak.rs`) runs the soak test; `--active` takes over the screen too.
+//! `cargo xtask regsnap <file>` and `regdiff <before> <after>` snapshot and compare the
+//! registry values snip can touch (`regsnap.rs`).
+//! `cargo xtask smooth --help` and `cargo xtask rec-test --help` describe what they run and
+//! their pass marks.
+//! `cargo xtask demo` (`demo.rs`) films the README's takes; it takes over the screen too
+//! (`cargo xtask demo --help`).
+
+mod bench;
+mod demo;
+mod e2e;
+mod rec_test;
+mod smooth;
+mod soak;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Instant;
+
+use xtask::{licences, regsnap};
+
+const USAGE: &str = "usage: cargo xtask check | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--out <file>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
+                     | soak --active|--passive --hours N [--interval-minutes M] 
+                     [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
+                     | demo [--only <take,...>] [--out <folder>] [--dir <folder>] [--help]";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["check"] => match check() {
+            Ok(()) => {
+                println!("xtask: all checks passed");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("xtask: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        ["e2e", rest @ ..] => report(workspace_root().and_then(|root| {
+            e2e::e2e(
+                &cargo(),
+                &root,
+                &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        })),
+        ["bench", rest @ ..] => report(workspace_root().and_then(|root| {
+            bench::bench(
+                &cargo(),
+                &root,
+                &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        })),
+        ["smooth", rest @ ..] => report(workspace_root().and_then(|root| {
+            smooth::smooth(
+                &cargo(),
+                &root,
+                &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        })),
+        ["rec-test", rest @ ..] => report(
+            workspace_root()
+                .and_then(|root| rec_test::rec_test(&cargo(), &root, &to_strings(rest))),
+        ),
+        ["soak", rest @ ..] => {
+            report(workspace_root().and_then(|root| soak::soak(&cargo(), &root, &to_strings(rest))))
+        }
+        ["demo", rest @ ..] => {
+            report(workspace_root().and_then(|root| demo::demo(&cargo(), &root, &to_strings(rest))))
+        }
+        ["regsnap", rest @ ..] => report(regsnap::regsnap(&to_strings(rest))),
+        ["regdiff", rest @ ..] => report(regsnap::regdiff(&to_strings(rest))),
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn to_strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+fn report(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("xtask: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One step of `check`: a cargo command, the tests, or the licence check.
+enum Step {
+    Cargo(&'static [&'static str]),
+    Tests,
+    Licences,
+}
+
+const STEPS: &[(&str, Step)] = &[
+    ("fmt", Step::Cargo(&["fmt", "--all", "--", "--check"])),
+    (
+        "clippy",
+        Step::Cargo(&[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ]),
+    ),
+    ("test", Step::Tests),
+    ("licences", Step::Licences),
+];
+
+/// The tests under cargo-nextest: only slow and failing tests are listed, then a summary.
+/// Features resolve as under `cargo test --workspace` (dev-dependencies included).
+const NEXTEST: &[&str] = &[
+    "nextest",
+    "run",
+    "--workspace",
+    "--status-level",
+    "slow",
+    "--final-status-level",
+    "slow",
+];
+
+/// The tests under `cargo test` when nextest is missing: every target but the doc tests.
+const CARGO_TEST: &[&str] = &["test", "--workspace", "--lib", "--bins", "--tests"];
+
+fn check() -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo = cargo();
+    let all = Instant::now();
+    for (number, (name, step)) in STEPS.iter().enumerate() {
+        let label = format!("step {}/{} ({name})", number + 1, STEPS.len());
+        println!("xtask: {label}");
+        let started = Instant::now();
+        let result = match step {
+            Step::Cargo(args) => run_cargo(&cargo, &root, args),
+            Step::Tests => run_tests(&cargo, &root),
+            Step::Licences => check_licences(&cargo, &root),
+        };
+        result.map_err(|e| format!("{label} failed: {e}"))?;
+        println!(
+            "xtask: {label} took {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    println!("xtask: check took {:.1} s", all.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// The workspace's tests: under nextest when `cargo nextest` runs, else `cargo test`.
+fn run_tests(cargo: &OsString, root: &Path) -> Result<(), String> {
+    let has_nextest = Command::new(cargo)
+        .args(["nextest", "--version"])
+        .current_dir(root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_nextest {
+        run_cargo(cargo, root, NEXTEST)
+    } else {
+        println!(
+            "xtask: cargo-nextest not found (install it with `cargo install cargo-nextest`); \
+             running `cargo {}` instead",
+            CARGO_TEST.join(" ")
+        );
+        run_cargo(cargo, root, CARGO_TEST)
+    }
+}
+
+/// The workspace root: the parent of this crate's directory.
+fn workspace_root() -> Result<PathBuf, String> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "cannot find the workspace root".to_string())
+}
+
+/// The cargo that started us, so the pinned toolchain is used throughout.
+fn cargo() -> OsString {
+    std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
+}
+
+fn run_cargo(cargo: &OsString, root: &Path, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(cargo)
+        .args(args)
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("cannot run `cargo {}`: {e}", args.join(" ")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`cargo {}` exited with {status}", args.join(" ")))
+    }
+}
+
+/// The one platform snip is built for. The licence check covers the packages built for
+/// it, not those other platforms or `cfg` flags would pull in (GPUI's tree holds
+/// `libfuzzer-sys`, NCSA, only under `cfg(fuzzing)`).
+const TARGET: &str = "x86_64-pc-windows-msvc";
+
+fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            TARGET,
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run `cargo metadata`: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo metadata` exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let json = String::from_utf8(output.stdout)
+        .map_err(|e| format!("`cargo metadata` output is not UTF-8: {e}"))?;
+    let failed = licences::failures(&json, licences::ALLOWED)?;
+    if failed.is_empty() {
+        return Ok(());
+    }
+    for f in &failed {
+        eprintln!(
+            "  {} {}: {} ({})",
+            f.name,
+            f.version,
+            f.licence.as_deref().unwrap_or("no licence"),
+            f.reason
+        );
+    }
+    Err(format!(
+        "{} package(s) fail the licence check; ask the user before adding any licence",
+        failed.len()
+    ))
+}

@@ -1,0 +1,172 @@
+<#
+.SYNOPSIS
+    Builds Facet's installer: target\installer\facet-setup-<version>.exe.
+
+.DESCRIPTION
+    Runs `cargo xtask check`, builds facet.exe, facet-ui.exe and facet-video.exe in release
+    mode with the C runtime linked in, writes the licence list THIRD-PARTY.txt from
+    `cargo tree`, and compiles installer\snip.iss with Inno Setup 6.
+
+    Everything it writes stays under the repository's target folder: the release build in
+    target\crt-static, the installer's files in target\installer\files, the setup program in
+    target\installer. The version is snip-core's, from Cargo.toml.
+
+    Heavy cargo commands can go through a machine-wide build lock (a bash script that takes
+    cargo's arguments, run by Git for Windows' bash) when one is given; otherwise cargo runs
+    directly.
+
+    Runs in Windows PowerShell 5.1 and PowerShell 7.
+
+.PARAMETER Iscc
+    Inno Setup's command-line compiler. Defaults to $env:SNIP_ISCC when it is set, otherwise
+    to Inno Setup 6's usual place under Program Files (x86).
+
+.PARAMETER CargoLock
+    The build-lock script. Defaults to $env:SNIP_CARGO_LOCK. Skipped when it is empty, the
+    file is missing or Git for Windows' bash is missing.
+
+.EXAMPLE
+    PS> .\installer\build.ps1
+#>
+[CmdletBinding()]
+param(
+    [ValidateNotNullOrEmpty()]
+    [string]$Iscc = $(if ($env:SNIP_ISCC) { $env:SNIP_ISCC }
+        else { Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }),
+
+    [string]$CargoLock = $env:SNIP_CARGO_LOCK
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+$target = Join-Path $root 'target'
+$releaseDir = Join-Path $target 'crt-static'
+$exeDir = Join-Path $releaseDir 'release'
+$outDir = Join-Path $target 'installer'
+$filesDir = Join-Path $outDir 'files'
+$script = Join-Path $PSScriptRoot 'snip.iss'
+
+# Git for Windows' bash, beside its git.exe (...\Git\cmd\git.exe -> ...\Git\bin\bash.exe).
+# Never the `bash` on PATH, which may be WSL's.
+function Find-GitBash {
+    $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $git) { return $null }
+    $dir = Split-Path -Parent $git.Source
+    foreach ($up in @($dir, (Split-Path -Parent $dir), (Split-Path -Parent (Split-Path -Parent $dir)))) {
+        $candidate = Join-Path $up 'bin\bash.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+
+$bash = $null
+if ($CargoLock -and (Test-Path -LiteralPath $CargoLock -PathType Leaf)) {
+    $bash = Find-GitBash
+    if (-not $bash) {
+        Write-Warning "Git for Windows' bash not found: cargo runs without the build lock."
+    }
+}
+
+# Runs cargo with $Arguments in the repository; heavy commands wait for the build lock.
+# Throws when cargo fails.
+function Invoke-Cargo {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [switch]$Heavy
+    )
+    if ($Heavy -and $bash) {
+        & $bash ($CargoLock -replace '\\', '/') @Arguments
+    }
+    else {
+        & cargo @Arguments
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo $($Arguments -join ' ') failed (exit code $LASTEXITCODE)"
+    }
+}
+
+# The crates whose programs ship: Core, the windows helper and the recording helper.
+$programs = @(
+    @{ Crate = 'snip-core'; Exe = 'facet.exe' },
+    @{ Crate = 'snip-ui'; Exe = 'facet-ui.exe' },
+    @{ Crate = 'snip-video'; Exe = 'facet-video.exe' }
+)
+
+Push-Location -LiteralPath $root
+$oldRustFlags = $env:RUSTFLAGS
+try {
+    if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
+        throw "Inno Setup's compiler is not at $Iscc"
+    }
+
+    $metadata = (& cargo metadata --no-deps --format-version 1 --locked) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+    $version = (ConvertFrom-Json $metadata).packages |
+        Where-Object { $_.name -eq 'snip-core' } |
+        Select-Object -First 1 -ExpandProperty version
+    # The installer's version info takes numbers only.
+    if ($version -notmatch '^\d+\.\d+\.\d+$') {
+        throw "snip-core's version '$version' is not x.y.z"
+    }
+    Write-Host "Facet $version"
+
+    Write-Host '== cargo xtask check'
+    Invoke-Cargo -Heavy -Arguments @('xtask', 'check')
+
+    Write-Host '== release build (C runtime linked in)'
+    $env:RUSTFLAGS = '-C target-feature=+crt-static'
+    $build = @('build', '--release', '--locked', '--target-dir', $releaseDir)
+    foreach ($p in $programs) { $build += @('-p', $p.Crate) }
+    Invoke-Cargo -Heavy -Arguments $build
+    $env:RUSTFLAGS = $oldRustFlags
+
+    Write-Host '== files'
+    if (Test-Path -LiteralPath $filesDir) {
+        Remove-Item -LiteralPath $filesDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $filesDir -Force | Out-Null
+    foreach ($p in $programs) {
+        Copy-Item -LiteralPath (Join-Path $exeDir $p.Exe) -Destination $filesDir
+    }
+
+    # The licence list the About page opens: every crate compiled into the programs, as
+    # "name vX.Y.Z | licence", once each; the workspace's own crates (path in brackets) left out.
+    $tree = @('tree', '--locked', '-e', 'normal', '--prefix', 'none', '--format', '{p} | {l}')
+    foreach ($p in $programs) { $tree += @('-p', $p.Crate) }
+    $crates = & cargo @tree
+    if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
+    $crates = @($crates |
+        ForEach-Object { ($_ -replace '\s*\(\*\)\s*$', '').Trim() } |
+        Where-Object { $_ -and $_ -notmatch '\([A-Za-z]:\\' } |
+        Sort-Object -Unique)
+    $names = ($programs | ForEach-Object { $_.Exe }) -join ', '
+    $lines = @(
+        "Third-party components in Facet ($names): Rust crates, with name, version and licence.",
+        'Each passes the licence check of Facet''s build (cargo xtask check).',
+        ''
+    ) + $crates
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines((Join-Path $filesDir 'THIRD-PARTY.txt'), [string[]]$lines, $utf8)
+    Write-Host "THIRD-PARTY.txt: $($crates.Count) crates"
+
+    Write-Host '== setup program'
+    & $Iscc '/Qp' "/DAppVersion=$version" "/DFilesDir=$filesDir" "/O$outDir" $script
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed (exit code $LASTEXITCODE)" }
+
+    $setup = Join-Path $outDir "facet-setup-$version.exe"
+    if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
+        throw "ISCC did not write $setup"
+    }
+    Write-Host "Setup: $setup"
+}
+catch {
+    Write-Error "build.ps1: $_" -ErrorAction Continue
+    exit 1
+}
+finally {
+    $env:RUSTFLAGS = $oldRustFlags
+    Pop-Location
+}

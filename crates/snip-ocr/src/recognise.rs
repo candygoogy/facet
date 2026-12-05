@@ -1,0 +1,536 @@
+//! The recogniser itself.
+
+use std::cell::RefCell;
+use std::num::NonZero;
+use std::sync::OnceLock;
+use std::sync::mpsc;
+
+use snip_geometry::{Bitmap, Rect, RectF, Size};
+use snip_text::{Line, Recognised, Word};
+use snip_win::WinError;
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap,
+};
+use windows::Media::Ocr::{OcrEngine, OcrResult};
+use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
+use windows::core::Interface;
+
+use crate::bands::{band_count, merge_bands, plan_bands};
+use crate::margin::{MARGIN, edge_colour, margin_colour, margin_for, remove_margin};
+use crate::pool::{self, Task};
+use crate::tiles::{Tile, merge_tiles, plan_tiles};
+
+/// The shortest side the recogniser reads well; shorter pictures are enlarged to it.
+const MIN_SIDE: u32 = 40;
+
+/// How many pixels neighbouring tiles share, so a word at a border is whole in one of them.
+const OVERLAP: u32 = 64;
+
+thread_local! {
+    /// The engine of this thread, made on first use and kept.
+    static ENGINE: RefCell<Option<OcrEngine>> = const { RefCell::new(None) };
+}
+
+/// Why a picture could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OcrError {
+    /// No recognition language is installed.
+    #[error("no text recognition language is installed")]
+    NoLanguage,
+    /// The picture is too small to read.
+    #[error("the picture is too small to scan")]
+    TooSmall,
+    /// The picture is too large to read, even in tiles.
+    #[error("the picture is too large to scan")]
+    TooLarge,
+    /// A Windows call failed.
+    #[error("text recognition failed: {0}")]
+    Failed(WinError),
+}
+
+/// The language tags of the installed recognisers.
+pub fn languages() -> Vec<String> {
+    let Ok(list) = OcrEngine::AvailableRecognizerLanguages() else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter_map(|l| l.LanguageTag().ok())
+        .map(|t| t.to_string_lossy())
+        .collect()
+}
+
+/// Reads the words of `b`. Blocks, so never call it on a thread that runs a window;
+/// [`crate::submit`] runs it on the recognition thread. Word rectangles are in `b`'s
+/// pixels.
+///
+/// A large picture is cut into horizontal bands (`band_count`), recognised at the same
+/// time, the first on this thread and the others on helper threads (`pool.rs`), and put
+/// back together in reading order (`merge_bands`).
+pub fn recognise(b: &Bitmap) -> Result<Recognised, OcrError> {
+    recognise_with(b, any_language, band_count(b.size, parallelism()))
+}
+
+/// [`recognise`], cutting `b` into `count` bands however large it is (one when it is too
+/// short for them). For tests that compare band counts.
+#[cfg(feature = "test-support")]
+pub fn recognise_in_bands(b: &Bitmap, count: usize) -> Result<Recognised, OcrError> {
+    recognise_with(b, any_language, count)
+}
+
+/// How many threads can run at once on this PC.
+fn parallelism() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZero::get))
+}
+
+/// True when at least one recogniser is installed.
+fn any_language() -> Result<bool, OcrError> {
+    let list = OcrEngine::AvailableRecognizerLanguages()
+        .map_err(failed("OcrEngine::AvailableRecognizerLanguages"))?;
+    Ok(list.Size().map_err(failed("ocr: language count"))? > 0)
+}
+
+/// [`recognise`], asking `has_language` whether a recogniser is installed before it makes
+/// this thread's engine, and cutting a picture that fits the recogniser whole into `bands`
+/// bands.
+fn recognise_with(
+    b: &Bitmap,
+    has_language: impl FnOnce() -> Result<bool, OcrError>,
+    bands: usize,
+) -> Result<Recognised, OcrError> {
+    crate::thread::count_call();
+    let expected = (b.size.w as usize)
+        .checked_mul(b.size.h as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected != Some(b.bgra.len()) {
+        return Err(OcrError::Failed(WinError::new(
+            "ocr: bitmap size",
+            E_INVALIDARG.0,
+        )));
+    }
+    let engine = engine(has_language)?;
+    let max_side =
+        OcrEngine::MaxImageDimension().map_err(failed("OcrEngine::MaxImageDimension"))?;
+    // Tiles leave room for the full margin, when the recogniser's limit allows it.
+    let planned = max_side
+        .checked_sub(2 * MARGIN)
+        .filter(|&m| m >= 2 * MIN_SIDE)
+        .unwrap_or(max_side);
+    let tiles = plan_tiles(b.size, MIN_SIDE, planned, OVERLAP)?;
+    // A picture the recogniser takes whole, at its own size, may be cut into bands.
+    if let [one] = tiles.as_slice()
+        && one.scale == 1.0
+    {
+        let bands = plan_bands(b.size, bands, OVERLAP);
+        if bands.len() > 1 {
+            return Ok(merge_bands(recognise_bands(&engine, b, &bands, max_side)?));
+        }
+    }
+    let mut parts = Vec::with_capacity(tiles.len());
+    for tile in tiles {
+        let found = recognise_tile(&engine, b, &tile, max_side)?;
+        parts.push((tile, found));
+    }
+    Ok(merge_tiles(parts))
+}
+
+/// Where the words of a band will come from.
+enum Pending {
+    /// A helper is reading them.
+    Helper(mpsc::Receiver<Result<Recognised, OcrError>>),
+    /// No helper could take the band, so this thread reads it.
+    Here(SoftwareBitmap),
+}
+
+/// The words of each band of `b`, each in its band's pixels: the first band on this thread,
+/// the others on helpers ([`crate::pool`]) at the same time. A band whose helper cannot
+/// start, or stops without an answer, is read here.
+fn recognise_bands(
+    engine: &OcrEngine,
+    b: &Bitmap,
+    bands: &[Tile],
+    max_side: u32,
+) -> Result<Vec<(Tile, Recognised)>, OcrError> {
+    let Some((first, others)) = bands.split_first() else {
+        return Ok(Vec::new());
+    };
+    let mut waiting = Vec::with_capacity(others.len());
+    for (index, tile) in others.iter().enumerate() {
+        let prepared = prepare(b, tile, max_side)?;
+        let (reply, rx) = mpsc::channel();
+        let task = Task {
+            bitmap: prepared.bitmap.clone(),
+            reply,
+        };
+        let pending = match pool::send(index, task) {
+            Ok(()) => Pending::Helper(rx),
+            Err(task) => Pending::Here(task.bitmap),
+        };
+        waiting.push((*tile, prepared, pending));
+    }
+    let mut parts = Vec::with_capacity(bands.len());
+    parts.push((*first, recognise_tile(engine, b, first, max_side)?));
+    for (tile, prepared, pending) in waiting {
+        let found = match pending {
+            Pending::Helper(rx) => match rx.recv() {
+                Ok(found) => found?,
+                Err(mpsc::RecvError) => recognise_prepared_with(engine, &prepared.bitmap)?,
+            },
+            Pending::Here(bitmap) => recognise_prepared_with(engine, &bitmap)?,
+        };
+        parts.push((tile, prepared.finish(found)));
+    }
+    Ok(parts)
+}
+
+/// The words of a bitmap made by [`prepare`], read with this thread's engine, in the
+/// bitmap's pixels. For [`crate::pool`]'s helpers.
+pub(crate) fn recognise_prepared(bitmap: &SoftwareBitmap) -> Result<Recognised, OcrError> {
+    recognise_prepared_with(&engine(any_language)?, bitmap)
+}
+
+/// The words `engine` reads in `bitmap`, in the bitmap's pixels.
+fn recognise_prepared_with(
+    engine: &OcrEngine,
+    bitmap: &SoftwareBitmap,
+) -> Result<Recognised, OcrError> {
+    let result = engine
+        .RecognizeAsync(bitmap)
+        .map_err(failed("OcrEngine::RecognizeAsync"))?
+        .join()
+        .map_err(failed("ocr: recognition"))?;
+    read_result(&result).map_err(failed("ocr: reading the result"))
+}
+
+/// Drops this thread's engine, if it has one; the next recognition makes another.
+pub(crate) fn release_engine() {
+    ENGINE.set(None);
+}
+
+/// This thread's engine, made the first time: for the user's languages, or else for the
+/// first language installed.
+fn engine(has_language: impl FnOnce() -> Result<bool, OcrError>) -> Result<OcrEngine, OcrError> {
+    if let Some(e) = ENGINE.with_borrow(Clone::clone) {
+        return Ok(e);
+    }
+    if !has_language()? {
+        return Err(OcrError::NoLanguage);
+    }
+    let made = match OcrEngine::TryCreateFromUserProfileLanguages() {
+        Ok(e) => e,
+        // None of the user's languages has a recogniser, but another language does.
+        Err(_) => {
+            let first = OcrEngine::AvailableRecognizerLanguages()
+                .and_then(|l| l.GetAt(0))
+                .map_err(failed("OcrEngine::AvailableRecognizerLanguages"))?;
+            OcrEngine::TryCreateFromLanguage(&first)
+                .map_err(failed("OcrEngine::TryCreateFromLanguage"))?
+        }
+    };
+    ENGINE.set(Some(made.clone()));
+    Ok(made)
+}
+
+/// The words of `tile` of `b`, in the tile's own pixels (after enlarging), read inside a
+/// margin made by [`prepare`].
+fn recognise_tile(
+    engine: &OcrEngine,
+    b: &Bitmap,
+    tile: &Tile,
+    max_side: u32,
+) -> Result<Recognised, OcrError> {
+    let prepared = prepare(b, tile, max_side)?;
+    let found = recognise_prepared_with(engine, &prepared.bitmap)?;
+    Ok(prepared.finish(found))
+}
+
+/// A tile copied into a Windows bitmap inside its margin, ready to recognise.
+struct Prepared {
+    /// The tile with its margin.
+    bitmap: SoftwareBitmap,
+    /// The margin on each side, in the bitmap's pixels.
+    margin: u32,
+    /// The tile's width inside the margin, after enlarging.
+    w: u32,
+    /// The tile's height inside the margin, after enlarging.
+    h: u32,
+}
+
+impl Prepared {
+    /// `found`, read from the bitmap, moved into the tile's own pixels.
+    fn finish(&self, found: Recognised) -> Recognised {
+        remove_margin(found, self.margin, self.w, self.h)
+    }
+}
+
+/// `tile` of `b`, enlarged by its scale, inside a margin ([`margin_colour`]), as the
+/// recogniser drops text near the picture's edge; `max_side` is the recogniser's largest
+/// side.
+fn prepare(b: &Bitmap, tile: &Tile, max_side: u32) -> Result<Prepared, OcrError> {
+    let fill = margin_colour(edge_colour(b, tile.source));
+    let big = (tile.scale != 1.0).then(|| enlarge(b, tile));
+    let (picture, src) = match &big {
+        Some(big) => (
+            big,
+            Rect {
+                left: 0,
+                top: 0,
+                right: i32::try_from(big.size.w).unwrap_or(i32::MAX),
+                bottom: i32::try_from(big.size.h).unwrap_or(i32::MAX),
+            },
+        ),
+        None => (b, tile.source),
+    };
+    let (w, h) = (src.width(), src.height());
+    let margin = margin_for(w, h, max_side);
+    let bitmap = software_bitmap(picture, src, margin, fill)?;
+    Ok(Prepared {
+        bitmap,
+        margin,
+        w,
+        h,
+    })
+}
+
+/// The lines and words of `result`.
+fn read_result(result: &OcrResult) -> windows::core::Result<Recognised> {
+    let mut out = Recognised::default();
+    for line in &result.Lines()? {
+        let mut words = Vec::new();
+        for w in &line.Words()? {
+            let r = w.BoundingRect()?;
+            words.push(Word {
+                text: w.Text()?.to_string_lossy(),
+                rect: RectF {
+                    left: r.X,
+                    top: r.Y,
+                    right: r.X + r.Width,
+                    bottom: r.Y + r.Height,
+                },
+            });
+        }
+        if !words.is_empty() {
+            out.lines.push(Line { words });
+        }
+    }
+    Ok(out)
+}
+
+/// A Windows bitmap holding the part `src` of `b`, which must lie inside `b`, with `margin`
+/// pixels of `fill` around it on every side.
+fn software_bitmap(
+    b: &Bitmap,
+    src: Rect,
+    margin: u32,
+    fill: [u8; 4],
+) -> Result<SoftwareBitmap, OcrError> {
+    let bad = || OcrError::Failed(WinError::new("ocr: bitmap copy", E_INVALIDARG.0));
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let m = margin as usize;
+    let (out_w, out_h) = (w + 2 * m, h + 2 * m);
+    let left = usize::try_from(src.left).map_err(|_| bad())?;
+    let top = usize::try_from(src.top).map_err(|_| bad())?;
+    let bitmap = SoftwareBitmap::CreateWithAlpha(
+        BitmapPixelFormat::Bgra8,
+        i32::try_from(out_w).map_err(|_| bad())?,
+        i32::try_from(out_h).map_err(|_| bad())?,
+        BitmapAlphaMode::Premultiplied,
+    )
+    .map_err(failed("SoftwareBitmap::CreateWithAlpha"))?;
+    let buffer = bitmap
+        .LockBuffer(BitmapBufferAccessMode::Write)
+        .map_err(failed("SoftwareBitmap::LockBuffer"))?;
+    let plane = buffer
+        .GetPlaneDescription(0)
+        .map_err(failed("BitmapBuffer::GetPlaneDescription"))?;
+    let reference = buffer
+        .CreateReference()
+        .map_err(failed("BitmapBuffer::CreateReference"))?;
+    let access: IMemoryBufferByteAccess = reference
+        .cast()
+        .map_err(failed("ocr: IMemoryBufferByteAccess"))?;
+    let mut data = std::ptr::null_mut();
+    let mut capacity = 0u32;
+    // SAFETY: `access` is a live buffer reference; the call writes the two locals.
+    unsafe { access.GetBuffer(&mut data, &mut capacity) }
+        .map_err(failed("IMemoryBufferByteAccess::GetBuffer"))?;
+    if data.is_null() {
+        return Err(bad());
+    }
+    let start = usize::try_from(plane.StartIndex).map_err(|_| bad())?;
+    let stride = usize::try_from(plane.Stride).map_err(|_| bad())?;
+    let row = w * 4;
+    let out_row = out_w * 4;
+    let side = m * 4;
+    // One row of the margin's colour, which every margin pixel is copied from.
+    let blank: Vec<u8> = fill.iter().copied().cycle().take(out_row).collect();
+    let copied = {
+        // SAFETY: Windows gave `data` as `capacity` writable bytes, valid while `reference`
+        // is open, which it is until after this block; nothing else touches them meanwhile.
+        let dst = unsafe { std::slice::from_raw_parts_mut(data, capacity as usize) };
+        (0..out_h).all(|y| {
+            let to = start + y * stride;
+            let Some(d) = dst.get_mut(to..to + out_row) else {
+                return false;
+            };
+            if y < m || y >= m + h {
+                d.copy_from_slice(&blank);
+                return true;
+            }
+            let from = ((top + y - m) * b.size.w as usize + left) * 4;
+            let Some(s) = b.bgra.get(from..from + row) else {
+                return false;
+            };
+            let (head, rest) = d.split_at_mut(side);
+            let (body, tail) = rest.split_at_mut(row);
+            head.copy_from_slice(&blank[..side]);
+            body.copy_from_slice(s);
+            tail.copy_from_slice(&blank[..side]);
+            true
+        })
+    };
+    // The bitmap stays locked until both are closed, and a locked bitmap cannot be read.
+    let closed = reference.Close().and_then(|()| buffer.Close());
+    if !copied {
+        return Err(bad());
+    }
+    closed.map_err(failed("ocr: unlocking the bitmap"))?;
+    Ok(bitmap)
+}
+
+/// The part `tile.source` of `b`, enlarged by `tile.scale` with bilinear filtering.
+fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
+    let src = tile.source;
+    let s = tile.scale;
+    let size = Size {
+        w: ((src.width() as f32 * s).round() as u32).max(1),
+        h: ((src.height() as f32 * s).round() as u32).max(1),
+    };
+    let mut out = Bitmap::new(size);
+    let max_x = (src.width().max(1) - 1) as f32;
+    let max_y = (src.height().max(1) - 1) as f32;
+    // Outside the bitmap, which a valid tile never reaches, reads as white.
+    let at = |x: u32, y: u32| {
+        b.pixel(src.left as u32 + x, src.top as u32 + y)
+            .unwrap_or([255; 4])
+    };
+    for (i, px) in out.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((i % size.w as usize) as f32, (i / size.w as usize) as f32);
+        let fx = ((x + 0.5) / s - 0.5).clamp(0.0, max_x);
+        let fy = ((y + 0.5) / s - 0.5).clamp(0.0, max_y);
+        let (x0, y0) = (fx as u32, fy as u32);
+        let (x1, y1) = ((x0 + 1).min(max_x as u32), (y0 + 1).min(max_y as u32));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let (a, bb, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+        for k in 0..4 {
+            let top = a[k] as f32 + (bb[k] as f32 - a[k] as f32) * tx;
+            let bottom = c[k] as f32 + (d[k] as f32 - c[k] as f32) * tx;
+            px[k] = (top + (bottom - top) * ty).round() as u8;
+        }
+    }
+    out
+}
+
+/// Turns a `windows` error into [`OcrError::Failed`] with `context`.
+fn failed(context: &'static str) -> impl Fn(windows::core::Error) -> OcrError {
+    move |e| OcrError::Failed(WinError::new(context, e.code().0))
+}
+
+/// The message shown to the user for `e`.
+pub fn error_message(e: &OcrError) -> String {
+    match e {
+        OcrError::NoLanguage => "No text recognition language is installed. Add one in Windows \
+                                 Settings, Time & language, Language & region, then Language \
+                                 options."
+            .to_string(),
+        OcrError::TooSmall => "This image is too small to scan for text.".to_string(),
+        OcrError::TooLarge => "This image is too large to scan for text.".to_string(),
+        OcrError::Failed(_) => "Something went wrong.".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snip_geometry::Size;
+
+    #[test]
+    fn no_language_is_an_error() {
+        let white = Bitmap {
+            size: Size { w: 200, h: 100 },
+            bgra: vec![255; 200 * 100 * 4],
+        };
+        assert_eq!(
+            recognise_with(&white, || Ok(false), 1),
+            Err(OcrError::NoLanguage)
+        );
+    }
+
+    /// Lower case, every space removed.
+    fn squash(s: &str) -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    /// The real recogniser, 4 bands: lines across the bands' edges and the middles of
+    /// their overlaps come back once each, whole, top to bottom.
+    #[test]
+    fn lines_across_band_borders_are_read_once_in_order() {
+        use snip_render::{Backend, Renderer, TextAlign, TextStyle, UI_FONT};
+        let size = Size { w: 1600, h: 1200 };
+        let bands = plan_bands(size, 4, OVERLAP);
+        let rows: Vec<(i32, i32)> = bands
+            .iter()
+            .map(|t| (t.source.top, t.source.bottom))
+            .collect();
+        // The overlaps are 284..348, 568..632 and 852..916.
+        assert_eq!(rows, [(0, 348), (284, 632), (568, 916), (852, 1200)]);
+        // Each line's box is 44 px tall: these cross an overlap's middle (316, 600, 884) or
+        // a band's edge (348, 632).
+        let lines = [
+            (40.0, "Quiet maple orchards hum softly"),
+            (292.0, "Seven blue lanterns drift past"),
+            (338.0, "Order 4821 ships on Tuesday"),
+            (578.0, "Copper rivers fold the morning"),
+            (626.0, "Garden signals answer at noon"),
+            (864.0, "Silver tickets wait by the window"),
+            (1100.0, "Summer planets turn the page"),
+        ];
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut t = r.offscreen(size).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear([255, 255, 255, 255]);
+        let style = TextStyle {
+            family: UI_FONT,
+            size: 32.0,
+            weight: 400,
+            align: TextAlign::Start,
+        };
+        for (top, text) in lines {
+            let rect = RectF {
+                left: 60.0,
+                top,
+                right: 1540.0,
+                bottom: top + 44.0,
+            };
+            p.text(text, rect, &style, [0, 0, 0, 255]);
+        }
+        p.finish().unwrap();
+        let picture = t.read_back().unwrap();
+
+        let found = recognise_with(&picture, any_language, 4).unwrap();
+        let read: Vec<String> = found
+            .lines
+            .iter()
+            .map(|l| {
+                let words: Vec<&str> = l.words.iter().map(|w| w.text.as_str()).collect();
+                squash(&words.join(" "))
+            })
+            .collect();
+        let wanted: Vec<String> = lines.iter().map(|(_, text)| squash(text)).collect();
+        assert_eq!(read, wanted);
+    }
+}

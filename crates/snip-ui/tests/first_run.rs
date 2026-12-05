@@ -1,0 +1,250 @@
+//! The first-run page, headless: GPUI's test platform draws no window on
+//! the screen. The settings file is a test's own under cargo's target folder, never the
+//! user's; Core is a fake that only keeps what it was told.
+
+// A test program: unwrapping is how it reports failure.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_component::Root;
+use snip_ipc::Request;
+use snip_settings::Settings;
+use snip_ui::client::{SettingsStore, Tell};
+use snip_ui::first_run::{
+    BODY_SELECTOR, CONTENT_SELECTOR, DONE_SELECTOR, FirstRunPage, window_height,
+};
+use snip_ui::settings::setting_selector;
+use snip_ui::widgets::drill;
+
+/// What Core leaves on a fresh install before the page opens.
+const FRESH: &str = "[general]\nfirst_run_done = false\n";
+
+/// A Core that only keeps what it was told.
+#[derive(Clone, Default)]
+struct Told(Arc<Mutex<Vec<Request>>>);
+
+impl Tell for Told {
+    fn tell(&self, request: Request) {
+        self.0.lock().unwrap().push(request);
+    }
+}
+
+impl Told {
+    fn requests(&self) -> Vec<Request> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A fresh folder of this test's own beside the test program, under cargo's target folder
+/// (never C:'s temp, never the real settings folder), with `settings.toml` holding `text`.
+fn scratch(tag: &str, text: &str) -> (PathBuf, PathBuf) {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe
+        .parent()
+        .unwrap()
+        .join(format!("snip-ui-first-run-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    std::fs::write(&path, text).unwrap();
+    (dir, path)
+}
+
+fn read(path: &Path) -> Settings {
+    snip_settings::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Opens the page on GPUI's test platform, tall enough that every row shows without
+/// scrolling, and draws its first frame.
+fn open<'a>(cx: &'a mut TestAppContext, path: &Path, core: &Told) -> &'a mut VisualTestContext {
+    cx.update(gpui_component::init);
+    let store = SettingsStore::open(Some(path.to_owned()), Box::new(core.clone()));
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let page = cx.new(|cx| FirstRunPage::new(store, window, cx));
+        Root::new(page, window, cx)
+    });
+    cx.simulate_resize(size(px(520.0), px(1000.0)));
+    draw(cx);
+    cx
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+}
+
+/// From its first frame the page rises into place (Settings' drill-in stagger) while the
+/// footer stays put; once it has settled, nothing asks for another frame.
+#[gpui::test]
+fn the_page_rises_into_place_then_rests(cx: &mut TestAppContext) {
+    let core = Told::default();
+    let (dir, path) = scratch("entrance", FRESH);
+    let cx = open(cx, &path, &core);
+    let row = leak(setting_selector("general.start_at_sign_in"));
+    let rising = cx.debug_bounds(row).expect("Start at sign-in").top();
+    let done = cx.debug_bounds(DONE_SELECTOR).expect("Done");
+
+    cx.executor().advance_clock(drill::stagger_end());
+    // The frames the entrance asked for run, then the page is drawn at rest.
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    draw(cx);
+    let rest = cx.debug_bounds(row).expect("Start at sign-in").top();
+    assert!(rising > rest, "it rose from {rising:?} to {rest:?}");
+    assert_eq!(
+        cx.debug_bounds(DONE_SELECTOR),
+        Some(done),
+        "the footer stays put"
+    );
+    assert_eq!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "no animation once the entrance is over"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `debug_bounds` takes a `'static` name.
+fn leak(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+fn click(cx: &mut VisualTestContext, selector: &str) {
+    let bounds = cx
+        .debug_bounds(leak(selector.to_owned()))
+        .unwrap_or_else(|| panic!("no {selector} on the page"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    draw(cx);
+}
+
+/// Clicks "Done", which closes the window.
+fn press_done(cx: &mut VisualTestContext) {
+    let bounds = cx.debug_bounds(DONE_SELECTOR).expect("a Done button");
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn done_writes_the_switches_the_offer_and_first_run_done(cx: &mut TestAppContext) {
+    let core = Told::default();
+    let (dir, path) = scratch("done", FRESH);
+    let cx = open(cx, &path, &core);
+    // Recording is on by default: its key has a row, as on the Shortcuts page.
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.take_record_key")))
+            .is_some()
+    );
+
+    click(cx, &setting_selector("shortcuts.take_print_screen"));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        FRESH,
+        "nothing is written before Done"
+    );
+    press_done(cx);
+
+    assert!(cx.windows().is_empty(), "Done closes the window");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for line in [
+        "take_print_screen = false\n",
+        "always_win_shift_s = true\n",
+        "first_run_done = true\n",
+        "take_screenshot_key = true\n",
+        "take_text_key = true\n",
+        "take_record_key = true\n",
+        "start_at_sign_in = true\n",
+    ] {
+        assert!(text.contains(line), "{line:?} in {text:?}");
+    }
+    assert!(!text.contains("first_run_done = false"));
+    let s = read(&path);
+    assert!(!s.shortcuts.take_print_screen && s.shortcuts.always_win_shift_s);
+    assert!(s.general.first_run_done);
+    assert_eq!(core.requests(), [Request::SettingsChanged]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With recording off the Record row is hidden, and Done writes nothing for it.
+#[gpui::test]
+fn no_record_row_while_recording_is_off(cx: &mut TestAppContext) {
+    let core = Told::default();
+    let off = "[general]\nfirst_run_done = false\n\n[recording]\nenabled = false\n";
+    let (dir, path) = scratch("record-off", off);
+    let cx = open(cx, &path, &core);
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.take_record_key")))
+            .is_none()
+    );
+
+    press_done(cx);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("take_record_key"), "{text:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_offer_answered_no_leaves_always_off(cx: &mut TestAppContext) {
+    let core = Told::default();
+    let (dir, path) = scratch("no", FRESH);
+    let cx = open(cx, &path, &core);
+
+    click(cx, &setting_selector("shortcuts.always_win_shift_s"));
+    press_done(cx);
+
+    let s = read(&path);
+    assert!(!s.shortcuts.always_win_shift_s);
+    assert!(s.general.first_run_done && s.shortcuts.take_print_screen);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn closing_without_done_writes_nothing(cx: &mut TestAppContext) {
+    let core = Told::default();
+    let (dir, path) = scratch("close", FRESH);
+    let cx = open(cx, &path, &core);
+
+    click(cx, &setting_selector("shortcuts.take_print_screen"));
+    click(cx, &setting_selector("shortcuts.always_win_shift_s"));
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+
+    assert!(cx.windows().is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), FRESH);
+    assert_eq!(core.requests(), []);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// W1: the page fits its window without scrolling, with the offer's hint folded out, both
+/// with recording's key row and without it.
+#[gpui::test]
+fn the_page_fits_its_window_without_scrolling(cx: &mut TestAppContext) {
+    for (tag, recording) in [("fits-on", true), ("fits-off", false)] {
+        let core = Told::default();
+        let text = format!("[recording]\nenabled = {recording}\n");
+        let (dir, path) = scratch(tag, &text);
+        let height = window_height(&read(&path));
+        let cx = open(cx, &path, &core);
+        cx.simulate_resize(size(px(660.0), px(height)));
+        draw(cx);
+        let body = cx.debug_bounds(BODY_SELECTOR).expect("a body");
+        let content = cx.debug_bounds(CONTENT_SELECTOR).expect("the content");
+        assert!(
+            content.size.height <= body.size.height,
+            "{tag}: {:?} in {:?}",
+            content.size.height,
+            body.size.height
+        );
+        let done = cx.debug_bounds(DONE_SELECTOR).expect("Done");
+        assert!(
+            f32::from(done.bottom()) <= height,
+            "{tag}: Done at {done:?}"
+        );
+        cx.update(|window, _| window.remove_window());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

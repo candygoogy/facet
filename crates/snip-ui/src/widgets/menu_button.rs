@@ -1,0 +1,345 @@
+//! A button that opens Facet's floating menu ([`crate::widgets::facet_menu`]): the subtle
+//! "…" of a command bar, the standard "…" beside a card's buttons, or the chevron half of a
+//! split button on the accent. Every command menu in Facet opens this way, as the tray menu
+//! does: one surface, fading in and sliding 8 DIPs down from its button over 167 ms.
+
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Anchor, AnyElement, App, BoxShadow, Div, Edges, ElementId, FocusHandle, Hsla,
+    InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, Window, anchored, canvas, deferred, div, point, px,
+};
+
+use crate::theme::{RADIUS_CONTROL, palette};
+use crate::widgets::controls::{ACCENT_HOVER, ACCENT_PRESS, focus_ring, shows_focus};
+use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface};
+use crate::widgets::icon::glyph;
+use crate::widgets::motion::{faded, hover_state, set_hover};
+use crate::widgets::tooltip::{tip, tip_delay};
+
+/// Builds a menu's entries whenever the menu is open.
+type EntriesBuilder = Rc<dyn Fn(&App) -> Vec<MenuEntry>>;
+
+/// How a [`MenuButton`] looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuButtonKind {
+    /// No fill until the pointer comes: the "…" at the end of a command bar.
+    #[default]
+    Subtle,
+    /// The chevron half of a split button whose fill (the accent) is its parent's.
+    SplitAccent,
+    /// A standard push button's fill and edge: the "…" beside a card's other buttons.
+    Standard,
+}
+
+/// A button that opens a unified Facet menu through [`MenuButton::facet_menu`].
+#[derive(IntoElement)]
+pub struct MenuButton {
+    base: Stateful<Div>,
+    kind: MenuButtonKind,
+    glyph: &'static str,
+    glyph_size: f32,
+    name: SharedString,
+    open: bool,
+    /// The keyboard focus's handle, when its owner keeps it (to focus the button itself).
+    focus: Option<FocusHandle>,
+    children: Vec<AnyElement>,
+}
+
+impl MenuButton {
+    /// A button showing the glyph `code`, named `name` for screen readers.
+    pub fn new(
+        id: impl Into<ElementId>,
+        code: &'static str,
+        name: impl Into<SharedString>,
+    ) -> MenuButton {
+        MenuButton {
+            base: div().id(id.into()),
+            kind: MenuButtonKind::Subtle,
+            glyph: code,
+            glyph_size: 16.0,
+            name: name.into(),
+            open: false,
+            focus: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// Takes the keyboard focus through `handle` instead of a handle of its own, so its
+    /// owner can put the focus back on it.
+    pub fn focus(mut self, handle: &FocusHandle) -> MenuButton {
+        self.focus = Some(handle.clone());
+        self
+    }
+
+    /// Its look.
+    pub fn kind(mut self, kind: MenuButtonKind) -> MenuButton {
+        self.kind = kind;
+        if kind == MenuButtonKind::SplitAccent {
+            self.glyph_size = 10.0;
+        }
+        self
+    }
+
+    /// The unified Facet menu this button opens, anchored at `anchor` below the button.
+    pub fn facet_menu(
+        self,
+        anchor: Anchor,
+        width: f32,
+        entries: impl Fn(&App) -> Vec<MenuEntry> + 'static,
+    ) -> FacetMenuButton {
+        FacetMenuButton {
+            button: self,
+            anchor,
+            width,
+            entries: Rc::new(entries),
+        }
+    }
+}
+
+/// A [`MenuButton`] paired with Facet's unified floating menu.
+#[derive(IntoElement)]
+pub struct FacetMenuButton {
+    button: MenuButton,
+    anchor: Anchor,
+    width: f32,
+    entries: EntriesBuilder,
+}
+
+impl RenderOnce for FacetMenuButton {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self
+            .button
+            .base
+            .interactivity()
+            .element_id
+            .clone()
+            .unwrap_or_else(|| ElementId::from("menu-button"));
+        let slot =
+            window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
+                PopupSlot::new(cx)
+            });
+        // A handle the owner keeps is the one the menu gives the focus back to.
+        if let Some(focus) = self.button.focus.clone()
+            && slot.read(cx).trigger_focus != focus
+        {
+            slot.update(cx, |s, _| s.trigger_focus = focus);
+        }
+        let open = slot.read(cx).open;
+        let bounds_cell = Rc::clone(&slot.read(cx).trigger_bounds);
+        let trigger_focus = slot.read(cx).trigger_focus.clone();
+        self.button.open = open;
+
+        let slot_click = slot.clone();
+        let slot_key = slot.clone();
+        let trigger = self
+            .button
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                let was_open = slot_click.read(cx).open;
+                if was_open {
+                    slot_click.update(cx, |s, _| s.close());
+                } else {
+                    slot_click.update(cx, |s, cx| s.open_with(None, window, cx));
+                }
+                window.refresh();
+            })
+            .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space" | "down") {
+                    cx.stop_propagation();
+                    slot_key.update(cx, |s, cx| s.open_with(None, window, cx));
+                    window.refresh();
+                }
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+        // Open, or fading away after it closed.
+        let popup = slot
+            .read(cx)
+            .shown
+            .then(|| {
+                let b = slot.read(cx).trigger_bounds.get();
+                let pos = match self.anchor {
+                    Anchor::TopRight => point(b.right(), b.bottom() + px(4.0)),
+                    _ => point(b.left(), b.bottom() + px(4.0)),
+                };
+                let entries = (self.entries)(cx);
+                render_surface(
+                    &id,
+                    &slot,
+                    entries,
+                    self.width,
+                    Opening::Command,
+                    window,
+                    cx,
+                )
+                .map(|surface| {
+                    deferred(
+                        anchored()
+                            .anchor(self.anchor)
+                            .position(pos)
+                            .snap_to_window_with_margin(Edges::all(px(8.0)))
+                            .child(surface),
+                    )
+                    .with_priority(1)
+                })
+            })
+            .flatten();
+
+        let _ = trigger_focus;
+        div()
+            .flex_none()
+            .child(trigger)
+            .when_some(popup, |this, p| this.child(p))
+    }
+}
+
+impl Styled for MenuButton {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl InteractiveElement for MenuButton {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl ParentElement for MenuButton {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for MenuButton {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = palette(cx);
+        let id = self
+            .base
+            .interactivity()
+            .element_id
+            .clone()
+            .unwrap_or_else(|| ElementId::from("menu-button"));
+        let slot =
+            window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
+                PopupSlot::new(cx)
+            });
+        let focus = self
+            .focus
+            .clone()
+            .unwrap_or_else(|| slot.read(cx).trigger_focus.clone());
+        let ring = shows_focus(&focus, window);
+        let hover = hover_state(&id, window, cx);
+        let open = self.open;
+        let standard = self.kind == MenuButtonKind::Standard;
+        let standard_fill = faded(
+            &id,
+            "button-fill",
+            if *hover.read(cx) || self.open {
+                p.ctrl_hover
+            } else {
+                p.ctrl
+            },
+            window,
+            cx,
+        );
+        let (radius, text, hover_fill, pressed, lit_fill): (f32, Hsla, Hsla, Hsla, Hsla) =
+            match self.kind {
+                MenuButtonKind::Subtle => (
+                    RADIUS_CONTROL,
+                    p.text,
+                    p.quiet_hover,
+                    p.quiet_pressed,
+                    p.quiet,
+                ),
+                MenuButtonKind::Standard => (
+                    RADIUS_CONTROL,
+                    p.text,
+                    p.ctrl_hover,
+                    p.ctrl_pressed,
+                    p.ctrl_hover,
+                ),
+                MenuButtonKind::SplitAccent => {
+                    let veil = if p.dark { Hsla::black() } else { Hsla::white() };
+                    (
+                        0.0,
+                        p.on_accent,
+                        veil.opacity(ACCENT_HOVER),
+                        veil.opacity(ACCENT_PRESS),
+                        veil.opacity(0.14),
+                    )
+                }
+            };
+        // Open, hovered and at rest blend into one another (83 ms), as the standard kind's.
+        let quiet_fill = faded(
+            &id,
+            "quiet-fill",
+            if open {
+                lit_fill
+            } else if *hover.read(cx) {
+                hover_fill
+            } else {
+                hover_fill.opacity(0.0)
+            },
+            window,
+            cx,
+        );
+        self.base
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(32.0))
+            .map(|this| match self.kind {
+                MenuButtonKind::Subtle | MenuButtonKind::Standard => {
+                    this.w(px(32.0)).rounded(px(radius))
+                }
+                MenuButtonKind::SplitAccent => this.w(px(28.0)).rounded_r(px(RADIUS_CONTROL)),
+            })
+            .text_color(text)
+            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(self.name.clone())
+            .aria_expanded(open)
+            // An icon-only button names itself after the pointer rests on it.
+            .when(self.kind != MenuButtonKind::SplitAccent && !open, |this| {
+                this.tooltip(tip(self.name.clone()))
+                    .tooltip_show_delay(tip_delay())
+            })
+            .track_focus(&focus.tab_stop(true))
+            .on_hover(set_hover(hover))
+            .when(standard, |this| {
+                this.border_1().border_color(p.ctrl_stroke).shadow(vec![
+                    BoxShadow::new(px(0.0), px(1.0), p.edge).inset(),
+                    BoxShadow::new(px(0.0), px(-1.0), p.ctrl_stroke_bottom).inset(),
+                ])
+            })
+            .map(|this| {
+                if standard {
+                    this.bg(standard_fill)
+                } else if quiet_fill.a > 0.0 {
+                    this.bg(quiet_fill)
+                } else {
+                    this
+                }
+            })
+            .active(|s| s.bg(pressed).pt(px(1.0)))
+            .child(glyph(self.glyph, self.glyph_size))
+            .children(self.children)
+            .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))
+    }
+}

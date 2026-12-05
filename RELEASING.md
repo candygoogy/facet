@@ -1,0 +1,52 @@
+# Releasing Facet
+
+Releases are built on the maintainer's PC and uploaded to a draft GitHub release with the [GitHub CLI](https://cli.github.com) (`gh`). There is no CI. The one release file is the installer, `facet-setup-X.Y.Z.exe`, next to `SHA256SUMS.txt` and its minisign signature `SHA256SUMS.txt.minisig`.
+
+You need Inno Setup 6, `gh` signed in to the repository, minisign 0.12 or later, Git Bash (for the signing script) and the release key (`packaging/keys/README.md`).
+
+## 1. Build the installer
+
+Set the version in `crates/snip-core/Cargo.toml`; the installer takes it from there. Run `cargo build` once so `Cargo.lock` follows (the installer build uses `--locked`), and commit both. Then, in PowerShell from the repository root:
+
+```
+.\installer\build.ps1
+```
+
+It runs `cargo xtask check`, builds the three programs in release mode and writes `target\installer\facet-setup-X.Y.Z.exe`. `SNIP_ISCC` (or `-Iscc`) names Inno Setup's `ISCC.exe` if it isn't in the usual place under Program Files (x86).
+
+Install it, try it, and uninstall it before going on.
+
+## 2. Create a draft release
+
+Tag the release commit, push it, and upload the installer to a draft:
+
+```
+git tag vX.Y.Z
+git push origin main vX.Y.Z
+gh release create vX.Y.Z target/installer/facet-setup-X.Y.Z.exe --draft --verify-tag --title "Facet X.Y.Z" --notes-file <notes file>
+```
+
+## 3. Sign it
+
+In Git Bash, from the repository root:
+
+```
+FACET_SIGN_KEY=<path to facet-release.key> packaging/sign-release.sh X.Y.Z <new empty folder>
+```
+
+It checks that `vX.Y.Z` is still a draft and downloads its files into the folder. The draft has no `SHA256SUMS.txt` on the first run, so the script writes it from the downloaded files (`sha256sum`); if the draft has one, it checks the files against it with `sha256sum -c`. It signs `SHA256SUMS.txt` with the trusted comment `facet vX.Y.Z` (minisign asks for the key's password; the script never sees it), verifies the signature with `packaging/keys/release.pub`, and uploads `SHA256SUMS.txt.minisig` to the draft, with `SHA256SUMS.txt` when it wrote it.
+
+- `MINISIGN` names minisign's exe if it isn't on PATH.
+- If the main key is lost, sign with the backup key (`facet-release-backup.key`) and add `FACET_RELEASE_KEYS=packaging/keys/release-backup.pub`.
+- `FACET_REPO` names another repository (default `candygoogy/facet`).
+- `--dry-run` works on the files already in the folder, without GitHub, and uploads nothing.
+
+If the draft's files change after signing, sign again into a new empty folder.
+
+## 4. Publish
+
+Check that the draft holds the installer, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`, then:
+
+```
+gh release edit vX.Y.Z --draft=false
+```

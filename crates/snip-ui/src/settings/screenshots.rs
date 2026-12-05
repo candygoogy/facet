@@ -1,0 +1,492 @@
+//! Screenshots: a summary card for where screenshots go (the folder, Change, and "…" with
+//! the Windows folder and Open folder), then the flow in order: Capture, Saving, After a
+//! capture, Editor (the preview and its notifications serve recordings too, so they are on
+//! the General page); a setting that depends on a switch (or a choice) hangs under it in one
+//! group, and folds away under it while it means nothing (its switch off). Labels
+//! are Snipping Tool's where it has the setting (the tool names
+//! and the colour formats as snip's capture bar has them).
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Anchor, AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, SharedString, Styled as _, div,
+};
+use snip_settings::{ImageFormat, MagnifierMode, ModeName, PickerCopyFormat, Settings, StartTool};
+use std::path::{Component, Path, PathBuf};
+
+use super::{Model, SELECT_WIDTH, setting_selector, switch_card};
+use crate::home::{MODES, mode_icon};
+use crate::theme::{TypeRamp as _, palette};
+use crate::widgets::card::{CardGroup, SettingsCard, SummaryCard, section_header, summary_tile};
+use crate::widgets::controls::PushButton;
+use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
+use crate::widgets::icon::glyph;
+use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
+
+/// The tool a capture starts with; the tools as the capture bar names them.
+const START_TOOLS: [(StartTool, &str); 6] = [
+    (StartTool::Last, "Last used"),
+    (StartTool::Select, "Select"),
+    (StartTool::Pen, "Ballpoint pen"),
+    (StartTool::Highlighter, "Highlighter"),
+    (StartTool::Shapes, "Shapes"),
+    (StartTool::Blur, "Blur"),
+];
+
+const FORMATS: [(ImageFormat, &str); 2] = [(ImageFormat::Png, "PNG"), (ImageFormat::Jpg, "JPG")];
+
+/// When the magnifier shows while a zone is chosen.
+const MAGNIFIER_MODES: [(MagnifierMode, &str); 3] = [
+    (MagnifierMode::Off, "Off"),
+    (MagnifierMode::Ctrl, "While Ctrl is held"),
+    (MagnifierMode::Auto, "When dragging slowly"),
+];
+
+/// The colour picker's formats (`ColorFormat/HEX/Name`, `ColorFormat/RGB/Name`).
+const PICKER_FORMATS: [(PickerCopyFormat, &str); 3] = [
+    (PickerCopyFormat::Last, "Last used"),
+    (PickerCopyFormat::Hex, "HEX"),
+    (PickerCopyFormat::Rgb, "RGB"),
+];
+
+pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
+    let m = model.read(cx);
+    let s = m.settings().clone();
+    let sh = &s.screenshots;
+    let ctrl_lens = sh.selection_magnifier == MagnifierMode::Ctrl;
+
+    let capture = vec![
+        switch_card(
+            model,
+            "screenshots.quick_markup",
+            "Quick mark-up",
+            |s| s.screenshots.quick_markup,
+            |s, v| s.screenshots.quick_markup = v,
+            false,
+            cx,
+        )
+        .icon(glyph::EDIT)
+        .description("Draw on the selection before it is taken. The capture bar has it too")
+        .into_any_element(),
+        SettingsCard::new("screenshots.mode.card", "Snipping area")
+            .icon(glyph::SELECT_AREA)
+            .description("Follows the mode you used last")
+            .child(select_control(
+                model,
+                "screenshots.mode",
+                "Snipping area",
+                &MODES,
+                sh.mode,
+                |s, v: ModeName| s.screenshots.mode = v,
+                Some(mode_icon),
+                None,
+                false,
+            ))
+            .into_any_element(),
+        CardGroup::new()
+            .row(
+                SettingsCard::new(
+                    "screenshots.selection_magnifier.card",
+                    "Magnifier while selecting",
+                )
+                .icon(glyph::ZOOM)
+                .description("Hold Ctrl to look closer at the pixels around the corner")
+                .child(select_control(
+                    model,
+                    "screenshots.selection_magnifier",
+                    "Magnifier while selecting",
+                    &MAGNIFIER_MODES,
+                    sh.selection_magnifier,
+                    |s, v| s.screenshots.selection_magnifier = v,
+                    None,
+                    None,
+                    false,
+                )),
+            )
+            // Only Ctrl's lens slows the pointer: the row folds away in the other modes.
+            .row_if(
+                switch_card(
+                    model,
+                    "screenshots.magnifier_slow_pointer",
+                    "Slow the pointer while magnifying",
+                    |s| s.screenshots.magnifier_slow_pointer,
+                    |s, v| s.screenshots.magnifier_slow_pointer = v,
+                    !ctrl_lens,
+                    cx,
+                )
+                .dependent()
+                .description("The pointer moves at a quarter of its speed while you hold Ctrl"),
+                ctrl_lens,
+            )
+            .into_any_element(),
+        SettingsCard::new("screenshots.start_tool.card", "Start with")
+            .icon(glyph::SLIDERS)
+            .description("The first tool of a screenshot and of the editor")
+            .child(select_control(
+                model,
+                "screenshots.start_tool",
+                "Start with",
+                &START_TOOLS,
+                sh.start_tool,
+                |s, v| s.screenshots.start_tool = v,
+                None,
+                None,
+                false,
+            ))
+            .into_any_element(),
+    ];
+
+    let saving = CardGroup::new()
+        .row(
+            switch_card(
+                model,
+                "screenshots.auto_save",
+                "Automatically save original screenshots",
+                |s| s.screenshots.auto_save,
+                |s, v| s.screenshots.auto_save = v,
+                false,
+                cx,
+            )
+            .icon(glyph::SAVE)
+            .description("To the folder above, as well as copied"),
+        )
+        .row_if(
+            SettingsCard::new("screenshots.format.card", "File format")
+                .dependent()
+                .disabled(!sh.auto_save)
+                .description("How screenshots are saved")
+                .child(select_control(
+                    model,
+                    "screenshots.format",
+                    "File format",
+                    &FORMATS,
+                    sh.format,
+                    |s, v| s.screenshots.format = v,
+                    None,
+                    None,
+                    !sh.auto_save,
+                )),
+            sh.auto_save,
+        );
+
+    let picker = CardGroup::new()
+        .row(
+            switch_card(
+                model,
+                "screenshots.picker_copy_on_click",
+                "Colour picker: copy on click",
+                |s| s.screenshots.picker_copy_on_click,
+                |s, v| s.screenshots.picker_copy_on_click = v,
+                false,
+                cx,
+            )
+            .icon(glyph::EYEDROPPER)
+            .description("A click on a pixel copies its colour at once"),
+        )
+        .row_if(
+            SettingsCard::new(
+                "screenshots.picker_copy_format.card",
+                "Default colour format",
+            )
+            .dependent()
+            .disabled(!sh.picker_copy_on_click)
+            .description("The format a click copies the colour in")
+            .child(select_control(
+                model,
+                "screenshots.picker_copy_format",
+                "Default colour format",
+                &PICKER_FORMATS,
+                sh.picker_copy_format,
+                |s, v| s.screenshots.picker_copy_format = v,
+                None,
+                None,
+                !sh.picker_copy_on_click,
+            )),
+            sh.picker_copy_on_click,
+        );
+
+    let mut out = vec![folder_summary(model, m, cx)];
+    out.push(section_header("Capture", false, cx));
+    out.extend(capture);
+    out.push(section_header("Saving", false, cx));
+    out.push(saving.into_any_element());
+    out.push(section_header("After a capture", false, cx));
+    out.push(
+        switch_card(
+            model,
+            "screenshots.copied_toast",
+            "Show \u{201c}Screenshot copied to clipboard\u{201d}",
+            |s| s.screenshots.copied_toast,
+            |s, v| s.screenshots.copied_toast = v,
+            false,
+            cx,
+        )
+        .icon(glyph::BELL)
+        .description("At the top of the screen, also after Alt+PrtScn copies a window")
+        .into_any_element(),
+    );
+    out.push(
+        switch_card(
+            model,
+            "screenshots.sound",
+            "Capture sound",
+            |s| s.screenshots.sound,
+            |s, v| s.screenshots.sound = v,
+            false,
+            cx,
+        )
+        .icon(glyph::VOLUME)
+        .description("Windows\u{2019} notification sound when a screenshot is copied")
+        .into_any_element(),
+    );
+    out.push(section_header("Editor", false, cx));
+    out.push(
+        switch_card(
+            model,
+            "screenshots.auto_copy_edits",
+            "Automatically copy changes",
+            |s| s.screenshots.auto_copy_edits,
+            |s, v| s.screenshots.auto_copy_edits = v,
+            false,
+            cx,
+        )
+        .icon(glyph::COPY)
+        .description("Edits to your screenshot are automatically copied to your clipboard")
+        .into_any_element(),
+    );
+    out.push(picker.into_any_element());
+    out
+}
+
+/// The folder as a title: its last two parts, `Pictures › Screenshots`.
+fn folder_title(path: &str) -> String {
+    let parts: Vec<String> = Path::new(path)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let tail = parts.len().saturating_sub(2);
+    match parts.get(tail..) {
+        Some(last) if !last.is_empty() => last.join(" \u{203a} "),
+        _ => path.to_owned(),
+    }
+    .replace(" > ", " \u{203a} ")
+}
+
+/// The summary card for where screenshots go.
+fn folder_summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
+    let sh = &m.settings().screenshots;
+    let custom = !sh.folder.is_empty();
+    let path: String = if custom {
+        sh.folder.clone()
+    } else {
+        m.windows_folder().to_owned()
+    };
+    let format = FORMATS
+        .iter()
+        .find(|(f, _)| *f == sh.format)
+        .map_or("PNG", |(_, name)| name);
+    let line: SharedString = if sh.auto_save {
+        format!("Each screenshot is saved here as {format}, as well as copied").into()
+    } else {
+        "Automatic save is off: screenshots are only copied".into()
+    };
+    folder_card(
+        model,
+        FolderCard {
+            key: "screenshots.folder",
+            path,
+            custom,
+            line,
+            set: |s, folder| s.screenshots.folder = folder,
+            clear: |s| s.screenshots.folder.clear(),
+        },
+        cx,
+    )
+}
+
+/// A save folder's summary card, as the Screenshots and Recording pages show it.
+pub(super) struct FolderCard {
+    /// The folder's setting (`screenshots.folder`); Change is found by tests under it,
+    /// "…" under it with `_more`.
+    pub key: &'static str,
+    /// The folder shown: the setting's, or the Windows folder while it is empty.
+    pub path: String,
+    /// The setting names a folder of the user's own.
+    pub custom: bool,
+    /// The line under the title, over the full path.
+    pub line: SharedString,
+    /// Makes a chosen folder the setting.
+    pub set: fn(&mut Settings, String),
+    /// Empties the setting: the Windows folder again.
+    pub clear: fn(&mut Settings),
+}
+
+/// The summary card: where captures go (the folder as a title, `line`, the full path),
+/// Change, and "…" with the Windows folder and Open folder.
+pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard, cx: &App) -> AnyElement {
+    let p = palette(cx);
+    let FolderCard {
+        key,
+        path,
+        custom,
+        line,
+        set,
+        clear,
+    } = card;
+    let browse = model.clone();
+    SummaryCard::new(
+        ElementId::Name(format!("{key}.summary").into()),
+        folder_title(&path),
+    )
+    // The page's colours: the Screenshots folder's amber, the Recording folder's red.
+    .lead(if key.starts_with("recording") {
+        summary_tile(glyph::FOLDER, 0xff8a8a, 0xd9404f)
+    } else {
+        summary_tile(glyph::FOLDER, 0xffd45e, 0xf0a020)
+    })
+    .lead_glow(if key.starts_with("recording") {
+        gpui::rgb(0xff6b6b).into()
+    } else {
+        gpui::rgb(0xf5b83d).into()
+    })
+    .test_selector(setting_selector(&format!("{key}.summary")))
+    .description(
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(div().truncate().child(line))
+            .child(
+                div()
+                    .truncate()
+                    .type_caption()
+                    .text_color(p.text_tertiary)
+                    .child(SharedString::from(path.clone())),
+            ),
+    )
+    .child(
+        // `AutoSaveLocationButton`.
+        PushButton::new("folder-change")
+            .label("Change")
+            .test_selector(setting_selector(key))
+            .on_click(move |_, _, cx| choose_folder(&browse, set, cx)),
+    )
+    .child(folder_more(model, key, custom, PathBuf::from(path), clear))
+    .into_any_element()
+}
+
+/// "…" beside Change: Facet's unified menu, with "Use the Windows folder" (for a folder of
+/// the user's own) and "Open folder".
+fn folder_more(
+    model: &Entity<Model>,
+    key: &'static str,
+    custom: bool,
+    path: PathBuf,
+    clear: fn(&mut Settings),
+) -> AnyElement {
+    let model = model.clone();
+    MenuButton::new("folder-more", glyph::MORE, "More options for the folder")
+        .kind(MenuButtonKind::Standard)
+        .debug_selector(move || setting_selector(&format!("{key}_more")))
+        .facet_menu(
+            Anchor::TopRight,
+            snip_geometry::design::menu::MORE_WIDTH,
+            move |_| {
+                let reset = model.clone();
+                let open = model.clone();
+                let path = path.clone();
+                vec![
+                    MenuEntry::Item(
+                        MenuItem::new("Open folder")
+                            .glyph(glyph::FOLDER_OPEN)
+                            .on_select(move |_, cx| open_folder(&open, &path, cx)),
+                    ),
+                    MenuEntry::Item(
+                        MenuItem::new("Use the Windows folder")
+                            .glyph(glyph::FOLDER)
+                            .disabled(!custom)
+                            .on_select(move |_, cx| {
+                                reset.update(cx, |m, cx| m.set(clear, cx));
+                            }),
+                    ),
+                ]
+            },
+        )
+        .into_any_element()
+}
+
+/// Opens the save folder in Explorer; one that isn't there yet says so.
+fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
+    if path.is_dir() {
+        cx.open_with_system(path);
+    } else {
+        model.update(cx, |m, cx| {
+            m.problem =
+                Some("The folder isn\u{2019}t there yet: Facet makes it at the first save".into());
+            cx.notify();
+        });
+    }
+}
+
+/// A Facet drop-down bound to one setting, opening directly over its field.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
+    model: &Entity<Model>,
+    key: &'static str,
+    title: &'static str,
+    options: &'static [(T, &'static str)],
+    current: T,
+    set: fn(&mut Settings, T),
+    svg_for: Option<fn(T) -> &'static [u8]>,
+    placeholder: Option<SharedString>,
+    disabled: bool,
+) -> AnyElement {
+    let selected = options.iter().position(|(v, _)| *v == current);
+    let items: Vec<MenuItem> = options
+        .iter()
+        .map(|(v, label)| {
+            let value = *v;
+            let model = model.clone();
+            let mut item = MenuItem::new(*label).on_select(move |_, cx| {
+                model.update(cx, |m, cx| m.set(move |s| set(s, value), cx));
+            });
+            if let Some(icon) = svg_for {
+                item = item.svg(icon(value));
+            }
+            item
+        })
+        .collect();
+    FacetSelect::new(key, title)
+        .width(SELECT_WIDTH)
+        .selected(selected)
+        .disabled(disabled)
+        .test_selector(setting_selector(key))
+        .when_some(placeholder, |this, p| this.placeholder(p))
+        .items(items)
+        .into_any_element()
+}
+
+/// Asks for a folder with Windows' folder picker and makes it the save folder (`set`).
+fn choose_folder(model: &Entity<Model>, set: fn(&mut Settings, String), cx: &mut App) {
+    let chosen = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: None,
+    });
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = chosen.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        let folder = path.display().to_string();
+        model.update(cx, |m, cx| m.set(move |s| set(s, folder.clone()), cx));
+    })
+    .detach();
+}

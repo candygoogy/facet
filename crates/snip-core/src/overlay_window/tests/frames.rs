@@ -1,0 +1,738 @@
+//! Frames on hidden overlays: the dim's fade, the pointer-free picture, drags and Window mode.
+
+use super::*;
+
+#[test]
+fn the_dim_fades_in_and_out_without_frames_of_ours() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    // The picture and the marks before the windows would show, and again once they do;
+    // not the picture when it is a surface, which keeps it.
+    let shown = if picture_layer() == PictureLayer::Surface {
+        3
+    } else {
+        4
+    };
+    assert_eq!(paints(&overlay), shown);
+    assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
+    assert!(overlay.state.borrow().windows[0].fade.is_some());
+    // The compositor fades the dim in: nothing asks for a frame, none is painted.
+    assert!(overlay.frame_waits().is_none());
+    turn(&mut overlay);
+    assert_eq!(paints(&overlay), shown);
+    // No selection yet: one band dims the whole monitor.
+    assert_eq!(
+        overlay.state.borrow().windows[0].stack.bands(),
+        [Some(rect(0, 0, 1280, 720)), None, None, None]
+    );
+
+    // A drag during the fade: each of its frames paints the marks layer, in parts, and
+    // moves the dim's bands.
+    overlay.state.borrow_mut().on_down(at(100, 100));
+    turn(&mut overlay);
+    let pressed = paints(&overlay);
+    overlay.state.borrow_mut().on_move(at(300, 200), true);
+    turn(&mut overlay);
+    let after_drag = paints(&overlay);
+    assert_eq!(after_drag, pressed + 1);
+    assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
+    {
+        let state = overlay.state.borrow();
+        let drag = state.session.as_ref().and_then(|s| s.drag.as_ref());
+        let summary = drag.and_then(DragFrames::summary).unwrap();
+        // Bands along the selection's edges and its label, not the monitor.
+        assert!(summary.dirty_px_p95 < 1280 * 720 / 4, "{summary:?}");
+    }
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(w.picture_shown && w.marks.presented.is_some());
+        // The dim around the selection from (100, 100) to the pointer.
+        assert_eq!(
+            w.stack.bands(),
+            [
+                Some(rect(0, 0, 1280, 100)),
+                Some(rect(0, 201, 1280, 720)),
+                Some(rect(0, 100, 100, 201)),
+                Some(rect(301, 100, 1280, 201)),
+            ]
+        );
+    }
+
+    // The fade ends by the timer: the dim is held at full opacity from then on.
+    end_fades(&mut overlay);
+    assert_eq!(stage(&overlay), Some(Stage::Settled));
+    assert_eq!(paints(&overlay), after_drag);
+    // A move of the drag paints the marks layer.
+    overlay.state.borrow_mut().on_move(at(320, 220), true);
+    turn(&mut overlay);
+    assert_eq!(paints(&overlay), after_drag + 1);
+    overlay.state.borrow_mut().on_up(at(320, 220));
+    settle_frames(&mut overlay);
+
+    // Closing: the marks layer keeps its last frame, marks and bars, and the compositor
+    // fades it out with the dim, then the windows go, with no frame of ours.
+    let before_exit = paints(&overlay);
+    overlay.state.borrow_mut().finish(OverlayResult::Cancelled);
+    assert!(overlay.take_result().is_some());
+    assert!(overlay.is_fading());
+    assert!(run_until(&mut overlay, Duration::from_millis(200), |o| {
+        o.state.borrow().windows[0].fade.is_some()
+    }));
+    assert_eq!(paints(&overlay), before_exit);
+    // The fade runs on, but needs nothing of the UI thread, so
+    // the toast and the card may show over it (`App::next_waiting`).
+    assert!(overlay.is_fading());
+    assert!(!overlay.exit_needs_frames());
+    assert!(overlay.frame_waits().is_none());
+    end_fades(&mut overlay);
+    assert!(!overlay.is_fading());
+    assert_eq!(paints(&overlay), before_exit);
+    assert!(!overlay.exit_needs_frames());
+}
+
+fn white(layout: &Layout) -> snip_geometry::Bitmap {
+    let mut b = snip_geometry::Bitmap::new(layout.monitors()[0].bounds.size());
+    b.bgra.fill(0xff);
+    b
+}
+
+#[test]
+fn the_overlay_opens_before_the_pointer_free_picture_and_swaps_it_in() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let mut frozen = grey_frozen(&mut overlay, &layout);
+    frozen
+        .clean_later(0, Some(white(&layout)), Duration::from_millis(30))
+        .unwrap();
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    // Open at once, left out of captures while the worker captures the screen under it.
+    assert!(overlay.state.borrow().capture_excluded);
+    let shown = paints(&overlay);
+    let swapped = |o: &Overlay| {
+        let state = o.state.borrow();
+        let frozen = state.session.as_ref().and_then(|s| s.frozen.as_ref());
+        frozen.is_some_and(|f| !f.clean_pending())
+    };
+    assert!(run_until(&mut overlay, Duration::from_secs(5), swapped));
+    settle_frames(&mut overlay);
+    let state = overlay.state.borrow();
+    // Repainted with the new picture, and still left out of captures: never set back to
+    // `WDA_NONE`, the windows are retired once hidden.
+    assert!(state.paints > shown);
+    assert!(state.capture_excluded);
+    assert_eq!(affinity(state.windows[0].hwnd), WDA_EXCLUDEFROMCAPTURE.0);
+    let frozen = state.session.as_ref().and_then(|s| s.frozen.as_ref());
+    let note = frozen.map(|f| f.notes()[0].clean());
+    assert!(matches!(note, Some(CleanPicture::Replaced(_))), "{note:?}");
+}
+
+/// The demo switch (`SNIP_DEMO_SHOW_CHROME=1`): the windows are never left out of captures,
+/// so the overlay waits for the pointer-free picture before it shows, as where Windows
+/// refuses the exclusion, and the picture is in at once.
+#[test]
+fn with_the_demo_switch_the_overlay_stays_capturable_and_waits_for_the_picture() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    overlay.state.borrow_mut().show_chrome = true;
+    let mut frozen = grey_frozen(&mut overlay, &layout);
+    frozen
+        .clean_later(0, Some(white(&layout)), Duration::from_millis(30))
+        .unwrap();
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    let state = overlay.state.borrow();
+    assert!(!state.capture_excluded);
+    assert_eq!(affinity(state.windows[0].hwnd), WDA_NONE.0);
+    let frozen = state.session.as_ref().and_then(|s| s.frozen.as_ref());
+    assert!(frozen.is_some_and(|f| !f.clean_pending()));
+}
+
+#[test]
+fn a_capture_confirmed_before_the_pointer_free_picture_reads_that_picture() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let mut frozen = grey_frozen(&mut overlay, &layout);
+    frozen
+        .clean_later(0, Some(white(&layout)), Duration::from_millis(60))
+        .unwrap();
+    overlay
+        .show(frozen, Vec::new(), Mode::FullScreen, false)
+        .unwrap();
+    // Enter at once, as with a fast Full screen capture.
+    overlay
+        .state
+        .borrow_mut()
+        .finish(OverlayResult::Copy(region(), None));
+    let (_, mut frozen) = overlay.take_result().unwrap();
+    assert!(frozen.clean_pending());
+    // What Core does before reading back (`App::deliver`).
+    frozen.settle();
+    let picture = snip_capture::read_region(&frozen, &region()).unwrap();
+    assert_eq!(picture.pixel(0, 0), Some([0xff, 0xff, 0xff, 0xff]));
+    // The windows hid, still left out of captures: retired, never set back.
+    assert!(overlay.retired());
+}
+
+/// A window left out of captures for a pending pointer-free picture is never
+/// set back to `WDA_NONE` (after an excluded window was hidden and set back, other
+/// programs' pop-ups stopped opening). Once hidden it is retired: a capture before Core
+/// makes it again still opens at once on it, and Core's rebuild destroys it and makes a
+/// fresh, capturable one that the next capture opens on.
+#[test]
+fn a_window_left_out_for_the_pointer_free_picture_is_retired_not_set_back() {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let mut frozen = grey_frozen(&mut overlay, &layout);
+    frozen
+        .clean_later(0, Some(white(&layout)), Duration::from_millis(200))
+        .unwrap();
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    let old = overlay.state.borrow().windows[0].hwnd;
+    assert_eq!(affinity(old), WDA_EXCLUDEFROMCAPTURE.0);
+    // Closed before the picture came in.
+    overlay.state.borrow_mut().close();
+    end_fades(&mut overlay);
+    assert!(!overlay.is_open() && !overlay.is_fading());
+    assert!(overlay.retired());
+    assert!(overlay.take_retired());
+    assert!(!overlay.take_retired(), "noted once");
+    assert_eq!(affinity(old), WDA_EXCLUDEFROMCAPTURE.0, "never set back");
+    // A capture before the windows are made again opens on them as they are.
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    assert!(overlay.is_open());
+    assert_eq!(overlay.state.borrow().windows[0].hwnd, old);
+    overlay.state.borrow_mut().close();
+    end_fades(&mut overlay);
+    assert!(overlay.retired() && overlay.take_retired());
+    assert_eq!(affinity(old), WDA_EXCLUDEFROMCAPTURE.0);
+    // Core's renewal: the retired window is destroyed, a fresh one made.
+    overlay.rebuild(&layout).unwrap();
+    // SAFETY: a plain query; the handle is only compared.
+    assert!(!unsafe { IsWindow(Some(old)) }.as_bool());
+    let new = overlay.state.borrow().windows[0].hwnd;
+    assert_ne!(new, old);
+    assert_eq!(affinity(new), WDA_NONE.0);
+    assert!(!overlay.retired());
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    assert!(overlay.is_open());
+    assert_eq!(overlay.state.borrow().windows[0].hwnd, new);
+    assert!(!overlay.state.borrow().capture_excluded);
+    overlay.state.borrow_mut().close();
+    end_fades(&mut overlay);
+    assert!(!overlay.retired() && !overlay.take_retired());
+}
+
+#[test]
+fn a_drag_presents_on_its_frames_only_with_the_pointer_where_it_is_then() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(100, 100));
+    turn(&mut overlay);
+    assert!(overlay.state.borrow().frame_driven());
+    still_showing_its_last_frame(&overlay);
+    let pressed = paints(&overlay);
+    let dragged = |o: &Overlay| {
+        let state = o.state.borrow();
+        state
+            .session
+            .as_ref()
+            .and_then(|s| s.selection.dragging_rect())
+    };
+    // Moves change the selection at once and present nothing; the window waits for its
+    // swap chain's signal.
+    overlay.state.borrow_mut().on_move(at(300, 200), true);
+    overlay.state.borrow_mut().on_move(at(320, 210), true);
+    assert_eq!(paints(&overlay), pressed);
+    assert_eq!(dragged(&overlay), Some(rect(100, 100, 321, 211)));
+    assert_eq!(overlay.frame_waits(), Some(vec![pacer_signal(&overlay)]));
+    // The frame shows the pointer where it is then, past the last move message.
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 340, y: 230 });
+    turn(&mut overlay);
+    assert_eq!(paints(&overlay), pressed + 1);
+    assert_eq!(dragged(&overlay), Some(rect(100, 100, 341, 231)));
+    // With the pointer still, nothing more is painted; the next frame signal still reads
+    // the pointer while the drag is held.
+    assert_eq!(overlay.frame_waits(), Some(vec![pacer_signal(&overlay)]));
+    turn(&mut overlay);
+    assert_eq!(paints(&overlay), pressed + 1);
+    // The release ends the drag: the selection is made.
+    overlay.state.borrow_mut().pointer_now = || None;
+    overlay.state.borrow_mut().on_up(at(340, 230));
+    settle_frames(&mut overlay);
+    assert!(!overlay.state.borrow().frame_driven());
+    assert!(paints(&overlay) > pressed + 1);
+}
+
+#[test]
+fn during_a_drag_a_move_leaves_a_waiting_frame_signal_for_the_frame() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(100, 100));
+    turn(&mut overlay);
+    // A frame of the drag, presented on its signal.
+    still_showing_its_last_frame(&overlay);
+    let h = pacer_signal(&overlay);
+    overlay.state.borrow_mut().on_move(at(200, 150), true);
+    let before = paints(&overlay);
+    overlay.on_frame(Some(h));
+    assert_eq!(paints(&overlay), before + 1);
+    assert!(!overlay.state.borrow().windows[0].signal_taken);
+    // The display takes it (a hidden window's frame is taken too): its signal waits,
+    // not yet seen by the loop.
+    std::thread::sleep(Duration::from_millis(200));
+    // A move handled before the loop's wait looks: it presents nothing and leaves the
+    // signal where it is.
+    let drawn = paints(&overlay);
+    overlay.state.borrow_mut().on_move(at(300, 200), true);
+    assert_eq!(paints(&overlay), drawn);
+    assert!(!overlay.state.borrow().windows[0].signal_taken);
+    assert_eq!(overlay.frame_waits(), Some(vec![h]));
+    // SAFETY: a live handle owned by the window's target; a zero timeout never blocks.
+    // The loop's wait takes the signal the same way.
+    assert_eq!(unsafe { WaitForSingleObject(h, 0) }, WAIT_OBJECT_0);
+    // So the frame comes on that signal, in this refresh.
+    overlay.on_frame(Some(h));
+    assert_eq!(paints(&overlay), drawn + 1);
+    // The next signal reads the pointer again.
+    assert_eq!(overlay.frame_waits(), Some(vec![h]));
+    overlay.state.borrow_mut().on_up(at(300, 200));
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn after_a_pause_in_a_drag_a_move_presents_at_once() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(100, 100));
+    overlay.state.borrow_mut().on_move(at(300, 200), true);
+    turn(&mut overlay);
+    // The pointer stands still: a frame signal comes and finds nothing to paint. It is
+    // gone, and no other comes until a frame is presented: the pointer is read at the
+    // compositor's frames meanwhile.
+    let h = pacer_signal(&overlay);
+    overlay.state.borrow_mut().windows[0].stale = true;
+    let paused = paints(&overlay);
+    overlay.on_frame(Some(h));
+    assert_eq!(paints(&overlay), paused);
+    assert!(overlay.state.borrow().windows[0].signal_taken);
+    let clock: Vec<HANDLE> = snip_render::window::transient::request_frame();
+    assert_eq!(overlay.frame_waits(), Some(clock));
+    // The next move presents at once instead of waiting for a signal.
+    overlay.state.borrow_mut().on_move(at(320, 210), true);
+    assert_eq!(paints(&overlay), paused + 1);
+    assert!(!overlay.state.borrow().windows[0].signal_taken);
+    // And the one after waits for the signal again.
+    overlay.state.borrow_mut().on_move(at(340, 220), true);
+    assert_eq!(paints(&overlay), paused + 1);
+    assert_eq!(overlay.frame_waits(), Some(vec![h]));
+    overlay.state.borrow_mut().on_up(at(340, 220));
+    settle_frames(&mut overlay);
+}
+
+/// Puts window 0's clock in variable refresh: a 240 Hz monitor whose refreshes come 9.4 ms
+/// apart, as one real display did.
+fn variable_refresh(overlay: &Overlay) {
+    let mut state = overlay.state.borrow_mut();
+    let clock = &mut state.windows[0].vblank;
+    *clock = VblankClock::default();
+    clock.set_rate(Some(240.0), 10_000_000);
+    for k in 0..4 {
+        clock.observe(Some(snip_render::SwapSample {
+            present_count: k,
+            present_refresh_count: 100 + k,
+            sync_refresh_count: 100 + k,
+            sync_qpc: 1_000_000 + i64::from(k) * 94_000,
+        }));
+    }
+    assert!(clock.variable());
+}
+
+#[test]
+fn on_a_variable_refresh_display_a_drag_s_move_presents_once_the_swap_chain_can_take_it() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(100, 100));
+    turn(&mut overlay);
+    still_showing_its_last_frame(&overlay);
+    let h = pacer_signal(&overlay);
+    let dragged = |o: &Overlay| {
+        let state = o.state.borrow();
+        state.session.as_ref().unwrap().selection.dragging_rect()
+    };
+    // A fixed rate, as before: a frame of the drag on its signal; a move meanwhile presents
+    // nothing and leaves the signal, once the display took the frame, for the loop.
+    overlay.state.borrow_mut().on_move(at(200, 150), true);
+    overlay.on_frame(Some(h));
+    let drawn = paints(&overlay);
+    overlay.state.borrow_mut().on_move(at(220, 160), true);
+    assert_eq!(paints(&overlay), drawn);
+    // SAFETY: a live handle owned by the window's target. The loop's wait takes it so.
+    assert_eq!(unsafe { WaitForSingleObject(h, 5_000) }, WAIT_OBJECT_0);
+    overlay.on_frame(Some(h));
+    assert_eq!(paints(&overlay), drawn + 1);
+    // Variable refresh: the moves no longer wait for the loop. Each asks the swap chain;
+    // the first after the display took that frame (and a 240 Hz refresh after it) presents
+    // at once, taking the signal. The time limit only ends a failing run.
+    variable_refresh(&overlay);
+    let signals = |o: &Overlay| o.state.borrow().windows[0].marks.target.signals_taken();
+    let taken = signals(&overlay);
+    let limit = Instant::now() + Duration::from_secs(5);
+    let mut x = 240;
+    while paints(&overlay) == drawn + 1 && Instant::now() < limit {
+        x = if x == 240 { 241 } else { 240 };
+        overlay.state.borrow_mut().on_move(at(x, 170), true);
+        std::thread::yield_now();
+    }
+    assert_eq!(paints(&overlay), drawn + 2);
+    assert_eq!(dragged(&overlay), Some(rect(100, 100, x + 1, 171)));
+    assert!(signals(&overlay) > taken);
+    {
+        let state = overlay.state.borrow();
+        assert!(!state.windows[0].signal_taken);
+        let drag = state.session.as_ref().and_then(|s| s.drag.as_ref());
+        let summary = drag.and_then(DragFrames::summary).unwrap();
+        assert_eq!(summary.vrr_frames, 1);
+    }
+    overlay.state.borrow_mut().on_up(at(x, 170));
+    settle_frames(&mut overlay);
+}
+
+fn whole_screen_window(bounds: Rect) -> Vec<WindowInfo> {
+    vec![WindowInfo {
+        id: 1,
+        bounds,
+        title: "pattern".to_owned(),
+    }]
+}
+
+#[test]
+fn a_click_without_movement_in_window_mode_delivers_at_once() {
+    let bounds = rect(0, 0, 1280, 720);
+    for (animations, frame_between) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let (mut overlay, layout) = hidden_overlay(bounds, animations);
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show(frozen, whole_screen_window(bounds), Mode::Window, false)
+            .unwrap();
+        settle_frames(&mut overlay);
+        // The pointer is a pixel off the click (a late mouse move), and stays there.
+        overlay.state.borrow_mut().pointer_now = || Some(Point { x: 101, y: 100 });
+        overlay.state.borrow_mut().on_down(at(100, 100));
+        // A press that drags nothing leaves the frames as they are at other times.
+        assert!(!overlay.state.borrow().frame_driven());
+        if frame_between {
+            turn(&mut overlay);
+        }
+        overlay.state.borrow_mut().on_up(at(100, 100));
+        // The release picks the window there and then, whatever the frames do.
+        assert_eq!(
+            copied(&mut overlay),
+            Some(Region::Rect(bounds)),
+            "animations {animations}, a frame between: {frame_between}"
+        );
+        assert!(!overlay.is_open());
+        settle_frames(&mut overlay);
+    }
+}
+
+#[test]
+fn the_light_flies_with_the_line_and_a_click_mid_flight_takes_the_window_under_the_pointer() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let (left, right) = (rect(0, 0, 640, 720), rect(640, 0, 1280, 720));
+    let side_by_side = vec![
+        WindowInfo {
+            id: 1,
+            bounds: left,
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: right,
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, side_by_side, Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    POINTER.with(|p| p.set(Some(at(100, 100))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    overlay.state.borrow_mut().on_move(at(100, 100), false);
+    settle_frames(&mut overlay);
+    // The pointer crosses into the right window; one frame shows the change. The light
+    // and the line set off together from the left window: in that frame the dim still
+    // lies mostly right of it, on whole pixels.
+    POINTER.with(|p| p.set(Some(at(900, 100))));
+    overlay.state.borrow_mut().on_move(at(900, 100), false);
+    overlay.state.borrow_mut().paint().unwrap();
+    let bands = overlay.state.borrow().windows[0].stack.bands();
+    let hole = (bands[2].map_or(0, |b| b.right), bands[3].map(|b| b.left));
+    assert!(hole.0 < 200 && hole.1.is_some_and(|r| r < 900), "{bands:?}");
+    // The frame loop flies them there: the light lands on the right window, the dim left
+    // of it.
+    settle_frames(&mut overlay);
+    assert_eq!(
+        overlay.state.borrow().windows[0].stack.bands(),
+        [None, None, Some(left), None]
+    );
+    // Back to the left window, and a click before the light has got there takes the left
+    // window, wherever the light and the line are.
+    POINTER.with(|p| p.set(Some(at(100, 100))));
+    overlay.state.borrow_mut().on_move(at(100, 100), false);
+    overlay.state.borrow_mut().paint().unwrap();
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        // The light has only set off from the right window, with the line.
+        let bands = state.windows[0].stack.bands();
+        assert!(bands[2].is_some_and(|b| b.right > 440), "{bands:?}");
+        let line = s.marks_motion.motion(Instant::now()).line;
+        assert!(line.is_some_and(|l| l.left > 40.0), "{line:?}");
+    }
+    overlay.state.borrow_mut().on_down(at(100, 100));
+    overlay.state.borrow_mut().on_up(at(100, 100));
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(left)));
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_highlight_change_is_counted_with_what_it_repainted() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let side_by_side = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(0, 0, 640, 720),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(640, 0, 1280, 720),
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, side_by_side, Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    for p in [at(100, 100), at(900, 100), at(100, 100)] {
+        overlay.state.borrow_mut().on_move(p, false);
+        settle_frames(&mut overlay);
+    }
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref().unwrap();
+    let summary = s.highlight.summary().unwrap();
+    assert!(summary.pacing.frames >= 1, "{summary:?}");
+    // One window goes dim and the other bright, which the compositor's bands do: the
+    // frames repaint the outlines' strips (and the bar's acrylic, over the hole), never
+    // the whole monitor.
+    assert!(summary.dirty_px_p95 < 1280 * 720 / 2, "{summary:?}");
+    assert_eq!(s.highlight_whole, 0);
+    // The bands follow the highlight: around the left window, where the pointer is.
+    assert_eq!(
+        state.windows[0].stack.bands(),
+        [None, None, None, Some(rect(640, 0, 1280, 720))]
+    );
+}
+
+thread_local! {
+    /// Where [`test_pointer`] says the pointer is, per test thread.
+    static POINTER: Cell<Option<Point>> = const { Cell::new(None) };
+}
+
+fn test_pointer() -> Option<Point> {
+    POINTER.with(Cell::get)
+}
+
+fn hovered(overlay: &Overlay) -> Option<u64> {
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref()?;
+    s.selection.hover_window().map(|w| w.id)
+}
+
+/// Turns of the loop until no window waits for a frame (the pointer watch may still
+/// run).
+fn settle_windows(overlay: &mut Overlay) {
+    run_until(overlay, Duration::from_millis(300), |o| {
+        !o.state.borrow().windows.iter().any(|w| w.stale)
+    });
+}
+
+#[test]
+fn window_mode_follows_the_pointer_on_the_compositor_clock_while_it_moves() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let side_by_side = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(0, 0, 640, 720),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(640, 0, 1280, 720),
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, side_by_side, Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    POINTER.with(|p| p.set(Some(at(100, 100))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    // The first move message of a crossing changes the highlight at once, and starts
+    // watching the pointer on the compositor's clock.
+    overlay.state.borrow_mut().on_move(at(100, 100), false);
+    assert_eq!(hovered(&overlay), Some(1));
+    let clock = snip_render::window::transient::FrameClock::get().map(|c| c.handle());
+    let waits = overlay.frame_waits().unwrap();
+    assert!(clock.is_none_or(|c| waits.contains(&c)), "{waits:?}");
+    settle_windows(&mut overlay);
+    // The pointer crosses to the right window before its move message: the clock's
+    // next frame shows it.
+    POINTER.with(|p| p.set(Some(at(900, 100))));
+    overlay.on_frame(clock);
+    assert_eq!(hovered(&overlay), Some(2));
+    settle_windows(&mut overlay);
+    // The late message of an earlier position does not bring the left one back.
+    overlay.state.borrow_mut().on_move(at(600, 100), false);
+    assert_eq!(hovered(&overlay), Some(2));
+    settle_windows(&mut overlay);
+    // Frames with the pointer still paint nothing.
+    let still = paints(&overlay);
+    for _ in 0..3 {
+        overlay.on_frame(clock);
+    }
+    assert_eq!(paints(&overlay), still);
+    {
+        let state = overlay.state.borrow();
+        let t = state.session.as_ref().unwrap().highlight_timing.summary();
+        assert_eq!((t.by_clock, t.by_message), (1, 1), "{t:?}");
+        assert_eq!(t.at_once + t.deferred, 2, "{t:?}");
+    }
+    // Still for a while: the watch ends, and nothing more wakes the loop.
+    std::thread::sleep(crate::pointer_watch::STILL_FOR);
+    overlay.on_frame(clock);
+    assert!(overlay.frame_waits().is_none());
+    assert_eq!(paints(&overlay), still);
+    // A press stops the watch: Window mode's press drags nothing.
+    overlay.state.borrow_mut().on_move(at(910, 100), false);
+    assert!(overlay.frame_waits().is_some());
+    overlay.state.borrow_mut().on_down(at(910, 100));
+    assert!(!overlay.state.borrow().watching());
+}
+
+#[test]
+fn a_held_drag_gets_a_frame_per_signal_with_the_pointer_read_then() {
+    // Under load the move messages come late, the frames don't.
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    POINTER.with(|p| p.set(Some(at(400, 300))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(400, 300), true);
+    settle_windows(&mut overlay);
+    let dragged = |o: &Overlay| {
+        let state = o.state.borrow();
+        state.session.as_ref().unwrap().selection.dragging_rect()
+    };
+    assert_eq!(dragged(&overlay), Some(rect(200, 200, 401, 301)));
+    // No message since: each frame signal still reads the pointer, and a frame shows it.
+    let frame = |o: &mut Overlay| {
+        let waits = o
+            .frame_waits()
+            .expect("a held drag waits for the next frame");
+        o.on_frame(waits.first().copied());
+    };
+    for (i, x) in [500, 600].into_iter().enumerate() {
+        let painted = paints(&overlay);
+        POINTER.with(|p| p.set(Some(at(x, 350))));
+        frame(&mut overlay);
+        assert_eq!(
+            dragged(&overlay),
+            Some(rect(200, 200, x + 1, 351)),
+            "frame {i}"
+        );
+        assert_eq!(paints(&overlay), painted + 1, "frame {i}");
+    }
+    // The pointer still: nothing is presented, not even a keep-alive pixel (that kept the
+    // display no faster on a variable rate and cost latency): the signal taken
+    // stays taken.
+    let painted = paints(&overlay);
+    let px = overlay.state.borrow().marks_px;
+    for _ in 0..3 {
+        frame(&mut overlay);
+    }
+    assert_eq!(paints(&overlay), painted);
+    let state = overlay.state.borrow();
+    assert_eq!(state.marks_px, px);
+    assert!(state.windows[0].signal_taken);
+    drop(state);
+    // The button up: nothing more wakes the loop.
+    overlay.state.borrow_mut().on_up(at(600, 350));
+    settle_frames(&mut overlay);
+    assert!(overlay.frame_waits().is_none());
+}
+
+#[test]
+fn only_a_drag_s_frame_signal_paints_before_the_messages() {
+    assert!(paints_first(true, true));
+    // A timeout or messages alone, or no drag: the messages go first, as before.
+    assert!(!paints_first(false, true));
+    assert!(!paints_first(true, false));
+    assert!(!paints_first(false, false));
+}
+
+#[test]
+fn full_screen_with_quick_markup_copies_on_enter_at_once() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    // Full screen mode selects the monitor under the pointer when the overlay shows.
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 640, y: 360 });
+    overlay
+        .show(frozen, Vec::new(), Mode::FullScreen, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(bounds)));
+}

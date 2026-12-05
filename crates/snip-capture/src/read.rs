@@ -1,0 +1,251 @@
+//! Reading a selection back from the frozen screen.
+//!
+//! [`start_read`] has the graphics card copy the selection into staging textures and returns
+//! at once; [`Readback::poll`] takes the pixels once the card has made them, never waiting, so
+//! the thread that renders goes on painting meanwhile. [`read_region`] does both and waits.
+
+use snip_geometry::{Bitmap, Rect, Region, Size};
+
+use crate::freeze::Staged;
+use crate::{CaptureError, Frozen};
+
+/// A selection read back from the frozen screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    /// As [`read_region`] returns it.
+    pub bitmap: Bitmap,
+    /// Every pixel is black, as [`is_all_black`] tells (found while copying).
+    pub all_black: bool,
+}
+
+/// A selection on its way back from the graphics card ([`start_read`]).
+///
+/// Holds its own staging textures: the [`Frozen`] it came from may be dropped meanwhile.
+/// Use it on the thread that renders with the device, like [`Frozen`].
+pub struct Readback {
+    bounds: Rect,
+    region: Region,
+    /// Each monitor's part of the selection not taken yet, and where the card copies it.
+    parts: Vec<(Rect, Staged)>,
+    out: Bitmap,
+    /// A pixel taken so far is not black.
+    lit: bool,
+}
+
+/// Has the graphics card copy the pixels under `region` out of `frozen`, and returns without
+/// waiting for it. [`Readback::poll`] takes the pixels.
+pub fn start_read(frozen: &Frozen, region: &Region) -> Result<Readback, CaptureError> {
+    let bounds = match region {
+        Region::Rect(r) => *r,
+        Region::Path(p) => p.bounds(),
+    };
+    let mut parts = Vec::new();
+    for (monitor, texture) in frozen.parts() {
+        let Some(part) = monitor.intersect(&bounds) else {
+            continue;
+        };
+        if let Some(staged) = frozen.stage_part(texture, monitor, part)? {
+            parts.push((part, staged));
+        }
+    }
+    frozen.flush();
+    Ok(Readback {
+        bounds,
+        region: region.clone(),
+        parts,
+        out: Bitmap::new(bounds.size()),
+        lit: false,
+    })
+}
+
+impl Readback {
+    /// The picture once the graphics card has copied every part, else `None` (ask again on a
+    /// later turn). Never waits. Once it has returned the picture, the readback is spent.
+    pub fn poll(&mut self) -> Result<Option<Picture>, CaptureError> {
+        self.step(false)
+    }
+
+    /// The picture, waiting for the graphics card if it is not done yet. Spends the readback
+    /// as [`Readback::poll`] does.
+    pub fn wait(&mut self) -> Result<Picture, CaptureError> {
+        self.step(true)?.ok_or(CaptureError::Unsupported)
+    }
+
+    fn step(&mut self, wait: bool) -> Result<Option<Picture>, CaptureError> {
+        while let Some((part, staged)) = self.parts.last() {
+            let (part, bounds, out) = (*part, self.bounds, &mut self.out);
+            let Some(lit) =
+                staged.map_rows(wait, |data, pitch| paste(out, bounds, part, data, pitch))?
+            else {
+                return Ok(None);
+            };
+            self.lit |= lit;
+            self.parts.pop();
+        }
+        let mut bitmap = std::mem::replace(&mut self.out, Bitmap::new(Size { w: 0, h: 0 }));
+        // TODO(F7 observe): Freeform: result outside the shape (here: transparent).
+        let all_black = match &self.region {
+            Region::Rect(_) => !self.lit,
+            Region::Path(p) => {
+                keep_inside(&mut bitmap, &p.mask());
+                is_all_black(&bitmap)
+            }
+        };
+        Ok(Some(Picture { bitmap, all_black }))
+    }
+}
+
+/// The pixels under `region`, opaque, in normal colours and 8 bits per channel (HDR monitors
+/// were converted when frozen). Waits for the graphics card; [`start_read`] does not.
+///
+/// The bitmap has the size of the region's bounds. Pixels outside every monitor (gaps between
+/// monitors) are transparent. For [`Region::Path`] the pixels outside the shape are
+/// transparent too.
+pub fn read_region(frozen: &Frozen, region: &Region) -> Result<Bitmap, CaptureError> {
+    let mut readback = start_read(frozen, region)?;
+    Ok(readback.wait()?.bitmap)
+}
+
+/// True when every pixel is black (alpha is not looked at), as protected content and a
+/// screen that is off come out. True for an empty bitmap.
+pub fn is_all_black(b: &Bitmap) -> bool {
+    b.bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+}
+
+/// Copies `pixels`, BGRA rows covering `part` and `pitch` bytes apart, into `out`, which
+/// covers `bounds`, and makes them opaque: the only copy of the pixels on the way. `part`
+/// lies inside `bounds`. True when a copied pixel is not black.
+fn paste(out: &mut Bitmap, bounds: Rect, part: Rect, pixels: &[u8], pitch: usize) -> bool {
+    let row = part.width() as usize * 4;
+    let stride = out.size.w as usize * 4;
+    let (Ok(x), Ok(y0)) = (
+        usize::try_from(part.left - bounds.left),
+        usize::try_from(part.top - bounds.top),
+    ) else {
+        return false;
+    };
+    if row == 0 || pitch < row {
+        return false;
+    }
+    // Whole pixels as 32-bit words (BGRA, little-endian: alpha is the top byte), which the
+    // compiler turns into wide loads and stores.
+    const ALPHA: u32 = 0xff00_0000;
+    let mut colour = 0u32;
+    for i in 0..part.height() as usize {
+        let start = (y0 + i) * stride + x * 4;
+        let (Some(src), Some(dst)) = (
+            pixels.get(i * pitch..i * pitch + row),
+            out.bgra.get_mut(start..start + row),
+        ) else {
+            break;
+        };
+        for (d, s) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            let px = u32::from_le_bytes(*s);
+            colour |= px;
+            *d = (px | ALPHA).to_le_bytes();
+        }
+    }
+    colour & !ALPHA != 0
+}
+
+/// Clears every pixel of `b` where `mask` (the same size) has alpha 0.
+fn keep_inside(b: &mut Bitmap, mask: &Bitmap) {
+    for (px, m) in b
+        .bgra
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.bgra.as_chunks::<4>().0)
+    {
+        if m[3] == 0 {
+            *px = [0; 4];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snip_geometry::{FreeformPath, Point};
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// Rows for `r`, `pad` bytes apart past each row's pixels (a mapped texture's pitch),
+    /// each pixel holding its own desktop x and y, alpha 0 as a desktop frame may have it.
+    fn frame(r: Rect, pad: usize) -> (Vec<u8>, usize) {
+        let mut v = Vec::new();
+        for y in r.top..r.bottom {
+            for x in r.left..r.right {
+                v.extend_from_slice(&[x as u8, y as u8, 7, 0]);
+            }
+            v.extend(std::iter::repeat_n(0xAB, pad));
+        }
+        (v, r.width() as usize * 4 + pad)
+    }
+
+    #[test]
+    fn parts_land_in_place_and_gaps_stay_transparent() {
+        // Two monitors' parts of a selection 0,0..6,3: columns 0..2 and 4..6, a gap between.
+        let bounds = rect(10, 20, 16, 23);
+        let mut out = Bitmap::new(bounds.size());
+        for (part, pad) in [(rect(10, 20, 12, 23), 0), (rect(14, 20, 16, 23), 24)] {
+            let (pixels, pitch) = frame(part, pad);
+            assert!(paste(&mut out, bounds, part, &pixels, pitch));
+        }
+        assert_eq!(out.pixel(0, 0), Some([10, 20, 7, 255]));
+        assert_eq!(out.pixel(5, 2), Some([15, 22, 7, 255]));
+        assert_eq!(out.pixel(2, 1), Some([0, 0, 0, 0]), "gap");
+    }
+
+    #[test]
+    fn a_black_part_is_told_while_copying() {
+        let part = rect(0, 0, 3, 2);
+        let mut out = Bitmap::new(part.size());
+        let black = vec![0u8; 3 * 4 * 2];
+        assert!(!paste(&mut out, part, part, &black, 12));
+        assert!(is_all_black(&out));
+        assert_eq!(out.pixel(2, 1), Some([0, 0, 0, 255]), "opaque");
+    }
+
+    #[test]
+    fn outside_the_path_is_transparent() {
+        let mut f = FreeformPath::new();
+        for (x, y) in [(0, 0), (20, 0), (0, 20)] {
+            f.push(Point { x, y });
+        }
+        let path = f.close().unwrap();
+        let b = path.bounds();
+        let mut out = Bitmap::new(b.size());
+        let (pixels, pitch) = frame(b, 8);
+        paste(&mut out, b, b, &pixels, pitch);
+        keep_inside(&mut out, &path.mask());
+        assert_eq!(out.pixel(2, 2), Some([2, 2, 7, 255]));
+        assert_eq!(out.pixel(19, 19), Some([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn all_black_ignores_alpha() {
+        let mut b = Bitmap::new(Size { w: 2, h: 1 });
+        assert!(is_all_black(&b));
+        b.bgra[3] = 255;
+        assert!(is_all_black(&b));
+        b.bgra[5] = 1;
+        assert!(!is_all_black(&b));
+    }
+}

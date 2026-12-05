@@ -1,0 +1,17 @@
+[package]
+name = "snip-text"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+snip-geometry = { path = "../snip-geometry" }
+regex-lite.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

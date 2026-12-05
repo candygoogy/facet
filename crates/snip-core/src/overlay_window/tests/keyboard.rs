@@ -1,0 +1,201 @@
+//! Keyboard selection, split with the pointer's nudge.
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+
+use super::*;
+
+thread_local! {
+    static POINTER: Cell<Option<Point>> = const { Cell::new(Some(Point { x: 600, y: 400 })) };
+}
+
+fn press(overlay: &mut Overlay, vk: u16, mods: Mods) -> bool {
+    CURSOR_MOVED.set(None);
+    overlay.state.borrow_mut().on_key(vk, mods)
+}
+
+fn keyboard_rect(overlay: &Overlay) -> Option<Rect> {
+    let state = overlay.state.borrow();
+    state.session.as_ref()?.selection.keyboard_rect()
+}
+
+#[test]
+fn enter_starts_keyboard_selection_and_the_arrows_then_move_it_not_the_pointer() {
+    // A hidden overlay over a 1280 x 720 screen, Rectangle mode, Quick markup off, the
+    // magnifier on.
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Ctrl);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().pointer_now = || POINTER.get();
+    // Before Enter an arrow nudges the pointer.
+    assert!(press(&mut overlay, VK_RIGHT.0, NO_MODS));
+    assert_eq!(CURSOR_MOVED.get(), Some(at(601, 400)));
+    assert!(!overlay.keyboard_selecting());
+    // Enter: half the screen, centred. The lens waits for an arrow.
+    let lens_at =
+        |o: &Overlay, after: Duration| o.state.borrow().lens_at_time(Instant::now() + after);
+    assert!(press(&mut overlay, VK_RETURN.0, NO_MODS));
+    assert!(overlay.keyboard_selecting());
+    assert_eq!(keyboard_rect(&overlay), Some(rect(320, 180, 960, 540)));
+    // The nudge before Enter has lingered out.
+    assert_eq!(lens_at(&overlay, Duration::from_secs(1)), None);
+    // The arrows move it, Ctrl by ten: the lens on its top-left pixel, the corner they
+    // place, for a moment after each key. Shift moves the bottom-right corner, and the lens
+    // goes there. The pointer stays where it is.
+    assert!(press(&mut overlay, VK_LEFT.0, NO_MODS));
+    assert_eq!(lens_at(&overlay, Duration::ZERO), Some(at(319, 180)));
+    assert!(press(&mut overlay, VK_RIGHT.0, CTRL));
+    assert_eq!(lens_at(&overlay, Duration::ZERO), Some(at(329, 180)));
+    assert!(press(&mut overlay, VK_DOWN.0, SHIFT));
+    assert_eq!(CURSOR_MOVED.get(), None);
+    assert_eq!(keyboard_rect(&overlay), Some(rect(329, 180, 969, 541)));
+    assert_eq!(lens_at(&overlay, Duration::ZERO), Some(at(968, 540)));
+    assert_eq!(lens_at(&overlay, Duration::from_millis(900)), None);
+    // Esc leaves keyboard selection; the overlay stays, and the arrows nudge again.
+    assert!(press(&mut overlay, VK_ESCAPE.0, NO_MODS));
+    assert!(overlay.is_open() && overlay.take_result().is_none());
+    assert!(!overlay.keyboard_selecting());
+    assert!(press(&mut overlay, VK_LEFT.0, NO_MODS));
+    assert_eq!(CURSOR_MOVED.get(), Some(at(599, 400)));
+    // Enter, then Enter again: the rectangle is captured, as a release would.
+    assert!(press(&mut overlay, VK_RETURN.0, NO_MODS));
+    assert!(press(&mut overlay, VK_RETURN.0, NO_MODS));
+    match overlay.take_result() {
+        Some((OverlayResult::Copy(Region::Rect(r), None), _)) => {
+            assert_eq!(r, rect(320, 180, 960, 540));
+        }
+        Some(_) => panic!("another result than the rectangle copied"),
+        None => panic!("no result: the overlay is still open"),
+    }
+}
+
+/// The first point of the overlay's last drawn shape.
+fn shape_corner(overlay: &Overlay) -> (f32, f32) {
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref().unwrap();
+    match s.markup.doc.objects().last() {
+        Some((_, snip_draw::Object::Shape(shape))) => (shape.a.x, shape.a.y),
+        _ => panic!("no shape drawn"),
+    }
+}
+
+#[test]
+fn with_a_shape_selected_the_arrows_edit_it_before_anything_else() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    overlay.state.borrow_mut().pointer_now = || POINTER.get();
+    // A rectangle from 300,300 to 500,400 inside the selection; it stays selected.
+    let shapes = toolbar_button(&overlay, ControlId::Shapes);
+    overlay.state.borrow_mut().on_down(shapes);
+    overlay.state.borrow_mut().on_up(shapes);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(500, 400), true);
+    overlay.state.borrow_mut().on_up(at(500, 400));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 1);
+    let (x, y) = shape_corner(&overlay);
+    // An arrow moves the shape a pixel, Ctrl ten; the pointer stays where it is.
+    assert!(press(&mut overlay, VK_RIGHT.0, NO_MODS));
+    assert!(press(&mut overlay, VK_DOWN.0, CTRL));
+    assert_eq!(CURSOR_MOVED.get(), None);
+    assert_eq!(shape_corner(&overlay), (x + 1.0, y + 10.0));
+    // Alt+Down stays the mode drop-down's: the shape does not turn.
+    press(&mut overlay, VK_DOWN.0, ALT);
+    let angle = match overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .markup
+        .doc
+        .objects()
+        .last()
+    {
+        Some((_, snip_draw::Object::Shape(shape))) => shape.angle,
+        _ => panic!("no shape drawn"),
+    };
+    assert_eq!(angle, 0.0);
+    settle_frames(&mut overlay);
+}
+
+/// A hidden overlay over a 1280 x 720 screen in `mode`, Quick markup on, the lens while
+/// Ctrl is held, the pointer at [`POINTER`], with a selection drawn from 300,300 to
+/// 700,500 (both pixels in it) and released: it stands.
+fn standing_overlay(mode: Mode) -> Overlay {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Ctrl);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay.show(frozen, Vec::new(), mode, true).unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().pointer_now = || POINTER.get();
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    for p in [at(450, 400), at(600, 450), at(700, 500)] {
+        overlay.state.borrow_mut().on_move(p, true);
+    }
+    overlay.state.borrow_mut().on_up(at(700, 500));
+    settle_frames(&mut overlay);
+    overlay
+}
+
+fn region(overlay: &Overlay) -> Option<Region> {
+    let state = overlay.state.borrow();
+    state.session.as_ref()?.selection.region().cloned()
+}
+
+#[test]
+fn on_a_standing_selection_the_arrows_move_and_resize_it_not_the_pointer() {
+    let mut overlay = standing_overlay(Mode::Rectangle);
+    let lens_at =
+        |o: &Overlay, after: Duration| o.state.borrow().lens_at_time(Instant::now() + after);
+    assert_eq!(
+        region(&overlay),
+        Some(Region::Rect(rect(300, 300, 701, 501)))
+    );
+    // An arrow moves it a pixel, Ctrl ten, Shift its bottom-right corner; the pointer stays
+    // where it is. The lens shows the corner they move, for a moment.
+    assert!(press(&mut overlay, VK_RIGHT.0, NO_MODS));
+    assert_eq!(CURSOR_MOVED.get(), None);
+    assert_eq!(lens_at(&overlay, Duration::ZERO), Some(at(301, 300)));
+    assert!(press(&mut overlay, VK_DOWN.0, CTRL));
+    assert!(press(&mut overlay, VK_RIGHT.0, SHIFT));
+    assert_eq!(CURSOR_MOVED.get(), None);
+    assert_eq!(
+        region(&overlay),
+        Some(Region::Rect(rect(301, 310, 703, 511)))
+    );
+    assert_eq!(lens_at(&overlay, Duration::ZERO), Some(at(702, 510)));
+    assert_eq!(lens_at(&overlay, Duration::from_millis(900)), None);
+    // Still selected, not keyboard selection.
+    assert!(overlay.is_open() && overlay.take_result().is_none());
+    // Esc closes at once, as on any standing selection (Snipping Tool's Esc): the two-step
+    // Esc is keyboard selection's alone.
+    assert!(press(&mut overlay, VK_ESCAPE.0, NO_MODS));
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Cancelled, _))
+    ));
+    // Enter captures the moved rectangle.
+    let mut overlay = standing_overlay(Mode::Rectangle);
+    assert!(press(&mut overlay, VK_LEFT.0, CTRL));
+    assert!(press(&mut overlay, VK_RETURN.0, NO_MODS));
+    match overlay.take_result() {
+        Some((OverlayResult::Copy(Region::Rect(r), _), _)) => {
+            assert_eq!(r, rect(290, 300, 691, 501));
+        }
+        Some(_) => panic!("another result than the rectangle copied"),
+        None => panic!("no result: the overlay is still open"),
+    }
+}
+
+#[test]
+fn on_a_standing_freeform_selection_the_arrows_do_nothing() {
+    let mut overlay = standing_overlay(Mode::Freeform);
+    let before = region(&overlay);
+    assert!(matches!(before, Some(Region::Path(_))));
+    assert!(press(&mut overlay, VK_RIGHT.0, NO_MODS));
+    assert_eq!(CURSOR_MOVED.get(), None);
+    assert_eq!(region(&overlay), before);
+}

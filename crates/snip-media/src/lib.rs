@@ -1,0 +1,39 @@
+//! What every video helper shares: timeline maths, the test pattern's marks, the
+//! graphics device, sound (system sound and microphone capture, mixing) and the clip
+//! player. `timeline` and `marks` are pure and contain no unsafe code.
+
+#![deny(unsafe_code)]
+
+pub mod audio;
+mod convert;
+mod device;
+mod encoder;
+mod gif_export;
+pub mod marks;
+mod player;
+mod recorder;
+mod remux;
+mod source;
+/// Where the test programs are (for desktop tests; not part of the product).
+#[doc(hidden)]
+pub mod test_programs;
+pub mod timeline;
+mod trim;
+mod verify;
+
+pub use convert::hdr_to_sdr;
+pub use device::{GraphicsDevice, MediaError, SourceFrame};
+pub use encoder::{
+    AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,
+};
+pub use gif_export::{GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif};
+pub use player::Player;
+pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
+pub use remux::{remux_to_plain, remux_unless};
+pub use source::{Source, SourceEvent};
+pub use timeline::*;
+pub use trim::{trim, trimmed_name};
+pub use verify::{
+    ClipReport, CodedFrame, clip_is_fragmented, coded_frames, counter_at, inspect, seek_landing,
+    texture_counter, write_pattern_clip,
+};

@@ -1,0 +1,528 @@
+//! Scan text, its words and redactions, and the QR chips.
+
+use std::borrow::Cow;
+use std::time::Instant;
+
+use snip_capture::start_read;
+use snip_draw::Document;
+use snip_geometry::{ClosedPath, PointF};
+use snip_geometry::{Layout, Point, Rect, Region, dip_to_px};
+use snip_render::{
+    Chip, ChipsView, ControlId, ControlState, MarkupView, Motion, OverlayView, TOOLBAR_GAP_DIP,
+    TextMenuItem, ToastKind, place_qr_row,
+};
+use snip_text::Recognised;
+
+use tracing::{info, warn};
+
+use super::extractor::ToastOn;
+use super::{Cancel, DIM, Session, State, TEXT_COPIED, region_bounds};
+use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
+use crate::text_actions::{
+    DRAG_TO_SELECT, QrClick, TextActions, TextState, chip_of, qr_click, redaction_kind,
+    status_kind, whiten_transparent,
+};
+
+impl State {
+    /// "Scan text" was clicked: Scan text mode starts, and unless this selection's words
+    /// are found or being found, its pixels are read back for the recogniser. Nothing here
+    /// waits: [`State::poll_scan`] takes the pixels once the graphics card has copied them.
+    pub(super) fn start_scan(&mut self) {
+        if !self.text.enabled() {
+            return;
+        }
+        let Some(s) = &mut self.session else { return };
+        s.markup.set_scan_text(true);
+        if let Some(region) = s.selection.region().cloned() {
+            let found = matches!(
+                self.text.state(),
+                TextState::Running { .. } | TextState::Ready { .. }
+            );
+            let kept =
+                s.scan.region.as_ref() == Some(&region) && (found || s.scan.reading.is_some());
+            if kept {
+                // The words kept show again, none selected.
+                s.scan.shared.deselect();
+            } else {
+                self.text.cancel();
+                s.scan = s.scan.cleared();
+                match s.frozen.as_ref().map(|f| start_read(f, &region)) {
+                    Some(Ok(reading)) => {
+                        let b = region_bounds(&region);
+                        s.scan.shared.origin = Some(Point {
+                            x: b.left,
+                            y: b.top,
+                        });
+                        s.scan.region = Some(region);
+                        s.scan.reading = Some(reading);
+                        s.markup.set_scanning(true);
+                        s.extraction.scan_started(Instant::now());
+                    }
+                    Some(Err(e)) => warn!("text: cannot read the selection back: {e}"),
+                    None => {}
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    /// "Scan text" clicked in Scan text mode: the mode ends, as when a drawing tool is
+    /// picked. The words (or a scan under way) stay for this selection, hidden and none
+    /// selected, so Ctrl+C copies the capture again.
+    pub(super) fn leave_scan_text(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        s.markup.set_scan_text(false);
+        s.scan.shared.deselect();
+        self.redraw();
+    }
+
+    /// The scan's pixels, once the graphics card has copied them (never waiting): what lies
+    /// outside a freeform shape or between monitors turns white, and they go to the
+    /// recogniser, whose result comes back through [`State::text_done`].
+    pub(super) fn poll_scan(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(reading) = &mut s.scan.reading else {
+            return;
+        };
+        let picture = match reading.poll() {
+            Ok(None) => return,
+            Ok(Some(picture)) => Some(picture.bitmap),
+            Err(e) => {
+                warn!("text: cannot read the selection back: {e}");
+                None
+            }
+        };
+        s.scan.reading = None;
+        let started = match (picture, &self.text_sink) {
+            (Some(mut picture), Some(sink)) => {
+                whiten_transparent(&mut picture);
+                // The Text extractor reads no QR codes.
+                if s.extractor.is_some() {
+                    self.text.start_text_only(picture, sink).is_some()
+                } else {
+                    self.text.start(picture, sink).is_some()
+                }
+            }
+            _ => false,
+        };
+        if started {
+            return;
+        }
+        s.markup.set_scanning(false);
+        s.extraction.scan_ended(Instant::now(), s.animations);
+        // Nothing comes for the Text extractor's glow to wait for.
+        s.extraction.glow = None;
+        // A recognition thread that could not start says so, out of the bar it was asked
+        // from.
+        let on = scan_toast_on(s.extractor.is_some());
+        match self.text.status() {
+            Some(status) => self.show_toast(status_kind(&status), status.into(), on),
+            None => self.redraw(),
+        }
+    }
+
+    /// A recognition's result: kept only when it belongs to the scan running,
+    /// without the words whose centre lies outside a freeform selection. Then the words show, or the status in a toast when there are none.
+    pub(super) fn text_done(&mut self, mut done: snip_ocr::Done) {
+        let running =
+            matches!(self.text.state(), TextState::Running { token } if *token == done.token);
+        if !running {
+            // Late, or of an older scan: dropped.
+            return;
+        }
+        let Some(s) = &mut self.session else {
+            self.text.cancel();
+            return;
+        };
+        if let (Some(Region::Path(path)), Ok(words)) = (&s.scan.region, &mut done.text) {
+            keep_inside(words, path);
+        }
+        self.text.finish(done);
+        s.scan.words =
+            matches!(self.text.state(), TextState::Ready { text, .. } if !text.is_empty());
+        s.markup.set_scanning(false);
+        s.extraction.scan_ended(Instant::now(), s.animations);
+        if s.extractor.is_some() {
+            self.extracted();
+            return;
+        }
+        // Each QR code found gets its chip, words or not, in a row by the toolbar.
+        (s.scan.chips, s.scan.codes) = s
+            .scan
+            .shared
+            .origin
+            .map(|origin| qr_chips(self.text.qr(), origin, &self.layout))
+            .unwrap_or_default();
+        place_chips(s, &self.layout);
+        s.scan.chip_over = None;
+        prepare_chips(s, &mut self.windows);
+        // The e2e harness waits for this line; a count only, no text.
+        info!(qr_chips = s.scan.chips.len(), "overlay: scan done");
+        match s.scan.shared.scan_done(&self.text, s.markup.scan_text_on()) {
+            AfterScan::Redact => self.apply_quick_redact(),
+            AfterScan::Status(status) => {
+                self.show_toast(status_kind(&status), status.into(), ToastOn::Toolbar);
+            }
+            AfterScan::Hint => self.show_note(ToastKind::Note, DRAG_TO_SELECT.into()),
+            AfterScan::Quiet => self.redraw(),
+        }
+    }
+
+    /// Drops the selection's words and a scan under way, its pixels still coming or its
+    /// result still to come.
+    pub(super) fn cancel_scan(&mut self) {
+        self.text.cancel();
+        let Some(s) = &mut self.session else { return };
+        s.scan = s.scan.cleared();
+        s.markup.set_scanning(false);
+        s.extraction.scan_ended(Instant::now(), s.animations);
+    }
+
+    /// A press (`start`) or a drag to `p` in Scan text mode: the press selects the word
+    /// under it (none off the words); the drag selects the words from the press's to the
+    /// pointer's, in reading order.
+    pub(super) fn select_words(&mut self, p: Point, start: bool) {
+        let Some(s) = &mut self.session else { return };
+        if s.scan.shared.select_words(&self.text, centre(p), start) {
+            self.redraw();
+        }
+    }
+
+    /// Ctrl+A in Scan text mode: every word is selected.
+    pub(super) fn select_all_words(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        if s.scan.shared.select_all_words(&self.text) {
+            self.redraw();
+        }
+    }
+
+    /// Ctrl+C or "Copy selected text": the selected words go to the clipboard as text,
+    /// those under a redaction as `[REDACTED]`; the overlay stays.
+    pub(super) fn copy_selected_text(&mut self) {
+        let Some(s) = &self.session else { return };
+        if let Some(copied) = s.scan.shared.selected_text(&self.text, &s.markup.doc) {
+            self.copy_words(&copied);
+        }
+    }
+
+    /// "Copy all text": every word goes to the clipboard as text; the overlay stays. With
+    /// none, the scan's status shows instead.
+    pub(super) fn copy_all_text(&mut self) {
+        let Some(s) = &self.session else { return };
+        match s.scan.shared.all_text(&self.text, &s.markup.doc) {
+            Some(Ok(all)) => self.copy_words(&all),
+            Some(Err(status)) => {
+                let on = scan_toast_on(s.extractor.is_some());
+                self.show_toast(status_kind(&status), status.into(), on);
+            }
+            None => {}
+        }
+    }
+
+    /// A right-click at `p` in Scan text mode, inside the selection: on a redaction it opens
+    /// the text menu with Remove redaction; on a recognised word, with Copy text, Select all
+    /// and Redact text, that word selected first unless it already is. False elsewhere: the
+    /// right-click starts over as usual.
+    pub(super) fn open_text_menu(&mut self, p: Point) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let inside = s
+            .scan
+            .region
+            .as_ref()
+            .is_some_and(|r| s.selection.region() == Some(r) && region_contains(r, p));
+        // The Text extractor has no text menu: its words only copy.
+        if !s.markup.scan_text_on() || !inside || s.extractor.is_some() {
+            return false;
+        }
+        let Some(on_redaction) = s
+            .scan
+            .shared
+            .open_menu(&self.text, &s.markup.doc, centre(p))
+        else {
+            return false;
+        };
+        s.start_over = None;
+        s.markup.open_text_menu(on_redaction, p, &self.layout);
+        self.hide_hint();
+        self.redraw();
+        true
+    }
+
+    /// A click on the text menu's `item`, the menu already closed.
+    pub(super) fn text_menu_item(&mut self, item: TextMenuItem) {
+        match item {
+            TextMenuItem::CopyText => self.copy_selected_text(),
+            TextMenuItem::SelectAll => self.select_all_words(),
+            TextMenuItem::RedactText => self.redact_selected_text(),
+            TextMenuItem::RemoveRedaction => {
+                let at = self
+                    .session
+                    .as_mut()
+                    .and_then(|s| s.scan.shared.menu_at.take());
+                if let Some(at) = at {
+                    self.edit_redactions(|_, doc, _| remove_redactions_at(doc, at).into());
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    /// "Quick redact": with the selection's words in, their email addresses and phone
+    /// numbers are covered at once (as the session's options say). A scan under way covers
+    /// them when its result comes; with none, one starts first. A failed scan says why.
+    pub(super) fn quick_redact(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let reading = s.scan.reading.is_some();
+        match s.scan.shared.quick_redact(&self.text, reading) {
+            QuickRedact::Now => self.apply_quick_redact(),
+            QuickRedact::Waits => {}
+            QuickRedact::Fails(message) => self.show_note(status_kind(&message), message.into()),
+            QuickRedact::Scan => {
+                self.start_scan();
+                let Some(s) = &mut self.session else { return };
+                let started = s.scan.reading.is_some()
+                    || matches!(self.text.state(), TextState::Running { .. });
+                s.scan.shared.redact_when_ready = started;
+            }
+        }
+    }
+
+    /// Quick redact on the words found, its message in a toast. No word stays
+    /// selected, so Ctrl+C copies the redacted capture.
+    fn apply_quick_redact(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        s.scan.shared.deselect();
+        let opts = s.markup.redact_options();
+        self.edit_redactions(|text, doc, origin| text.quick_redact(doc, origin, opts).into());
+    }
+
+    /// Runs `edit` on the drawing with the scan's words and where their picture's top-left
+    /// lies on the desktop (0, 0 with no scan: then there are no words either); what it
+    /// changed repaints and its message shows in a toast.
+    pub(super) fn edit_redactions(
+        &mut self,
+        edit: impl FnOnce(&TextActions, &mut Document, PointF) -> Cow<'static, str>,
+    ) {
+        let Some(s) = &mut self.session else { return };
+        let at = s.scan.shared.drawing_origin();
+        let text = &self.text;
+        let (said, effect) = s.markup.edit_drawing(|doc| edit(text, doc, at));
+        self.drawn(effect, true);
+        self.show_note(redaction_kind(&said), said);
+    }
+
+    /// The text menu's "Redact text": a box over each line of the selected words, one undo
+    /// step. The words are then no longer selected, so Ctrl+C copies the redacted capture.
+    fn redact_selected_text(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(range) = s.scan.shared.deselect() else {
+            return;
+        };
+        self.edit_redactions(|text, doc, origin| text.redact_selection(doc, origin, range).into());
+    }
+
+    /// A click on QR chip button `id`. Copy puts what the code says on the clipboard (an
+    /// email's or a phone number's without its scheme) and says so in a toast. The
+    /// primary button (Open link, Send email, Call phone number) hands the code's text to
+    /// Windows, then the overlay closes as with Esc: a topmost full-screen overlay would
+    /// hide the program that opens.
+    pub(super) fn click_chip(&mut self, id: ControlId) {
+        match qr_click(self.text.qr(), id) {
+            // The chip shows what it copies: its copy button confirms it with the check.
+            Some(QrClick::Copy(text)) => {
+                if (self.copy_text)(&text)
+                    && let Some(s) = &mut self.session
+                {
+                    let now = Instant::now();
+                    s.copied.copied(id, now);
+                    self.arm_extract_timer(now);
+                }
+                self.redraw();
+            }
+            Some(QrClick::Open(address)) => {
+                if (self.open_address)(&address) {
+                    self.cancel_by(Cancel::LinkOpened);
+                } else {
+                    self.redraw();
+                }
+            }
+            None => self.redraw(),
+        }
+    }
+
+    /// Puts `text` on the clipboard and says so in a toast; as one line in the Text
+    /// extractor with "Remove line breaks" on.
+    fn copy_words(&mut self, text: &str) {
+        let text = match self.session.as_ref().and_then(|s| s.extractor) {
+            Some(o) => o.copied(text),
+            None => Cow::Borrowed(text),
+        };
+        if (self.copy_text)(&text) {
+            self.show_note(ToastKind::Done, TEXT_COPIED.into());
+        }
+    }
+
+    /// Shows `text`, a text feature's message of `kind`, as the toast beside the bar the
+    /// text tools belong to ([`State::show_toast`]): the Text extractor's capture bar, or
+    /// Quick markup's toolbar. Every message of the text features shows this one way.
+    pub(super) fn show_note(&mut self, kind: ToastKind, text: Cow<'static, str>) {
+        let on = scan_toast_on(self.session.as_ref().is_some_and(|s| s.extractor.is_some()));
+        self.show_toast(kind, text, on);
+    }
+}
+
+/// The bar a text feature's toast sits beside: the Text extractor's capture bar, or Quick
+/// markup's toolbar that holds Scan text.
+fn scan_toast_on(extractor: bool) -> ToastOn {
+    if extractor {
+        ToastOn::Bar
+    } else {
+        ToastOn::Toolbar
+    }
+}
+
+/// Drops the `words` (in the pixels of a picture read for `path`'s bounds) whose centre
+/// lies outside `path`.
+fn keep_inside(words: &mut Recognised, path: &ClosedPath) {
+    let b = path.bounds();
+    words.retain_words(|w| {
+        let centre = Point {
+            x: ((w.rect.left + w.rect.right) / 2.0).floor() as i32 + b.left,
+            y: ((w.rect.top + w.rect.bottom) / 2.0).floor() as i32 + b.top,
+        };
+        path.contains(centre)
+    });
+}
+
+/// The chips of the QR codes `hits` (in the pixels of a picture whose top-left is at
+/// `origin`), at most 255, laid out at the scale of each code's monitor ([`place_chips`]
+/// places them), and their codes on the screen. An email's or a phone number's label
+/// leaves out its scheme.
+fn qr_chips(hits: &[snip_ocr::QrHit], origin: Point, layout: &Layout) -> (Vec<Chip>, Vec<Rect>) {
+    (0..u8::MAX)
+        .zip(hits)
+        .map(|(index, hit)| {
+            let code = hit.rect.translate(origin.x, origin.y);
+            let monitor = layout.nearest(centre_of_rect(code));
+            let chip = chip_of(hit, code, monitor.bounds, monitor.scale_percent, index);
+            (chip, code)
+        })
+        .unzip()
+}
+
+/// Lines session `s`'s QR chips up by its toolbar ([`place_qr_row`]), on the toolbar's
+/// monitor, outside the selection: a chip under its code was cut off when the selection
+/// held only the code. Nothing to do without a toolbar shown.
+pub(super) fn place_chips(s: &mut Session, layout: &Layout) {
+    let (Some(bar), Some(region)) = (s.markup.shown_toolbar(), &s.scan.region) else {
+        return;
+    };
+    if s.scan.chips.is_empty() {
+        return;
+    }
+    let selection = region_bounds(region);
+    let monitor = layout.nearest(centre_of_rect(bar.rect));
+    let gap = dip_to_px(TOOLBAR_GAP_DIP, monitor.scale_percent);
+    place_qr_row(&mut s.scan.chips, bar.rect, selection, monitor.bounds, gap);
+}
+
+/// Makes, before the first frame of session `s`'s QR chips, what their fade in needs on
+/// each of `windows` they show on ([`snip_render::prepare_chips`]): their frames then only
+/// paint pictures already made.
+fn prepare_chips(s: &Session, windows: &mut [super::Window]) {
+    let chips = shown_chips(s);
+    let Some(area) = chips.iter().map(|c| c.rect).reduce(|a, b| a.union(&b)) else {
+        return;
+    };
+    for w in windows {
+        if w.monitor.bounds.intersect(&area).is_none() {
+            continue;
+        }
+        let Some(image) = &w.image else { continue };
+        let view = OverlayView {
+            selection: &s.selection,
+            bar: &s.bar,
+            strip: s.markup.shown_toolbar(),
+            focus: None,
+            monitor: w.monitor.bounds,
+            dim: DIM,
+            size_label: None,
+            dark: s.dark,
+            accent: s.accent,
+            motion: Motion::SETTLED,
+            backdrop: &w.backdrop,
+            transparency: s.transparency,
+            exiting: false,
+            markup: MarkupView {
+                chips: Some(ChipsView {
+                    chips,
+                    hovered: None,
+                    outline: None,
+                }),
+                ..MarkupView::default()
+            },
+        };
+        let origin = w.monitor.bounds;
+        let prepared = w.marks.target.begin().and_then(|mut p| {
+            p.translate(-origin.left as f32, -origin.top as f32, |p| {
+                snip_render::prepare_chips(p, image, &view);
+            });
+            p.finish()
+        });
+        if let Err(e) = prepared {
+            warn!("overlay: cannot prepare the QR chips: {e}");
+        }
+    }
+}
+
+/// The code of the QR chip under the pointer, while the chips show: it is outlined.
+pub(super) fn qr_outline(s: &Session) -> Option<Rect> {
+    s.scan
+        .chip_over
+        .filter(|_| !shown_chips(s).is_empty())
+        .and_then(|i| s.scan.codes.get(i).copied())
+}
+
+pub(super) fn centre_of_rect(r: Rect) -> Point {
+    Point {
+        x: (r.left + r.right) / 2,
+        y: (r.top + r.bottom) / 2,
+    }
+}
+
+/// The QR chips session `s` shows: in Scan text mode only, never over the colour picker.
+pub(super) fn shown_chips(s: &Session) -> &[Chip] {
+    if s.markup.scan_text_on() && s.picker.is_none() {
+        &s.scan.chips
+    } else {
+        &[]
+    }
+}
+
+/// The QR chip under `p` (the last painted, on top, first), and its button there if any.
+pub(super) fn chip_at(s: &Session, p: Point) -> Option<(&Chip, Option<ControlId>)> {
+    scan_state::chip_at(shown_chips(s), p)
+}
+
+/// Shows QR chip button `id` in `state` (pressed, or at rest).
+pub(super) fn chip_look(s: &mut Session, id: ControlId, state: ControlState) {
+    scan_state::chip_look(&mut s.scan.chips, id, state);
+}
+
+/// The centre of desktop pixel `p`, in the drawing's coordinates.
+fn centre(p: Point) -> PointF {
+    PointF {
+        x: p.x as f32 + 0.5,
+        y: p.y as f32 + 0.5,
+    }
+}
+
+/// Whether `p` lies inside `region`.
+fn region_contains(region: &Region, p: Point) -> bool {
+    match region {
+        Region::Rect(r) => r.contains(p),
+        Region::Path(path) => path.contains(p),
+    }
+}

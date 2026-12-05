@@ -1,0 +1,921 @@
+//! The video writer: BGRA frames from the source are turned into NV12 on the graphics card
+//! (D3D11 video processor), encoded as H.264 (hardware encoder, else Windows' software one)
+//! with an AAC sound track, into a fragmented MP4 that still plays after a crash.
+
+#![allow(unsafe_code)]
+
+use std::cell::Cell;
+use std::path::Path;
+
+use snip_geometry::Size;
+use windows::Win32::Foundation::{E_NOTIMPL, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, RECT};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
+    IMF2DBuffer, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
+    IMFSinkWriter, IMFSinkWriterEx, IMFTransform, IMFVideoSampleAllocatorEx,
+    MF_E_SAMPLEALLOCATOR_EMPTY, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS, MF_TRANSCODE_CONTAINERTYPE,
+    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFCreateVideoSampleAllocatorEx, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_HARDWARE_URL_Attribute, MFTranscodeContainerType_FMPEG4, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, eAVEncH264VProfile_High,
+};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::core::{GUID, HSTRING, Interface};
+
+use crate::timeline::{TICKS_PER_SECOND, Ticks, bitrate_bps, frame_duration, nearest_frame};
+use crate::{GraphicsDevice, MediaError, SourceFrame};
+
+/// How frames are placed in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameTiming {
+    /// Each frame at its own media time, at most `fps` frames a second (a still screen costs
+    /// the encoder almost nothing).
+    Real,
+    /// Every frame slot filled, the last frame repeated into empty slots.
+    Fixed,
+}
+
+/// The frame timing every recording uses (whether a player needs
+/// `Fixed` is still open).
+pub const FRAME_TIMING: FrameTiming = FrameTiming::Real;
+
+/// Sound rate of the track and of [`VideoWriter::write_audio`]'s samples.
+pub const AUDIO_RATE: u32 = 48_000;
+/// Channels of the track (interleaved in `write_audio`).
+pub const AUDIO_CHANNELS: u32 = 2;
+/// AAC at 192 kbit/s.
+const AAC_BYTES_PER_SECOND: u32 = 192_000 / 8;
+/// GPU frames in flight to the hardware encoder (one is held back as the pending frame).
+const GPU_SAMPLES: u32 = 10;
+/// Frames queued to the software encoder (in low-latency mode) before new ones are dropped.
+const CPU_QUEUE: u64 = 8;
+/// Longest block of silence `finish` writes at once.
+const SILENCE_BLOCK: usize = AUDIO_RATE as usize;
+
+/// Which encoder a writer uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderKind {
+    /// The graphics card's H.264 encoder.
+    Hardware,
+    /// Windows' software H.264 encoder (frames read back from the graphics card).
+    Software,
+}
+
+/// Media Foundation started on this thread's behalf; shut down (reference-counted) on drop.
+/// Also sets up COM (multithreaded) once per thread and never undoes it, so the writer, the
+/// remux and `inspect` run on worker threads only, never on a UI (single-threaded COM) thread.
+pub(crate) struct MfRuntime(());
+
+impl MfRuntime {
+    pub(crate) fn start() -> Result<MfRuntime, MediaError> {
+        thread_local! { static COM: Cell<bool> = const { Cell::new(false) }; }
+        COM.with(|c| {
+            if !c.get() {
+                // SAFETY: no reserved pointer. A thread already in another apartment
+                // (RPC_E_CHANGED_MODE) keeps it; Media Foundation works there too.
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                c.set(true);
+            }
+        });
+        // SAFETY: plain call; matched by `MFShutdown` in `drop`.
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| {
+            // "Media Foundation is not implemented on the system": the media components
+            // are not present (MFStartup's documentation, KB2703761).
+            if e.code() == E_NOTIMPL {
+                MediaError::NoMediaFeatures
+            } else {
+                mf("MFStartup")(e)
+            }
+        })?;
+        Ok(MfRuntime(()))
+    }
+}
+
+impl Drop for MfRuntime {
+    fn drop(&mut self) {
+        // SAFETY: matches the successful `MFStartup` of `start`.
+        let _ = unsafe { MFShutdown() };
+    }
+}
+
+/// A Media Foundation failure as a `MediaError`: a full disk is `Disk`, the rest `Encoder`.
+pub(crate) fn mf(context: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
+    move |e| {
+        let code = e.code();
+        if code == ERROR_DISK_FULL.to_hresult() || code == ERROR_HANDLE_DISK_FULL.to_hresult() {
+            MediaError::Disk(format!("{context}: {e}"))
+        } else {
+            MediaError::Encoder(format!("{context}: {e}"))
+        }
+    }
+}
+
+/// A Direct3D failure as a `MediaError`.
+fn d3d(context: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
+    move |e| MediaError::Device(snip_win::WinError::new(context, e.code().0))
+}
+
+pub(crate) fn attributes(n: u32) -> Result<IMFAttributes, MediaError> {
+    let mut a = None;
+    // SAFETY: the out pointer is valid for the call.
+    unsafe { MFCreateAttributes(&mut a, n) }.map_err(mf("MFCreateAttributes"))?;
+    a.ok_or(MediaError::Encoder(
+        "MFCreateAttributes gave nothing".into(),
+    ))
+}
+
+fn even(s: Size) -> Size {
+    Size {
+        w: s.w & !1,
+        h: s.h & !1,
+    }
+}
+
+fn pack(hi: u32, lo: u32) -> u64 {
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// The H.264 output or NV12 input type: size, rate, BT.709 limited range.
+pub(crate) fn video_type(subtype: &GUID, size: Size, fps: u8) -> Result<IMFMediaType, MediaError> {
+    // SAFETY: plain attribute calls on a media type this function owns.
+    unsafe {
+        let t = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
+        let set = |r: windows::core::Result<()>| r.map_err(mf("video media type"));
+        set(t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video))?;
+        set(t.SetGUID(&MF_MT_SUBTYPE, subtype))?;
+        set(t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))?;
+        set(t.SetUINT64(&MF_MT_FRAME_SIZE, pack(size.w, size.h)))?;
+        set(t.SetUINT64(&MF_MT_FRAME_RATE, pack(u32::from(fps), 1)))?;
+        set(t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1)))?;
+        set(t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32))?;
+        set(t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32))?;
+        set(t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32))?;
+        set(t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32))?;
+        Ok(t)
+    }
+}
+
+/// The AAC output or 16-bit PCM input type at 48 kHz stereo.
+fn audio_type(subtype: &GUID, avg_bytes: u32) -> Result<IMFMediaType, MediaError> {
+    // SAFETY: plain attribute calls on a media type this function owns.
+    unsafe {
+        let t = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
+        let set = |r: windows::core::Result<()>| r.map_err(mf("audio media type"));
+        set(t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio))?;
+        set(t.SetGUID(&MF_MT_SUBTYPE, subtype))?;
+        set(t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_RATE))?;
+        set(t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS))?;
+        set(t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16))?;
+        set(t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avg_bytes))?;
+        if *subtype == MFAudioFormat_PCM {
+            set(t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 2 * AUDIO_CHANNELS))?;
+        }
+        Ok(t)
+    }
+}
+
+/// A sink writer for a fragmented MP4 with an H.264 and an AAC stream. With `manager`, it may
+/// load a hardware encoder and takes GPU samples; without, only software encoders, in
+/// low-latency mode (no frames held back for look-ahead).
+fn sink_writer(
+    path: &Path,
+    size: Size,
+    fps: u8,
+    manager: Option<&IMFDXGIDeviceManager>,
+) -> Result<(IMFSinkWriter, u32, u32), MediaError> {
+    let a = attributes(4)?;
+    // SAFETY: plain attribute and sink writer calls on objects this function owns; the
+    // strings and types outlive the calls.
+    unsafe {
+        let set = |r: windows::core::Result<()>| r.map_err(mf("sink writer attributes"));
+        set(a.SetGUID(
+            &MF_TRANSCODE_CONTAINERTYPE,
+            &MFTranscodeContainerType_FMPEG4,
+        ))?;
+        // Video and sound are written from one thread: a blocked video write would starve the
+        // sound the muxer waits for. Frames in flight are bounded by the writer instead.
+        set(a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1))?;
+        match manager {
+            Some(m) => {
+                set(a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m))?;
+                set(a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1))?;
+            }
+            None => set(a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0))?,
+        }
+        let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
+            .map_err(mf("MFCreateSinkWriterFromURL"))?;
+
+        let out = video_type(&MFVideoFormat_H264, size, fps)?;
+        let set = |r: windows::core::Result<()>| r.map_err(mf("H.264 type"));
+        set(out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps(size, fps)))?;
+        set(out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32))?;
+        let video = w.AddStream(&out).map_err(mf("AddStream video"))?;
+        let params = attributes(3)?;
+        // A key frame every second, and no B-frames: their reorder delay would shift every
+        // frame's time by one frame against the sound in files without an edit list (fMP4).
+        set(params.SetUINT32(&CODECAPI_AVEncMPVGOPSize, u32::from(fps)))?;
+        set(params.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0))?;
+        if manager.is_none() {
+            set(params.SetUINT32(&CODECAPI_AVLowLatencyMode, 1))?;
+        }
+        w.SetInputMediaType(video, &video_type(&MFVideoFormat_NV12, size, fps)?, &params)
+            .map_err(mf("SetInputMediaType video"))?;
+
+        let audio = w
+            .AddStream(&audio_type(&MFAudioFormat_AAC, AAC_BYTES_PER_SECOND)?)
+            .map_err(mf("AddStream audio"))?;
+        let pcm = audio_type(&MFAudioFormat_PCM, AUDIO_RATE * 2 * AUDIO_CHANNELS)?;
+        w.SetInputMediaType(audio, &pcm, None)
+            .map_err(mf("SetInputMediaType audio"))?;
+        w.BeginWriting().map_err(mf("BeginWriting"))?;
+        Ok((w, video, audio))
+    }
+}
+
+/// Whether the video encoder the sink writer loaded is a hardware one.
+pub(crate) fn loaded_hardware_encoder(w: &IMFSinkWriter, stream: u32) -> bool {
+    let Ok(ex) = w.cast::<IMFSinkWriterEx>() else {
+        return false;
+    };
+    for i in 0..8 {
+        let mut category = GUID::zeroed();
+        let mut t: Option<IMFTransform> = None;
+        // SAFETY: both out pointers are valid for the call.
+        if unsafe { ex.GetTransformForStream(stream, i, Some(&mut category), &mut t) }.is_err() {
+            return false;
+        }
+        if category != MFT_CATEGORY_VIDEO_ENCODER {
+            continue;
+        }
+        // SAFETY: plain getters on a live transform.
+        return t.is_some_and(|t| unsafe {
+            t.GetAttributes()
+                .is_ok_and(|a| a.GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute).is_ok())
+        });
+    }
+    false
+}
+
+fn texture(
+    device: &ID3D11Device,
+    size: Size,
+    usage: D3D11_USAGE,
+    bind: u32,
+    cpu: u32,
+) -> Result<ID3D11Texture2D, MediaError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.w,
+        Height: size.h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: usage,
+        BindFlags: bind,
+        CPUAccessFlags: cpu,
+        MiscFlags: 0,
+    };
+    let mut t = None;
+    // SAFETY: `desc` is valid; no initial data; the out pointer is valid.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
+        .map_err(d3d("CreateTexture2D NV12"))?;
+    t.ok_or(MediaError::Unsupported("no NV12 texture"))
+}
+
+/// A pool of NV12 GPU samples the hardware encoder takes directly.
+fn gpu_allocator(
+    device: &GraphicsDevice,
+    size: Size,
+    fps: u8,
+) -> Result<IMFVideoSampleAllocatorEx, MediaError> {
+    let mut p = std::ptr::null_mut();
+    // SAFETY: the IID and out pointer match; `from_raw` takes the reference it returned.
+    let alloc = unsafe {
+        MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut p)
+            .map_err(mf("MFCreateVideoSampleAllocatorEx"))?;
+        IMFVideoSampleAllocatorEx::from_raw(p)
+    };
+    let a = attributes(1)?;
+    // SAFETY: plain calls on live objects; the type and attributes outlive them.
+    unsafe {
+        alloc
+            .SetDirectXManager(device.manager())
+            .map_err(mf("SetDirectXManager"))?;
+        a.SetUINT32(
+            &MF_SA_D3D11_BINDFLAGS,
+            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+        )
+        .map_err(mf("MF_SA_D3D11_BINDFLAGS"))?;
+        alloc
+            .InitializeSampleAllocatorEx(
+                GPU_SAMPLES / 2,
+                GPU_SAMPLES,
+                &a,
+                &video_type(&MFVideoFormat_NV12, size, fps)?,
+            )
+            .map_err(mf("InitializeSampleAllocatorEx"))?;
+    }
+    Ok(alloc)
+}
+
+/// Where converted frames go.
+enum Target {
+    /// GPU samples for the hardware encoder.
+    Gpu(IMFVideoSampleAllocatorEx),
+    /// One NV12 texture and its staging copy, read back for the software encoder.
+    Cpu {
+        nv12: ID3D11Texture2D,
+        staging: ID3D11Texture2D,
+    },
+}
+
+/// The D3D11 video processor: BGRA full range to NV12 BT.709 limited range.
+struct Converter {
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext1,
+    ctx: ID3D11DeviceContext,
+    out: Size,
+    fps: u8,
+    processor: Option<(Size, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
+    inputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+}
+
+impl Converter {
+    fn new(device: &ID3D11Device, out: Size, fps: u8) -> Result<Converter, MediaError> {
+        let vdev: ID3D11VideoDevice = device.cast().map_err(d3d("ID3D11VideoDevice"))?;
+        // SAFETY: plain getter on a live device.
+        let ctx = unsafe { device.GetImmediateContext() }.map_err(d3d("GetImmediateContext"))?;
+        let vctx: ID3D11VideoContext1 = ctx.cast().map_err(d3d("ID3D11VideoContext1"))?;
+        Ok(Converter {
+            vdev,
+            vctx,
+            ctx,
+            out,
+            fps,
+            processor: None,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        })
+    }
+
+    /// The processor for inputs of `size`, made again when the input size changes.
+    fn processor(
+        &mut self,
+        size: Size,
+    ) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor), MediaError> {
+        if let Some((s, e, p)) = &self.processor
+            && *s == size
+        {
+            return Ok((e.clone(), p.clone()));
+        }
+        self.inputs.clear();
+        self.outputs.clear();
+        let rate = DXGI_RATIONAL {
+            Numerator: u32::from(self.fps),
+            Denominator: 1,
+        };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: size.w,
+            InputHeight: size.h,
+            OutputFrameRate: rate,
+            OutputWidth: self.out.w,
+            OutputHeight: self.out.h,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        // The content's part of the input, not scaled: the source gives frames at the video
+        // size; a larger input loses its right and bottom edges.
+        let w = size.w.min(self.out.w) as i32;
+        let h = size.h.min(self.out.h) as i32;
+        let part = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: self.out.w as i32,
+            bottom: self.out.h as i32,
+        };
+        // SAFETY: `desc` and the rectangles outlive the calls; the processor is live.
+        let (e, p) = unsafe {
+            let e = self
+                .vdev
+                .CreateVideoProcessorEnumerator(&desc)
+                .map_err(d3d("CreateVideoProcessorEnumerator"))?;
+            let p = self
+                .vdev
+                .CreateVideoProcessor(&e, 0)
+                .map_err(d3d("CreateVideoProcessor"))?;
+            let v = &self.vctx;
+            v.VideoProcessorSetStreamFrameFormat(&p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            v.VideoProcessorSetStreamAutoProcessingMode(&p, 0, false);
+            v.VideoProcessorSetStreamColorSpace1(&p, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            v.VideoProcessorSetOutputColorSpace1(&p, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            v.VideoProcessorSetStreamSourceRect(&p, 0, true, Some(&part));
+            v.VideoProcessorSetStreamDestRect(&p, 0, true, Some(&part));
+            v.VideoProcessorSetOutputTargetRect(&p, true, Some(&full));
+            (e, p)
+        };
+        self.processor = Some((size, e.clone(), p.clone()));
+        Ok((e, p))
+    }
+
+    /// Converts `src` (BGRA) into `dst` (NV12 at the video size).
+    fn convert(&mut self, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<(), MediaError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the out pointer is valid.
+        unsafe { src.GetDesc(&mut desc) };
+        let (e, p) = self.processor(Size {
+            w: desc.Width,
+            h: desc.Height,
+        })?;
+        // Views are kept per texture (the source and the encoder each cycle a few); the cache
+        // holds the texture too, so its address cannot be reused while cached.
+        let input = match self.inputs.iter().find(|(t, _)| t == src) {
+            Some((_, v)) => v.clone(),
+            None => {
+                let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                let mut v = None;
+                // SAFETY: `vd` and the out pointer are valid; `e` made the processor.
+                unsafe {
+                    self.vdev
+                        .CreateVideoProcessorInputView(src, &e, &vd, Some(&mut v))
+                }
+                .map_err(d3d("CreateVideoProcessorInputView"))?;
+                let v = v.ok_or(MediaError::Unsupported("no input view"))?;
+                if self.inputs.len() >= 8 {
+                    self.inputs.clear();
+                }
+                self.inputs.push((src.clone(), v.clone()));
+                v
+            }
+        };
+        let output = match self.outputs.iter().find(|(t, _)| t == dst) {
+            Some((_, v)) => v.clone(),
+            None => {
+                let vd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut v = None;
+                // SAFETY: `vd` and the out pointer are valid; `e` made the processor.
+                unsafe {
+                    self.vdev
+                        .CreateVideoProcessorOutputView(dst, &e, &vd, Some(&mut v))
+                }
+                .map_err(d3d("CreateVideoProcessorOutputView"))?;
+                let v = v.ok_or(MediaError::Unsupported("no output view"))?;
+                if self.outputs.len() >= 2 * GPU_SAMPLES as usize {
+                    self.outputs.clear();
+                }
+                self.outputs.push((dst.clone(), v.clone()));
+                v
+            }
+        };
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(input)),
+            ..Default::default()
+        };
+        // SAFETY: the processor, view and stream are live for the call.
+        let r = unsafe {
+            self.vctx
+                .VideoProcessorBlt(&p, &output, 0, std::slice::from_ref(&stream))
+        };
+        // SAFETY: `pInputSurface` was set above and is dropped once.
+        unsafe { std::mem::ManuallyDrop::drop(&mut stream.pInputSurface) };
+        r.map_err(d3d("VideoProcessorBlt"))
+    }
+}
+
+/// The texture behind a GPU sample's first buffer.
+fn sample_texture(s: &IMFSample) -> Result<ID3D11Texture2D, MediaError> {
+    // SAFETY: the IID and out pointer match; `from_raw` takes the reference it returned.
+    unsafe {
+        let b: IMFDXGIBuffer = s
+            .GetBufferByIndex(0)
+            .and_then(|b| b.cast())
+            .map_err(mf("sample buffer"))?;
+        let mut p = std::ptr::null_mut();
+        b.GetResource(&ID3D11Texture2D::IID, &mut p)
+            .map_err(mf("IMFDXGIBuffer::GetResource"))?;
+        Ok(ID3D11Texture2D::from_raw(p))
+    }
+}
+
+/// Writes one recording: H.264 video and an AAC sound track into a fragmented MP4.
+///
+/// The sound track is always there: write sound (silence when both sources are off) as the
+/// recording goes; `finish` fills any sound missing at the end with silence.
+///
+/// Use it on a worker thread: it sets up multithreaded COM on the thread that creates it.
+pub struct VideoWriter {
+    writer: IMFSinkWriter,
+    video: u32,
+    audio: u32,
+    kind: EncoderKind,
+    fps: u8,
+    target: Target,
+    converter: Converter,
+    last_slot: Option<i64>,
+    /// `Real` timing: the last frame, written when the next one gives its duration.
+    pending: Option<(IMFSample, Ticks)>,
+    /// `Fixed` timing: the last frame, repeated into empty slots.
+    last: Option<IMFSample>,
+    video_end: Ticks,
+    audio_end: Ticks,
+    dropped_busy: u64,
+    // Last: Media Foundation shuts down after every object above is released.
+    _mf: MfRuntime,
+}
+
+impl VideoWriter {
+    /// Creates the file at `path` (a fragmented MP4) for frames of `size` (made even) at `fps`,
+    /// always with a sound track. Tries the hardware encoder, then Windows' software one.
+    pub fn create(
+        path: &Path,
+        size: Size,
+        fps: u8,
+        device: &GraphicsDevice,
+    ) -> Result<VideoWriter, MediaError> {
+        VideoWriter::open(path, size, fps, device, true)
+    }
+
+    /// [`VideoWriter::create`] as on a PC without a hardware encoder (for tests).
+    #[doc(hidden)]
+    pub fn create_without_hardware(
+        path: &Path,
+        size: Size,
+        fps: u8,
+        device: &GraphicsDevice,
+    ) -> Result<VideoWriter, MediaError> {
+        VideoWriter::open(path, size, fps, device, false)
+    }
+
+    fn open(
+        path: &Path,
+        size: Size,
+        fps: u8,
+        device: &GraphicsDevice,
+        hardware: bool,
+    ) -> Result<VideoWriter, MediaError> {
+        let size = even(size);
+        if size.w == 0 || size.h == 0 || fps == 0 {
+            return Err(MediaError::Unsupported("empty video size or rate"));
+        }
+        let mf = MfRuntime::start()?;
+        let converter = Converter::new(device.device(), size, fps)?;
+        let make = |writer: (IMFSinkWriter, u32, u32), kind, target| VideoWriter {
+            writer: writer.0,
+            video: writer.1,
+            audio: writer.2,
+            kind,
+            fps,
+            target,
+            converter,
+            last_slot: None,
+            pending: None,
+            last: None,
+            video_end: 0,
+            audio_end: 0,
+            dropped_busy: 0,
+            _mf: mf,
+        };
+        if hardware {
+            let gpu = sink_writer(path, size, fps, Some(device.manager())).and_then(|w| {
+                if !loaded_hardware_encoder(&w.0, w.1) {
+                    return Err(MediaError::Unsupported("no hardware H.264 encoder"));
+                }
+                Ok((w, gpu_allocator(device, size, fps)?))
+            });
+            match gpu {
+                Ok((w, alloc)) => return Ok(make(w, EncoderKind::Hardware, Target::Gpu(alloc))),
+                Err(e) => {
+                    tracing::warn!("hardware encoder unavailable ({e}); using the software one");
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let d = device.device();
+        let nv12 = texture(
+            d,
+            size,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            0,
+        )?;
+        let staging = texture(
+            d,
+            size,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )?;
+        let w = sink_writer(path, size, fps, None)?;
+        Ok(make(
+            w,
+            EncoderKind::Software,
+            Target::Cpu { nv12, staging },
+        ))
+    }
+
+    /// The encoder in use.
+    pub fn kind(&self) -> EncoderKind {
+        self.kind
+    }
+
+    /// Frames dropped so far because the encoder was still busy with earlier ones.
+    pub fn dropped_busy(&self) -> u64 {
+        self.dropped_busy
+    }
+
+    /// Adds `frame` at `media_time`. A frame less than a frame slot after the previous one is
+    /// left out (at most `fps` frames a second); one the encoder has no room for is dropped at
+    /// once (the caller never waits) and counted in [`VideoWriter::dropped_busy`].
+    pub fn write_frame(
+        &mut self,
+        frame: &SourceFrame,
+        media_time: Ticks,
+    ) -> Result<(), MediaError> {
+        let slot = i64::try_from(nearest_frame(media_time, self.fps)).unwrap_or(i64::MAX);
+        if self.last_slot.is_some_and(|l| slot <= l) {
+            return Ok(());
+        }
+        let Some(sample) = self.convert(&frame.texture)? else {
+            self.dropped_busy += 1;
+            return Ok(());
+        };
+        match FRAME_TIMING {
+            FrameTiming::Real => {
+                if let Some((p, pt)) = self.pending.take() {
+                    self.write_video(&p, pt, (media_time - pt).max(1))?;
+                }
+                self.pending = Some((sample, media_time));
+            }
+            FrameTiming::Fixed => {
+                let first = self.last_slot.map_or(slot, |l| l + 1);
+                if let Some(last) = self.last.clone() {
+                    for s in first..slot {
+                        if let Some(r) = self.repeat(&last)? {
+                            self.write_slot(&r, s)?;
+                        }
+                    }
+                }
+                self.write_slot(&sample, slot)?;
+                self.last = Some(sample);
+            }
+        }
+        self.last_slot = Some(slot);
+        Ok(())
+    }
+
+    /// Adds sound: 48 kHz stereo, interleaved, starting at `media_time`.
+    pub fn write_audio(&mut self, samples: &[f32], media_time: Ticks) -> Result<(), MediaError> {
+        let frames = samples.len() / AUDIO_CHANNELS as usize;
+        if frames == 0 {
+            return Ok(());
+        }
+        let bytes = frames * AUDIO_CHANNELS as usize * 2;
+        let len =
+            u32::try_from(bytes).map_err(|_| MediaError::Audio("sound block too long".into()))?;
+        // SAFETY: the buffer is locked for `bytes` bytes while the slice is written, then
+        // unlocked; the sample owns the buffer afterwards.
+        let sample = unsafe {
+            let buf = MFCreateMemoryBuffer(len).map_err(mf("MFCreateMemoryBuffer"))?;
+            let mut p = std::ptr::null_mut();
+            buf.Lock(&mut p, None, None).map_err(mf("Lock"))?;
+            let out = std::slice::from_raw_parts_mut(p, bytes);
+            for (o, v) in out.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                o.copy_from_slice(&s.to_le_bytes());
+            }
+            buf.Unlock().map_err(mf("Unlock"))?;
+            buf.SetCurrentLength(len).map_err(mf("SetCurrentLength"))?;
+            let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
+            s.AddBuffer(&buf).map_err(mf("AddBuffer"))?;
+            s
+        };
+        let duration = frames as i64 * TICKS_PER_SECOND / i64::from(AUDIO_RATE);
+        // SAFETY: plain calls on a live sample and writer.
+        unsafe {
+            sample
+                .SetSampleTime(media_time)
+                .map_err(mf("SetSampleTime"))?;
+            sample
+                .SetSampleDuration(duration)
+                .map_err(mf("SetSampleDuration"))?;
+            self.writer
+                .WriteSample(self.audio, &sample)
+                .map_err(mf("WriteSample audio"))?;
+        }
+        self.audio_end = self.audio_end.max(media_time + duration);
+        Ok(())
+    }
+
+    /// Writes the last frame, fills missing sound at the end with silence and closes the file.
+    pub fn finish(mut self) -> Result<(), MediaError> {
+        if let Some((p, pt)) = self.pending.take() {
+            self.write_video(&p, pt, frame_duration(self.fps))?;
+        }
+        if self.audio_end < self.video_end {
+            let gap = self.video_end - self.audio_end;
+            let frames =
+                ((gap * i64::from(AUDIO_RATE) + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND) as usize;
+            let block = vec![0.0; frames.min(SILENCE_BLOCK) * AUDIO_CHANNELS as usize];
+            let mut left = frames;
+            while left > 0 {
+                let n = left.min(SILENCE_BLOCK);
+                self.write_audio(&block[..n * AUDIO_CHANNELS as usize], self.audio_end)?;
+                left -= n;
+            }
+        }
+        // SAFETY: plain call on a live writer.
+        unsafe { self.writer.Finalize() }.map_err(mf("Finalize"))
+    }
+
+    fn write_video(
+        &mut self,
+        s: &IMFSample,
+        time: Ticks,
+        duration: Ticks,
+    ) -> Result<(), MediaError> {
+        // SAFETY: plain calls on a live sample and writer.
+        unsafe {
+            s.SetSampleTime(time).map_err(mf("SetSampleTime"))?;
+            s.SetSampleDuration(duration)
+                .map_err(mf("SetSampleDuration"))?;
+            self.writer
+                .WriteSample(self.video, s)
+                .map_err(mf("WriteSample video"))?;
+        }
+        self.video_end = self.video_end.max(time + duration);
+        Ok(())
+    }
+
+    /// `Fixed` timing: writes `s` into frame slot `slot`.
+    fn write_slot(&mut self, s: &IMFSample, slot: i64) -> Result<(), MediaError> {
+        let at = |n: i64| n * TICKS_PER_SECOND / i64::from(self.fps);
+        let (t, next) = (at(slot), at(slot + 1));
+        self.write_video(s, t, next - t)
+    }
+
+    /// A fresh sample from the GPU pool; `None` at once if every sample is still in use.
+    fn gpu_sample(alloc: &IMFVideoSampleAllocatorEx) -> Result<Option<IMFSample>, MediaError> {
+        // SAFETY: plain call on a live allocator.
+        let s = match unsafe { alloc.AllocateSample() } {
+            Ok(s) => s,
+            Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(None),
+            Err(e) => return Err(mf("AllocateSample")(e)),
+        };
+        // Encoders reject a GPU buffer whose current length is 0.
+        // SAFETY: plain calls on the sample's own buffer.
+        unsafe {
+            let b = s.GetBufferByIndex(0).map_err(mf("sample buffer"))?;
+            let n = b
+                .cast::<IMF2DBuffer>()
+                .and_then(|b2| b2.GetContiguousLength())
+                .map_err(mf("GetContiguousLength"))?;
+            b.SetCurrentLength(n).map_err(mf("SetCurrentLength"))?;
+        }
+        Ok(Some(s))
+    }
+
+    /// Frames the encoder has taken but not yet given out.
+    fn in_encoder(&self) -> u64 {
+        let mut st = MF_SINK_WRITER_STATISTICS {
+            cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `st` is valid with its size in `cb`.
+        if unsafe { self.writer.GetStatistics(self.video, &mut st) }.is_err() {
+            return 0;
+        }
+        st.qwNumSamplesReceived
+            .saturating_sub(st.qwNumSamplesEncoded)
+    }
+
+    /// `src` as an NV12 sample for the encoder; `None` when the encoder has no room.
+    fn convert(&mut self, src: &ID3D11Texture2D) -> Result<Option<IMFSample>, MediaError> {
+        match &self.target {
+            Target::Gpu(alloc) => {
+                let Some(s) = VideoWriter::gpu_sample(alloc)? else {
+                    return Ok(None);
+                };
+                self.converter.convert(src, &sample_texture(&s)?)?;
+                Ok(Some(s))
+            }
+            Target::Cpu { nv12, staging } => {
+                if self.in_encoder() >= CPU_QUEUE {
+                    return Ok(None);
+                }
+                let (nv12, staging) = (nv12.clone(), staging.clone());
+                self.converter.convert(src, &nv12)?;
+                let (w, h) = (self.converter.out.w as usize, self.converter.out.h as usize);
+                let ctx = &self.converter.ctx;
+                let bytes = w * h * 3 / 2;
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                // SAFETY: the staging texture is NV12 at the video size: `h` luma rows then
+                // `h / 2` chroma rows, `RowPitch` apart, each at least `w` bytes; the memory
+                // buffer holds `bytes`. Both are unlocked/unmapped before use elsewhere.
+                unsafe {
+                    ctx.CopyResource(&staging, &nv12);
+                    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                        .map_err(d3d("Map NV12"))?;
+                    let buf = MFCreateMemoryBuffer(bytes as u32);
+                    let copied = buf.and_then(|buf| {
+                        let mut p = std::ptr::null_mut();
+                        buf.Lock(&mut p, None, None)?;
+                        let src = m.pData as *const u8;
+                        for row in 0..h + h / 2 {
+                            std::ptr::copy_nonoverlapping(
+                                src.add(row * m.RowPitch as usize),
+                                p.add(row * w),
+                                w,
+                            );
+                        }
+                        buf.Unlock()?;
+                        buf.SetCurrentLength(bytes as u32)?;
+                        Ok(buf)
+                    });
+                    ctx.Unmap(&staging, 0);
+                    let buf = copied.map_err(mf("NV12 read-back"))?;
+                    let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
+                    s.AddBuffer(&buf).map_err(mf("AddBuffer"))?;
+                    Ok(Some(s))
+                }
+            }
+        }
+    }
+
+    /// `Fixed` timing: a copy of `last` for another slot; `None` when the encoder has no room.
+    fn repeat(&mut self, last: &IMFSample) -> Result<Option<IMFSample>, MediaError> {
+        match &self.target {
+            Target::Gpu(alloc) => {
+                let Some(s) = VideoWriter::gpu_sample(alloc)? else {
+                    return Ok(None);
+                };
+                // SAFETY: both textures are NV12 at the video size.
+                unsafe {
+                    self.converter
+                        .ctx
+                        .CopyResource(&sample_texture(&s)?, &sample_texture(last)?);
+                }
+                Ok(Some(s))
+            }
+            Target::Cpu { .. } => {
+                // A memory buffer is never written again, so the repeat shares it.
+                // SAFETY: plain calls on live samples.
+                unsafe {
+                    let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
+                    let b = last.GetBufferByIndex(0).map_err(mf("sample buffer"))?;
+                    s.AddBuffer(&b).map_err(mf("AddBuffer"))?;
+                    Ok(Some(s))
+                }
+            }
+        }
+    }
+}

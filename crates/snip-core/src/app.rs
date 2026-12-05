@@ -1,0 +1,7083 @@
+//! Core: the always-running program behind `facet.exe`.
+//!
+//! Everything here runs on one thread, the UI thread, which owns the overlay, its renderer
+//! and the frozen screen: freezing, reading the region back and painting happen here. Only
+//! CPU work (encoding and saving) goes to a worker. The key hook, the hotkeys, the settings
+//! watcher, the single-instance window, the clipboard's thread and the worker run on threads
+//! of their own and reach this one through a channel and a wake-up message to Core's hidden
+//! window.
+//!
+//! Flow of one capture: trigger, `desktop_is_interactive`, `freeze`, `window_snapshot`,
+//! `Overlay::show`; then, when the overlay closes, `start_read` (the graphics card copies the
+//! selection; later turns of the loop take it, never waiting, see [`Stage`]),
+//! `copy_image_then` (the clipboard's thread answers with `Event::Copied`), saving on the
+//! worker, the sound, the "copied" toast and the corner preview.
+//!
+//! With a full-screen program in front (a game, a browser in F11) the overlay opens without
+//! taking the focus, so the program is not minimised; its keys come from the keyboard hook,
+//! which keeps them from the program while it is open. When that program also hides the
+//! pointer (a game holding the mouse), nothing could be selected: its whole monitor is read
+//! back right after the freeze instead, with no overlay.
+//!
+//! An open overlay never outlives what it was opened for: it closes as cancelled, as Esc
+//! closes it, when the session locks or is disconnected, the PC goes to sleep or the display
+//! changes (notices to Core's hidden window, [`overlay_close_reason`]), and when its own
+//! watch timer finds another window in front of it (`overlay_window::watch_step`).
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use snip_capture::{
+    CaptureError, FreezeTiming, Frozen, Picture, Readback, WarmDuplication, start_read,
+    window_snapshot,
+};
+use snip_draw::Document;
+use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
+use snip_output::{Kind, LocalTime, SaveOutcome, auto_save, file_name, unique_path};
+use snip_render::window::Toast;
+use snip_render::window::transient::{HostSlot, primary_work_area};
+use snip_render::{
+    PreviewAction, PreviewNote, Renderer, ToastSays, TrayItem, flatten, flatten_parts,
+};
+use snip_settings::{
+    FirstRun, ImageFormat, ModeName, Notification, Screenshots, Settings, Shortcut, ToolName,
+};
+use snip_win::screenclip::{self, AlwaysStatus, ClipKind, ClipRequest};
+use snip_win::{
+    FullScreenCheck, HookEvent, HotKeys, Journal, KeyRouting, KeyboardHook, OverlayKey,
+    PRINT_SCREEN, RegistryStore, STARTUP, SaveFailure, Store, SystemSetting, TestRegistryStore,
+    Tray, TrayCommand, Trigger, Watchdog, WinError,
+};
+use snip_win::{legacy, notification};
+use tracing::{error, info, warn};
+use windows::Win32::Foundation::{
+    HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, EXECUTION_STATE, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+    RegisterPowerSettingNotification, SetThreadExecutionState, UnregisterPowerSettingNotification,
+};
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageW, KillTimer, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PBT_APMSUSPEND,
+    PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
+    RegisterClassExW, SetTimer, SetWindowTextW, TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::command::{Command, Switch, UiWindow, link_is_echo, mode_from_name, parse_command};
+use crate::editor_window::{Editor, EditorOptions, EditorRequest};
+use crate::frame_pacing::log_entrance_frames;
+use crate::frame_trace;
+use crate::notify::{
+    Click, ClipNotice, Kept, KeptCaptures, Notice, Notifier, NotifierFactory, no_notifier,
+    parse_launch, windows_notifier,
+};
+use crate::overlay_window::{
+    Activation, CloseReason, ExtractorOptions, FrameTurn, Overlay, OverlayResult, WarmShow,
+    paints_first,
+};
+use crate::preview_window::Preview;
+use crate::record_flow::{
+    ALREADY_RUNNING, Ending, RECORDING_OFF, RecordRefusal, RecordSelection, Recorder, VideoEvent,
+};
+use crate::text_actions::TextSink;
+use crate::tool_memory::ToolMemory;
+use crate::tray_menu::TrayMenuWindow;
+use crate::vblank_guard;
+use crate::video_helper::VideoLauncher;
+use crate::warm::{self, DropReason, Warm};
+use crate::watch::SettingsWatcher;
+use crate::window_copy::{WINDOW_COPY_WAIT, WindowCopyWatch};
+
+/// The longest wait for a display to take an animation frame; past it the frame is painted
+/// anyway, so an animation always ends. Displays take frames at 60 Hz or faster, so this is
+/// only reached when a swap chain stops signalling.
+const FRAME_WAIT_LIMIT_MS: u32 = 50;
+
+/// When set, the settings file, the journal and the logs live in this folder instead of
+/// `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet`.
+pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
+/// When set to `1`, Core changes no Windows setting and logs what it would have changed.
+pub const NO_SYSTEM_CHANGES_VAR: &str = "SNIP_NO_SYSTEM_CHANGES";
+/// When set to a name, this copy is a test copy: Windows settings are read and changed
+/// under `HKCU\Software\snip-test\<name>` ([`TestRegistryStore`]) instead of where Windows
+/// keeps them, and Core runs headless ([`Options::headless`]: no key, no window, no tray,
+/// no windows helper). For tests that start real `facet.exe` processes. Honoured only by
+/// debug builds, and only with [`DATA_DIR_VAR`] naming a folder of its own (not the user's
+/// `%LOCALAPPDATA%\Facet` or `%APPDATA%\Facet`, nor the `...\snip` ones of the copy named
+/// snip), so the test store never meets the
+/// user's journal.
+pub const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
+
+/// The test store [`TEST_REGISTRY_VAR`] names, if it is set and not empty and
+/// [`DATA_DIR_VAR`] names a data folder of its own.
+#[cfg(debug_assertions)]
+pub fn test_registry() -> Option<TestRegistryStore> {
+    let tag = std::env::var(TEST_REGISTRY_VAR)
+        .ok()
+        .filter(|tag| !tag.is_empty())?;
+    let dir = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty())?;
+    let usual: Vec<PathBuf> = ["LOCALAPPDATA", "APPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|base| usual_folders(Path::new(&base)))
+        .collect();
+    (!is_one_of(Path::new(&dir), &usual)).then(|| TestRegistryStore::new(&tag))
+}
+
+/// The test store [`TEST_REGISTRY_VAR`] names: never in a release build.
+#[cfg(not(debug_assertions))]
+pub fn test_registry() -> Option<TestRegistryStore> {
+    None
+}
+
+/// The user's own folders under `base` (`%APPDATA%` or `%LOCALAPPDATA%`): Facet's, and the
+/// one of the copy named snip, which Facet moves on start.
+fn usual_folders(base: &Path) -> [PathBuf; 2] {
+    [
+        snip_settings::data_dir(base),
+        snip_settings::legacy_data_dir(base),
+    ]
+}
+
+/// Whether `dir` is one of `folders`, without regard to case or a closing separator.
+fn is_one_of(dir: &Path, folders: &[PathBuf]) -> bool {
+    let plain = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
+    let dir = plain(dir);
+    folders.iter().any(|f| plain(f) == dir)
+}
+
+/// Whether [`DATA_DIR_VAR`] names a data folder of this copy's own (tests, the end-to-end
+/// harness), not the user's `%LOCALAPPDATA%\Facet` (or snip's `%LOCALAPPDATA%\snip`).
+fn own_data_folder() -> bool {
+    let Some(dir) = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty()) else {
+        return false;
+    };
+    let usual: Vec<PathBuf> = std::env::var_os("LOCALAPPDATA")
+        .map(|base| usual_folders(Path::new(&base)))
+        .into_iter()
+        .flatten()
+        .collect();
+    !is_one_of(Path::new(&dir), &usual)
+}
+
+/// Where this copy reads and changes Windows settings: the registry, or the test store
+/// [`TEST_REGISTRY_VAR`] names.
+pub fn system_store() -> Box<dyn Store> {
+    match test_registry() {
+        Some(store) => Box::new(store),
+        None => Box::new(RegistryStore),
+    }
+}
+
+/// Core's hidden window: it wakes the UI thread and hears that the session ends.
+const CLASS: PCWSTR = w!("snip-core");
+/// Posted to the hidden window: events are waiting in the channel.
+const WM_SNIP_WAKE: u32 = WM_APP + 0x51;
+/// The hidden window's title once Core is ready; the end-to-end harness waits for it.
+const READY_TITLE: PCWSTR = w!("snip ready");
+/// Where the numbers of recordings' notices start: far above any capture's, so the two
+/// never share a notification's tag or a picture's name.
+const CLIP_IDS: u64 = 1 << 40;
+/// How often a settings file that cannot be read (locked, for example) is tried again.
+const SETTINGS_RETRIES: u8 = 4;
+/// The wait between two such tries.
+const SETTINGS_RETRY_GAP: Duration = Duration::from_millis(250);
+/// The hidden window's timer that drops the duplication sessions made ahead ([`warm::LIFE`]).
+const WARM_TIMER: usize = 0x534E;
+/// The hidden window's timer that writes the tool last chosen into the settings file
+/// ([`TOOL_WRITE_DELAY`] after the last choice).
+const TOOL_TIMER: usize = 0x534F;
+/// How long after the last tool choice the settings file is written: a tool click never
+/// waits on the disk, and several clicks in a row write once.
+const TOOL_WRITE_DELAY: Duration = Duration::from_secs(2);
+/// The hidden window's timer that makes the overlay's windows for the new monitors and
+/// warms them ([`App::warm_overlay`]) once the display has stopped changing.
+const LAYOUT_TIMER: usize = 0x5350;
+/// How long after the last display change that happens: the changes come in bursts.
+const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
+/// The hidden window's timer that ends the wait for Windows' Alt+PrtScn copy
+/// ([`WINDOW_COPY_WAIT`] after the key) and removes the clipboard listener.
+const WINDOW_COPY_TIMER: usize = 0x5351;
+
+/// How the screen is frozen: `snip_capture::freeze_quick` in the product, with the Desktop
+/// Duplication sessions made ahead when there are any (a freeze that does not use them
+/// drops them).
+pub type FreezeFn =
+    Box<dyn FnMut(&ID3D11Device, &Layout, Option<WarmDuplication>) -> Result<Frozen, CaptureError>>;
+
+/// The notification-area icon as Core sees it: it exists while it is in the App, and
+/// leaves with it ([`snip_win::Tray`] in the product).
+pub trait TrayIcon {
+    /// The shortcuts were paused or resumed.
+    fn set_paused(&mut self, paused: bool);
+}
+
+impl TrayIcon for Tray {
+    fn set_paused(&mut self, paused: bool) {
+        Tray::set_paused(self, paused);
+    }
+}
+
+/// Makes the tray icon: whether Core is paused, and where the icon's commands go. Swapped
+/// in tests, which never create a real icon.
+pub type TrayFactory =
+    Box<dyn Fn(bool, Box<dyn Fn(TrayCommand)>) -> Result<Box<dyn TrayIcon>, WinError>>;
+
+/// Starts a window of the windows helper, `facet-ui.exe <word>`: [`crate::start_ui`] in the
+/// product. Swapped in tests, which never start the helper.
+pub type UiLauncher = Box<dyn Fn(UiWindow) -> Result<(), WinError>>;
+
+/// Keeps the display on (`true`) or lets Windows' display timeout run again (`false`):
+/// held while a recording runs, from its start until it has ended
+/// ([`keep_display_on`] in the product). Swapped in tests.
+pub type DisplayHoldFn = Box<dyn FnMut(bool)>;
+
+/// Opens Explorer on a clip's folder with the clip selected (a recording's "Open screen
+/// recordings folder"). Swapped in tests, which never open Explorer.
+pub type RevealFn = Box<dyn Fn(&Path)>;
+
+/// Puts a clip's file on the clipboard (a recording's "Copy"):
+/// [`snip_output::copy_files`] in the product. Swapped in tests, which never use the
+/// clipboard.
+pub type CopyFileFn = Box<dyn Fn(&Path) -> Result<(), snip_output::ClipError>>;
+
+/// Takes over the journal entries the copy named snip recorded ([`legacy::reconcile`]),
+/// and once that has happened, clears snip's notifications from the notification centre
+/// (only with the real desktop: a test copy's store is not where Windows looks). Nothing to
+/// do (the usual start) costs one look through the journal in memory.
+fn take_over_snips_journal(journal: &mut Journal, store: &mut dyn Store, desktop: bool) {
+    match legacy::reconcile(journal, store) {
+        Ok(ids) if ids.is_empty() => {}
+        Ok(ids) => {
+            info!(
+                ?ids,
+                "journal: snip's entries put back, Facet's names follow"
+            );
+            if desktop {
+                notification::clear_legacy_history();
+            }
+        }
+        Err(e) => error!("journal: snip's entries not all put back: {e}"),
+    }
+}
+
+/// The folder an earlier run of Core left in the data folder `data_dir`: its `logs` folder
+/// (every run makes one). Look before this run starts its log, which makes the folder: a
+/// copy that ran but never wrote its settings file counts as an existing install, never as a fresh one.
+pub fn ran_before(data_dir: &Path) -> bool {
+    data_dir.join("logs").is_dir()
+}
+
+/// What [`App::start_with`] sets up. [`Options::core`] is the real program;
+/// [`Options::headless`] leaves out everything that touches the desktop, for tests.
+pub struct Options {
+    /// Install the keyboard hook, its watchdog and the hotkeys.
+    pub keys: bool,
+    /// Make the overlay's windows and the renderer, so triggers capture and the preview shows.
+    /// Without them a trigger is counted and goes no further; nothing touches the clipboard.
+    pub windows: bool,
+    /// Where Windows settings are changed: the registry in the product.
+    pub store: Box<dyn Store>,
+    /// Change Windows settings in `store`. When false, Core logs what it would change.
+    pub system_changes: bool,
+    /// How the screen is frozen.
+    pub freeze: FreezeFn,
+    /// How the tray icon is made, while `general.tray_icon` is on.
+    pub tray: TrayFactory,
+    /// Core ran in this data folder before ([`ran_before`], looked at before this run's log
+    /// started). With no settings file, it decides between a fresh install and an existing
+    /// one.
+    pub ran_before: bool,
+    /// Start the first-run page while first run is not done. Off for a start after a
+    /// crash, which shows nothing.
+    pub first_run_page: bool,
+    /// How the windows helper's windows are started.
+    pub ui: UiLauncher,
+    /// How the Windows notification after a capture is shown; without
+    /// one, the corner card shows whatever `[screenshots] notification` says.
+    pub notifier: NotifierFactory,
+    /// How the recording helper, `facet-video.exe`, is started.
+    pub video: VideoLauncher,
+    /// Core's pipe name: the helper's own pipe is named after it
+    /// ([`snip_ipc::video_pipe_name`]).
+    pub core_pipe: String,
+    /// How a recording's folder button shows the clip in Explorer.
+    pub reveal: RevealFn,
+    /// How a recording's Copy button puts the clip's file on the clipboard.
+    pub copy_file: CopyFileFn,
+    /// How the display is kept on while a recording runs.
+    pub display_hold: DisplayHoldFn,
+}
+
+impl Options {
+    /// The real program: keys, windows, the registry, the real capture, the real windows
+    /// helper. Windows settings are left alone when `SNIP_NO_SYSTEM_CHANGES=1`. The caller
+    /// sets `ran_before` (from [`ran_before`]) and, after a crash, `first_run_page`.
+    ///
+    /// A test copy ([`TEST_REGISTRY_VAR`]) gets [`Options::headless`] over its test store.
+    pub fn core() -> Options {
+        let skip = std::env::var(NO_SYSTEM_CHANGES_VAR).is_ok_and(|v| v == "1");
+        if let Some(store) = test_registry() {
+            let mut options = Options::headless(Box::new(store));
+            options.system_changes = !skip;
+            return options;
+        }
+        Options {
+            keys: true,
+            windows: true,
+            store: Box::new(RegistryStore),
+            system_changes: !skip,
+            freeze: Box::new(snip_capture::freeze_quick),
+            tray: Box::new(|paused, on| Ok(Box::new(Tray::show(paused, on)?))),
+            ran_before: false,
+            first_run_page: true,
+            ui: Box::new(crate::ui_helper::start_ui),
+            // A copy with a data folder of its own (tests, the end-to-end harness) shows
+            // the card: its notifications would carry the installed snip's name, and a
+            // click could reach either copy.
+            notifier: if own_data_folder() {
+                no_notifier()
+            } else {
+                windows_notifier()
+            },
+            video: Box::new(crate::video_helper::start_video_helper),
+            core_pipe: crate::ipc_server::core_pipe_name().unwrap_or_default(),
+            reveal: Box::new(select_in_explorer),
+            copy_file: Box::new(|path| snip_output::copy_files(&[path.to_path_buf()])),
+            display_hold: Box::new(keep_display_on),
+        }
+    }
+
+    /// No hook, no hotkeys, no overlay, no capture, no clipboard, no windows helper (a
+    /// window asked for is only logged), no Windows notification; Windows settings go to
+    /// `store`. The settings file
+    /// is still read and watched.
+    pub fn headless(store: Box<dyn Store>) -> Options {
+        Options {
+            keys: false,
+            windows: false,
+            store,
+            system_changes: true,
+            freeze: Box::new(|_, _, _| Err(CaptureError::Unsupported)),
+            tray: Box::new(|_, _| {
+                Err(WinError::new(
+                    "tray: none in this run",
+                    windows::Win32::Foundation::E_FAIL.0,
+                ))
+            }),
+            ran_before: false,
+            first_run_page: true,
+            ui: Box::new(|window| {
+                info!(?window, "facet-ui: not started in this run");
+                Ok(())
+            }),
+            notifier: no_notifier(),
+            video: Box::new(|args| {
+                info!(?args, "facet-video: not started in this run");
+                Err(WinError::new(
+                    "facet-video: none in this run",
+                    windows::Win32::Foundation::E_FAIL.0,
+                ))
+            }),
+            core_pipe: String::new(),
+            reveal: Box::new(|path| info!(?path, "explorer: not opened in this run")),
+            copy_file: Box::new(|path| {
+                info!(?path, "clipboard: not used in this run");
+                Ok(())
+            }),
+            display_hold: Box::new(|on| info!(on, "display: not held in this run")),
+        }
+    }
+}
+
+/// Something another thread asks of the UI thread.
+enum Event {
+    /// A binding fired; with the moment the keyboard hook's callback saw its key, when it
+    /// came through the hook ([`HookEvent::Trigger`]).
+    Trigger(Trigger, Option<Instant>),
+    /// A key for an overlay open without the focus, from the keyboard hook.
+    OverlayKey(OverlayKey),
+    /// The screenshot key's modifiers started (`true`) or stopped being held alone, from
+    /// the keyboard hook ([`HookEvent::Prefix`]).
+    Prefix(bool),
+    /// Alt+PrtScn went to Windows, which copies the active window; the keyboard hook saw it
+    /// at the [`Instant`] ([`HookEvent::WindowCopy`]).
+    WindowCopy(Instant),
+    /// The clipboard changed (`WM_CLIPBOARDUPDATE`), heard only while a [`Event::WindowCopy`]
+    /// waits for its copy.
+    ClipboardChanged,
+    /// The session locked, the PC sleeps, the display changed...: an open overlay closes,
+    /// and the duplication sessions made ahead go.
+    CloseOverlay(CloseReason),
+    /// The session locked or was disconnected, the PC is going to sleep or the display
+    /// turned off (named for the log): a recording under way stops and keeps its file, a
+    /// countdown is discarded.
+    StopRecording(&'static str),
+    Args(Vec<String>),
+    /// A click or a menu choice of the tray icon.
+    Tray(TrayCommand),
+    /// A row picked in snip's tray menu, the menu already hidden.
+    TrayMenu(TrayCommand),
+    SettingsChanged,
+    SettingsRetry,
+    DelayOver(Option<Mode>),
+    Saved {
+        capture: u64,
+        outcome: SaveOutcome,
+    },
+    Preview {
+        capture: u64,
+        action: PreviewAction,
+    },
+    /// A recording's corner card ended with `action`.
+    ClipCard {
+        id: u64,
+        action: PreviewAction,
+    },
+    /// The clipboard's thread placed the picture of `capture` (or could not), at `at`.
+    Copied {
+        capture: u64,
+        result: Result<(), snip_output::ClipError>,
+        at: Instant,
+    },
+    /// A click on a Windows notification, with the arguments of the part clicked; from a
+    /// COM thread.
+    Notification(String),
+    /// Windows refused the notification of this notice; from the notifier's thread.
+    NotificationRefused(Notice),
+    /// Windows asked to end the session while editors have unsaved edits: each is asked.
+    AskUnsaved,
+    /// A text recognition the overlay started has finished ([`Mailbox::text_sink`]).
+    TextDone(snip_ocr::Done),
+    /// A closure to run on the App, from [`AppHandle`].
+    Call(Box<dyn FnOnce(&mut App) + Send>),
+    /// The recording helper exited, or answered a request ([`Recorder`]).
+    Video(VideoEvent),
+}
+
+/// Hands events to the UI thread from any thread.
+#[derive(Clone)]
+struct Mailbox {
+    tx: Sender<Event>,
+    /// Core's hidden window, as a number so it can cross threads.
+    hwnd: isize,
+}
+
+impl Mailbox {
+    fn send(&self, event: Event) {
+        let _ = self.deliver(event);
+    }
+
+    /// [`Mailbox::send`]; false when the App is gone and the event was dropped.
+    fn deliver(&self, event: Event) -> bool {
+        if self.tx.send(event).is_err() {
+            return false;
+        }
+        // SAFETY: posting to a window handle is safe even when the window is gone.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_SNIP_WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+        true
+    }
+
+    /// Where the overlay's recognition results go: from the recognition thread to the UI
+    /// thread as [`Event::TextDone`], as the worker's saves come back.
+    fn text_sink(&self) -> TextSink {
+        let mailbox = self.clone();
+        TextSink::new(move |done| mailbox.send(Event::TextDone(done)))
+    }
+}
+
+/// How long [`AppHandle::call`] waits for the UI thread to take a closure up: under the
+/// 5 s that `facet.exe` waits for an answer, so it hears that Core is busy.
+pub const CALL_WAIT: Duration = Duration::from_secs(4);
+/// The states of a closure [`AppHandle::call`] hands over.
+const CALL_WAITING: u8 = 0;
+const CALL_RUNNING: u8 = 1;
+const CALL_GIVEN_UP: u8 = 2;
+
+/// Runs closures on Core's UI thread, where the [`App`] lives, from any other thread (the
+/// pipe's connections). Cloneable; it does not keep the App alive.
+#[derive(Clone)]
+pub struct AppHandle {
+    mailbox: Mailbox,
+}
+
+impl AppHandle {
+    /// Runs `f` on the App at the UI thread's next turn and returns its result; `None` once
+    /// Core is shutting down (the App is gone, or goes before it runs `f`), or when the UI
+    /// thread has not got to `f` within [`CALL_WAIT`] (a modal dialog runs its own loop, for
+    /// example): `f` then never runs. Never call it on the UI thread itself.
+    pub fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut App) -> R + Send + 'static,
+    ) -> Option<R> {
+        self.call_within(f, CALL_WAIT)
+    }
+
+    /// [`AppHandle::call`], giving up after `wait`. Once `f` has started it is waited for,
+    /// so a request either runs and is answered or does not run at all.
+    pub fn call_within<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut App) -> R + Send + 'static,
+        wait: Duration,
+    ) -> Option<R> {
+        let state = Arc::new(AtomicU8::new(CALL_WAITING));
+        let job_state = Arc::clone(&state);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job = Box::new(move |app: &mut App| {
+            let start = job_state.compare_exchange(
+                CALL_WAITING,
+                CALL_RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if start.is_ok() {
+                let _ = tx.send(f(app));
+            }
+        });
+        if !self.mailbox.deliver(Event::Call(job)) {
+            return None;
+        }
+        // An App dropped with the job still queued drops the job, and `tx` with it.
+        match rx.recv_timeout(wait) {
+            Ok(r) => Some(r),
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => {
+                let gave_up = state.compare_exchange(
+                    CALL_WAITING,
+                    CALL_GIVEN_UP,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                match gave_up {
+                    Ok(_) => None,
+                    // It started meanwhile: its result is moments away.
+                    Err(_) => rx.recv().ok(),
+                }
+            }
+        }
+    }
+
+    /// Runs `f` on the App at the UI thread's next turn, without waiting for it; false once
+    /// the App is gone.
+    pub(crate) fn post(&self, f: impl FnOnce(&mut App) + Send + 'static) -> bool {
+        self.mailbox.deliver(Event::Call(Box::new(f)))
+    }
+}
+
+/// The keyboard hook's `on_event`: it runs inside the hook's callback, on the hook thread,
+/// so it only hands each event to the UI thread ([`Mailbox::send`]: a channel send and a
+/// `PostMessageW`, neither of which waits for the UI thread) and returns.
+fn hook_sink(mb: Mailbox) -> impl Fn(HookEvent) + Send + 'static {
+    move |e| match e {
+        HookEvent::Trigger(t, seen) => mb.send(Event::Trigger(t, Some(seen))),
+        HookEvent::Key(k) => mb.send(Event::OverlayKey(k)),
+        HookEvent::Prefix(held) => mb.send(Event::Prefix(held)),
+        HookEvent::WindowCopy(seen) => mb.send(Event::WindowCopy(seen)),
+    }
+}
+
+/// The Windows settings Core has changed, and where they are changed.
+struct System {
+    journal: Option<Journal>,
+    store: Box<dyn Store>,
+    apply: bool,
+    /// Tell the shell when link associations change: only with the real desktop.
+    notify_shell: bool,
+    /// The exit work has run.
+    exited: bool,
+}
+
+impl System {
+    fn pending(&self, s: &SystemSetting) -> bool {
+        self.journal
+            .as_ref()
+            .is_some_and(|j| j.pending().iter().any(|id| id == s.id))
+    }
+
+    /// Makes `s` hold `data`, recording the old value first.
+    fn set(&mut self, s: &SystemSetting, data: &str) {
+        if self.store.read(s.key, s.value).as_deref() == Some(data) && self.pending(s) {
+            return;
+        }
+        if !self.apply {
+            info!(
+                id = s.id,
+                "no system changes: would set {}\\{}", s.key, s.value
+            );
+            return;
+        }
+        let Some(journal) = self.journal.as_mut() else {
+            warn!(id = s.id, "no journal: the setting is left alone");
+            return;
+        };
+        match journal.change(self.store.as_mut(), s.id, s.key, s.value, Some(data)) {
+            Ok(()) => info!(id = s.id, "Windows setting changed"),
+            Err(e) => error!(id = s.id, "Windows setting not changed: {e}"),
+        }
+    }
+
+    /// Puts `s` back as it was before Core changed it.
+    fn restore(&mut self, s: &SystemSetting) {
+        if !self.pending(s) {
+            return;
+        }
+        if !self.apply {
+            info!(
+                id = s.id,
+                "no system changes: would restore {}\\{}", s.key, s.value
+            );
+            return;
+        }
+        let Some(journal) = self.journal.as_mut() else {
+            return;
+        };
+        match journal.restore(self.store.as_mut(), s.id) {
+            Ok(()) => info!(id = s.id, "Windows setting restored"),
+            Err(e) => error!(id = s.id, "Windows setting not restored: {e}"),
+        }
+    }
+
+    /// Makes snip's handler of `ms-screenclip:` links registered when `on` and
+    /// gone otherwise, through the journal. Where the switch stands afterwards, or `None`
+    /// when nothing was looked at: off with nothing recorded, no system changes, no journal.
+    fn screenclip(&mut self, on: bool) -> Option<AlwaysStatus> {
+        let pending = self.journal.as_ref().is_some_and(|j| {
+            let ids = j.pending();
+            screenclip::journal_ids().any(|id| ids.iter().any(|p| p == id))
+        });
+        if !on && !pending {
+            return None;
+        }
+        if !self.apply {
+            info!(
+                on,
+                "no system changes: would switch Facet's ms-screenclip handler"
+            );
+            return None;
+        }
+        let Some(journal) = self.journal.as_mut() else {
+            warn!("no journal: Facet's ms-screenclip handler is left alone");
+            return None;
+        };
+        let was = screenclip::is_registered(self.store.as_ref());
+        let status = if on {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    screenclip::enable(journal, self.store.as_mut(), &exe.display().to_string())
+                }
+                Err(e) => {
+                    AlwaysStatus::Failed(format!("the program\u{2019}s path is unknown: {e}"))
+                }
+            }
+        } else {
+            screenclip::disable(journal, self.store.as_mut())
+        };
+        if self.notify_shell && was != screenclip::is_registered(self.store.as_ref()) {
+            screenclip::associations_changed();
+        }
+        match &status {
+            AlwaysStatus::Failed(why) => error!(on, "ms-screenclip handler: {why}"),
+            s => info!(on, status = %s, "ms-screenclip handler"),
+        }
+        Some(status)
+    }
+
+    /// Makes snip's notification activator registered when `on` and gone
+    /// otherwise, through the journal: Windows starts snip with it for a click on a
+    /// notification while Core is not running. Nothing without system changes or a journal,
+    /// or when off with nothing recorded.
+    fn notification(&mut self, on: bool) {
+        let pending = self.journal.as_ref().is_some_and(|j| {
+            let ids = j.pending();
+            notification::journal_ids().any(|id| ids.iter().any(|p| p == id))
+        });
+        if !on && !pending {
+            return;
+        }
+        if !self.apply {
+            info!(
+                on,
+                "no system changes: would switch the notification's activator"
+            );
+            return;
+        }
+        let Some(journal) = self.journal.as_mut() else {
+            warn!("no journal: the notification's activator is left alone");
+            return;
+        };
+        let done = if on {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    notification::enable(journal, self.store.as_mut(), &exe.display().to_string())
+                }
+                Err(e) => Err(format!("the program's path is unknown: {e}")),
+            }
+        } else {
+            notification::disable(journal, self.store.as_mut())
+        };
+        match done {
+            Ok(()) => info!(on, "notification activator"),
+            Err(why) => error!(on, "notification activator: {why}"),
+        }
+    }
+
+    /// The work on exit and at the end of the session: the clipboard's delayed formats are
+    /// rendered. No Windows setting is restored (while Core is not running, PrtScn
+    /// stays as Core set it until the next start, and the startup entry is what starts Core
+    /// at the next sign-in). A setting goes back only when the user turns its switch off, or
+    /// at uninstall.
+    fn exit(&mut self) {
+        if std::mem::replace(&mut self.exited, true) {
+            return;
+        }
+        snip_output::flush_clipboard();
+    }
+}
+
+thread_local! {
+    /// The system changes of the App on this thread, for the hidden window's end of session.
+    static SYSTEM: RefCell<Option<Rc<RefCell<System>>>> = const { RefCell::new(None) };
+    /// The mailbox of the App on this thread, for the hidden window's session, power and
+    /// display notices.
+    static MAILBOX: RefCell<Option<Mailbox>> = const { RefCell::new(None) };
+    /// How many editors of the App on this thread have unsaved edits, as of its last turn,
+    /// for the hidden window's WM_QUERYENDSESSION.
+    static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
+    /// Whether the hidden window holds the end of the session back.
+    static END_BLOCK: Cell<EndBlock> = const { Cell::new(EndBlock { reason_set: false }) };
+}
+
+/// The keyboard hook's two routing switches, as Core uses them (see [`RoutingState`]).
+trait RouteKeys {
+    /// The overlay's keys routed to Core.
+    fn set(&self, on: bool);
+    /// Only Esc taken (a recording's countdown).
+    fn set_escape_only(&self, on: bool);
+}
+
+impl RouteKeys for KeyRouting {
+    fn set(&self, on: bool) {
+        KeyRouting::set(self, on);
+    }
+
+    fn set_escape_only(&self, on: bool) {
+        KeyRouting::set_escape_only(self, on);
+    }
+}
+
+/// Where Core last set the hook's routing switches. A new hook starts with both off
+/// ([`RoutingState::reset`]), and the Esc-only switch counts as set only once a hook took it,
+/// so a hook installed later (during a countdown too) is set again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RoutingState {
+    /// The overlay's keys.
+    keys: bool,
+    /// Esc only.
+    escape: bool,
+}
+
+impl RoutingState {
+    /// The hook went or was replaced: nothing is routed by the new one yet.
+    fn reset(&mut self) {
+        *self = RoutingState::default();
+    }
+
+    /// Sets `routing`'s switches to `keys` and `escape` where they changed. Returns true
+    /// when the overlay's keys are wanted but there is no hook to route them.
+    fn sync(&mut self, routing: Option<&dyn RouteKeys>, keys: bool, escape: bool) -> bool {
+        if escape != self.escape
+            && let Some(r) = routing
+        {
+            r.set_escape_only(escape);
+            self.escape = escape;
+        }
+        if keys == self.keys {
+            return false;
+        }
+        self.keys = keys;
+        match routing {
+            Some(r) => {
+                r.set(keys);
+                false
+            }
+            None => keys,
+        }
+    }
+}
+
+/// The key listeners.
+#[derive(Default)]
+struct Keys {
+    hook: Option<Arc<Mutex<KeyboardHook>>>,
+    /// The hook's switch for the overlay's keys, used without locking the hook.
+    routing: Option<KeyRouting>,
+    watchdog: Option<Watchdog>,
+    /// The bindings the hook is installed for; none when it is not (a hook that could not
+    /// be installed is tried again at the next change of keys).
+    hooked: Bindings,
+    /// The registered hotkeys, each on its own, so one can change without the others.
+    hotkeys: Vec<HotKey>,
+}
+
+impl Keys {
+    /// Drops the hook, its watchdog first: the watchdog holds the hook.
+    fn drop_hook(&mut self) {
+        self.watchdog = None;
+        self.routing = None;
+        self.hook = None;
+        self.hooked = Vec::new();
+    }
+
+    /// The shortcuts that could not be registered because another program holds them.
+    fn failed(&self) -> Vec<Shortcut> {
+        self.hotkeys
+            .iter()
+            .filter(|h| h.held.is_none())
+            .map(|h| h.shortcut)
+            .collect()
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        self.drop_hook();
+        self.hotkeys.clear();
+    }
+}
+
+/// One registered hotkey (`RegisterHotKey`): a user's extra key.
+struct HotKey {
+    shortcut: Shortcut,
+    trigger: Trigger,
+    /// The registration; `None` when another program holds the key.
+    held: Option<HotKeys>,
+}
+
+/// What [`App::apply`] did with new settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The shortcuts another program holds, so they could not be registered; the others
+    /// were. The settings window shows them (`Reply::Status`).
+    pub failed_shortcuts: Vec<Shortcut>,
+    /// A capture was under way: the settings wait for its end and are applied then.
+    pub deferred: bool,
+}
+
+/// Where a picture is saved.
+enum SaveTarget {
+    /// In `folder`, under `name` or the first free numbered form of it.
+    Auto { folder: PathBuf, name: String },
+    /// Exactly here, replacing a file (the Save as dialog asked first).
+    Exact(PathBuf),
+}
+
+struct SaveJob {
+    capture: u64,
+    bitmap: Arc<Bitmap>,
+    target: SaveTarget,
+    format: ImageFormat,
+}
+
+/// The worker thread that encodes and saves, one picture after the other.
+struct SaveWorker {
+    jobs: Option<Sender<SaveJob>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SaveWorker {
+    fn start(mailbox: Mailbox) -> Option<SaveWorker> {
+        let (tx, rx) = mpsc::channel::<SaveJob>();
+        let thread = std::thread::Builder::new()
+            .name("snip-save".into())
+            .spawn(move || {
+                for job in rx {
+                    let outcome = save(&job);
+                    mailbox.send(Event::Saved {
+                        capture: job.capture,
+                        outcome,
+                    });
+                }
+            })
+            .ok()?;
+        Some(SaveWorker {
+            jobs: Some(tx),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for SaveWorker {
+    fn drop(&mut self) {
+        // Saves already asked for are finished first.
+        self.jobs = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn save(job: &SaveJob) -> SaveOutcome {
+    let path = match &job.target {
+        SaveTarget::Auto { folder, name } => unique_path(folder, name, Path::exists),
+        SaveTarget::Exact(path) => path.clone(),
+    };
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return SaveOutcome::NeedsOtherFolder {
+            reason: format!("{} is not a file path", path.display()),
+            kind: SaveFailure::Other,
+        };
+    };
+    auto_save(&job.bitmap, folder, &name.to_string_lossy(), job.format)
+}
+
+/// The last capture, while its preview shows or its save runs.
+struct LastCapture {
+    id: u64,
+    bitmap: Arc<Bitmap>,
+    copy_failed: bool,
+    black: bool,
+    /// Another program's window over the area hides itself from captures: its
+    /// [`PreviewNote::HidesItself`].
+    hidden: Option<PreviewNote>,
+    /// Why the save failed, and what went wrong in words for the log.
+    save_failed: Option<(SaveFailure, String)>,
+    saved: Option<PathBuf>,
+    saving: bool,
+    preview_open: bool,
+    /// Auto-save was on for this capture (not one saved with "Save as"): the preview's
+    /// second line says so.
+    auto_save: bool,
+    /// The corner preview may show. False for an instant capture over a full-screen game,
+    /// which shows the toast only.
+    corner_card: bool,
+    /// Editor windows opened from the card while the auto-save still ran: they take the
+    /// file's name when it is saved.
+    editors_waiting: Vec<isize>,
+    /// When the picture reached the clipboard, for the notification's log; taken by the
+    /// first notification.
+    copied_at: Option<Instant>,
+}
+
+/// What becomes of a delivered capture's file (read with "clipboard first"). The overlay delivers a capture on release with Quick markup off, and on Copy or
+/// Save as with it on (Esc delivers nothing), so an auto-save is written at capture time
+/// or at copy time, of the picture as delivered: Quick markup's drawing painted in, the
+/// same picture that goes to the clipboard. Later edits in the editor reach a file only
+/// with its Save or Save as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FilePlan {
+    /// No file: auto-save is off (the default). The picture is on the clipboard only.
+    Nothing,
+    /// Save as on the Quick markup toolbar: the dialog asks where, and nothing else is
+    /// written.
+    AskWhere,
+    /// Auto-save, into this folder, named as Snipping Tool names files.
+    AutoInto(PathBuf),
+    /// Auto-save is on but has nowhere to go (no Screenshots folder is known): the card
+    /// says the folder is missing and offers "Save elsewhere".
+    Cannot(String),
+}
+
+/// The file rule for a capture delivered with Save as (`save_as`) or not, with the
+/// `auto_save` setting; `folder` (the screenshots folder) is asked for only when needed.
+fn file_plan(
+    save_as: bool,
+    auto_save: bool,
+    folder: impl FnOnce() -> Result<PathBuf, String>,
+) -> FilePlan {
+    if save_as {
+        FilePlan::AskWhere
+    } else if !auto_save {
+        FilePlan::Nothing
+    } else {
+        match folder() {
+            Ok(f) => FilePlan::AutoInto(f),
+            Err(reason) => FilePlan::Cannot(reason),
+        }
+    }
+}
+
+/// What an editor opened from the corner card starts with.
+struct EditorFrom {
+    /// The card's picture: the one copied and saved, shared, not copied again.
+    picture: Arc<Bitmap>,
+    /// The file it was saved to, if it was.
+    file: Option<PathBuf>,
+    /// A save is still under way: the editor opens untitled at once and takes the file's
+    /// name when the save ends.
+    file_coming: bool,
+}
+
+/// "Mark-up and share" (or a click on the card,) on the card of `last`. This is the
+/// only way a PrtScn capture or a game's instant capture reaches the editor.
+fn editor_from_card(last: &LastCapture) -> EditorFrom {
+    EditorFrom {
+        picture: Arc::clone(&last.bitmap),
+        file: last.saved.clone(),
+        file_coming: last.saving && last.saved.is_none(),
+    }
+}
+
+impl LastCapture {
+    fn new(
+        id: u64,
+        bitmap: Arc<Bitmap>,
+        black: bool,
+        auto_save: bool,
+        corner_card: bool,
+    ) -> LastCapture {
+        LastCapture {
+            id,
+            bitmap,
+            copy_failed: false,
+            black,
+            hidden: None,
+            save_failed: None,
+            saved: None,
+            saving: false,
+            preview_open: false,
+            auto_save,
+            corner_card,
+            editors_waiting: Vec::new(),
+            copied_at: None,
+        }
+    }
+
+    /// The preview's note. A failed save comes first, because only "Save elsewhere" can
+    /// still keep the picture; then a failed copy; then a window that hid itself from the
+    /// capture, which also tells why a picture came out black; then an all-black picture.
+    fn note(&self) -> PreviewNote {
+        if let Some((kind, reason)) = &self.save_failed {
+            PreviewNote::SaveFailed {
+                reason: reason.clone(),
+                kind: *kind,
+            }
+        } else if self.copy_failed {
+            PreviewNote::CopyFailed
+        } else if let Some(hidden) = &self.hidden {
+            hidden.clone()
+        } else if self.black {
+            PreviewNote::MaybeProtected
+        } else {
+            PreviewNote::None
+        }
+    }
+}
+
+/// Whether the drawing hides part of the picture (a blur, a redaction): then the picture
+/// never goes out without it.
+fn hides_part(doc: &Document) -> bool {
+    doc.objects().any(|(_, o)| {
+        matches!(
+            o,
+            snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_)
+        )
+    })
+}
+
+/// What a capture with a drawing delivers, once the drawing was painted in or not.
+#[derive(Debug)]
+enum DrawingOutcome {
+    /// This picture goes to the clipboard and the file.
+    Deliver(Bitmap),
+    /// Nothing goes out: the drawing hides part of `plain` and could not be painted in.
+    Withhold { plain: Bitmap, error: WinError },
+}
+
+/// The rule for a drawing `flattened` into the picture or not:
+/// a drawing that could not be painted in is left out, unless it hides part of the picture
+/// (`hides`, [`hides_part`]): then nothing is delivered, as the plain picture shows what
+/// the user covered.
+fn drawing_outcome(
+    hides: bool,
+    flattened: Result<Bitmap, WinError>,
+    plain: Bitmap,
+) -> DrawingOutcome {
+    match flattened {
+        Ok(flat) => DrawingOutcome::Deliver(flat),
+        Err(error) if hides => DrawingOutcome::Withhold { plain, error },
+        Err(_) => DrawingOutcome::Deliver(plain),
+    }
+}
+
+/// Quick markup's drawing `doc` painted into `region` of `frozen` on the graphics card,
+/// straight from the frozen monitors' textures, and read back once: the
+/// picture makes no trip to the processor and back before the drawing goes in. The pixels
+/// are those of the region read back and then flattened ([`flatten`]); the all-black flag
+/// is the flattened picture's.
+fn flatten_frozen(
+    r: &Renderer,
+    frozen: &Frozen,
+    doc: &Document,
+    region: &Region,
+) -> Result<Picture, WinError> {
+    let bounds = region_bounds(region);
+    let mut images = Vec::new();
+    for m in frozen.layout().monitors() {
+        if let (Some(_), Some(texture)) = (m.bounds.intersect(&bounds), frozen.texture(m.id)) {
+            let at = Point {
+                x: m.bounds.left,
+                y: m.bounds.top,
+            };
+            images.push((r.texture_image(texture)?, at));
+        }
+    }
+    let parts: Vec<_> = images.iter().map(|(image, at)| (image, *at)).collect();
+    let bitmap = flatten_parts(r, &parts, doc, region)?;
+    let all_black = snip_capture::is_all_black(&bitmap);
+    Ok(Picture { bitmap, all_black })
+}
+
+/// `plain` (whose top-left pixel is `origin` in the drawing's coordinates) with what the
+/// drawing hides covered in solid grey, on the processor: the corner card's picture of a
+/// capture that was withheld.
+fn masked(mut plain: Bitmap, doc: &Document, origin: Point) -> Bitmap {
+    const GREY: [u8; 4] = [0x80, 0x80, 0x80, 0xff];
+    let (w, h) = (plain.size.w as i64, plain.size.h as i64);
+    for (_, o) in doc.objects() {
+        if !matches!(
+            o,
+            snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_)
+        ) {
+            continue;
+        }
+        let r = snip_draw::bounds(o);
+        let span = |from: f32, to: f32, at: i32, most: i64| {
+            let a = ((f64::from(from) - f64::from(at)).floor() as i64).clamp(0, most);
+            let b = ((f64::from(to) - f64::from(at)).ceil() as i64).clamp(0, most);
+            (a as usize, b as usize)
+        };
+        let (x0, x1) = span(r.left, r.right, origin.x, w);
+        let (y0, y1) = span(r.top, r.bottom, origin.y, h);
+        let row = w as usize * 4;
+        for y in y0..y1 {
+            if let Some(line) = plain.bgra.get_mut(y * row + x0 * 4..y * row + x1 * 4) {
+                for px in line.as_chunks_mut::<4>().0 {
+                    *px = GREY;
+                }
+            }
+        }
+    }
+    plain
+}
+
+/// WM_QUERYENDSESSION's flag for an end Windows forces (`ENDSESSION_CRITICAL`): nothing can
+/// stop it.
+const ENDSESSION_CRITICAL: isize = 0x4000_0000;
+
+/// Core's answer when Windows asks whether the session may end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndAnswer {
+    /// It may end.
+    Allow,
+    /// Not now: editors have unsaved edits. Each is asked; `set_reason` when the block's
+    /// reason (`ShutdownBlockReasonCreate`) is not set yet.
+    Block { set_reason: bool },
+}
+
+/// Whether Core holds the end of the session back for unsaved editor edits and so has the block's reason set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EndBlock {
+    reason_set: bool,
+}
+
+impl EndBlock {
+    /// WM_QUERYENDSESSION with `unsaved` editors modified and its `lparam`: a forced end
+    /// (critical) cannot be held back.
+    fn query(&mut self, unsaved: usize, lparam: isize) -> EndAnswer {
+        if unsaved == 0 || lparam & ENDSESSION_CRITICAL != 0 {
+            return EndAnswer::Allow;
+        }
+        let set_reason = !self.reason_set;
+        self.reason_set = true;
+        EndAnswer::Block { set_reason }
+    }
+
+    /// The editors were served and `unsaved` of them are modified: whether the reason is to
+    /// be taken back now (`ShutdownBlockReasonDestroy`).
+    fn settle(&mut self, unsaved: usize) -> bool {
+        let destroy = self.reason_set && unsaved == 0;
+        if destroy {
+            self.reason_set = false;
+        }
+        destroy
+    }
+}
+
+/// A round of unsaved-changes questions ([`App::advance_unsaved`]).
+struct UnsavedRound {
+    /// Core quits at its end (`snip quit`, Quit in the tray menu); else the session ends.
+    quit: bool,
+    /// The editors asked so far (their windows).
+    asked: Vec<isize>,
+}
+
+/// Whether Core quits (`snip quit`) once each modified editor was asked and `unsaved` of
+/// them are still modified (the user cancelled one).
+fn may_quit(unsaved: usize) -> bool {
+    unsaved == 0
+}
+
+/// The bounds of `region`, physical pixels on the virtual desktop.
+fn region_bounds(region: &Region) -> Rect {
+    match region {
+        Region::Rect(r) => *r,
+        Region::Path(p) => p.bounds(),
+    }
+}
+
+/// How a capture starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// The overlay opens, in this mode or else the remembered one. Over a full-screen game
+    /// the game's monitor is captured at once instead ([`instant_capture_region`]).
+    Overlay(Option<Mode>),
+    /// The whole virtual screen at once, with no overlay, as Windows' own PrtScn: plain
+    /// PrtScn with `print_screen_full_screen` on ([`Trigger::FullScreenNow`]).
+    FullScreenNow,
+    /// The Text extractor's overlay: a rectangle whose text is recognised,
+    /// [`Trigger::TextExtractor`]. Never an instant capture: the picture is not delivered.
+    TextExtractor,
+    /// The overlay opens on its Record side, in this mode or else the
+    /// remembered one; never an instant capture.
+    Record(Option<Mode>),
+}
+
+/// How an overlay key's capture goes, from what the full-screen check read before the
+/// freeze.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayStart {
+    /// A full-screen game holds the pointer (hidden): the monitor with these bounds is
+    /// captured at once, with no overlay.
+    Instant(Rect),
+    /// The overlay opens, taking the focus or not.
+    Overlay(Activation),
+}
+
+/// What an overlay key does with `check` read: an instant capture of the game's monitor
+/// when a full-screen program hides the pointer; the overlay without the focus over any
+/// other full-screen program (a game showing its menu pointer, a browser in F11), so it is
+/// not minimised; the usual focused overlay otherwise.
+fn overlay_start(check: &FullScreenCheck) -> OverlayStart {
+    match check.game_monitor() {
+        Some(monitor) => OverlayStart::Instant(monitor),
+        None if check.is_full_screen_app() => OverlayStart::Overlay(Activation::Unfocused),
+        None => OverlayStart::Overlay(Activation::Focused),
+    }
+}
+
+/// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
+/// opens. Plain PrtScn takes the whole virtual screen of `layout` (the frozen layout; gaps
+/// between monitors come out transparent); the overlay keys take the game's monitor when
+/// `game` (from `snip_win::FullScreenCheck::game_monitor`) says a full-screen game is in
+/// front.
+fn instant_region(start: Start, game: Option<Rect>, layout: &Layout) -> Option<Rect> {
+    match start {
+        Start::FullScreenNow => Some(layout.virtual_bounds()),
+        Start::Overlay(_) => instant_capture_region(game, layout),
+        Start::TextExtractor | Start::Record(_) => None,
+    }
+}
+
+/// The region of an instant capture: the whole monitor a full-screen game is on, `game`
+/// being that monitor's bounds as Windows reports them (`snip_win::full_screen_game_monitor`),
+/// matched to `layout`, the frozen layout. The monitor with the same bounds, or else the one
+/// nearest the middle of `game`. `None` when no game is in front: the overlay opens.
+fn instant_capture_region(game: Option<Rect>, layout: &Layout) -> Option<Rect> {
+    let game = game?;
+    if let Some(m) = layout.monitors().iter().find(|m| m.bounds == game) {
+        return Some(m.bounds);
+    }
+    let middle = Point {
+        x: game.left + (game.right - game.left) / 2,
+        y: game.top + (game.bottom - game.top) / 2,
+    };
+    Some(layout.nearest(middle).bounds)
+}
+
+/// A window that waits to show after a capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Show {
+    Toast,
+    Card,
+}
+
+/// Where the last confirmed capture is on its way to the clipboard. The UI thread never
+/// waits for it: later turns of the loop look whether the graphics card has copied the
+/// picture back ([`App::poll_reading`]), and the clipboard's thread answers through the
+/// mailbox ([`Event::Copied`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Stage {
+    /// No capture under way.
+    #[default]
+    Idle,
+    /// The picture of this capture is being read back from the graphics card.
+    Reading(u64),
+    /// The clipboard's thread has it and has not answered.
+    Copying(u64),
+    /// The clipboard answered: `true` when the picture is on it.
+    Answered(u64, bool),
+}
+
+impl Stage {
+    /// The picture of capture `id` is read back and handed to the clipboard.
+    fn read(self, id: u64) -> Stage {
+        match self {
+            Stage::Reading(r) if r == id => Stage::Copying(id),
+            other => other,
+        }
+    }
+
+    /// The clipboard's answer for capture `id`; `None` when this is not the copy waited for
+    /// (an earlier capture's, answering after a new capture was confirmed).
+    fn answer(self, id: u64, copied: bool) -> Option<Stage> {
+        match self {
+            Stage::Copying(c) if c == id => Some(Stage::Answered(id, copied)),
+            _ => None,
+        }
+    }
+
+    /// The toast and the card wait: whether they show, and what the card says, depend on
+    /// the copy's answer.
+    fn holds_windows(self) -> bool {
+        matches!(self, Stage::Reading(_) | Stage::Copying(_))
+    }
+}
+
+/// What shows on this turn of the loop: nothing while the copy has not answered (`held`,
+/// [`Stage::holds_windows`]), nor while the overlay needs the UI thread (`overlay_busy`):
+/// open (a new capture's, or with Quick markup's strip, where they would sit over it), or
+/// closing with its exit's frame not yet presented on every monitor. Its exit fade does not
+/// hold them: the compositor runs it with no frames of ours, and they show over it the
+/// moment the clipboard has the picture. Else the toast first, then the corner card on a
+/// later turn, so each turn does little.
+fn next_show(toast: bool, card: bool, held: bool, overlay_busy: bool) -> Option<Show> {
+    if overlay_busy || held {
+        None
+    } else if toast {
+        Some(Show::Toast)
+    } else if card {
+        Some(Show::Card)
+    } else {
+        None
+    }
+}
+
+/// A name for this run of Core, different from every earlier run's: the process id and the
+/// start time. Hex digits and a dash, so it never holds the click arguments' `:`.
+fn session_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{:x}-{:x}",
+        std::process::id(),
+        nanos & u128::from(u64::MAX)
+    )
+}
+
+/// The milliseconds since `t`.
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Where the time went after a capture was confirmed, logged once its toast and card have
+/// shown (`capture: after confirm`). `*_at_ms` count from the confirmation. `read_ms` runs
+/// to the picture being back from the graphics card, `copy_ms` from there to the clipboard's
+/// thread having placed it; either is missing if that never happened. `over_fade`: the
+/// toast or the card showed while the overlay's exit fade still ran.
+struct Delivery {
+    capture: u64,
+    confirmed: Instant,
+    read_ms: Option<f64>,
+    copy_ms: Option<f64>,
+    /// When the toast started to show, and how long showing it took.
+    toast: Option<(f64, f64)>,
+    card: Option<(f64, f64)>,
+    over_fade: bool,
+}
+
+impl Delivery {
+    fn log(&self) {
+        info!(
+            read_ms = self.read_ms,
+            copy_ms = self.copy_ms,
+            toast_at_ms = self.toast.map(|t| t.0),
+            toast_ms = self.toast.map(|t| t.1),
+            card_at_ms = self.card.map(|c| c.0),
+            card_ms = self.card.map(|c| c.1),
+            over_fade = self.over_fade,
+            "capture: after confirm"
+        );
+    }
+}
+
+/// What the last capture still shows once the copy has answered ([`next_show`]).
+#[derive(Default)]
+struct Waiting {
+    /// The toast, for a capture with these bounds, and what it says. Set when the picture
+    /// is read back, dropped if the copy's answer says no toast ([`toast_wanted`]).
+    toast: Option<(Rect, ToastSays)>,
+    /// The corner card, as [`App::show_card`] decides.
+    card: bool,
+    timing: Option<Delivery>,
+}
+
+/// Whether the "copied" toast shows: only when the picture is on the clipboard, and
+/// `copied_toast` is on.
+fn toast_wanted(copy_failed: bool, screenshots: &Screenshots) -> bool {
+    !copy_failed && screenshots.copied_toast
+}
+
+/// Whether the sound plays, as soon as the clipboard's thread answers: only when the picture
+/// is on the clipboard, and `sound` is on.
+fn sound_wanted(copy_failed: bool, screenshots: &Screenshots) -> bool {
+    !copy_failed && screenshots.sound
+}
+
+/// A confirmed capture whose picture is still on its way back from the graphics card.
+struct Reading {
+    id: u64,
+    coming: Coming,
+    /// The selection's bounds, where the toast shows.
+    bounds: Rect,
+    /// Quick markup's drawing (virtual-desktop pixels) and the region it is cut to: painted
+    /// into the picture once it is back.
+    drawing: Option<(Document, Region)>,
+    save_as: bool,
+    corner_card: bool,
+    started: Instant,
+}
+
+/// How the picture of a [`Reading`] comes.
+enum Coming {
+    /// Copied back from the graphics card, taken once it is there.
+    Read(Readback),
+    /// Already back with the drawing painted in ([`flatten_frozen`]).
+    Flattened(Picture),
+}
+
+/// The wait between two looks at a readback when nothing animates to turn the loop. The
+/// standard library's sleep uses a high-resolution timer, so this is not rounded up to the
+/// 15.6 ms system tick.
+const READ_POLL: Duration = Duration::from_millis(1);
+/// Past this, a readback is waited for: the graphics card is stuck or gone, and Map then
+/// returns at once or reports the lost device.
+const READ_LIMIT: Duration = Duration::from_secs(1);
+
+/// The note for another program's window over `area` that hides itself from captures (a
+/// game in front, for one), if there is one: the capture is made and copied anyway, and
+/// its notice says so ([`PreviewNote::HidesItself`]). Never worked around.
+fn hidden_from_capture(area: Rect) -> Option<PreviewNote> {
+    let started = Instant::now();
+    let found = snip_win::hidden_window_over(area)?;
+    let black = found.hides == snip_win::Hides::Black;
+    warn!(
+        window = found.name.as_str(),
+        pid = found.pid,
+        black,
+        ms = ms_since(started),
+        "capture: a window over the area hides itself from captures"
+    );
+    Some(PreviewNote::hides_itself(&found.name, black))
+}
+
+/// What the toast says once Windows' Alt+PrtScn has copied the active window: that it was
+/// copied; or, when that window hides itself from screenshots (`hidden`), so that what was
+/// copied is what is behind it or black, that, as a problem.
+fn window_copy_says(hidden: Option<&snip_win::HiddenWindow>) -> ToastSays {
+    let Some(h) = hidden else {
+        return ToastSays::WindowCopied;
+    };
+    let line = snip_render::hides_itself_line(&h.name, h.hides == snip_win::Hides::Black);
+    ToastSays::Say(
+        snip_render::ToastKind::Problem,
+        snip_render::kept_line(line).unwrap_or(snip_render::HIDES_ITSELF_TEXT),
+    )
+}
+
+/// Whether the corner preview (or the Windows notification) shows with this note:
+/// `preview` decides for a capture or a recording that went well, `preview_errors` for one
+/// with a problem to report. What is hidden is still logged where it happens.
+fn preview_wanted(note: &PreviewNote, screenshots: &Screenshots) -> bool {
+    match note {
+        PreviewNote::None | PreviewNote::ClipSaved { warning: None } => screenshots.preview,
+        PreviewNote::CopyFailed
+        | PreviewNote::SaveFailed { .. }
+        | PreviewNote::MaybeProtected
+        | PreviewNote::HidesItself { .. }
+        | PreviewNote::ClipSaved { warning: Some(_) }
+        | PreviewNote::ClipMessage { .. } => screenshots.preview_errors,
+    }
+}
+
+/// Core. Lives on the thread that made it, which runs its messages with [`App::run`] (or,
+/// in tests, [`App::run_pending`]).
+pub struct App {
+    settings_path: PathBuf,
+    settings: Settings,
+    /// The mode and Quick markup state the overlay last closed with.
+    remembered: Option<(Mode, bool)>,
+    /// The tool last chosen, shared by the overlay and every editor.
+    tools: ToolMemory,
+    /// The tool [`TOOL_TIMER`] is set to write; `None` while no write waits.
+    tool_due: Option<ToolName>,
+    paused: bool,
+    use_keys: bool,
+    /// First run is done: until it is, Core takes no key and changes no
+    /// Windows setting. Decided at start from the file as it was; then it only turns on,
+    /// when the first-run page's "Done" writes `first_run_done = true`.
+    first_run_done: bool,
+    /// Starts the windows helper's windows.
+    ui: UiLauncher,
+    freeze: FreezeFn,
+    tray_factory: TrayFactory,
+    /// The tray icon, while `general.tray_icon` is on and it could be made.
+    tray: Option<Box<dyn TrayIcon>>,
+    /// The tray icon's menu, while it is open or closing.
+    tray_menu: Option<TrayMenuWindow>,
+    /// Its window, hidden while it waits for the next opening.
+    tray_menu_slot: HostSlot,
+    system: Rc<RefCell<System>>,
+    events: Receiver<Event>,
+    mailbox: Mailbox,
+    hwnd: HWND,
+    /// The hidden window's registration for the session display's state (on, off, dimmed),
+    /// unregistered before the window goes.
+    display_notify: Option<HPOWERNOTIFY>,
+    /// The lines of the toasts asked for, also when none could show (tests).
+    #[cfg(test)]
+    toasts_said: Vec<&'static str>,
+    keys: Keys,
+    /// What the last [`App::apply`] did, with the failed keys kept up to date as keys are
+    /// installed and dropped (pause).
+    applied: Applied,
+    /// Settings read while a capture was under way, applied when it ends.
+    deferred: Option<Settings>,
+    /// How many times a key was registered with Windows: each hotkey, and the keyboard hook
+    /// once for all of its keys.
+    key_registrations: u64,
+    watcher: Option<SettingsWatcher>,
+    overlay: Option<Overlay>,
+    preview: Option<Preview>,
+    /// The "copied" toast, until it has closed itself.
+    toast: Option<Toast>,
+    /// The toast's and the card's windows, hidden while they wait for their next use.
+    toast_slot: HostSlot,
+    card_slot: HostSlot,
+    /// The toast and the card of the last capture, until they show.
+    waiting: Waiting,
+    /// After Alt+PrtScn: waiting for Windows' copy to reach the clipboard.
+    window_copy: WindowCopyWatch,
+    /// The active window Alt+PrtScn copies hides itself from screenshots: its toast says so
+    /// ([`window_copy_says`]).
+    window_copy_hidden: Option<snip_win::HiddenWindow>,
+    /// Where the last confirmed capture is on its way to the clipboard.
+    stage: Stage,
+    /// Its picture, while the graphics card copies it back.
+    reading: Option<Reading>,
+    saver: Option<SaveWorker>,
+    last: Option<LastCapture>,
+    next_capture: u64,
+    /// The next number of a recording's notice: a sequence of its own, so a clip never
+    /// makes the last capture's notice older than the latest ([`CLIP_IDS`]).
+    next_clip: u64,
+    captures_started: u64,
+    delay_pending: bool,
+    settings_retries: u8,
+    trigger_at: Option<Instant>,
+    /// For a trigger from the keyboard hook: the milliseconds from the hook's callback to
+    /// the UI thread taking it up (the hop between the two threads), logged with the
+    /// capture.
+    hook_ms: Option<f64>,
+    /// When the keyboard hook last saw a key that starts something: an `ms-screenclip:`
+    /// link soon after is the same press ([`link_is_echo`]).
+    last_hook_trigger: Option<Instant>,
+    /// The keyboard hook's routing switches as Core last set them: the overlay's keys (an
+    /// overlay open without the focus), and Esc only (a recording's countdown).
+    routing: RoutingState,
+    /// Desktop Duplication sessions made while the screenshot key's modifiers are held.
+    warm: Warm<WarmDuplication>,
+    /// The open editor windows, each on its own picture ("Mark-up and share").
+    editors: Vec<Editor>,
+    /// Core asking the editors with unsaved edits, one after the other, before it quits or
+    /// the session ends ([`App::advance_unsaved`]).
+    unsaved_round: Option<UnsavedRound>,
+    /// The renderer the overlay and the editors share (none without windows).
+    renderer: Option<Rc<Renderer>>,
+    /// Its [`Renderer::generation`] the windows last followed ([`App::follow_device`]).
+    device_generation: u64,
+    /// Shows the Windows notification after a capture; none in this run: the card only.
+    notifier: Option<Box<dyn Notifier>>,
+    /// The captures a click on their notification can still open.
+    kept: KeptCaptures,
+    /// This run's name in the notifications' click arguments ([`crate::notify::launch_args`]).
+    session: String,
+    /// The data folder: the recordings' thumbnails go in its `notifications` folder.
+    data_dir: PathBuf,
+    /// The screen recording: the helper, and where the recording is.
+    recorder: Recorder,
+    /// The clips a click on their notification can still open, newest last.
+    clips: std::collections::VecDeque<(u64, PathBuf)>,
+    /// The recording's corner card showing (or asked for, in a run without windows): its
+    /// clip number and what it says.
+    clip_card: Option<(u64, PreviewNote)>,
+    /// How a recording's folder and Copy buttons reach Explorer and the clipboard.
+    reveal: RevealFn,
+    copy_file: CopyFileFn,
+    display_hold: DisplayHoldFn,
+    /// The display is held on ([`App::sync_display_hold`]).
+    display_held: bool,
+    quit: bool,
+}
+
+impl App {
+    /// Starts Core with the given parts ([`Options::core`] in the product): settings from
+    /// `settings_path`, the journal in `data_dir`. A settings file that is missing or cannot
+    /// be read gives the defaults; Core never stops for it.
+    ///
+    /// First run is decided here, once, from the file as it is before anything
+    /// writes it ([`snip_settings::first_run`]). Until it is done Core takes no key, changes
+    /// no Windows setting and starts the first-run page (`facet-ui.exe first-run`); captures
+    /// asked for by command line still work.
+    pub fn start_with(
+        settings_path: PathBuf,
+        data_dir: PathBuf,
+        options: Options,
+    ) -> Result<App, WinError> {
+        let Options {
+            keys,
+            windows,
+            mut store,
+            system_changes,
+            freeze,
+            tray: tray_factory,
+            ran_before,
+            first_run_page,
+            ui,
+            notifier,
+            video,
+            core_pipe,
+            reveal,
+            copy_file,
+            display_hold,
+        } = options;
+        let _ = std::fs::create_dir_all(&data_dir);
+        crate::record_flow::sweep_temporary_at_start(&data_dir);
+        let settings_dir = settings_path.parent().map(Path::to_path_buf);
+        if let Some(dir) = &settings_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if windows {
+            snip_win::set_dpi_awareness()?;
+        }
+        let hwnd = create_core_window()?;
+        let (tx, events) = mpsc::channel();
+        let mailbox = Mailbox {
+            tx,
+            hwnd: hwnd.0 as isize,
+        };
+
+        let session = session_name();
+        let video_mailbox = mailbox.clone();
+        let notifier = {
+            let (mb, refused) = (mailbox.clone(), mailbox.clone());
+            notifier(
+                &data_dir,
+                &session,
+                Arc::new(move |args: String| mb.send(Event::Notification(args))),
+                Box::new(move |n| refused.send(Event::NotificationRefused(n))),
+            )
+        };
+
+        let (settings, first_run_done) = settings_at_start(&settings_path, ran_before);
+        let journal_path = data_dir.join("journal.toml");
+        // The recording helper is told the folders this run uses (the old snip ones while
+        // they cannot move): it never looks for them itself.
+        let helper_folders = crate::video_helper::folder_args(&data_dir, &settings_path);
+        let mut journal = match Journal::open(&journal_path) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                error!("journal: cannot open: {e}; Windows settings are left alone");
+                None
+            }
+        };
+        if !system_changes {
+            info!("{NO_SYSTEM_CHANGES_VAR}=1: no Windows setting is changed");
+        }
+        // Step 3 of the start-up order (main.rs): the entries the copy named snip recorded
+        // under its names are put back to their originals and dropped, BEFORE
+        // `apply_system` below writes anything; it then writes Facet's names, recording the
+        // values there now, which are Windows' originals.
+        if let Some(journal) = journal.as_mut().filter(|_| system_changes) {
+            take_over_snips_journal(journal, store.as_mut(), windows);
+        }
+        let system = Rc::new(RefCell::new(System {
+            journal,
+            store,
+            apply: system_changes,
+            notify_shell: windows,
+            exited: false,
+        }));
+
+        // One renderer, one graphics device, for the overlay and every editor window (a second device cost ~25 MB and ~30 ms of the start).
+        let (overlay, renderer) = if windows {
+            let made = snip_win::monitors().and_then(|layout| {
+                let renderer = Rc::new(Renderer::new(snip_render::Backend::Hardware)?);
+                let overlay = Overlay::prepare_on(&layout, Rc::clone(&renderer))?;
+                Ok((overlay, renderer))
+            });
+            match made {
+                Ok((o, r)) => (Some(o), Some(r)),
+                Err(e) => {
+                    // SAFETY: our own window, made above on this thread.
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return Err(e);
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let watcher = settings_dir.as_deref().and_then(|dir| {
+            let mb = mailbox.clone();
+            let w = SettingsWatcher::start(dir, move || mb.send(Event::SettingsChanged));
+            if w.is_none() {
+                warn!("settings: the folder cannot be watched; changes need a restart");
+            }
+            w
+        });
+
+        let mut app = App {
+            tools: ToolMemory::new(
+                settings.screenshots.start_tool,
+                settings.screenshots.last_tool,
+            ),
+            tool_due: None,
+            settings_path,
+            settings,
+            remembered: None,
+            paused: false,
+            use_keys: keys,
+            first_run_done,
+            ui,
+            freeze,
+            tray_factory,
+            tray: None,
+            tray_menu: None,
+            tray_menu_slot: HostSlot::default(),
+            system,
+            events,
+            mailbox,
+            hwnd,
+            display_notify: None,
+            #[cfg(test)]
+            toasts_said: Vec::new(),
+            keys: Keys::default(),
+            applied: Applied::default(),
+            deferred: None,
+            key_registrations: 0,
+            watcher,
+            overlay,
+            preview: None,
+            toast: None,
+            toast_slot: HostSlot::default(),
+            card_slot: HostSlot::default(),
+            waiting: Waiting::default(),
+            window_copy: WindowCopyWatch::default(),
+            window_copy_hidden: None,
+            stage: Stage::Idle,
+            reading: None,
+            saver: None,
+            last: None,
+            next_capture: 1,
+            next_clip: CLIP_IDS,
+            captures_started: 0,
+            delay_pending: false,
+            settings_retries: 0,
+            trigger_at: None,
+            hook_ms: None,
+            last_hook_trigger: None,
+            routing: RoutingState::default(),
+            warm: Warm::default(),
+            editors: Vec::new(),
+            unsaved_round: None,
+            device_generation: renderer.as_ref().map_or(0, |r| r.generation()),
+            renderer,
+            notifier,
+            kept: KeptCaptures::default(),
+            session,
+            recorder: {
+                let mb = video_mailbox;
+                Recorder::new(
+                    video,
+                    core_pipe,
+                    helper_folders,
+                    Arc::new(move |e| mb.send(Event::Video(e))),
+                )
+            },
+            data_dir,
+            clips: std::collections::VecDeque::new(),
+            clip_card: None,
+            reveal,
+            copy_file,
+            display_hold,
+            display_held: false,
+            quit: false,
+        };
+        app.install_keys();
+        app.apply_system();
+        app.sync_tray();
+        app.reread_after_watch_start();
+        app.prepare_transients();
+        if app.overlay.is_some() {
+            app.warm_overlay("start");
+        }
+        SYSTEM.set(Some(Rc::clone(&app.system)));
+        MAILBOX.set(Some(app.mailbox.clone()));
+        // Lock, unlock and disconnect notices for the hidden window (WM_WTSSESSION_CHANGE);
+        // power and display broadcasts reach it anyway.
+        // SAFETY: our own window, on this thread; unregistered before it is destroyed.
+        let registered =
+            unsafe { WTSRegisterSessionNotification(app.hwnd, NOTIFY_FOR_THIS_SESSION) };
+        if let Err(e) = registered {
+            warn!("session notices: cannot register ({e}); the overlay's own check remains");
+        }
+        // The display turning off (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) stops a
+        // recording. Windows also sends the state at once; on, it changes nothing.
+        // SAFETY: our own window, on this thread; the GUID is a static the call only reads.
+        // Unregistered before the window is destroyed.
+        match unsafe {
+            RegisterPowerSettingNotification(
+                HANDLE(app.hwnd.0),
+                &GUID_SESSION_DISPLAY_STATUS,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        } {
+            Ok(h) => app.display_notify = Some(h),
+            Err(e) => warn!("display notices: cannot register ({e})"),
+        }
+        // SAFETY: our own window, on this thread; the title is a static string.
+        let _ = unsafe { SetWindowTextW(app.hwnd, READY_TITLE) };
+        if !app.first_run_done && first_run_page {
+            app.open_ui(UiWindow::FirstRun);
+        }
+        info!(
+            keys = app.use_keys,
+            windows = app.overlay.is_some(),
+            first_run_done = app.first_run_done,
+            "Core started"
+        );
+        Ok(app)
+    }
+
+    /// Starts a capture for `t`. Ignored while the overlay is open, while a delayed capture
+    /// waits, and while Core is paused. `Trigger::Record` is ignored with recording off
+    /// ([`Settings::recording_offered`]), unless it stops the recording under way.
+    pub fn on_trigger(&mut self, t: Trigger) {
+        self.on_trigger_from(t, None);
+    }
+
+    /// [`App::on_trigger`], for a trigger the keyboard hook's callback saw at `hooked`.
+    fn on_trigger_from(&mut self, t: Trigger, hooked: Option<Instant>) {
+        let now = Instant::now();
+        self.trigger_at = Some(now);
+        self.hook_ms = hooked.map(|h| snip_capture::ms(now.saturating_duration_since(h)));
+        if hooked.is_some() {
+            self.last_hook_trigger = hooked;
+        }
+        match t {
+            // During a recording the key stops it (the helper turns a stop during the
+            // countdown into a discard).
+            Trigger::Record if self.recorder.active() => {
+                self.drop_warm(DropReason::Unused);
+                info!("record key: stop");
+                self.recorder.send(snip_ipc::VideoRequest::Stop);
+            }
+            Trigger::Record if self.paused || !self.settings.recording_offered() => {
+                self.drop_warm(DropReason::Unused);
+            }
+            Trigger::Record => self.capture(Start::Record(None)),
+            Trigger::Screenshot | Trigger::FullScreenNow | Trigger::TextExtractor
+                if self.paused =>
+            {
+                self.drop_warm(DropReason::Unused);
+            }
+            // Not bound then; a hook installed before the settings changed may still fire.
+            Trigger::TextExtractor if !self.settings.text.enabled => {
+                self.drop_warm(DropReason::Unused);
+            }
+            Trigger::Screenshot => self.capture(Start::Overlay(None)),
+            Trigger::FullScreenNow => self.capture(Start::FullScreenNow),
+            Trigger::TextExtractor => self.capture(Start::TextExtractor),
+        }
+    }
+
+    // ---------- Duplication sessions made ahead ----------
+
+    /// The screenshot key's modifiers are held alone (`held`), or no longer. Held, the
+    /// Desktop Duplication sessions for every monitor are made now, on this thread, which
+    /// owns the device; no frame is taken, so the freeze at S still gets the screen as it is
+    /// then. Not while a capture is under way or Core is paused, not on the lock screen,
+    /// and not with `SNIP_WARM_DUPLICATION=0`.
+    fn on_prefix(&mut self, held: bool) {
+        if !held {
+            self.drop_warm(DropReason::Released);
+            return;
+        }
+        let allowed = warm::enabled()
+            && !self.paused
+            && !self.busy()
+            && self.overlay.is_some()
+            && snip_win::desktop_is_interactive();
+        let overlay = &mut self.overlay;
+        let made = self.warm.on_held(allowed, Instant::now(), || {
+            let layout = snip_win::monitors().ok()?;
+            let device = overlay.as_mut()?.device().ok()?;
+            let warm = WarmDuplication::make(&device, &layout);
+            info!(
+                sessions = warm.len(),
+                monitors = layout.monitors().len(),
+                made_ms = snip_capture::ms(warm.took()),
+                "warm-up: duplication sessions made ahead"
+            );
+            (!warm.is_empty()).then_some(warm)
+        });
+        if made {
+            // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
+            // it. Setting it again restarts it. If it fails, the release, the next trigger
+            // or a display or session change still drops the sessions.
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    WARM_TIMER,
+                    warm::LIFE.as_millis() as u32,
+                    None,
+                )
+            };
+        }
+    }
+
+    // ---------- The first overlay, warmed ahead ----------
+
+    /// Does ahead what the first capture after Core starts, or after a display change,
+    /// would otherwise do cold, off any capture's path: the queries
+    /// the capture and its show make, one set of Desktop Duplication sessions made and
+    /// dropped (no frame taken; not with `SNIP_WARM_DUPLICATION=0`), and the overlay's
+    /// windows shown once unseen ([`Overlay::warm_up`]; `SNIP_WARM_OVERLAY`). One log line
+    /// says what it cost.
+    fn warm_overlay(&mut self, why: &'static str) {
+        if self.busy() || !snip_win::desktop_is_interactive() {
+            info!(
+                why,
+                "warm-up: skipped; a capture is under way or the desktop is not the user's"
+            );
+            return;
+        }
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        let started = Instant::now();
+        let _ = snip_win::full_screen_game_monitor();
+        let check_ms = ms_since(started);
+        let duplication = Instant::now();
+        let sessions = match (warm::enabled(), snip_win::monitors(), overlay.device()) {
+            (true, Ok(layout), Ok(device)) => WarmDuplication::make(&device, &layout).len(),
+            _ => 0,
+        };
+        let duplication_ms = ms_since(duplication);
+        let done = overlay.warm_up(WarmShow::from_env());
+        info!(
+            why,
+            queries_ms = check_ms + done.queries_ms,
+            duplication_ms,
+            sessions,
+            windows_ms = done.windows_ms,
+            windows_shown = done.shown,
+            how = ?done.how,
+            skipped = done.skipped,
+            foreground_kept = done.foreground_kept,
+            total_ms = ms_since(started),
+            "warm-up: overlay"
+        );
+    }
+
+    /// The display changed: [`LAYOUT_TIMER`] is set (again), so the overlay is made for
+    /// the new monitors and warmed once the changes stop.
+    fn schedule_layout_warm(&self) {
+        if self.overlay.is_none() {
+            return;
+        }
+        // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
+        // Setting it again restarts it. If it fails, the next capture makes the windows
+        // itself, cold, as before.
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                LAYOUT_TIMER,
+                LAYOUT_SETTLE.as_millis() as u32,
+                None,
+            )
+        };
+    }
+
+    /// [`LAYOUT_TIMER`] fired: the windows are made again when the monitors changed or
+    /// they were retired ([`Overlay::retired`]), then warmed. While a capture is under way
+    /// or the overlay fades out, it fires again later.
+    fn on_layout_timer(&mut self) {
+        if self.busy() || self.overlay.as_ref().is_some_and(Overlay::is_fading) {
+            return;
+        }
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), LAYOUT_TIMER) };
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        let retired = overlay.retired();
+        let mut why = "display change";
+        if let Ok(layout) = snip_win::monitors()
+            && (layout != overlay.layout() || retired)
+        {
+            if retired {
+                why = "retired windows";
+            }
+            if let Err(e) = overlay.rebuild(&layout) {
+                // The next capture makes the windows itself, cold.
+                warn!(why, "warm-up: cannot make the overlay's windows: {e}");
+                return;
+            }
+        }
+        self.warm_overlay(why);
+    }
+
+    /// The warm-up timer fired: drops the sessions if they are old enough.
+    fn on_warm_timer(&mut self) {
+        match self.warm.on_tick(Instant::now()) {
+            Some(kept) => {
+                self.stop_warm_timer();
+                info!(
+                    reason = ?DropReason::Expired,
+                    kept_ms = snip_capture::ms(kept),
+                    "warm-up: duplication sessions dropped"
+                );
+            }
+            None if self.warm.deadline().is_none() => self.stop_warm_timer(),
+            // Fired early: it fires again.
+            None => {}
+        }
+    }
+
+    /// Drops the sessions made ahead, if any.
+    fn drop_warm(&mut self, reason: DropReason) {
+        if let Some(kept) = self.warm.drop_all(Instant::now()) {
+            self.stop_warm_timer();
+            info!(
+                ?reason,
+                kept_ms = snip_capture::ms(kept),
+                "warm-up: duplication sessions dropped"
+            );
+        }
+    }
+
+    /// Takes the sessions made ahead for a freeze.
+    fn take_warm(&mut self) -> Option<WarmDuplication> {
+        let warm = self.warm.take();
+        if warm.is_some() {
+            self.stop_warm_timer();
+        }
+        warm
+    }
+
+    fn stop_warm_timer(&self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), WARM_TIMER) };
+    }
+
+    /// Reads the settings file again and applies it ([`App::apply`]): the folder watcher and
+    /// snip-ui's `SettingsChanged` both come here. On any error (half-written, garbage,
+    /// locked, gone) the last good settings stay; a file that cannot be opened is tried
+    /// again a few times.
+    pub fn on_settings_file_changed(&mut self) {
+        self.settings_retries = 0;
+        self.reload_settings();
+        self.retry_failed_keys();
+    }
+
+    /// Registers again each hotkey another program held when it was last tried, so a key
+    /// works once that program has let it go, its binding unchanged. Runs on
+    /// `SettingsChanged` and on each Status request; it costs one
+    /// `RegisterHotKey` per failed key, nothing when none failed. Not while paused, during
+    /// a capture (its keys wait for its end) or until first run is done.
+    pub fn retry_failed_keys(&mut self) {
+        if !self.use_keys
+            || self.paused
+            || !self.first_run_done
+            || self.capture_in_progress()
+            || self.keys.failed().is_empty()
+        {
+            return;
+        }
+        for i in 0..self.keys.hotkeys.len() {
+            let h = &self.keys.hotkeys[i];
+            if h.held.is_some() {
+                continue;
+            }
+            let (shortcut, trigger) = (h.shortcut, h.trigger);
+            self.key_registrations += 1;
+            let mb = self.mailbox.clone();
+            let binding = vec![(shortcut, trigger)];
+            let held = HotKeys::register(binding, move |t| mb.send(Event::Trigger(t, None))).ok();
+            if held.is_some() {
+                info!("hotkey {shortcut} is free now and registered");
+            }
+            self.keys.hotkeys[i].held = held;
+        }
+        self.applied.failed_shortcuts = self.keys.failed();
+    }
+
+    /// The settings in use: the last good ones read.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// What the last [`App::apply`] did. Its failed keys are the ones failing now: none while
+    /// paused, when no key is registered.
+    pub fn last_applied(&self) -> &Applied {
+        &self.applied
+    }
+
+    /// How many times a key was registered with Windows since start (each hotkey, and the
+    /// keyboard hook once for all its keys); for tests.
+    pub fn key_registrations(&self) -> u64 {
+        self.key_registrations
+    }
+
+    /// Whether Core has been told to end (`snip quit`, the tray's Quit); for tests.
+    pub fn quit_requested(&self) -> bool {
+        self.quit
+    }
+
+    /// Whether Core is paused: the keys are Windows' again.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Whether first run is done: until it is, Core takes no key and changes
+    /// no Windows setting.
+    pub fn first_run_done(&self) -> bool {
+        self.first_run_done
+    }
+
+    /// How many triggers were taken up (not ignored) since start; for tests.
+    pub fn captures_started(&self) -> u64 {
+        self.captures_started
+    }
+
+    /// Whether the next capture's Quick markup toolbar has "Scan text", from the settings in
+    /// use (`[text] enabled`); for tests.
+    pub fn markup_shows_scan_text(&self) -> bool {
+        crate::markup::toolbar_has_scan_text(self.settings.text.enabled)
+    }
+
+    /// The overlay, when Core has windows; for tests.
+    pub fn overlay(&self) -> Option<&Overlay> {
+        self.overlay.as_ref()
+    }
+
+    /// Acts on a command line forwarded by a later launch, or given to this one.
+    pub fn on_command(&mut self, command: Command) {
+        match command {
+            Command::Start => {}
+            Command::Capture { mode, delay } => match delay {
+                Some(seconds) if !self.busy() => {
+                    self.delay_pending = true;
+                    let mb = self.mailbox.clone();
+                    let spawned =
+                        std::thread::Builder::new()
+                            .name("snip-delay".into())
+                            .spawn(move || {
+                                std::thread::sleep(Duration::from_secs(u64::from(seconds)));
+                                mb.send(Event::DelayOver(mode));
+                            });
+                    if spawned.is_err() {
+                        self.delay_pending = false;
+                        warn!("delay: cannot start the timer");
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    self.trigger_at = Some(Instant::now());
+                    self.hook_ms = None;
+                    self.capture(Start::Overlay(mode));
+                }
+            },
+            Command::Record { mode } => {
+                if let Err(why) = self.record_request(mode) {
+                    info!(why, "record: not opened");
+                }
+            }
+            Command::Pause => self.set_paused(true),
+            Command::Resume => self.set_paused(false),
+            // Each modified editor asks first; Core quits once they are answered, and a
+            // cancel keeps it running.
+            Command::Quit => self.ask_unsaved_editors(true),
+            Command::Link(request) => self.on_link(request, Instant::now()),
+            Command::Screenclip(Switch::On) => self.set_always(true),
+            Command::Screenclip(Switch::Off) => self.set_always(false),
+            // The launch prints it itself; nothing for Core to do.
+            Command::Screenclip(Switch::Status) => {}
+            // A launch starts the helper itself; this is for one handed over to Core.
+            Command::Window(window) => self.open_ui(window),
+            // Its own launch does the work, after ending Core; one handed over is dropped.
+            Command::UninstallCleanup => info!("uninstall-cleanup: not done by Core"),
+        }
+    }
+
+    /// Starts the windows helper's `window` ([`Options::ui`]); a failure is logged.
+    fn open_ui(&self, window: UiWindow) {
+        if let Err(e) = (self.ui)(window) {
+            warn!(?window, "facet-ui: cannot start it: {e}");
+        }
+    }
+
+    /// An `ms-screenclip:` link Windows opened in snip, at `now`: a key the
+    /// keyboard hook could not see, over an administrator window. It starts what the key
+    /// would have, under the same rules (nothing while paused). A link soon after a key the
+    /// hook took is that same press, and is dropped, so one press never opens two overlays.
+    fn on_link(&mut self, request: ClipRequest, now: Instant) {
+        if link_is_echo(self.last_hook_trigger, now) {
+            info!(?request.kind, "link: the keyboard hook already took this press");
+            return;
+        }
+        info!(?request, "link: a key the keyboard hook could not see");
+        match request.kind {
+            ClipKind::Screenshot if request.mode.is_none() && request.delay_seconds == 0 => {
+                self.on_trigger(Trigger::Screenshot);
+            }
+            ClipKind::Screenshot if self.paused => self.drop_warm(DropReason::Unused),
+            ClipKind::Screenshot => self.on_command(Command::Capture {
+                mode: request.mode.map(mode_from_name),
+                delay: (request.delay_seconds > 0).then_some(request.delay_seconds),
+            }),
+            ClipKind::TextExtractor => self.on_trigger(Trigger::TextExtractor),
+            // Win+Shift+R is not Facet's then, but the link is: it says why
+            // nothing happens, as a Record request does.
+            ClipKind::Recording if !self.settings.recording_offered() => {
+                info!("link: recording is off");
+                self.drop_warm(DropReason::Unused);
+                let area = self.toast_area();
+                self.show_toast(
+                    area,
+                    ToastSays::Say(snip_render::ToastKind::Note, RECORDING_OFF),
+                );
+            }
+            ClipKind::Recording => self.on_trigger(Trigger::Record),
+            ClipKind::Other => info!("link: asks for nothing Facet does"),
+        }
+    }
+
+    /// `snip screenclip on|off`: writes `[shortcuts] always_win_shift_s` and applies it
+    /// (through [`App::apply`]). Applied also when the file already said so, since
+    /// the user asked; not when the file could not be written.
+    fn set_always(&mut self, on: bool) {
+        let was = self.settings.shortcuts.always_win_shift_s;
+        if was != on {
+            let value = if on { "true" } else { "false" };
+            self.write_setting("shortcuts", "always_win_shift_s", value, |s| {
+                s.shortcuts.always_win_shift_s == on
+            });
+            self.reload_settings();
+        } else if self.first_run_done {
+            let status = self.system.borrow_mut().screenclip(on);
+            self.show_user_step(status);
+        }
+    }
+
+    /// After the switch changed: when only the user can finish it (choosing the program for
+    /// `ms-screenclip:` links), the step is logged and Windows Settings opens at Default apps.
+    /// Not in a run without windows (tests).
+    fn show_user_step(&self, status: Option<AlwaysStatus>) {
+        let Some(AlwaysStatus::NeedsUserStep(step)) = status else {
+            return;
+        };
+        info!(
+            step,
+            "always use Facet for Win+Shift+S: a step for the user"
+        );
+        if self.overlay.is_none() {
+            return;
+        }
+        if let Err(e) = snip_win::open_address(screenclip::DEFAULT_APPS_PAGE) {
+            warn!("cannot open Default apps: {e}");
+        }
+    }
+
+    /// Runs this thread's messages until `quit` or the end of the session, then cleans up.
+    ///
+    /// While the overlay, the corner preview or the toast animates, the loop also waits for
+    /// their displays to take the next frame (see [`App::animation_turn`]); otherwise it
+    /// only waits for messages. A capture's picture is taken from the graphics card on the
+    /// first turn it is ready ([`App::poll_reading`]); with nothing animating, the loop looks
+    /// again every [`READ_POLL`] meanwhile. So does a scan's on the overlay
+    /// ([`Overlay::poll_text`]). Its toast and card show on turns of their own,
+    /// once the copy has answered, over the overlay's exit fade ([`next_show`]).
+    pub fn run(&mut self) {
+        // A key's trigger waits for this thread to take it up, so under load (a build on
+        // every core) it should not queue behind normal threads. ABOVE_NORMAL, one step:
+        // this thread also paints and follows drags, and raising it further would let a
+        // long paint hold off other normal programs' threads. It costs nothing while it
+        // waits, which is all it does between messages and frames. A failure leaves the
+        // normal priority. Only the real loop raises it; tests call `run_pending`.
+        // SAFETY: the pseudo-handle of this thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        let mut msg = MSG::default();
+        while !self.quit {
+            self.poll_reading(false);
+            // Scan text's pixels, read back the same way, go to the recogniser.
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.poll_text();
+            }
+            self.show_waiting();
+            if let Some(waits) = self.frame_waits() {
+                if !self.animation_turn(&waits) {
+                    break;
+                }
+                continue;
+            }
+            let text_reading = self.overlay.as_ref().is_some_and(Overlay::text_reading);
+            if self.reading.is_some() || text_reading {
+                // Nothing animates to turn the loop: answer what waits, then look again.
+                if !self.pump() {
+                    break;
+                }
+                std::thread::sleep(READ_POLL);
+                continue;
+            }
+            if self.next_waiting().is_some() {
+                // More to show and nothing animates: look at the queue without waiting.
+                if !self.pump() {
+                    break;
+                }
+                continue;
+            }
+            // A toast holds: its timer wakes the loop at the hold's end, and if it does not,
+            // the loop wakes by itself just after (it once stayed until the next capture).
+            if let Some(leave_at) = self.toast.as_ref().and_then(Toast::hold_ends_at) {
+                let ms = snip_render::window::hold_wait_ms(leave_at, Instant::now());
+                // SAFETY: no handles; a plain wait for messages with a time limit.
+                let wait = unsafe {
+                    MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                };
+                if wait == WAIT_TIMEOUT
+                    && Instant::now() > leave_at + snip_render::window::TIMER_GRACE
+                {
+                    warn!("transient: the toast's hold timer did not wake the loop; it leaves now");
+                }
+                if !self.pump() {
+                    break;
+                }
+                continue;
+            }
+            // SAFETY: `msg` is a live local; the loop ends on WM_QUIT (0) or an error (-1).
+            if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+                break;
+            }
+            self.handle_message(&msg);
+        }
+        self.shutdown();
+    }
+
+    /// The handles to wait on for the next animation frame of the overlay, the corner
+    /// preview and the toast; `None` when none moves. Valid until the next message is
+    /// handled.
+    fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+        let overlay = self.overlay.as_ref().and_then(Overlay::frame_waits);
+        let preview = self.preview.as_ref().and_then(Preview::frame_waits);
+        let toast = self.toast.as_ref().and_then(Toast::frame_waits);
+        let menu = self
+            .tray_menu
+            .as_ref()
+            .and_then(TrayMenuWindow::frame_waits);
+        let editors: Vec<HANDLE> = self
+            .editors
+            .iter()
+            .filter_map(Editor::frame_waits)
+            .collect();
+        if overlay.is_none()
+            && preview.is_none()
+            && toast.is_none()
+            && menu.is_none()
+            && editors.is_empty()
+        {
+            return None;
+        }
+        // The card and the toast may each give the frame clock's handle; a wait may not
+        // list a handle twice.
+        let mut waits: Vec<HANDLE> = Vec::new();
+        for h in overlay
+            .into_iter()
+            .chain(preview)
+            .chain(toast)
+            .chain(menu)
+            .flatten()
+            .chain(editors)
+        {
+            if !waits.contains(&h) {
+                waits.push(h);
+            }
+        }
+        Some(waits)
+    }
+
+    /// One turn of the loop while the overlay, the preview or the toast animates: waits for
+    /// a message or for one of `waits` (a display ready for the next frame), handles every
+    /// waiting message first, then paints the frame. During a drag of the selection, a turn
+    /// woken by a frame signal paints the overlay's frame first and handles the messages
+    /// right after ([`paints_first`]). Input is never queued behind a frame for longer than
+    /// one: at most one frame is painted between two looks at the queue, and none is waited
+    /// for while input waits.
+    /// `false` on WM_QUIT.
+    fn animation_turn(&mut self, waits: &[HANDLE]) -> bool {
+        // SAFETY: `waits` are handles owned by the overlay's, the preview's and the toast's
+        // targets; no message was handled since `frame_waits` gave them, so none was closed.
+        let wait = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(waits),
+                FRAME_WAIT_LIMIT_MS,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        let woke = Instant::now();
+        let woke_qpc = frame_trace::on().then(vblank_guard::qpc_now);
+        let signalled = wait
+            .0
+            .checked_sub(WAIT_OBJECT_0.0)
+            .and_then(|i| waits.get(i as usize))
+            .copied();
+        let messages_only = wait.0 == WAIT_OBJECT_0.0 + waits.len() as u32;
+        let first = paints_first(
+            signalled.is_some(),
+            self.overlay.as_ref().is_some_and(Overlay::catches_up),
+        );
+        if first && let Some(overlay) = self.overlay.as_mut() {
+            let turn = FrameTurn {
+                woke,
+                woke_qpc,
+                messages: 0,
+                handling: Duration::ZERO,
+            };
+            overlay.on_frame_timed(signalled, turn);
+        }
+        let mut msg = MSG::default();
+        let mut messages = 0u32;
+        // SAFETY: `msg` is a live local; messages of this thread only.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            self.handle_message(&msg);
+            messages = messages.saturating_add(1);
+        }
+        let handling = woke.elapsed();
+        if messages_only || self.quit {
+            return !self.quit;
+        }
+        // A display is ready (`signalled`), or none signalled within the limit (WAIT_TIMEOUT
+        // or WAIT_FAILED, and `signalled` is `None`).
+        if !first && let Some(overlay) = self.overlay.as_mut() {
+            let turn = FrameTurn {
+                woke,
+                woke_qpc,
+                messages,
+                handling,
+            };
+            overlay.on_frame_timed(signalled, turn);
+        }
+        if let Some(preview) = &self.preview {
+            let renderer = self.overlay.as_ref().map(Overlay::renderer);
+            preview.on_frame(signalled, renderer.as_deref());
+        }
+        if let Some(toast) = self.toast.as_mut() {
+            if toast.on_frame(signalled) {
+                log_entrance_frames("toast", toast.entrance_frames());
+            }
+            if !toast.is_open() {
+                self.toast = None;
+            }
+        }
+        if let Some(menu) = &self.tray_menu {
+            menu.on_frame(signalled);
+            if !menu.is_open() {
+                self.tray_menu = None;
+            }
+        }
+        for editor in &self.editors {
+            editor.on_frame(signalled);
+        }
+        self.drain();
+        true
+    }
+
+    /// Handles every message and event already waiting, without blocking. `false` on
+    /// WM_QUIT.
+    fn pump(&mut self) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is a live local; messages of this thread only.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            self.handle_message(&msg);
+        }
+        self.drain();
+        true
+    }
+
+    /// What shows next of what waits ([`next_show`]). During the overlay's exit fade they
+    /// show over it: `transient::Host::place` raises each to the top of the topmost
+    /// windows, above the overlay's (raised once, when it opened), without the focus.
+    fn next_waiting(&self) -> Option<Show> {
+        let busy = self
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.is_open() || o.exit_needs_frames());
+        next_show(
+            self.waiting.toast.is_some(),
+            self.waiting.card,
+            self.stage.holds_windows(),
+            busy,
+        )
+    }
+
+    /// Shows the next window that waits, if it may show now; logs the capture's breakdown
+    /// once nothing waits.
+    fn show_waiting(&mut self) {
+        let at = self.waiting.timing.as_ref().map(|d| ms_since(d.confirmed));
+        let started = Instant::now();
+        let next = self.next_waiting();
+        if next.is_some()
+            && self.overlay.as_ref().is_some_and(Overlay::is_fading)
+            && let Some(d) = self.waiting.timing.as_mut()
+        {
+            d.over_fade = true;
+        }
+        match next {
+            Some(Show::Toast) => {
+                if let Some((area, says)) = self.waiting.toast.take() {
+                    self.show_toast(area, says);
+                }
+                if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
+                    d.toast = self.toast.is_some().then(|| (at, ms_since(started)));
+                }
+            }
+            Some(Show::Card) => {
+                self.waiting.card = false;
+                let shown = self.show_card();
+                if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
+                    d.card = shown.then(|| (at, ms_since(started)));
+                }
+                self.forget_finished_capture();
+            }
+            None => {}
+        }
+        if self.waiting.toast.is_none()
+            && !self.waiting.card
+            && !self.stage.holds_windows()
+            && let Some(d) = self.waiting.timing.take()
+        {
+            d.log();
+        }
+    }
+
+    /// Makes the toast's and the card's windows ahead of their first use: made on the spot,
+    /// they took long enough to stall the overlay's exit fade. A failure only loses the head
+    /// start; showing makes them then.
+    fn prepare_transients(&mut self) {
+        let Some(overlay) = self.overlay.as_ref() else {
+            return;
+        };
+        let renderer = overlay.renderer();
+        let t = Instant::now();
+        if let Err(e) = Toast::prepare(&renderer, &self.toast_slot) {
+            warn!("toast: cannot prepare its window: {e}");
+        }
+        let toast_ms = ms_since(t);
+        let t = Instant::now();
+        if let Err(e) = Preview::prepare(&renderer, &self.card_slot) {
+            warn!("preview: cannot prepare its window: {e}");
+        }
+        info!(toast_ms, card_ms = ms_since(t), "transient windows made");
+        drop(renderer);
+        self.prepare_tray_menu();
+    }
+
+    /// Handles every message and event already waiting, without blocking; for tests.
+    pub fn run_pending(&mut self) {
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is a live local; messages of this thread only.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            self.handle_message(&msg);
+        }
+        self.drain();
+        self.poll_reading(false);
+    }
+
+    /// Hands the keys back, finishes the saves under way and renders the clipboard's delayed
+    /// formats. Windows settings stay as they are. Runs once; dropping the App runs it too.
+    pub fn shutdown(&mut self) {
+        // A recording under way is finished and kept (at most a few seconds' wait).
+        self.recorder.finish_for_quit();
+        self.sync_display_hold();
+        let unsaved = self.editors.iter().filter(|e| e.is_modified()).count();
+        if unsaved > 0 {
+            // `snip quit` and the session's end ask first; only a forced end (or a quit
+            // without the message loop) gets here with edits unsaved.
+            warn!(unsaved, "editor: closed with unsaved changes as Core ends");
+        }
+        self.editors.clear();
+        // A tool chosen in the last moments is not lost.
+        if self.tool_due.take().is_some() {
+            // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+            let _ = unsafe { KillTimer(Some(self.hwnd), TOOL_TIMER) };
+            self.write_last_tool();
+        }
+        self.preview = None;
+        self.toast = None;
+        self.reading = None;
+        self.stage = Stage::Idle;
+        self.waiting = Waiting::default();
+        // Destroys their windows.
+        self.tray_menu = None;
+        self.toast_slot.borrow_mut().take();
+        self.card_slot.borrow_mut().take();
+        self.tray_menu_slot.borrow_mut().take();
+        self.keys = Keys::default();
+        self.drop_warm(DropReason::Unused);
+        self.watcher = None;
+        self.tray = None;
+        // Saves already asked for finish first.
+        self.saver = None;
+        self.system.borrow_mut().exit();
+        SYSTEM.set(None);
+        MAILBOX.set(None);
+    }
+
+    fn handle_message(&mut self, msg: &MSG) {
+        let ours = msg.hwnd == self.hwnd;
+        let wake = ours && msg.message == WM_SNIP_WAKE;
+        if ours && msg.message == WM_TIMER && msg.wParam.0 == WARM_TIMER {
+            self.on_warm_timer();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == LAYOUT_TIMER {
+            self.on_layout_timer();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == TOOL_TIMER {
+            self.on_tool_timer();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == WINDOW_COPY_TIMER {
+            self.end_window_copy_wait();
+        } else if !wake {
+            // SAFETY: `msg` came from GetMessageW or PeekMessageW on this thread.
+            unsafe {
+                let _ = TranslateMessage(msg);
+                DispatchMessageW(msg);
+            }
+        }
+        self.drain();
+    }
+
+    /// Takes the overlay's result, then every waiting event, then applies settings that
+    /// waited for the capture's end, then serves what the editor windows ask for.
+    fn drain(&mut self) {
+        loop {
+            if let Some((result, frozen)) = self.overlay.as_mut().and_then(Overlay::take_result) {
+                self.sync_key_routing();
+                self.finish_capture(result, frozen);
+                continue;
+            }
+            match self.events.try_recv() {
+                Ok(event) => self.handle_event(event),
+                Err(_) => break,
+            }
+        }
+        // After `finish_capture`, so the capture is delivered first: nothing more on its way
+        // to the clipboard. Only a check when nothing waits.
+        if self.deferred.is_some()
+            && !self.capture_in_progress()
+            && let Some(settings) = self.deferred.take()
+        {
+            self.apply(settings);
+        }
+        self.sync_key_routing();
+        self.sync_display_hold();
+        self.sync_record_ahead();
+        self.serve_editors();
+        self.follow_device();
+        self.renew_retired_overlay();
+        self.schedule_tool_write();
+    }
+
+    /// The overlay's windows were retired as they hid ([`Overlay::retired`]: left out of
+    /// captures for a pointer-free picture, never set back): [`LAYOUT_TIMER`] is set, so
+    /// they are made again and warmed off any capture's path, as after a display change.
+    fn renew_retired_overlay(&mut self) {
+        if self.overlay.as_mut().is_some_and(Overlay::take_retired) {
+            self.schedule_layout_warm();
+        }
+    }
+
+    /// After a graphics reset one window saw first (it made the shared renderer's new
+    /// device), the others make their swap chains and pictures again: every editor
+    /// repaints, and a closed overlay makes its windows again. An open overlay closes as
+    /// painting on its lost device fails. Only a number is compared on other turns.
+    fn follow_device(&mut self) {
+        let Some(generation) = self.renderer.as_ref().map(|r| r.generation()) else {
+            return;
+        };
+        if generation == self.device_generation {
+            return;
+        }
+        self.device_generation = generation;
+        info!(generation, "graphics device made again: the windows follow");
+        for e in &self.editors {
+            e.follow_device();
+        }
+        if let Some(o) = self.overlay.as_mut().filter(|o| !o.is_open())
+            && let Err(e) = o.device()
+        {
+            warn!("overlay: cannot follow the new graphics device: {e}");
+        }
+    }
+
+    /// A tool was chosen since the last look ([`ToolMemory`]): [`TOOL_TIMER`] is set (again)
+    /// to write it once the choices stop. Only a cell is read here, after every message.
+    fn schedule_tool_write(&mut self) {
+        let last = self.tools.last_name();
+        let written = self.settings.screenshots.last_tool;
+        if self.tool_due == Some(last) || (self.tool_due.is_none() && last == written) {
+            return;
+        }
+        self.tool_due = Some(last);
+        // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
+        // Setting it again restarts it. If it fails, the tool is written as Core ends.
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TOOL_TIMER,
+                TOOL_WRITE_DELAY.as_millis() as u32,
+                None,
+            )
+        };
+    }
+
+    /// [`TOOL_TIMER`] fired: the tool last chosen is written, unless the overlay is open or
+    /// an editor holds a press (then the timer fires again later).
+    fn on_tool_timer(&mut self) {
+        let busy = self.overlay.as_ref().is_some_and(Overlay::is_open)
+            || self.editors.iter().any(Editor::pressed);
+        if busy {
+            return;
+        }
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), TOOL_TIMER) };
+        self.tool_due = None;
+        self.write_last_tool();
+    }
+
+    /// Writes the tool last chosen into the settings file (`last_tool`) if it changed.
+    fn write_last_tool(&mut self) {
+        let last = self.tools.last_name();
+        if last == self.settings.screenshots.last_tool {
+            return;
+        }
+        self.remember(|s| s.screenshots.last_tool = last);
+        let value = format!("\"{}\"", last.as_str());
+        self.write_setting("screenshots", "last_tool", &value, |s| {
+            s.screenshots.last_tool == last
+        });
+    }
+
+    /// Opens an editor window on `picture`, saved as `file` if it was, centred on the
+    /// monitor of `near` (the corner card's area). Each call opens its own window
+    /// (TODO: observe Snipping Tool's "Multiple windows").
+    pub fn open_editor(
+        &mut self,
+        picture: Arc<Bitmap>,
+        file: Option<PathBuf>,
+        near: Option<Rect>,
+    ) -> Result<(), WinError> {
+        let options = EditorOptions {
+            show: true,
+            auto_copy: self.settings.screenshots.auto_copy_edits,
+            near,
+            style: None,
+            animations: None,
+            acrylic: None,
+            tools: Some(self.tools.clone()),
+            text: self.settings.text.enabled,
+            renderer: self.renderer.clone(),
+            picker_copy_on_click: self.settings.screenshots.picker_copy_on_click,
+            picker_copy_format: self.settings.screenshots.picker_copy_format,
+        };
+        let editor = Editor::open_with(picture, file, options)?;
+        self.editors.push(editor);
+        Ok(())
+    }
+
+    /// The number of editor windows open.
+    pub fn editors_open(&self) -> usize {
+        self.editors.len()
+    }
+
+    /// Answers the editor windows' requests (the screenshots folder, which the asking
+    /// window says it could not open; the picker's "Copy on click") and lets go of the
+    /// ones the user closed.
+    fn serve_editors(&mut self) {
+        let requests: Vec<(usize, EditorRequest)> = self
+            .editors
+            .iter()
+            .enumerate()
+            .flat_map(|(i, e)| e.take_requests().into_iter().map(move |r| (i, r)))
+            .collect();
+        for (i, r) in requests {
+            match r {
+                EditorRequest::OpenFolder => {
+                    if let Err(e) = self.screenshots_folder().and_then(|f| open_folder(&f)) {
+                        warn!("editor: cannot open the screenshots folder: {e}");
+                        if let Some(editor) = self.editors.get(i) {
+                            editor.folder_failed();
+                        }
+                    }
+                }
+                EditorRequest::PickerCopyOnClick(on) => self.remember_copy_on_click(on),
+            }
+        }
+        self.advance_unsaved();
+        self.editors.retain(Editor::is_open);
+        let unsaved = self.editors.iter().filter(|e| e.is_modified()).count();
+        UNSAVED_EDITORS.set(unsaved);
+        let mut block = END_BLOCK.get();
+        if block.settle(unsaved) {
+            // SAFETY: Core's own window, on its thread.
+            if let Err(e) = unsafe { ShutdownBlockReasonDestroy(self.hwnd) } {
+                warn!("session end: cannot take the block's reason back: {e}");
+            }
+            info!("session end: no unsaved edits left");
+        }
+        END_BLOCK.set(block);
+    }
+
+    /// Asks each editor with unsaved edits to close (its unsaved question), one after the
+    /// other, then quits when `quit` and none is left modified. A round already under way
+    /// goes on (quitting at its end if either asked for it).
+    fn ask_unsaved_editors(&mut self, quit: bool) {
+        match &mut self.unsaved_round {
+            Some(round) => round.quit |= quit,
+            None => {
+                self.unsaved_round = Some(UnsavedRound {
+                    quit,
+                    asked: Vec::new(),
+                });
+            }
+        }
+        self.serve_editors();
+    }
+
+    /// The round of questions goes on: nothing while an editor asks; when an editor asked
+    /// is still modified (the user cancelled, a save failed) the round ends there;
+    /// otherwise the next modified editor asks. Once none is left to ask, Core quits if the
+    /// round was for that and no edits are left unsaved.
+    fn advance_unsaved(&mut self) {
+        let Some(mut round) = self.unsaved_round.take() else {
+            return;
+        };
+        loop {
+            if self.editors.iter().any(|e| e.is_open() && e.asking()) {
+                self.unsaved_round = Some(round);
+                return;
+            }
+            let kept = self
+                .editors
+                .iter()
+                .any(|e| e.is_open() && e.is_modified() && round.asked.contains(&e.hwnd()));
+            let next = self
+                .editors
+                .iter()
+                .find(|e| e.is_open() && e.is_modified() && !round.asked.contains(&e.hwnd()));
+            match next {
+                Some(e) if !kept => {
+                    round.asked.push(e.hwnd());
+                    let _ = e.ask_close();
+                }
+                _ => break,
+            }
+        }
+        let unsaved = self
+            .editors
+            .iter()
+            .filter(|e| e.is_open() && e.is_modified())
+            .count();
+        info!(unsaved, quit = round.quit, "editors asked");
+        if !round.quit {
+            return;
+        }
+        if !may_quit(unsaved) {
+            info!(unsaved, "quit: cancelled, edits are unsaved");
+            return;
+        }
+        self.quit = true;
+        // SAFETY: plain call; it ends this thread's message loop.
+        unsafe { PostQuitMessage(0) };
+    }
+
+    /// Has the hook route the overlay's keys to it exactly while an overlay without the
+    /// focus is open.
+    fn sync_key_routing(&mut self) {
+        // During a recording's countdown the hook takes Esc only (it discards).
+        let escape_only = self.recorder.counting_down();
+        let wanted = self
+            .overlay
+            .as_ref()
+            .and_then(Overlay::activation)
+            .is_some_and(|a| a == Activation::Unfocused);
+        let routing = self.keys.routing.as_ref().map(|r| r as &dyn RouteKeys);
+        if self.routing.sync(routing, wanted, escape_only) {
+            warn!("overlay without the focus, but no keyboard hook: no keys");
+        }
+        // Ctrl+arrows are the overlay's only while its keyboard selection runs (a store of
+        // one flag, read by the hook at its next key).
+        if let Some(r) = &self.keys.routing {
+            r.set_keyboard_selection(
+                wanted
+                    && self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(Overlay::keyboard_selecting),
+            );
+        }
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Trigger(t, hooked) => self.on_trigger_from(t, hooked),
+            // Esc during the countdown throws the recording away (the hook routes the keys
+            // while it runs).
+            Event::OverlayKey(key)
+                if self.recorder.counting_down()
+                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 =>
+            {
+                info!("record: Esc during the countdown");
+                self.recorder.send(snip_ipc::VideoRequest::Discard);
+            }
+            Event::OverlayKey(key) => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.on_hook_key(key);
+                }
+            }
+            Event::Video(e) => self.on_video_event(e),
+            Event::Prefix(held) => self.on_prefix(held),
+            Event::WindowCopy(seen) => self.on_window_copy(seen),
+            Event::ClipboardChanged => self.on_clipboard_changed(),
+            // Closed as Esc closes it; `drain` then takes the result, which turns the hook's
+            // key routing off, and dropping the session puts the priorities back. Sessions
+            // made ahead may be for monitors or a desktop that are gone.
+            Event::CloseOverlay(reason) => {
+                self.drop_warm(DropReason::Changed);
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.cancel(reason);
+                }
+                if reason == CloseReason::DisplayChanged {
+                    self.schedule_layout_warm();
+                }
+            }
+            Event::StopRecording(why) => self.stop_recording_for(why),
+            Event::Args(args) => match parse_command(&args) {
+                Ok(c) => self.on_command(c),
+                Err(e) => warn!("command line: {e}"),
+            },
+            Event::Tray(command) => self.on_tray(command),
+            Event::TrayMenu(command) => {
+                if matches!(command, TrayCommand::New | TrayCommand::TextExtractor) {
+                    self.clear_for_menu_capture();
+                }
+                self.on_tray(command);
+            }
+            Event::SettingsChanged => self.on_settings_file_changed(),
+            Event::SettingsRetry => self.reload_settings(),
+            Event::DelayOver(mode) => {
+                self.delay_pending = false;
+                self.trigger_at = Some(Instant::now());
+                self.hook_ms = None;
+                self.capture(Start::Overlay(mode));
+            }
+            Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
+            Event::Preview { capture, action } => self.on_preview(capture, action),
+            Event::ClipCard { id, action } => self.on_clip_card(id, action),
+            Event::Notification(args) => self.on_notification(&args),
+            Event::NotificationRefused(n) => self.on_notification_refused(n),
+            Event::TextDone(done) => {
+                if let Some(o) = self.overlay.as_mut() {
+                    o.text_done(done);
+                }
+            }
+            Event::AskUnsaved => self.ask_unsaved_editors(false),
+            Event::Call(f) => f(self),
+            Event::Copied {
+                capture,
+                result,
+                at,
+            } => self.on_copied(capture, result, at),
+        }
+    }
+
+    /// A sender for later launches' command lines (`InstanceGuard::on_args`).
+    pub fn command_sender(&self) -> impl Fn(Vec<String>) + Send + 'static {
+        let mb = self.mailbox.clone();
+        move |args| mb.send(Event::Args(args))
+    }
+
+    /// A handle that runs closures on this App from other threads (the pipe's server).
+    pub fn handle(&self) -> AppHandle {
+        AppHandle {
+            mailbox: self.mailbox.clone(),
+        }
+    }
+
+    /// Whether the keyboard hook is installed and alive. None is while Core is paused, or
+    /// when no binding needs it.
+    pub(crate) fn hook_alive(&self) -> bool {
+        self.keys
+            .hook
+            .as_ref()
+            .is_some_and(|h| h.lock().unwrap_or_else(PoisonError::into_inner).is_alive())
+    }
+
+    /// Where the "Always use this tool for Win+Shift+S" switch stands.
+    pub(crate) fn always_status(&self) -> AlwaysStatus {
+        screenclip::status(self.system.borrow().store.as_ref())
+    }
+
+    /// Opens the Text extractor's overlay for snip-ui, as a command line's capture opens
+    /// the screenshot overlay: also while paused. False, and nothing opens, with text
+    /// recognition off (`[text] enabled`).
+    pub(crate) fn open_text_extractor(&mut self) -> bool {
+        if !self.settings.text.enabled {
+            return false;
+        }
+        self.trigger_at = Some(Instant::now());
+        self.hook_ms = None;
+        self.capture(Start::TextExtractor);
+        true
+    }
+
+    /// A capture is under way: the overlay is open or a delayed capture waits. A command
+    /// line's capture works while paused; a key's does not (see `on_trigger`).
+    fn busy(&self) -> bool {
+        self.delay_pending || self.overlay.as_ref().is_some_and(Overlay::is_open)
+    }
+
+    /// A capture holds the keys and the windows: the overlay is open, or a recording runs
+    ///. New settings wait for its end ([`App::apply`]).
+    fn capture_in_progress(&self) -> bool {
+        self.overlay.as_ref().is_some_and(Overlay::is_open) || self.recorder.active()
+    }
+
+    // ---------- Screen recording ----------
+
+    /// A recording is under way: starting, counting down, recording, paused or finishing.
+    pub fn recording(&self) -> bool {
+        self.recorder.active()
+    }
+
+    /// The recording helper's report of the recording's state (`Request::RecordingState`),
+    /// and what shows when it ended.
+    pub fn on_recording_state(&mut self, state: snip_ipc::RecState) {
+        let endings = self.recorder.on_state(state);
+        self.sync_display_hold();
+        self.show_endings(endings);
+        self.sync_key_routing();
+    }
+
+    /// Starts recording what the overlay chose ([`crate::start_recording`]).
+    pub(crate) fn start_recording(
+        &mut self,
+        selection: RecordSelection,
+    ) -> Result<(), RecordRefusal> {
+        let started = self
+            .recorder
+            .start(&self.settings, &self.data_dir, &self.session, selection);
+        self.sync_display_hold();
+        match started {
+            Ok(()) => {}
+            Err(RecordRefusal::AlreadyRunning) => self.say_already_running(),
+            Err(RecordRefusal::NoFolder) => self.show_endings(vec![Ending::Message {
+                title: crate::record_flow::STOPPED_TITLE,
+                line: crate::record_flow::WRITE_FAILED,
+            }]),
+            Err(RecordRefusal::NoHelper | RecordRefusal::BadJob) => {
+                self.show_endings(vec![Ending::Message {
+                    title: crate::record_flow::STOPPED_TITLE,
+                    line: crate::record_flow::FAILED,
+                }])
+            }
+            Err(RecordRefusal::Off | RecordRefusal::ZoneTooSmall) => {}
+        }
+        started
+    }
+
+    /// A Record asked for by Home, the tray or `facet.exe record`: the overlay on its
+    /// Record side. Refused with recording off, and while a recording runs (with the top
+    /// toast).
+    pub(crate) fn record_request(&mut self, mode: Option<ModeName>) -> Result<(), &'static str> {
+        if !self.settings.recording_offered() {
+            return Err(RECORDING_OFF);
+        }
+        if self.recorder.active() {
+            self.say_already_running();
+            return Err(ALREADY_RUNNING);
+        }
+        self.trigger_at = Some(Instant::now());
+        self.hook_ms = None;
+        self.capture(Start::Record(mode.map(mode_from_name)));
+        Ok(())
+    }
+
+    /// Windows locked, disconnected, put to sleep or turned off the display (`why`): a
+    /// recording under way stops as its Stop button stops it, keeping its file; the helper
+    /// discards a countdown.
+    fn stop_recording_for(&mut self, why: &'static str) {
+        if !self.recorder.active() {
+            return;
+        }
+        info!(
+            why,
+            "record: stop, as Windows locked, slept or turned the display off"
+        );
+        self.recorder.send(snip_ipc::VideoRequest::Stop);
+    }
+
+    /// Holds the display on while a recording runs, from its start until it has ended
+    /// (kept, discarded, refused or the helper gone): Windows' display timeout never ends
+    /// one; the user turning the display off still does ([`Event::StopRecording`]).
+    fn sync_display_hold(&mut self) {
+        let wanted = self.recorder.active();
+        if wanted != self.display_held {
+            self.display_held = wanted;
+            info!(on = wanted, "display: held on while recording");
+            (self.display_hold)(wanted);
+        }
+    }
+
+    /// The recording helper follows the overlay: started ahead of the job once it shows its
+    /// Record side, told to end when it closes without a recording
+    /// ([`Recorder::sync_ahead`]).
+    fn sync_record_ahead(&mut self) {
+        let (open, record_side) = self
+            .overlay
+            .as_ref()
+            .map_or((false, false), |o| (o.is_open(), o.on_record_side()));
+        let offered = self.settings.recording_offered();
+        self.recorder.sync_ahead(open, record_side, offered);
+    }
+
+    fn say_already_running(&mut self) {
+        info!("record: a recording is already running");
+        let area = self.toast_area();
+        self.show_toast(
+            area,
+            ToastSays::Say(snip_render::ToastKind::Problem, ALREADY_RUNNING),
+        );
+    }
+
+    /// Where a recording's toast shows: on the recording's monitor, else the primary one.
+    fn toast_area(&self) -> Rect {
+        self.recorder
+            .area()
+            .or_else(|| primary_work_area().ok().map(|(r, _)| r))
+            .unwrap_or_default()
+    }
+
+    fn on_video_event(&mut self, event: VideoEvent) {
+        let endings = match event {
+            VideoEvent::Exited { child, code } => self.recorder.on_exit(child, code),
+            VideoEvent::Launched { child, result } => self.recorder.on_launched(child, result),
+            VideoEvent::Reply {
+                child,
+                start,
+                clip,
+                reply,
+                server,
+            } => self.recorder.on_reply(child, start, clip, reply, server),
+        };
+        self.sync_display_hold();
+        self.show_endings(endings);
+        self.sync_key_routing();
+    }
+
+    /// Shows what a recording ended with, as `[screenshots]` says ([`preview_wanted`]):
+    /// the saved clip's notice when `preview` allows it, a message, or a saved clip's
+    /// warning, when `preview_errors` does (a warning not allowed leaves the plain notice to
+    /// `preview`), as a Windows notification or the corner card; toasts always. A clip the
+    /// helper opened for review (`[recording] after_stop = "review"`) has no notice.
+    /// A clip made with auto-save off goes on the clipboard first; its notice says so, or,
+    /// when no notice says it (opened for review, a warning, the preview off), a toast does.
+    fn show_endings(&mut self, endings: Vec<Ending>) {
+        // The clip copied (or not), until a notice has said it.
+        let mut copied: Option<bool> = None;
+        let mut untold = false;
+        for ending in endings {
+            match ending {
+                Ending::Copy { path } => {
+                    let ok = match (self.copy_file)(&path) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warn!("record: cannot copy the clip: {e:?}");
+                            false
+                        }
+                    };
+                    info!(ok, "record: the clip copied (auto-save off)");
+                    copied = Some(ok);
+                    untold = true;
+                }
+                Ending::Toast { problem, text } => {
+                    let kind = if problem {
+                        snip_render::ToastKind::Problem
+                    } else {
+                        snip_render::ToastKind::Note
+                    };
+                    let area = self.toast_area();
+                    self.show_toast(area, ToastSays::Say(kind, text));
+                }
+                Ending::Saved {
+                    path,
+                    thumbnail,
+                    mut warning,
+                } => {
+                    if copied == Some(false) && warning.is_none() {
+                        warning = Some(snip_render::ClipWarning::new(
+                            crate::record_flow::COPY_FAILED_TITLE,
+                            crate::record_flow::COPY_FAILED,
+                        ));
+                    }
+                    let screenshots = &self.settings.screenshots;
+                    if let Some(w) = warning
+                        && !preview_wanted(&PreviewNote::ClipSaved { warning }, screenshots)
+                    {
+                        info!(
+                            title = w.title,
+                            "record: warning not shown (preview_errors off)"
+                        );
+                        warning = None;
+                    }
+                    // A clip that is neither saved nor copied has no plain notice: the
+                    // toast says the copy failed.
+                    let plain_but_not_copied = copied == Some(false) && warning.is_none();
+                    if plain_but_not_copied
+                        || !preview_wanted(&PreviewNote::ClipSaved { warning }, screenshots)
+                    {
+                        continue;
+                    }
+                    let id = self.next_clip;
+                    self.next_clip += 1;
+                    self.clips.push_back((id, path.clone()));
+                    while self.clips.len() > crate::notify::KEPT {
+                        if let Some((gone, _)) = self.clips.pop_front()
+                            && let Some(n) = self.notifier.as_mut()
+                        {
+                            n.withdraw(gone);
+                        }
+                    }
+                    // Auto-save off: the notice says the clip was copied, or that the copy
+                    // failed; another warning in its place leaves that to the toast.
+                    let told = match (copied, warning) {
+                        (Some(true), None) => true,
+                        (Some(false), Some(w)) => w.title == crate::record_flow::COPY_FAILED_TITLE,
+                        _ => false,
+                    };
+                    let saved = ClipNotice::Saved {
+                        path,
+                        thumbnail,
+                        warning,
+                    };
+                    self.show_clip_notice(id, saved, copied.is_none());
+                    if told {
+                        untold = false;
+                    }
+                }
+                Ending::Message { title, line } => {
+                    let note = PreviewNote::ClipMessage(snip_render::ClipWarning::new(title, line));
+                    if !preview_wanted(&note, &self.settings.screenshots) {
+                        info!(title, "record: message not shown (preview_errors off)");
+                        continue;
+                    }
+                    let id = self.next_clip;
+                    self.next_clip += 1;
+                    self.show_clip_notice(id, ClipNotice::Message { title, line }, true);
+                }
+            }
+        }
+        if untold && let Some(ok) = copied {
+            let says = if ok {
+                ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED)
+            } else {
+                ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::record_flow::COPY_FAILED_TITLE,
+                )
+            };
+            let area = self.toast_area();
+            self.show_toast(area, says);
+        }
+    }
+
+    /// Hands a recording's notice to the notifier, with `[screenshots] notification =
+    /// "windows"` ([`App::uses_notification`]); otherwise, or when Windows refuses it, the
+    /// corner card shows it.
+    /// `auto_save` off says the clip was copied rather than saved.
+    fn show_clip_notice(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
+        if !self.uses_notification() {
+            self.show_clip_card(id, clip, auto_save);
+            return;
+        }
+        if let Some(notifier) = self.notifier.as_mut() {
+            notifier.show(Notice {
+                capture: id,
+                note: PreviewNote::None,
+                auto_save,
+                picture: Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })),
+                copied_at: None,
+                clip: Some(clip),
+            });
+        }
+    }
+
+    /// Shows a recording's notice on the corner card, in its recording layout with the card's motion and `preview_seconds`. One card shows at a time: a
+    /// capture's card showing goes.
+    fn show_clip_card(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
+        let (note, thumbnail) = match clip {
+            ClipNotice::Saved {
+                thumbnail, warning, ..
+            } => (PreviewNote::ClipSaved { warning }, thumbnail),
+            ClipNotice::Message { title, line } => (
+                PreviewNote::ClipMessage(snip_render::ClipWarning::new(title, line)),
+                None,
+            ),
+        };
+        // A card still showing gives its place to this one ([`Preview::show_clip`]).
+        let old = self.preview.take();
+        if let Some(last) = self.last.as_mut() {
+            last.preview_open = false;
+        }
+        self.clip_card = Some((id, note.clone()));
+        let Some(overlay) = self.overlay.as_mut() else {
+            info!(id, "record: no windows in this run; the card is not shown");
+            return;
+        };
+        if let Err(e) = overlay.device() {
+            warn!("record: the renderer is lost; no card: {e}");
+            self.clip_card = None;
+            return;
+        }
+        let mb = self.mailbox.clone();
+        let shown = Preview::show_clip(
+            &overlay.renderer(),
+            &self.card_slot,
+            note,
+            thumbnail,
+            auto_save,
+            self.settings.screenshots.preview_seconds,
+            move |action| mb.send(Event::ClipCard { id, action }),
+            old,
+        );
+        match shown {
+            Ok(p) => self.preview = Some(p),
+            Err(e) => {
+                warn!("record: cannot show the card: {e}");
+                self.clip_card = None;
+            }
+        }
+    }
+
+    /// The recording's corner card showing now (or asked for, in a run without windows):
+    /// its clip number and what it says; for tests.
+    pub fn clip_card(&self) -> Option<(u64, PreviewNote)> {
+        self.clip_card.clone()
+    }
+
+    /// A recording's corner card ended with `action` (its window reports it through the
+    /// mailbox; tests call it): Open plays the clip, Folder shows it in Explorer, Copy puts
+    /// its file on the clipboard, as the notification's buttons do.
+    pub fn on_clip_card(&mut self, id: u64, action: PreviewAction) {
+        if self
+            .clip_card
+            .as_ref()
+            .is_some_and(|(shown, _)| *shown == id)
+        {
+            self.clip_card = None;
+            self.preview = None;
+        }
+        let click = match action {
+            PreviewAction::Open => Click::Clip,
+            PreviewAction::Folder => Click::Folder,
+            PreviewAction::Copy => Click::CopyFile,
+            PreviewAction::Dismissed | PreviewAction::SaveElsewhere => return,
+        };
+        self.on_clip_click(id, click);
+    }
+
+    /// A click on a recording's notification or card: the clip in the player, in Explorer,
+    /// or on the clipboard. Only a clip this run kept, inside the recordings folder, is acted on.
+    fn on_clip_click(&mut self, id: u64, click: Click) {
+        let Some(path) = self
+            .clips
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, p)| p.clone())
+        else {
+            info!(
+                id,
+                "notification: that clip is no longer kept; nothing opens"
+            );
+            return;
+        };
+        // A clip made with auto-save off lies in the temporary recordings folder.
+        let allowed = snip_ipc::is_temporary_clip(&path, &self.data_dir)
+            || snip_win::recordings_path(&self.settings.recording.folder)
+                .is_ok_and(|folder| snip_ipc::clip_path_allowed(&path, &folder));
+        // Saved in the recordings folder used before it was changed, or deleted since (its
+        // window's Delete, or Explorer): said, not silent. Explorer would open another
+        // folder for a file that is gone, and its copy would fail without a word.
+        let gone = allowed && !path.is_file();
+        if !allowed || gone {
+            if gone {
+                info!(id, "notification: the clip is no longer there");
+            } else {
+                warn!(id, "notification: the clip is not in the recordings folder");
+            }
+            self.show_endings(vec![Ending::Toast {
+                problem: true,
+                text: crate::record_flow::CANNOT_OPEN,
+            }]);
+            return;
+        }
+        info!(id, ?click, "notification: a recording's button");
+        match click {
+            Click::Clip | Click::Open => {
+                let endings = self.recorder.open_clip(&path);
+                self.show_endings(endings);
+            }
+            Click::Folder => (self.reveal)(&path),
+            Click::CopyFile => match (self.copy_file)(&path) {
+                Ok(()) => {
+                    let area = self.toast_area();
+                    self.show_toast(
+                        area,
+                        ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED),
+                    );
+                }
+                Err(e) => warn!("notification: cannot copy the clip: {e:?}"),
+            },
+            Click::SaveElsewhere => {}
+        }
+    }
+
+    // ---------- Capture ----------
+
+    fn capture(&mut self, start: Start) {
+        // Any trigger uses the sessions made ahead, if there are any: they were made for
+        // Win+Shift+S, but PrtScn or a command line may come while they exist. A capture
+        // that stops early drops them.
+        let warm = self.take_warm();
+        if self.busy() {
+            return;
+        }
+        self.captures_started += 1;
+        let Some(overlay) = self.overlay.as_mut() else {
+            info!("capture: no windows in this run");
+            return;
+        };
+        if !snip_win::desktop_is_interactive() {
+            info!("capture: the desktop is not the user's (lock screen?); nothing happens");
+            return;
+        }
+        // The last overlay may still be fading out: it goes first, so neither the game check
+        // nor the freeze sees it.
+        overlay.end_exit();
+        // Read before the freeze, while the game is still the foreground window. Plain
+        // PrtScn opens no overlay, so it needs no look.
+        let check = matches!(
+            start,
+            Start::Overlay(_) | Start::TextExtractor | Start::Record(_)
+        )
+        .then(snip_win::full_screen_game_monitor);
+        // The toast would sit over the capture bar, which takes the same place; a new
+        // capture's toast replaces it anyway. An open tray menu goes at once.
+        self.toast = None;
+        self.tray_menu = None;
+        self.waiting.toast = None;
+        let freeze_started = Instant::now();
+        let warm_sessions = warm.as_ref().map_or(0, WarmDuplication::len);
+        let mut frozen = match freeze_now(overlay, &mut self.freeze, warm) {
+            Ok(f) => f,
+            Err(e) => {
+                error!("capture: cannot freeze the screen: {e}");
+                return;
+            }
+        };
+        let frozen_ms = self.trigger_at.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        // Before the trigger reached the UI thread: from the hook's callback (none for a
+        // hotkey or a command line).
+        let hook_ms = self.hook_ms;
+        // The freeze itself, and what came before it since the trigger (the checks).
+        let freeze_ms = ms_since(freeze_started);
+        let before_freeze_ms = self
+            .trigger_at
+            .map(|t| snip_capture::ms(freeze_started.saturating_duration_since(t)));
+        let start_as = check.as_ref().map(overlay_start);
+        let game = match start_as {
+            Some(OverlayStart::Instant(monitor)) => Some(monitor),
+            _ => None,
+        };
+        let activation = match start_as {
+            Some(OverlayStart::Overlay(a)) => a,
+            // Only the Text extractor opens an overlay over a game holding the pointer:
+            // without the focus, so the game is not minimised.
+            Some(OverlayStart::Instant(_)) => Activation::Unfocused,
+            None => Activation::Focused,
+        };
+        // What the game check read, for the log lines below.
+        let (quns, covers_monitor, pointer_hidden) = match check {
+            Some(c) => (c.state.to_string(), c.covers_monitor, c.pointer_hidden),
+            None => (String::new(), false, false),
+        };
+        if let Some(region) = instant_region(start, game, frozen.layout()) {
+            // No overlay, so the focus stays where it is. Over a game, the overlay would
+            // take the focus, and the game would minimise and keep the pointer locked: the
+            // game's whole monitor is captured as is, as a confirmed Full screen capture.
+            if start == Start::FullScreenNow {
+                info!(
+                    hook_ms,
+                    frozen_ms,
+                    before_freeze_ms,
+                    freeze_ms,
+                    warm_sessions,
+                    "capture: PrtScn; the whole screen at once"
+                );
+            } else {
+                info!(
+                    hook_ms,
+                    frozen_ms,
+                    before_freeze_ms,
+                    freeze_ms,
+                    warm_sessions,
+                    quns = quns.as_str(),
+                    covers_monitor,
+                    pointer_hidden,
+                    "capture: full-screen game in front; instant capture"
+                );
+            }
+            // Nothing shows before the read-back, so the pointer-free pictures are waited
+            // for here, for the log; the worker has been fetching them since the freeze.
+            let waited = Instant::now();
+            if !frozen.settle().is_empty() {
+                info!(
+                    clean_wait_ms = ms_since(waited),
+                    "capture: waited for the pointer-free picture"
+                );
+            }
+            log_freeze_notes(&frozen);
+            self.deliver(Region::Rect(region), None, false, frozen, true);
+            return;
+        }
+        let mode = match start {
+            Start::Overlay(mode) | Start::Record(mode) => mode,
+            Start::FullScreenNow | Start::TextExtractor => None,
+        };
+        let (mode, quick_markup) = match self.remembered {
+            Some((m, q)) => (mode.unwrap_or(m), q),
+            None => (
+                mode.unwrap_or(mode_from_name(self.settings.screenshots.mode)),
+                self.settings.screenshots.quick_markup,
+            ),
+        };
+        // Shown with Desktop Duplication's picture while the pointer-free one is fetched.
+        let clean_pending = frozen.clean_pending();
+        // Logged once the overlay shows, not before.
+        let notes = frozen.notes();
+        let s = &self.settings.screenshots;
+        overlay.set_picker_options(s.picker_copy_on_click, s.picker_copy_format);
+        overlay.set_selection_magnifier(s.selection_magnifier);
+        overlay.set_magnifier_slow_pointer(s.magnifier_slow_pointer);
+        overlay.set_magnifier_hint_shown(s.magnifier_hint_shown);
+        overlay.set_text(self.settings.text.enabled, self.mailbox.text_sink());
+        overlay.set_tool_memory(&self.tools);
+        offer_video(overlay, &self.settings, start);
+        let shown = if start == Start::TextExtractor {
+            let t = &self.settings.text;
+            let options = ExtractorOptions {
+                auto_copy: t.extractor_auto_copy,
+                remove_line_breaks: t.extractor_remove_line_breaks,
+            };
+            overlay.show_extractor(frozen, options, activation)
+        } else {
+            let windows = window_snapshot();
+            overlay.show_with(frozen, windows, mode, quick_markup, activation)
+        };
+        if let Err(e) = shown {
+            error!("capture: cannot show the overlay: {e}");
+            return;
+        }
+        self.sync_key_routing();
+        if let (Some(t), Some(frozen_ms)) = (self.trigger_at, frozen_ms) {
+            info!(
+                hook_ms,
+                frozen_ms,
+                shown_ms = t.elapsed().as_secs_f64() * 1000.0,
+                before_freeze_ms,
+                freeze_ms,
+                warm_sessions,
+                quns = quns.as_str(),
+                covers_monitor,
+                pointer_hidden,
+                ?activation,
+                clean_pending,
+                text_extractor = start == Start::TextExtractor,
+                "capture: overlay shown"
+            );
+        }
+        for (index, note) in notes.iter().enumerate() {
+            log_freeze_timing(index, note.timing());
+        }
+    }
+
+    fn finish_capture(&mut self, result: OverlayResult, frozen: Frozen) {
+        if let Some(choices) = self.overlay.as_ref().and_then(Overlay::last_choices) {
+            self.remembered = Some(choices);
+            self.write_choices(choices);
+        }
+        if let Some(on) = self
+            .overlay
+            .as_mut()
+            .and_then(Overlay::take_copy_on_click_change)
+        {
+            self.remember_copy_on_click(on);
+        }
+        if let Some(options) = self
+            .overlay
+            .as_mut()
+            .and_then(Overlay::take_extractor_change)
+        {
+            self.remember_extractor(options);
+        }
+        // Before the recording's job is made from the settings.
+        if let Some(sound) = self
+            .overlay
+            .as_mut()
+            .and_then(Overlay::take_record_sound_change)
+        {
+            self.remember_record_sound(sound);
+        }
+        if let Some(times) = self
+            .overlay
+            .as_mut()
+            .and_then(Overlay::take_magnifier_hint_change)
+        {
+            self.remember_magnifier_hint(times);
+        }
+        let (region, drawing, save_as) = match result {
+            OverlayResult::Cancelled => return,
+            OverlayResult::Record(selection) => {
+                if let Err(why) = self.start_recording(selection) {
+                    info!(?why, "record: not started");
+                }
+                return;
+            }
+            OverlayResult::Copy(r, d) => (r, d, false),
+            OverlayResult::SaveAs(r, d) => (r, d, true),
+            OverlayResult::ColorCopied { text, at } => {
+                self.copy_colour(&text, at);
+                return;
+            }
+            OverlayResult::TextCopied { text, at } => {
+                self.copy_extracted_text(&text, at);
+                return;
+            }
+        };
+        self.deliver(region, drawing, save_as, frozen, true);
+    }
+
+    /// The colour picker's "Copy on click" toggle changed (on the overlay's bar or an
+    /// editor's): one switch for every window, so the open editors' bars show it at once (the
+    /// overlay reads it at its next capture), and it is remembered in the settings file
+    /// (`picker_copy_on_click`), that one line written into the file as it is, so the user's
+    /// other lines and comments stay.
+    /// Writes the overlay's mode and Quick markup switch into the settings file (`mode`,
+    /// `quick_markup`) when they changed, so they outlast a restart, as Snipping Tool's do.
+    fn write_choices(&mut self, (mode, quick_markup): (Mode, bool)) {
+        let name = crate::command::name_from_mode(mode);
+        let (mode_changed, quick_changed) =
+            changed_choices(&self.settings.screenshots, name, quick_markup);
+        if mode_changed {
+            self.remember(|s| s.screenshots.mode = name);
+            let value = format!("\"{}\"", name.as_str());
+            self.write_setting("screenshots", "mode", &value, |s| {
+                s.screenshots.mode == name
+            });
+        }
+        if quick_changed {
+            self.remember(|s| s.screenshots.quick_markup = quick_markup);
+            let value = if quick_markup { "true" } else { "false" };
+            self.write_setting("screenshots", "quick_markup", value, |s| {
+                s.screenshots.quick_markup == quick_markup
+            });
+        }
+    }
+
+    fn remember_copy_on_click(&mut self, on: bool) {
+        self.remember(|s| s.screenshots.picker_copy_on_click = on);
+        let format = self.settings.screenshots.picker_copy_format;
+        for e in &self.editors {
+            e.set_picker_options(on, format);
+        }
+        let value = if on { "true" } else { "false" };
+        self.write_setting("screenshots", "picker_copy_on_click", value, |s| {
+            s.screenshots.picker_copy_on_click == on
+        });
+    }
+
+    /// The Text extractor's switches changed on its bar: each one that did is remembered in
+    /// the settings file's `[text]` (`extractor_auto_copy`, `extractor_remove_line_breaks`),
+    /// as [`App::remember_copy_on_click`] writes its own.
+    fn remember_extractor(&mut self, options: ExtractorOptions) {
+        let value = |on: bool| if on { "true" } else { "false" };
+        if self.settings.text.extractor_auto_copy != options.auto_copy {
+            let on = options.auto_copy;
+            self.remember(|s| s.text.extractor_auto_copy = on);
+            self.write_setting("text", "extractor_auto_copy", value(on), |s| {
+                s.text.extractor_auto_copy == on
+            });
+        }
+        if self.settings.text.extractor_remove_line_breaks != options.remove_line_breaks {
+            let on = options.remove_line_breaks;
+            self.remember(|s| s.text.extractor_remove_line_breaks = on);
+            self.write_setting("text", "extractor_remove_line_breaks", value(on), |s| {
+                s.text.extractor_remove_line_breaks == on
+            });
+        }
+    }
+
+    /// The Start bar's sound switches changed: each one that did is remembered in the
+    /// settings file (`[recording] system_sound`, `microphone`), as
+    /// [`App::remember_extractor`] writes its own.
+    fn remember_record_sound(&mut self, (system_sound, microphone): (bool, bool)) {
+        let value = |on: bool| if on { "true" } else { "false" };
+        if self.settings.recording.system_sound != system_sound {
+            self.remember(|s| s.recording.system_sound = system_sound);
+            self.write_setting("recording", "system_sound", value(system_sound), |s| {
+                s.recording.system_sound == system_sound
+            });
+        }
+        if self.settings.recording.microphone != microphone {
+            self.remember(|s| s.recording.microphone = microphone);
+            self.write_setting("recording", "microphone", value(microphone), |s| {
+                s.recording.microphone == microphone
+            });
+        }
+    }
+
+    /// The overlay's hint "Hold Ctrl to look closer" showed, or Ctrl showed the lens: its
+    /// count is remembered in the settings file (`[screenshots] magnifier_hint_shown`), as
+    /// [`App::remember_copy_on_click`] writes its own.
+    fn remember_magnifier_hint(&mut self, times: u8) {
+        if self.settings.screenshots.magnifier_hint_shown == times {
+            return;
+        }
+        self.remember(|s| s.screenshots.magnifier_hint_shown = times);
+        self.write_setting(
+            "screenshots",
+            "magnifier_hint_shown",
+            &times.to_string(),
+            |s| s.screenshots.magnifier_hint_shown == times,
+        );
+    }
+
+    /// Makes `set`, a choice Core remembers itself (the overlay's mode, the last tool...), in
+    /// the settings in use, and in the settings that wait for the capture's end, which were
+    /// read before the choice: the file gets it too ([`App::write_setting`]).
+    fn remember(&mut self, set: impl Fn(&mut Settings)) {
+        set(&mut self.settings);
+        if let Some(waiting) = self.deferred.as_mut() {
+            set(waiting);
+        }
+    }
+
+    /// Writes `key = value` into the settings file's `[section]`, that one line, so the
+    /// user's other lines and comments stay; only if the file then reads back with `ok`.
+    /// The shared atomic writer does it.
+    fn write_setting(
+        &self,
+        section: &'static str,
+        key: &'static str,
+        value: &str,
+        ok: impl Fn(&Settings) -> bool,
+    ) {
+        let edit = snip_settings::Edit::Set {
+            section,
+            key,
+            value: value.to_owned(),
+        };
+        match snip_settings::write_values(&self.settings_path, &[edit], ok) {
+            Ok(_) => {}
+            Err(snip_settings::WriteError::Unreadable(_)) => warn!(
+                key,
+                "settings: not written: the file exists but cannot be read"
+            ),
+            Err(snip_settings::WriteError::WouldNotRead) => {
+                warn!(key, "settings: not written: the file would not read back");
+            }
+            Err(snip_settings::WriteError::Io(e)) => {
+                warn!(key, "settings: cannot write the setting: {e}");
+            }
+        }
+    }
+
+    /// The colour picker's value `text` was clicked on its bar at `at`: it goes to the
+    /// clipboard as text and, when `copied_toast` is on, the toast says "Colour copied" on
+    /// that monitor (`ColorPicker/ConfirmationMessage`). No sound and no
+    /// corner card: no screenshot was taken.
+    fn copy_colour(&mut self, text: &str, at: Rect) {
+        match snip_output::clipboard::copy_text(text) {
+            Ok(()) => {
+                info!(text, "colour picker: the value is on the clipboard");
+                if toast_wanted(false, &self.settings.screenshots) {
+                    self.waiting.toast = Some((at, ToastSays::ColourCopied));
+                }
+            }
+            Err(e) => warn!("colour picker: cannot copy the value: {e}"),
+        }
+    }
+
+    /// The Text extractor's `text`: it goes to the clipboard as text and, when
+    /// `copied_toast` is on, the toast says "Text copied" on the monitor of `at`, the
+    /// extractor's bar. No sound, no corner card and no auto-save: no screenshot was taken.
+    /// The text is never logged.
+    fn copy_extracted_text(&mut self, text: &str, at: Rect) {
+        match snip_output::clipboard::copy_text(text) {
+            Ok(()) => {
+                info!("text extractor: the text is on the clipboard");
+                if toast_wanted(false, &self.settings.screenshots) {
+                    self.waiting.toast = Some((at, ToastSays::TextCopied));
+                }
+            }
+            Err(e) => warn!("text extractor: cannot copy the text: {e}"),
+        }
+    }
+
+    /// Starts the delivery of `region` of `frozen`: the graphics card copies the selection
+    /// back while the UI thread goes on (an overlay's exit fade keeps its frames); a later
+    /// turn takes the picture ([`App::poll_reading`], [`App::on_read`]), hands it to the
+    /// clipboard's thread and saves it, and the clipboard's answer ([`App::on_copied`]) lets
+    /// the sound, the toast and, when `corner_card`, the preview follow. `save_as` opens the
+    /// Save as dialog; otherwise `auto_save` decides. Quick markup's `drawing`, if any, is
+    /// painted in on the graphics card first and read back with it ([`flatten_frozen`]), or,
+    /// if that fails, into the picture once it is back ([`flatten`]); without one, the
+    /// picture goes out as it was read.
+    fn deliver(
+        &mut self,
+        region: Region,
+        drawing: Option<Document>,
+        save_as: bool,
+        mut frozen: Frozen,
+        corner_card: bool,
+    ) {
+        let confirmed = Instant::now();
+        // Confirmed before a pointer-free picture came in (a quick Enter in Full screen
+        // mode, a fast drag): Snipping Tool never has the pointer in a capture, so the
+        // read-back waits for it, no longer than the freeze would have.
+        if frozen.clean_pending() {
+            let settled = frozen.settle();
+            for (index, note) in frozen.notes().iter().enumerate() {
+                let clean = note.clean();
+                if settled.contains(&note.monitor) {
+                    info!(
+                        monitor = index,
+                        method = ?note.method,
+                        clean_ms = clean.ms(),
+                        replaced = clean.ms().is_some(),
+                        waited_ms = ms_since(confirmed),
+                        "capture: confirmed before the pointer-free picture; waited for it"
+                    );
+                }
+            }
+        }
+        // An earlier capture still on the graphics card goes out first (two captures within
+        // a frame or two).
+        self.poll_reading(true);
+        // The last capture's breakdown, if its windows never showed.
+        if let Some(d) = self.waiting.timing.take() {
+            d.log();
+        }
+        // With a drawing, it is painted in on the graphics card and read back once; if that
+        // fails, the picture is read back and the drawing painted in after (`with_drawing`,
+        // which decides what goes out when that fails too).
+        let flattened = match (&drawing, &self.overlay) {
+            (Some(doc), Some(overlay)) => {
+                let started = Instant::now();
+                match flatten_frozen(&overlay.renderer(), &frozen, doc, &region) {
+                    Ok(picture) => {
+                        info!(
+                            objects = doc.objects().count(),
+                            ms = ms_since(started),
+                            "capture: drawing flattened"
+                        );
+                        Some(picture)
+                    }
+                    Err(e) => {
+                        warn!("capture: cannot paint the drawing in on the graphics card: {e}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let (coming, drawing) = match flattened {
+            Some(picture) => (Coming::Flattened(picture), None),
+            None => match start_read(&frozen, &region) {
+                Ok(r) => (Coming::Read(r), drawing),
+                Err(e) => {
+                    error!("capture: cannot read the selection back: {e}");
+                    return;
+                }
+            },
+        };
+        drop(frozen);
+        let id = self.next_capture;
+        self.next_capture += 1;
+        self.stage = Stage::Reading(id);
+        self.waiting.timing = Some(Delivery {
+            capture: id,
+            confirmed,
+            read_ms: None,
+            copy_ms: None,
+            toast: None,
+            card: None,
+            over_fade: false,
+        });
+        self.reading = Some(Reading {
+            id,
+            coming,
+            bounds: region_bounds(&region),
+            drawing: drawing.map(|d| (d, region)),
+            save_as,
+            corner_card,
+            started: confirmed,
+        });
+        // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
+        self.poll_reading(false);
+    }
+
+    /// Takes the picture being read back once the graphics card has copied it, without
+    /// waiting; with `wait`, or past [`READ_LIMIT`], waits for it.
+    fn poll_reading(&mut self, wait: bool) {
+        let Some(r) = self.reading.as_mut() else {
+            return;
+        };
+        let result = match &mut r.coming {
+            Coming::Flattened(picture) => {
+                let empty = Picture {
+                    bitmap: Bitmap::new(snip_geometry::Size { w: 0, h: 0 }),
+                    all_black: false,
+                };
+                Ok(Some(std::mem::replace(picture, empty)))
+            }
+            Coming::Read(rb) if wait || r.started.elapsed() >= READ_LIMIT => rb.wait().map(Some),
+            Coming::Read(rb) => rb.poll(),
+        };
+        match result {
+            Ok(None) => {}
+            Ok(Some(picture)) => {
+                if let Some(r) = self.reading.take() {
+                    self.on_read(r, picture);
+                }
+            }
+            Err(e) => {
+                error!("capture: cannot read the selection back: {e}");
+                self.reading = None;
+                self.stage = Stage::Idle;
+                self.waiting.timing = None;
+            }
+        }
+    }
+
+    /// The picture of `r` is back: copies it without waiting for the clipboard, saves it
+    /// and has the toast and the card wait for the clipboard's answer.
+    /// `bitmap`, read back for `region` (whose bounds are `bounds`), with Quick markup's
+    /// drawing painted in and cut to the region. If that fails the capture still goes out
+    /// without the drawing, unless the drawing hides part of the picture
+    /// ([`drawing_outcome`]): then the device is recovered and the painting tried once more,
+    /// and if that fails too nothing goes out.
+    fn with_drawing(
+        &mut self,
+        bitmap: Bitmap,
+        doc: &Document,
+        region: &Region,
+        bounds: Rect,
+    ) -> DrawingOutcome {
+        let hides = hides_part(doc);
+        let origin = Point {
+            x: bounds.left,
+            y: bounds.top,
+        };
+        let started = Instant::now();
+        let no_renderer = || {
+            WinError::new(
+                "capture: no renderer for the drawing",
+                windows::Win32::Foundation::E_FAIL.0,
+            )
+        };
+        let mut result = match &self.overlay {
+            Some(overlay) => flatten(&overlay.renderer(), &bitmap, doc, origin, region),
+            None => Err(no_renderer()),
+        };
+        if hides
+            && let Err(e) = &result
+            && let Some(overlay) = self.overlay.as_mut()
+        {
+            warn!("capture: cannot paint the blur into the picture, trying again: {e}");
+            result = overlay
+                .device()
+                .and_then(|_| flatten(&overlay.renderer(), &bitmap, doc, origin, region));
+        }
+        match &result {
+            Ok(_) => info!(
+                objects = doc.objects().count(),
+                ms = ms_since(started),
+                "capture: drawing flattened"
+            ),
+            Err(e) if hides => error!(
+                "capture: cannot paint the drawing into the picture; it hides part of it, so                  nothing is copied or saved: {e}"
+            ),
+            Err(e) => {
+                error!("capture: cannot paint the drawing into the picture; copied without it: {e}")
+            }
+        }
+        drawing_outcome(hides, result, bitmap)
+    }
+
+    /// Capture `r` had a drawing that hides part of its picture and could not be painted
+    /// in: nothing reaches the clipboard or a file. It ends as a failed copy does (no sound,
+    /// no toast, the card's "Couldn't copy that image."), the card showing the picture with
+    /// what the drawing hid covered.
+    fn withhold(&mut self, r: &Reading, plain: Bitmap, error: WinError, black: bool) {
+        let id = r.id;
+        let card = match &r.drawing {
+            Some((doc, _)) => masked(
+                plain,
+                doc,
+                Point {
+                    x: r.bounds.left,
+                    y: r.bounds.top,
+                },
+            ),
+            None => plain,
+        };
+        if let Some(d) = self.waiting.timing.as_mut().filter(|d| d.capture == id) {
+            d.read_ms = Some(ms_since(d.confirmed));
+        }
+        self.stage = self.stage.read(id);
+        self.waiting.toast = None;
+        self.preview = None;
+        self.last = Some(LastCapture::new(
+            id,
+            Arc::new(card),
+            black,
+            false,
+            r.corner_card,
+        ));
+        self.show_preview();
+        self.on_copied(id, Err(snip_output::ClipError::Win(error)), Instant::now());
+        self.forget_finished_capture();
+    }
+
+    fn on_read(&mut self, r: Reading, picture: Picture) {
+        let Picture {
+            bitmap,
+            all_black: black,
+        } = picture;
+        let bitmap = match &r.drawing {
+            Some((doc, region)) => match self.with_drawing(bitmap, doc, region, r.bounds) {
+                DrawingOutcome::Deliver(b) => b,
+                DrawingOutcome::Withhold { plain, error } => {
+                    self.withhold(&r, plain, error, black);
+                    return;
+                }
+            },
+            None => bitmap,
+        };
+        if let Some(d) = self.waiting.timing.as_mut().filter(|d| d.capture == r.id) {
+            d.read_ms = Some(ms_since(d.confirmed));
+        }
+        if black && !r.corner_card {
+            warn!("capture: the picture is all black (protected content?)");
+        }
+        let id = r.id;
+        let bitmap = Arc::new(bitmap);
+        self.stage = self.stage.read(id);
+        let mb = self.mailbox.clone();
+        snip_output::copy_image_then(Arc::clone(&bitmap), move |result| {
+            mb.send(Event::Copied {
+                capture: id,
+                result,
+                at: Instant::now(),
+            });
+        });
+        // Where an auto-save goes, known before the toast says whether it saves.
+        let plan = file_plan(r.save_as, self.settings.screenshots.auto_save, || {
+            self.screenshots_folder()
+        });
+        let auto_save = matches!(plan, FilePlan::AutoInto(_) | FilePlan::Cannot(_));
+        // The toast shows once the copy has answered, over the overlay's exit fade if it
+        // still runs (`show_waiting`); `on_copied` drops it if it is not wanted.
+        self.waiting.toast = Some((
+            r.bounds,
+            ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
+        ));
+        self.preview = None;
+        let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
+        // Once the copy is under way, so it waits for nothing.
+        last.hidden = hidden_from_capture(r.bounds);
+        self.last = Some(last);
+        let format = self.settings.screenshots.format;
+        match plan {
+            FilePlan::Nothing => {}
+            FilePlan::AskWhere => {
+                let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
+                if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
+                    self.queue_save(id, SaveTarget::Exact(path), format);
+                }
+            }
+            FilePlan::AutoInto(folder) => {
+                let name = file_name(Kind::Screenshot, local_now(), extension(format));
+                self.queue_save(id, SaveTarget::Auto { folder, name }, format);
+            }
+            FilePlan::Cannot(reason) => {
+                warn!("capture: not saved: {reason}");
+                if let Some(last) = &mut self.last {
+                    last.save_failed = Some((SaveFailure::FolderMissing, reason));
+                }
+            }
+        }
+        self.show_preview();
+        self.forget_finished_capture();
+    }
+
+    /// The clipboard's thread placed the picture of `capture` at `at`, or could not: the
+    /// sound plays, and the toast and the card may show.
+    fn on_copied(&mut self, capture: u64, result: Result<(), snip_output::ClipError>, at: Instant) {
+        let copy_failed = result.is_err();
+        let Some(stage) = self.stage.answer(capture, !copy_failed) else {
+            if let Err(e) = result {
+                warn!("an earlier capture was not copied: {e}");
+            }
+            return;
+        };
+        self.stage = stage;
+        if let Err(e) = &result {
+            warn!("capture: not copied: {e}");
+        }
+        let size = self
+            .last
+            .as_ref()
+            .filter(|l| l.id == capture)
+            .map(|l| l.bitmap.size);
+        let timing = self
+            .waiting
+            .timing
+            .as_mut()
+            .filter(|d| d.capture == capture);
+        // From the confirmation to the bitmap placed, on the clipboard's thread.
+        let on_clipboard_ms = timing
+            .as_ref()
+            .map(|d| at.saturating_duration_since(d.confirmed).as_secs_f64() * 1000.0);
+        if let Some(d) = timing {
+            d.copy_ms = on_clipboard_ms.zip(d.read_ms).map(|(all, read)| all - read);
+        }
+        info!(
+            ms = on_clipboard_ms,
+            w = size.map(|s| s.w),
+            h = size.map(|s| s.h),
+            "capture: on the clipboard"
+        );
+        if sound_wanted(copy_failed, &self.settings.screenshots) {
+            crate::sound::play_capture_sound();
+        }
+        if !toast_wanted(copy_failed, &self.settings.screenshots) {
+            self.waiting.toast = None;
+        }
+        if let Some(last) = self.last.as_mut().filter(|l| l.id == capture) {
+            last.copy_failed = copy_failed;
+            last.copied_at = Some(at);
+        }
+    }
+
+    fn screenshots_folder(&self) -> Result<PathBuf, String> {
+        let configured = &self.settings.screenshots.folder;
+        if configured.is_empty() {
+            snip_win::screenshots_folder()
+                .map_err(|e| format!("the Screenshots folder is unknown ({e})"))
+        } else {
+            Ok(PathBuf::from(configured))
+        }
+    }
+
+    /// Saves `capture` (the last one, or one kept for its notification) to `target`.
+    fn queue_save(&mut self, capture: u64, target: SaveTarget, format: ImageFormat) {
+        let bitmap = match self.last.as_ref().filter(|l| l.id == capture) {
+            Some(last) => Arc::clone(&last.bitmap),
+            None => match self.kept.get_mut(capture).and_then(Kept::picture) {
+                Some(picture) => picture,
+                None => return,
+            },
+        };
+        if self.saver.is_none() {
+            self.saver = SaveWorker::start(self.mailbox.clone());
+        }
+        let job = SaveJob {
+            capture,
+            bitmap,
+            target,
+            format,
+        };
+        let sent = self
+            .saver
+            .as_ref()
+            .and_then(|s| s.jobs.as_ref())
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        match self.last.as_mut().filter(|l| l.id == capture) {
+            Some(last) if sent => last.saving = true,
+            Some(last) => {
+                let reason = "the saving thread cannot start".to_owned();
+                last.save_failed = Some((SaveFailure::Other, reason));
+            }
+            None if !sent => warn!("capture: not saved: the saving thread cannot start"),
+            None => {}
+        }
+    }
+
+    fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
+        if let (SaveOutcome::Saved(path), Some(kept)) = (&outcome, self.kept.get_mut(capture)) {
+            kept.saved = Some(path.clone());
+        }
+        let Some(last) = self.last.as_mut().filter(|l| l.id == capture) else {
+            match outcome {
+                SaveOutcome::NeedsOtherFolder { reason, .. } => {
+                    warn!("an earlier capture was not saved: {reason}");
+                }
+                SaveOutcome::Saved(_) => info!("an earlier capture: saved"),
+            }
+            return;
+        };
+        last.saving = false;
+        match outcome {
+            SaveOutcome::Saved(path) => {
+                info!("capture: saved");
+                last.saved = Some(path.clone());
+                last.save_failed = None;
+                // Editors opened from the card while this save ran take the file's name.
+                let waiting = std::mem::take(&mut last.editors_waiting);
+                for e in self.editors.iter().filter(|e| waiting.contains(&e.hwnd())) {
+                    e.file_saved(path.clone());
+                }
+            }
+            SaveOutcome::NeedsOtherFolder { reason, kind } => {
+                warn!(?kind, "capture: not saved: {reason}");
+                last.save_failed = Some((kind, reason));
+                // The preview shows again with "Save elsewhere".
+                self.show_preview();
+            }
+        }
+        self.forget_finished_capture();
+    }
+
+    /// Has the corner card of the last capture show on a later turn of the loop, once the
+    /// copy has answered and the overlay does not need the UI thread (`show_waiting`). A
+    /// card still showing then gives it its place: "Save elsewhere"
+    /// coming to a capture's card does not enter again. A capture drops the card at once
+    /// before this (`on_read`, `withhold`).
+    fn show_preview(&mut self) {
+        self.waiting.card = true;
+    }
+
+    /// Whether a capture's news goes to a Windows notification rather than the corner card:
+    /// `[screenshots] notification = "windows"` and a notifier that works.
+    fn uses_notification(&self) -> bool {
+        self.settings.screenshots.notification == Notification::Windows
+            && self.notifier.as_ref().is_some_and(|n| n.available())
+    }
+
+    /// Shows the corner card of the last capture now, if it should show, or hands its
+    /// Windows notification to the notifier ([`App::uses_notification`]). True if either
+    /// happened.
+    fn show_card(&mut self) -> bool {
+        if self.uses_notification() {
+            return self.notify_last();
+        }
+        // A card still showing gives its place to this one ([`Preview::show`]); without a
+        // new card it goes at once.
+        let old = self.preview.take();
+        let (Some(last), Some(overlay)) = (self.last.as_mut(), self.overlay.as_mut()) else {
+            return false;
+        };
+        self.clip_card = None;
+        let note = last.note();
+        if !last.corner_card || !preview_wanted(&note, &self.settings.screenshots) {
+            last.preview_open = false;
+            return false;
+        }
+        if let Err(e) = overlay.device() {
+            warn!("preview: the renderer is lost: {e}");
+            last.preview_open = false;
+            return false;
+        }
+        let mb = self.mailbox.clone();
+        let id = last.id;
+        let shown = Preview::show(
+            &overlay.renderer(),
+            &self.card_slot,
+            &last.bitmap,
+            note,
+            last.auto_save,
+            self.settings.screenshots.preview_seconds,
+            move |action| {
+                mb.send(Event::Preview {
+                    capture: id,
+                    action,
+                })
+            },
+            old,
+        );
+        match shown {
+            Ok(p) => {
+                self.preview = Some(p);
+                last.preview_open = true;
+                true
+            }
+            Err(e) => {
+                warn!("preview: cannot show: {e}");
+                last.preview_open = false;
+                false
+            }
+        }
+    }
+
+    /// Hands the Windows notification of the last capture to the notifier, if `preview`
+    /// (or `preview_errors`) wants one: a channel send, the work is the notifier's thread's.
+    /// The capture is kept for a click; the one that has to go for it loses its
+    /// notification. Unlike the card, it is shown for a game's instant capture too: Windows
+    /// holds it back while a full-screen game runs and leaves it in the notification centre.
+    fn notify_last(&mut self) -> bool {
+        self.preview = None;
+        let (Some(last), Some(notifier)) = (self.last.as_mut(), self.notifier.as_mut()) else {
+            return false;
+        };
+        last.preview_open = false;
+        let note = last.note();
+        if !preview_wanted(&note, &self.settings.screenshots) {
+            return false;
+        }
+        let gone = self.kept.keep(Kept::new(
+            last.id,
+            Arc::clone(&last.bitmap),
+            last.saved.clone(),
+            last.corner_card,
+        ));
+        if let Some(gone) = gone {
+            notifier.withdraw(gone);
+        }
+        notifier.show(Notice {
+            capture: last.id,
+            note,
+            auto_save: last.auto_save,
+            picture: Arc::clone(&last.bitmap),
+            copied_at: last.copied_at.take(),
+            clip: None,
+        });
+        true
+    }
+
+    /// Windows refused the notification of `n`'s capture (the worker hands it back; the
+    /// notifier is unavailable from now on): that capture's corner card shows instead, if it
+    /// is still the latest capture and may have a card. The capture comes back as the last
+    /// one from the notice and the kept picture's file if it was already let go.
+    fn on_notification_refused(&mut self, n: Notice) {
+        if let Some(clip) = n.clip {
+            info!(
+                capture = n.capture,
+                "notification: a recording's refused; the corner card shows"
+            );
+            self.show_clip_card(n.capture, clip, n.auto_save);
+            return;
+        }
+        let latest = self.next_capture.saturating_sub(1);
+        let Some(kept) = self.kept.get(n.capture) else {
+            return;
+        };
+        if n.capture != latest || !kept.corner_card {
+            info!(
+                capture = n.capture,
+                "notification: refused for a capture that has no card now"
+            );
+            return;
+        }
+        if self.last.as_ref().is_some_and(|l| l.id != n.capture) {
+            return;
+        }
+        let saved = kept.saved.clone();
+        let last = self.last.get_or_insert_with(|| {
+            let mut l =
+                LastCapture::new(n.capture, Arc::clone(&n.picture), false, n.auto_save, true);
+            l.saved = saved;
+            l
+        });
+        match n.note {
+            PreviewNote::SaveFailed { reason, kind } => last.save_failed = Some((kind, reason)),
+            PreviewNote::CopyFailed => last.copy_failed = true,
+            PreviewNote::MaybeProtected => last.black = true,
+            note @ PreviewNote::HidesItself { .. } => last.hidden = Some(note),
+            PreviewNote::None | PreviewNote::ClipSaved { .. } | PreviewNote::ClipMessage { .. } => {
+            }
+        }
+        info!(
+            capture = n.capture,
+            "notification: refused; the corner card shows"
+        );
+        self.show_preview();
+    }
+
+    /// A click on a Windows notification, with the arguments of the part clicked: opens the
+    /// editor on that capture as a click on the card does, or asks where to save it after a
+    /// failed save. A capture no longer kept (Core started again since, or more captures
+    /// came after it) opens nothing; that is logged.
+    fn on_notification(&mut self, args: &str) {
+        let Some((session, capture, click)) = parse_launch(args) else {
+            if args.is_empty() {
+                info!("notification: activated without arguments");
+            } else {
+                warn!(
+                    args,
+                    "notification: a click with arguments Facet does not know"
+                );
+            }
+            return;
+        };
+        let earlier_run = session != self.session;
+        if !earlier_run && matches!(click, Click::Clip | Click::Folder | Click::CopyFile) {
+            self.on_clip_click(capture, click);
+            return;
+        }
+        if earlier_run || self.kept.get(capture).is_none() {
+            info!(
+                capture,
+                earlier_run, "notification: that capture is no longer kept; nothing opens"
+            );
+            return;
+        }
+        let action = match click {
+            Click::Open => PreviewAction::Open,
+            Click::SaveElsewhere => PreviewAction::SaveElsewhere,
+            Click::Clip | Click::Folder | Click::CopyFile => return,
+        };
+        info!(capture, ?action, "notification: clicked");
+        if self.last.as_ref().is_some_and(|l| l.id == capture) {
+            self.on_preview(capture, action);
+            return;
+        }
+        match action {
+            PreviewAction::Open => {
+                let Some(kept) = self.kept.get_mut(capture) else {
+                    return;
+                };
+                let Some(picture) = kept.picture() else {
+                    return;
+                };
+                let file = kept.saved.clone();
+                // Windows shows its notifications on the primary monitor.
+                let near = primary_work_area().ok().map(|(r, _)| r);
+                if let Err(e) = self.open_editor(picture, file, near) {
+                    warn!("notification: cannot open the editor: {e}");
+                }
+            }
+            PreviewAction::SaveElsewhere => self.save_elsewhere(capture),
+            PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
+        }
+    }
+
+    /// Shows the "copied" toast on the monitor that holds most of `area`, saying `says`
+    /// ("saved" too when an auto-save is under way). One still showing gives it its place
+    /// (no second entrance; [`Toast::show`]); a capture drops it at once
+    /// before this (`capture`, `clear_for_menu_capture`).
+    fn show_toast(&mut self, area: Rect, says: ToastSays) {
+        #[cfg(test)]
+        if let ToastSays::Say(_, line) = says {
+            self.toasts_said.push(line);
+        }
+        let old = self.toast.take();
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if let Err(e) = overlay.device() {
+            warn!("toast: the renderer is lost: {e}");
+            return;
+        }
+        match Toast::show(&overlay.renderer(), &self.toast_slot, area, says, old) {
+            Ok(t) => self.toast = Some(t),
+            Err(e) => warn!("toast: cannot show: {e}"),
+        }
+    }
+
+    // ---------- Windows' Alt+PrtScn ----------
+
+    /// Alt+PrtScn went to Windows at `seen`: with `copied_toast` on, the clipboard
+    /// is listened to for [`WINDOW_COPY_WAIT`], and the first update with a bitmap shows
+    /// "Window copied to clipboard" on the monitor of the active window, which Windows
+    /// copies. Listened to only then, so no other clipboard change wakes Core.
+    fn on_window_copy(&mut self, seen: Instant) {
+        if !self.settings.screenshots.copied_toast || self.paused || self.overlay.is_none() {
+            return;
+        }
+        let Some(area) = snip_win::active_window_area() else {
+            return;
+        };
+        // The window Windows copies, while it is still the active one: one affinity read,
+        // its name only when it hides.
+        self.window_copy_hidden = snip_win::foreground_hides();
+        if let Some(h) = &self.window_copy_hidden {
+            warn!(
+                window = h.name.as_str(),
+                pid = h.pid,
+                black = h.hides == snip_win::Hides::Black,
+                "alt+prtscn: the active window hides itself from screenshots"
+            );
+        }
+        if self.window_copy.arm(seen, area)
+            && let Err(e) = snip_win::listen_to_clipboard(self.hwnd.0 as isize, true)
+        {
+            warn!("alt+prtscn: cannot listen to the clipboard: {e}");
+            self.window_copy.disarm();
+            return;
+        }
+        // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
+        // Setting it again restarts it. If it fails, the next clipboard update past the wait
+        // ends it.
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                WINDOW_COPY_TIMER,
+                WINDOW_COPY_WAIT.as_millis() as u32,
+                None,
+            )
+        };
+    }
+
+    /// The clipboard changed while an Alt+PrtScn waits: the toast if it now holds a bitmap
+    /// another program placed (only the formats and the owner are asked, never the
+    /// contents).
+    fn on_clipboard_changed(&mut self) {
+        if !self.window_copy.is_armed() {
+            return;
+        }
+        let shown = self
+            .window_copy
+            .on_update(Instant::now(), snip_win::clipboard_has_foreign_bitmap());
+        if !self.window_copy.is_armed() {
+            self.stop_listening_to_clipboard();
+        }
+        if let Some((seen, area)) = shown {
+            let copied_ms = ms_since(seen);
+            let t = Instant::now();
+            let says = window_copy_says(self.window_copy_hidden.as_ref());
+            self.show_toast(area, says);
+            info!(
+                copied_ms,
+                hidden = self.window_copy_hidden.is_some(),
+                toast_ms = ms_since(t),
+                shown = self.toast.is_some(),
+                "alt+prtscn: toast"
+            );
+        }
+    }
+
+    /// [`WINDOW_COPY_TIMER`] fired: no copy came in time, the listener goes.
+    fn end_window_copy_wait(&mut self) {
+        self.window_copy.disarm();
+        self.stop_listening_to_clipboard();
+    }
+
+    fn stop_listening_to_clipboard(&mut self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), WINDOW_COPY_TIMER) };
+        // Fails harmlessly when the window was not listening.
+        let _ = snip_win::listen_to_clipboard(self.hwnd.0 as isize, false);
+    }
+
+    fn on_preview(&mut self, capture: u64, action: PreviewAction) {
+        let Some(last) = self.last.as_mut().filter(|l| l.id == capture) else {
+            return;
+        };
+        last.preview_open = false;
+        // The capture's card has ended. A recording's card shown since (it took the card's
+        // place, as each card shows alone) stays.
+        if self.clip_card.is_none() {
+            self.preview = None;
+        }
+        match action {
+            PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
+            PreviewAction::Open => {
+                let from = editor_from_card(last);
+                // The card shows on the primary monitor's work area: the editor opens there.
+                let near = primary_work_area().ok().map(|(r, _)| r);
+                match self.open_editor(from.picture, from.file, near) {
+                    Ok(()) => {
+                        let hwnd = self.editors.last().map(Editor::hwnd);
+                        if let (true, Some(hwnd)) = (from.file_coming, hwnd)
+                            && let Some(last) = self.last.as_mut().filter(|l| l.id == capture)
+                        {
+                            last.editors_waiting.push(hwnd);
+                        }
+                    }
+                    Err(e) => warn!("preview: cannot open the editor: {e}"),
+                }
+            }
+            PreviewAction::SaveElsewhere => self.save_elsewhere(capture),
+        }
+        self.forget_finished_capture();
+    }
+
+    /// "Save elsewhere": asks where, then saves `capture` there.
+    fn save_elsewhere(&mut self, capture: u64) {
+        // The dialog is modal: an overlay still fading out would stop under it.
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.end_exit();
+        }
+        let suggested = file_name(
+            Kind::Screenshot,
+            local_now(),
+            extension(self.settings.screenshots.format),
+        );
+        if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
+            self.queue_save(capture, SaveTarget::Exact(path), format);
+        }
+    }
+
+    /// Lets go of the last picture once its preview is gone (and none waits to show) and
+    /// nothing saves it.
+    fn forget_finished_capture(&mut self) {
+        if !self.waiting.card
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|l| !l.saving && !l.preview_open)
+        {
+            self.last = None;
+        }
+    }
+
+    // ---------- Settings ----------
+
+    fn reload_settings(&mut self) {
+        let new = match std::fs::read_to_string(&self.settings_path) {
+            Ok(text) => snip_settings::parse(&text),
+            Err(e) => {
+                warn!("settings: cannot read the file ({e}); the last good settings stay");
+                if self.settings_retries < SETTINGS_RETRIES
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.settings_retries += 1;
+                    let mb = self.mailbox.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("snip-settings-retry".into())
+                        .spawn(move || {
+                            std::thread::sleep(SETTINGS_RETRY_GAP);
+                            mb.send(Event::SettingsRetry);
+                        });
+                }
+                return;
+            }
+        };
+        match new {
+            Ok(new) => {
+                self.apply(new);
+            }
+            Err(e) => warn!("settings: {e}; the last good settings stay"),
+        }
+    }
+
+    /// Reads the settings file once more, now that the folder is watched, and applies it
+    /// ([`App::apply`]; nothing happens when it is as read at start). A write between the
+    /// first read and the watcher's start, such as "Done" on a first-run page an earlier
+    /// Core left open, would otherwise wait for the next change of the file. A file that
+    /// cannot be read or parsed is left alone here: the start already said so.
+    fn reread_after_watch_start(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.settings_path)
+            && let Ok(new) = snip_settings::parse(&text)
+        {
+            self.apply(new);
+        }
+    }
+
+    /// Applies `new`, the settings file read again; only what changed is touched. Keys are
+    /// registered again only where their binding or switch changed; a key another program
+    /// holds is left out and reported, the others apply. While a capture is under way
+    /// ([`App::capture_in_progress`]) nothing is touched: the settings are kept and applied
+    /// when it ends, and the report says `deferred`.
+    pub fn apply(&mut self, mut new: Settings) -> Applied {
+        // Once done, first run stays done while Core runs: a file written again without the
+        // key (by hand, by a test harness) changes nothing.
+        if self.first_run_done {
+            new.general.first_run_done = true;
+        }
+        if self.capture_in_progress() {
+            // Settings the same as in use replace any that waited: the change was undone.
+            let waits = new != self.settings;
+            self.deferred = waits.then_some(new);
+            self.applied.deferred = waits;
+            if waits {
+                info!("settings: a capture is under way; the changes wait for its end");
+            }
+            return self.applied.clone();
+        }
+        self.deferred = None;
+        self.applied.deferred = false;
+        self.apply_now(new);
+        self.applied.clone()
+    }
+
+    fn apply_now(&mut self, new: Settings) {
+        if new == self.settings {
+            return;
+        }
+        let old = std::mem::replace(&mut self.settings, new);
+        info!("settings: changes applied");
+        // "Done" on the first-run page: the keys and the Windows settings, at once.
+        let done_now = !self.first_run_done && self.settings.general.first_run_done;
+        if done_now {
+            self.first_run_done = true;
+            info!("first run done: Facet takes its keys");
+        }
+        let (a, b) = (&old.screenshots, &self.settings.screenshots);
+        if a.mode != b.mode || a.quick_markup != b.quick_markup {
+            self.remembered = None;
+        }
+        self.tools.set_setting(b.start_tool);
+        if done_now
+            || old.shortcuts != self.settings.shortcuts
+            || old.text.enabled != self.settings.text.enabled
+        {
+            self.install_keys();
+        }
+        if old.general.tray_icon != self.settings.general.tray_icon {
+            self.sync_tray();
+        }
+        let auto_copy = self.settings.screenshots.auto_copy_edits;
+        if old.screenshots.auto_copy_edits != auto_copy {
+            for e in &self.editors {
+                e.set_auto_copy(auto_copy);
+            }
+        }
+        let (a, b) = (&old.screenshots, &self.settings.screenshots);
+        let picker = (b.picker_copy_on_click, b.picker_copy_format);
+        if (a.picker_copy_on_click, a.picker_copy_format) != picker {
+            for e in &self.editors {
+                e.set_picker_options(picker.0, picker.1);
+            }
+        }
+        let (a, b) = (&old.shortcuts, &self.settings.shortcuts);
+        let always_changed = a.always_win_shift_s != b.always_win_shift_s;
+        let system_changed = always_changed
+            || a.take_print_screen != b.take_print_screen
+            || old.general.start_at_sign_in != self.settings.general.start_at_sign_in
+            || old.screenshots.notification != self.settings.screenshots.notification;
+        if done_now || system_changed {
+            let always = self.apply_system();
+            // The first-run page's offer, left at Yes, asks the user's step as the switch does.
+            if always_changed || (done_now && self.settings.shortcuts.always_win_shift_s) {
+                self.show_user_step(always);
+            }
+        }
+    }
+
+    /// Makes the tray icon match `general.tray_icon`: made when it is on and there is none,
+    /// removed when it is off. A failure is logged; the icon is then missing until the
+    /// switch changes again.
+    fn sync_tray(&mut self) {
+        if !self.settings.general.tray_icon {
+            if self.tray.take().is_some() {
+                info!("tray: icon removed");
+            }
+            return;
+        }
+        if self.tray.is_some() {
+            return;
+        }
+        let mb = self.mailbox.clone();
+        let made = (self.tray_factory)(
+            self.paused,
+            Box::new(move |command| mb.send(Event::Tray(command))),
+        );
+        match made {
+            Ok(icon) => {
+                info!("tray: icon added");
+                self.tray = Some(icon);
+                self.prepare_tray_menu();
+            }
+            Err(e) => warn!("tray: cannot add the icon: {e}"),
+        }
+    }
+
+    /// Makes the tray menu's window ahead of its first opening, while there is a tray
+    /// icon and a renderer, so it opens at once. A failure only loses the head start.
+    fn prepare_tray_menu(&mut self) {
+        if self.tray.is_none() {
+            return;
+        }
+        let Some(overlay) = self.overlay.as_ref() else {
+            return;
+        };
+        let t = Instant::now();
+        match TrayMenuWindow::prepare(&overlay.renderer(), &self.tray_menu_slot, &self.settings) {
+            Ok(()) => info!(ms = ms_since(t), "tray menu: window made"),
+            Err(e) => warn!("tray menu: cannot prepare its window: {e}"),
+        }
+    }
+
+    /// Opens snip's menu for a right click at `at` on the tray icon at `icon`.
+    fn open_tray_menu(&mut self, at: Point, icon: Option<Rect>) {
+        self.tray_menu = None;
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if let Err(e) = overlay.device() {
+            warn!("tray menu: the renderer is lost: {e}");
+            return;
+        }
+        let mb = self.mailbox.clone();
+        let opened = TrayMenuWindow::open(
+            &overlay.renderer(),
+            &self.tray_menu_slot,
+            at,
+            icon,
+            crate::tray_menu::menu_content(&self.settings, self.paused),
+            move |item| {
+                mb.send(Event::TrayMenu(match item {
+                    TrayItem::Shortcuts => TrayCommand::PauseToggle,
+                    TrayItem::NewScreenshot => TrayCommand::New,
+                    TrayItem::NewRecording => TrayCommand::Record,
+                    TrayItem::TextExtractor => TrayCommand::TextExtractor,
+                    TrayItem::OpenFacet => TrayCommand::Home,
+                    TrayItem::Settings => TrayCommand::Settings,
+                    TrayItem::Quit => TrayCommand::Quit,
+                }));
+            },
+        );
+        match opened {
+            Ok(menu) => {
+                self.tray_menu = Some(menu);
+                // Open Facet and Settings are a click away: the windows helper starts now
+                // if it does not run, so it is ready by then (it leaves by itself if not).
+                self.open_ui(UiWindow::Warm);
+            }
+            Err(e) => warn!("tray menu: cannot open: {e}"),
+        }
+    }
+
+    /// A capture picked in the tray menu: the menu (hidden as the row was picked) and a
+    /// toast still showing go, and the compositor shows the desktop without them before the
+    /// freeze, as [`Overlay::end_exit`] does for the overlay; Desktop Duplication returns the
+    /// desktop as last composed, which would still hold the menu.
+    /// Keys never come this way, so their path waits for no composition.
+    fn clear_for_menu_capture(&mut self) {
+        self.tray_menu = None;
+        self.toast = None;
+        self.waiting.toast = None;
+        // SAFETY: plain call. On failure the freeze may only show the menu's last frame.
+        let _ = unsafe { DwmFlush() };
+    }
+
+    /// A click or a menu choice of the tray icon. Each does what the command line or the
+    /// pipe's request of the same meaning does.
+    fn on_tray(&mut self, command: TrayCommand) {
+        match command {
+            TrayCommand::New => self.on_command(Command::Capture {
+                mode: None,
+                delay: None,
+            }),
+            TrayCommand::Record => self.on_command(Command::Record { mode: None }),
+            TrayCommand::TextExtractor => {
+                self.open_text_extractor();
+            }
+            TrayCommand::PauseToggle => self.set_paused(!self.paused),
+            TrayCommand::Home => self.on_command(Command::Window(UiWindow::Home)),
+            TrayCommand::Settings => self.on_command(Command::Window(UiWindow::Settings)),
+            TrayCommand::Quit => self.on_command(Command::Quit),
+            TrayCommand::Menu { at, icon } => self.open_tray_menu(at, icon),
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        info!(paused, "pause");
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_paused(paused);
+        }
+        if let Some(menu) = &self.tray_menu {
+            menu.set_paused(paused);
+        }
+        if paused {
+            self.keys = Keys::default();
+            self.routing.reset();
+            self.applied.failed_shortcuts.clear();
+        } else {
+            self.install_keys();
+        }
+        self.apply_system();
+    }
+
+    /// Makes the Windows settings match the settings file and the pause state. Returns where
+    /// the "always" switch stands when its registration was touched. Pausing leaves that
+    /// registration alone: a link that arrives while paused is dropped like a key. Nothing
+    /// until first run is done.
+    fn apply_system(&mut self) -> Option<AlwaysStatus> {
+        if !self.first_run_done {
+            return None;
+        }
+        let mut system = self.system.borrow_mut();
+        let always = system.screenclip(self.settings.shortcuts.always_win_shift_s);
+        system.notification(self.settings.screenshots.notification == Notification::Windows);
+        if self.settings.shortcuts.take_print_screen && !self.paused {
+            system.set(&PRINT_SCREEN, "0");
+        } else {
+            system.restore(&PRINT_SCREEN);
+        }
+        if self.settings.general.start_at_sign_in {
+            match std::env::current_exe() {
+                Ok(exe) => system.set(&STARTUP, &format!("\"{}\"", exe.display())),
+                Err(e) => warn!("startup entry: the program's path is unknown: {e}"),
+            }
+        } else {
+            system.restore(&STARTUP);
+        }
+        always
+    }
+
+    // ---------- Keys ----------
+
+    /// Makes the keys match the settings: the keyboard hook installed again only when its
+    /// bindings changed, and each hotkey registered again only when its own binding did.
+    /// Nothing while paused, without keys, or until first run is done.
+    fn install_keys(&mut self) {
+        if !self.use_keys || self.paused || !self.first_run_done {
+            return;
+        }
+        let (hooked, registered) = key_bindings(
+            &self.settings.shortcuts,
+            self.settings.text.enabled,
+            self.settings.recording_offered(),
+        );
+        if hooked != self.keys.hooked {
+            self.install_hook(hooked);
+            // A new hook starts with routing off (Esc-only too): set it again if an overlay
+            // or a countdown needs it.
+            self.routing.reset();
+            self.sync_key_routing();
+        }
+        self.register_hotkeys(registered);
+        self.applied.failed_shortcuts = self.keys.failed();
+    }
+
+    /// Replaces the keyboard hook with one for `hooked`; none when it is empty.
+    fn install_hook(&mut self, hooked: Bindings) {
+        self.keys.drop_hook();
+        if hooked.is_empty() {
+            return;
+        }
+        self.key_registrations += 1;
+        match KeyboardHook::install(hooked.clone(), hook_sink(self.mailbox.clone())) {
+            Ok(hook) => {
+                self.keys.hooked = hooked;
+                self.keys.routing = Some(hook.key_routing());
+                let hook = Arc::new(Mutex::new(hook));
+                let watched = Arc::clone(&hook);
+                self.keys.watchdog = Some(Watchdog::start(Arc::clone(&hook), move || {
+                    let alive = watched
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_alive();
+                    info!(alive, "keyboard hook re-installed");
+                }));
+                self.keys.hook = Some(hook);
+            }
+            Err(e) => error!("keyboard hook: cannot install: {e}"),
+        }
+    }
+
+    /// Makes the registered hotkeys `wanted`: a binding already there stays as it is (also
+    /// one another program holds); the ones no longer wanted are let go first, so a key
+    /// moved to another binding is free; then the new ones are registered, each on its own.
+    /// A combination another program holds is left out and logged.
+    fn register_hotkeys(&mut self, wanted: Bindings) {
+        let (mut kept, gone): (Vec<HotKey>, Vec<HotKey>) = std::mem::take(&mut self.keys.hotkeys)
+            .into_iter()
+            .partition(|h| wanted.contains(&(h.shortcut, h.trigger)));
+        drop(gone);
+        let mut hotkeys = Vec::with_capacity(wanted.len());
+        for (shortcut, trigger) in wanted {
+            let same = |h: &HotKey| h.shortcut == shortcut && h.trigger == trigger;
+            if let Some(i) = kept.iter().position(same) {
+                hotkeys.push(kept.swap_remove(i));
+                continue;
+            }
+            self.key_registrations += 1;
+            let mb = self.mailbox.clone();
+            let binding = vec![(shortcut, trigger)];
+            let held = HotKeys::register(binding, move |t| mb.send(Event::Trigger(t, None))).ok();
+            if held.is_none() {
+                warn!("hotkey {shortcut} is taken by another program");
+            }
+            hotkeys.push(HotKey {
+                shortcut,
+                trigger,
+                held,
+            });
+        }
+        self.keys.hotkeys = hotkeys;
+    }
+}
+
+/// Which of the overlay's remembered choices differ from the settings file's: the mode,
+/// then the Quick markup switch.
+fn changed_choices(s: &Screenshots, mode: ModeName, quick_markup: bool) -> (bool, bool) {
+    (s.mode != mode, s.quick_markup != quick_markup)
+}
+
+/// The capture bar's Snip and Record switch for the capture `start` opens: offered while
+/// recording is on ([`Settings::recording_offered`], read at each capture, so a change made
+/// while Core runs shows at the next one), on its Record side for a Record trigger.
+fn offer_video(overlay: &mut Overlay, settings: &Settings, start: Start) {
+    overlay.set_video(
+        settings.recording_offered(),
+        matches!(start, Start::Record(_)),
+    );
+    overlay.set_record_countdown(settings.recording.countdown);
+    let r = &settings.recording;
+    overlay.set_record_sound(r.system_sound, r.microphone);
+}
+
+/// Key bindings, each with what it starts.
+type Bindings = Vec<(Shortcut, Trigger)>;
+
+/// The bindings for the keyboard hook and for registered hotkeys, in that order.
+///
+/// Plain PrtScn opens the overlay ([`Trigger::Screenshot`]), as Windows and Snipping Tool
+/// do, or with `print_screen_full_screen` on takes the whole screen at once
+/// ([`Trigger::FullScreenNow`]); the screenshot key (Win+Shift+S) and the user's extra key
+/// open the overlay, also when the extra key is on PrtScn with modifiers.
+///
+/// The Text extractor's key (Win+Shift+T) is taken only with text recognition on (`text`,
+/// `[text] enabled`) and its own takeover switch: otherwise Windows and other programs get
+/// it.
+///
+/// The recording keys (Win+Shift+R with its takeover switch, and the extra recording key)
+/// are bound only while recording is on (`record`, [`Settings::recording_offered`]):
+/// otherwise Windows keeps Win+Shift+R, and no failed shortcut names the hidden recording
+/// rows. A change made during a recording waits for its end, as every setting does, so the
+/// key that stops it stays bound until then.
+///
+/// Every binding on PrtScn goes to the hook, plain PrtScn included: a hotkey on
+/// `VK_SNAPSHOT` with no modifiers fired for Alt+PrtScn and Win+PrtScn too, and a fired
+/// hotkey keeps the key from Windows. The hook's [`snip_win::KeyMachine`] matches the
+/// modifiers held at the key-down exactly and passes every other combination on, so
+/// Windows' own Alt+PrtScn and Win+PrtScn, and apps' Ctrl+PrtScn and Shift+PrtScn, work
+/// as without snip.
+fn key_bindings(s: &snip_settings::Shortcuts, text: bool, record: bool) -> (Bindings, Bindings) {
+    let mut hooked = Vec::new();
+    if s.take_screenshot_key {
+        hooked.push((s.screenshot, Trigger::Screenshot));
+    }
+    if s.take_record_key && record {
+        hooked.push((s.record, Trigger::Record));
+    }
+    if s.take_text_key && text {
+        hooked.push((s.text_extractor, Trigger::TextExtractor));
+    }
+    if s.take_print_screen {
+        let prt_scn = Shortcut {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            key: snip_settings::Key::PrintScreen,
+        };
+        let trigger = if s.print_screen_full_screen {
+            Trigger::FullScreenNow
+        } else {
+            Trigger::Screenshot
+        };
+        hooked.push((prt_scn, trigger));
+    }
+    let mut registered = Vec::new();
+    let extra_record = s.extra_record.filter(|_| record);
+    for (k, t) in [
+        (s.extra_screenshot, Trigger::Screenshot),
+        (extra_record, Trigger::Record),
+    ] {
+        match k {
+            Some(k) if k.key == snip_settings::Key::PrintScreen => hooked.push((k, t)),
+            Some(k) => registered.push((k, t)),
+            None => {}
+        }
+    }
+    (hooked, registered)
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown();
+        self.overlay = None;
+        // SAFETY: our own window, on this thread; its pointer-free procedure needs no state.
+        // Unregistering a window that never registered fails harmlessly.
+        let _ = unsafe { WTSUnRegisterSessionNotification(self.hwnd) };
+        if let Some(h) = self.display_notify.take() {
+            // SAFETY: the handle `RegisterPowerSettingNotification` gave, unregistered once.
+            let _ = unsafe { UnregisterPowerSettingNotification(h) };
+        }
+        // SAFETY: as above.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+/// Logs how each monitor of an instant capture (no overlay) was frozen, as the overlay's
+/// `overlay freeze` lines do: the method, what Desktop Duplication said about the pointer,
+/// and whether its picture was left for another method's because it held the pointer; and
+/// where the freeze spent its time, as [`log_freeze_timing`] does.
+fn log_freeze_notes(frozen: &Frozen) {
+    let ms = |d: Option<Duration>| d.map(snip_capture::ms);
+    for (index, note) in frozen.notes().iter().enumerate() {
+        let pointer = note.duplication_pointer;
+        let t = note.timing();
+        info!(
+            monitor = index,
+            method = ?note.method,
+            dda_pointer_updated = pointer.map(|p| p.updated),
+            dda_pointer_separate = pointer.map(|p| p.separate),
+            dda_pointer_at = ?pointer.map(|p| (p.x, p.y)),
+            pointer_drawn_here = pointer.map(|p| p.drawn_here),
+            pointer_in_picture = note.pointer_in_picture(),
+            pointer_avoided = note.pointer_avoided(),
+            clean_ms = note.clean().ms(),
+            replaced = note.clean().ms().is_some(),
+            warm = t.warm,
+            warm_failed = t.warm_failed,
+            session_ms = ms(t.session),
+            first_frame_ms = ms(t.first_frame),
+            copy_ms = ms(t.copy),
+            graphics_capture_ms = ms(t.graphics_capture),
+            screen_copy_ms = ms(t.screen_copy),
+            total_ms = snip_capture::ms(t.total),
+            "instant freeze"
+        );
+    }
+}
+
+/// Logs where one monitor's freeze for the overlay spent its time, beside its
+/// `overlay freeze` line (logged by the overlay as it shows): with `warm`, the Desktop
+/// Duplication session was made ahead and `session_ms` is absent; `first_frame_ms` is the
+/// wait for its first frame with a desktop image, `copy_ms` the copy out of it.
+fn log_freeze_timing(monitor: usize, t: FreezeTiming) {
+    let ms = |d: Option<Duration>| d.map(snip_capture::ms);
+    info!(
+        monitor,
+        warm = t.warm,
+        warm_failed = t.warm_failed,
+        session_ms = ms(t.session),
+        first_frame_ms = ms(t.first_frame),
+        copy_ms = ms(t.copy),
+        graphics_capture_ms = ms(t.graphics_capture),
+        screen_copy_ms = ms(t.screen_copy),
+        total_ms = snip_capture::ms(t.total),
+        "overlay freeze timing"
+    );
+}
+
+/// Freezes the screen for the current layout, rebuilding the overlay first when the
+/// layout changed; once more with a fresh layout when a monitor went away meanwhile. `warm`,
+/// the Desktop Duplication sessions made ahead, goes to the first try.
+fn freeze_now(
+    overlay: &mut Overlay,
+    freeze: &mut FreezeFn,
+    mut warm: Option<WarmDuplication>,
+) -> Result<Frozen, CaptureError> {
+    let mut result = Err(CaptureError::NoDisplay);
+    for _ in 0..2 {
+        let layout = snip_win::monitors()?;
+        let device = overlay.device()?;
+        result = freeze(&device, &layout, warm.take());
+        if !matches!(result, Err(CaptureError::NoDisplay)) {
+            break;
+        }
+    }
+    result
+}
+
+/// The settings Core starts with, and whether first run is done, from the
+/// file at `path` as it is now, before anything writes it; `ran_before` tells whether an
+/// earlier run left its logs. A file that is missing, cannot be read or does not parse gives
+/// the defaults. Writes `[general] first_run_done`: false on a fresh install (so a key
+/// written before "Done", such as the overlay's mode, does not make the file look like an
+/// existing install), true once for an existing install whose file lacks it; never into a
+/// file that cannot be read or parsed.
+fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            warn!(
+                "settings: cannot read {}: {e}; using the defaults",
+                path.display()
+            );
+            return (with_first_run_done(Settings::default()), true);
+        }
+    };
+    let parsed = match text.as_deref().map(snip_settings::parse) {
+        None => Some(Settings::default()),
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => {
+            warn!("settings: {e}; using the defaults");
+            None
+        }
+    };
+    let readable = parsed.is_some();
+    let settings = parsed.unwrap_or_default();
+    match snip_settings::first_run(text.as_deref(), ran_before) {
+        FirstRun::Done => (settings, true),
+        FirstRun::NotDone => {
+            info!("first run: not done yet; the keys wait for the first-run page");
+            (settings, false)
+        }
+        FirstRun::NoFile => {
+            info!("first run: a fresh install; the keys wait for the first-run page");
+            let written = write_first_run(path, false);
+            (written.unwrap_or(settings), false)
+        }
+        FirstRun::ExistingInstall => {
+            let written = if readable {
+                info!("first run: an existing install; first run counts as done");
+                write_first_run(path, true)
+            } else {
+                None
+            };
+            (with_first_run_done(written.unwrap_or(settings)), true)
+        }
+    }
+}
+
+/// `settings` with first run done: the settings in use say so once it is.
+fn with_first_run_done(mut settings: Settings) -> Settings {
+    settings.general.first_run_done = true;
+    settings
+}
+
+/// Writes `[general] first_run_done = <done>` into the settings file at `path`, that one
+/// line, every other line kept (the shared writer). The settings as written, or `None` (and
+/// a log line) when it could not be written.
+fn write_first_run(path: &Path, done: bool) -> Option<Settings> {
+    let edit = snip_settings::Edit::Set {
+        section: "general",
+        key: "first_run_done",
+        value: if done { "true" } else { "false" }.to_owned(),
+    };
+    match snip_settings::write_values(path, &[edit], |s| s.general.first_run_done == done) {
+        Ok(written) => Some(written),
+        Err(e) => {
+            warn!("settings: first_run_done not written: {e}");
+            None
+        }
+    }
+}
+
+fn extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpg => "jpg",
+    }
+}
+
+pub(crate) fn local_now() -> LocalTime {
+    // SAFETY: plain call.
+    let t = unsafe { GetLocalTime() };
+    let byte = |v: u16| u8::try_from(v).unwrap_or(0);
+    LocalTime {
+        year: t.wYear,
+        month: byte(t.wMonth),
+        day: byte(t.wDay),
+        hour: byte(t.wHour),
+        minute: byte(t.wMinute),
+        second: byte(t.wSecond),
+    }
+}
+
+/// Opens Explorer on the folder of `file`, with `file` selected. `file` is a clip Core made
+/// in the recordings folder ([`snip_ipc::clip_path_allowed`]): no quote can be in it.
+fn select_in_explorer(file: &Path) {
+    use std::os::windows::process::CommandExt;
+    let spawned = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", file.display()))
+        .spawn();
+    if let Err(e) = spawned {
+        warn!("notification: cannot open Explorer: {e}");
+    }
+}
+
+/// Opens `folder` in Explorer; the user asked for it with a click. A folder that is not
+/// there fails: Explorer would open another one instead, saying nothing.
+fn open_folder(folder: &Path) -> Result<(), String> {
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(folder)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("cannot start Explorer ({e})"))
+}
+
+fn create_core_window() -> Result<HWND, WinError> {
+    let fail =
+        |context: &'static str| move |e: windows::core::Error| WinError::new(context, e.code().0);
+    // SAFETY: no module name: this program, which is never unloaded.
+    let instance = unsafe { GetModuleHandleW(None) }.map_err(fail("GetModuleHandleW"))?;
+    let class = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(core_proc),
+        hInstance: instance.into(),
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    // SAFETY: `class` is complete and its strings are static. A second registration (a
+    // second App in one process, in tests) fails harmlessly.
+    unsafe { RegisterClassExW(&class) };
+    // SAFETY: the class is registered; the strings are static. A top-level window, never
+    // shown: message-only windows do not hear that the session ends.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            CLASS,
+            w!("snip"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+    .map_err(fail("CreateWindowExW"))?;
+    Ok(hwnd)
+}
+
+/// Why an open overlay closes on the hidden window's message `msg` with `wparam`: the
+/// session locks or is disconnected, the PC is going to sleep, or the display changes
+///. `None` for every other notice, unlock and resume included.
+fn overlay_close_reason(msg: u32, wparam: usize) -> Option<CloseReason> {
+    let event = u32::try_from(wparam).ok();
+    match msg {
+        WM_WTSSESSION_CHANGE => match event? {
+            WTS_SESSION_LOCK => Some(CloseReason::SessionLocked),
+            WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
+                Some(CloseReason::SessionDisconnected)
+            }
+            _ => None,
+        },
+        WM_POWERBROADCAST if event? == PBT_APMSUSPEND => Some(CloseReason::Suspending),
+        WM_DISPLAYCHANGE => Some(CloseReason::DisplayChanged),
+        _ => None,
+    }
+}
+
+/// Why a recording under way stops on the hidden window's message `msg` with `wparam`,
+/// `display` being the session display's state a `PBT_POWERSETTINGCHANGE` carries: the
+/// session locks or is disconnected, the PC is going to sleep, or the display turns off
+///. A display change is none: the recording goes on, and the
+/// helper stops it itself, keeping the file, when its monitor or window is gone.
+fn recording_stop_reason(msg: u32, wparam: usize, display: Option<u32>) -> Option<&'static str> {
+    match windows_close_reason(msg, wparam, display)? {
+        CloseReason::DisplayChanged => None,
+        reason => Some(reason.describe()),
+    }
+}
+
+/// [`overlay_close_reason`], and the display turning off: `display` is the session
+/// display's state a `PBT_POWERSETTINGCHANGE` carries (the overlay closes
+/// as on a lock).
+fn windows_close_reason(msg: u32, wparam: usize, display: Option<u32>) -> Option<CloseReason> {
+    /// `PowerMonitorOff` of `MONITOR_DISPLAY_STATE` (1 is on, 2 dimmed).
+    const DISPLAY_OFF: u32 = 0;
+    overlay_close_reason(msg, wparam).or_else(|| {
+        (msg == WM_POWERBROADCAST
+            && wparam == PBT_POWERSETTINGCHANGE as usize
+            && display == Some(DISPLAY_OFF))
+        .then_some(CloseReason::DisplayOff)
+    })
+}
+
+/// Holds the display on, or lets it go, for this thread (Core's UI thread, which outlives
+/// every recording): `SetThreadExecutionState` with `ES_CONTINUOUS`, so the state stays
+/// until the next call clears it. It does not stop the user turning the display off.
+fn keep_display_on(on: bool) {
+    let flags = if on {
+        ES_CONTINUOUS.0 | ES_DISPLAY_REQUIRED.0
+    } else {
+        ES_CONTINUOUS.0
+    };
+    // SAFETY: plain flags, for this thread's own state.
+    if unsafe { SetThreadExecutionState(EXECUTION_STATE(flags)) }.0 == 0 {
+        warn!(on, "display: SetThreadExecutionState failed");
+    }
+}
+
+/// The session display's state a `PBT_POWERSETTINGCHANGE` notice's `lp` carries; `None`
+/// for any other power setting, or no setting.
+///
+/// # Safety
+///
+/// `lp` is 0 or points to a `POWERBROADCAST_SETTING` followed by its `DataLength` bytes.
+unsafe fn session_display_state(lp: LPARAM) -> Option<u32> {
+    let setting = lp.0 as *const POWERBROADCAST_SETTING;
+    if setting.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's promise; read through the raw pointer, without a reference.
+    let (guid, length) = unsafe { ((*setting).PowerSetting, (*setting).DataLength) };
+    if guid != GUID_SESSION_DISPLAY_STATUS || (length as usize) < size_of::<u32>() {
+        return None;
+    }
+    // SAFETY: the setting's data, at least the four bytes of its DWORD, at `Data`; the
+    // struct's one-byte array does not align it.
+    Some(unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() })
+}
+
+unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        // Handled by the loop; inside a modal loop the events wait in the channel.
+        WM_SNIP_WAKE => LRESULT(0),
+        // Only while an Alt+PrtScn waits for Windows' copy (`App::on_window_copy`).
+        WM_CLIPBOARDUPDATE => {
+            MAILBOX.with(|cell| {
+                if let Ok(slot) = cell.try_borrow()
+                    && let Some(mailbox) = slot.as_ref()
+                {
+                    mailbox.send(Event::ClipboardChanged);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => {
+            // Often sent rather than posted, so the loop does not see them: the event goes
+            // through the channel, whose wake-up message is posted.
+            if msg == WM_DISPLAYCHANGE {
+                // The capture items kept per monitor may be for monitors that changed.
+                snip_capture::forget_monitors();
+            }
+            let display = if msg == WM_POWERBROADCAST && wp.0 == PBT_POWERSETTINGCHANGE as usize {
+                // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a
+                // POWERBROADCAST_SETTING with its data, live while the message is handled
+                // (WM_POWERBROADCAST's documentation); 0 is checked.
+                unsafe { session_display_state(lp) }
+            } else {
+                None
+            };
+            let close = windows_close_reason(msg, wp.0, display).map(Event::CloseOverlay);
+            let stop = recording_stop_reason(msg, wp.0, display).map(Event::StopRecording);
+            if close.is_some() || stop.is_some() {
+                MAILBOX.with(|cell| {
+                    if let Ok(slot) = cell.try_borrow()
+                        && let Some(mailbox) = slot.as_ref()
+                    {
+                        close.into_iter().chain(stop).for_each(|e| mailbox.send(e));
+                    }
+                });
+            }
+            // SAFETY: the default handling with the message's own arguments (TRUE for
+            // WM_POWERBROADCAST).
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        // Unsaved editor edits hold the end back: the answer is
+        // FALSE with a reason Windows shows, and each modified editor asks once this message
+        // has returned (no window may show while Windows waits for the answer). The reason
+        // goes once none is left modified (`App::serve_editors`).
+        WM_QUERYENDSESSION => {
+            let unsaved = UNSAVED_EDITORS.get();
+            let mut block = END_BLOCK.get();
+            let answer = block.query(unsaved, lp.0);
+            END_BLOCK.set(block);
+            match answer {
+                EndAnswer::Allow => {
+                    if unsaved > 0 {
+                        warn!(unsaved, "session end: forced, unsaved edits are lost");
+                    }
+                    LRESULT(1)
+                }
+                EndAnswer::Block { set_reason } => {
+                    if set_reason {
+                        // SAFETY: our own top-level window; the string is static.
+                        let made = unsafe {
+                            ShutdownBlockReasonCreate(hwnd, w!("Unsaved screenshot edits"))
+                        };
+                        if let Err(e) = made {
+                            warn!("session end: cannot set the block's reason: {e}");
+                        }
+                    }
+                    info!(unsaved, "session end: held back for unsaved edits");
+                    MAILBOX.with(|cell| {
+                        if let Ok(slot) = cell.try_borrow()
+                            && let Some(mailbox) = slot.as_ref()
+                        {
+                            mailbox.send(Event::AskUnsaved);
+                        }
+                    });
+                    LRESULT(0)
+                }
+            }
+        }
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                // The session ends and the process may be ended without notice after this
+                // returns: render the clipboard now.
+                SYSTEM.with(|cell| {
+                    if let Ok(slot) = cell.try_borrow()
+                        && let Some(system) = slot.as_ref()
+                        && let Ok(mut system) = system.try_borrow_mut()
+                    {
+                        system.exit();
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        // SAFETY: the default handling with the message's own arguments.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After Alt+PrtScn, the toast says the window was copied; over a window that hides
+    /// itself from screenshots it names it, with the amber "!", instead.
+    #[test]
+    fn alt_prtscn_over_a_window_hiding_itself_warns_instead_of_copied() {
+        assert_eq!(window_copy_says(None), ToastSays::WindowCopied);
+        let game = snip_win::HiddenWindow {
+            name: "Battlefield\u{2122} 6".to_owned(),
+            pid: 7,
+            hides: snip_win::Hides::Excluded,
+        };
+        let says = window_copy_says(Some(&game));
+        assert_eq!(says.kind(), snip_render::ToastKind::Problem);
+        assert_eq!(
+            says.text(),
+            "Battlefield\u{2122} 6 hides itself from screenshots, so what\u{2019}s behind it \
+             shows instead"
+        );
+    }
+
+    /// A stand-in for a hook's two switches.
+    #[derive(Default)]
+    struct FakeRouting {
+        keys: Cell<bool>,
+        escape: Cell<bool>,
+    }
+
+    impl RouteKeys for FakeRouting {
+        fn set(&self, on: bool) {
+            self.keys.set(on);
+        }
+
+        fn set_escape_only(&self, on: bool) {
+            self.escape.set(on);
+        }
+    }
+
+    /// The re-review of c56f28a: a hook installed again during a countdown (it starts with
+    /// nothing taken) takes Esc only again, and so does one installed after a while with
+    /// no hook at all.
+    #[test]
+    fn a_hook_installed_again_during_a_countdown_takes_esc_only_again() {
+        let mut state = RoutingState::default();
+        let first = FakeRouting::default();
+        assert!(!state.sync(Some(&first), false, true));
+        assert!(first.escape.get() && !first.keys.get());
+        // `install_keys` replaces the hook.
+        state.reset();
+        let second = FakeRouting::default();
+        state.sync(Some(&second), false, true);
+        assert!(second.escape.get());
+        // No hook for a while (pause): nothing counts as set until one is there.
+        state.reset();
+        state.sync(None, false, true);
+        let third = FakeRouting::default();
+        state.sync(Some(&third), false, true);
+        assert!(third.escape.get());
+        // The countdown ends.
+        state.sync(Some(&third), false, false);
+        assert!(!third.escape.get());
+    }
+
+    #[test]
+    fn the_usual_data_folders_are_recognised() {
+        let usual = [PathBuf::from(r"C:\Users\u\AppData\Local\snip")];
+        assert!(is_one_of(
+            Path::new(r"c:\users\U\AppData\Local\snip\"),
+            &usual
+        ));
+        assert!(!is_one_of(Path::new(r"D:\target\tmp\snip-x"), &usual));
+        assert!(!is_one_of(
+            Path::new(r"C:\Users\u\AppData\Local\snip2"),
+            &usual
+        ));
+    }
+
+    fn screenshots(preview: bool, preview_errors: bool) -> Screenshots {
+        Screenshots {
+            preview,
+            preview_errors,
+            ..Screenshots::default()
+        }
+    }
+
+    fn monitor(id: u32, left: i32, right: i32, bottom: i32) -> snip_geometry::Monitor {
+        snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(id),
+            bounds: Rect {
+                left,
+                top: 0,
+                right,
+                bottom,
+            },
+            scale_percent: 100,
+            hdr: false,
+        }
+    }
+
+    fn two_monitors() -> Layout {
+        Layout::new(vec![
+            monitor(1, 0, 2560, 1440),
+            monitor(2, 2560, 4480, 1080),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn a_game_monitor_not_in_the_layout_falls_to_the_nearest() {
+        // The game changed the display mode between the two reads.
+        let layout = two_monitors();
+        let game = Rect {
+            left: 2560,
+            top: 0,
+            right: 3840,
+            bottom: 720,
+        };
+        assert_eq!(
+            instant_capture_region(Some(game), &layout),
+            Some(layout.monitors()[1].bounds)
+        );
+    }
+
+    fn blur_doc(rect: snip_geometry::RectF) -> Document {
+        let mut d = Document::new(snip_geometry::Size { w: 4000, h: 3000 });
+        d.add(snip_draw::Object::Blur(snip_draw::Blur {
+            rect,
+            look: snip_draw::BlurLook::Blur,
+            strength: 5,
+        }));
+        d
+    }
+
+    fn rf(left: f32, top: f32, right: f32, bottom: f32) -> snip_geometry::RectF {
+        snip_geometry::RectF {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn filled(w: u32, h: u32, px: [u8; 4]) -> Bitmap {
+        let mut b = Bitmap::new(snip_geometry::Size { w, h });
+        for c in b.bgra.as_chunks_mut::<4>().0 {
+            *c = px;
+        }
+        b
+    }
+
+    #[test]
+    fn blurs_and_redactions_hide_part_of_the_picture() {
+        assert!(hides_part(&blur_doc(rf(0.0, 0.0, 10.0, 10.0))));
+        let mut d = Document::new(snip_geometry::Size { w: 100, h: 100 });
+        d.add(snip_draw::Object::Stroke(snip_draw::Stroke {
+            points: vec![snip_geometry::PointF { x: 1.0, y: 1.0 }],
+            color: snip_draw::Color::default(),
+            width: 4.0,
+            highlighter: false,
+        }));
+        assert!(!hides_part(&d));
+        d.add(snip_draw::Object::Redaction(snip_draw::Redaction {
+            rect: rf(0.0, 0.0, 5.0, 5.0),
+        }));
+        assert!(hides_part(&d));
+    }
+
+    #[test]
+    fn a_capture_with_a_drawing_is_read_back_once_and_never_uploaded() {
+        // Flattened straight from the frozen textures on the
+        // graphics card; the pixels are those of the picture read back and then flattened.
+        let r = Renderer::new(snip_render::Backend::Software).unwrap();
+        let layout = Layout::new(vec![monitor(1, 0, 64, 48), monitor(2, 64, 112, 32)]).unwrap();
+        // Each pixel different, alpha 0 as a desktop frame may have it.
+        let pictures: Vec<Bitmap> = layout
+            .monitors()
+            .iter()
+            .map(|m| {
+                let mut b = Bitmap::new(m.bounds.size());
+                let w = m.bounds.width();
+                for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (x, y) = (i as u32 % w, i as u32 / w);
+                    *px = [
+                        (x * 7 + y * 3) as u8,
+                        (y * 5 + x) as u8,
+                        m.id.0 as u8 * 90,
+                        0,
+                    ];
+                }
+                b
+            })
+            .collect();
+        let frozen = Frozen::from_pictures(&r.device(), &layout, &pictures).unwrap();
+        // Across both monitors and the gap below the second.
+        let region = Region::Rect(Rect {
+            left: 40,
+            top: 10,
+            right: 90,
+            bottom: 44,
+        });
+        let mut doc = blur_doc(rf(55.0, 14.0, 75.0, 30.0));
+        doc.add(snip_draw::Object::Redaction(snip_draw::Redaction {
+            rect: rf(42.0, 36.0, 50.0, 40.0),
+        }));
+        let before = r.copies();
+        let got = flatten_frozen(&r, &frozen, &doc, &region).unwrap();
+        let (up, back) = r.copies();
+        assert_eq!(
+            (up - before.0, back - before.1),
+            (0, 1),
+            "uploads, read-backs"
+        );
+        let plain = snip_capture::read_region(&frozen, &region).unwrap();
+        let want = flatten(&r, &plain, &doc, Point { x: 40, y: 10 }, &region).unwrap();
+        assert!(got.bitmap == want, "the pixels changed");
+        assert!(!got.all_black);
+    }
+
+    #[test]
+    fn a_blurred_capture_that_cannot_be_flattened_delivers_nothing() {
+        // Never the plain picture, which shows what the blur hid.
+        let plain = filled(8, 8, [1, 2, 3, 255]);
+        let failed = Err(WinError::new("render: flatten", -1));
+        assert!(matches!(
+            drawing_outcome(true, failed, plain.clone()),
+            DrawingOutcome::Withhold { .. }
+        ));
+        // Flattened, it goes out.
+        let flat = filled(8, 8, [9, 9, 9, 255]);
+        match drawing_outcome(true, Ok(flat.clone()), plain.clone()) {
+            DrawingOutcome::Deliver(b) => assert_eq!(b.bgra, flat.bgra),
+            other => panic!("{other:?}"),
+        }
+        // Without anything that hides, the capture still goes out without the drawing.
+        match drawing_outcome(
+            false,
+            Err(WinError::new("render: flatten", -1)),
+            plain.clone(),
+        ) {
+            DrawingOutcome::Deliver(b) => assert_eq!(b.bgra, plain.bgra),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_withheld_capture_s_card_covers_what_the_drawing_hides() {
+        // The picture starts at 100,200 on the virtual desktop; the blur covers its pixels
+        // 2..5 across and 1..3 down (rounded outwards).
+        let plain = filled(8, 6, [10, 20, 30, 255]);
+        // A blur covers its feather band too (strength 5: 8 pixels round its box), so the
+        // whole of this small picture; a pixelation only its box.
+        let card = masked(
+            plain.clone(),
+            &blur_doc(rf(102.5, 201.0, 104.2, 202.5)),
+            Point { x: 100, y: 200 },
+        );
+        assert!(
+            card.bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px != [10, 20, 30, 255])
+        );
+        let mut d = Document::new(snip_geometry::Size { w: 4000, h: 3000 });
+        d.add(snip_draw::Object::Blur(snip_draw::Blur {
+            rect: rf(102.5, 201.0, 104.2, 202.5),
+            look: snip_draw::BlurLook::Pixelate,
+            strength: 5,
+        }));
+        let card = masked(plain, &d, Point { x: 100, y: 200 });
+        for y in 0..6 {
+            for x in 0..8 {
+                let covered = (2..5).contains(&x) && (1..3).contains(&y);
+                let px = card.pixel(x, y).unwrap();
+                assert_eq!(px != [10, 20, 30, 255], covered, "at {x},{y}: {px:?}");
+                if covered {
+                    assert_eq!(px[3], 255, "opaque");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsaved_edits_hold_the_end_of_the_session_back_until_none_is_left() {
+        let mut b = EndBlock::default();
+        // Nothing unsaved: the session ends, nothing to take back.
+        assert_eq!(b.query(0, 0), EndAnswer::Allow);
+        assert!(!b.settle(0));
+        // Unsaved edits: held back, the reason set once.
+        assert_eq!(b.query(2, 0), EndAnswer::Block { set_reason: true });
+        assert_eq!(b.query(2, 0), EndAnswer::Block { set_reason: false });
+        assert!(!b.settle(1));
+        // The last one saved or discarded: the reason goes, once.
+        assert!(b.settle(0));
+        assert!(!b.settle(0));
+        assert_eq!(b.query(1, 0), EndAnswer::Block { set_reason: true });
+    }
+
+    #[test]
+    fn a_forced_end_of_the_session_is_not_held_back() {
+        let mut b = EndBlock::default();
+        assert_eq!(b.query(1, ENDSESSION_CRITICAL), EndAnswer::Allow);
+        // Sign-out (ENDSESSION_LOGOFF) is held back like a shutdown.
+        assert_eq!(
+            b.query(1, 0x8000_0000_u32 as i32 as isize),
+            EndAnswer::Block { set_reason: true }
+        );
+    }
+
+    fn prt_scn(text: &str) -> Shortcut {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn prt_scn_takes_the_whole_screen_at_once() {
+        let layout = two_monitors();
+        let all = layout.virtual_bounds();
+        assert_eq!(
+            instant_region(Start::FullScreenNow, None, &layout),
+            Some(all)
+        );
+        // Over a game too: PrtScn is always the whole screen.
+        let game = Some(layout.monitors()[1].bounds);
+        assert_eq!(
+            instant_region(Start::FullScreenNow, game, &layout),
+            Some(all)
+        );
+        assert_eq!(
+            all,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 4480,
+                bottom: 1440
+            }
+        );
+    }
+
+    #[test]
+    fn the_overlay_keys_open_the_overlay_unless_a_game_is_in_front() {
+        let layout = two_monitors();
+        for mode in [None, Some(Mode::Window)] {
+            assert_eq!(instant_region(Start::Overlay(mode), None, &layout), None);
+            let game = layout.monitors()[0].bounds;
+            assert_eq!(
+                instant_region(Start::Overlay(mode), Some(game), &layout),
+                Some(game)
+            );
+        }
+    }
+
+    fn check(state: snip_win::NotificationState, covers: bool, hidden: bool) -> FullScreenCheck {
+        FullScreenCheck {
+            state,
+            covers_monitor: covers,
+            pointer_hidden: hidden,
+            monitor: Some(Rect {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_full_screen_program_gets_the_overlay_without_the_focus() {
+        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
+        let unfocused = OverlayStart::Overlay(Activation::Unfocused);
+        // Battlefield 6's menu (log of 2026-11-22): busy, covering, its pointer showing.
+        assert_eq!(overlay_start(&check(Busy, true, false)), unfocused);
+        assert_eq!(
+            overlay_start(&check(RunningD3dFullScreen, false, false)),
+            unfocused
+        );
+    }
+
+    #[test]
+    fn a_full_screen_game_holding_the_pointer_is_captured_at_once() {
+        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
+        let monitor = check(Busy, true, true).monitor.unwrap();
+        assert_eq!(
+            overlay_start(&check(Busy, true, true)),
+            OverlayStart::Instant(monitor)
+        );
+        assert_eq!(
+            overlay_start(&check(RunningD3dFullScreen, false, true)),
+            OverlayStart::Instant(monitor)
+        );
+        // With the monitor unknown there is nothing to capture at once: the overlay opens,
+        // still without the focus.
+        let unknown = FullScreenCheck {
+            monitor: None,
+            ..check(Busy, true, true)
+        };
+        assert_eq!(
+            overlay_start(&unknown),
+            OverlayStart::Overlay(Activation::Unfocused)
+        );
+    }
+
+    #[test]
+    fn everything_else_gets_the_usual_focused_overlay() {
+        use snip_win::NotificationState::{AcceptsNotifications, Busy, PresentationMode};
+        let focused = OverlayStart::Overlay(Activation::Focused);
+        for hidden in [false, true] {
+            // A maximised window (the taskbar's strip is left) or the desktop.
+            assert_eq!(overlay_start(&check(Busy, false, hidden)), focused);
+            assert_eq!(
+                overlay_start(&check(AcceptsNotifications, true, hidden)),
+                focused
+            );
+            assert_eq!(
+                overlay_start(&check(PresentationMode, true, hidden)),
+                focused
+            );
+        }
+    }
+
+    #[test]
+    fn plain_prt_scn_opens_the_overlay_by_default_and_full_screen_behind_its_switch() {
+        let (hooked, registered) = key_bindings(&snip_settings::Shortcuts::default(), true, false);
+        assert!(hooked.contains(&(prt_scn("PrtScn"), Trigger::Screenshot)));
+        assert!(hooked.contains(&("Win+Shift+S".parse().unwrap(), Trigger::Screenshot)));
+        assert!(hooked.iter().all(|(_, t)| *t != Trigger::FullScreenNow));
+        // Plain PrtScn goes to the hook, never to a registered hotkey.
+        assert!(
+            registered
+                .iter()
+                .all(|(k, _)| k.key != snip_settings::Key::PrintScreen)
+        );
+        let s = snip_settings::Shortcuts {
+            print_screen_full_screen: true,
+            ..snip_settings::Shortcuts::default()
+        };
+        let (hooked, _) = key_bindings(&s, true, false);
+        assert!(hooked.contains(&(prt_scn("PrtScn"), Trigger::FullScreenNow)));
+        assert_eq!(
+            hooked
+                .iter()
+                .filter(|(_, t)| *t == Trigger::FullScreenNow)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn prt_scn_switch_off_binds_no_prt_scn() {
+        let s = snip_settings::Shortcuts {
+            take_print_screen: false,
+            ..snip_settings::Shortcuts::default()
+        };
+        let (hooked, registered) = key_bindings(&s, true, false);
+        assert!(
+            hooked
+                .iter()
+                .chain(&registered)
+                .all(|(k, _)| k.key != snip_settings::Key::PrintScreen)
+        );
+    }
+
+    #[test]
+    fn win_shift_t_is_taken_only_with_text_recognition_and_its_switch_on() {
+        let win_shift_t: Shortcut = "Win+Shift+T".parse().unwrap();
+        let bound = |s: &snip_settings::Shortcuts, text| {
+            let (hooked, registered) = key_bindings(s, text, false);
+            let all = hooked.into_iter().chain(registered);
+            all.filter(|(_, t)| *t == Trigger::TextExtractor)
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        let on = snip_settings::Shortcuts::default();
+        assert_eq!(bound(&on, true), [win_shift_t]);
+        // `[text] enabled = false`: the key is left to Windows and other programs.
+        assert_eq!(bound(&on, false), []);
+        let off = snip_settings::Shortcuts {
+            take_text_key: false,
+            ..snip_settings::Shortcuts::default()
+        };
+        assert_eq!(bound(&off, true), []);
+        // It goes to the hook, as Win+Shift+S does.
+        let (hooked, _) = key_bindings(&on, true, false);
+        assert!(hooked.contains(&(win_shift_t, Trigger::TextExtractor)));
+    }
+
+    #[test]
+    fn an_extra_key_on_prt_scn_goes_to_the_hook_too() {
+        let s = snip_settings::Shortcuts {
+            extra_screenshot: Some(prt_scn("Ctrl+PrtScn")),
+            extra_record: Some("Ctrl+Alt+F10".parse().unwrap()),
+            ..snip_settings::Shortcuts::default()
+        };
+        let (hooked, _) = key_bindings(&s, true, false);
+        assert!(hooked.contains(&(prt_scn("Ctrl+PrtScn"), Trigger::Screenshot)));
+        let extra_screenshot = snip_settings::Shortcuts {
+            extra_screenshot: Some("Ctrl+Alt+F9".parse().unwrap()),
+            ..snip_settings::Shortcuts::default()
+        };
+        assert_eq!(
+            key_bindings(&extra_screenshot, true, false).1,
+            [("Ctrl+Alt+F9".parse().unwrap(), Trigger::Screenshot)]
+        );
+    }
+
+    /// The recording keys follow the recording switch. With recording on,
+    /// Win+Shift+R (taken by default) goes to the hook and an extra recording key is
+    /// registered; with `[recording] enabled = false` neither is bound, so Windows' own
+    /// Win+Shift+R works and no failed shortcut names the hidden recording rows.
+    #[test]
+    fn the_record_keys_follow_the_recording_switch() {
+        let s = snip_settings::Shortcuts {
+            extra_record: Some("Ctrl+Alt+F10".parse().unwrap()),
+            ..snip_settings::Shortcuts::default()
+        };
+        assert!(s.take_record_key, "the default takes it");
+        let win_shift_r: Shortcut = "Win+Shift+R".parse().unwrap();
+        let records = |b: &Bindings| {
+            b.iter()
+                .filter(|(_, t)| *t == Trigger::Record)
+                .map(|(k, _)| *k)
+                .collect::<Vec<_>>()
+        };
+        let (hooked, registered) = key_bindings(&s, true, true);
+        assert_eq!(records(&hooked), [win_shift_r]);
+        assert_eq!(records(&registered), ["Ctrl+Alt+F10".parse().unwrap()]);
+        let (hooked, registered) = key_bindings(&s, true, false);
+        assert_eq!(records(&hooked), []);
+        assert_eq!(records(&registered), []);
+        // Its own switch off: Win+Shift+R stays Windows' with recording on too.
+        let off = snip_settings::Shortcuts {
+            take_record_key: false,
+            ..snip_settings::Shortcuts::default()
+        };
+        assert_eq!(records(&key_bindings(&off, true, true).0), []);
+    }
+
+    /// The toast first, then the card on a later turn; nothing while the overlay is open or
+    /// paints its exit (`overlay_busy`), nor while the copy has not answered (`held`). The
+    /// exit fade itself is not busy (`Overlay::exit_needs_frames` is false): they show over it.
+    #[test]
+    fn the_toast_shows_first_then_the_card_on_a_later_turn() {
+        for (toast, card, held, busy, want) in [
+            (true, true, false, false, Some(Show::Toast)),
+            (false, true, false, false, Some(Show::Card)),
+            (false, false, false, false, None),
+            (true, true, false, true, None),
+            (false, true, false, true, None),
+            (true, true, true, false, None),
+            (false, true, true, false, None),
+        ] {
+            assert_eq!(
+                next_show(toast, card, held, busy),
+                want,
+                "toast {toast}, card {card}, held {held}, busy {busy}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_shows_until_the_copy_has_answered() {
+        for stage in [Stage::Reading(3), Stage::Copying(3)] {
+            assert!(stage.holds_windows(), "{stage:?}");
+        }
+        for stage in [
+            Stage::Idle,
+            Stage::Answered(3, true),
+            Stage::Answered(3, false),
+        ] {
+            assert!(!stage.holds_windows(), "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn a_capture_goes_from_reading_to_copying_to_answered() {
+        // The readback is pending: the turns that find it not ready leave the stage alone.
+        let reading = Stage::Reading(7);
+        // Ready: handed to the clipboard.
+        let copying = reading.read(7);
+        assert_eq!(copying, Stage::Copying(7));
+        assert_eq!(copying.answer(7, true), Some(Stage::Answered(7, true)));
+        assert_eq!(copying.answer(7, false), Some(Stage::Answered(7, false)));
+        // Answers come once: a second one finds nothing waiting.
+        assert_eq!(Stage::Answered(7, true).answer(7, true), None);
+    }
+
+    #[test]
+    fn an_earlier_captures_answer_or_picture_changes_nothing() {
+        // Capture 8 was confirmed while capture 7's copy was still with the clipboard.
+        assert_eq!(Stage::Reading(8).answer(7, true), None);
+        assert_eq!(Stage::Copying(8).answer(7, false), None);
+        assert_eq!(Stage::Reading(8).read(7), Stage::Reading(8));
+        // A readback that failed left nothing waiting.
+        assert_eq!(Stage::Idle.read(7), Stage::Idle);
+        assert_eq!(Stage::Idle.answer(7, true), None);
+    }
+
+    #[test]
+    fn the_sound_and_the_toast_come_only_for_a_copy_that_worked_with_their_switch_on() {
+        // Each switch turns off its own only.
+        let on = Screenshots::default();
+        let sound_off = Screenshots {
+            sound: false,
+            ..Screenshots::default()
+        };
+        let toast_off = Screenshots {
+            copied_toast: false,
+            ..Screenshots::default()
+        };
+        type Wanted = fn(bool, &Screenshots) -> bool;
+        let cases: [(Wanted, Screenshots); 2] =
+            [(sound_wanted, sound_off), (toast_wanted, toast_off)];
+        for (wanted, off) in cases {
+            assert!(wanted(false, &on));
+            assert!(!wanted(true, &on));
+            assert!(!wanted(false, &off));
+            assert!(!wanted(true, &off));
+        }
+    }
+
+    #[test]
+    fn a_failed_copy_shows_the_card_with_its_note() {
+        let s = Screenshots::default();
+        let mut last = capture(false);
+        last.copy_failed = true;
+        assert!(matches!(last.note(), PreviewNote::CopyFailed));
+        assert!(preview_wanted(&last.note(), &s));
+    }
+
+    /// The last capture as `on_read` makes it, auto-saved or not.
+    fn capture(auto_save: bool) -> LastCapture {
+        LastCapture::new(
+            1,
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })),
+            false,
+            auto_save,
+            true,
+        )
+    }
+
+    fn shots() -> Result<PathBuf, String> {
+        Ok(PathBuf::from(r"D:\shots"))
+    }
+
+    // Saving rules. The overlay delivers a capture
+    // on release with Quick markup off and on Copy with it on (an Esc delivers nothing), so
+    // these rules make the file at capture time and at copy time, with the drawing in it.
+
+    #[test]
+    fn auto_save_off_writes_no_file_and_looks_up_no_folder() {
+        let looked = std::cell::Cell::new(false);
+        let plan = file_plan(false, false, || {
+            looked.set(true);
+            shots()
+        });
+        assert_eq!(plan, FilePlan::Nothing);
+        assert!(!looked.get());
+    }
+
+    #[test]
+    fn auto_save_on_writes_the_delivered_picture_into_the_folder() {
+        assert_eq!(
+            file_plan(false, true, shots),
+            FilePlan::AutoInto(PathBuf::from(r"D:\shots"))
+        );
+    }
+
+    #[test]
+    fn save_as_asks_where_and_auto_saves_nothing_besides() {
+        assert_eq!(file_plan(true, true, shots), FilePlan::AskWhere);
+        assert_eq!(file_plan(true, false, shots), FilePlan::AskWhere);
+    }
+
+    #[test]
+    fn an_unknown_folder_makes_the_card_say_the_save_failed() {
+        let plan = file_plan(false, true, || Err("no Screenshots folder".to_owned()));
+        assert_eq!(plan, FilePlan::Cannot("no Screenshots folder".to_owned()));
+        let mut last = capture(true);
+        if let FilePlan::Cannot(reason) = plan {
+            last.save_failed = Some((SaveFailure::FolderMissing, reason));
+        }
+        assert!(matches!(
+            last.note(),
+            PreviewNote::SaveFailed {
+                kind: SaveFailure::FolderMissing,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_card_opens_the_editor_on_its_own_picture_with_the_saved_file() {
+        let mut last = capture(true);
+        last.saved = Some(PathBuf::from(r"D:\shots\Screenshot 2026-11-26 101500.png"));
+        let from = editor_from_card(&last);
+        // The picture that went to the clipboard and into the file, not a copy.
+        assert!(Arc::ptr_eq(&from.picture, &last.bitmap));
+        assert_eq!(from.file, last.saved);
+        assert!(!from.file_coming);
+    }
+
+    #[test]
+    fn without_a_file_the_editor_opens_untitled() {
+        // Auto-save off (the default): nothing was written.
+        let from = editor_from_card(&capture(false));
+        assert_eq!(from.file, None);
+        assert!(!from.file_coming);
+        // The save failed: the card offers "Save elsewhere"; the editor has no file.
+        let mut failed = capture(true);
+        failed.save_failed = Some((SaveFailure::FolderMissing, "the folder is gone".to_owned()));
+        let from = editor_from_card(&failed);
+        assert_eq!(from.file, None);
+        assert!(!from.file_coming);
+    }
+
+    #[test]
+    fn an_auto_save_still_running_names_the_editor_when_it_ends() {
+        let mut last = capture(true);
+        last.saving = true;
+        let from = editor_from_card(&last);
+        // The editor does not wait for the file: it opens at once, untitled, and takes the
+        // file's name when the save ends.
+        assert_eq!(from.file, None);
+        assert!(from.file_coming);
+    }
+
+    #[test]
+    fn capture_that_went_well_shows_no_preview_with_preview_off() {
+        assert!(!preview_wanted(
+            &PreviewNote::None,
+            &screenshots(false, true)
+        ));
+        assert!(preview_wanted(
+            &PreviewNote::None,
+            &screenshots(true, false)
+        ));
+    }
+
+    #[test]
+    fn errors_show_no_preview_with_preview_errors_off() {
+        let save_failed = PreviewNote::SaveFailed {
+            reason: "the folder is gone".to_owned(),
+            kind: SaveFailure::FolderMissing,
+        };
+        for note in [
+            PreviewNote::CopyFailed,
+            save_failed,
+            PreviewNote::MaybeProtected,
+        ] {
+            assert!(!preview_wanted(&note, &screenshots(true, false)));
+            assert!(preview_wanted(&note, &screenshots(false, true)));
+        }
+    }
+
+    #[test]
+    fn lock_disconnect_sleep_and_display_change_close_the_overlay() {
+        let session = |event: u32| overlay_close_reason(WM_WTSSESSION_CHANGE, event as usize);
+        assert_eq!(session(WTS_SESSION_LOCK), Some(CloseReason::SessionLocked));
+        assert_eq!(
+            session(WTS_CONSOLE_DISCONNECT),
+            Some(CloseReason::SessionDisconnected)
+        );
+        assert_eq!(
+            session(WTS_REMOTE_DISCONNECT),
+            Some(CloseReason::SessionDisconnected)
+        );
+        assert_eq!(
+            overlay_close_reason(WM_POWERBROADCAST, PBT_APMSUSPEND as usize),
+            Some(CloseReason::Suspending)
+        );
+        assert_eq!(
+            overlay_close_reason(WM_DISPLAYCHANGE, 32),
+            Some(CloseReason::DisplayChanged)
+        );
+        // The display turning off closes it as a lock does; on or dimmed do not.
+        let display = |state| {
+            windows_close_reason(
+                WM_POWERBROADCAST,
+                PBT_POWERSETTINGCHANGE as usize,
+                Some(state),
+            )
+        };
+        assert_eq!(display(0), Some(CloseReason::DisplayOff));
+        assert_eq!(display(1), None);
+        assert_eq!(display(2), None);
+    }
+
+    #[test]
+    fn unlock_connect_resume_and_other_notices_leave_the_overlay_alone() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+            PBT_POWERSETTINGCHANGE, WM_TIMER, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
+            WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+        };
+        for event in [
+            WTS_SESSION_UNLOCK,
+            WTS_CONSOLE_CONNECT,
+            WTS_REMOTE_CONNECT,
+            WTS_SESSION_LOGON,
+        ] {
+            assert_eq!(
+                overlay_close_reason(WM_WTSSESSION_CHANGE, event as usize),
+                None
+            );
+        }
+        for event in [
+            PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMESUSPEND,
+            PBT_APMPOWERSTATUSCHANGE,
+            PBT_POWERSETTINGCHANGE,
+        ] {
+            assert_eq!(
+                overlay_close_reason(WM_POWERBROADCAST, event as usize),
+                None
+            );
+        }
+        assert_eq!(
+            overlay_close_reason(WM_TIMER, PBT_APMSUSPEND as usize),
+            None
+        );
+        assert_eq!(overlay_close_reason(WM_SNIP_WAKE, 0), None);
+        // A wParam too wide to be a notice code is none of them.
+        assert_eq!(
+            overlay_close_reason(WM_WTSSESSION_CHANGE, usize::MAX - 8),
+            None
+        );
+    }
+
+    /// A lock, a disconnect, sleep or the display turning off, sent
+    /// to Core's hidden window, stops a recording under way (kept; a countdown discarded);
+    /// a display change, unlock, resume, a dimmed display or another power setting do not.
+    #[test]
+    fn lock_disconnect_sleep_and_display_off_stop_a_recording() {
+        use windows::Win32::System::SystemServices::{
+            GUID_ACDC_POWER_SOURCE, GUID_SESSION_DISPLAY_STATUS,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, SendMessageW, WTS_SESSION_UNLOCK,
+        };
+        /// A POWERBROADCAST_SETTING with its one DWORD of data.
+        #[repr(C)]
+        struct Setting {
+            guid: windows::core::GUID,
+            length: u32,
+            data: u32,
+        }
+        let hwnd = create_core_window().unwrap();
+        let (tx, events) = mpsc::channel();
+        MAILBOX.set(Some(Mailbox {
+            tx,
+            hwnd: hwnd.0 as isize,
+        }));
+        let stops = |msg: u32, wp: u32, lp: isize| {
+            // SAFETY: this thread's window, never shown; `lp` is 0 or points to a live local.
+            unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp as usize)), Some(LPARAM(lp))) };
+            let whys: Vec<&str> = events
+                .try_iter()
+                .filter_map(|e| match e {
+                    Event::StopRecording(why) => Some(why),
+                    _ => None,
+                })
+                .collect();
+            assert!(whys.len() < 2, "{whys:?}");
+            whys.first().copied()
+        };
+        let display = |guid, data: u32| {
+            let setting = Setting {
+                guid,
+                length: 4,
+                data,
+            };
+            stops(
+                WM_POWERBROADCAST,
+                PBT_POWERSETTINGCHANGE,
+                (&raw const setting) as isize,
+            )
+        };
+        let session = |event: u32| stops(WM_WTSSESSION_CHANGE, event, 0);
+        assert_eq!(session(WTS_SESSION_LOCK), Some("the session locked"));
+        for event in [WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT] {
+            assert_eq!(session(event), Some("the session was disconnected"));
+        }
+        assert_eq!(
+            stops(WM_POWERBROADCAST, PBT_APMSUSPEND, 0),
+            Some("the PC is going to sleep")
+        );
+        assert_eq!(
+            display(GUID_SESSION_DISPLAY_STATUS, 0),
+            Some("the display turned off")
+        );
+        // On, dimmed; another setting; a notice without its setting.
+        assert_eq!(display(GUID_SESSION_DISPLAY_STATUS, 1), None);
+        assert_eq!(display(GUID_SESSION_DISPLAY_STATUS, 2), None);
+        assert_eq!(display(GUID_ACDC_POWER_SOURCE, 0), None);
+        assert_eq!(stops(WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, 0), None);
+        // The recording goes on; the helper stops it ("display lost") if its target is gone.
+        assert_eq!(stops(WM_DISPLAYCHANGE, 32, 0), None);
+        assert_eq!(session(WTS_SESSION_UNLOCK), None);
+        assert_eq!(stops(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, 0), None);
+        MAILBOX.set(None);
+        // SAFETY: made on this thread above and not used afterwards.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// The hook's callback, on a thread of its own, hands a trigger
+    /// straight to the UI thread: the event, with the moment the hook saw the key, and the
+    /// wake message to Core's hidden window.
+    #[test]
+    fn a_hook_trigger_reaches_the_ui_thread_with_its_hook_time() {
+        let hwnd = create_core_window().unwrap();
+        let (tx, events) = mpsc::channel();
+        let sink = hook_sink(Mailbox {
+            tx,
+            hwnd: hwnd.0 as isize,
+        });
+        let seen = Instant::now();
+        std::thread::spawn(move || sink(HookEvent::Trigger(Trigger::Screenshot, seen)))
+            .join()
+            .unwrap();
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is a live local; `hwnd` is this thread's window, never shown.
+        let woken =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_SNIP_WAKE, WM_SNIP_WAKE, PM_REMOVE) }
+                .as_bool();
+        // SAFETY: made on this thread above and not used afterwards.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(woken, "the wake message came from the hook's thread");
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Trigger(Trigger::Screenshot, Some(at))) if at == seen
+        ));
+    }
+
+    /// Windows settings kept in memory.
+    #[derive(Default)]
+    struct Values(std::collections::HashMap<(String, String), String>);
+
+    impl Store for Values {
+        fn read(&self, key: &str, value: &str) -> Option<String> {
+            self.0.get(&(key.to_owned(), value.to_owned())).cloned()
+        }
+        fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+            let k = (key.to_owned(), value.to_owned());
+            match data {
+                Some(d) => self.0.insert(k, d.to_owned()),
+                None => self.0.remove(&k),
+            };
+        }
+    }
+
+    /// The capture whose notification Windows refused gets the
+    /// corner card instead, with what the notification would have said; a refusal for an
+    /// older capture shows nothing, as a newer capture has its own news. Headless: the card
+    /// is only asked for (`waiting.card`).
+    #[test]
+    fn a_refused_notification_brings_the_card_for_its_capture() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 4, h: 4 }));
+        let notice = |capture| Notice {
+            capture,
+            note: snip_render::PreviewNote::SaveFailed {
+                reason: "full".to_owned(),
+                kind: SaveFailure::DiskFull,
+            },
+            auto_save: true,
+            picture: Arc::clone(&picture),
+            copied_at: None,
+            clip: None,
+        };
+        app.next_capture = 3;
+        for id in [1, 2] {
+            app.kept
+                .keep(Kept::new(id, Arc::clone(&picture), None, true));
+        }
+        // The capture was already forgotten (its notification handed over, its save over).
+        app.on_notification_refused(notice(2));
+        let last = app.last.as_ref().expect("the capture is back for its card");
+        assert_eq!((last.id, last.note()), (2, notice(2).note));
+        assert!(last.auto_save && app.waiting.card);
+
+        app.last = None;
+        app.waiting.card = false;
+        app.on_notification_refused(notice(1));
+        assert!(
+            app.last.is_none() && !app.waiting.card,
+            "an older capture's"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clipboard locked by another program: the copy fails after its retries,
+    /// and the auto-save `on_read` queued beside it still writes the file; the card says the
+    /// copy failed. Headless, with no clipboard: the steps `on_read` takes, minus the copy.
+    #[test]
+    fn a_failed_copy_still_writes_the_auto_saved_file() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-copy-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("shots");
+        std::fs::create_dir_all(&folder).unwrap();
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let id = 1;
+        app.stage = Stage::Copying(id);
+        app.last = Some(LastCapture::new(
+            id,
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 4, h: 4 })),
+            false,
+            true,
+            true,
+        ));
+        let name = "Screenshot 2026-12-04 101500.png".to_owned();
+        let target = SaveTarget::Auto {
+            folder: folder.clone(),
+            name: name.clone(),
+        };
+        app.queue_save(id, target, ImageFormat::Png);
+        app.on_copied(id, Err(snip_output::ClipError::Busy), Instant::now());
+        let last = app.last.as_ref().expect("the capture stays for its card");
+        assert!(last.copy_failed && last.saving, "the save goes on");
+        assert!(matches!(last.note(), PreviewNote::CopyFailed));
+
+        let file = folder.join(&name);
+        let start = Instant::now();
+        while !file.exists() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.run_pending();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.run_pending();
+        assert!(file.exists(), "the auto-saved file was written");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While selecting, the magnifier's hint: the overlay's count of its Ctrl hint goes
+    /// into the settings file (`[screenshots] magnifier_hint_shown`) and the settings in use.
+    #[test]
+    fn the_magnifier_hint_count_is_written_to_the_settings_file() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-magnifier-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let path = dir.join("settings.toml");
+        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        app.remember_magnifier_hint(2);
+        assert_eq!(app.settings.screenshots.magnifier_hint_shown, 2);
+        let written = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.screenshots.magnifier_hint_shown, 2);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows may open the `ms-screenclip:` link for a press the keyboard hook
+    /// already took. That press starts one capture; a link later on is a press of its
+    /// own. Headless: a capture taken up is counted and goes no further.
+    #[test]
+    fn a_link_right_after_a_hooked_key_starts_no_second_capture() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-link-echo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let link = ClipRequest {
+            kind: ClipKind::Screenshot,
+            mode: None,
+            delay_seconds: 0,
+        };
+        let pressed = Instant::now();
+        app.on_trigger_from(Trigger::Screenshot, Some(pressed));
+        app.on_link(link, pressed + Duration::from_millis(150));
+        assert_eq!(app.captures_started(), 1);
+        app.on_link(link, pressed + crate::command::LINK_ECHO);
+        assert_eq!(app.captures_started(), 2);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `OpenScreenshotFolderErrorTitle`: "Open screenshots folder" in an
+    /// editor's More menu, with no such folder, says "Couldn't open screenshots folder" in
+    /// that editor's toast, as the clip window says its own (one design), and opens nothing.
+    /// Headless, with a hidden editor.
+    #[test]
+    fn an_editor_s_screenshots_folder_that_cannot_open_says_so_in_its_toast() {
+        use snip_render::ControlId;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-editor-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.settings.screenshots.folder = dir.join("missing").to_string_lossy().into_owned();
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        let click = |id: ControlId| {
+            let r = editor.control_rect(id).unwrap();
+            let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            let lp = LPARAM((((y as u16 as u32) << 16) | (x as u16 as u32)) as isize);
+            let hwnd = HWND(editor.hwnd() as *mut core::ffi::c_void);
+            // SAFETY: the editor's own window, on its thread.
+            unsafe {
+                SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+                SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lp));
+            }
+        };
+        click(ControlId::More);
+        click(ControlId::MoreFolder);
+        app.editors.push(editor);
+        app.serve_editors();
+        assert_eq!(
+            app.editors[0].toast().as_deref(),
+            Some("Couldn\u{2019}t open screenshots folder")
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Quit with an unsaved editor waits for its question (painted in the editor, not a
+    /// modal call); its Cancel keeps Core running and ends the round.
+    #[test]
+    fn quit_waits_for_the_unsaved_question_and_its_cancel_keeps_core_running() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_KEYDOWN};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-quit-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        editor.mark_modified_for_tests();
+        app.editors.push(editor);
+        app.on_command(Command::Quit);
+        assert!(app.editors[0].asking());
+        assert!(
+            !app.quit && app.unsaved_round.is_some(),
+            "waits for the answer"
+        );
+        let hwnd = HWND(app.editors[0].hwnd() as *mut core::ffi::c_void);
+        // SAFETY: the editor's own window, on its thread.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0.into())), None) };
+        app.serve_editors();
+        assert!(app.editors[0].is_open() && !app.editors[0].asking());
+        assert!(!app.quit && app.unsaved_round.is_none(), "cancelled");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two captures named for the same second (taken within it, or the
+    /// clock set back) keep both files: Core's auto-save and a recording's file name both
+    /// number the second one, and the first is left as it was.
+    #[test]
+    fn two_captures_in_the_same_second_keep_both_files() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-same-second-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let when = LocalTime {
+            year: 2026,
+            month: 10,
+            day: 25,
+            hour: 2,
+            minute: 30,
+            second: 0,
+        };
+        let job = |px: [u8; 4]| SaveJob {
+            capture: 1,
+            bitmap: Arc::new(filled(4, 4, px)),
+            target: SaveTarget::Auto {
+                folder: dir.clone(),
+                name: file_name(Kind::Screenshot, when, "png"),
+            },
+            format: ImageFormat::Png,
+        };
+        let saved = |outcome: SaveOutcome| match outcome {
+            SaveOutcome::Saved(path) => path,
+            other => panic!("not saved: {other:?}"),
+        };
+        let first = saved(save(&job([255, 0, 0, 255])));
+        let before = std::fs::read(&first).unwrap();
+        let second = saved(save(&job([0, 0, 255, 255])));
+        assert_eq!(
+            second.file_name().unwrap(),
+            "Screenshot 2026-10-25 023000 (2).png"
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), before, "the first is kept");
+        assert_ne!(std::fs::read(&second).unwrap(), before);
+        // A recording's file: the helper makes it at the name Core gives.
+        let clip = crate::record_flow::clip_path(&dir, when);
+        std::fs::write(&clip, b"first clip").unwrap();
+        let next = crate::record_flow::clip_path(&dir, when);
+        assert_eq!(
+            next.file_name().unwrap(),
+            "Screen Recording 2026-10-25 023000 (2).mp4"
+        );
+        assert_eq!(std::fs::read(&clip).unwrap(), b"first clip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Win+Shift+R over an administrator window, through Windows'
+    /// `ms-screenclip:` link, with recording off says why nothing happens, as a Record
+    /// request does. Headless: the toast is only asked for.
+    #[test]
+    fn a_record_link_with_recording_off_says_recording_is_off() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-link-record-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.toml"),
+            "[recording]
+enabled = false
+",
+        )
+        .unwrap();
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let link = ClipRequest {
+            kind: ClipKind::Recording,
+            mode: None,
+            delay_seconds: 0,
+        };
+        app.on_link(link, Instant::now());
+        assert_eq!(app.toasts_said, [RECORDING_OFF]);
+        assert_eq!(app.captures_started(), 0);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings changed while the overlay is open wait for
+    /// the capture's end, and nothing is torn down under it. Core has its keys (one extra
+    /// key, on a combination nobody uses; no keyboard hook) and its windows; the overlay is
+    /// kept hidden ([`Overlay::hide_for_tests`]) and shown over a grey picture: nothing
+    /// shows and nothing is captured.
+    #[test]
+    fn change_during_capture_is_deferred() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+            VK_ESCAPE,
+        };
+        // Keys of this test's own: a registered key is the whole session's, and nextest runs
+        // `settings_apply`'s tests (Ctrl+Alt+Shift with F13 to F19) beside it.
+        const BEFORE: &str = "Ctrl+Alt+Shift+F20";
+        const AFTER: &str = "Ctrl+Alt+Shift+F21";
+        // Whether some program (Core, here) holds the Ctrl+Alt+Shift key `text`.
+        let held = |text: &str| {
+            let key: Shortcut = text.parse().unwrap();
+            let vk = u32::from(key.key.vk().unwrap());
+            let mods = MOD_NOREPEAT | MOD_CONTROL | MOD_ALT | MOD_SHIFT;
+            // SAFETY: no window: the hotkey belongs to this thread, which lets it go at once.
+            let free = unsafe { RegisterHotKey(None, 0x5A03, mods, vk) }.is_ok();
+            if free {
+                // SAFETY: registered just above, on this thread.
+                let _ = unsafe { UnregisterHotKey(None, 0x5A03) };
+            }
+            !free
+        };
+        let file = |key: &str, preview: u8| {
+            format!(
+                "[general]
+start_at_sign_in = false
+first_run_done = true
+[shortcuts]
+take_screenshot_key = false
+take_record_key = false
+take_print_screen = false
+take_text_key = false
+extra_screenshot = \"{key}\"
+[screenshots]
+preview_seconds = {preview}
+"
+            )
+        };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-deferred-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, file(BEFORE, 4)).unwrap();
+        let options = Options {
+            keys: true,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(|_, _, _| Err(CaptureError::Unsupported)),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
+            core_pipe: String::new(),
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+        };
+        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        // Windows sends the display's state as soon as Core asks for it; with the screen
+        // asleep that notice closes an open overlay, so it is read before one opens.
+        app.run_pending();
+        let registered = app.key_registrations();
+        assert!(held(BEFORE) && !held(AFTER));
+
+        // The overlay opens, as the settings say (so it closes with no choice to write).
+        let mode = mode_from_name(app.settings.screenshots.mode);
+        let quick_markup = app.settings.screenshots.quick_markup;
+        let overlay = app.overlay.as_mut().unwrap();
+        overlay.hide_for_tests();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 360,
+        };
+        let layout = Layout::new(vec![snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        }])
+        .unwrap();
+        let mut grey = Bitmap::new(bounds.size());
+        grey.bgra.fill(0x80);
+        let device = overlay.device().unwrap();
+        let frozen = Frozen::from_pictures(&device, &layout, &[grey]).unwrap();
+        overlay
+            .show(frozen, Vec::new(), mode, quick_markup)
+            .unwrap();
+        assert!(overlay.is_open());
+
+        // The settings window saves a new key and preview time meanwhile.
+        std::fs::write(&path, file(AFTER, 9)).unwrap();
+        let new = snip_settings::parse(&file(AFTER, 9)).unwrap();
+        let applied = app.apply(new.clone());
+        assert!(applied.deferred);
+        assert_eq!(app.last_applied(), &applied);
+        assert!(app.overlay().unwrap().is_open(), "the capture goes on");
+        assert_eq!(app.settings().screenshots.preview_seconds, 4);
+        assert_eq!(app.key_registrations(), registered, "no key was touched");
+        assert!(held(BEFORE) && !held(AFTER));
+        app.run_pending();
+        assert_eq!(app.settings().screenshots.preview_seconds, 4);
+
+        // Esc ends the capture: the settings apply.
+        let overlay = app.overlay.as_mut().unwrap();
+        assert!(overlay.press_for_tests(VK_ESCAPE.0));
+        app.run_pending();
+        assert!(!app.overlay().unwrap().is_open());
+        assert_eq!(app.settings(), &new);
+        assert!(!app.last_applied().deferred);
+        assert_eq!(app.key_registrations(), registered + 1);
+        assert!(held(AFTER) && !held(BEFORE));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The capture bar offers the Snip and Record switch only while
+    /// recording is on, read at each capture: turned on while Core runs, the next capture
+    /// has it. Core has its windows (no keys); the overlay is kept hidden
+    /// ([`Overlay::hide_for_tests`]) and shown over a grey picture: nothing shows and
+    /// nothing is captured.
+    #[test]
+    fn the_capture_bar_offers_the_record_switch_only_with_recording_on() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-record-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let off = "[general]
+start_at_sign_in = false
+first_run_done = true
+                   [recording]
+enabled = false
+";
+        std::fs::write(&path, off).unwrap();
+        let options = Options {
+            keys: false,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(|_, _, _| Err(CaptureError::Unsupported)),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
+            core_pipe: String::new(),
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+        };
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.overlay.as_mut().unwrap().hide_for_tests();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 360,
+        };
+        let layout = Layout::new(vec![snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        }])
+        .unwrap();
+        // A Record trigger's capture (Win+Shift+R, the tray, `facet.exe record`), offered
+        // the switch as `App::capture` does; the switch it shows, then Esc.
+        let switch = |app: &mut App| {
+            let overlay = app.overlay.as_mut().unwrap();
+            offer_video(overlay, &app.settings, Start::Record(None));
+            let mut grey = Bitmap::new(bounds.size());
+            grey.bgra.fill(0x80);
+            let device = overlay.device().unwrap();
+            let frozen = Frozen::from_pictures(&device, &layout, &[grey]).unwrap();
+            overlay
+                .show(frozen, Vec::new(), Mode::Rectangle, false)
+                .unwrap();
+            assert!(overlay.is_open());
+            let switch = overlay.video_switch_for_tests();
+            assert!(overlay.press_for_tests(VK_ESCAPE.0));
+            app.run_pending();
+            assert!(!app.overlay().unwrap().is_open());
+            switch
+        };
+        assert_eq!(switch(&mut app), None, "recording off: no switch");
+        let mut on = app.settings().clone();
+        on.recording.enabled = true;
+        assert!(!app.apply(on).deferred);
+        assert_eq!(
+            switch(&mut app),
+            Some(true),
+            "on: the switch, on its Record side"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

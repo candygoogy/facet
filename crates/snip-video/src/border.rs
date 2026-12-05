@@ -1,0 +1,324 @@
+//! The accent border around the recorded zone: 2 DIPs
+//! just outside the zone, inside the monitor's edge where the zone reaches it (a full-screen
+//! recording), at half its opacity while not recording: during the countdown and while
+//! paused (half means not recording). It fades in with the
+//! countdown's "3", goes to full at 0 as a resume does, and fades out after Stop over
+//! 167 ms. A [`Layer`]: click-through and never in the video.
+
+use std::time::Instant;
+
+use snip_geometry::Rect;
+use snip_render::{
+    BORDER_FADE_MS, BORDER_REACH_PX, Renderer, border_opacity, border_rect, paint_border,
+};
+use snip_win::WinError;
+use windows::core::w;
+
+use crate::layer::{Fade, Layer, fade_due};
+
+/// Where the border's window goes and where the border is inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorderPlace {
+    /// The window, physical pixels on the virtual desktop.
+    pub window: Rect,
+    /// The border's rectangle (for `paint_border`) in window coordinates.
+    pub ring: Rect,
+}
+
+/// The border's place for `zone` on the monitor `monitor` at `scale_percent`: just outside
+/// the zone ([`border_rect`]), each side pulled inside the monitor where it would leave it,
+/// so it stays visible; the window reaches [`BORDER_REACH_PX`] past it for the hairline.
+pub fn border_place(zone: Rect, monitor: Rect, scale_percent: u32) -> BorderPlace {
+    let r = border_rect(zone, scale_percent);
+    let reach = BORDER_REACH_PX;
+    let ring = Rect {
+        left: r.left.max(monitor.left + reach),
+        top: r.top.max(monitor.top + reach),
+        right: r.right.min(monitor.right - reach),
+        bottom: r.bottom.min(monitor.bottom - reach),
+    };
+    let window = Rect {
+        left: ring.left - reach,
+        top: ring.top - reach,
+        right: ring.right + reach,
+        bottom: ring.bottom + reach,
+    };
+    BorderPlace {
+        window,
+        ring: ring.translate(-window.left, -window.top),
+    }
+}
+
+/// The border's window.
+pub struct Border {
+    layer: Layer,
+    place: BorderPlace,
+    scale_percent: u32,
+    fade: Fade,
+    paused: bool,
+    /// When the last pause or resume was.
+    paused_since: Option<Instant>,
+    animate: bool,
+    /// Out while the recorded window is minimised: it fades out and back in as it does
+    /// at the start and the end.
+    here: Fade,
+    stale: bool,
+}
+
+impl Border {
+    /// The border of `zone` on `monitor`, hidden until [`Border::show`].
+    pub fn new(
+        renderer: &Renderer,
+        zone: Rect,
+        monitor: Rect,
+        scale_percent: u32,
+        animate: bool,
+    ) -> Result<Border, WinError> {
+        let place = border_place(zone, monitor, scale_percent);
+        let layer = Layer::new(renderer, w!("Facet recording border"), place.window)?;
+        Ok(Border {
+            layer,
+            place,
+            scale_percent,
+            fade: Fade::new(animate),
+            paused: false,
+            paused_since: None,
+            animate,
+            here: Fade::shown_at_once(animate),
+            stale: true,
+        })
+    }
+
+    /// Whether it still works with `renderer`.
+    pub fn usable_with(&self, renderer: &Renderer) -> bool {
+        self.layer.usable_with(renderer)
+    }
+
+    /// It fades in from `now`.
+    pub fn show(&mut self, now: Instant) {
+        self.fade.set(true, now);
+    }
+
+    /// It fades out from `now`.
+    pub fn leave(&mut self, now: Instant) {
+        self.fade.set(false, now);
+    }
+
+    /// Counting down: at half opacity from the start, with no blend, until
+    /// [`Border::set_paused`] (false) at 0 blends it to full.
+    pub fn set_counting(&mut self) {
+        self.paused = true;
+        self.paused_since = None;
+        self.stale = true;
+    }
+
+    /// Paused or recording, from `now`: half or full opacity, blended.
+    pub fn set_paused(&mut self, paused: bool, now: Instant) {
+        if paused != self.paused {
+            self.paused = paused;
+            self.paused_since = Some(now);
+            self.stale = true;
+        }
+    }
+
+    /// Out (`true`) from `now` while the recorded window is minimised, else back: it fades.
+    pub fn set_away(&mut self, away: bool, now: Instant) {
+        if away == self.here.shown() {
+            self.here.set(!away, now);
+            self.stale = true;
+        }
+    }
+
+    /// The zone moved or changed size (the recorded window did).
+    pub fn follow(&mut self, zone: Rect, monitor: Rect, scale_percent: u32) {
+        let place = border_place(zone, monitor, scale_percent);
+        if place != self.place || scale_percent != self.scale_percent {
+            let resized = place.window.size() != self.place.window.size()
+                || scale_percent != self.scale_percent;
+            self.place = place;
+            self.scale_percent = scale_percent;
+            if self.layer.place(place.window).is_ok() && resized {
+                self.stale = true;
+            }
+        }
+    }
+
+    /// Windows' accent changed: the next frame paints the border again, in the accent its
+    /// owner passes.
+    pub fn repaint(&mut self) {
+        self.stale = true;
+    }
+
+    /// Whether it needs a frame at `now` (one more to hide it once faded out: [`fade_due`]).
+    pub fn needs_frame(&self, now: Instant) -> bool {
+        self.stale
+            || fade_due(self.layer.shown(), &[&self.fade, &self.here], now)
+            || self.blending(now)
+    }
+
+    fn blending(&self, now: Instant) -> bool {
+        self.animate
+            && self.paused_since.is_some_and(|t| {
+                now.saturating_duration_since(t).as_millis() < u128::from(BORDER_FADE_MS)
+            })
+    }
+
+    /// Whether it has faded out.
+    pub fn gone(&self, now: Instant) -> bool {
+        self.fade.gone(now)
+    }
+
+    /// One frame at `now`, in the accent `accent` (`[b, g, r, a]`).
+    pub fn frame(&mut self, now: Instant, accent: [u8; 4]) -> Result<(), WinError> {
+        let opacity = self.fade.opacity(now) * self.here.opacity(now);
+        if opacity <= 0.0 && (self.fade.gone(now) || self.here.gone(now)) {
+            self.layer.hide();
+            self.stale = false;
+            return Ok(());
+        }
+        if self.stale || self.blending(now) || !self.layer.shown() {
+            self.stale = false;
+            let since = self
+                .paused_since
+                .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+            let k = border_opacity(self.paused, since, self.animate);
+            let mut a = accent;
+            a[3] = (f32::from(accent[3]) * k).round() as u8;
+            let (ring, scale) = (self.place.ring, self.scale_percent);
+            self.layer.paint(|p| paint_border(p, ring, scale, a))?;
+        }
+        self.layer.set_opacity(opacity);
+        let first = !self.layer.shown();
+        self.layer.show();
+        if first {
+            // Once more at the next frame now that it shows, as the record bar, the toast
+            // and the card do: a flip-model swap chain may show nothing presented while its
+            // window was hidden, and the border then stayed bare until a pause repainted it.
+            self.stale = true;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MONITOR: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+
+    /// The frame that first shows the border asks for one more paint at the next frame
+    /// (as the record bar); a still border paints no more after it. Nothing
+    /// shows: the window stays hidden.
+    #[test]
+    fn the_frame_that_shows_the_border_asks_for_a_paint_after_it() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let zone = Rect {
+            left: 100,
+            top: 200,
+            right: 740,
+            bottom: 560,
+        };
+        let Ok(mut border) = Border::new(&renderer, zone, MONITOR, 100, false) else {
+            panic!("no border");
+        };
+        border.layer.show_window = |_| {};
+        let t0 = Instant::now();
+        border.show(t0);
+        assert!(border.frame(t0, [215, 120, 0, 255]).is_ok());
+        assert!(border.layer.shown());
+        assert!(border.stale, "one more paint once it shows");
+        assert!(border.needs_frame(t0));
+        assert!(border.frame(t0, [215, 120, 0, 255]).is_ok());
+        assert!(!border.stale);
+        assert!(!border.needs_frame(t0));
+    }
+
+    #[test]
+    fn the_border_sits_just_outside_a_zone() {
+        let zone = Rect {
+            left: 100,
+            top: 200,
+            right: 740,
+            bottom: 560,
+        };
+        let p = border_place(zone, MONITOR, 150);
+        // 2 DIPs at 150 % are 3 px; the window reaches 1 px further.
+        assert_eq!(
+            p.window,
+            Rect {
+                left: 96,
+                top: 196,
+                right: 744,
+                bottom: 564
+            }
+        );
+        assert_eq!(
+            p.ring,
+            Rect {
+                left: 1,
+                top: 1,
+                right: 647,
+                bottom: 367
+            }
+        );
+    }
+
+    #[test]
+    fn a_full_screen_border_runs_inside_the_monitor_edge() {
+        let p = border_place(MONITOR, MONITOR, 100);
+        assert_eq!(p.window, MONITOR);
+        assert_eq!(
+            p.ring,
+            Rect {
+                left: 1,
+                top: 1,
+                right: 1919,
+                bottom: 1079
+            }
+        );
+        // On a second monitor to the left, likewise.
+        let left = Rect {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1440,
+        };
+        assert_eq!(border_place(left, left, 100).window, left);
+    }
+
+    /// The recorded window moved by 300 x 120 on the same monitor: its border and the
+    /// Recording toolbar are where they were around it, moved by as much.
+    #[test]
+    fn a_moved_window_moves_its_border_and_bar_with_it() {
+        use snip_render::{RecMic, RecordBarState, record_bar};
+        let window = Rect {
+            left: 100,
+            top: 80,
+            right: 900,
+            bottom: 680,
+        };
+        let moved = window.translate(300, 120);
+        let before = border_place(window, MONITOR, 150);
+        let after = border_place(moved, MONITOR, 150);
+        assert_eq!(after.window, before.window.translate(300, 120));
+        assert_eq!(after.ring, before.ring);
+        let state = RecordBarState {
+            paused: false,
+            elapsed_ms: 4_000,
+            system_sound: true,
+            mic: RecMic::Off,
+        };
+        let bar = record_bar(window, MONITOR, 150, &state).rect;
+        assert_eq!(
+            record_bar(moved, MONITOR, 150, &state).rect,
+            bar.translate(300, 120)
+        );
+    }
+}

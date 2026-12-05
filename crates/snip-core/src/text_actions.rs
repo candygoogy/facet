@@ -1,0 +1,895 @@
+//! Text recognition of one window: the state of its scan, and how the
+//! result comes back.
+//!
+//! Recognition runs on `snip-ocr`'s thread, started by the first [`TextActions::start`],
+//! so nothing runs or loads while the text tools are unused, and never with `[text]
+//! enabled = false`. Its result is handed to a [`TextSink`] there, which posts it on to the
+//! thread of the window that asked: the overlay's through Core's mailbox
+//! (`Event::TextDone` and `WM_SNIP_WAKE`), an editor's through its own list and
+//! `WM_EDITOR_WAKE`. The window then calls [`TextActions::finish`], which keeps the result
+//! only when it belongs to the scan still running: one cancelled, or replaced by a newer
+//! one, is dropped quietly.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::sync::Arc;
+
+use snip_draw::{Document, Object, ObjectId, Redaction};
+use snip_geometry::{Bitmap, Point, PointF, Rect, RectF};
+use snip_ocr::{Done, Job, OcrError, QrHit};
+use snip_render::{Chip, ControlId, ToastKind, WordLines, qr_chip};
+use snip_text::{
+    ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, QrKind, Recognised,
+    SELECTION_REDACTED, SELECTION_UNREDACTED, Sensitive, WordIndex, find_sensitive, line_rects,
+    qr_copy_text, qr_kind, qr_label, quick_redact_summary,
+};
+use snip_win::WinError;
+use windows::Win32::Foundation::E_FAIL;
+
+/// How far a redaction reaches past the words it covers, on every side, in picture pixels
+/// (fallback; observe).
+pub const REDACT_PADDING: f32 = 2.0;
+
+/// The note once a scan has found words, a toast at the bar of
+/// the text tools. snip's own (Snipping Tool shows none).
+pub const DRAG_TO_SELECT: &str = "Drag over text to select it";
+
+/// `message` as a toast says it: a single sentence without its full stop, as Snipping
+/// Tool's "There was no text detected"; more than one sentence as it is.
+pub fn message_text(message: Cow<'static, str>) -> Cow<'static, str> {
+    match message.strip_suffix('.') {
+        Some(cut) if !cut.contains('.') => Cow::Owned(cut.to_owned()),
+        _ => message,
+    }
+}
+
+/// The kind of toast a scan's `status` is ([`TextActions::status`]): no text found is a
+/// note; why the text could not be read is a problem.
+pub fn status_kind(status: &str) -> ToastKind {
+    let said = |c: &str| status.trim_end_matches('.') == c.trim_end_matches('.');
+    if said(NO_TEXT) || said(NO_TEXT_OR_QR) {
+        ToastKind::Note
+    } else {
+        ToastKind::Problem
+    }
+}
+
+/// The kind of toast a redaction's message is: nothing to redact is a note; what was
+/// covered or uncovered is done.
+pub fn redaction_kind(said: &str) -> ToastKind {
+    if said.trim_end_matches('.') == NOTHING_TO_REDACT.trim_end_matches('.') {
+        ToastKind::Note
+    } else {
+        ToastKind::Done
+    }
+}
+
+/// What Quick redact covers: its options flyout's two switches. Both on by default
+/// (fallback; observe); kept for the session in Core's [`crate::ToolMemory`], shared by
+/// the overlay and every editor, never written to the settings file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedactOptions {
+    /// Email addresses are covered.
+    pub emails: bool,
+    /// Phone numbers are covered.
+    pub phones: bool,
+}
+
+impl Default for RedactOptions {
+    fn default() -> RedactOptions {
+        RedactOptions {
+            emails: true,
+            phones: true,
+        }
+    }
+}
+
+/// Where the state of a window's text recognition is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TextState {
+    /// No scan: none was asked for, or it was cancelled.
+    Off,
+    /// A scan is running; its result carries `token`.
+    Running {
+        /// The scan's token ([`Job::token`]).
+        token: u64,
+    },
+    /// The scan finished.
+    Ready {
+        /// The words found, maybe none; shared with the highlights that fade out
+        /// ([`snip_render::Highlights`]).
+        text: Arc<Recognised>,
+        /// Their lines, for painting their highlights ([`WordLines::of`] them, once).
+        lines: Arc<WordLines>,
+        /// The QR codes found, maybe none.
+        qr: Vec<QrHit>,
+    },
+    /// The words could not be read.
+    Failed {
+        /// The message to show ([`snip_ocr::error_message`]).
+        message: String,
+        /// The QR codes found all the same, maybe none.
+        qr: Vec<QrHit>,
+    },
+}
+
+/// Posts a recognition's result on to the thread of the window that asked for it.
+///
+/// It is called on the recognition thread, so it must not touch a window: it should queue
+/// the result where the window's thread reads it, then wake that thread.
+#[derive(Clone)]
+pub struct TextSink(Arc<dyn Fn(Done) + Send + Sync>);
+
+impl TextSink {
+    /// A sink that hands each result to `deliver`, on the recognition thread.
+    pub fn new(deliver: impl Fn(Done) + Send + Sync + 'static) -> TextSink {
+        TextSink(Arc::new(deliver))
+    }
+}
+
+impl fmt::Debug for TextSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TextSink")
+    }
+}
+
+/// Queues a job on the recognition thread; `snip_ocr::submit`, which tests replace.
+pub(crate) type Submit = fn(Job, Box<dyn FnOnce(Done) + Send>) -> bool;
+
+/// One window's text recognition: starts scans, keeps the result of the one running, and
+/// drops the others.
+#[derive(Debug)]
+pub struct TextActions {
+    /// `[text] enabled`: scans may run.
+    enabled: bool,
+    state: TextState,
+    /// The token of the last scan started: each scan takes the next one.
+    last_token: u64,
+    /// The last scan started read QR codes too ([`Job::qr`]); the Text extractor's do not.
+    reads_qr: bool,
+    submit: Submit,
+}
+
+impl TextActions {
+    /// No scan yet. With `enabled` false (`[text] enabled = false`), none ever starts.
+    pub fn new(enabled: bool) -> TextActions {
+        TextActions::with_submit(enabled, snip_ocr::submit)
+    }
+
+    /// As [`TextActions::new`], queueing jobs with `submit`.
+    pub(crate) fn with_submit(enabled: bool, submit: Submit) -> TextActions {
+        TextActions {
+            enabled,
+            state: TextState::Off,
+            last_token: 0,
+            reads_qr: true,
+            submit,
+        }
+    }
+
+    /// Turns scans on or off, from the settings as they are at a capture. Turning them
+    /// off cancels a scan under way.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.cancel();
+        }
+    }
+
+    /// Whether scans may run (`[text] enabled`).
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Starts reading `picture`'s words and QR codes, dropping any scan under way; the
+    /// result goes to `sink`, for the window to pass to [`TextActions::finish`]. The
+    /// scan's token, or `None` when scans are off or the recognition thread could not
+    /// start (then the state says so).
+    pub fn start(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
+        self.start_shared(Arc::new(picture), None, sink)
+    }
+
+    /// [`TextActions::start`] on the part `crop` of a picture the window keeps (all of it
+    /// with `None`), without copying it here: the recognition thread cuts it out and reads
+    /// its transparent pixels as white ([`Job::part`]). The words come back in the crop's
+    /// pixels.
+    pub fn start_shared(
+        &mut self,
+        picture: Arc<Bitmap>,
+        crop: Option<Rect>,
+        sink: &TextSink,
+    ) -> Option<u64> {
+        self.submit_job(picture, crop, true, sink)
+    }
+
+    /// [`TextActions::start`] for the words only, no QR codes: the Text extractor's. A result without words then says [`NO_TEXT`].
+    pub fn start_text_only(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
+        self.submit_job(Arc::new(picture), None, false, sink)
+    }
+
+    fn submit_job(
+        &mut self,
+        picture: Arc<Bitmap>,
+        crop: Option<Rect>,
+        qr: bool,
+        sink: &TextSink,
+    ) -> Option<u64> {
+        if !self.enabled {
+            return None;
+        }
+        self.last_token += 1;
+        self.reads_qr = qr;
+        let token = self.last_token;
+        let sink = sink.clone();
+        let job = Job {
+            token,
+            picture,
+            crop,
+            qr,
+        };
+        if (self.submit)(job, Box::new(move |done| (sink.0)(done))) {
+            self.state = TextState::Running { token };
+            Some(token)
+        } else {
+            let e = OcrError::Failed(WinError::new(
+                "text: the recognition thread could not start",
+                E_FAIL.0,
+            ));
+            tracing::warn!("{e}");
+            self.state = TextState::Failed {
+                message: snip_ocr::error_message(&e),
+                qr: Vec::new(),
+            };
+            None
+        }
+    }
+
+    /// Takes a scan's result, delivered by the window's [`TextSink`]. Ignored unless it is
+    /// the result of the scan running: one cancelled or replaced since is dropped.
+    pub fn finish(&mut self, done: Done) {
+        if self.state != (TextState::Running { token: done.token }) {
+            return;
+        }
+        self.state = match done.text {
+            Ok(text) => TextState::Ready {
+                lines: Arc::new(WordLines::of(&text)),
+                text: Arc::new(text),
+                qr: done.qr,
+            },
+            Err(e) => {
+                tracing::warn!("text: {e}");
+                TextState::Failed {
+                    message: snip_ocr::error_message(&e),
+                    qr: done.qr,
+                }
+            }
+        };
+    }
+
+    /// Drops the scan under way, if any, and its result when it comes; back to
+    /// [`TextState::Off`].
+    pub fn cancel(&mut self) {
+        self.state = TextState::Off;
+    }
+
+    /// Takes the scan's state away, for [`TextActions::restore`]: back to
+    /// [`TextState::Off`], as [`TextActions::cancel`] leaves it.
+    pub(crate) fn take(&mut self) -> TextState {
+        std::mem::replace(&mut self.state, TextState::Off)
+    }
+
+    /// Puts back a finished scan's state that [`TextActions::take`] took (Ctrl+Z after a
+    /// start-over).
+    pub(crate) fn restore(&mut self, state: TextState) {
+        self.state = state;
+    }
+
+    /// The QR codes the finished scan found, whether its words were read or not; none
+    /// while no scan has finished.
+    pub fn qr(&self) -> &[QrHit] {
+        match &self.state {
+            TextState::Ready { qr, .. } | TextState::Failed { qr, .. } => qr,
+            TextState::Off | TextState::Running { .. } => &[],
+        }
+    }
+
+    /// Where the recognition is.
+    pub fn state(&self) -> &TextState {
+        &self.state
+    }
+
+    /// What to tell the user about the finished scan: [`NO_TEXT_OR_QR`] when it found
+    /// nothing, [`NO_TEXT`] when it found QR codes but no words or read no QR codes, the
+    /// error's message when it failed; `None` otherwise.
+    pub fn status(&self) -> Option<String> {
+        match &self.state {
+            TextState::Ready { text, qr, .. } if text.is_empty() => Some(
+                if qr.is_empty() && self.reads_qr {
+                    NO_TEXT_OR_QR
+                } else {
+                    NO_TEXT
+                }
+                .to_string(),
+            ),
+            TextState::Failed { message, .. } => Some(message.clone()),
+            _ => None,
+        }
+    }
+
+    /// Quick redact: a black box over each email address and phone number `opts` asks for,
+    /// grown by [`REDACT_PADDING`] and moved by `origin` (where the read picture's top-left
+    /// lies in `doc`), each its own undo step. A match a redaction already covers is
+    /// skipped. What to tell the user: how many were covered, or [`NOTHING_TO_REDACT`]
+    /// (also when no scan has found words).
+    pub fn quick_redact(&self, doc: &mut Document, origin: PointF, opts: RedactOptions) -> String {
+        let TextState::Ready { text, .. } = &self.state else {
+            return NOTHING_TO_REDACT.to_string();
+        };
+        let kinds: Vec<Sensitive> = [
+            (opts.emails, Sensitive::Email),
+            (opts.phones, Sensitive::Phone),
+        ]
+        .into_iter()
+        .filter_map(|(on, kind)| on.then_some(kind))
+        .collect();
+        let (mut emails, mut phones) = (0, 0);
+        for found in find_sensitive(text, &kinds) {
+            let rect = placed(found.rect, origin);
+            if covered(doc, rect) {
+                continue;
+            }
+            doc.add(Object::Redaction(Redaction { rect }));
+            match found.kind {
+                Sensitive::Email => emails += 1,
+                Sensitive::Phone => phones += 1,
+            }
+        }
+        quick_redact_summary(emails, phones)
+    }
+
+    /// Redact text: a black box over each line of the words in `range`, grown by
+    /// [`REDACT_PADDING`] and moved by `origin`, all of them one undo step. Says
+    /// [`SELECTION_REDACTED`].
+    pub fn redact_selection(
+        &self,
+        doc: &mut Document,
+        origin: PointF,
+        range: (WordIndex, WordIndex),
+    ) -> &'static str {
+        if let TextState::Ready { text, .. } = &self.state {
+            let boxes = line_rects(text, range).into_iter().map(|r| {
+                Object::Redaction(Redaction {
+                    rect: placed(r, origin),
+                })
+            });
+            doc.add_many(boxes);
+        }
+        SELECTION_REDACTED
+    }
+
+    /// "Copy all text": every word, those under a `redacted` rectangle (picture pixels)
+    /// as `[REDACTED]`. `None` when no scan has found words.
+    pub fn copy_all(&self, redacted: &[RectF]) -> Option<String> {
+        match &self.state {
+            TextState::Ready { text, .. } if !text.is_empty() => {
+                Some(snip_text::all_text(text, redacted))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `r` (a read picture's pixels) moved by `origin` and grown by [`REDACT_PADDING`].
+fn placed(r: RectF, origin: PointF) -> RectF {
+    RectF {
+        left: r.left + origin.x - REDACT_PADDING,
+        top: r.top + origin.y - REDACT_PADDING,
+        right: r.right + origin.x + REDACT_PADDING,
+        bottom: r.bottom + origin.y + REDACT_PADDING,
+    }
+}
+
+/// Whether a redaction of `doc` covers all of `r`.
+fn covered(doc: &Document, r: RectF) -> bool {
+    doc.objects().any(|(_, o)| {
+        matches!(o, Object::Redaction(x)
+            if x.rect.left <= r.left
+                && x.rect.top <= r.top
+                && x.rect.right >= r.right
+                && x.rect.bottom >= r.bottom)
+    })
+}
+
+/// The ids of `doc`'s redactions that `keep` picks.
+fn redactions_where(doc: &Document, keep: impl Fn(&RectF) -> bool) -> Vec<ObjectId> {
+    doc.objects()
+        .filter_map(|(id, o)| match o {
+            Object::Redaction(r) if keep(&r.rect) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Remove redaction: takes away every redaction of `doc` that touches `rect` (a point is
+/// a rectangle of no size; edges count), as one undo step. Says [`SELECTION_UNREDACTED`].
+pub fn remove_redactions_under(doc: &mut Document, rect: RectF) -> &'static str {
+    let ids = redactions_where(doc, |r| {
+        r.left <= rect.right && rect.left <= r.right && r.top <= rect.bottom && rect.top <= r.bottom
+    });
+    doc.remove_many(&ids);
+    SELECTION_UNREDACTED
+}
+
+/// Remove all redactions: takes away every redaction of `doc`, the rest of the drawing
+/// staying, as one undo step. Says [`ALL_REDACTIONS_REMOVED`], or [`NOTHING_TO_REDACT`]
+/// when there was none (then no step is added).
+pub fn remove_all_redactions(doc: &mut Document) -> &'static str {
+    let ids = redactions_where(doc, |_| true);
+    if doc.remove_many(&ids) == 0 {
+        NOTHING_TO_REDACT
+    } else {
+        ALL_REDACTIONS_REMOVED
+    }
+}
+
+/// Paints every fully transparent pixel of `b` opaque white: outside a freeform shape and
+/// between monitors, read as blank paper.
+pub(crate) fn whiten_transparent(b: &mut Bitmap) {
+    for px in b.bgra.as_chunks_mut::<4>().0 {
+        if px[3] == 0 {
+            *px = [0xff; 4];
+        }
+    }
+}
+
+/// The rectangles of `doc`'s redactions (in the drawing's coordinates) in the pixels of a
+/// picture whose top-left is at `origin` there: the words under them copy as `[REDACTED]`.
+pub(crate) fn redacted_rects(doc: &Document, origin: Point) -> Vec<RectF> {
+    let (x, y) = (origin.x as f32, origin.y as f32);
+    doc.objects()
+        .filter_map(|(_, o)| match o {
+            Object::Redaction(r) => Some(RectF {
+                left: r.rect.left - x,
+                top: r.rect.top - y,
+                right: r.rect.right - x,
+                bottom: r.rect.bottom - y,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The chip of QR code `hit`, number `index`, shown at `code` (a window's pixels) and kept
+/// inside `bounds` at `scale_percent`. An email's or a phone number's label leaves out its
+/// scheme.
+pub(crate) fn chip_of(
+    hit: &QrHit,
+    code: Rect,
+    bounds: Rect,
+    scale_percent: u32,
+    index: u8,
+) -> Chip {
+    let kind = qr_kind(&hit.text);
+    let label = match kind {
+        QrKind::Email | QrKind::Phone => qr_label(&qr_copy_text(&hit.text, kind)),
+        QrKind::Link | QrKind::Text => qr_label(&hit.text),
+    };
+    qr_chip(code, bounds, scale_percent, label, kind, index)
+}
+
+/// What a click on a QR chip's button does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QrClick {
+    /// Copy: this text to the clipboard (an email's or a phone number's without its
+    /// scheme).
+    Copy(String),
+    /// Open link, Send email, Call phone number: this address to Windows.
+    Open(String),
+}
+
+/// What a click on chip button `id` of the codes `qr` does; `None` for no such code, or a
+/// primary button on a code that is no address. Only an `http(s)` link with a host, a
+/// `mailto:` or a `tel:` address is ever handed to Windows (Global Constraints): the chip
+/// has no such button for anything else, and this checks again right before the call.
+pub(crate) fn qr_click(qr: &[QrHit], id: ControlId) -> Option<QrClick> {
+    let (ControlId::QrCopy(index) | ControlId::QrPrimary(index)) = id else {
+        return None;
+    };
+    let text = &qr.get(usize::from(index))?.text;
+    let kind = qr_kind(text);
+    if let ControlId::QrCopy(_) = id {
+        return Some(QrClick::Copy(qr_copy_text(text, kind)));
+    }
+    if kind == QrKind::Text {
+        tracing::warn!("text: a QR code that is no address was not opened");
+        return None;
+    }
+    Some(QrClick::Open(text.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    use snip_draw::Redaction;
+    use snip_geometry::{Rect, Size};
+    use snip_text::{
+        ALL_REDACTIONS_REMOVED, Line, NOTHING_TO_REDACT, SELECTION_REDACTED, SELECTION_UNREDACTED,
+        Word, WordIndex,
+    };
+
+    thread_local! {
+        /// The jobs the fake recognition thread was given, on this test's thread.
+        static JOBS: RefCell<Vec<Job>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Takes the job and never answers: each test hands `finish` the result it wants.
+    fn fake_submit(job: Job, _done: Box<dyn FnOnce(Done) + Send>) -> bool {
+        JOBS.with(|j| j.borrow_mut().push(job));
+        true
+    }
+
+    fn jobs() -> Vec<Job> {
+        JOBS.with(|j| j.borrow().clone())
+    }
+
+    fn actions() -> TextActions {
+        TextActions::with_submit(true, fake_submit)
+    }
+
+    fn picture() -> Bitmap {
+        Bitmap::new(Size { w: 40, h: 20 })
+    }
+
+    fn sink() -> TextSink {
+        TextSink::new(|_| {})
+    }
+
+    fn words(texts: &[&str]) -> Recognised {
+        Recognised {
+            lines: vec![Line {
+                words: texts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let left = i as f32 * 12.0;
+                        Word {
+                            text: (*t).to_string(),
+                            rect: RectF {
+                                left,
+                                top: 0.0,
+                                right: left + 10.0,
+                                bottom: 10.0,
+                            },
+                        }
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    fn done(token: u64, text: Result<Recognised, OcrError>, qr: Vec<QrHit>) -> Done {
+        Done { token, text, qr }
+    }
+
+    #[test]
+    fn late_result_after_cancel_is_dropped() {
+        let mut t = actions();
+        let token = t.start(picture(), &sink()).unwrap();
+        let job = jobs().pop().unwrap();
+        assert_eq!(job.token, token);
+        assert!(job.qr, "a scan reads QR codes too");
+        t.cancel();
+        assert_eq!(t.state(), &TextState::Off);
+        t.finish(done(token, Ok(words(&["late"])), Vec::new()));
+        assert_eq!(t.state(), &TextState::Off);
+        assert_eq!(t.copy_all(&[]), None);
+    }
+
+    #[test]
+    fn result_of_an_older_run_is_dropped() {
+        let mut t = actions();
+        let first = t.start(picture(), &sink()).unwrap();
+        let second = t.start(picture(), &sink()).unwrap();
+        assert_ne!(first, second);
+        t.finish(done(first, Ok(words(&["old"])), Vec::new()));
+        assert_eq!(t.state(), &TextState::Running { token: second });
+        t.finish(done(second, Ok(words(&["new", "text"])), Vec::new()));
+        assert_eq!(t.copy_all(&[]).as_deref(), Some("new text"));
+        assert_eq!(t.status(), None);
+    }
+
+    #[test]
+    fn empty_result_reports_no_text() {
+        let mut t = actions();
+        let token = t.start(picture(), &sink()).unwrap();
+        t.finish(done(token, Ok(Recognised::default()), Vec::new()));
+        assert_eq!(t.status().as_deref(), Some(NO_TEXT_OR_QR));
+        assert_eq!(t.copy_all(&[]), None);
+        // With a QR code but no words, only the words are missing.
+        let token = t.start(picture(), &sink()).unwrap();
+        let hit = QrHit {
+            text: "https://example.com/".to_string(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+        };
+        t.finish(done(token, Ok(Recognised::default()), vec![hit]));
+        assert_eq!(t.status().as_deref(), Some(NO_TEXT));
+        assert_eq!(t.copy_all(&[]), None);
+    }
+
+    #[test]
+    fn a_text_only_scan_reads_no_qr_codes_and_says_no_text() {
+        // The Text extractor: "There was no text detected."
+        let mut t = actions();
+        let token = t.start_text_only(picture(), &sink()).unwrap();
+        assert!(!jobs().pop().unwrap().qr);
+        t.finish(done(token, Ok(Recognised::default()), Vec::new()));
+        assert_eq!(t.status().as_deref(), Some(NO_TEXT));
+        // A Scan text scan after it reads QR codes again.
+        let token = t.start(picture(), &sink()).unwrap();
+        assert!(jobs().pop().unwrap().qr);
+        t.finish(done(token, Ok(Recognised::default()), Vec::new()));
+        assert_eq!(t.status().as_deref(), Some(NO_TEXT_OR_QR));
+    }
+
+    #[test]
+    fn no_language_fails_with_the_message_and_keeps_the_qr_codes() {
+        // The QR chips still show without a recognition language.
+        let mut t = actions();
+        let token = t.start(picture(), &sink()).unwrap();
+        let hit = QrHit {
+            text: "https://example.com/".to_string(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+        };
+        t.finish(done(token, Err(OcrError::NoLanguage), vec![hit.clone()]));
+        let message = snip_ocr::error_message(&OcrError::NoLanguage);
+        assert_eq!(
+            t.state(),
+            &TextState::Failed {
+                message: message.clone(),
+                qr: vec![hit.clone()],
+            }
+        );
+        assert_eq!(t.status(), Some(message));
+        assert_eq!(t.qr(), &[hit]);
+        assert_eq!(t.copy_all(&[]), None);
+    }
+
+    // Quick redact, Redact text and removing redactions.
+
+    fn r(left: f32, top: f32, right: f32, bottom: f32) -> RectF {
+        RectF {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// Lines of words, each word with its rectangle.
+    fn lines(lines: &[&[(&str, RectF)]]) -> Recognised {
+        Recognised {
+            lines: lines
+                .iter()
+                .map(|words| Line {
+                    words: words
+                        .iter()
+                        .map(|&(text, rect)| Word {
+                            text: text.to_string(),
+                            rect,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A finished scan that found `text`.
+    fn ready(text: Recognised) -> TextActions {
+        let mut t = actions();
+        let token = t.start(picture(), &sink()).unwrap();
+        t.finish(done(token, Ok(text), Vec::new()));
+        t
+    }
+
+    /// Two emails and a phone number, one per line, each word 50 by 10.
+    fn contacts() -> Recognised {
+        lines(&[
+            &[
+                ("Mail", r(0.0, 0.0, 50.0, 10.0)),
+                ("anna@example.com", r(60.0, 0.0, 110.0, 10.0)),
+            ],
+            &[("bo@example.org", r(0.0, 20.0, 50.0, 30.0))],
+            &[("3475550142", r(0.0, 40.0, 50.0, 50.0))],
+        ])
+    }
+
+    fn doc() -> Document {
+        Document::new(Size { w: 400, h: 400 })
+    }
+
+    fn redactions(d: &Document) -> Vec<RectF> {
+        redacted_rects(d, Point { x: 0, y: 0 })
+    }
+
+    const AT_ZERO: PointF = PointF { x: 0.0, y: 0.0 };
+
+    #[test]
+    fn redacts_each_match_as_its_own_undo_step() {
+        let t = ready(contacts());
+        let mut d = doc();
+        let said = t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
+        assert_eq!(said, "1 phone number and 2 emails redacted.");
+        assert_eq!(redactions(&d).len(), 3);
+        for left in [2, 1, 0] {
+            assert!(d.undo());
+            assert_eq!(redactions(&d).len(), left);
+        }
+        assert!(!d.undo());
+    }
+
+    #[test]
+    fn padding_and_origin_are_applied() {
+        let t = ready(lines(&[&[("anna@example.com", r(10.0, 10.0, 60.0, 20.0))]]));
+        let mut d = doc();
+        let origin = PointF { x: 100.0, y: 200.0 };
+        t.quick_redact(&mut d, origin, RedactOptions::default());
+        assert_eq!(redactions(&d), vec![r(108.0, 208.0, 162.0, 222.0)]);
+    }
+
+    #[test]
+    fn options_filter() {
+        let t = ready(contacts());
+        let mut d = doc();
+        let opts = RedactOptions {
+            emails: true,
+            phones: false,
+        };
+        assert_eq!(t.quick_redact(&mut d, AT_ZERO, opts), "2 emails redacted.");
+        assert_eq!(redactions(&d).len(), 2);
+        let opts = RedactOptions {
+            emails: false,
+            phones: true,
+        };
+        assert_eq!(
+            t.quick_redact(&mut d, AT_ZERO, opts),
+            "1 phone number redacted."
+        );
+        assert_eq!(redactions(&d).len(), 3);
+    }
+
+    #[test]
+    fn running_twice_adds_nothing_new() {
+        let t = ready(contacts());
+        let mut d = doc();
+        t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
+        let again = t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
+        assert_eq!(again, NOTHING_TO_REDACT);
+        assert_eq!(redactions(&d).len(), 3);
+        // A bigger box drawn by Redact text covers a match too.
+        let mut d = doc();
+        let all = snip_text::select_all(&contacts()).unwrap();
+        t.redact_selection(&mut d, AT_ZERO, all);
+        assert_eq!(
+            t.quick_redact(&mut d, AT_ZERO, RedactOptions::default()),
+            NOTHING_TO_REDACT
+        );
+    }
+
+    #[test]
+    fn nothing_found_says_so() {
+        // No text at all, text with nothing sensitive, no scan finished.
+        let mut d = doc();
+        for t in [
+            ready(Recognised::default()),
+            ready(words(&["Nothing", "here"])),
+            actions(),
+        ] {
+            let said = t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
+            assert_eq!(said, NOTHING_TO_REDACT);
+        }
+        assert_eq!(d.objects().count(), 0);
+        assert!(!d.can_undo());
+    }
+
+    #[test]
+    fn redact_selection_one_box_per_line_one_undo() {
+        let t = ready(contacts());
+        let mut d = doc();
+        let from = WordIndex { line: 0, word: 1 };
+        let to = WordIndex { line: 1, word: 0 };
+        let origin = PointF { x: 5.0, y: 7.0 };
+        assert_eq!(
+            t.redact_selection(&mut d, origin, (from, to)),
+            SELECTION_REDACTED
+        );
+        assert_eq!(
+            redactions(&d),
+            vec![r(63.0, 5.0, 117.0, 19.0), r(3.0, 25.0, 57.0, 39.0)]
+        );
+        assert!(d.undo());
+        assert_eq!(redactions(&d), vec![]);
+        assert!(!d.undo());
+    }
+
+    #[test]
+    fn remove_redactions_under_a_point_or_a_rect_is_one_undo_step() {
+        let mut d = doc();
+        for top in [0.0, 20.0, 40.0] {
+            d.add(Object::Redaction(Redaction {
+                rect: r(0.0, top, 50.0, top + 10.0),
+            }));
+        }
+        // A point on the middle one.
+        assert_eq!(
+            remove_redactions_under(&mut d, r(25.0, 25.0, 25.0, 25.0)),
+            SELECTION_UNREDACTED
+        );
+        assert_eq!(redactions(&d).len(), 2);
+        // A rectangle over the other two.
+        remove_redactions_under(&mut d, r(10.0, 5.0, 20.0, 45.0));
+        assert_eq!(redactions(&d), vec![]);
+        assert!(d.undo());
+        assert_eq!(redactions(&d).len(), 2);
+    }
+
+    #[test]
+    fn remove_all_is_one_undo_step() {
+        let t = ready(contacts());
+        let mut d = doc();
+        let line = d.add(Object::Shape(snip_draw::Shape::default()));
+        t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
+        assert_eq!(remove_all_redactions(&mut d), ALL_REDACTIONS_REMOVED);
+        assert_eq!(redactions(&d), vec![]);
+        // Other drawing stays.
+        assert!(d.get(line).is_some());
+        assert_eq!(d.objects().count(), 1);
+        assert!(d.undo());
+        assert_eq!(redactions(&d).len(), 3);
+        // With none, it says there is nothing, and adds no step.
+        assert!(d.redo());
+        assert_eq!(remove_all_redactions(&mut d), NOTHING_TO_REDACT);
+        assert!(d.undo());
+        assert_eq!(redactions(&d).len(), 3);
+    }
+
+    #[test]
+    fn copied_text_says_redacted() {
+        let t = ready(contacts());
+        let mut d = doc();
+        // The picture lies at 100, 200 of the drawing.
+        let origin = Point { x: 100, y: 200 };
+        let at = PointF { x: 100.0, y: 200.0 };
+        t.quick_redact(&mut d, at, RedactOptions::default());
+        assert_eq!(
+            t.copy_all(&redacted_rects(&d, origin)).as_deref(),
+            Some("Mail [REDACTED]\r\n[REDACTED]\r\n[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn disabled_never_starts() {
+        let calls = snip_ocr::calls();
+        // The real recognition thread: nothing may reach it.
+        let mut t = TextActions::new(false);
+        assert_eq!(t.start(picture(), &sink()), None);
+        assert_eq!(t.state(), &TextState::Off);
+        assert_eq!(snip_ocr::calls(), calls);
+        // Turned off at a capture: the same.
+        let mut t = actions();
+        t.set_enabled(false);
+        assert_eq!(t.start(picture(), &sink()), None);
+        assert!(jobs().is_empty());
+    }
+}

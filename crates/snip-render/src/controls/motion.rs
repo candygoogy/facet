@@ -1,0 +1,2204 @@
+//! The bars' animations: every element that appears or
+//! disappears uses its category's motion ([`MENU`], [`FLYOUT`], [`BAR`]), and buttons blend
+//! between their hover, press and checked looks. Openings keep Snipping Tool's and WinUI's
+//! timings (the mode menu revealed from its top, flyouts fading and sliding in, bars
+//! sliding in as Windows' popups); everything closes or leaves over [`CLOSE`].
+//!
+//! Animations only change how things are painted. Layout, hit-testing and input always use
+//! the final state, from the first frame: an element that goes is gone for input at once
+//! and fades as a ghost ([`Appearing`]). An element that comes back while it still fades
+//! out starts from where it got to, so nothing jumps. With Windows' "Animation effects"
+//! off, every animation is over as soon as it starts.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::marks_motion::SelectionMotion;
+use super::text_layer::Highlights;
+use super::{
+    Bar, Chip, Control, ControlId, ControlState, CopyFade, CopyFades, Flyout, KeyTips, Menu,
+    Tooltip,
+};
+use snip_geometry::design::motion as table;
+use snip_geometry::{Rect, RectF};
+
+use super::looks::Inks;
+use crate::easing::{accelerate, cubic_bezier, decelerate, decelerate_inverse, snipping_reveal};
+
+/// How long the mode menu takes to be revealed from its top ([`snipping_reveal`]).
+const MENU_OPEN: Duration = Duration::from_millis(table::LIST_MS);
+/// How long a tool flyout takes to open, on `cubic-bezier(0, 0, 0, 1)` ([`decelerate`]):
+/// the motion table's 167 ms, as the windows' command menus and the tray menu open
+/// ([`COMMAND_MENU_OPEN`]), one opening for one kind of thing (WinUI's own menu flyout takes 250).
+/// It fades in and slides [`FLYOUT_SLIDE_DIP`] from the toolbar's side meanwhile.
+pub const FLYOUT_OPEN: Duration = Duration::from_millis(table::FAST_MS);
+/// How far a tool flyout slides while it opens, in DIPs.
+pub const FLYOUT_SLIDE_DIP: f32 = 8.0;
+/// How long anything takes to close or leave: a menu fades out, a flyout or a bar fades out
+/// and slides back the way it came. The flyout close (167 ms) is the same length as the
+/// corner card's leaving. Opacity fades evenly over it ([`LEAVE_FADE`]); what
+/// moves or shrinks goes on Fluent's [`accelerate`] curve ([`LEAVE_MOVE`]): on accelerate a
+/// fade hung at 88 % halfway and lost its last 44 % in three frames.
+pub const CLOSE: Duration = Duration::from_millis(table::FAST_MS);
+/// How an opacity leaves: evenly over [`CLOSE`].
+const LEAVE_FADE: Opening = (CLOSE, linear);
+/// How a slide, a reveal or a scale leaves: over [`CLOSE`] on [`accelerate`].
+const LEAVE_MOVE: Opening = (CLOSE, accelerate);
+/// Each part's leave (opacity, slide, reveal) for everything that leaves over [`CLOSE`].
+const LEAVE: [Opening; 3] = [LEAVE_FADE, LEAVE_MOVE, LEAVE_MOVE];
+
+/// How far a tool flyout opened `elapsed` ago is ([`FLYOUT_OPEN`], eased), or `None` once
+/// it is fully open. With Windows' "Animation effects" off (`enabled` false) it is open at
+/// once.
+pub fn flyout_opening(elapsed: Duration, enabled: bool) -> Option<f32> {
+    let t = progress(elapsed, FLYOUT_OPEN, enabled, decelerate);
+    (t < 1.0).then_some(t)
+}
+/// How long a bar takes to slide in (the Quick markup toolbar, the colour picker's bar, the
+/// capture bar): Windows' popup entrance (`TAS_SHOWPOPUP`, read from uxtheme's animation
+/// data, which WinUI's `PopupThemeTransition` plays): a translate over 367 ms on
+/// `cubic-bezier(0.1, 0.9, 0.2, 1)` ([`popup_slide`]).
+pub const TOOLBAR_SLIDE: Duration = Duration::from_millis(367);
+/// How long a bar takes to fade in, linear: the popup entrance's opacity step, 83 ms.
+/// Windows starts it 83 ms in; snip starts it at once, so the bar shows from its first
+/// frame (speed first).
+pub(crate) const TOOLBAR_FADE: Duration = Duration::from_millis(table::FASTER_MS);
+/// How far a bar slides while it enters or leaves, in DIPs: the toolbar from the
+/// selection's side, the capture bar and the picker's bar from above.
+pub const TOOLBAR_SLIDE_DIP: f32 = 8.0;
+
+/// Windows' popup entrance curve, `cubic-bezier(0.1, 0.9, 0.2, 1)`.
+pub(crate) fn popup_slide(t: f32) -> f32 {
+    cubic_bezier(0.1, 0.9, 0.2, 1.0, t)
+}
+
+fn linear(t: f32) -> f32 {
+    t.clamp(0.0, 1.0)
+}
+
+/// How far an element is into view, each part 0.0 (out) to 1.0 (in place).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Appear {
+    /// Its opacity.
+    pub opacity: f32,
+    /// How far its slide is: 0.0 a slide's length away, 1.0 in place.
+    pub slide: f32,
+    /// The share of its height shown from its top (the mode menu's reveal).
+    pub reveal: f32,
+}
+
+impl Appear {
+    /// In place, fully shown.
+    pub const IN: Appear = Appear {
+        opacity: 1.0,
+        slide: 1.0,
+        reveal: 1.0,
+    };
+
+    fn get(&self, i: usize) -> f32 {
+        [self.opacity, self.slide, self.reveal][i]
+    }
+
+    fn set(&mut self, i: usize, v: f32) {
+        match i {
+            0 => self.opacity = v,
+            1 => self.slide = v,
+            _ => self.reveal = v,
+        }
+    }
+}
+
+/// One part's opening: how long, on which curve.
+type Opening = (Duration, fn(f32) -> f32);
+
+/// How one kind of element appears and goes.
+#[derive(Debug, Clone, Copy)]
+pub struct Category {
+    /// How it looks the moment it begins to appear.
+    start: Appear,
+    /// Each part's opening (opacity, slide, reveal): its length and curve.
+    open: [Opening; 3],
+    /// Where closing takes each part; `None`: held.
+    close_to: [Option<f32>; 3],
+    /// Each part's closing (opacity, slide, reveal): [`LEAVE`] but for [`BLEND`] and
+    /// [`TIP`].
+    close: [Opening; 3],
+}
+
+/// A drop-down menu (the mode menu, More tools, the picker's format menu): revealed from
+/// its top over 204 ms on [`snipping_reveal`] (Snipping Tool's), no fade or
+/// slide; it fades out over [`CLOSE`].
+pub const MENU: Category = Category {
+    start: Appear {
+        opacity: 1.0,
+        slide: 1.0,
+        reveal: 0.0,
+    },
+    open: [
+        (MENU_OPEN, snipping_reveal),
+        (MENU_OPEN, snipping_reveal),
+        (MENU_OPEN, snipping_reveal),
+    ],
+    close_to: [Some(0.0), None, None],
+    close: LEAVE,
+};
+
+/// A flyout (tools, colours, "…", the text menu): fades in and slides from its button's
+/// side over [`FLYOUT_OPEN`]; fades out evenly and slides back over [`CLOSE`].
+pub const FLYOUT: Category = Category {
+    start: Appear {
+        opacity: 0.0,
+        slide: 0.0,
+        reveal: 1.0,
+    },
+    open: [
+        (FLYOUT_OPEN, decelerate),
+        (FLYOUT_OPEN, decelerate),
+        (Duration::ZERO, linear),
+    ],
+    close_to: [Some(0.0), Some(0.0), None],
+    close: LEAVE,
+};
+
+/// A bar (the capture bar, the Quick markup toolbar, the colour picker's bar, the crop
+/// bar): Windows' popup entrance, fading in over 83 ms and sliding over 367 ms; it fades
+/// out and slides back over [`CLOSE`].
+pub const BAR: Category = Category {
+    start: Appear {
+        opacity: 0.0,
+        slide: 0.0,
+        reveal: 1.0,
+    },
+    open: [
+        (TOOLBAR_FADE, linear),
+        (TOOLBAR_SLIDE, popup_slide),
+        (Duration::ZERO, linear),
+    ],
+    close_to: [Some(0.0), Some(0.0), None],
+    close: LEAVE,
+};
+
+/// The magnifier while selecting: it fades in over 83 ms as a bar does (the
+/// popup fade, no slide) and fades out evenly over [`CLOSE`].
+pub const LOUPE: Category = Category {
+    start: Appear {
+        opacity: 0.0,
+        slide: 1.0,
+        reveal: 1.0,
+    },
+    open: [
+        (TOOLBAR_FADE, linear),
+        (Duration::ZERO, linear),
+        (Duration::ZERO, linear),
+    ],
+    close_to: [Some(0.0), None, None],
+    close: LEAVE,
+};
+
+/// The lens while selecting: it grows out of the pixels
+/// as it fades in, both over 167 ms on [`decelerate`], and leaves the same way over
+/// [`CLOSE`], evenly as every fade out. Its opacity is also how far it has grown
+/// ([`crate::LensMotion`]), so it shrinks evenly too.
+pub const LENS: Category = Category {
+    start: Appear {
+        opacity: 0.0,
+        slide: 1.0,
+        reveal: 1.0,
+    },
+    open: [
+        (Duration::from_millis(table::FAST_MS), decelerate),
+        (Duration::ZERO, linear),
+        (Duration::ZERO, linear),
+    ],
+    close_to: [Some(0.0), None, None],
+    close: LEAVE,
+};
+
+/// A row whose buttons change in place (the editor's command row turning into the crop
+/// bar): the old buttons blend into the new as one button blends into a new look, over
+/// 83 ms on [`decelerate`], without a slide.
+pub const BLEND: Category = Category {
+    start: Appear {
+        opacity: 0.0,
+        slide: 1.0,
+        reveal: 1.0,
+    },
+    open: [
+        (STATE_BLEND, decelerate),
+        (Duration::ZERO, linear),
+        (Duration::ZERO, linear),
+    ],
+    close_to: [Some(0.0), None, None],
+    close: [(STATE_BLEND, decelerate); 3],
+};
+
+/// A tooltip, or a hint beside the pointer: it fades in and out over [`HINT_FADE`],
+/// linear, as WinUI's ToolTip template plays Windows' `TAS_FADEIN` and `TAS_FADEOUT`. One
+/// that replaces another still shown takes its place without a new fade.
+pub const TIP: Category = Category {
+    start: Appear {
+        opacity: 0.0,
+        slide: 1.0,
+        reveal: 1.0,
+    },
+    open: [
+        (HINT_FADE, linear),
+        (Duration::ZERO, linear),
+        (Duration::ZERO, linear),
+    ],
+    close_to: [Some(0.0), None, None],
+    close: [(HINT_FADE, linear); 3],
+};
+
+/// How long the bars take to fade out where something takes their place at once: the Text
+/// extractor's bars, at the moment the "Text copied" toast comes in over them.
+/// WinUI's `ControlFasterAnimationDuration`, on
+/// [`decelerate`] (fast out): mostly gone in the first frames, so the toast never shows
+/// over them (on `accelerate` they were still at 0.83 when the toast was at 0.30).
+pub const QUICK_LEAVE: Duration = Duration::from_millis(table::FASTER_MS);
+
+/// How long a command menu (the tray menu) takes to fade in and slide into place: the
+/// motion table's 167 ms, shared with the windows' command menus. The overlay's and editor's
+/// flyouts open in the same time ([`FLYOUT_OPEN`]).
+pub const COMMAND_MENU_OPEN: Duration = Duration::from_millis(table::FAST_MS);
+
+/// The opacity of what fades out over [`QUICK_LEAVE`], `elapsed` after it began; `None`
+/// once gone, and at once with Windows' "Animation effects" off (`enabled` false).
+pub fn quick_leave(elapsed: Duration, enabled: bool) -> Option<f32> {
+    let t = progress(elapsed, QUICK_LEAVE, enabled, decelerate);
+    (t < 1.0).then_some(1.0 - t)
+}
+
+/// Whether one element shows, and how far it is into its appearing or going.
+#[derive(Debug, Clone, Copy)]
+pub struct Presence {
+    category: Category,
+    enabled: bool,
+    shown: bool,
+    /// When it last began to appear or go (`None`: settled, or animations are off).
+    since: Option<Instant>,
+    /// How it looked then: each part moves from there.
+    from: Appear,
+}
+
+impl Presence {
+    /// Not shown, settled. `enabled` is Windows' "Animation effects" setting.
+    pub const fn new(category: Category, enabled: bool) -> Presence {
+        Presence {
+            category,
+            enabled,
+            shown: false,
+            since: None,
+            from: category.start,
+        }
+    }
+
+    /// Shown, settled: it moves only once it goes. `enabled` is Windows' "Animation
+    /// effects" setting.
+    pub const fn shown_at_once(category: Category, enabled: bool) -> Presence {
+        Presence {
+            category,
+            enabled,
+            shown: true,
+            since: None,
+            from: Appear::IN,
+        }
+    }
+
+    /// Whether it shows (or is on its way in).
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+
+    /// It begins to appear (`true`) or to go, at `now`, from how it looks then: turning
+    /// back halfway starts from where it got to.
+    pub fn set(&mut self, shown: bool, now: Instant) {
+        if shown == self.shown {
+            return;
+        }
+        self.from = self.at(now).unwrap_or(if self.shown {
+            Appear::IN
+        } else {
+            self.category.start
+        });
+        self.shown = shown;
+        self.since = self.enabled.then_some(now);
+    }
+
+    /// How it looks at `now` while it moves; `None` once settled (in place when shown, gone
+    /// when not).
+    pub fn at(&self, now: Instant) -> Option<Appear> {
+        let since = self.since?;
+        let elapsed = now.saturating_duration_since(since);
+        let mut a = self.from;
+        let done = if self.shown {
+            let mut done = true;
+            for i in 0..3 {
+                let (length, curve) = self.category.open[i];
+                let t = progress(elapsed, length, true, curve);
+                done &= t >= 1.0;
+                let f = self.from.get(i);
+                a.set(i, f + (1.0 - f) * t);
+            }
+            done
+        } else {
+            let mut done = true;
+            for i in 0..3 {
+                if let Some(to) = self.category.close_to[i] {
+                    let (length, curve) = self.category.close[i];
+                    let t = progress(elapsed, length, true, curve);
+                    done &= t >= 1.0;
+                    let f = self.from.get(i);
+                    a.set(i, f + (to - f) * t);
+                }
+            }
+            done
+        };
+        (!done).then_some(a)
+    }
+
+    /// Whether it still moves at `now`.
+    pub fn running(&self, now: Instant) -> bool {
+        self.at(now).is_some()
+    }
+}
+
+/// An element of one category that comes and goes (a menu, a flyout, a bar): the one
+/// shown, and the one going, which is gone for input but still fades out as a ghost. Told
+/// what shows at each frame ([`Appearing::update`]); an element replaced by another of a
+/// different kind (`same` false) goes while the new one comes.
+#[derive(Debug, Clone)]
+pub struct Appearing<T> {
+    live: Presence,
+    /// A copy of what shows, kept up to date without allocating while it stays the same
+    /// size: what fades out once it goes.
+    shown: Option<T>,
+    ghost: Option<(Arc<T>, Presence)>,
+    same: fn(&T, &T) -> bool,
+}
+
+impl<T: Clone + PartialEq> Appearing<T> {
+    /// Nothing shown yet. `enabled` is Windows' "Animation effects" setting; `same` tells
+    /// whether two elements are one that changed (a menu's highlight) rather than two.
+    pub fn new(category: Category, enabled: bool, same: fn(&T, &T) -> bool) -> Appearing<T> {
+        Appearing {
+            live: Presence::new(category, enabled),
+            shown: None,
+            ghost: None,
+            same,
+        }
+    }
+
+    /// What shows at `now` (`None`: nothing): it appears, stays, or goes.
+    pub fn update(&mut self, current: Option<&T>, now: Instant) {
+        if self.ghost.as_ref().is_some_and(|(_, p)| !p.running(now)) {
+            self.ghost = None;
+        }
+        let Some(c) = current else {
+            self.leave(now);
+            return;
+        };
+        let replaced = self.shown.as_ref().is_some_and(|s| !(self.same)(s, c));
+        if let Some(s) = self.shown.as_mut().filter(|_| !replaced) {
+            if s != c {
+                s.clone_from(c);
+            }
+            return;
+        }
+        // Coming back while it fades out: from where it got to.
+        let back = match self.ghost.take() {
+            Some((g, p)) if (self.same)(&g, c) => Some(p),
+            other => {
+                self.ghost = other;
+                None
+            }
+        };
+        if replaced {
+            self.leave(now);
+        }
+        if let Some(p) = back {
+            self.live = p;
+        }
+        self.live.set(true, now);
+        self.shown = Some(c.clone());
+    }
+
+    /// `current` shows from now on without an entrance: an element that rides its window's
+    /// own opening (the editor's command row, opened with the window by Windows).
+    pub fn show_at_once(&mut self, current: &T) {
+        self.live = Presence::new(self.live.category, self.live.enabled);
+        self.live.shown = true;
+        self.shown = Some(current.clone());
+        self.ghost = None;
+    }
+
+    /// Whether something shows (or is on its way in).
+    pub fn showing(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// What showed goes at `now`: it fades out from how it looks.
+    pub fn leave(&mut self, now: Instant) {
+        let Some(s) = self.shown.take() else { return };
+        let mut p = self.live;
+        p.set(false, now);
+        self.live = Presence::new(p.category, p.enabled);
+        if p.running(now) {
+            self.ghost = Some((Arc::new(s), p));
+        }
+    }
+
+    /// How what shows looks at `now` while it appears; `None` when in place or with none.
+    pub fn live(&self, now: Instant) -> Option<Appear> {
+        self.shown.as_ref().and(self.live.at(now))
+    }
+
+    /// What went and still fades out at `now`, and how it looks.
+    pub fn ghost(&self, now: Instant) -> Option<(Arc<T>, Appear)> {
+        let (g, p) = self.ghost.as_ref()?;
+        p.at(now).map(|a| (Arc::clone(g), a))
+    }
+
+    /// Whether anything still moves at `now`.
+    pub fn running(&self, now: Instant) -> bool {
+        self.live(now).is_some() || self.ghost.as_ref().is_some_and(|(_, p)| p.running(now))
+    }
+}
+
+/// How far a bar's entrance or leaving is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Entrance {
+    /// Its opacity, 0.0 to 1.0.
+    pub opacity: f32,
+    /// How far its slide is, 0.0 to 1.0 (eased).
+    pub slide: f32,
+}
+
+impl From<Appear> for Entrance {
+    fn from(a: Appear) -> Entrance {
+        Entrance {
+            opacity: a.opacity,
+            slide: a.slide,
+        }
+    }
+}
+
+/// How long a button or menu item takes to blend into a new look (decelerate): WinUI's
+/// button brush transition.
+const STATE_BLEND: Duration = Duration::from_millis(table::FASTER_MS);
+/// The selection's outline pulse when a press outside it is held back: a neutral glow that rises
+/// over WinUI's `ControlFasterAnimationDuration` (83 ms) and falls over
+/// `ControlNormalAnimationDuration` (250 ms), both on Fluent's "Fast Out, Slow In" curve,
+/// cubic-bezier(0, 0, 0, 1) ([`decelerate`]): it drops quickly, then fades out.
+const PULSE_IN: Duration = Duration::from_millis(table::FASTER_MS);
+const PULSE_OUT: Duration = Duration::from_millis(table::NORMAL_MS);
+/// With Windows' "Animation effects" off, the glow shows at once for this long.
+const PULSE_STILL: Duration = Duration::from_millis(table::NORMAL_MS);
+/// How long a hint beside the pointer takes to fade in or out, linear: Windows' own
+/// `TAS_FADEIN` and `TAS_FADEOUT` (uxtheme's animation data, which WinUI's
+/// `FadeInThemeAnimation` and `FadeOutThemeAnimation` play in its ToolTip template).
+pub const HINT_FADE: Duration = Duration::from_millis(table::FAST_MS);
+
+/// How far an animation of `length` is after `elapsed`, eased by `curve`: 0.0 at the
+/// start, 1.0 once over. Always 1.0 when animations are off.
+pub(crate) fn progress(
+    elapsed: Duration,
+    length: Duration,
+    enabled: bool,
+    curve: fn(f32) -> f32,
+) -> f32 {
+    if !enabled || length.is_zero() {
+        return 1.0;
+    }
+    curve(elapsed.as_secs_f32() / length.as_secs_f32())
+}
+
+/// The look a bar button is painted with: an open drop-down looks pressed.
+pub(crate) fn shown_state(bar: &Bar, c: &Control) -> ControlState {
+    if c.id == bar.menu.button && bar.menu.open {
+        ControlState::Pressed
+    } else {
+        c.state
+    }
+}
+
+/// The look of a menu item's background: `Hovered` while highlighted, `Normal` otherwise.
+pub(crate) fn item_state(bar: &Bar, item: &Control) -> ControlState {
+    menu_item_state(&bar.menu, item)
+}
+
+/// [`item_state`] in `menu` (a closing menu's ghost keeps its highlight as it fades).
+pub(crate) fn menu_item_state(menu: &Menu, item: &Control) -> ControlState {
+    if menu.open && menu.highlight == Some(item.id) {
+        ControlState::Hovered
+    } else {
+        ControlState::Normal
+    }
+}
+
+/// A button blending from an old look into its current one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Blend {
+    /// The button or menu item.
+    pub id: ControlId,
+    /// The look it blends from.
+    pub from: ControlState,
+    /// How far the blend is, 0.0 to 1.0 (eased).
+    pub t: f32,
+}
+
+/// The bars' animations at one moment, ready to paint. [`Motion::SETTLED`] paints
+/// everything in its final state. Ghosts are shared, not copied, from frame to frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Motion {
+    /// The share of the open menu's height shown from its top while it opens, 0.0 to 1.0;
+    /// `None`: shown fully when open, not at all when closed.
+    pub menu_reveal: Option<f32>,
+    /// The open menu's opacity while it comes back during its fade out; `None`: opaque.
+    pub menu_fade: Option<f32>,
+    /// A menu that closed and still fades out ([`MENU`]), and how it looks.
+    pub menu_ghost: Option<(Arc<Menu>, Appear)>,
+    /// The buttons still blending into their current look.
+    pub blends: Vec<Blend>,
+    /// How far an open tool flyout's opening is, 0.0 to 1.0 (eased): it fades in and slides
+    /// from the toolbar's side ([`flyout_opening`]); `None`: shown fully. Its opacity, and
+    /// its slide too unless [`Motion::flyout_slide`] says otherwise.
+    pub flyout_reveal: Option<f32>,
+    /// How far the open flyout's slide is, 0.0 a slide's length away to 1.0 in place, while
+    /// [`Motion::flyout_reveal`] is `Some`; `None`: as far as its opacity. They part when it
+    /// comes back while it closes: the slide leaves on [`accelerate`], the opacity evenly.
+    pub flyout_slide: Option<f32>,
+    /// A flyout that closed and still fades out and slides back ([`FLYOUT`]), and how it
+    /// looks: its opacity and its slide ([`Motion::flyout_appearing`]).
+    pub flyout_ghost: Option<(Arc<Flyout>, Appear)>,
+    /// The Quick markup toolbar's entrance while it fades and slides in from the
+    /// selection's side ([`BAR`]); `None`: shown fully.
+    pub toolbar_entrance: Option<Entrance>,
+    /// A toolbar that went and still fades out, sliding back to the selection's side.
+    pub toolbar_ghost: Option<(Arc<Bar>, Entrance)>,
+    /// The bar's own entrance (the capture bar, the colour picker's bar), sliding down from
+    /// above ([`BAR`]); `None`: in place.
+    pub bar_entrance: Option<Entrance>,
+    /// A bar that went or was replaced (the capture bar by the picker's) and still fades
+    /// out, sliding back up.
+    pub bar_ghost: Option<(Arc<Bar>, Entrance)>,
+    /// The bar is away ([`BarAnimations::set_bar_away`]): it is not painted, only its ghost
+    /// while that fades out.
+    pub bar_away: bool,
+    /// The tooltip's opacity while it fades in ([`TIP`]); `None`: opaque.
+    pub tooltip_fade: Option<f32>,
+    /// A tooltip that went and still fades out, and its opacity.
+    pub tooltip_ghost: Option<(Arc<Tooltip>, f32)>,
+    /// The access keys' tips' opacity while they fade in ([`TIP`], as a tooltip);
+    /// `None`: opaque.
+    pub key_tips_fade: Option<f32>,
+    /// Key tips that went and still fade out, and their opacity.
+    pub key_tips_ghost: Option<(Arc<KeyTips>, f32)>,
+    /// Scan text's highlights' opacity while they fade in ([`TIP`]); `None`: opaque.
+    pub words_fade: Option<f32>,
+    /// Highlights that went (Scan text turned off, or replaced by a new scan's) and still
+    /// fade out, and their opacity.
+    pub words_ghost: Option<(Arc<Highlights>, f32)>,
+    /// The QR chips' opacity while they fade in ([`TIP`], as a toast or a tooltip does);
+    /// `None`: opaque.
+    pub chips_fade: Option<f32>,
+    /// Chips that went and still fade out, and their opacity.
+    pub chips_ghost: Option<(Arc<Vec<Chip>>, f32)>,
+    /// How strongly the selection's outline glows, 0.0 to 1.0, while it pulses; `None`
+    /// when it does not.
+    pub border_flash: Option<f32>,
+    /// The opacity of the hint beside the pointer while it fades in or out, 0.0 to 1.0;
+    /// `None`: shown fully while there is one.
+    pub hint_fade: Option<f32>,
+    /// The copy buttons whose glyph still cross-fades with the check ([`CopyFades`]).
+    pub copy_fades: Vec<CopyFade>,
+    /// The capture bar changing between its Photo and Video layouts ([`MORPH`]); `None`
+    /// when it does not.
+    pub bar_morph: Option<Morph>,
+    /// The buttons whose glyph still cross-fades into a new one ([`fades_glyph`]): each
+    /// with the glyph it had and how far the change is, 0.0 to 1.0 (eased).
+    pub glyph_fades: Vec<(ControlId, char, f32)>,
+    /// The open flyout's rows and swatches still blending into their current look
+    /// ([`crate::FlyoutLooks`]): kept apart from [`Motion::blends`], the bars' buttons.
+    pub flyout_blends: Vec<Blend>,
+    /// The open flyout's switch knobs while they slide: each with where its knob is, 0.0
+    /// off to 1.0 on.
+    pub knobs: Vec<(ControlId, f32)>,
+    /// The open flyout's slider thumb while its accent centre grows or shrinks: its radius
+    /// in DIPs ([`crate::FlyoutLooks`]); `None`: the radius of its state.
+    pub flyout_thumb: Option<f32>,
+    /// The pen and highlighter buttons whose ink bar still blends into a new ink: each with
+    /// the ink it had and how far the change is, 0.0 to 1.0 (eased).
+    pub ink_fades: Vec<(ControlId, [u8; 4], f32)>,
+    /// The selection's marks while they move ([`crate::SelectionAnimations`]).
+    pub marks: SelectionMotion,
+}
+
+impl Motion {
+    /// Everything in its final state.
+    pub const SETTLED: Motion = Motion {
+        menu_reveal: None,
+        menu_fade: None,
+        menu_ghost: None,
+        blends: Vec::new(),
+        flyout_reveal: None,
+        flyout_slide: None,
+        flyout_ghost: None,
+        toolbar_entrance: None,
+        toolbar_ghost: None,
+        bar_entrance: None,
+        bar_ghost: None,
+        bar_away: false,
+        tooltip_fade: None,
+        tooltip_ghost: None,
+        key_tips_fade: None,
+        key_tips_ghost: None,
+        words_fade: None,
+        words_ghost: None,
+        chips_fade: None,
+        chips_ghost: None,
+        border_flash: None,
+        hint_fade: None,
+        copy_fades: Vec::new(),
+        bar_morph: None,
+        glyph_fades: Vec::new(),
+        flyout_blends: Vec::new(),
+        knobs: Vec::new(),
+        flyout_thumb: None,
+        ink_fades: Vec::new(),
+        marks: SelectionMotion::SETTLED,
+    };
+
+    /// The glyph `id` had and how far its change is, while its glyph cross-fades.
+    pub(crate) fn glyph_fade(&self, id: ControlId) -> Option<(ControlId, char, f32)> {
+        self.glyph_fades.iter().find(|g| g.0 == id).copied()
+    }
+
+    /// The blend of `id`, if it is still blending.
+    pub(crate) fn blend(&self, id: ControlId) -> Option<&Blend> {
+        self.blends.iter().find(|b| b.id == id)
+    }
+
+    /// The flyout's blend of `id`, if it is still blending.
+    pub(crate) fn flyout_blend(&self, id: ControlId) -> Option<&Blend> {
+        self.flyout_blends.iter().find(|b| b.id == id)
+    }
+
+    /// Where switch `id`'s knob is while it slides, 0.0 off to 1.0 on.
+    pub(crate) fn knob(&self, id: ControlId) -> Option<f32> {
+        self.knobs.iter().find(|k| k.0 == id).map(|k| k.1)
+    }
+
+    /// The ink button `id`'s bar had and how far its change is, while it blends.
+    pub(crate) fn ink_fade(&self, id: ControlId) -> Option<([u8; 4], f32)> {
+        self.ink_fades
+            .iter()
+            .find(|f| f.0 == id)
+            .map(|f| (f.1, f.2))
+    }
+
+    /// The motion of a flyout that looks as `a` says, opening or closing: its opacity and
+    /// its slide each as far as their own curve has taken them.
+    pub fn flyout_appearing(a: Appear) -> Motion {
+        Motion {
+            flyout_reveal: Some(a.opacity),
+            flyout_slide: Some(a.slide),
+            ..Motion::SETTLED
+        }
+    }
+
+    /// The open flyout's opacity and slide while it moves ([`Motion::flyout_reveal`],
+    /// [`Motion::flyout_slide`]); `None`: in place, fully shown.
+    pub(crate) fn flyout_parts(&self) -> Option<(f32, f32)> {
+        self.flyout_reveal
+            .map(|o| (o, self.flyout_slide.unwrap_or(o)))
+    }
+}
+
+/// Whether button `id`'s glyph cross-fades into a new one over [`STATE_BLEND`] when it
+/// changes: the record bar's system sound and microphone switches, as its Pause does
+/// (`RecordBarView`).
+fn fades_glyph(id: ControlId) -> bool {
+    matches!(id, ControlId::RecSystemSound | ControlId::RecMicrophone)
+}
+
+/// The glyph of one button that cross-fades ([`fades_glyph`]) and when it last changed.
+#[derive(Debug, Clone, Copy)]
+struct Glyph {
+    id: ControlId,
+    old: char,
+    now: char,
+    since: Instant,
+}
+
+/// The look of one control and when it last changed.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    id: ControlId,
+    from: ControlState,
+    to: ControlState,
+    since: Instant,
+}
+
+fn same_menu(a: &Menu, b: &Menu) -> bool {
+    a.button == b.button
+}
+
+/// Two flyouts are one that changed when they are of one kind, whatever its settings: a
+/// switch turned in the Quick redact flyout, or another shape chosen in the shapes flyout,
+/// does not open it again.
+pub fn same_flyout(a: &Flyout, b: &Flyout) -> bool {
+    std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+}
+
+/// Two strips beside the selection are one that changed unless one is the Start bar and the
+/// other is not: Quick markup's toolbar and the Start bar take each other's place as two
+/// bars, the old one leaving while the new one enters ([`BAR`]).
+fn same_strip(a: &Bar, b: &Bar) -> bool {
+    let start = |b: &Bar| b.controls.iter().any(|c| c.id == ControlId::RecStart);
+    start(a) == start(b)
+}
+
+/// How long the capture bar takes to change between its Photo and Video layouts: its panel
+/// closes up or widens, the buttons that stay glide to their places and the switch's raised
+/// pill glides to the side chosen, over the motion table's 250 ms on [`decelerate`], as the
+/// thumb of the windows' segmented control slides. The buttons that come and go blend in or
+/// out over [`STATE_BLEND`] meanwhile.
+pub const MORPH: Duration = Duration::from_millis(table::NORMAL_MS);
+
+/// Whether `b` has the Photo and Video switch.
+fn has_switch(b: &Bar) -> bool {
+    b.controls
+        .iter()
+        .any(|c| matches!(c.id, ControlId::Photo | ControlId::Video))
+}
+
+/// Whether `a` and `b` are one bar with two layouts of its buttons: the capture bar on its
+/// Photo side and on its Video side.
+fn relaid(a: &Bar, b: &Bar) -> bool {
+    has_switch(a)
+        && has_switch(b)
+        && !a
+            .controls
+            .iter()
+            .map(|c| c.id)
+            .eq(b.controls.iter().map(|c| c.id))
+}
+
+/// The capture bar changing between its Photo and Video layouts ([`MORPH`]): the layout it
+/// had, and how far the change is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Morph {
+    /// The bar as it was laid out before.
+    pub from: Arc<Bar>,
+    /// How far its panel, the buttons that stay and the switch's pill have moved, 0.0 to
+    /// 1.0 (eased).
+    pub t: f32,
+    /// How far the buttons that come or go have blended in or out, 0.0 to 1.0 (eased).
+    pub fade: f32,
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> RectF {
+    RectF {
+        left: lerp(a.left as f32, b.left as f32, t).round(),
+        top: lerp(a.top as f32, b.top as f32, t).round(),
+        right: lerp(a.right as f32, b.right as f32, t).round(),
+        bottom: lerp(a.bottom as f32, b.bottom as f32, t).round(),
+    }
+}
+
+/// The checked side of `b`'s switch.
+fn checked_side(b: &Bar) -> Option<&Control> {
+    b.controls.iter().find(|c| {
+        matches!(c.id, ControlId::Photo | ControlId::Video) && c.state == ControlState::Checked
+    })
+}
+
+impl Morph {
+    /// Whether it is the change of `bar` (not of a strip or a ghost painted with it).
+    pub(crate) fn of(&self, bar: &Bar) -> bool {
+        same_bar(&self.from, bar) && relaid(&self.from, bar)
+    }
+
+    /// Where `to`'s panel stands at this moment.
+    pub fn panel(&self, to: &Bar) -> RectF {
+        lerp_rect(self.from.rect, to.rect, self.t)
+    }
+
+    /// Where the button `c` of `to` stands at this moment, when it was on the bar before
+    /// too; `None` for one that comes.
+    pub fn place(&self, c: &Control) -> Option<Rect> {
+        let old = self.from.controls.iter().find(|o| o.id == c.id)?;
+        let r = lerp_rect(old.rect, c.rect, self.t);
+        Some(Rect {
+            left: r.left as i32,
+            top: r.top as i32,
+            right: r.right as i32,
+            bottom: r.bottom as i32,
+        })
+    }
+
+    /// Where the switch's raised pill stands at this moment: gliding from the side checked
+    /// before to the side checked in `to`.
+    pub fn pill(&self, to: &Bar) -> Option<RectF> {
+        let now = checked_side(to)?;
+        let before = checked_side(&self.from).unwrap_or(now);
+        Some(lerp_rect(before.rect, now.rect, self.t))
+    }
+}
+
+/// Two bars are one that changed when their first button is the same (the capture bar
+/// stays the capture bar; the picker's bar, which starts with Back, is another).
+fn same_bar(a: &Bar, b: &Bar) -> bool {
+    a.controls.first().map(|c| c.id) == b.controls.first().map(|c| c.id)
+}
+
+/// The running animations of a bar, its menu, its strip and its flyout. Tell it about each
+/// change with [`BarAnimations::update`] before painting, then paint
+/// [`BarAnimations::motion`].
+#[derive(Debug, Clone)]
+pub struct BarAnimations {
+    enabled: bool,
+    /// The bar itself: it enters, and goes when replaced or told ([`BarAnimations::leave`]).
+    bar: Appearing<Bar>,
+    /// The bar is away for now ([`BarAnimations::set_bar_away`]).
+    away: bool,
+    /// The bar has been away since it first showed: it comes back with its entrance.
+    left: bool,
+    /// The bar's open menu.
+    menu: Appearing<Menu>,
+    /// The open flyout.
+    flyout: Appearing<Flyout>,
+    /// The Quick markup toolbar.
+    toolbar: Appearing<Bar>,
+    /// The tooltip.
+    tip: Appearing<Tooltip>,
+    /// The access keys' tips.
+    key_tips: Appearing<KeyTips>,
+    /// Scan text's highlights and its QR chips.
+    words: Appearing<Highlights>,
+    chips: Appearing<Vec<Chip>>,
+    /// When the selection's outline last began to pulse.
+    flashed: Option<Instant>,
+    /// When the hint beside the pointer appeared, while it shows.
+    hint_shown: Option<Instant>,
+    /// When the hint began to fade out, until it has.
+    hint_hidden: Option<Instant>,
+    looks: Vec<Look>,
+    /// The bar's copy buttons' glyphs, and the QR chips' ([`BarAnimations::update_chips`]).
+    copies: CopyFades,
+    chip_copies: CopyFades,
+    /// The capture bar's layout before it last changed between Photo and Video, and when
+    /// it began to change ([`MORPH`]).
+    morph: Option<(Arc<Bar>, Instant)>,
+    /// The glyphs that cross-fade when they change ([`fades_glyph`]).
+    glyphs: Vec<Glyph>,
+    /// The ink bars of the bar's and the toolbar's pen and highlighter.
+    inks: Inks,
+}
+
+impl BarAnimations {
+    /// Whether it animates: Windows' "Animation effects" as given to [`BarAnimations::new`].
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The animations of a bar; `enabled` is Windows' "Animation effects" setting. The bar
+    /// enters with its first update.
+    pub fn new(enabled: bool) -> BarAnimations {
+        BarAnimations {
+            enabled,
+            bar: Appearing::new(BAR, enabled, same_bar),
+            away: false,
+            left: false,
+            menu: Appearing::new(MENU, enabled, same_menu),
+            flyout: Appearing::new(FLYOUT, enabled, same_flyout),
+            toolbar: Appearing::new(BAR, enabled, same_strip),
+            tip: Appearing::new(TIP, enabled, |_, _| true),
+            key_tips: Appearing::new(TIP, enabled, |_, _| true),
+            words: Appearing::new(TIP, enabled, Highlights::same_scan),
+            chips: Appearing::new(TIP, enabled, |_, _| true),
+            flashed: None,
+            hint_shown: None,
+            hint_hidden: None,
+            looks: Vec::new(),
+            copies: CopyFades::new(enabled),
+            chip_copies: CopyFades::new(enabled),
+            morph: None,
+            glyphs: Vec::new(),
+            inks: Inks::new(enabled),
+        }
+    }
+
+    /// The capture bar changes at `now` from `old` to `new`, its other layout: it morphs
+    /// ([`MORPH`]). Turning back while it still morphs starts from where it got to.
+    fn relay(&mut self, old: &Bar, new: &Bar, now: Instant) {
+        if !self.enabled {
+            return;
+        }
+        let since = match &self.morph {
+            Some((from, since)) if !relaid(from, new) => {
+                let elapsed = now.saturating_duration_since(*since);
+                if elapsed < MORPH {
+                    let reached = progress(elapsed, MORPH, true, decelerate);
+                    let back = MORPH.mul_f32(decelerate_inverse(1.0 - reached));
+                    now.checked_sub(back).unwrap_or(now)
+                } else {
+                    now
+                }
+            }
+            _ => now,
+        };
+        self.morph = Some((Arc::new(old.clone()), since));
+    }
+
+    /// The morph at `now` ([`BarAnimations::relay`]), while it runs.
+    fn morph(&self, now: Instant) -> Option<Morph> {
+        let (from, since) = self.morph.as_ref()?;
+        let elapsed = now.saturating_duration_since(*since);
+        let t = progress(elapsed, MORPH, self.enabled, decelerate);
+        (t < 1.0).then(|| Morph {
+            from: Arc::clone(from),
+            t,
+            fade: progress(elapsed, STATE_BLEND, self.enabled, decelerate),
+        })
+    }
+
+    /// Pulses the selection's outline once, from `now` (again from the start if it was
+    /// pulsing).
+    pub fn flash(&mut self, now: Instant) {
+        self.flashed = Some(now);
+    }
+
+    /// The outline pulse at `now`: the glow's strength, `None` once over.
+    fn border_flash(&self, now: Instant) -> Option<f32> {
+        let since = now.saturating_duration_since(self.flashed?);
+        if !self.enabled {
+            return (since < PULSE_STILL).then_some(1.0);
+        }
+        if since < PULSE_IN {
+            return Some(progress(since, PULSE_IN, true, decelerate));
+        }
+        let out = since - PULSE_IN;
+        (out < PULSE_OUT).then(|| 1.0 - progress(out, PULSE_OUT, true, decelerate))
+    }
+
+    /// A hint appeared beside the pointer at `now`: it fades in ([`HINT_FADE`]). One that
+    /// replaces a hint still shown takes its place without a new fade.
+    pub fn show_hint(&mut self, now: Instant) {
+        if self.hint_shown.is_none() {
+            self.hint_shown = Some(now);
+        }
+        self.hint_hidden = None;
+    }
+
+    /// The hint went at `now`: it fades out when `fade`, else it is gone at once.
+    pub fn hide_hint(&mut self, now: Instant, fade: bool) {
+        let shown = self.hint_shown.take().is_some();
+        self.hint_hidden = (shown && fade && self.enabled).then_some(now);
+    }
+
+    /// The hint's opacity at `now` while it fades in or out; `None` otherwise.
+    fn hint_fade(&self, now: Instant) -> Option<f32> {
+        if !self.enabled {
+            return None;
+        }
+        let at = |since: Instant| now.saturating_duration_since(since);
+        if let Some(hidden) = self.hint_hidden {
+            let t = progress(at(hidden), HINT_FADE, true, linear);
+            return (t < 1.0).then_some(1.0 - t);
+        }
+        let t = progress(at(self.hint_shown?), HINT_FADE, true, linear);
+        (t < 1.0).then_some(t)
+    }
+
+    /// Whether a flyout is open, as last told ([`BarAnimations::set_flyout`]).
+    pub fn flyout_open(&self) -> bool {
+        self.flyout.live.shown()
+    }
+
+    /// The flyout open at `now`, if any: one that appears opens, one that goes fades out,
+    /// one replaced by another kind fades out while the new one opens.
+    pub fn set_flyout(&mut self, flyout: Option<&Flyout>, now: Instant) {
+        self.flyout.update(flyout, now);
+    }
+
+    /// The Quick markup toolbar shown at `now`, if any: it eases in each time it appears and
+    /// fades out when it goes.
+    pub fn set_toolbar(&mut self, toolbar: Option<&Bar>, now: Instant) {
+        self.toolbar.update(toolbar, now);
+    }
+
+    /// The tooltip shown at `now`, if any: it fades in when it appears and out when it goes.
+    pub fn set_tooltip(&mut self, tooltip: Option<&Tooltip>, now: Instant) {
+        self.tip.update(tooltip, now);
+    }
+
+    /// The access keys' tips shown at `now`, if any: they fade in when they appear and out
+    /// when they go, as a tooltip.
+    pub fn set_key_tips(&mut self, tips: Option<&KeyTips>, now: Instant) {
+        self.key_tips.update(tips, now);
+    }
+
+    /// Scan text's highlights shown at `now`, if any: they fade in when they appear and out
+    /// when they go; a new scan's cross-fade with the old ones.
+    pub fn set_words(&mut self, words: Option<&Highlights>, now: Instant) {
+        self.words.update(words, now);
+    }
+
+    /// The QR chips shown at `now` (none when empty): they fade in when they appear and out
+    /// when they go.
+    pub fn set_chips(&mut self, chips: Option<&Vec<Chip>>, now: Instant) {
+        self.chips.update(chips.filter(|c| !c.is_empty()), now);
+    }
+
+    /// The bar that went and still fades out at `now`, and how far it still is in.
+    pub fn bar_ghost(&self, now: Instant) -> Option<(Arc<Bar>, Entrance)> {
+        self.bar.ghost(now).map(|(b, a)| (b, a.into()))
+    }
+
+    /// Whether a bar shows yet ([`BarAnimations::bar_at_once`], [`BarAnimations::update`]).
+    pub fn bar_showing(&self) -> bool {
+        self.bar.showing()
+    }
+
+    /// `bar` shows from now on without an entrance of its own: it rides its window's
+    /// (the overlay's capture bar, on the marks layer rising with the dim).
+    pub fn bar_at_once(&mut self, bar: &Bar) {
+        self.bar.show_at_once(bar);
+    }
+
+    /// The bar goes away (`away`) at `now`, or comes back: it leaves as a bar leaves (a
+    /// fade and a slide up over [`CLOSE`]), gone for input at once, and comes back with its
+    /// entrance, from where it got to if it was still fading out (the overlay's capture bar
+    /// during a selection drag). Nothing happens while it stays as it was.
+    pub fn set_bar_away(&mut self, away: bool, now: Instant) {
+        if away == self.away {
+            return;
+        }
+        self.away = away;
+        if away {
+            self.left = true;
+            self.menu.leave(now);
+            self.bar.leave(now);
+        }
+    }
+
+    /// Whether the bar has been away ([`BarAnimations::set_bar_away`]): it never shows at
+    /// once again ([`BarAnimations::bar_at_once`]), it enters.
+    pub fn bar_left(&self) -> bool {
+        self.left
+    }
+
+    /// Whether a menu that closed still fades out at `now`.
+    pub fn menu_closing(&self, now: Instant) -> bool {
+        self.menu
+            .ghost
+            .as_ref()
+            .is_some_and(|(_, p)| p.running(now))
+    }
+
+    /// The bar went at `now` (the editor's picker closed): it fades out and slides up.
+    pub fn leave(&mut self, now: Instant) {
+        self.menu.leave(now);
+        self.bar.leave(now);
+    }
+
+    /// Starts the animations of what changed in `bar` and `strip` since the last update: the
+    /// bar appeared or was replaced, the menu opened or closed, or a button's look changed.
+    pub fn update(&mut self, bar: &Bar, strip: Option<&Bar>, now: Instant) {
+        // While the bar is away nothing of it shows: it only fades out.
+        let shown = (!self.away).then_some(bar);
+        if let (Some(old), Some(new)) = (self.bar.shown.as_ref(), shown)
+            && same_bar(old, new)
+            && relaid(old, new)
+        {
+            let old = old.clone();
+            self.relay(&old, new, now);
+        }
+        self.bar.update(shown, now);
+        self.menu
+            .update(shown.filter(|b| b.menu.open).map(|b| &b.menu), now);
+        self.copies.update(&bar.controls, now);
+        for c in bar.controls.iter().filter(|c| fades_glyph(c.id)) {
+            match self.glyphs.iter_mut().find(|g| g.id == c.id) {
+                None => self.glyphs.push(Glyph {
+                    id: c.id,
+                    old: c.icon,
+                    now: c.icon,
+                    since: now,
+                }),
+                Some(g) if g.now != c.icon => {
+                    *g = Glyph {
+                        id: c.id,
+                        old: g.now,
+                        now: c.icon,
+                        since: now,
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        // Every control's look now, without collecting them: this runs at every frame.
+        let current = || {
+            let strip = strip
+                .into_iter()
+                .flat_map(|s| s.controls.iter().map(move |c| (c.id, shown_state(s, c))));
+            bar.controls
+                .iter()
+                .map(|c| (c.id, shown_state(bar, c)))
+                .chain(bar.menu.items.iter().map(|i| (i.id, item_state(bar, i))))
+                .chain(strip)
+        };
+        self.looks.retain(|l| current().any(|(id, _)| id == l.id));
+        for (id, state) in current() {
+            match self.looks.iter_mut().find(|l| l.id == id) {
+                None => self.looks.push(Look {
+                    id,
+                    from: state,
+                    to: state,
+                    since: now,
+                }),
+                // A press shows at once; only the way back blends.
+                Some(l) if l.to != state && state == ControlState::Pressed => {
+                    *l = Look {
+                        id,
+                        from: state,
+                        to: state,
+                        since: now,
+                    };
+                }
+                Some(l) if l.to != state => {
+                    let elapsed = now.saturating_duration_since(l.since);
+                    // Turning back halfway through a blend starts back from where it got
+                    // to, so passing over a button does not flash. The curve is not
+                    // symmetric, so the time to start back from comes from its inverse.
+                    let since = if state == l.from && elapsed < STATE_BLEND {
+                        let reached = progress(elapsed, STATE_BLEND, true, decelerate);
+                        let back = STATE_BLEND.mul_f32(decelerate_inverse(1.0 - reached));
+                        now.checked_sub(back).unwrap_or(now)
+                    } else {
+                        now
+                    };
+                    *l = Look {
+                        id,
+                        from: l.to,
+                        to: state,
+                        since,
+                    };
+                }
+                Some(_) => {}
+            }
+        }
+        let strip_ink = strip.map_or(&[][..], |s| &s.ink[..]);
+        self.inks.update(&[&bar.ink, strip_ink], now);
+    }
+
+    /// Starts the cross-fade of each of `chips`' copy buttons whose check came or went
+    /// since the last update ([`Control::copied`]).
+    pub fn update_chips(&mut self, chips: &[Chip], now: Instant) {
+        self.chip_copies.update_chips(chips, now);
+    }
+
+    /// What to paint at `now`.
+    pub fn motion(&self, now: Instant) -> Motion {
+        let at = |since: Instant, length: Duration, curve: fn(f32) -> f32| {
+            progress(
+                now.saturating_duration_since(since),
+                length,
+                self.enabled,
+                curve,
+            )
+        };
+        let menu = self.menu.live(now);
+        let blends = self
+            .looks
+            .iter()
+            .filter(|l| l.from != l.to)
+            .map(|l| Blend {
+                id: l.id,
+                from: l.from,
+                t: at(l.since, STATE_BLEND, decelerate),
+            })
+            .filter(|b| b.t < 1.0)
+            .collect();
+        Motion {
+            menu_reveal: menu.map(|a| a.reveal).filter(|r| *r < 1.0),
+            menu_fade: menu.map(|a| a.opacity).filter(|o| *o < 1.0),
+            menu_ghost: self.menu.ghost(now),
+            blends,
+            flyout_reveal: self.flyout.live(now).map(|a| a.opacity),
+            flyout_slide: self.flyout.live(now).map(|a| a.slide),
+            flyout_ghost: self.flyout.ghost(now),
+            toolbar_entrance: self.toolbar.live(now).map(Entrance::from),
+            toolbar_ghost: self.toolbar.ghost(now).map(|(b, a)| (b, a.into())),
+            bar_entrance: self.bar.live(now).map(Entrance::from),
+            bar_ghost: self.bar.ghost(now).map(|(b, a)| (b, a.into())),
+            bar_away: self.away,
+            tooltip_fade: self.tip.live(now).map(|a| a.opacity),
+            tooltip_ghost: self.tip.ghost(now).map(|(t, a)| (t, a.opacity)),
+            key_tips_fade: self.key_tips.live(now).map(|a| a.opacity),
+            key_tips_ghost: self.key_tips.ghost(now).map(|(t, a)| (t, a.opacity)),
+            words_fade: self.words.live(now).map(|a| a.opacity),
+            words_ghost: self.words.ghost(now).map(|(w, a)| (w, a.opacity)),
+            chips_fade: self.chips.live(now).map(|a| a.opacity),
+            chips_ghost: self.chips.ghost(now).map(|(c, a)| (c, a.opacity)),
+            border_flash: self.border_flash(now),
+            hint_fade: self.hint_fade(now),
+            copy_fades: [&self.copies, &self.chip_copies]
+                .into_iter()
+                .flat_map(|c| c.fades(now))
+                .collect(),
+            bar_morph: self.morph(now),
+            glyph_fades: self
+                .glyphs
+                .iter()
+                .filter(|g| g.old != g.now)
+                .map(|g| (g.id, g.old, at(g.since, STATE_BLEND, decelerate)))
+                .filter(|g| g.2 < 1.0)
+                .collect(),
+            // The flyout's own looks are the window's ([`crate::FlyoutLooks`]).
+            flyout_blends: Vec::new(),
+            knobs: Vec::new(),
+            flyout_thumb: None,
+            ink_fades: self.inks.fades(now),
+            marks: SelectionMotion::SETTLED,
+        }
+    }
+
+    /// Whether anything still moves at `now`: keep painting until it is false. The same as
+    /// [`BarAnimations::motion`] differing from [`Motion::SETTLED`], without making it.
+    pub fn running(&self, now: Instant) -> bool {
+        self.border_flash(now).is_some()
+            || self.hint_fade(now).is_some()
+            || self.morph(now).is_some()
+            || self.glyphs.iter().any(|g| {
+                g.old != g.now
+                    && progress(
+                        now.saturating_duration_since(g.since),
+                        STATE_BLEND,
+                        self.enabled,
+                        decelerate,
+                    ) < 1.0
+            })
+            || self.copies.running(now)
+            || self.chip_copies.running(now)
+            || self.bar.running(now)
+            || self.menu.running(now)
+            || self.flyout.running(now)
+            || self.toolbar.running(now)
+            || self.tip.running(now)
+            || self.key_tips.running(now)
+            || self.words.running(now)
+            || self.chips.running(now)
+            || self.inks.running(now)
+            || self.looks.iter().any(|l| {
+                l.from != l.to
+                    && progress(
+                        now.saturating_duration_since(l.since),
+                        STATE_BLEND,
+                        self.enabled,
+                        decelerate,
+                    ) < 1.0
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use snip_geometry::{Mode, Monitor, MonitorId, Point, Rect};
+
+    use super::super::{capture_bar, color_picker_bar, text_menu};
+    use super::*;
+
+    fn bar() -> Bar {
+        let m = Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            scale_percent: 100,
+            hdr: false,
+        };
+        capture_bar(&m, Mode::Rectangle, false, false, false)
+    }
+
+    /// Animations that have shown `bar` since a second before `now`: its entrance is over.
+    fn settled(bar: &Bar, now: Instant) -> BarAnimations {
+        let mut a = BarAnimations::new(true);
+        a.update(bar, None, now - Duration::from_secs(1));
+        a
+    }
+
+    fn a_flyout() -> Flyout {
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        text_menu(false, Point { x: 100, y: 100 }, bounds, 100)
+    }
+
+    fn monitor() -> Monitor {
+        Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            scale_percent: 100,
+            hdr: false,
+        }
+    }
+
+    fn rect_of(bar: &Bar, id: ControlId) -> Option<Rect> {
+        bar.controls.iter().find(|c| c.id == id).map(|c| c.rect)
+    }
+
+    #[test]
+    fn the_capture_bar_morphs_between_its_photo_and_video_layouts() {
+        let now = Instant::now();
+        let photo = capture_bar(&monitor(), Mode::Rectangle, false, true, false);
+        let video = capture_bar(&monitor(), Mode::Rectangle, false, true, true);
+        assert!(video.rect.width() < photo.rect.width());
+        let mut a = settled(&photo, now);
+        a.update(&video, None, now);
+        let at = |ms: u64| a.motion(now + Duration::from_millis(ms)).bar_morph;
+        // It starts from the Photo layout, the pill on Photo...
+        let start = at(0).unwrap();
+        assert_eq!(start.panel(&video), RectF::from(photo.rect));
+        let photo_side = rect_of(&photo, ControlId::Photo).map(RectF::from);
+        assert_eq!(start.pill(&video), photo_side);
+        // ...is most of the way there halfway (decelerate), both still moving...
+        let half = at(MORPH.as_millis() as u64 / 2).unwrap();
+        let w = half.panel(&video).right - half.panel(&video).left;
+        assert!(
+            w < photo.rect.width() as f32 && w > video.rect.width() as f32,
+            "{w}"
+        );
+        let pill = half.pill(&video).unwrap();
+        let (from, to) = (
+            photo_side.unwrap(),
+            RectF::from(rect_of(&video, ControlId::Video).unwrap()),
+        );
+        assert!(pill.left > from.left && pill.left < to.left, "{pill:?}");
+        assert_eq!(pill.right - pill.left, to.right - to.left);
+        // ...Close glides, the buttons that go fade out over 83 ms...
+        let close = half.place(video.controls.last().unwrap()).unwrap();
+        assert!(close.left > video.controls.last().unwrap().rect.left);
+        let photo_now = video
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::Photo)
+            .unwrap();
+        let glided = half.place(photo_now).unwrap();
+        assert!(glided.left < photo_now.rect.left && glided.left > from.left as i32 - 1);
+        assert!(at(41).is_some_and(|m| m.fade > 0.5 && m.fade < 1.0));
+        assert!(at(83).is_some_and(|m| m.fade == 1.0));
+        // ...and is over after 250 ms.
+        assert!(a.running(now + MORPH - Duration::from_millis(1)));
+        assert_eq!(at(MORPH.as_millis() as u64), None);
+        assert!(!a.running(now + MORPH));
+        // Back to Photo halfway: from where it got to, no jump.
+        let back = now + MORPH / 2;
+        let was = a.motion(back).bar_morph.unwrap().panel(&video);
+        a.update(&photo, None, back);
+        let m = a.motion(back).bar_morph.unwrap();
+        let is = m.panel(&photo);
+        assert!((is.left - was.left).abs() <= 1.0 && (is.right - was.right).abs() <= 1.0);
+        // No morph with Windows' "Animation effects" off, nor for a change of look only.
+        let mut off = BarAnimations::new(false);
+        off.update(&photo, None, now);
+        off.update(&video, None, now);
+        assert_eq!(off.motion(now).bar_morph, None);
+        let mut hovered = video.clone();
+        hovered.controls[0].state = ControlState::Hovered;
+        let mut b = settled(&video, now);
+        b.update(&hovered, None, now);
+        assert_eq!(b.motion(now).bar_morph, None);
+    }
+
+    #[test]
+    fn quick_markup_s_toolbar_and_the_start_bar_take_each_other_s_place() {
+        let toolbar = super::super::markup_toolbar(
+            super::super::ToolbarKind::Overlay,
+            100,
+            snip_draw::Tool::Select,
+            &snip_draw::default_style(),
+            false,
+            false,
+            super::super::TextTools::Hidden,
+        );
+        let selection = Rect {
+            left: 100,
+            top: 100,
+            right: 400,
+            bottom: 300,
+        };
+        let start = super::super::start_bar(
+            selection,
+            monitor().bounds,
+            100,
+            &super::super::StartBarState {
+                size: selection.size(),
+                system_sound: true,
+                mic: super::super::RecMic::Off,
+            },
+        );
+        assert_eq!(toolbar.controls[0].id, ControlId::Select);
+        assert!(!same_strip(&toolbar, &start));
+        assert!(same_strip(&start, &start.translate(10, 0)));
+        assert!(same_strip(&toolbar, &toolbar));
+        // The toolbar leaves while the Start bar enters.
+        let now = Instant::now();
+        let mut a = settled(&bar(), now);
+        a.set_toolbar(Some(&toolbar), now - Duration::from_secs(1));
+        a.set_toolbar(Some(&start), now);
+        let m = a.motion(now);
+        assert_eq!(m.toolbar_ghost.map(|(b, _)| b.rect), Some(toolbar.rect));
+        assert_eq!(
+            m.toolbar_entrance,
+            Some(Entrance {
+                opacity: 0.0,
+                slide: 0.0
+            })
+        );
+    }
+
+    #[test]
+    fn the_sound_switches_glyphs_cross_fade_over_83_ms() {
+        use super::super::{RecMic, RecordBarState, record_bar};
+        let zone = Rect {
+            left: 100,
+            top: 100,
+            right: 700,
+            bottom: 400,
+        };
+        let state = |system_sound, mic| RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound,
+            mic,
+        };
+        let bar = |s: RecordBarState| record_bar(zone, monitor().bounds, 100, &s);
+        let glyph = |b: &Bar, id| b.controls.iter().find(|c| c.id == id).map(|c| c.icon);
+        let (on, muted) = (bar(state(true, RecMic::Off)), bar(state(false, RecMic::On)));
+        let now = Instant::now();
+        let mut a = BarAnimations::new(true);
+        a.update(&on, None, now - Duration::from_secs(1));
+        a.update(&muted, None, now);
+        let at = |ms: u64| a.motion(now + Duration::from_millis(ms)).glyph_fades;
+        // Both changed: each fades from its old glyph, quickly first (decelerate).
+        let start = at(0);
+        let sound = ControlId::RecSystemSound;
+        let mic = ControlId::RecMicrophone;
+        assert_eq!(
+            start,
+            vec![
+                (sound, glyph(&on, sound).unwrap(), 0.0),
+                (mic, glyph(&on, mic).unwrap(), 0.0)
+            ]
+        );
+        assert!(
+            at(20).iter().all(|g| g.2 > 0.5 && g.2 < 1.0),
+            "{:?}",
+            at(20)
+        );
+        assert!(a.running(now + Duration::from_millis(82)));
+        assert_eq!(at(83), vec![]);
+        assert!(!a.running(now + Duration::from_millis(83)));
+        // None with Windows' "Animation effects" off.
+        let mut off = BarAnimations::new(false);
+        off.update(&on, None, now);
+        off.update(&muted, None, now);
+        assert_eq!(off.motion(now).glyph_fades, vec![]);
+    }
+
+    #[test]
+    fn pure_curves_start_and_settle() {
+        let length = MENU_OPEN;
+        for curve in [decelerate as fn(f32) -> f32, snipping_reveal] {
+            assert_eq!(progress(Duration::ZERO, length, true, curve), 0.0);
+            assert_eq!(progress(length, length, true, curve), 1.0);
+            assert_eq!(progress(length * 2, length, true, curve), 1.0);
+            assert_eq!(progress(Duration::ZERO, length, false, curve), 1.0);
+        }
+        // Halfway, an opening is mostly done.
+        assert!(progress(length / 2, length, true, snipping_reveal) > 0.85);
+    }
+
+    #[test]
+    fn the_bar_enters_with_its_first_frame_as_a_popup() {
+        // Every element that appears animates: the bar fades in over 83 ms and slides down
+        // over 367 ms (Windows' popup entrance), usable from the first frame.
+        let now = Instant::now();
+        let mut a = BarAnimations::new(true);
+        a.update(&bar(), None, now);
+        let at = |ms: u64| a.motion(now + Duration::from_millis(ms)).bar_entrance;
+        assert_eq!(
+            at(0),
+            Some(Entrance {
+                opacity: 0.0,
+                slide: 0.0
+            })
+        );
+        assert!(at(41).is_some_and(|e| (e.opacity - 41.0 / 83.0).abs() < 0.01));
+        assert!(at(83).is_some_and(|e| e.opacity == 1.0 && e.slide > 0.6 && e.slide < 1.0));
+        assert_eq!(at(367), None);
+        assert!(a.running(now + Duration::from_millis(366)));
+        assert_eq!(a.motion(now + Duration::from_millis(367)), Motion::SETTLED);
+        assert!(!a.running(now + Duration::from_millis(367)));
+    }
+
+    #[test]
+    fn a_bar_replaced_by_another_leaves_while_the_new_one_enters() {
+        // The overlay's capture bar and the colour picker's bar change places.
+        let now = Instant::now();
+        let capture = bar();
+        let mut a = settled(&capture, now);
+        let picker = color_picker_bar(
+            &Monitor {
+                id: MonitorId(1),
+                bounds: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 800,
+                    bottom: 600,
+                },
+                scale_percent: 100,
+                hdr: false,
+            },
+            [1, 2, 3, 0xff],
+            super::super::ColorFormat::Hex,
+            true,
+        );
+        a.update(&picker, None, now);
+        let m = a.motion(now);
+        assert_eq!(
+            m.bar_entrance,
+            Some(Entrance {
+                opacity: 0.0,
+                slide: 0.0
+            })
+        );
+        let ghost = m.bar_ghost.as_ref().map(|(b, e)| (b.rect, *e));
+        assert_eq!(
+            ghost,
+            Some((
+                capture.rect,
+                Entrance {
+                    opacity: 1.0,
+                    slide: 1.0
+                }
+            ))
+        );
+        // It fades out evenly and slides back up over 167 ms, the slide on the accelerate
+        // curve: slow first.
+        let half = a.motion(now + CLOSE / 2).bar_ghost.map(|(_, e)| e);
+        assert!(
+            half.is_some_and(|e| (e.opacity - 0.5).abs() < 0.01 && e.slide > 0.8),
+            "{half:?}"
+        );
+        assert_eq!(a.motion(now + CLOSE).bar_ghost, None);
+        // Back to the capture bar halfway: it comes back from where it got to, while the
+        // picker's bar, halfway into its entrance, goes from there.
+        let back = now + CLOSE / 2;
+        let picker_then = a.motion(back).bar_entrance;
+        a.update(&capture, None, back);
+        let m = a.motion(back);
+        assert_eq!(m.bar_entrance, half);
+        assert_eq!(
+            m.bar_ghost.map(|(b, e)| (b.rect, Some(e))),
+            Some((picker.rect, picker_then))
+        );
+    }
+
+    #[test]
+    fn the_editor_s_bar_leaves_when_told() {
+        let now = Instant::now();
+        let b = bar();
+        let mut a = settled(&b, now);
+        a.leave(now);
+        assert_eq!(
+            a.bar_ghost(now).map(|(_, e)| e),
+            Some(Entrance {
+                opacity: 1.0,
+                slide: 1.0
+            })
+        );
+        assert!(a.running(now + CLOSE - Duration::from_millis(1)));
+        assert!(a.bar_ghost(now + CLOSE).is_none());
+        assert!(!a.running(now + CLOSE));
+        // Gone at once with Windows' "Animation effects" off.
+        let mut off = BarAnimations::new(false);
+        off.update(&b, None, now);
+        off.leave(now);
+        assert!(off.bar_ghost(now).is_none());
+        assert!(!off.running(now));
+    }
+
+    #[test]
+    fn the_menu_is_revealed_from_its_top_then_settles() {
+        let now = Instant::now();
+        let mut bar = bar();
+        let mut a = settled(&bar, now);
+        let opened = now + Duration::from_secs(1);
+        bar.menu.open = true;
+        a.update(&bar, None, opened);
+        let start = a.motion(opened);
+        assert_eq!(start.menu_reveal, Some(0.0));
+        // Its button shows pressed at once, as a press does.
+        assert!(start.blend(ControlId::ModeMenu).is_none());
+        // As Snipping Tool's: 90 % shown 112 ms in.
+        let most = a.motion(opened + Duration::from_millis(112)).menu_reveal;
+        assert!(most.is_some_and(|p| (p - 0.9).abs() < 0.01), "{most:?}");
+        // Still opening just before the menu's length, settled from it on.
+        assert!(
+            a.motion(opened + MENU_OPEN - Duration::from_millis(10))
+                .menu_reveal
+                .is_some()
+        );
+        let settled = opened + MENU_OPEN;
+        assert_eq!(a.motion(settled), Motion::SETTLED);
+        assert!(!a.running(settled));
+    }
+
+    #[test]
+    fn the_menu_fades_out_over_167_ms_and_comes_back_from_where_it_got_to() {
+        let now = Instant::now();
+        let mut bar = bar();
+        let mut a = settled(&bar, now);
+        bar.menu.open = true;
+        a.update(&bar, None, now);
+        // Closed early in its opening: gone for input, it fades out as far as it was
+        // revealed.
+        let closed = now + MENU_OPEN / 8;
+        let reached = a.motion(closed).menu_reveal.unwrap();
+        bar.menu.open = false;
+        a.update(&bar, None, closed);
+        let m = a.motion(closed);
+        assert_eq!(m.menu_reveal, None);
+        let ghost = m.menu_ghost.as_ref().map(|(g, a)| (g.rect, *a));
+        let start = Appear {
+            opacity: 1.0,
+            slide: 1.0,
+            reveal: reached,
+        };
+        assert_eq!(ghost, Some((bar.menu.rect, start)));
+        let half = a
+            .motion(closed + CLOSE / 2)
+            .menu_ghost
+            .map(|(_, a)| a.opacity);
+        assert!(
+            half.is_some_and(|o| (o - 0.5).abs() < 0.01),
+            "evenly: {half:?}"
+        );
+        assert!(a.menu_closing(closed + CLOSE - Duration::from_millis(1)));
+        assert_eq!(a.motion(closed + CLOSE).menu_ghost, None);
+        // Opened again while it fades: from how it looked, no jump, no new unrolling.
+        let again = closed + CLOSE / 2;
+        bar.menu.open = true;
+        a.update(&bar, None, again);
+        let m = a.motion(again);
+        assert_eq!(m.menu_ghost, None);
+        assert_eq!(m.menu_fade, half);
+        assert!(m.menu_reveal.is_some_and(|r| (r - reached).abs() < 1e-6));
+        assert_eq!(a.motion(again + MENU_OPEN), Motion::SETTLED);
+        // Opened again once it has gone: revealed from its top.
+        bar.menu.open = false;
+        a.update(&bar, None, again + MENU_OPEN);
+        let later = again + MENU_OPEN + CLOSE;
+        bar.menu.open = true;
+        a.update(&bar, None, later);
+        assert_eq!(a.motion(later).menu_reveal, Some(0.0));
+        assert_eq!(a.motion(later).menu_fade, None);
+    }
+
+    /// Every leave fades evenly over [`CLOSE`] (half gone at half the
+    /// time) while what moves keeps the accelerate curve (under a fifth of its way then);
+    /// turned back halfway, it starts from there; with "Animation effects" off, gone at once.
+    #[test]
+    fn every_leave_fades_evenly_while_its_slide_accelerates() {
+        let now = Instant::now();
+        for (name, c) in [
+            ("menu", MENU),
+            ("flyout", FLYOUT),
+            ("bar", BAR),
+            ("loupe", LOUPE),
+            ("lens", LENS),
+        ] {
+            let mut p = Presence::shown_at_once(c, true);
+            p.set(false, now);
+            let half = now + CLOSE / 2;
+            let a = p.at(half);
+            assert!(
+                a.is_some_and(|a| (a.opacity - 0.5).abs() < 0.01 && 1.0 - a.slide < 0.2),
+                "{name}: {a:?}"
+            );
+            assert!(p.running(now + CLOSE - Duration::from_millis(1)), "{name}");
+            assert_eq!(p.at(now + CLOSE), None, "{name}");
+            p.set(true, half);
+            assert_eq!(p.at(half), a, "{name}: back from where it got to");
+            let mut off = Presence::shown_at_once(c, false);
+            off.set(false, now);
+            assert_eq!(off.at(now), None, "{name}: off");
+            assert!(!off.shown() && !off.running(now), "{name}: off");
+        }
+    }
+
+    #[test]
+    fn a_look_blends_over_83_ms() {
+        let now = Instant::now();
+        let mut bar = bar();
+        let mut a = settled(&bar, now);
+        let id = bar.controls[0].id;
+        bar.controls[0].state = ControlState::Hovered;
+        a.update(&bar, None, now);
+        assert!(
+            a.motion(now + Duration::from_millis(80))
+                .blend(id)
+                .is_some()
+        );
+        assert_eq!(a.motion(now + Duration::from_millis(83)), Motion::SETTLED);
+    }
+
+    #[test]
+    fn a_press_shows_at_once_and_its_release_blends() {
+        let now = Instant::now();
+        let mut bar = bar();
+        let mut a = settled(&bar, now);
+        let id = bar.controls[0].id;
+        bar.controls[0].state = ControlState::Hovered;
+        a.update(&bar, None, now);
+        bar.controls[0].state = ControlState::Pressed;
+        a.update(&bar, None, now + Duration::from_millis(20));
+        assert!(
+            a.motion(now + Duration::from_millis(20))
+                .blend(id)
+                .is_none()
+        );
+        let up = now + Duration::from_millis(200);
+        bar.controls[0].state = ControlState::Hovered;
+        a.update(&bar, None, up);
+        let back = a.motion(up + Duration::from_millis(20)).blend(id).copied();
+        assert!(
+            back.is_some_and(|b| b.from == ControlState::Pressed && b.t < 1.0),
+            "{back:?}"
+        );
+    }
+
+    #[test]
+    fn turning_back_starts_from_where_the_blend_got_to() {
+        let now = Instant::now();
+        let mut a = BarAnimations::new(true);
+        let mut bar = bar();
+        let id = bar.controls[0].id;
+        a.update(&bar, None, now);
+        let hovered = now + Duration::from_secs(1);
+        bar.controls[0].state = ControlState::Hovered;
+        a.update(&bar, None, hovered);
+        let left = hovered + STATE_BLEND / 5;
+        let reached = a.motion(left).blend(id).map_or(1.0, |b| b.t);
+        assert!(reached > 0.3, "decelerating: well on its way, {reached}");
+        bar.controls[0].state = ControlState::Normal;
+        a.update(&bar, None, left);
+        let back = a.motion(left).blend(id).map(|b| (b.from, b.t));
+        // Hovered by `reached` before, so Normal by 1 - `reached` now: the look holds still.
+        assert!(
+            back.is_some_and(
+                |(from, t)| from == ControlState::Hovered && (t - (1.0 - reached)).abs() < 0.01
+            ),
+            "{reached} {back:?}"
+        );
+    }
+
+    #[test]
+    fn settled_at_once_when_animations_are_off() {
+        let now = Instant::now();
+        let mut a = BarAnimations::new(false);
+        let mut bar = bar();
+        a.update(&bar, None, now);
+        bar.menu.open = true;
+        bar.controls[0].state = ControlState::Hovered;
+        a.update(&bar, None, now);
+        assert_eq!(a.motion(now), Motion::SETTLED);
+    }
+
+    #[test]
+    fn the_outline_pulses_once_then_settles() {
+        // Up over 83 ms, down over 250 ms, both on cubic-bezier(0, 0, 0, 1).
+        let now = Instant::now();
+        let mut a = settled(&bar(), now);
+        a.flash(now);
+        let at = |ms: u64| a.motion(now + Duration::from_millis(ms)).border_flash;
+        assert_eq!(at(0), Some(0.0));
+        // Full at the top of the pulse, dropping quickly after it, gone once over.
+        assert!(at(83).is_some_and(|f| f > 0.99), "{:?}", at(83));
+        assert!(at(150).is_some_and(|f| f > 0.0 && f < 0.5), "{:?}", at(150));
+        assert!(at(300).is_some_and(|f| f > 0.0), "{:?}", at(300));
+        assert_eq!(at(333), None);
+        assert!(a.running(now + Duration::from_millis(332)));
+        assert!(!a.running(now + Duration::from_millis(333)));
+    }
+
+    #[test]
+    fn without_animations_the_pulse_shows_at_once_for_250_ms() {
+        let now = Instant::now();
+        let mut a = BarAnimations::new(false);
+        a.flash(now);
+        let at = |ms: u64| a.motion(now + Duration::from_millis(ms)).border_flash;
+        assert_eq!(at(0), Some(1.0));
+        assert_eq!(at(249), Some(1.0));
+        assert_eq!(at(250), None);
+        assert!(a.running(now + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn a_hint_fades_in_and_out_over_167_ms() {
+        // Windows' TAS_FADEIN and TAS_FADEOUT, linear.
+        let now = Instant::now();
+        let mut a = BarAnimations::new(true);
+        a.show_hint(now);
+        let at = |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms)).hint_fade;
+        assert_eq!(at(&a, 0), Some(0.0));
+        assert!(at(&a, 83).is_some_and(|o| (o - 83.0 / 167.0).abs() < 0.01));
+        assert_eq!(at(&a, 167), None);
+        // Another hint while it shows: no new fade.
+        a.show_hint(now + Duration::from_millis(500));
+        assert_eq!(at(&a, 500), None);
+        // It fades out from when it is told, then settles.
+        a.hide_hint(now + Duration::from_millis(1000), true);
+        assert_eq!(at(&a, 1000), Some(1.0));
+        assert!(a.running(now + Duration::from_millis(1100)));
+        assert_eq!(at(&a, 1167), None);
+        assert!(!a.running(now + Duration::from_millis(1167)));
+        // Gone at once on a key or a press; no fades with Windows' "Animation effects" off.
+        a.show_hint(now + Duration::from_millis(2000));
+        a.hide_hint(now + Duration::from_millis(2100), false);
+        assert_eq!(at(&a, 2100), None);
+        let mut off = BarAnimations::new(false);
+        off.show_hint(now);
+        assert_eq!(off.motion(now).hint_fade, None);
+        off.hide_hint(now, true);
+        assert!(!off.running(now));
+    }
+
+    #[test]
+    fn a_flyout_fades_and_slides_open_over_167_ms_on_the_winui_curve() {
+        let now = Instant::now();
+        let mut a = settled(&bar(), now);
+        let f = a_flyout();
+        a.set_flyout(Some(&f), now);
+        let at =
+            |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms)).flyout_reveal;
+        assert_eq!(at(&a, 0), Some(0.0));
+        // cubic-bezier(0, 0, 0, 1): most of the way early, the rest eased out.
+        assert!(at(&a, 33).is_some_and(|t| t > 0.6), "{:?}", at(&a, 33));
+        assert!(at(&a, 150).is_some_and(|t| t < 1.0), "{:?}", at(&a, 150));
+        assert_eq!(at(&a, 167), None);
+        assert!(a.running(now + Duration::from_millis(166)));
+        assert!(!a.running(now + Duration::from_millis(167)));
+        // Closed, it is gone for input and fades out evenly over 167 ms while it slides
+        // back on accelerate; opened again meanwhile, it comes back from there; once gone,
+        // it opens from the start.
+        let ghost = |a: &BarAnimations, ms: u64| {
+            a.motion(now + Duration::from_millis(ms))
+                .flyout_ghost
+                .map(|(g, t)| (g.kind, t))
+        };
+        a.set_flyout(None, now + Duration::from_millis(300));
+        assert_eq!(at(&a, 300), None);
+        assert_eq!(ghost(&a, 300), Some((f.kind, Appear::IN)));
+        let half = ghost(&a, 383).map(|(_, t)| t);
+        assert!(
+            half.is_some_and(|t| (t.opacity - 0.5).abs() < 0.01 && t.slide > 0.8),
+            "{half:?}"
+        );
+        assert!(!a.flyout_open());
+        a.set_flyout(Some(&f), now + Duration::from_millis(383));
+        assert_eq!(at(&a, 383), half.map(|t| t.opacity));
+        let slide = a.motion(now + Duration::from_millis(383)).flyout_slide;
+        assert_eq!(slide, half.map(|t| t.slide));
+        assert_eq!(ghost(&a, 383), None);
+        a.set_flyout(None, now + Duration::from_millis(1000));
+        assert_eq!(ghost(&a, 1167), None);
+        assert!(!a.running(now + Duration::from_millis(1167)));
+        a.set_flyout(Some(&f), now + Duration::from_millis(1200));
+        assert_eq!(at(&a, 1200), Some(0.0));
+        // Off with Windows' "Animation effects".
+        assert_eq!(flyout_opening(Duration::ZERO, false), None);
+    }
+
+    #[test]
+    fn the_toolbar_fades_and_slides_in_on_windows_popup_timing() {
+        // Windows' TAS_SHOWPOPUP, as WinUI's PopupThemeTransition
+        // plays it, the fade started at once.
+        let now = Instant::now();
+        let mut a = settled(&bar(), now);
+        let strip = bar();
+        a.set_toolbar(Some(&strip), now);
+        let at = |a: &BarAnimations, ms: u64| {
+            a.motion(now + Duration::from_millis(ms))
+                .toolbar_entrance
+                .map(|e| (e.opacity, e.slide))
+        };
+        assert_eq!(at(&a, 0), Some((0.0, 0.0)));
+        // Linear fade over 83 ms; the slide on cubic-bezier(0.1, 0.9, 0.2, 1), mostly done
+        // by then, settles at 367 ms.
+        assert!(at(&a, 41).is_some_and(|(o, _)| (o - 41.0 / 83.0).abs() < 0.01));
+        assert!(at(&a, 83).is_some_and(|(o, s)| o == 1.0 && s > 0.6 && s < 1.0));
+        assert!(at(&a, 366).is_some());
+        assert_eq!(at(&a, 367), None);
+        assert!(a.running(now + Duration::from_millis(366)));
+        assert!(!a.running(now + Duration::from_millis(367)));
+        // Told again while shown, it does not start over; hidden, it fades out and slides
+        // back; shown once gone, it enters again.
+        a.set_toolbar(Some(&strip), now + Duration::from_millis(400));
+        assert_eq!(at(&a, 400), None);
+        a.set_toolbar(None, now + Duration::from_millis(500));
+        let ghost = a.motion(now + Duration::from_millis(500)).toolbar_ghost;
+        assert!(ghost.is_some_and(|(b, e)| b.rect == strip.rect && e.opacity == 1.0));
+        assert!(
+            a.motion(now + Duration::from_millis(667))
+                .toolbar_ghost
+                .is_none()
+        );
+        a.set_toolbar(Some(&strip), now + Duration::from_millis(700));
+        assert_eq!(at(&a, 700), Some((0.0, 0.0)));
+        // Off with Windows' "Animation effects": in place at once, gone at once.
+        let mut off = BarAnimations::new(false);
+        off.update(&bar(), None, now);
+        off.set_toolbar(Some(&strip), now);
+        assert_eq!(off.motion(now), Motion::SETTLED);
+        off.set_toolbar(None, now);
+        assert_eq!(off.motion(now), Motion::SETTLED);
+    }
+
+    #[test]
+    fn a_copy_button_s_check_cross_fades_with_the_bar_s_motion() {
+        let now = Instant::now();
+        let m = Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            scale_percent: 100,
+            hdr: false,
+        };
+        let mut bar = color_picker_bar(&m, [1, 2, 3, 0xff], super::super::ColorFormat::Hex, true);
+        let mut a = settled(&bar, now);
+        for c in &mut bar.controls {
+            c.copied = c.id == ControlId::HexValue;
+        }
+        a.update(&bar, None, now);
+        let fades = a.motion(now + Duration::from_millis(100)).copy_fades;
+        assert_eq!(
+            fades.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [ControlId::HexValue]
+        );
+        for ms in (0..300).step_by(7) {
+            let t = now + Duration::from_millis(ms);
+            assert_eq!(a.running(t), a.motion(t) != Motion::SETTLED, "{ms} ms");
+        }
+        assert!(!a.running(now + Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn a_tooltip_fades_in_and_out_over_167_ms_as_the_hint() {
+        let now = Instant::now();
+        let mut a = settled(&bar(), now);
+        let tip = Tooltip {
+            text: "Copy".into(),
+            rect: Rect {
+                left: 10,
+                top: 10,
+                right: 60,
+                bottom: 40,
+            },
+        };
+        a.set_tooltip(Some(&tip), now);
+        let fade = |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms));
+        assert_eq!(fade(&a, 0).tooltip_fade, Some(0.0));
+        let half = fade(&a, 83).tooltip_fade;
+        assert!(
+            half.is_some_and(|o| (o - 83.0 / 167.0).abs() < 0.01),
+            "{half:?}"
+        );
+        assert_eq!(fade(&a, 167).tooltip_fade, None);
+        // Another button's tooltip takes its place without a new fade.
+        let other = Tooltip {
+            text: "Close".into(),
+            ..tip.clone()
+        };
+        a.set_tooltip(Some(&other), now + Duration::from_millis(300));
+        assert_eq!(fade(&a, 300).tooltip_fade, None);
+        // It goes: gone for input, it fades out linearly.
+        a.set_tooltip(None, now + Duration::from_millis(400));
+        let ghost = fade(&a, 483)
+            .tooltip_ghost
+            .map(|(t, o)| (t.text.clone(), o));
+        assert!(
+            ghost
+                .as_ref()
+                .is_some_and(|(t, o)| t == "Close" && (o - 84.0 / 167.0).abs() < 0.01),
+            "{ghost:?}"
+        );
+        assert!(!a.running(now + Duration::from_millis(567)));
+        // Off with Windows' "Animation effects".
+        let mut off = BarAnimations::new(false);
+        off.update(&bar(), None, now);
+        off.set_tooltip(Some(&tip), now);
+        assert_eq!(off.motion(now), Motion::SETTLED);
+        off.set_tooltip(None, now);
+        assert_eq!(off.motion(now), Motion::SETTLED);
+    }
+
+    #[test]
+    fn running_agrees_with_the_motion() {
+        let now = Instant::now();
+        let mut a = BarAnimations::new(true);
+        let mut bar = bar();
+        a.update(&bar, None, now);
+        bar.menu.open = true;
+        bar.controls[0].state = ControlState::Hovered;
+        a.update(&bar, None, now);
+        for ms in (0..300).step_by(7) {
+            let t = now + Duration::from_millis(ms);
+            assert_eq!(a.running(t), a.motion(t) != Motion::SETTLED, "{ms} ms");
+        }
+    }
+
+    fn highlights() -> Highlights {
+        let words = snip_text::Recognised {
+            lines: vec![snip_text::Line {
+                words: vec![snip_text::Word {
+                    text: "Hello".to_owned(),
+                    rect: snip_geometry::RectF {
+                        left: 0.0,
+                        top: 0.0,
+                        right: 40.0,
+                        bottom: 16.0,
+                    },
+                }],
+            }],
+        };
+        Highlights {
+            lines: Arc::new(super::super::WordLines::of(&words)),
+            words: Arc::new(words),
+            selected: None,
+            origin: Point { x: 10, y: 10 },
+        }
+    }
+
+    #[test]
+    fn scan_highlights_and_qr_chips_fade_in_and_out_as_tips() {
+        // They appear and go with a tooltip's fade, 167 ms linear, and turn
+        // back from where they got to.
+        let now = Instant::now();
+        let at = |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms));
+        let words = highlights();
+        let chip = super::super::qr_chip(
+            Rect {
+                left: 100,
+                top: 100,
+                right: 200,
+                bottom: 200,
+            },
+            Rect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            100,
+            "https://example.com".to_owned(),
+            snip_text::QrKind::Link,
+            0,
+        );
+        let chips = vec![chip];
+        let mut a = settled(&bar(), now);
+        a.set_words(Some(&words), now);
+        a.set_chips(Some(&chips), now);
+        let m = at(&a, 0);
+        assert_eq!((m.words_fade, m.chips_fade), (Some(0.0), Some(0.0)));
+        let half = at(&a, 83);
+        assert!(
+            half.words_fade
+                .is_some_and(|o| (o - 83.0 / 167.0).abs() < 0.01)
+        );
+        assert_eq!(half.chips_fade, half.words_fade);
+        let m = at(&a, 167);
+        assert_eq!((m.words_fade, m.chips_fade), (None, None));
+        assert!(!a.running(now + HINT_FADE));
+        // A new selection of the same words is no new appearance.
+        let mut selected = words.clone();
+        selected.selected = Some((
+            snip_text::WordIndex { line: 0, word: 0 },
+            snip_text::WordIndex { line: 0, word: 0 },
+        ));
+        a.set_words(Some(&selected), now + HINT_FADE);
+        assert_eq!(at(&a, 167).words_fade, None);
+        // Scan text turned off: they go for input at once and fade out over 167 ms.
+        let off = now + Duration::from_millis(200);
+        a.set_words(None, off);
+        a.set_chips(None, off);
+        let m = at(&a, 200 + 42);
+        let ghost = m.words_ghost.as_ref().map(|(w, o)| (w.selected, *o));
+        assert!(
+            ghost.is_some_and(|(s, o)| s == selected.selected && (o - 125.0 / 167.0).abs() < 0.01),
+            "{ghost:?}"
+        );
+        let chip_ghost = m.chips_ghost.as_ref().map(|(c, o)| (c.len(), *o));
+        assert_eq!(chip_ghost, ghost.map(|(_, o)| (1, o)));
+        // Back on halfway: they come back from where they got to, no ghost.
+        let back = off + Duration::from_millis(42);
+        a.set_words(Some(&selected), back);
+        let m = a.motion(back);
+        assert!(m.words_ghost.is_none(), "{m:?}");
+        assert!(
+            m.words_fade
+                .is_some_and(|o| (o - 125.0 / 167.0).abs() < 0.01)
+        );
+        // A new scan's highlights cross-fade with the old ones.
+        let fresh = highlights();
+        a.set_words(Some(&fresh), now + Duration::from_secs(1));
+        let m = a.motion(now + Duration::from_secs(1));
+        assert!(
+            m.words_ghost.is_some() && m.words_fade == Some(0.0),
+            "{m:?}"
+        );
+        // Off with Windows' "Animation effects": shown and gone at once.
+        let mut off = BarAnimations::new(false);
+        off.update(&bar(), None, now);
+        off.set_words(Some(&words), now);
+        off.set_chips(Some(&chips), now);
+        assert_eq!(off.motion(now), Motion::SETTLED);
+        off.set_words(None, now);
+        off.set_chips(Some(&Vec::new()), now);
+        assert_eq!(off.motion(now), Motion::SETTLED);
+        assert!(!off.running(now));
+    }
+
+    #[test]
+    fn a_quick_leave_fades_out_over_83_ms_fast_first() {
+        assert_eq!(quick_leave(Duration::ZERO, true), Some(1.0));
+        let half = quick_leave(QUICK_LEAVE / 2, true);
+        assert!(half.is_some_and(|o| o > 0.0 && o < 0.25), "{half:?}");
+        assert_eq!(quick_leave(QUICK_LEAVE, true), None);
+        // At once with Windows' "Animation effects" off.
+        assert_eq!(quick_leave(Duration::ZERO, false), None);
+    }
+}

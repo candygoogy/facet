@@ -1,0 +1,994 @@
+//! The settings window, framed as Windows 11's Settings: the
+//! pages in a list on the window's Mica, each with its
+//! colour tile and the accent's sliding pill; the page on a lighter layer with a rounded top
+//! left corner, its title pinned above its cards. Each control is bound to one settings
+//! key: a change shows at once and is written straight after, only that key, through the
+//! shared writer, off the UI thread ([`crate::client::write_changes`]), changes made
+//! meanwhile following in one write; Core is told after each write. The file is read again
+//! whenever the window becomes active, so a key Core wrote meanwhile (the last mode, the
+//! Text extractor's switches) shows as Core wrote it.
+//!
+//! Every page is built from [`crate::widgets`]' cards (the drop-downs are gpui-component's
+//! `Select`). Labels are Snipping Tool's where its settings page has them, else snip's own.
+
+mod about;
+mod general;
+mod recording;
+mod screenshots;
+mod shortcuts;
+mod text;
+
+use std::cell::OnceCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, ElementId,
+    Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+};
+use gpui_base::{Transition, transition};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::v_flex;
+use snip_geometry::design::menu::SLIDE;
+use snip_ipc::{Always, Reply, Request};
+use snip_settings::Settings;
+use tracing::warn;
+
+use crate::Page;
+use crate::client::{Change, CoreLink, SettingsStore, unknown_folder, write_changes};
+use crate::home::{pause_shortcuts, reach};
+use crate::theme::{TypeRamp as _, palette};
+use crate::widgets::card::{CARD_GAP, SettingsCard};
+use crate::widgets::controls::{ButtonKind, PushButton, Toggle};
+use crate::widgets::drill::{self, staggered};
+use crate::widgets::icon::{Tile, glyph};
+use crate::widgets::info_bar::{InfoBar, Severity};
+use crate::widgets::motion::{Fold, kept};
+use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill};
+use crate::widgets::scene::glow;
+use crate::widgets::smooth_scroll::SmoothScroll;
+use crate::widgets::tooltip::{tip, tip_delay};
+
+pub(crate) use general::{START_AT_SIGN_IN, START_AT_SIGN_IN_DESCRIPTION};
+pub use shortcuts::{
+    KeySource, Listening, always_line, always_selector, failed_line, failed_selector,
+};
+pub(crate) use shortcuts::{PRINT_SCREEN_DESCRIPTION, PRINT_SCREEN_TITLE, Which, spaced};
+
+/// The width of the navigation, in DIPs (276, less the window's own edge).
+const NAV_WIDTH: f32 = 220.0;
+/// The width of every drop-down, in DIPs.
+const SELECT_WIDTH: f32 = 200.0;
+/// Maximum content width of a settings page so switches stay near their labels on wide monitors.
+const PAGE_MAX_W: f32 = 1000.0;
+/// How long a page takes to settle in when another is chosen.
+const PAGE_IN: Duration = crate::widgets::motion::FAST;
+/// How long the page left takes to fade out under the new one.
+const PAGE_OUT: Duration = crate::widgets::motion::HOVER_FADE;
+/// How long the page's ambient light cross-fades to the new tile hue.
+const BLOOM_FADE: Duration = crate::widgets::motion::NORMAL;
+/// The page's padding left and right, and the cards' room for their focus rings.
+const PAGE_PAD_X: f32 = 34.0;
+
+/// Test lookup (`VisualTestContext::debug_bounds`) of the line that says a change could not
+/// be written; recorded only in test builds.
+pub const PROBLEM_SELECTOR: &str = "settings-problem";
+
+/// Test lookup of the back button, shown when Settings shares the window with Home.
+pub const BACK_SELECTOR: &str = "settings-back";
+
+/// The back button's name and tooltip (WinUI's).
+pub const BACK: &str = "Back";
+
+/// What the back button does.
+type Back = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Test lookup of the line under the page title while the page is scrolled.
+pub const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";
+
+/// Test lookup of the control bound to `key` (`general.tray_icon`, ...), or of a control
+/// with no key (`general.pause`, `about.logs`, ...).
+pub fn setting_selector(key: &str) -> String {
+    format!("setting-{key}")
+}
+
+/// Test lookup of `page` while it is the page shown.
+pub fn page_selector(page: Page) -> String {
+    format!("settings-page-{}", page.word())
+}
+
+/// The pages shown, in order. Recording stays while recording is off: its page holds the
+/// switch that turns it back on.
+fn shown_pages() -> impl Iterator<Item = Page> {
+    [
+        Page::General,
+        Page::Shortcuts,
+        Page::Screenshots,
+        Page::Recording,
+        Page::Text,
+        Page::About,
+    ]
+    .into_iter()
+}
+
+/// A page's title, in the navigation and above its cards.
+fn page_title(page: Page) -> &'static str {
+    match page {
+        Page::General => "General",
+        Page::Shortcuts => "Shortcuts",
+        Page::Screenshots => "Screenshots",
+        Page::Recording => "Recording",
+        Page::Text => "Text recognition",
+        Page::About => "About",
+    }
+}
+
+/// `part` of a page (its title, its body) settling in after the `switched`th page change:
+/// 8 DIPs up into place as it fades in (167 ms, decelerate), over the page left fading out.
+/// The first page is simply there, as is a page Settings was entered at (changes up to the
+/// `quiet`th): the drill in brings that one in.
+fn page_in(part: Div, key: &'static str, switched: usize, quiet: usize) -> AnyElement {
+    if switched <= quiet {
+        return part.into_any_element();
+    }
+    part.with_animation(
+        (key, switched),
+        Animation::new(PAGE_IN).with_easing(crate::widgets::motion::decelerate_at),
+        |this, t| this.opacity(t).top(px(SLIDE * (1.0 - t))),
+    )
+    .into_any_element()
+}
+
+/// The page left when another was chosen: it fades out over [`PAGE_OUT`] (decelerate) under
+/// the new one coming in, so the layer is never empty between them.
+struct LeavingPage {
+    /// Its position in [`shown_pages`].
+    ix: usize,
+    /// How far it was scrolled.
+    scroll_y: Pixels,
+    /// When it was left.
+    since: Instant,
+}
+
+/// A page's title above its cards.
+fn title_block(page: Page, cx: &App) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .max_w(px(PAGE_MAX_W))
+        .px(px(PAGE_PAD_X))
+        .pt(px(26.0))
+        .pb(px(18.0))
+        .type_title()
+        .text_color(palette(cx).text)
+        .child(page_title(page))
+}
+
+/// The column of a page's cards.
+fn cards_column(body: Vec<AnyElement>) -> Div {
+    v_flex()
+        .w_full()
+        .max_w(px(PAGE_MAX_W))
+        .px(px(PAGE_PAD_X))
+        .pt(px(4.0))
+        .pb(px(28.0))
+        .gap(px(CARD_GAP))
+        .children(body)
+}
+
+/// A page's tile in the navigation.
+fn page_tile(page: Page) -> Tile {
+    match page {
+        Page::General => Tile::General,
+        Page::Shortcuts => Tile::Shortcuts,
+        Page::Screenshots => Tile::Screenshots,
+        Page::Recording => Tile::Recording,
+        Page::Text => Tile::Text,
+        Page::About => Tile::About,
+    }
+}
+
+/// Test lookup of `page`'s item in the navigation.
+pub fn nav_selector(page: Page) -> String {
+    format!("settings-nav-{}", page.word())
+}
+
+/// The settings, Core's state and what the pages show besides.
+pub(crate) struct Model {
+    store: SettingsStore,
+    core: Arc<dyn CoreLink>,
+    /// Core's shortcuts are paused, as Core last said (or as just asked); `None` until it
+    /// answers.
+    paused: Option<bool>,
+    /// Core has answered at least once since the window opened.
+    answered: bool,
+    /// Core did not answer the last time it was asked.
+    core_down: bool,
+    /// Why the last change could not be written.
+    problem: Option<SharedString>,
+    /// Changes shown but not yet handed to a write.
+    queued: Vec<Change>,
+    /// Changes being written now, off the UI thread; `None` while no write runs.
+    writing: Option<Vec<Change>>,
+    /// The installed text recognition languages; `None` until read (first shown).
+    languages: Option<Vec<String>>,
+    languages_asked: bool,
+    /// The Windows Screenshots folder, read the first time it is shown.
+    windows_folder: OnceCell<String>,
+    /// The Screen Recordings folder in Videos, read the first time it is shown.
+    recordings_folder: OnceCell<String>,
+    /// About: why the log folder or the licences could not be opened.
+    logs_note: Option<SharedString>,
+    licences_note: Option<SharedString>,
+    /// About: the version was just copied (its button says so for a moment); counts the
+    /// copies, so only the last one's timer puts the button back.
+    version_copied: Option<u32>,
+    /// "Always use this tool for Win+Shift+S", as Core last said.
+    always: Option<Always>,
+    /// The shortcuts Core could not register, as Core last said (their text).
+    failed: Vec<String>,
+    /// The shortcut being recorded, if any.
+    recording: Option<shortcuts::Recording>,
+    /// How many recordings have started: each one's id, so keys still on their way from
+    /// an earlier one are told apart.
+    recordings: u64,
+    /// Where the recorder's keys come from.
+    key_source: KeySource,
+    /// The shortcuts whose keys changed last (their caps drop into place), and how many
+    /// changes there have been (each its own animation).
+    keys_changed: Vec<shortcuts::Which>,
+    keys_changes: u32,
+}
+
+impl Model {
+    fn new(core: Arc<dyn CoreLink>, store: SettingsStore) -> Model {
+        Model {
+            store,
+            core,
+            paused: None,
+            answered: false,
+            core_down: false,
+            problem: None,
+            queued: Vec::new(),
+            writing: None,
+            languages: None,
+            languages_asked: false,
+            windows_folder: OnceCell::new(),
+            recordings_folder: OnceCell::new(),
+            logs_note: None,
+            licences_note: None,
+            version_copied: None,
+            always: None,
+            failed: Vec::new(),
+            recording: None,
+            recordings: 0,
+            key_source: shortcuts::keyboard(),
+            keys_changed: Vec::new(),
+            keys_changes: 0,
+        }
+    }
+
+    /// The settings as last read or written.
+    pub(crate) fn settings(&self) -> &Settings {
+        self.store.get()
+    }
+
+    /// Changes the settings with `f`: shown at once (a switch moves on this frame), then
+    /// written off the UI thread, only the keys that changed (the file can take a while:
+    /// a rename retried, an antivirus scan). Changes made while a write runs follow in the
+    /// next. After each write Core is asked for its state, once it has applied the change,
+    /// so the keys it could not register and the "always" switch's state show.
+    pub(crate) fn set(
+        &mut self,
+        f: impl Fn(&mut Settings) + Send + Sync + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let change: Change = Arc::new(f);
+        self.store.show(&*change);
+        self.queued.push(change);
+        self.write_queued(cx);
+        cx.notify();
+    }
+
+    /// Hands the queued changes to a write, unless one runs (its end starts the next).
+    fn write_queued(&mut self, cx: &mut Context<Self>) {
+        if self.writing.is_some() || self.queued.is_empty() {
+            return;
+        }
+        let Some(path) = self.store.path() else {
+            self.queued.clear();
+            self.store.settle(None, &[]);
+            self.not_written(&unknown_folder());
+            return;
+        };
+        let batch = std::mem::take(&mut self.queued);
+        self.writing = Some(batch.clone());
+        let fallback = self.store.saved().clone();
+        cx.spawn(async move |model, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { write_changes(&path, &batch, fallback) })
+                .await;
+            let _ = model.update(cx, |m, cx| m.written(result, cx));
+        })
+        .detach();
+    }
+
+    /// A write ended: the settings show as the file holds them, with the changes still
+    /// queued on top.
+    fn written(
+        &mut self,
+        result: Result<(Settings, bool), snip_settings::WriteError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.writing = None;
+        match result {
+            Ok((settings, wrote)) => {
+                self.store.settle(Some(settings), &self.queued);
+                self.problem = None;
+                if wrote {
+                    self.store.tell_changed();
+                }
+                self.status_after_change(cx);
+            }
+            Err(e) => {
+                self.store.settle(None, &self.queued);
+                self.not_written(&e);
+            }
+        }
+        self.write_queued(cx);
+        cx.notify();
+    }
+
+    fn not_written(&mut self, e: &snip_settings::WriteError) {
+        warn!("settings: not written: {e}");
+        self.problem = Some(format!("Couldn\u{2019}t save the change: {e}").into());
+    }
+
+    /// Tells Core the settings changed and asks its state after, off the UI thread. The
+    /// store has told Core already, from a thread of its own; telling again here, before
+    /// asking, makes the state the one after the change (Core re-reads the file; a second
+    /// read finds nothing new).
+    fn status_after_change(&mut self, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        cx.spawn(async move |model, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = core.send(Request::SettingsChanged);
+                    core.status()
+                })
+                .await;
+            let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+        })
+        .detach();
+    }
+
+    /// Reads the settings file again; the changes still on their way show on top.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let before = self.store.get().clone();
+        self.store.reload();
+        for change in self.writing.iter().flatten().chain(&self.queued) {
+            self.store.show(&**change);
+        }
+        if *self.store.get() != before {
+            cx.notify();
+        }
+    }
+
+    /// Asks Core's state; `start` starts Core first if it does not answer.
+    fn ask_status(&mut self, start: bool, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        cx.spawn(async move |model, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { if start { reach(&*core) } else { core.status() } })
+                .await;
+            let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+        })
+        .detach();
+    }
+
+    fn show_status(&mut self, status: Option<Reply>, cx: &mut Context<Self>) {
+        match status {
+            Some(Reply::Status {
+                paused,
+                always,
+                failed_shortcuts,
+                ..
+            }) => {
+                self.paused = Some(paused);
+                self.answered = true;
+                self.core_down = false;
+                self.always = Some(always);
+                self.failed = failed_shortcuts;
+            }
+            _ => {
+                self.paused = None;
+                self.core_down = true;
+                self.always = None;
+                self.failed.clear();
+            }
+        }
+        cx.notify();
+    }
+
+    /// The pause switch: shows the new state at once, sends `Pause` or `Resume`, then shows
+    /// the state Core reports.
+    fn set_paused(&mut self, pause: bool, cx: &mut Context<Self>) {
+        self.paused = Some(pause);
+        cx.notify();
+        let core = Arc::clone(&self.core);
+        cx.spawn(async move |model, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { pause_shortcuts(&*core, pause) })
+                .await;
+            let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+        })
+        .detach();
+    }
+
+    /// Reads the installed recognition languages off the UI thread, once.
+    fn load_languages(&mut self, cx: &mut Context<Self>) {
+        if self.languages_asked {
+            return;
+        }
+        self.languages_asked = true;
+        cx.spawn(async move |model, cx| {
+            let list = cx
+                .background_executor()
+                .spawn(async move { snip_ocr::languages() })
+                .await;
+            let _ = model.update(cx, |m, cx| {
+                m.languages = Some(list);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The Windows Screenshots folder, for the folder row while `folder` is empty.
+    fn windows_folder(&self) -> &str {
+        self.windows_folder.get_or_init(|| {
+            snip_win::screenshots_folder()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| {
+                    warn!("settings: no Screenshots folder: {e}");
+                    // Snipping Tool's own words for it (`SettingTitle_AutoSaveScreenshotsSub`).
+                    "Pictures > Screenshots".to_owned()
+                })
+        })
+    }
+
+    /// The Screen Recordings folder in Videos, for the folder row while `recording.folder`
+    /// is empty. Only where it is: the folder is made by the first save, never here.
+    fn recordings_folder(&self) -> &str {
+        self.recordings_folder.get_or_init(|| {
+            snip_win::recordings_path("")
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| {
+                    warn!("settings: no Screen Recordings folder: {e}");
+                    // Snipping Tool's folder name (`AutoSaveRecordingsLocation`) in Videos.
+                    "Videos > Screen Recordings".to_owned()
+                })
+        })
+    }
+}
+
+/// The ambient light hue behind each settings page's title, matching its tile.
+fn page_bloom_colour(page: Page) -> Hsla {
+    let hex = match page {
+        Page::General => 0x8691a6,
+        Page::Shortcuts => 0x8c6cff,
+        Page::Screenshots => 0x56b2f6,
+        Page::Recording => 0xff8a8a,
+        Page::Text => 0xffab58,
+        Page::About => 0x43d197,
+    };
+    gpui::rgb(hex).into()
+}
+
+/// The settings window's content.
+pub struct SettingsWindow {
+    model: Entity<Model>,
+    /// The position of the page shown, in [`shown_pages`].
+    page_ix: usize,
+    /// How many times another page was chosen: the page comes in with a short entrance
+    /// each time, never at the window's opening (it must not wait).
+    page_switches: usize,
+    /// The page left, while it fades out.
+    leaving: Option<LeavingPage>,
+    /// The page's scroll, to draw the line under the title while it is scrolled.
+    page_scroll: ScrollHandle,
+    /// The navigation's items, for the keyboard (the arrows move between them).
+    nav_focus: Vec<FocusHandle>,
+    /// The back button's action, when Settings shares the window with Home.
+    back: Option<Back>,
+    /// The drill in under way: when it began, and the page change it showed (its page's
+    /// rows rise in only while that page shows).
+    drilled: Option<(Instant, usize)>,
+    /// Page changes up to this one came while Settings was not shown: their page comes in
+    /// with the drill in, not with a page entrance of its own.
+    quiet_switches: usize,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsWindow {
+    /// The window's content, at `page` (General if `None`), with the settings in `store`.
+    /// It asks Core's state at once, starting Core if it does not answer.
+    pub fn new(
+        core: Arc<dyn CoreLink>,
+        store: SettingsStore,
+        page: Option<Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SettingsWindow {
+        let model = cx.new(|_| Model::new(core, store));
+        let observe = cx.observe_in(&model, window, |_, _, _, cx| {
+            cx.notify();
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.model.update(cx, |m, cx| {
+                    m.reload(cx);
+                    m.ask_status(false, cx);
+                });
+            } else {
+                // The recorder takes the whole keyboard: never while the user is elsewhere.
+                this.model.update(cx, |m, cx| m.stop_recording(cx));
+            }
+        });
+        model.update(cx, |m, cx| m.ask_status(true, cx));
+        SettingsWindow {
+            model,
+            page_ix: page_index(page),
+            page_switches: 0,
+            leaving: None,
+            page_scroll: ScrollHandle::new(),
+            nav_focus: shown_pages().map(|_| cx.focus_handle()).collect(),
+            back: None,
+            drilled: None,
+            quiet_switches: 0,
+            _subscriptions: vec![observe, activation],
+        }
+    }
+
+    /// Takes the recorder's keys from `source` instead of the keyboard: for tests, which must
+    /// never take the user's keyboard.
+    pub fn set_key_source(&mut self, source: KeySource, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.key_source = source);
+    }
+
+    /// Shows a back button above the navigation that does `back` (Settings in Home's
+    /// window).
+    pub fn on_back(&mut self, back: impl Fn(&mut Window, &mut App) + 'static) {
+        self.back = Some(Rc::new(back));
+    }
+
+    /// The window turned to this view again: the settings file and Core's state are read
+    /// again, as on the window's activation, and the focus goes to the page's item.
+    pub(crate) fn entered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            m.reload(cx);
+            m.ask_status(false, cx);
+        });
+        self.focus_nav(window, cx);
+    }
+
+    /// The window turned to this view: its page shows without a page entrance of its own
+    /// (none fades out under it), and with `since` (animations on), the navigation and the
+    /// page's rows rise into place one after the other as Settings drills in.
+    pub(crate) fn drill_in(&mut self, since: Option<Instant>, cx: &mut Context<Self>) {
+        self.quiet_switches = self.page_switches;
+        self.leaving = None;
+        self.drilled = since.map(|at| (at, self.page_switches));
+        cx.notify();
+    }
+
+    /// The drill in's rows are still rising into place.
+    pub fn staggering(&self) -> bool {
+        self.drilled.is_some()
+    }
+
+    /// Puts the keyboard focus on the navigation's item of the page shown.
+    pub(crate) fn focus_nav(&self, window: &mut Window, cx: &mut App) {
+        if let Some(focus) = self.nav_focus.get(self.page_ix) {
+            window.focus(focus, cx);
+        }
+    }
+
+    /// The window turns away from this view: a shortcut being recorded stops.
+    pub(crate) fn left(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.stop_recording(cx));
+    }
+
+    /// A shortcut is being recorded (the recorder has the keyboard, Esc included).
+    pub(crate) fn recording(&self, cx: &App) -> bool {
+        self.model.read(cx).recording.is_some()
+    }
+
+    /// Shows `page`.
+    pub fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.choose(page_index(Some(page)), cx);
+    }
+
+    /// Shows the page at `ix` in the list.
+    fn choose(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix != self.page_ix {
+            self.leaving = (!cx.reduce_motion()).then(|| LeavingPage {
+                ix: self.page_ix,
+                scroll_y: self.page_scroll.offset().y,
+                since: cx.background_executor().now(),
+            });
+            self.page_ix = ix;
+            self.page_switches += 1;
+            // Each page opens at its top.
+            self.page_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            // A shortcut being recorded belongs to the page left (an open menu goes with it).
+            self.model.update(cx, |m, cx| m.stop_recording(cx));
+        }
+        cx.notify();
+    }
+
+    /// The arrows in the navigation: the next or previous page, chosen and focused, as in
+    /// Windows' Settings.
+    fn on_nav_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.nav_focus.len();
+        let Some(at) = self.nav_focus.iter().position(|f| f.is_focused(window)) else {
+            return;
+        };
+        let to = match event.keystroke.key.as_str() {
+            "down" => (at + 1).min(count.saturating_sub(1)),
+            "up" => at.saturating_sub(1),
+            "home" => 0,
+            "end" => count.saturating_sub(1),
+            _ => return,
+        };
+        cx.stop_propagation();
+        if let Some(focus) = self.nav_focus.get(to) {
+            window.focus(focus, cx);
+        }
+        self.choose(to, cx);
+    }
+
+    /// The cards of `page`, under its title.
+    fn body(&self, page: Page, cx: &App) -> Vec<AnyElement> {
+        match page {
+            Page::General => general::page(&self.model, cx),
+            Page::Shortcuts => shortcuts::page(&self.model, cx),
+            Page::Screenshots => screenshots::page(&self.model, cx),
+            Page::Recording => recording::page(&self.model, cx),
+            Page::Text => text::page(&self.model, cx),
+            Page::About => about::page(&self.model, cx),
+        }
+    }
+
+    /// The page left, `opacity` strong, where it was: drawn under the new page and deaf to
+    /// the pointer.
+    fn leaving_page(&self, leaving: &LeavingPage, opacity: f32, cx: &App) -> AnyElement {
+        let page = shown_pages().nth(leaving.ix).unwrap_or(Page::General);
+        v_flex()
+            .id(("settings-page-leaving", leaving.ix))
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .opacity(opacity)
+            .child(title_block(page, cx))
+            .child(
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                    cards_column(self.body(page, cx))
+                        .relative()
+                        .top(leaving.scroll_y),
+                ),
+            )
+            .child(div().absolute().inset_0().occlude())
+            .into_any_element()
+    }
+
+    /// The navigation, on the Mica: the pages and the sliding prism pill; `since` into the
+    /// drill in, the back button and the items rise into place one after the other.
+    fn nav(&self, since: Option<Duration>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let items: Vec<AnyElement> = shown_pages()
+            .enumerate()
+            .map(|(ix, page)| {
+                let item = NavItem::new(
+                    ("nav", ix),
+                    page_tile(page),
+                    page_title(page),
+                    &self.nav_focus[ix],
+                )
+                .selected(ix == self.page_ix)
+                .test_selector(nav_selector(page))
+                .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)));
+                staggered(item, ix + 1, since)
+            })
+            .collect();
+        // The pill rises with its item.
+        let pill = match since {
+            None => NavPill::new(self.page_ix).into_any_element(),
+            Some(since) => {
+                let (opacity, rise) = drill::stagger(self.page_ix + 1, since);
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(rise))
+                    .opacity(opacity)
+                    .child(NavPill::new(self.page_ix))
+                    .into_any_element()
+            }
+        };
+        v_flex()
+            .id("settings-nav")
+            .flex_none()
+            .w(px(NAV_WIDTH))
+            .h_full()
+            .pt(px(6.0))
+            .px(px(10.0))
+            .on_key_down(cx.listener(Self::on_nav_key))
+            .when_some(self.back.clone(), |this, back| {
+                this.child(staggered(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(40.0))
+                        .mb(px(4.0))
+                        .child(
+                            div()
+                                .id("settings-back-tip")
+                                .tooltip(tip(BACK))
+                                .tooltip_show_delay(tip_delay())
+                                .child(
+                                    PushButton::new("settings-back")
+                                        .kind(ButtonKind::Subtle)
+                                        .icon(glyph::BACK)
+                                        .accessible_label(BACK)
+                                        .test_selector(BACK_SELECTOR)
+                                        .on_click(move |_, window, cx| back(window, cx)),
+                                ),
+                        ),
+                    0,
+                    since,
+                ))
+            })
+            .child(
+                div()
+                    .id("settings-nav-list")
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .gap(px(NAV_ITEM_GAP))
+                    .children(items)
+                    .child(pill),
+            )
+    }
+}
+
+/// The position of `page` in the list; 0 (General) for none.
+fn page_index(page: Option<Page>) -> usize {
+    page.and_then(|p| shown_pages().position(|s| s == p))
+        .unwrap_or(0)
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = shown_pages().nth(self.page_ix).unwrap_or(Page::General);
+        // The recognition languages are read the first time their page shows, off the UI
+        // thread.
+        if page == Page::Text && !self.model.read(cx).languages_asked {
+            let model = self.model.clone();
+            cx.defer(move |cx| model.update(cx, |m, cx| m.load_languages(cx)));
+        }
+        // The drill in's stagger, while it runs; the page's rows take part only while the
+        // page it showed is still the one shown.
+        let now = cx.background_executor().now();
+        let since = self.drilled.and_then(|(at, _)| {
+            let since = now.saturating_duration_since(at);
+            (since < drill::stagger_end()).then_some(since)
+        });
+        if since.is_some() {
+            window.request_animation_frame();
+        } else {
+            self.drilled = None;
+        }
+        let rows_since = since.filter(|_| {
+            self.drilled
+                .is_some_and(|(_, switched)| switched == self.page_switches)
+        });
+        let body: Vec<AnyElement> = self
+            .body(page, cx)
+            .into_iter()
+            .enumerate()
+            .map(|(ix, card)| staggered(card, ix + 1, rows_since))
+            .collect();
+        let problem = self.model.read(cx).problem.clone();
+        let showing = problem.is_some();
+        // The bar keeps its words while it folds away.
+        let problem = kept(&ElementId::from("settings-problem"), problem, window, cx);
+        let p = palette(cx);
+        let nav = self.nav(since, cx);
+        let bloom_colour = transition(
+            ElementId::from("settings-page-bloom"),
+            page_bloom_colour(page),
+            Transition::new(BLOOM_FADE).easing(crate::widgets::motion::decelerate()),
+            window,
+            cx,
+        );
+        let content = SmoothScroll::new(
+            ("settings-page-scroll", self.page_ix),
+            &self.page_scroll,
+            div()
+                .id(("settings-page", self.page_ix))
+                .size_full()
+                .track_scroll(&self.page_scroll)
+                .child(cards_column(body))
+                .overflow_y_scroll(),
+        );
+        // Content scrolled up under the title stops at a clean line: a hairline fades in
+        // along the top of the page's scrolling area (83 ms), as WinUI's scrolled headers.
+        // Only content really scrolled away from the top counts: a page too short to scroll
+        // may still take a wheel's offset, which its layout then ignores.
+        let reach = self.page_scroll.max_offset().y;
+        let scrolled = reach > px(0.5) && self.page_scroll.offset().y.max(-reach) < px(-0.5);
+        let edge: f32 = transition(
+            ElementId::from("settings-page-edge"),
+            if scrolled { 1.0_f32 } else { 0.0 },
+            Transition::new(crate::widgets::motion::HOVER_FADE)
+                .easing(crate::widgets::motion::decelerate()),
+            window,
+            cx,
+        );
+        let switched = self.page_switches;
+        let page_area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(content)
+            .vertical_scrollbar(&self.page_scroll)
+            .when(edge > 0.0 || scrolled, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .max_w(px(PAGE_MAX_W))
+                        .px(px(PAGE_PAD_X))
+                        .when(scrolled, |this| {
+                            this.debug_selector(|| PAGE_EDGE_SELECTOR.into())
+                        })
+                        .child(div().h(px(1.0)).bg(p.divider.opacity(edge))),
+                )
+            });
+        // A new page settles in: its title and body rise 8 DIPs as they fade in, together
+        // (167 ms, decelerate), while the page left fades out under them (83 ms).
+        let quiet = self.quiet_switches;
+        let page_area = page_in(page_area, "page-in", switched, quiet);
+        let out = self.leaving.as_ref().and_then(|l| {
+            let t = now.saturating_duration_since(l.since).as_secs_f32() / PAGE_OUT.as_secs_f32();
+            (t < 1.0).then(|| 1.0 - crate::widgets::motion::decelerate_at(t))
+        });
+        let leaving = match (out, &self.leaving) {
+            (Some(opacity), Some(l)) => {
+                window.request_animation_frame();
+                Some(self.leaving_page(l, opacity, cx))
+            }
+            _ => {
+                self.leaving = None;
+                None
+            }
+        };
+        // The page on its layer: lighter than the Mica, rounded top-left corner, restrained
+        // tile-hue ambient light behind the page title.
+        let bloom_alpha = if p.dark { 0.24 } else { 0.20 };
+        let layer = v_flex()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(p.layer)
+            .border_t_1()
+            .border_l_1()
+            .border_color(p.layer_stroke)
+            .rounded_tl(px(crate::theme::RADIUS_SURFACE))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(520.0))
+                    .h(px(260.0))
+                    .overflow_hidden()
+                    .child(glow(380.0, -40.0, 420.0, bloom_colour.opacity(bloom_alpha))),
+            )
+            .children(leaving)
+            .child(staggered(
+                page_in(
+                    title_block(page, cx).debug_selector(move || page_selector(page)),
+                    "page-title-in",
+                    switched,
+                    quiet,
+                ),
+                0,
+                rows_since,
+            ))
+            .child(page_area)
+            .child(Fold::new(
+                "settings-problem",
+                showing,
+                problem.map(|problem| {
+                    div()
+                        .when(showing, |this| {
+                            this.debug_selector(|| PROBLEM_SELECTOR.into())
+                        })
+                        .px(px(PAGE_PAD_X))
+                        .pt(px(8.0))
+                        .pb(px(12.0))
+                        .child(InfoBar::new(Severity::Critical, problem))
+                        .into_any_element()
+                }),
+            ));
+        div()
+            .flex()
+            .size_full()
+            .text_color(p.text)
+            .child(nav)
+            .child(layer)
+            .child(crate::widgets::tooltip::tip_trail())
+    }
+}
+
+/// Opens `address` (a page of Windows' Settings) off the UI thread: ShellExecute waits
+/// while Settings starts. `what` names it in the log when it fails.
+pub(crate) fn open_off_thread(address: &'static str, what: &'static str, cx: &App) {
+    cx.background_executor()
+        .spawn(async move {
+            if let Err(e) = snip_win::open_address(address) {
+                warn!("settings: cannot open {what}: {e}");
+            }
+        })
+        .detach();
+}
+
+/// A card whose switch is bound to one setting.
+pub(crate) fn switch_card(
+    model: &Entity<Model>,
+    key: &'static str,
+    title: &'static str,
+    get: fn(&Settings) -> bool,
+    set: fn(&mut Settings, bool),
+    disabled: bool,
+    cx: &App,
+) -> SettingsCard {
+    let on = get(model.read(cx).settings());
+    let model = model.clone();
+    SettingsCard::new(key, title)
+        .disabled(disabled)
+        .child(switch(key, title, on, disabled, move |v, cx| {
+            model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
+        }))
+}
+
+/// A switch with "On" or "Off" before it, as Windows' Settings shows them; found by tests
+/// under [`setting_selector`] of `key`.
+pub(crate) fn switch(
+    key: &'static str,
+    title: &'static str,
+    on: bool,
+    disabled: bool,
+    changed: impl Fn(bool, &mut App) + 'static,
+) -> Toggle {
+    Toggle::new(key, title)
+        .checked(on)
+        .disabled(disabled)
+        .test_selector(setting_selector(key))
+        .on_change(move |v, _, cx| changed(v, cx))
+}

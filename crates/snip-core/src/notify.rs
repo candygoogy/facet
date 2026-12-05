@@ -1,0 +1,1279 @@
+//! The Windows notification after a capture: what
+//! it says, the captures a click can still open, and the worker that shows it.
+//!
+//! Nothing here runs on the capture's path: the UI thread only hands a [`Notice`] to the
+//! worker (a channel send), after the picture is on the clipboard and the overlay no longer
+//! needs the thread. The worker makes the small picture, writes it, builds the XML and asks
+//! Windows to show it.
+
+use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use snip_geometry::{Bitmap, Size};
+use snip_render::{
+    MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PreviewNote, SAVE_ELSEWHERE, preview_lines, thumbnail,
+};
+use snip_win::notification::{
+    ACCEPTS_NOTIFICATIONS, ClickSink, ToastText, Toasts, toast_xml, user_notification_state,
+};
+use tracing::{info, warn};
+
+/// How many captures a click on their notification can still open. The newest holds its
+/// picture whole (a whole 4K screen is 33 MB), the older ones only a PNG of it
+/// ([`Kept::picture`]); the notification of one that goes is removed from the notification
+/// centre, so no notification is left that opens nothing.
+pub(crate) const KEPT: usize = 3;
+/// The notification's picture (a design choice): 2:1, as Windows shows
+/// a picture across the top, in pixels: a notification is 364 DIPs wide, twice that covers
+/// 200 % scaling. The capture sits inside it, never enlarged, with rounded corners and a soft
+/// shadow, on transparency (the notification's own background shows around it).
+pub(crate) const HERO: Size = Size { w: 728, h: 364 };
+/// The space kept around the capture in [`HERO`], in pixels: at the sides, above, and below
+/// (more, for the shadow's drop). Tuned smaller: the capture is about
+/// 6 % bigger than with 22 all round.
+const HERO_SIDE: u32 = 10;
+const HERO_TOP: u32 = 8;
+const HERO_BOTTOM: u32 = 16;
+/// The capture's corner radius in [`HERO`], in pixels.
+const HERO_RADIUS: f32 = 14.0;
+/// The shadow: its drop, its blur radius (three box passes, about 12 px of spread, inside
+/// the margins) and its strength (0-255).
+const SHADOW_DROP: u32 = 4;
+const SHADOW_BLUR: usize = 4;
+const SHADOW_ALPHA: f32 = 90.0;
+/// The folder of the pictures, in the data folder.
+const FOLDER: &str = "notifications";
+/// How long Core's exit waits for the worker to clear snip's notifications.
+const EXIT_WAIT: Duration = Duration::from_millis(500);
+/// How long a notification waits for Windows to accept notifications again: while the
+/// overlay (a full-screen window) is still on screen, Windows files a notification away
+/// without a banner (seen 2026-11-29). Past this it is shown anyway (over a full-screen game
+/// Windows keeps it in the notification centre, as Snipping Tool's).
+const QUIET_WAIT: Duration = Duration::from_millis(1000);
+/// How often Windows is asked meanwhile.
+const QUIET_POLL: Duration = Duration::from_millis(10);
+
+/// What a click on a notification asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Click {
+    /// The body or "Mark-up and share": the editor on the capture.
+    Open,
+    /// "Save elsewhere", after a failed save.
+    SaveElsewhere,
+    /// A recording's body or "Open": the clip in the player.
+    Clip,
+    /// A recording's "Open screen recordings folder": Explorer, the clip selected.
+    Folder,
+    /// A recording's "Copy": the clip's file on the clipboard.
+    CopyFile,
+}
+
+impl Click {
+    fn word(self) -> &'static str {
+        match self {
+            Click::Open => "open",
+            Click::SaveElsewhere => "save",
+            Click::Clip => "clip",
+            Click::Folder => "folder",
+            Click::CopyFile => "copyfile",
+        }
+    }
+}
+
+// A recording's notification says what its corner card says.
+use snip_render::{CLIP_COPY, CLIP_FOLDER, CLIP_OPEN, ClipWarning, clip_saved_lines};
+/// What the picture of a recording's notification is.
+const CLIP_PICTURE_DESCRIPTION: &str = "Screen recording";
+
+/// What a recording's notification is about, instead of a capture's picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipNotice {
+    /// The clip is saved: its file, and its thumbnail's file when one was made.
+    Saved {
+        /// The clip.
+        path: PathBuf,
+        /// The thumbnail (a PNG in the data folder).
+        thumbnail: Option<PathBuf>,
+        /// What went wrong while it recorded: said instead of "Screen recording saved",
+        /// the actions kept.
+        warning: Option<ClipWarning>,
+    },
+    /// The recording ended with a message, and no button.
+    Message {
+        /// The first line.
+        title: &'static str,
+        /// The second.
+        line: &'static str,
+    },
+}
+
+/// The arguments a click hands back: `<open|save>:<session>:<capture>`. The session names
+/// this run of Core, so a notification left from an earlier run never opens a capture of
+/// this one that happens to have the same number.
+pub(crate) fn launch_args(session: &str, capture: u64, click: Click) -> String {
+    format!("{}:{session}:{capture}", click.word())
+}
+
+/// Reads [`launch_args`]; `None` for anything else. The text comes from Windows (any
+/// program could start snip's activator), so this never panics.
+pub(crate) fn parse_launch(args: &str) -> Option<(&str, u64, Click)> {
+    let mut parts = args.trim().splitn(3, ':');
+    let click = match parts.next()? {
+        "open" => Click::Open,
+        "save" => Click::SaveElsewhere,
+        "clip" => Click::Clip,
+        "folder" => Click::Folder,
+        "copyfile" => Click::CopyFile,
+        _ => return None,
+    };
+    let session = parts.next().filter(|s| !s.is_empty())?;
+    let capture = parts.next()?.parse().ok()?;
+    Some((session, capture, click))
+}
+
+/// What a notification is about.
+pub struct Notice {
+    /// The capture's number.
+    pub capture: u64,
+    /// What the card would say.
+    pub note: PreviewNote,
+    /// Auto-save was on for it. For a recording's notice: off when the clip went to the
+    /// clipboard instead of the recordings folder (`[recording] auto_save` off).
+    pub auto_save: bool,
+    /// The picture copied.
+    pub picture: Arc<Bitmap>,
+    /// When the picture reached the clipboard, for the log; only the first notification of
+    /// a capture has it.
+    pub copied_at: Option<Instant>,
+    /// A recording's notice: then `capture` is its number, and `note` and `picture` are not
+    /// used.
+    pub clip: Option<ClipNotice>,
+}
+
+/// The toast XML for `n`, from the run `session`, with the picture file `image` (none when
+/// it could not be written): the card's two lines, the picture, and
+/// "Mark-up and share" ("Save elsewhere" first after a failed save, as on the card). Pure.
+pub(crate) fn notice_xml(n: &Notice, session: &str, image: Option<&Path>) -> String {
+    match &n.clip {
+        Some(ClipNotice::Saved { warning, .. }) => {
+            let open = launch_args(session, n.capture, Click::Clip);
+            let folder = launch_args(session, n.capture, Click::Folder);
+            let copy = launch_args(session, n.capture, Click::CopyFile);
+            let (title, message) =
+                warning.map_or(clip_saved_lines(n.auto_save), |w| (w.title, w.line));
+            return toast_xml(&ToastText {
+                launch: &open,
+                title,
+                message,
+                image: image.map(|p| (p, CLIP_PICTURE_DESCRIPTION)),
+                buttons: &[
+                    (CLIP_OPEN, &open),
+                    (CLIP_FOLDER, &folder),
+                    (CLIP_COPY, &copy),
+                ],
+            });
+        }
+        Some(ClipNotice::Message { title, line }) => {
+            return toast_xml(&ToastText {
+                launch: "",
+                title,
+                message: line,
+                image: None,
+                buttons: &[],
+            });
+        }
+        None => {}
+    }
+    let (title, message) = preview_lines(&n.note, n.auto_save);
+    let open = launch_args(session, n.capture, Click::Open);
+    let save = launch_args(session, n.capture, Click::SaveElsewhere);
+    let mut buttons: Vec<(&str, &str)> = Vec::with_capacity(2);
+    if matches!(n.note, PreviewNote::SaveFailed { .. }) {
+        buttons.push((SAVE_ELSEWHERE, &save));
+    }
+    buttons.push((MARKUP_AND_SHARE, &open));
+    toast_xml(&ToastText {
+        launch: &open,
+        title,
+        message,
+        image: image.map(|p| (p, PICTURE_DESCRIPTION)),
+        buttons: &buttons,
+    })
+}
+
+/// Where the picture of `capture` goes: `<data>\notifications\<session>-<capture>.png`. A
+/// name of its own for each capture, as Windows may keep a picture by its address.
+pub(crate) fn picture_path(data_dir: &Path, session: &str, capture: u64) -> PathBuf {
+    data_dir
+        .join(FOLDER)
+        .join(format!("{session}-{capture}.png"))
+}
+
+/// How a kept capture holds its picture. Only the newest holds it whole (the last capture
+/// holds the same one anyway); an older one holds a PNG of it, decoded again for a click
+/// (a whole 4K screen is 33 MB, its PNG a few).
+enum Held {
+    /// The picture itself.
+    Whole(Arc<Bitmap>),
+    /// Being made into a PNG on a thread of its own, which lets the picture go once done;
+    /// the picture comes back if no PNG could be made.
+    Encoding(JoinHandle<Result<Vec<u8>, Arc<Bitmap>>>),
+    /// A PNG of the picture.
+    Png(Vec<u8>),
+    /// The PNG file the picture was saved to: no second PNG is made.
+    File(PathBuf),
+    /// Only while it changes form, or when no form decodes any more.
+    Lost,
+}
+
+/// A capture a click on its notification can still open.
+pub(crate) struct Kept {
+    pub(crate) id: u64,
+    picture: Held,
+    /// The file it was saved to, once it was.
+    pub(crate) saved: Option<PathBuf>,
+    /// The corner card may show for it (not a game's instant capture): the card stands in
+    /// for a notification Windows refused.
+    pub(crate) corner_card: bool,
+}
+
+impl Kept {
+    pub(crate) fn new(
+        id: u64,
+        picture: Arc<Bitmap>,
+        saved: Option<PathBuf>,
+        corner_card: bool,
+    ) -> Kept {
+        Kept {
+            id,
+            picture: Held::Whole(picture),
+            saved,
+            corner_card,
+        }
+    }
+
+    /// The picture, decoded again when only its PNG is kept (waiting for that PNG if it is
+    /// still being made). `None` when it no longer decodes (its saved file was deleted or
+    /// changed into something else).
+    pub(crate) fn picture(&mut self) -> Option<Arc<Bitmap>> {
+        self.picture = match std::mem::replace(&mut self.picture, Held::Lost) {
+            Held::Encoding(thread) => match thread.join() {
+                Ok(Ok(png)) => Held::Png(png),
+                Ok(Err(whole)) => Held::Whole(whole),
+                Err(_) => Held::Lost,
+            },
+            other => other,
+        };
+        let decoded = match &self.picture {
+            Held::Whole(p) => return Some(Arc::clone(p)),
+            Held::Png(png) => snip_output::encode::decode_png(png),
+            Held::File(path) => std::fs::read(path)
+                .ok()
+                .and_then(|b| snip_output::encode::decode_png(&b)),
+            Held::Encoding(_) | Held::Lost => None,
+        };
+        if decoded.is_none() {
+            warn!(
+                capture = self.id,
+                "notification: its picture no longer decodes"
+            );
+        }
+        decoded.map(Arc::new)
+    }
+
+    /// Lets the whole picture go now that a newer capture is kept: the saved PNG file
+    /// stands for it, or a PNG made on a thread of its own (off the capture's path: this
+    /// runs once the newer capture's notification is handed over). Kept whole if neither
+    /// can be had.
+    fn let_go(&mut self) {
+        let Held::Whole(whole) = &self.picture else {
+            return;
+        };
+        if let Some(file) = self
+            .saved
+            .as_ref()
+            .filter(|f| snip_output::format_of(f) == Some(snip_settings::ImageFormat::Png))
+        {
+            self.picture = Held::File(file.clone());
+            return;
+        }
+        let source = Arc::clone(whole);
+        let spawned = std::thread::Builder::new()
+            .name("snip-kept-png".into())
+            .spawn(move || {
+                // A panic in the encoder keeps the picture whole; `catch_panic` tells Core's
+                // crash handler that it is handled.
+                let png = snip_win::catch_panic(AssertUnwindSafe(|| {
+                    snip_output::encode::encode_png_fast(&source, || false)
+                }));
+                match png {
+                    Ok(Some(png)) => Ok(png),
+                    _ => Err(source),
+                }
+            });
+        if let Ok(thread) = spawned {
+            self.picture = Held::Encoding(thread);
+        }
+    }
+
+    /// Whether it still holds its whole picture (tests).
+    #[cfg(test)]
+    fn holds_whole(&self) -> bool {
+        matches!(self.picture, Held::Whole(_))
+    }
+}
+
+/// The last [`KEPT`] captures that had a notification, oldest first.
+#[derive(Default)]
+pub(crate) struct KeptCaptures(VecDeque<Kept>);
+
+impl KeptCaptures {
+    /// Keeps `k`, in place of one with the same number (its file kept if `k` has none),
+    /// and lets the older ones' whole pictures go ([`Kept::let_go`]); returns the number of
+    /// the capture that had to go to make room.
+    pub(crate) fn keep(&mut self, mut k: Kept) -> Option<u64> {
+        if let Some(i) = self.0.iter().position(|e| e.id == k.id)
+            && let Some(old) = self.0.remove(i)
+        {
+            k.saved = k.saved.or(old.saved);
+        }
+        for older in &mut self.0 {
+            older.let_go();
+        }
+        self.0.push_back(k);
+        if self.0.len() > KEPT {
+            self.0.pop_front().map(|e| e.id)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<&Kept> {
+        self.0.iter().find(|e| e.id == id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Kept> {
+        self.0.iter_mut().find(|e| e.id == id)
+    }
+}
+
+/// Shows the notifications. Swappable, so tests never show a real one.
+pub trait Notifier {
+    /// Whether notifications can be shown: false once Windows refused one, then the corner
+    /// card shows instead.
+    fn available(&self) -> bool;
+    /// Shows the notification of `notice`, replacing one of the same capture. Returns at
+    /// once; the work is done elsewhere.
+    fn show(&mut self, notice: Notice);
+    /// Removes the notification of `capture` from the screen and the notification centre.
+    fn withdraw(&mut self, capture: u64);
+}
+
+/// Hands back, from the notifier's thread, a notice Windows refused to show, so its capture
+/// gets the corner card.
+pub type RefusedSink = Box<dyn Fn(Notice) + Send>;
+
+/// Makes the [`Notifier`] at Core's start, for the data folder and the run's session name;
+/// a click on a notification calls the click sink, a refused notice the other. `None`:
+/// this run shows the corner card only.
+pub type NotifierFactory =
+    Box<dyn FnOnce(&Path, &str, ClickSink, RefusedSink) -> Option<Box<dyn Notifier>>>;
+
+/// No notifier: the corner card only (tests, copies with a data folder of their own).
+pub fn no_notifier() -> NotifierFactory {
+    Box::new(|_, _, _, _| None)
+}
+
+/// Windows' notifications, shown by a worker thread of their own.
+pub fn windows_notifier() -> NotifierFactory {
+    Box::new(|data_dir, session, on_click, on_refused| {
+        WindowsNotifier::start(data_dir, session, on_click, on_refused)
+            .map(|n| Box::new(n) as Box<dyn Notifier>)
+    })
+}
+
+enum Job {
+    Show(Notice),
+    Withdraw(u64),
+    /// Logs how many of snip's notifications the notification centre holds (tests).
+    #[cfg(test)]
+    CountInCentre(Sender<Option<u32>>),
+}
+
+/// The worker that shows Windows' notifications: it registers the activator for clicks,
+/// clears notifications an earlier run left (their captures are gone), and on exit clears
+/// this run's and deletes their pictures.
+struct WindowsNotifier {
+    jobs: Option<Sender<Job>>,
+    ended: Receiver<()>,
+    available: Arc<AtomicBool>,
+}
+
+impl WindowsNotifier {
+    fn start(
+        data_dir: &Path,
+        session: &str,
+        on_click: ClickSink,
+        on_refused: RefusedSink,
+    ) -> Option<WindowsNotifier> {
+        let (jobs, inbox) = mpsc::channel();
+        let (end_tx, ended) = mpsc::channel();
+        let available = Arc::new(AtomicBool::new(true));
+        let worker = Worker {
+            data_dir: data_dir.to_path_buf(),
+            session: session.to_owned(),
+            available: Arc::clone(&available),
+            on_refused,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("snip-notify".into())
+            .spawn(move || {
+                worker.run(on_click, &inbox);
+                let _ = end_tx.send(());
+            });
+        match spawned {
+            Ok(_) => Some(WindowsNotifier {
+                jobs: Some(jobs),
+                ended,
+                available,
+            }),
+            Err(e) => {
+                warn!("notification: cannot start its thread ({e}); the corner card shows");
+                None
+            }
+        }
+    }
+
+    fn send(&mut self, job: Job) {
+        let sent = self.jobs.as_ref().is_some_and(|j| j.send(job).is_ok());
+        if !sent {
+            self.available.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Notifier for WindowsNotifier {
+    fn available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
+    }
+
+    fn show(&mut self, notice: Notice) {
+        self.send(Job::Show(notice));
+    }
+
+    fn withdraw(&mut self, capture: u64) {
+        self.send(Job::Withdraw(capture));
+    }
+}
+
+impl Drop for WindowsNotifier {
+    fn drop(&mut self) {
+        // The worker clears this run's notifications once its inbox closes; a Windows call
+        // that hangs does not hold Core's exit past the wait.
+        self.jobs = None;
+        let _ = self.ended.recv_timeout(EXIT_WAIT);
+    }
+}
+
+struct Worker {
+    data_dir: PathBuf,
+    session: String,
+    available: Arc<AtomicBool>,
+    on_refused: RefusedSink,
+}
+
+impl Worker {
+    fn run(&self, on_click: ClickSink, inbox: &Receiver<Job>) {
+        let started = Instant::now();
+        let folder = self.data_dir.join(FOLDER);
+        remove_pictures(&folder);
+        let mut toasts = match Toasts::start() {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("notification: unavailable ({e}); the corner card shows instead");
+                self.available.store(false, Ordering::Release);
+                return;
+            }
+        };
+        if let Err(e) = toasts.register_activator(on_click) {
+            warn!("notification: a click cannot reach Core ({e})");
+        }
+        // An earlier run's notifications would open nothing: their captures are gone.
+        if let Err(e) = toasts.clear() {
+            warn!("notification: cannot clear an earlier run's ({e})");
+        }
+        info!(ms = ms_since(started), "notification: ready");
+        while let Ok(job) = inbox.recv() {
+            match job {
+                Job::Show(notice) => self.show(&toasts, notice),
+                #[cfg(test)]
+                Job::CountInCentre(reply) => {
+                    let _ = reply.send(toasts.in_centre().ok());
+                }
+                Job::Withdraw(capture) => {
+                    if let Err(e) = toasts.remove(&capture.to_string()) {
+                        warn!(capture, "notification: cannot remove ({e})");
+                    }
+                    let _ =
+                        std::fs::remove_file(picture_path(&self.data_dir, &self.session, capture));
+                }
+            }
+        }
+        if let Err(e) = toasts.clear() {
+            warn!("notification: cannot clear at exit ({e})");
+        }
+        drop(toasts);
+        remove_pictures(&folder);
+    }
+
+    fn show(&self, toasts: &Toasts, n: Notice) {
+        let capture = n.capture;
+        let started = Instant::now();
+        let png = match &n.clip {
+            None => snip_output::encode_png(&hero_picture(&n.picture)),
+            // The helper's thumbnail, framed as a capture's picture is.
+            Some(ClipNotice::Saved {
+                thumbnail: Some(t), ..
+            }) => std::fs::read(t)
+                .ok()
+                .and_then(|b| snip_output::encode::decode_png(&b))
+                .map(|b| snip_output::encode_png(&hero_picture(&b)))
+                .unwrap_or_default(),
+            Some(_) => Vec::new(),
+        };
+        let path = picture_path(&self.data_dir, &self.session, n.capture);
+        let written = !png.is_empty()
+            && path
+                .parent()
+                .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+            && match std::fs::write(&path, &png) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("notification: cannot write the picture ({e}); shown without it");
+                    false
+                }
+            };
+        let xml = notice_xml(&n, &self.session, written.then_some(path.as_path()));
+        let built_ms = ms_since(started);
+        // Wait (from the hand-over) until Windows would show a banner, at most QUIET_WAIT.
+        let state_first = user_notification_state();
+        let mut state = state_first;
+        while state.is_some_and(|s| s != ACCEPTS_NOTIFICATIONS) && started.elapsed() < QUIET_WAIT {
+            std::thread::sleep(QUIET_POLL);
+            state = user_notification_state();
+        }
+        let waited_ms = ms_since(started) - built_ms;
+        let shown = Instant::now();
+        match toasts.show(&xml, &n.capture.to_string()) {
+            Ok(()) => info!(
+                capture = n.capture,
+                built_ms,
+                state_first,
+                state,
+                waited_ms,
+                show_ms = ms_since(shown),
+                // From the picture on the clipboard to Windows having taken the notification.
+                after_clipboard_ms = n.copied_at.map(ms_since),
+                bytes = png.len(),
+                "notification: shown"
+            ),
+            Err(e) => {
+                warn!(
+                    capture,
+                    "notification: Windows refused it ({e}); the corner card shows from now on"
+                );
+                self.available.store(false, Ordering::Release);
+                (self.on_refused)(n);
+            }
+        }
+    }
+}
+
+/// The notification's picture: `capture` fitted into [`HERO`] inside its margins, never
+/// enlarged, centred across and in the space between the top and bottom margins, its corners
+/// rounded, over a soft shadow, on transparency. Premultiplied BGRA, as [`Bitmap`]. Pure.
+pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
+    let fit = Size {
+        w: HERO.w - 2 * HERO_SIDE,
+        h: HERO.h - HERO_TOP - HERO_BOTTOM,
+    };
+    let pic = thumbnail(capture, fit);
+    let (pw, ph) = (pic.size.w, pic.size.h);
+    let (x0, y0) = ((HERO.w - pw) / 2, HERO_TOP + (fit.h - ph) / 2);
+    let (w, h) = (HERO.w as usize, HERO.h as usize);
+    // The shadow's coverage: the capture's rounded shape, dropped and blurred.
+    let mut shadow = vec![0f32; w * h];
+    for y in 0..ph {
+        for x in 0..pw {
+            let (sx, sy) = ((x0 + x) as usize, (y0 + y + SHADOW_DROP) as usize);
+            if sy < h {
+                shadow[sy * w + sx] = corner_coverage(x, y, pw, ph);
+            }
+        }
+    }
+    for _ in 0..3 {
+        box_blur(&mut shadow, w, h, SHADOW_BLUR);
+    }
+    let mut out = Bitmap::new(HERO);
+    for (i, a) in shadow.iter().enumerate() {
+        out.bgra[i * 4 + 3] = (a * SHADOW_ALPHA).round().clamp(0.0, 255.0) as u8;
+    }
+    // The capture over it, premultiplied "over", its corners rounded.
+    for y in 0..ph {
+        for x in 0..pw {
+            let c = corner_coverage(x, y, pw, ph);
+            if c <= 0.0 {
+                continue;
+            }
+            let s = ((y * pw + x) * 4) as usize;
+            let d = (((y0 + y) as usize) * w + (x0 + x) as usize) * 4;
+            let src_a = f32::from(pic.bgra[s + 3]) / 255.0 * c;
+            for k in 0..4 {
+                let src = f32::from(pic.bgra[s + k]) * c;
+                let dst = f32::from(out.bgra[d + k]);
+                out.bgra[d + k] = (src + dst * (1.0 - src_a)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// How much of pixel (`x`, `y`) lies inside a `w` x `h` rectangle with [`HERO_RADIUS`]
+/// corners, 0 to 1 (a half-pixel soft edge on the curves).
+fn corner_coverage(x: u32, y: u32, w: u32, h: u32) -> f32 {
+    let r = HERO_RADIUS.min(w as f32 / 2.0).min(h as f32 / 2.0);
+    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    let cx = px.clamp(r, w as f32 - r);
+    let cy = py.clamp(r, h as f32 - r);
+    let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+    (r - dist + 0.5).clamp(0.0, 1.0)
+}
+
+/// One box blur pass of radius `r` over `a` (`w` x `h`), across then down.
+fn box_blur(a: &mut [f32], w: usize, h: usize, r: usize) {
+    let mut tmp = vec![0f32; a.len()];
+    let n = (2 * r + 1) as f32;
+    for y in 0..h {
+        let row = &a[y * w..(y + 1) * w];
+        for x in 0..w {
+            let (lo, hi) = (x.saturating_sub(r), (x + r).min(w - 1));
+            tmp[y * w + x] = row[lo..=hi].iter().sum::<f32>() / n;
+        }
+    }
+    for x in 0..w {
+        for y in 0..h {
+            let (lo, hi) = (y.saturating_sub(r), (y + r).min(h - 1));
+            a[y * w + x] = (lo..=hi).map(|yy| tmp[yy * w + x]).sum::<f32>() / n;
+        }
+    }
+}
+
+/// Deletes the pictures in snip's own notification folder (the folder stays).
+fn remove_pictures(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("png"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use snip_win::SaveFailure;
+
+    fn notice(note: PreviewNote, auto_save: bool) -> Notice {
+        Notice {
+            capture: 7,
+            note,
+            auto_save,
+            picture: Arc::new(Bitmap::new(Size { w: 4, h: 4 })),
+            copied_at: None,
+            clip: None,
+        }
+    }
+
+    #[test]
+    fn a_recording_s_notice_has_its_title_line_and_three_actions() {
+        let mut n = notice(PreviewNote::None, true);
+        n.clip = Some(ClipNotice::Saved {
+            path: PathBuf::from(r"D:\v\Screen Recording 1.mp4"),
+            thumbnail: None,
+            warning: None,
+        });
+        let picture = Path::new(r"D:\data\notifications\s-7.png");
+        let xml = notice_xml(&n, "s", Some(picture));
+        assert!(xml.contains("<text>Screen recording saved</text>"), "{xml}");
+        assert!(xml.contains(
+            "<text>Screen recordings are automatically saved to your Screen Recordings \
+             folder</text>"
+        ));
+        assert!(xml.contains("launch=\"clip:s:7\""));
+        assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
+        assert!(xml.contains("content=\"Open screen recordings folder\" arguments=\"folder:s:7\""));
+        assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+        // The thumbnail, from the picture file made of it.
+        assert!(xml.contains(
+            "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
+             alt=\"Screen recording\"/>"
+        ));
+        // The path itself never goes into the notification.
+        assert!(!xml.contains("Screen Recording 1"));
+        assert!(!xml.contains("Mark-up and share"));
+
+        // Auto-save off: the clip was copied, and nothing claims it was saved.
+        n.auto_save = false;
+        let xml = notice_xml(&n, "s", Some(picture));
+        assert!(
+            xml.contains("<text>Screen recording copied to clipboard</text>"),
+            "{xml}"
+        );
+        assert!(xml.contains(
+            "<text>Automatic save is turned off. This copy is deleted after a day.</text>"
+        ));
+        assert!(!xml.contains("saved"), "{xml}");
+        assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+    }
+
+    /// `s` as the notification's XML writes it.
+    fn escaped(s: &str) -> String {
+        s.replace('&', "&amp;").replace('\'', "&apos;")
+    }
+
+    /// A clip saved after a problem (a stop, or no sound): the notification says the
+    /// warning, word for word what the card says, and keeps the picture and the three
+    /// actions.
+    #[test]
+    fn a_recording_s_notice_with_a_warning_says_what_the_card_says() {
+        use crate::record_flow::{
+            ENCODER_FAILED, STOPPED_TITLE, WITHOUT_SOUND, WITHOUT_SOUND_TITLE,
+        };
+        let warnings = [
+            ClipWarning::new(WITHOUT_SOUND_TITLE, WITHOUT_SOUND),
+            ClipWarning::new(STOPPED_TITLE, ENCODER_FAILED),
+        ];
+        for warning in warnings {
+            let mut n = notice(PreviewNote::None, true);
+            n.clip = Some(ClipNotice::Saved {
+                path: PathBuf::from(r"D:\v\Screen Recording 1.mp4"),
+                thumbnail: None,
+                warning: Some(warning),
+            });
+            let xml = notice_xml(&n, "s", Some(Path::new(r"D:\data\notifications\s-7.png")));
+            let card = PreviewNote::ClipSaved {
+                warning: Some(warning),
+            };
+            let (title, line) = snip_render::preview_lines(&card, true);
+            assert_eq!((title, line), (warning.title, warning.line));
+            let text = format!(
+                "<text>{}</text><text>{}</text>",
+                escaped(title),
+                escaped(line)
+            );
+            assert!(xml.contains(&text), "{xml}");
+            assert!(!xml.contains("Screen recording saved"));
+            assert!(xml.contains("<image placement=\"hero\""));
+            assert!(xml.contains("launch=\"clip:s:7\""));
+            assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
+            assert!(
+                xml.contains("content=\"Open screen recordings folder\" arguments=\"folder:s:7\"")
+            );
+            assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+        }
+    }
+
+    /// A recording that left no clip: its title and line, no picture, no action, and a
+    /// click on it hands nothing to act on.
+    #[test]
+    fn a_recording_s_error_has_its_title_and_line_and_no_actions() {
+        use crate::record_flow::{DISK_FULL, STOPPED_TITLE};
+        let mut n = notice(PreviewNote::None, true);
+        n.clip = Some(ClipNotice::Message {
+            title: STOPPED_TITLE,
+            line: DISK_FULL,
+        });
+        let xml = notice_xml(&n, "s", None);
+        assert!(
+            xml.contains(
+                "<text>Recording stopped</text><text>Free up some disk space, then try \
+                 again.</text>"
+            ),
+            "{xml}"
+        );
+        assert!(xml.contains("launch=\"\""));
+        assert!(!xml.contains("<actions>"));
+        assert!(!xml.contains("<image"));
+    }
+
+    #[test]
+    fn launch_arguments_round_trip_and_others_are_refused() {
+        assert_eq!(launch_args("1a2b-3c", 42, Click::Open), "open:1a2b-3c:42");
+        assert_eq!(launch_args("s", 9, Click::CopyFile), "copyfile:s:9");
+        for click in [
+            Click::Open,
+            Click::SaveElsewhere,
+            Click::Clip,
+            Click::Folder,
+            Click::CopyFile,
+        ] {
+            let a = launch_args("1a2b-3c", 42, click);
+            assert_eq!(parse_launch(&a), Some(("1a2b-3c", 42, click)), "{a}");
+        }
+        for bad in [
+            "",
+            "open",
+            "open::3",
+            "open:x:",
+            "open:x:-1",
+            "edit:x:3",
+            "open:x:3:4",
+            "clips:s:9",
+            "Folder:s:9",
+            "copy:s:9",
+            "play:s:9",
+        ] {
+            assert_eq!(parse_launch(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_capture_that_went_well_says_snipping_tools_lines() {
+        let path = Path::new(r"D:\data\notifications\s-7.png");
+        let xml = notice_xml(&notice(PreviewNote::None, true), "s", Some(path));
+        assert!(xml.contains("<text>Screenshot copied to clipboard</text>"));
+        assert!(xml.contains("<text>Automatically saved to screenshots folder.</text>"));
+        assert!(xml.contains(
+            "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
+             alt=\"Snipped screen area\"/>"
+        ));
+        assert!(xml.contains("launch=\"open:s:7\""));
+        assert!(xml.contains("content=\"Mark-up and share\" arguments=\"open:s:7\""));
+        assert!(!xml.contains("Save elsewhere"));
+        let off = notice_xml(&notice(PreviewNote::None, false), "s", None);
+        assert!(off.contains("<text>Automatic save is turned off.</text>"));
+        assert!(!off.contains("<image"));
+    }
+
+    #[test]
+    fn errors_say_what_the_card_says() {
+        let failed = PreviewNote::SaveFailed {
+            reason: "disk full".to_owned(),
+            kind: SaveFailure::DiskFull,
+        };
+        let xml = notice_xml(&notice(failed, true), "s", None);
+        // A full disk.
+        assert!(xml.contains("<text>Couldn\u{2019}t automatically save screenshot</text>"));
+        assert!(xml.contains("<text>Free up some disk space, then try again.</text>"));
+        let save = xml.find("content=\"Save elsewhere\" arguments=\"save:s:7\"");
+        let open = xml.find("content=\"Mark-up and share\"");
+        assert!(save.is_some() && save < open, "{xml}");
+        assert!(!xml.contains("disk full"));
+        let copy = notice_xml(&notice(PreviewNote::CopyFailed, false), "s", None);
+        assert!(copy.contains("<text>Couldn\u{2019}t copy that image.</text>"));
+        let black = notice_xml(&notice(PreviewNote::MaybeProtected, false), "s", None);
+        assert!(black.contains("<text>This area may be protected and came out black.</text>"));
+    }
+
+    /// Once a newer capture is kept, an older one no longer holds its
+    /// whole picture (only a PNG of it, or the PNG file it was saved to), and a click on its
+    /// notification still gets that very picture.
+    #[test]
+    fn an_older_capture_lets_its_picture_go_and_still_opens_with_it() {
+        let picture = |seed: u8| {
+            let size = Size { w: 37, h: 23 };
+            let mut b = Bitmap::new(size);
+            for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let v = (i as u8).wrapping_mul(seed);
+                *px = [v, v.wrapping_add(seed), 255 - v, 0xff];
+            }
+            Arc::new(b)
+        };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("saved.png");
+        let (unsaved, saved) = (picture(3), picture(7));
+        std::fs::write(&file, snip_output::encode_png(&saved)).unwrap();
+
+        let mut kept = KeptCaptures::default();
+        kept.keep(Kept::new(1, Arc::clone(&unsaved), None, true));
+        kept.keep(Kept::new(2, Arc::clone(&saved), Some(file.clone()), true));
+        assert!(kept.get(2).unwrap().holds_whole(), "the newest");
+        assert!(!kept.get(1).unwrap().holds_whole());
+        kept.keep(Kept::new(3, picture(9), None, true));
+        assert!(!kept.get(2).unwrap().holds_whole());
+
+        let opened = kept.get_mut(1).unwrap().picture().unwrap();
+        assert!(*opened == *unsaved);
+        // The PNG is made: nothing but this test holds the whole picture any more.
+        assert_eq!(Arc::strong_count(&unsaved), 1);
+        let opened = kept.get_mut(2).unwrap().picture().unwrap();
+        assert!(*opened == *saved);
+        assert_eq!(Arc::strong_count(&saved), 1);
+        // A second click opens it again.
+        assert!(*kept.get_mut(1).unwrap().picture().unwrap() == *unsaved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_last_captures_are_kept_and_the_one_that_goes_is_named() {
+        let mut kept = KeptCaptures::default();
+        let k = |id| Kept::new(id, Arc::new(Bitmap::new(Size { w: 1, h: 1 })), None, true);
+        for id in 1..=KEPT as u64 {
+            assert_eq!(kept.keep(k(id)), None);
+        }
+        // The same capture again (a failed save's second notification) takes no room.
+        kept.get_mut(2).unwrap().saved = Some(PathBuf::from("a.png"));
+        assert_eq!(kept.keep(k(2)), None);
+        assert_eq!(kept.get(2).unwrap().saved, Some(PathBuf::from("a.png")));
+        assert_eq!(kept.keep(k(10)), Some(1));
+        assert!(kept.get(1).is_none() && kept.get(10).is_some());
+    }
+
+    #[test]
+    fn the_picture_is_2_to_1_with_the_capture_framed_inside() {
+        let mut white = Bitmap::new(Size { w: 1600, h: 1000 });
+        white.bgra.fill(255);
+        let hero = hero_picture(&white);
+        assert_eq!(hero.size, HERO);
+        let px = |x: u32, y: u32| hero.pixel(x, y).unwrap();
+        let white_at = |x: u32, y: u32| px(x, y)[0] == 255;
+        // The capture's edges, found on the middle row and column.
+        let left = (0..HERO.w).find(|&x| white_at(x, HERO.h / 2)).unwrap();
+        let top = (0..HERO.h).find(|&y| white_at(HERO.w / 2, y)).unwrap();
+        let bottom = (0..HERO.h)
+            .rev()
+            .find(|&y| white_at(HERO.w / 2, y))
+            .unwrap();
+        assert_eq!(
+            (top, bottom + 1),
+            (HERO_TOP, HERO.h - HERO_BOTTOM),
+            "fills the height"
+        );
+        let centred = (HERO.w - 1600 * (bottom + 1 - top) / 1000) / 2;
+        assert!(left.abs_diff(centred) <= 1, "centred: {left} vs {centred}");
+        assert_eq!(px(0, 0), [0, 0, 0, 0], "transparent margin");
+        assert_eq!(
+            px(left, top)[0],
+            0,
+            "the corner is rounded off (only shadow there)"
+        );
+        let below = px(HERO.w / 2, bottom + 4);
+        assert!(
+            below[3] > 0 && below[0] == 0,
+            "a dark, soft shadow under it: {below:?}"
+        );
+    }
+
+    #[test]
+    fn pictures_have_a_name_per_capture_in_their_own_folder() {
+        assert_eq!(
+            picture_path(Path::new(r"D:\d"), "s", 3),
+            Path::new(r"D:\d\notifications\s-3.png")
+        );
+    }
+
+    /// The notification on the real screen: Windows takes it, it shows
+    /// within a second, and a click on it reaches the activator with its arguments. Needs
+    /// the installed snip's Start menu shortcut (app ID and activator CLSID) and no other
+    /// snip running (its activator would take the click). Not over the test pattern:
+    /// Windows holds notifications back while a full-screen window is in front.
+    /// `SNIP_NOTIFY_SHOTS=<folder>` keeps pictures of Windows' notification window only (its
+    /// own rectangle), for a person to look at.
+    #[test]
+    #[ignore = "shows a Windows notification on screen and clicks it"]
+    fn notification_on_screen_shows_and_a_click_reaches_core() {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        // SAFETY: plain call, before any window of this process exists.
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let shots = std::env::var_os("SNIP_NOTIFY_SHOTS").map(PathBuf::from);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-notify-screen-{}", std::process::id()));
+        let (tx, clicks) = mpsc::channel::<String>();
+        let tx = std::sync::Mutex::new(tx);
+        let sink: ClickSink = Arc::new(move |args| {
+            if let Ok(t) = tx.lock() {
+                let _ = t.send(args);
+            }
+        });
+        let mut notifier = WindowsNotifier::start(&dir, "screen", sink, Box::new(|_| {})).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(notifier.available(), "Windows refused the notifier");
+
+        let rect_of = |h: HWND| {
+            let mut r = RECT::default();
+            // SAFETY: `r` is a valid out pointer.
+            unsafe { GetWindowRect(h, &mut r) }.map(|()| r).ok()
+        };
+        // The notification is the visible top-level window that was not there before it
+        // (its title is in the user's language, so it is not looked up by name).
+        let wait_for = |what: &str, before: &[(isize, String, String)]| {
+            let start = Instant::now();
+            loop {
+                let fresh: Vec<_> = visible_windows()
+                    .into_iter()
+                    .filter(|w| !before.iter().any(|b| b.0 == w.0))
+                    .collect();
+                if let Some(w) = fresh
+                    .iter()
+                    .find(|w| w.1.contains("CoreWindow"))
+                    .or(fresh.first())
+                {
+                    eprintln!("notification: window class {:?} title {:?}", w.1, w.2);
+                    // Only Windows' own notification window is ever saved as a picture.
+                    return (
+                        HWND(w.0 as *mut _),
+                        ms_since(start),
+                        w.1.contains("CoreWindow"),
+                    );
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "{what}: no new window appeared"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        // A capture that went well, auto-save off.
+        let before = visible_windows();
+        let handed = Instant::now();
+        notifier.show(Notice {
+            capture: 1,
+            note: PreviewNote::None,
+            auto_save: false,
+            picture: Arc::new(stripes(Size { w: 1600, h: 900 })),
+            copied_at: Some(Instant::now()),
+            clip: None,
+        });
+        // Answered right after the Show (one worker, in order): a few ms.
+        let (reply, count) = mpsc::channel();
+        notifier.send(Job::CountInCentre(reply));
+        eprintln!(
+            "notification: the app's in the notification centre after the first: {:?}",
+            count.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        );
+        let (h, _, shell) = wait_for("first", &before);
+        let ms = ms_since(handed);
+        eprintln!("notification: on screen {ms:.1} ms after the hand-over");
+        std::thread::sleep(Duration::from_millis(800));
+        let r = rect_of(h).unwrap();
+        eprintln!(
+            "notification: window {}x{} at {},{}",
+            r.right - r.left,
+            r.bottom - r.top,
+            r.left,
+            r.top
+        );
+        if let (Some(folder), true) = (&shots, shell) {
+            save_rect(&folder.join("notification-ok.png"), r);
+        }
+
+        // A click on its body (above the button) opens that capture.
+        click((r.left + r.right) / 2, r.top + (r.bottom - r.top) * 2 / 5);
+        let args = clicks
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the click never reached the activator");
+        assert_eq!(args, "open:screen:1");
+
+        // A failed save: its own text and "Save elsewhere"; no warning sign.
+        std::thread::sleep(Duration::from_millis(800));
+        let before = visible_windows();
+        notifier.show(Notice {
+            capture: 2,
+            note: PreviewNote::SaveFailed {
+                reason: "test".to_owned(),
+                kind: SaveFailure::Other,
+            },
+            auto_save: true,
+            picture: Arc::new(stripes(Size { w: 600, h: 900 })),
+            copied_at: None,
+            clip: None,
+        });
+        let (h, ms, shell) = wait_for("second", &before);
+        eprintln!("notification: second on screen {ms:.1} ms after the hand-over");
+        std::thread::sleep(Duration::from_millis(800));
+        if let (Some(folder), Some(r), true) = (&shots, rect_of(h), shell) {
+            save_rect(&folder.join("notification-save-failed.png"), r);
+        }
+        notifier.withdraw(2);
+        drop(notifier);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The top-level windows on the screen (visible and not cloaked): handle, class, title.
+    fn visible_windows() -> Vec<(isize, String, String)> {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+        };
+        use windows::core::BOOL;
+        unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+            // SAFETY: `out` is the Vec passed below, alive for the whole EnumWindows call.
+            let list = unsafe { &mut *(out.0 as *mut Vec<(isize, String, String)>) };
+            // SAFETY: plain calls into buffers of the given length.
+            unsafe {
+                let mut cloaked = 0u32;
+                let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                    h,
+                    windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast(),
+                    4,
+                );
+                // A cloaked window is not on the screen; Windows' notification window is
+                // kept that way between notifications.
+                if IsWindowVisible(h).as_bool() && cloaked == 0 {
+                    let mut class = [0u16; 256];
+                    let mut title = [0u16; 256];
+                    let c = GetClassNameW(h, &mut class).max(0) as usize;
+                    let t = GetWindowTextW(h, &mut title).max(0) as usize;
+                    list.push((
+                        h.0 as isize,
+                        String::from_utf16_lossy(&class[..c]),
+                        String::from_utf16_lossy(&title[..t]),
+                    ));
+                }
+            }
+            BOOL(1)
+        }
+        let mut list: Vec<(isize, String, String)> = Vec::new();
+        // SAFETY: the callback only touches `list` during the call.
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut list as *mut _ as isize)) };
+        list
+    }
+
+    /// Diagonal stripes, opaque, as a stand-in capture.
+    fn stripes(size: Size) -> Bitmap {
+        let mut b = Bitmap::new(size);
+        for y in 0..size.h {
+            for x in 0..size.w {
+                let i = ((y * size.w + x) * 4) as usize;
+                let on = ((x + y) / 40) % 2 == 0;
+                let px = if on {
+                    [0xef, 0x8d, 0x5b, 0xff]
+                } else {
+                    [0xf2, 0xa3, 0x7a, 0xff]
+                };
+                b.bgra[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        b
+    }
+
+    fn click(x: i32, y: i32) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+            SendInput,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        let button = |flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: plain calls; the inputs live through the call.
+        unsafe {
+            SetCursorPos(x, y).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            SendInput(
+                &[button(MOUSEEVENTF_LEFTDOWN), button(MOUSEEVENTF_LEFTUP)],
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+
+    /// Saves what the screen shows inside `r` (the notification's own rectangle) as PNG.
+    fn save_rect(path: &Path, r: windows::Win32::Foundation::RECT) {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+            CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY,
+            SelectObject,
+        };
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: GDI calls on handles made here and freed here; `bits` points at w*h*4
+        // bytes while the section lives.
+        let picture = unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let dib =
+                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, dib.into());
+            BitBlt(
+                dc,
+                0,
+                0,
+                w,
+                h,
+                Some(screen),
+                r.left,
+                r.top,
+                SRCCOPY | CAPTUREBLT,
+            )
+            .unwrap();
+            let len = (w * h * 4) as usize;
+            let mut bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 0xff;
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            Bitmap {
+                size: Size {
+                    w: w as u32,
+                    h: h as u32,
+                },
+                bgra,
+            }
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(path, snip_output::encode_png(&picture)).unwrap();
+    }
+}

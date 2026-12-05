@@ -1,0 +1,164 @@
+//! Desktop Duplication sessions made ahead of a capture ([`WarmDuplication`]).
+//!
+//! Making a session (`IDXGIOutput5::DuplicateOutput1`) is part of what a freeze waits for. Made
+//! while the screenshot key's modifiers are held, before its last key, the freeze only
+//! acquires a frame. No frame is acquired ahead: while the session holds none, Windows keeps
+//! the session's desktop image up to date ("the number of frames that the operating system
+//! accumulated in the desktop image surface since the calling application processed the last
+//! desktop image", `DXGI_OUTDUPL_FRAME_INFO::AccumulatedFrames`), so the first
+//! `AcquireNextFrame` returns the desktop as it is then.
+//!
+//! While a session exists, Windows keeps that desktop image for it, a picture the size of the
+//! monitor in graphics memory, and copies each change of the screen into it. It also counts
+//! against Windows' limit of four duplicating processes per session
+//! (`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`), and a process may have only one session per
+//! monitor (`E_INVALIDARG`, "already duplicating this desktop output"): a session made ahead
+//! must be dropped before a new one is made for its monitor. So they live briefly; the
+//! caller drops them when the keys are let go, on display and session changes, and after a
+//! short time.
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use snip_geometry::{Layout, Rect};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dxgi::{IDXGIOutput5, IDXGIOutputDuplication};
+use windows::core::Interface;
+
+use crate::freeze::{DUPLICATION_FORMATS, adapter_outputs, screen_of};
+
+/// Values kept per monitor, each found once by the monitor's handle and bounds.
+#[derive(Debug)]
+pub(crate) struct WarmSet<S> {
+    entries: Vec<(isize, Rect, S)>,
+}
+
+impl<S> Default for WarmSet<S> {
+    fn default() -> Self {
+        WarmSet {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<S> WarmSet<S> {
+    pub(crate) fn push(&mut self, monitor: isize, bounds: Rect, value: S) {
+        self.entries.push((monitor, bounds, value));
+    }
+
+    /// Takes the value for the monitor with handle `monitor` and exactly these `bounds`: a
+    /// monitor whose place or size changed since is not the same picture.
+    pub(crate) fn take(&mut self, monitor: isize, bounds: Rect) -> Option<S> {
+        let i = self
+            .entries
+            .iter()
+            .position(|(m, b, _)| *m == monitor && *b == bounds)?;
+        Some(self.entries.swap_remove(i).2)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Desktop Duplication sessions made ahead for the monitors of a layout, for the next
+/// [`crate::freeze_quick`]. Dropping it ends them.
+pub struct WarmDuplication {
+    pub(crate) device: ID3D11Device,
+    pub(crate) sessions: WarmSet<IDXGIOutputDuplication>,
+    took: Duration,
+}
+
+impl WarmDuplication {
+    /// Makes a session for every monitor of `layout` driven by `device`'s adapter, acquiring
+    /// no frame. Monitors whose session cannot be made are left out; the freeze makes theirs
+    /// as before. Call it on the thread that freezes with `device`.
+    pub fn make(device: &ID3D11Device, layout: &Layout) -> WarmDuplication {
+        let started = Instant::now();
+        let outputs = adapter_outputs(device);
+        let mut sessions = WarmSet::default();
+        for m in layout.monitors() {
+            let Ok(screen) = screen_of(m.bounds) else {
+                continue;
+            };
+            let Some(output) = outputs
+                .iter()
+                .find(|(handle, _)| *handle == screen.handle)
+                .and_then(|(_, o)| o.cast::<IDXGIOutput5>().ok())
+            else {
+                continue;
+            };
+            // SAFETY: the device is valid and on the output's adapter; the format list
+            // outlives the call. The session ends when it is dropped.
+            if let Ok(session) = unsafe { output.DuplicateOutput1(device, 0, &DUPLICATION_FORMATS) }
+            {
+                sessions.push(screen.handle.0 as isize, m.bounds, session);
+            }
+        }
+        WarmDuplication {
+            device: device.clone(),
+            sessions,
+            took: started.elapsed(),
+        }
+    }
+
+    /// How many monitors have a session.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// True when no monitor has a session.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.len() == 0
+    }
+
+    /// How long making the sessions took.
+    pub fn took(&self) -> Duration {
+        self.took
+    }
+}
+
+impl fmt::Debug for WarmDuplication {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WarmDuplication")
+            .field("sessions", &self.sessions.len())
+            .field("took", &self.took)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, right: i32) -> Rect {
+        Rect {
+            left,
+            top: 0,
+            right,
+            bottom: 1080,
+        }
+    }
+
+    #[test]
+    fn a_session_is_used_once_for_its_own_monitor() {
+        let mut set = WarmSet::default();
+        set.push(1, rect(0, 1920), "left");
+        set.push(2, rect(1920, 3840), "right");
+        assert_eq!(set.take(2, rect(1920, 3840)), Some("right"));
+        assert_eq!(set.take(2, rect(1920, 3840)), None);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.take(1, rect(0, 1920)), Some("left"));
+        assert_eq!(set.len(), 0);
+    }
+
+    #[test]
+    fn a_monitor_that_moved_or_changed_size_gets_no_session() {
+        let mut set = WarmSet::default();
+        set.push(1, rect(0, 1920), ());
+        // Same handle, other bounds: the layout changed after the session was made.
+        assert_eq!(set.take(1, rect(0, 2560)), None);
+        assert_eq!(set.take(7, rect(0, 1920)), None);
+        assert_eq!(set.len(), 1);
+    }
+}

@@ -1,0 +1,339 @@
+//! Writing a picture to a file, and the Save as dialog.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use snip_geometry::Bitmap;
+use snip_settings::ImageFormat;
+use snip_win::SaveFailure;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoTaskMemFree,
+};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+};
+use windows::core::PCWSTR;
+
+use crate::com::Com;
+use crate::encode::{encode_jpg, encode_png};
+
+// TODO: observe. Snipping Tool's JPEG quality is not known;
+// 90 until a JPEG it saved is read.
+/// JPEG quality of saved files.
+const JPG_QUALITY: u8 = 90;
+
+/// What became of a save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The file was written here.
+    Saved(PathBuf),
+    /// Nothing was written. The preview offers "Save elsewhere" and says `kind` in
+    /// Snipping Tool's words; `reason` is for the log.
+    NeedsOtherFolder {
+        /// What went wrong, in words.
+        reason: String,
+        /// Why, as the card tells it.
+        kind: SaveFailure,
+    },
+}
+
+/// Saves `b` as `folder\name` in `format`, creating `folder` if it is missing.
+///
+/// `name` is the whole file name with its extension. An existing file of that name is
+/// replaced, as Save as does after its own question; for automatic saving pick the name with
+/// [`unique_path`](crate::unique_path) first. The file is written under a temporary name in
+/// the same folder and renamed once complete, so a half-written picture never carries the
+/// real name. Every failure (folder not creatable or not writable, disk full, encoding)
+/// gives [`SaveOutcome::NeedsOtherFolder`] with its kind ([`SaveFailure::of`] for a file
+/// error, `Other` for encoding), and no temporary file is left behind.
+pub fn auto_save(b: &Bitmap, folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
+    match save(b, folder, name, format) {
+        Ok(path) => SaveOutcome::Saved(path),
+        Err((kind, reason)) => SaveOutcome::NeedsOtherFolder { reason, kind },
+    }
+}
+
+fn save(
+    b: &Bitmap,
+    folder: &Path,
+    name: &str,
+    format: ImageFormat,
+) -> Result<PathBuf, (SaveFailure, String)> {
+    std::fs::create_dir_all(folder).map_err(|e| {
+        let reason = format!("cannot create the folder {}: {e}", folder.display());
+        (SaveFailure::of(&e), reason)
+    })?;
+    let bytes = match format {
+        ImageFormat::Png => encode_png(b),
+        ImageFormat::Jpg => encode_jpg(b, JPG_QUALITY),
+    };
+    if bytes.is_empty() {
+        return Err((
+            SaveFailure::Other,
+            format!("the picture could not be encoded as {format:?}"),
+        ));
+    }
+    let target = folder.join(name);
+    let temp = temporary_path(folder, name);
+    let written = write_new(&temp, &bytes).and_then(|()| std::fs::rename(&temp, &target));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        let reason = format!("cannot write {}: {e}", target.display());
+        return Err((SaveFailure::of(&e), reason));
+    }
+    Ok(target)
+}
+
+/// A name in `folder` that no other save of this process uses at the same time.
+fn temporary_path(folder: &Path, name: &str) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    folder.join(format!("~{name}.{}-{n}.facet-tmp", std::process::id()))
+}
+
+/// Writes `bytes` to a file that must not exist yet, and flushes it to the disk.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create_new(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Shows the Save as dialog over the window `owner` (0 for none) with `suggested` as the file
+/// name, offering PNG (first) and JPEG. Blocks until the user closes it.
+///
+/// Returns the chosen path and the format its extension names (the chosen file type if the
+/// extension names neither), or `None` if the user cancelled or the dialog could not open.
+/// Call it on a UI thread: COM is set up there as single-threaded if it is not yet.
+pub fn save_as_dialog(owner: isize, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
+    save_as_dialog_in(owner, suggested, None)
+}
+
+/// [`save_as_dialog`] opened in `folder` when there is one (the editor's open file's
+/// folder); otherwise where the dialog opened last.
+pub fn save_as_dialog_in(
+    owner: isize,
+    suggested: &str,
+    folder: Option<&Path>,
+) -> Option<(PathBuf, ImageFormat)> {
+    let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+    let folder_name = folder.map(|f| wide(&f.to_string_lossy()));
+    let png_name = wide("PNG file");
+    let png_spec = wide("*.png");
+    let jpg_name = wide("JPEG file");
+    let jpg_spec = wide("*.jpg;*.jpeg");
+    let png_ext = wide("png");
+    let file_name = wide(suggested);
+    let types = [
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR(png_name.as_ptr()),
+            pszSpec: PCWSTR(png_spec.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR(jpg_name.as_ptr()),
+            pszSpec: PCWSTR(jpg_spec.as_ptr()),
+        },
+    ];
+    let parent = (owner != 0).then_some(HWND(owner as *mut core::ffi::c_void));
+    // SAFETY: COM is initialised on this thread (`_com`). Every string is NUL-terminated and
+    // outlives the dialog; `owner` is a window handle given by the caller, and a stale one
+    // only makes `Show` fail.
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetFileTypes(&types).ok()?;
+        dialog.SetFileTypeIndex(1).ok()?;
+        dialog.SetDefaultExtension(PCWSTR(png_ext.as_ptr())).ok()?;
+        dialog.SetFileName(PCWSTR(file_name.as_ptr())).ok()?;
+        // A folder that is gone or cannot be parsed only loses the suggestion.
+        if let Some(name) = &folder_name
+            && let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(name.as_ptr()), None)
+        {
+            let _ = dialog.SetFolder(&item);
+        }
+        let options = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(options | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        // Cancelling gives an error too.
+        dialog.Show(parent).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast_const().cast()));
+        let path = PathBuf::from(path.ok()?);
+        let by_type = match dialog.GetFileTypeIndex() {
+            Ok(2) => ImageFormat::Jpg,
+            _ => ImageFormat::Png,
+        };
+        let format = format_of(&path).unwrap_or(by_type);
+        Some((path, format))
+    }
+}
+
+/// The Save as dialog for a video: one file type, "MP4 video" (`*.mp4`), opened in `folder`.
+/// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
+/// Call it on a UI thread, as [`save_as_dialog`].
+pub fn save_video_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
+    save_one_type(owner, suggested, folder, "MP4 video", "*.mp4", "mp4")
+}
+
+/// The Save as dialog for a GIF: one file type, "GIF" (`*.gif`), opened in `folder`.
+/// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
+pub fn save_gif_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
+    save_one_type(owner, suggested, folder, "GIF", "*.gif", "gif")
+}
+
+fn save_one_type(
+    owner: isize,
+    suggested: &str,
+    folder: &Path,
+    type_name: &str,
+    spec: &str,
+    extension: &str,
+) -> Option<PathBuf> {
+    let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+    let folder_name = wide(&folder.to_string_lossy());
+    let type_name = wide(type_name);
+    let spec = wide(spec);
+    let extension = wide(extension);
+    let file_name = wide(suggested);
+    let types = [COMDLG_FILTERSPEC {
+        pszName: PCWSTR(type_name.as_ptr()),
+        pszSpec: PCWSTR(spec.as_ptr()),
+    }];
+    let parent = (owner != 0).then_some(HWND(owner as *mut core::ffi::c_void));
+    // SAFETY: as in `save_as_dialog_in`: COM is initialised on this thread (`_com`), every
+    // string is NUL-terminated and outlives the dialog, and a stale `owner` only makes `Show`
+    // fail.
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetFileTypes(&types).ok()?;
+        dialog.SetFileTypeIndex(1).ok()?;
+        dialog
+            .SetDefaultExtension(PCWSTR(extension.as_ptr()))
+            .ok()?;
+        dialog.SetFileName(PCWSTR(file_name.as_ptr())).ok()?;
+        // A folder that is gone or cannot be parsed only loses the suggestion.
+        if let Ok(item) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(folder_name.as_ptr()), None)
+        {
+            let _ = dialog.SetFolder(&item);
+        }
+        let options = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(options | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        // Cancelling gives an error too.
+        dialog.Show(parent).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast_const().cast()));
+        Some(PathBuf::from(path.ok()?))
+    }
+}
+
+/// The format a file extension names.
+/// The picture format a file's extension names (`.png`, `.jpg`, `.jpeg`, any case).
+pub fn format_of(path: &Path) -> Option<ImageFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpg),
+        _ => None,
+    }
+}
+
+/// `s` as a NUL-terminated UTF-16 string.
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::decode_png;
+    use crate::encode::tests::pattern;
+    use snip_settings::ImageFormat;
+    use std::path::{Path, PathBuf};
+
+    /// An empty folder for one test under the workspace's `target\tmp` (never on C:).
+    fn fresh_dir(test: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/snip-output-save")
+            .join(test);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_folder_is_created() {
+        let folder = fresh_dir("missing").join("a").join("b");
+        let b = pattern(40, 30);
+        let outcome = auto_save(
+            &b,
+            &folder,
+            "Screenshot 2026-11-19 101500.png",
+            ImageFormat::Png,
+        );
+        let SaveOutcome::Saved(path) = outcome else {
+            panic!("not saved: {outcome:?}");
+        };
+        assert_eq!(path, folder.join("Screenshot 2026-11-19 101500.png"));
+        assert_eq!(decode_png(&std::fs::read(&path).unwrap()), Some(b));
+    }
+
+    #[test]
+    fn unwritable_folder_asks_for_another() {
+        let file = fresh_dir("unwritable").join("not a folder");
+        std::fs::write(&file, b"x").unwrap();
+        let outcome = auto_save(&pattern(8, 8), &file, "shot.png", ImageFormat::Png);
+        assert!(
+            matches!(outcome, SaveOutcome::NeedsOtherFolder { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn no_temporary_file_is_left() {
+        // Each format saves into a folder of its own, where nothing was ever deleted: on
+        // Windows a deleted file can stay listed for a moment while another program (a virus
+        // scanner, the indexer) still has it open.
+        for format in [ImageFormat::Png, ImageFormat::Jpg] {
+            let (dir, name) = match format {
+                ImageFormat::Png => ("temporary-png", "shot.png"),
+                ImageFormat::Jpg => ("temporary-jpg", "shot.jpg"),
+            };
+            let folder = fresh_dir(dir);
+            let outcome = auto_save(&pattern(16, 16), &folder, name, format);
+            assert!(matches!(outcome, SaveOutcome::Saved(_)), "{outcome:?}");
+            assert!(folder.join(name).is_file(), "{format:?}");
+            let list = || -> Vec<String> {
+                std::fs::read_dir(&folder)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            };
+            // Give Windows up to 1 s to finish any late bookkeeping.
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut files = list();
+            while files != [name] && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                files = list();
+            }
+            assert!(
+                !files.iter().any(|f| f.ends_with(".facet-tmp")),
+                "{format:?}: {files:?}"
+            );
+            assert_eq!(files, [name], "{format:?}");
+        }
+    }
+}

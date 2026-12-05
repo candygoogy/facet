@@ -1,0 +1,35 @@
+//! Text recognition with Windows' built-in recogniser (`Windows.Media.Ocr`).
+//!
+//! [`recognise`] reads the words of a picture, cutting it into overlapping tiles when it is
+//! larger than the recogniser takes ([`plan_tiles`], [`merge_tiles`]) and scaling it up
+//! when it is smaller, each tile inside a margin matched to its edge, as the recogniser drops
+//! text touching the edge; a large picture is cut into horizontal bands that several threads
+//! recognise at once. It blocks, so the app calls it through [`submit`], which runs it on
+//! a thread of its own, started on first use. [`read_qr`] reads QR codes, beside the words
+//! when a [`Job`] asks for them. Nothing here touches a window.
+
+mod bands;
+mod margin;
+mod pool;
+mod qr;
+mod recognise;
+mod thread;
+mod tiles;
+
+pub use qr::read_qr;
+#[cfg(feature = "test-support")]
+pub use recognise::recognise_in_bands;
+pub use recognise::{OcrError, error_message, languages, recognise};
+#[cfg(feature = "test-support")]
+pub use thread::calls;
+pub use thread::{Done, Job, submit};
+pub use tiles::{Tile, merge_tiles, plan_tiles};
+
+/// A QR code found in a picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrHit {
+    /// What the code says.
+    pub text: String,
+    /// Where the code sits, in the picture's pixels.
+    pub rect: snip_geometry::Rect,
+}

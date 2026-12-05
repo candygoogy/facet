@@ -1,0 +1,1147 @@
+//! Sound for recordings: system sound (WASAPI loopback of the default output) and the
+//! default microphone, placed on one 48 kHz stereo timeline and mixed.
+//!
+//! [`AudioCapture::read`] always returns exactly the samples for the time asked, filling
+//! with silence where a source gave nothing, so sound and picture cannot drift apart. Each
+//! captured packet carries the time of its first frame; a packet that starts within
+//! [`STITCH`] of where the previous one of the same source ended is joined on directly (no
+//! clicks from timestamp jitter), a larger jump is placed by its timestamp. Windows is
+//! reached only through [`Endpoints`], so tests run on a stub and never touch a microphone.
+
+#![allow(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY};
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, EDataFlow, ERole, IAudioCaptureClient,
+    IAudioClient, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::core::{PCWSTR, implement};
+
+use crate::timeline::{TICKS_PER_SECOND, Ticks};
+
+/// Sample rate of everything [`AudioCapture::read`] returns.
+pub const RATE: u32 = 48_000;
+/// Channels of everything [`AudioCapture::read`] returns (interleaved).
+pub const CHANNELS: u16 = 2;
+/// Packets reach [`AudioCapture`] some milliseconds after their time; sound read before it
+/// arrived is silence. Reading `now() - READ_BEHIND` leaves room for that (an earlier version used 300 ms);
+/// at Stop, read up to the stop time once the last packets are in.
+pub const READ_BEHIND: Ticks = 3 * TICKS_PER_SECOND / 10;
+/// A packet that starts within this many frames (20 ms) of the previous one's end is joined on.
+pub const STITCH: i64 = RATE as i64 / 50;
+/// Packets placed further ahead than this (10 s) are a bad timestamp and are dropped.
+const AHEAD_LIMIT: i64 = RATE as i64 * 10;
+/// After a device change, how often a failed re-open is tried again.
+pub const RETRY: Ticks = TICKS_PER_SECOND / 2;
+/// A source still silent this long after a device change counts as lost sound.
+pub const GRACE: Ticks = 3 * TICKS_PER_SECOND;
+/// `read` never reaches further than this past the clock: a guard against a wild `until`.
+pub const READ_AHEAD_LIMIT: Ticks = TICKS_PER_SECOND;
+
+/// Why a source gives silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silent {
+    /// Turned off (the setting or the record bar's switch).
+    Off,
+    /// There is no such device (no microphone, no output).
+    NoDevice,
+    /// Windows' privacy setting does not let Facet use the microphone.
+    Blocked,
+    /// The device went away; capture re-opens on the new default when Windows names one.
+    DeviceChanged,
+}
+
+/// What a source is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioSourceState {
+    /// Capturing.
+    Active,
+    /// Giving silence, and why.
+    Silent(Silent),
+}
+
+/// How loud the microphone is now, shared with the record bar's level line: the largest
+/// sample (absolute, 0.0 to 1.0) of the microphone packets [`AudioCapture`] placed in its
+/// last pass, 0.0 while the microphone is off or silent. Clones share one value; reading
+/// and writing it is one atomic operation, nothing else.
+#[derive(Debug, Clone, Default)]
+pub struct MicLevel(Arc<AtomicU32>);
+
+impl MicLevel {
+    /// The latest peak, 0.0 to 1.0.
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, peak: f32) {
+        self.0.store(peak.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// The largest absolute sample of `samples`, held to 0.0 to 1.0.
+fn peak_of(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0f32, |m, &v| m.max(v.abs())).min(1.0)
+}
+
+/// A sound source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// What the PC plays (loopback of the default output).
+    SystemSound,
+    /// The default microphone.
+    Microphone,
+}
+
+/// Captured sound: 48 kHz stereo, interleaved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Packet {
+    /// When the first frame was captured, on the [`Endpoints::now`] clock; `None` when
+    /// Windows flags the time as wrong (the packet is joined on where the previous ended).
+    pub time: Option<Ticks>,
+    /// Samples, left and right alternating.
+    pub samples: Vec<f32>,
+}
+
+/// An open source.
+pub trait AudioStream: Send {
+    /// Moves the packets captured since the last call into `out`. `Err` when the device is
+    /// gone; the packets before that are still moved.
+    fn take(&mut self, out: &mut Vec<Packet>) -> Result<(), Silent>;
+}
+
+/// Opens the default output (loopback) and the default microphone; a stub in tests.
+pub trait Endpoints: Send {
+    /// The clock packets are stamped with (100 ns units).
+    fn now(&self) -> Ticks;
+    /// Opens the default device of `source`.
+    fn open(&mut self, source: Source) -> Result<Box<dyn AudioStream>, Silent>;
+    /// Whether Windows' default device for `source` changed since the last call.
+    fn default_changed(&mut self, source: Source) -> bool;
+}
+
+/// One source's capture and the sound it has placed but not yet read.
+struct Lane {
+    source: Source,
+    wanted: bool,
+    stream: Option<Box<dyn AudioStream>>,
+    state: AudioSourceState,
+    /// Frame where the next packet is joined on.
+    next: Option<i64>,
+    /// Frames from the capture's read position on, interleaved.
+    buf: Vec<f32>,
+    /// When a device change left this source silent; `None` while it is not.
+    changed_at: Option<Ticks>,
+    /// When to try re-opening again after a device change.
+    retry_at: Ticks,
+    /// When a packet last came (or the stream opened), on the clock.
+    heard_at: Ticks,
+}
+
+impl Lane {
+    fn new(source: Source) -> Lane {
+        Lane {
+            source,
+            wanted: false,
+            stream: None,
+            state: AudioSourceState::Silent(Silent::Off),
+            next: None,
+            buf: Vec::new(),
+            changed_at: None,
+            retry_at: 0,
+            heard_at: 0,
+        }
+    }
+
+    /// Opens (or re-opens) the default device; silence and its reason when that fails.
+    fn open(&mut self, endpoints: &mut dyn Endpoints) -> Result<(), Silent> {
+        self.stream = None;
+        self.next = None;
+        match endpoints.open(self.source) {
+            Ok(s) => {
+                self.stream = Some(s);
+                self.heard_at = endpoints.now();
+                self.state = AudioSourceState::Active;
+                self.changed_at = None;
+                Ok(())
+            }
+            Err(why) => {
+                tracing::warn!(source = ?self.source, ?why, "sound source unavailable");
+                self.state = AudioSourceState::Silent(why);
+                Err(why)
+            }
+        }
+    }
+
+    /// Re-opens after a device change. Windows may drop the old device before it names the
+    /// new default, so a failure stays `DeviceChanged` and is retried every [`RETRY`]; only
+    /// after [`GRACE`] does the source take the failure's reason (and count as lost).
+    fn reopen(&mut self, endpoints: &mut dyn Endpoints, now: Ticks) {
+        let since = self.changed_at.unwrap_or(now);
+        match self.open(endpoints) {
+            Ok(()) => {}
+            Err(Silent::Blocked) => self.changed_at = None,
+            Err(_) if now.saturating_sub(since) < GRACE => {
+                self.state = AudioSourceState::Silent(Silent::DeviceChanged);
+                self.changed_at = Some(since);
+                self.retry_at = now.saturating_add(RETRY);
+            }
+            Err(_) => self.changed_at = None,
+        }
+    }
+
+    fn close(&mut self) {
+        self.stream = None;
+        self.next = None;
+        self.buf.clear();
+        self.changed_at = None;
+        self.state = AudioSourceState::Silent(Silent::Off);
+    }
+
+    /// Puts `p` on the timeline; `pos` is the frame of its timestamp (`None`: unknown),
+    /// `base` the read position.
+    fn place(&mut self, p: &Packet, pos: Option<i64>, base: i64) {
+        let frames = (p.samples.len() / usize::from(CHANNELS)) as i64;
+        let pos = match (pos, self.next) {
+            (Some(pos), Some(nx)) if (pos - nx).abs() <= STITCH => nx,
+            (Some(pos), _) => pos,
+            (None, Some(nx)) => nx,
+            (None, None) => base,
+        };
+        if pos - base > AHEAD_LIMIT {
+            self.next = None;
+            return;
+        }
+        self.next = Some(pos + frames);
+        let skip = (base - pos).clamp(0, frames);
+        if skip == frames {
+            return;
+        }
+        let ch = i64::from(CHANNELS);
+        let from = ((pos + skip - base) * ch) as usize;
+        let src = &p.samples[(skip * ch) as usize..];
+        let to = from + src.len();
+        if self.buf.len() < to {
+            self.buf.resize(to, 0.0);
+        }
+        self.buf[from..to].copy_from_slice(src);
+    }
+
+    /// The next `len` samples (silence where nothing was placed), removed from the lane.
+    fn take(&mut self, len: usize) -> Vec<f32> {
+        let have = len.min(self.buf.len());
+        let mut out: Vec<f32> = self.buf.drain(..have).collect();
+        out.resize(len, 0.0);
+        out
+    }
+}
+
+/// Captures system sound and the microphone as one mixed 48 kHz stereo stream.
+pub struct AudioCapture {
+    endpoints: Box<dyn Endpoints>,
+    /// Clock time of frame 0.
+    epoch: Ticks,
+    /// Frame where the next read starts.
+    base: i64,
+    lanes: [Lane; 2],
+    lost: bool,
+    scratch: Vec<Packet>,
+    mic_level: MicLevel,
+}
+
+impl AudioCapture {
+    /// Opens the wanted sources on Windows' default devices. Never fails: an unavailable
+    /// source is silent, and [`AudioCapture::system_state`] / `microphone_state` say why.
+    pub fn open(system_sound: bool, microphone: bool) -> AudioCapture {
+        AudioCapture::open_with(Box::new(WasapiEndpoints::new()), system_sound, microphone)
+    }
+
+    /// As [`AudioCapture::open`], on the given endpoints. Time 0 of the first read is now.
+    pub fn open_with(
+        endpoints: Box<dyn Endpoints>,
+        system_sound: bool,
+        microphone: bool,
+    ) -> AudioCapture {
+        let epoch = endpoints.now();
+        let mut a = AudioCapture {
+            endpoints,
+            epoch,
+            base: 0,
+            lanes: [
+                Lane::new(Source::SystemSound),
+                Lane::new(Source::Microphone),
+            ],
+            lost: false,
+            scratch: Vec::new(),
+            mic_level: MicLevel::default(),
+        };
+        a.set_enabled(system_sound, microphone);
+        a
+    }
+
+    /// Shares the microphone's level through `level` from now on ([`MicLevel`]).
+    pub fn with_mic_level(mut self, level: MicLevel) -> AudioCapture {
+        self.mic_level = level;
+        self
+    }
+
+    /// The clock time the first read starts at; sample frame `k` of the stream is at
+    /// `started_at() + k / RATE` seconds.
+    pub fn started_at(&self) -> Ticks {
+        self.epoch
+    }
+
+    /// System sound's state.
+    pub fn system_state(&self) -> AudioSourceState {
+        self.lanes[0].state
+    }
+
+    /// The microphone's state.
+    pub fn microphone_state(&self) -> AudioSourceState {
+        self.lanes[1].state
+    }
+
+    /// The record bar's switches, live: opens a source turned on, closes one turned off.
+    pub fn set_enabled(&mut self, system_sound: bool, microphone: bool) {
+        for (lane, want) in self.lanes.iter_mut().zip([system_sound, microphone]) {
+            if lane.wanted == want {
+                continue;
+            }
+            lane.wanted = want;
+            if want {
+                let _ = lane.open(self.endpoints.as_mut());
+            } else {
+                lane.close();
+            }
+        }
+        if !microphone {
+            self.mic_level.set(0.0);
+        }
+        self.note_lost();
+    }
+
+    /// Mixed 48 kHz stereo covering exactly the time from the last read (or the open) to
+    /// `until`: `until` earlier than that gives nothing, and `until` is held to at most
+    /// [`READ_AHEAD_LIMIT`] past the clock. See [`READ_BEHIND`].
+    pub fn read(&mut self, until: Ticks) -> Vec<f32> {
+        let now = self.endpoints.now();
+        let until = until.min(now.saturating_add(READ_AHEAD_LIMIT));
+        self.refresh(now);
+        let end = self.frame_of(until).max(self.base);
+        let len = ((end - self.base) * i64::from(CHANNELS)) as usize;
+        self.base = end;
+        let system = self.lanes[0].take(len);
+        let mic = self.lanes[1].take(len);
+        mix(&system, &mic)
+    }
+
+    /// Whether the sound up to clock time `at` is in, taking what the sources captured: each
+    /// wanted source's packets reach `at`, or it has none open, or it has given nothing for
+    /// `quiet` (system sound gives no packets while nothing plays).
+    pub fn caught_up(&mut self, at: Ticks, quiet: Ticks) -> bool {
+        let now = self.endpoints.now();
+        self.refresh(now);
+        let target = self.frame_of(at);
+        self.lanes.iter().all(|l| {
+            !l.wanted
+                || l.stream.is_none()
+                || l.next.is_some_and(|n| n >= target)
+                || now.saturating_sub(l.heard_at) >= quiet
+        })
+    }
+
+    /// Whether a wanted source was silent for a reason other than Off (drives "Your video
+    /// was saved without sound"). A device change counts only once the source has stayed
+    /// silent for [`GRACE`], or while it is still silent (asked at Stop).
+    pub fn lost_sound(&self) -> bool {
+        self.lost
+            || self
+                .lanes
+                .iter()
+                .any(|l| l.wanted && l.state == AudioSourceState::Silent(Silent::DeviceChanged))
+    }
+
+    /// Frame of clock time `t` (rounded down).
+    fn frame_of(&self, t: Ticks) -> i64 {
+        let f = ((i128::from(t) - i128::from(self.epoch)) * i128::from(RATE))
+            .div_euclid(i128::from(TICKS_PER_SECOND));
+        i64::try_from(f).unwrap_or(if f < 0 { i64::MIN / 4 } else { i64::MAX / 4 })
+    }
+
+    /// Re-opens sources whose default device changed or went away, and places what each
+    /// source captured.
+    fn refresh(&mut self, now: Ticks) {
+        for i in 0..self.lanes.len() {
+            let changed = self.endpoints.default_changed(self.lanes[i].source);
+            if !self.lanes[i].wanted {
+                continue;
+            }
+            let mut gone = false;
+            if let Some(stream) = self.lanes[i].stream.as_mut() {
+                gone = stream.take(&mut self.scratch).is_err();
+            }
+            let mut peak: Option<f32> = None;
+            if !self.scratch.is_empty() {
+                self.lanes[i].heard_at = now;
+            }
+            for p in std::mem::take(&mut self.scratch) {
+                let pos = p.time.map(|t| self.frame_of(t));
+                self.lanes[i].place(&p, pos, self.base);
+                if self.lanes[i].source == Source::Microphone {
+                    peak = Some(peak.unwrap_or(0.0).max(peak_of(&p.samples)));
+                }
+            }
+            // A pass that found no packet keeps the last peak (they come every 10 ms, the
+            // passes about every 20); a microphone without a stream is silent.
+            if self.lanes[i].source == Source::Microphone {
+                match peak {
+                    Some(v) => self.mic_level.set(v),
+                    None if self.lanes[i].stream.is_none() => self.mic_level.set(0.0),
+                    None => {}
+                }
+            }
+            let lane = &mut self.lanes[i];
+            let retry = lane.changed_at.is_some() && now >= lane.retry_at;
+            if gone || changed || retry {
+                tracing::info!(source = ?lane.source, gone, changed, "re-opening sound source");
+                lane.reopen(self.endpoints.as_mut(), now);
+            }
+        }
+        self.note_lost();
+    }
+
+    /// Records a wanted source silent for a lasting reason (a device change still within
+    /// its grace is not one).
+    fn note_lost(&mut self) {
+        self.lost |= self.lanes.iter().any(|l| {
+            l.wanted
+                && matches!(l.state,
+                    AudioSourceState::Silent(s) if s != Silent::Off && s != Silent::DeviceChanged)
+        });
+    }
+}
+
+/// Sample-wise sum, clamped to -1.0..=1.0; as long as the longer input.
+pub fn mix(a: &[f32], b: &[f32]) -> Vec<f32> {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    long.iter()
+        .enumerate()
+        .map(|(i, &v)| (v + short.get(i).copied().unwrap_or(0.0)).clamp(-1.0, 1.0))
+        .collect()
+}
+
+/// Clock time now: `QueryPerformanceCounter` in 100 ns units, the clock WASAPI packets and
+/// Windows Graphics Capture frames are stamped with.
+pub fn now() -> Ticks {
+    static FREQUENCY: OnceLock<i64> = OnceLock::new();
+    let freq = *FREQUENCY.get_or_init(|| {
+        let mut f = 0i64;
+        // SAFETY: a valid out pointer for the call.
+        let _ = unsafe { QueryPerformanceFrequency(&mut f) };
+        f
+    });
+    let mut count = 0i64;
+    // SAFETY: a valid out pointer for the call.
+    let _ = unsafe { QueryPerformanceCounter(&mut count) };
+    if freq <= 0 {
+        return 0;
+    }
+    let t = i128::from(count) * i128::from(TICKS_PER_SECOND) / i128::from(freq);
+    Ticks::try_from(t).unwrap_or(Ticks::MAX)
+}
+
+/// WASAPI buffer length (100 ns): room for the capture thread's polls.
+const BUFFER: i64 = 2_000_000;
+/// How often a capture thread empties WASAPI's buffer.
+const POLL: Duration = Duration::from_millis(10);
+/// How long opening a device may take before the source counts as missing.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+/// `WAVE_FORMAT_IEEE_FLOAT` (mmreg.h).
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+
+/// Windows' default devices. COM objects live on their own threads, so this is `Send`.
+struct WasapiEndpoints {
+    changed: Arc<[AtomicBool; 2]>,
+    _watch: Option<Watch>,
+}
+
+impl WasapiEndpoints {
+    fn new() -> WasapiEndpoints {
+        let changed = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let watch = Watch::start(Arc::clone(&changed));
+        WasapiEndpoints {
+            changed,
+            _watch: watch,
+        }
+    }
+}
+
+fn lane_index(source: Source) -> usize {
+    match source {
+        Source::SystemSound => 0,
+        Source::Microphone => 1,
+    }
+}
+
+impl Endpoints for WasapiEndpoints {
+    fn now(&self) -> Ticks {
+        now()
+    }
+
+    fn open(&mut self, source: Source) -> Result<Box<dyn AudioStream>, Silent> {
+        WasapiStream::open(source).map(|s| Box::new(s) as Box<dyn AudioStream>)
+    }
+
+    fn default_changed(&mut self, source: Source) -> bool {
+        self.changed[lane_index(source)].swap(false, Ordering::AcqRel)
+    }
+}
+
+/// COM for the current thread (multithreaded apartment), undone on drop if it was done.
+struct Com(bool);
+
+impl Com {
+    fn mta() -> Com {
+        // SAFETY: called on a thread this module owns; balanced by `CoUninitialize` on drop.
+        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the successful `CoInitializeEx` on this same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// A thread that keeps an `IMMNotificationClient` registered until dropped.
+struct Watch {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watch {
+    fn start(changed: Arc<[AtomicBool; 2]>) -> Option<Watch> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("facet-audio-watch".into())
+            .spawn(move || watch_thread(changed, stopped));
+        match thread {
+            Ok(t) => Some(Watch {
+                stop: Some(stop),
+                thread: Some(t),
+            }),
+            Err(e) => {
+                tracing::warn!(%e, "no default-device watch");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // Dropping the sender ends the thread's wait.
+        self.stop.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn watch_thread(changed: Arc<[AtomicBool; 2]>, stopped: mpsc::Receiver<()>) {
+    let _com = Com::mta();
+    let registered = (|| -> windows::core::Result<(IMMDeviceEnumerator, IMMNotificationClient)> {
+        // SAFETY: COM is initialised on this thread; the CLSID is the system enumerator's.
+        let en: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }?;
+        let client: IMMNotificationClient = DeviceWatch { changed }.into();
+        // SAFETY: `client` stays alive and registered until unregistered below.
+        unsafe { en.RegisterEndpointNotificationCallback(&client) }?;
+        Ok((en, client))
+    })();
+    match registered {
+        Ok((en, client)) => {
+            let _ = stopped.recv();
+            // SAFETY: the same enumerator and client registered above.
+            let _ = unsafe { en.UnregisterEndpointNotificationCallback(&client) };
+        }
+        Err(e) => tracing::warn!(code = e.code().0, "no default-device notifications"),
+    }
+}
+
+/// Hears Windows change the default output or microphone.
+#[implement(IMMNotificationClient)]
+struct DeviceWatch {
+    changed: Arc<[AtomicBool; 2]>,
+}
+
+impl IMMNotificationClient_Impl for DeviceWatch_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _id: &PCWSTR,
+        _state: DEVICE_STATE,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _id: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        // Capture opens the eConsole default; Windows calls once per role.
+        if role == eConsole {
+            if flow == eRender {
+                self.changed[0].store(true, Ordering::Release);
+            } else if flow == eCapture {
+                self.changed[1].store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _id: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+enum Msg {
+    Packet(Packet),
+    Lost(Silent),
+}
+
+/// A capture thread on one default device.
+struct WasapiStream {
+    rx: mpsc::Receiver<Msg>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WasapiStream {
+    fn open(source: Source) -> Result<WasapiStream, Silent> {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("facet-audio".into())
+            .spawn(move || capture_thread(source, &ready_tx, &tx, &stop_t))
+            .map_err(|_| Silent::NoDevice)?;
+        match ready_rx.recv_timeout(OPEN_TIMEOUT) {
+            Ok(Ok(())) => Ok(WasapiStream {
+                rx,
+                stop,
+                thread: Some(thread),
+            }),
+            Ok(Err(why)) => {
+                let _ = thread.join();
+                Err(why)
+            }
+            Err(_) => {
+                // A device that hangs: let its thread finish on its own.
+                stop.store(true, Ordering::Release);
+                tracing::warn!(?source, "opening the sound device timed out");
+                Err(Silent::NoDevice)
+            }
+        }
+    }
+}
+
+impl AudioStream for WasapiStream {
+    fn take(&mut self, out: &mut Vec<Packet>) -> Result<(), Silent> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(Msg::Packet(p)) => out.push(p),
+                Ok(Msg::Lost(why)) => return Err(why),
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(Silent::DeviceChanged),
+            }
+        }
+    }
+}
+
+impl Drop for WasapiStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Why opening failed, as the bar tells it.
+fn open_failure(e: &windows::core::Error) -> Silent {
+    tracing::warn!(
+        code = format_args!("{:#010x}", e.code().0),
+        "sound device open failed"
+    );
+    if e.code() == E_ACCESSDENIED {
+        Silent::Blocked
+    } else {
+        Silent::NoDevice
+    }
+}
+
+fn open_client(source: Source) -> Result<(IAudioClient, IAudioCaptureClient), Silent> {
+    // SAFETY: COM is initialised on this thread; the CLSID is the system enumerator's.
+    let en: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| open_failure(&e))?;
+    let flow = match source {
+        Source::SystemSound => eRender,
+        Source::Microphone => eCapture,
+    };
+    // SAFETY: plain COM call; no default device is an error, not a crash.
+    let device =
+        unsafe { en.GetDefaultAudioEndpoint(flow, eConsole) }.map_err(|_| Silent::NoDevice)?;
+    // SAFETY: no activation parameters; a blocked microphone fails with E_ACCESSDENIED.
+    let client: IAudioClient =
+        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| open_failure(&e))?;
+    let block = CHANNELS * 4;
+    let format = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+        nChannels: CHANNELS,
+        nSamplesPerSec: RATE,
+        nAvgBytesPerSec: RATE * u32::from(block),
+        nBlockAlign: block,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+    let mut flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if source == Source::SystemSound {
+        flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+    }
+    // SAFETY: `format` lives across the call; shared mode, so the periodicity is 0; WASAPI
+    // converts the device's mix format to 48 kHz stereo float (AUTOCONVERTPCM).
+    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER, 0, &format, None) }
+        .map_err(|e| open_failure(&e))?;
+    // SAFETY: the client is initialised, so its capture service exists.
+    let capture: IAudioCaptureClient =
+        unsafe { client.GetService() }.map_err(|e| open_failure(&e))?;
+    // SAFETY: the client is initialised.
+    unsafe { client.Start() }.map_err(|e| open_failure(&e))?;
+    Ok((client, capture))
+}
+
+fn capture_thread(
+    source: Source,
+    ready: &mpsc::Sender<Result<(), Silent>>,
+    tx: &mpsc::Sender<Msg>,
+    stop: &AtomicBool,
+) {
+    let _com = Com::mta();
+    let (client, capture) = match open_client(source) {
+        Ok(c) => c,
+        Err(why) => {
+            let _ = ready.send(Err(why));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    while !stop.load(Ordering::Acquire) {
+        std::thread::sleep(POLL);
+        match drain(&capture, tx) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                tracing::warn!(?source, code = e.code().0, "sound capture stopped");
+                let why = if e.code() == E_ACCESSDENIED {
+                    Silent::Blocked
+                } else if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                    Silent::DeviceChanged
+                } else {
+                    Silent::NoDevice
+                };
+                let _ = tx.send(Msg::Lost(why));
+                break;
+            }
+        }
+    }
+    // SAFETY: the client was started above.
+    let _ = unsafe { client.Stop() };
+}
+
+/// Sends every packet WASAPI holds; `Ok(false)` when nobody listens any more.
+fn drain(capture: &IAudioCaptureClient, tx: &mpsc::Sender<Msg>) -> windows::core::Result<bool> {
+    loop {
+        // SAFETY: plain COM call on a started client.
+        if unsafe { capture.GetNextPacketSize() }? == 0 {
+            return Ok(true);
+        }
+        let mut data = std::ptr::null_mut();
+        let (mut frames, mut flags, mut qpc) = (0u32, 0u32, 0u64);
+        // SAFETY: valid out pointers; the buffer is released below before the next call.
+        unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) }?;
+        let len = frames as usize * usize::from(CHANNELS);
+        let samples = if data.is_null() || flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 {
+            vec![0.0; len]
+        } else {
+            // SAFETY: WASAPI gives `frames` frames of the float format asked for at `data`,
+            // valid and 4-byte aligned until `ReleaseBuffer`.
+            unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) }.to_vec()
+        };
+        // SAFETY: releases exactly the frames `GetBuffer` gave.
+        unsafe { capture.ReleaseBuffer(frames) }?;
+        if len == 0 {
+            continue;
+        }
+        let packet = Packet {
+            // A flagged time is not used: the packet is joined on to the previous one.
+            time: if flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32) != 0 {
+                None
+            } else {
+                Some(Ticks::try_from(qpc).unwrap_or(Ticks::MAX))
+            },
+            samples,
+        };
+        if tx.send(Msg::Packet(packet)).is_err() {
+            return Ok(false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicI64;
+
+    /// What the stub's microphone does when opened.
+    #[derive(Clone, Copy)]
+    enum Mic {
+        Works,
+        Missing,
+        Denied,
+    }
+
+    /// What the test controls: the clock, default-device changes, failing opens and the
+    /// packets system sound delivers.
+    #[derive(Default)]
+    struct Script {
+        clock: AtomicI64,
+        changed: AtomicBool,
+        system_failures: Mutex<u32>,
+        feed: Mutex<VecDeque<Packet>>,
+        mic_feed: Mutex<VecDeque<Packet>>,
+    }
+
+    struct Stub {
+        mic: Mic,
+        script: Arc<Script>,
+    }
+
+    /// A stream that delivers what the script feeds its source.
+    struct Fed {
+        script: Arc<Script>,
+        source: Source,
+    }
+
+    impl AudioStream for Fed {
+        fn take(&mut self, out: &mut Vec<Packet>) -> Result<(), Silent> {
+            let feed = match self.source {
+                Source::SystemSound => &self.script.feed,
+                Source::Microphone => &self.script.mic_feed,
+            };
+            out.extend(feed.lock().unwrap().drain(..));
+            Ok(())
+        }
+    }
+
+    impl Endpoints for Stub {
+        fn now(&self) -> Ticks {
+            self.script.clock.load(Ordering::SeqCst)
+        }
+        fn open(&mut self, source: Source) -> Result<Box<dyn AudioStream>, Silent> {
+            match (source, self.mic) {
+                (Source::Microphone, Mic::Missing) => Err(Silent::NoDevice),
+                (Source::Microphone, Mic::Denied) => Err(Silent::Blocked),
+                (Source::Microphone, Mic::Works) => Ok(Box::new(Fed {
+                    script: Arc::clone(&self.script),
+                    source,
+                })),
+                (Source::SystemSound, _) => {
+                    let mut fails = self.script.system_failures.lock().unwrap();
+                    if *fails > 0 {
+                        *fails -= 1;
+                        return Err(Silent::NoDevice);
+                    }
+                    Ok(Box::new(Fed {
+                        script: Arc::clone(&self.script),
+                        source,
+                    }))
+                }
+            }
+        }
+        fn default_changed(&mut self, source: Source) -> bool {
+            source == Source::SystemSound && self.script.changed.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    fn stub(mic: Mic) -> (Box<dyn Endpoints>, Arc<Script>) {
+        let script = Arc::new(Script::default());
+        let s = Stub {
+            mic,
+            script: Arc::clone(&script),
+        };
+        (Box::new(s), script)
+    }
+
+    /// Reads up to `t` with the clock at `t`.
+    fn read_at(a: &mut AudioCapture, script: &Script, t: Ticks) -> Vec<f32> {
+        script.clock.store(t, Ordering::SeqCst);
+        a.read(t)
+    }
+
+    /// Clock time of frame `f` (exact for multiples of 3).
+    fn at(f: i64) -> Ticks {
+        f * TICKS_PER_SECOND / i64::from(RATE)
+    }
+
+    fn packet(frame: i64, frames: usize, v: f32) -> Packet {
+        Packet {
+            time: Some(at(frame)),
+            samples: vec![v; frames * 2],
+        }
+    }
+
+    #[test]
+    fn mix_sums_and_clamps() {
+        assert_eq!(mix(&[0.5, 0.9], &[0.25, 0.9]), vec![0.75, 1.0]);
+    }
+
+    #[test]
+    fn mix_keeps_the_longer_length() {
+        assert_eq!(mix(&[0.1], &[0.1, 0.2, 0.3]).len(), 3);
+    }
+
+    #[test]
+    fn read_returns_exact_sample_count_even_with_no_sources() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, false, false);
+        let s = read_at(&mut a, &script, TICKS_PER_SECOND);
+        assert_eq!(s.len(), 96_000);
+        assert!(s.iter().all(|&v| v == 0.0));
+        assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::Off));
+        assert_eq!(a.microphone_state(), AudioSourceState::Silent(Silent::Off));
+        assert!(!a.lost_sound());
+    }
+
+    #[test]
+    fn a_missing_or_blocked_microphone_is_silent_not_an_error() {
+        for (mic, silent) in [
+            (Mic::Missing, Silent::NoDevice),
+            (Mic::Denied, Silent::Blocked),
+        ] {
+            let (e, script) = stub(mic);
+            let mut a = AudioCapture::open_with(e, true, true);
+            assert_eq!(a.microphone_state(), AudioSourceState::Silent(silent));
+            assert_eq!(a.system_state(), AudioSourceState::Active);
+            assert_eq!(read_at(&mut a, &script, TICKS_PER_SECOND).len(), 96_000);
+            assert!(a.lost_sound());
+        }
+    }
+
+    #[test]
+    fn device_change_keeps_the_sample_count() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, true, false);
+        let first = read_at(&mut a, &script, TICKS_PER_SECOND / 3).len();
+        script.changed.store(true, Ordering::SeqCst);
+        let second = read_at(&mut a, &script, 2 * TICKS_PER_SECOND).len();
+        assert_eq!(first + second, 192_000);
+        assert_eq!(a.system_state(), AudioSourceState::Active);
+        assert!(!a.lost_sound());
+    }
+
+    #[test]
+    fn device_change_that_comes_back_is_not_lost_sound() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, true, false);
+        // Windows drops the device before naming the new default: the first re-open fails.
+        *script.system_failures.lock().unwrap() = 1;
+        script.changed.store(true, Ordering::SeqCst);
+        read_at(&mut a, &script, TICKS_PER_SECOND);
+        assert_eq!(
+            a.system_state(),
+            AudioSourceState::Silent(Silent::DeviceChanged)
+        );
+        read_at(&mut a, &script, TICKS_PER_SECOND + RETRY);
+        assert_eq!(a.system_state(), AudioSourceState::Active);
+        assert!(!a.lost_sound());
+    }
+
+    #[test]
+    fn device_change_that_never_comes_back_is_lost_sound() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, true, false);
+        *script.system_failures.lock().unwrap() = u32::MAX;
+        script.changed.store(true, Ordering::SeqCst);
+        read_at(&mut a, &script, TICKS_PER_SECOND);
+        // Stopping now would keep no system sound from here on.
+        assert!(a.lost_sound());
+        let mut t = TICKS_PER_SECOND;
+        while t <= TICKS_PER_SECOND + GRACE {
+            t += RETRY;
+            read_at(&mut a, &script, t);
+        }
+        assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::NoDevice));
+        assert!(a.lost_sound());
+    }
+
+    #[test]
+    fn packets_land_by_their_time() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, true, false);
+        {
+            let mut feed = script.feed.lock().unwrap();
+            feed.push_back(packet(0, 480, 0.1));
+            // 5 ms of jitter (240 frames): joined on at 480.
+            feed.push_back(packet(720, 480, 0.2));
+            // 25 ms gap: placed by its time at 2160, silence before.
+            feed.push_back(packet(2160, 480, 0.3));
+            // Time unknown (a timestamp error): joined on at 2640.
+            feed.push_back(Packet {
+                time: None,
+                samples: vec![0.4; 480 * 2],
+            });
+        }
+        let s = read_at(&mut a, &script, at(3120));
+        assert_eq!(s.len(), 3120 * 2);
+        let frame = |s: &[f32], f: usize| s[f * 2];
+        assert_eq!(frame(&s, 0), 0.1);
+        assert_eq!(frame(&s, 479), 0.1);
+        assert_eq!(frame(&s, 480), 0.2);
+        assert_eq!(frame(&s, 959), 0.2);
+        assert_eq!(frame(&s, 960), 0.0);
+        assert_eq!(frame(&s, 2159), 0.0);
+        assert_eq!(frame(&s, 2160), 0.3);
+        assert_eq!(frame(&s, 2639), 0.3);
+        assert_eq!(frame(&s, 2640), 0.4);
+        assert_eq!(frame(&s, 3119), 0.4);
+        {
+            let mut feed = script.feed.lock().unwrap();
+            // Wholly late: skipped.
+            feed.push_back(packet(99, 480, 0.5));
+            // Partly late (starts 39 frames before the read position): the rest lands.
+            feed.push_back(packet(3081, 480, 0.6));
+            // Eleven seconds ahead: a bad time, dropped.
+            feed.push_back(packet(3120 + 11 * i64::from(RATE), 480, 0.7));
+        }
+        let s = read_at(&mut a, &script, at(3600));
+        assert_eq!(s.len(), 480 * 2);
+        assert_eq!(frame(&s, 0), 0.6);
+        assert_eq!(frame(&s, 440), 0.6);
+        assert_eq!(frame(&s, 441), 0.0);
+        assert!(s.iter().all(|&v| v != 0.5 && v != 0.7));
+        let s = read_at(&mut a, &script, at(3120 + 12 * i64::from(RATE)));
+        assert!(s.iter().all(|&v| v == 0.0));
+    }
+
+    /// The microphone's lane shares the peak of the packets it placed, and only the
+    /// microphone's: system sound never moves it; off, it is 0.
+    #[test]
+    fn the_microphone_lane_shares_its_peak() {
+        let (e, script) = stub(Mic::Works);
+        let level = MicLevel::default();
+        let mut a = AudioCapture::open_with(e, true, true).with_mic_level(level.clone());
+        script.feed.lock().unwrap().push_back(packet(0, 480, 0.9));
+        {
+            let mut mic = script.mic_feed.lock().unwrap();
+            mic.push_back(packet(0, 480, 0.1));
+            let mut loud = packet(480, 480, 0.2);
+            loud.samples[7] = -0.5;
+            mic.push_back(loud);
+        }
+        read_at(&mut a, &script, at(960));
+        assert_eq!(level.peak(), 0.5);
+        // A pass without packets keeps it; a silent packet brings it to 0.
+        read_at(&mut a, &script, at(1440));
+        assert_eq!(level.peak(), 0.5);
+        script
+            .mic_feed
+            .lock()
+            .unwrap()
+            .push_back(packet(1440, 480, 0.0));
+        read_at(&mut a, &script, at(1920));
+        assert_eq!(level.peak(), 0.0);
+        script
+            .mic_feed
+            .lock()
+            .unwrap()
+            .push_back(packet(1920, 480, 0.3));
+        read_at(&mut a, &script, at(2400));
+        assert_eq!(level.peak(), 0.3);
+        a.set_enabled(true, false);
+        assert_eq!(level.peak(), 0.0);
+    }
+
+    #[test]
+    fn read_never_reaches_far_past_the_clock() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, false, false);
+        script.clock.store(TICKS_PER_SECOND, Ordering::SeqCst);
+        let s = a.read(Ticks::MAX);
+        assert_eq!(s.len(), (2 * RATE * 2) as usize);
+    }
+
+    #[test]
+    fn the_sound_is_in_once_it_reaches_the_stop_time_or_its_source_is_quiet() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, false, true);
+        let quiet = TICKS_PER_SECOND / 20;
+        // The microphone's packets reach frame 4800 (100 ms); the stop is at 110 ms.
+        script
+            .mic_feed
+            .lock()
+            .unwrap()
+            .push_back(packet(0, 4800, 0.1));
+        script.clock.store(at(4800), Ordering::SeqCst);
+        assert!(a.caught_up(at(4800), quiet), "reached exactly");
+        assert!(!a.caught_up(at(5280), quiet), "10 ms still to come");
+        script
+            .mic_feed
+            .lock()
+            .unwrap()
+            .push_back(packet(4800, 480, 0.1));
+        script.clock.store(at(5280), Ordering::SeqCst);
+        assert!(a.caught_up(at(5280), quiet), "the last packet came");
+        // Nothing more comes: idle once `quiet` has passed since the last packet.
+        assert!(!a.caught_up(at(6000), quiet));
+        script.clock.store(at(5280) + quiet, Ordering::SeqCst);
+        assert!(a.caught_up(at(6000), quiet));
+        // The sound read up to the stop time is whole.
+        let s = a.read(at(5280));
+        assert_eq!(s.len(), 5280 * 2);
+        assert!(s.iter().all(|&v| v == 0.1));
+    }
+}

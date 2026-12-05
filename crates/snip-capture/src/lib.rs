@@ -1,0 +1,67 @@
+//! Freezing the screen, window snapshots and reading regions back.
+//!
+//! [`freeze`] copies every monitor into textures on the renderer's Direct3D device, so the
+//! overlay draws them straight away. [`start_read`] and [`Readback::poll`] read a selection
+//! back to the CPU in normal colours without waiting for the graphics card; [`read_region`]
+//! waits. Every unsafe block states why it is sound.
+//!
+//! The device's immediate context is not thread-safe: call [`freeze`], [`start_read`],
+//! [`Readback::poll`] and [`read_region`] on the thread that renders with that device. Only
+//! the worker that fetches pointer-free pictures ([`freeze_quick`]) uses it from another
+//! thread, and only on a device whose context is protected for that.
+
+mod clean;
+mod freeze;
+mod hdr;
+mod read;
+mod warm;
+mod windows;
+
+pub use clean::forget_monitors;
+pub use freeze::{
+    CleanPicture, DuplicationPointer, FreezeNote, FreezeTiming, Frozen, KEEP_WAIT_VAR, freeze,
+    freeze_quick, freeze_with, ms, sdr_white_level,
+};
+pub use hdr::scrgb_to_srgb8;
+pub use read::{Picture, Readback, is_all_black, read_region, start_read};
+pub use warm::WarmDuplication;
+pub use windows::window_snapshot;
+
+/// Why a capture failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CaptureError {
+    /// A monitor of the layout is not there any more: the display layout changed. Rebuild the
+    /// layout and try again.
+    #[error("a monitor of the layout is gone")]
+    NoDisplay,
+    /// Windows took the screen away, as on the lock screen, the secure desktop or during a
+    /// mode change.
+    #[error("access to the screen was lost")]
+    AccessLost,
+    /// No allowed capture method works for a monitor, or the request cannot be served.
+    #[error("no capture method is available")]
+    Unsupported,
+    /// Another Windows failure.
+    #[error(transparent)]
+    Win(#[from] snip_win::WinError),
+}
+
+/// A way of capturing a monitor, in the order [`freeze`] tries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Method {
+    /// Desktop Duplication. Fastest; only for monitors driven by the device's own adapter.
+    Duplication,
+    /// Windows Graphics Capture.
+    GraphicsCapture,
+    /// The classic GDI screen copy.
+    ScreenCopy,
+}
+
+impl Method {
+    /// Every method, in the order [`freeze`] tries them.
+    pub const ALL: [Method; 3] = [
+        Method::Duplication,
+        Method::GraphicsCapture,
+        Method::ScreenCopy,
+    ];
+}

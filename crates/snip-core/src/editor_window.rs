@@ -1,0 +1,7453 @@
+//! The editor window: a normal window with Windows' own title
+//! bar and caption buttons, Mica behind it, the command row and the
+//! picture with its drawing, zoom, crop and colour picker.
+//!
+//! **Look.** The window has `WS_EX_NOREDIRECTIONBITMAP`, its frame extended over the whole
+//! client area and DWM's main-window backdrop (`snip_win::apply_mica`); the client area is
+//! a paced, premultiplied DirectComposition swap chain, clear where the Mica shows (the
+//! command row) and painted elsewhere. Without Mica (before Windows 11 22H2) the client
+//! area paints the Mica's base colour itself.
+//!
+//! **Input.** Presses go through [`Markup`] as on the overlay (`Markup::route_canvas`), in
+//! window pixels for the controls and picture pixels for the tools, whatever the zoom. The
+//! mouse is captured from a press to its release; losing the capture drops what the press
+//! was doing (`Input::Cancel`). The wheel and the zoom slider zoom at once; the zoom
+//! buttons, their keys and Fit glide there over [`ZOOM_GLIDE`] ([`ZoomGlide`]), as does
+//! the view when the crop tool comes on or goes or an undo changes the crop, while
+//! input already uses where they land; a wheel during a glide ends it where it shows and
+//! starts from there.
+//!
+//! **Frames.** Each change marks the window pixels it touched; a frame paints only those
+//! and presents them as dirty rectangles (`Target::present_parts`), when the swap chain can
+//! take one; otherwise it waits for the display ([`Editor::frame_waits`],
+//! [`Editor::on_frame`], driven by Core's loop). Zoom, scroll and size changes paint all.
+//!
+//! **Clipboard.** Ctrl+C and Copy put the flattened picture (crop and drawing) on the
+//! clipboard; once it is there the window says "Copied to clipboard", as Snipping Tool's
+//! editor does, and "File saved" after a save: in the toast under its command
+//! row, as every message of the window ([`State::show_toast`]): its failures too (a copy,
+//! a save, the screenshots folder, the colour picker, the automatic copy), in Snipping
+//! Tool's words, never a message box.
+//! With `auto_copy_edits` on, each finished edit is copied too, silently ([`AutoCopy`]). The clipboard's thread answers through a list
+//! this window reads at its next message, so an answer is never lost to a modal dialog's
+//! message loop.
+//!
+//! Everything here runs on the UI thread; the window reaches its state through a pointer in
+//! `GWLP_USERDATA`, as the overlay's do.
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use snip_draw::{Effect, Mods, Style, Tool, default_style};
+use snip_geometry::{
+    Bitmap, Handle, Layout, Monitor, MonitorId, Point, PointF, Rect, RectF, Region, Size, dip_to_px,
+};
+use snip_ocr::Done;
+use snip_output::{ClipError, Kind, SaveOutcome};
+use snip_render::window::transient::{primary_work_area, work_area_for};
+use snip_render::window::{
+    MICA_BASE_DARK, MICA_BASE_LIGHT, frame_client_size, frame_outer_for, frame_scale,
+    mica_or_solid, register_frame_class,
+};
+use snip_render::{
+    Appearing, Backend, Backing, Bar, BarAnimations, BarLooks, BarResponse, BarToast, Behind,
+    COMMAND_ROW_DIP, Chip, ColorFormat, ControlId, ControlState, CopiedCheck, CopyFades,
+    Flattening, FlyoutKind, FlyoutLooks, Highlights, Image, MAGNIFIER_CELLS, Magnifier, Motion,
+    Painter, Renderer, TEXT_LAYER_REACH_PX, Target, TextMenuItem, ToastAnchor, ToastKind,
+    ToastMessage, ToastSide, ToastText, Tooltip, ViewTransform, WordLines, bar_appearing,
+    bar_toast, cells_around, chip_tooltip, command_row_min_height, command_row_min_width,
+    crop_marks_reach, editor_picker_bar, flatten_image, magnifier, measure_toast_text,
+    paint_bar_toast, paint_bar_with, paint_canvas, paint_chip_with, paint_command_row, paint_crop,
+    paint_document, paint_flyout_with, paint_magnifier, paint_picture_edge, paint_selection_frame,
+    paint_text_layer_faded, paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves,
+    toast_moving, tooltip_for,
+};
+use snip_settings::{ImageFormat, PickerCopyFormat};
+use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
+use snip_win::{CloseChoice, MovePoint, WinError};
+use tracing::{debug, info, warn};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE,
+    VK_RETURN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HTCLIENT,
+    IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic,
+    KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::editor::{
+    ArrowMods, AutoCopy, EditorKey, MAX_ZOOM, ZOOM_STEP, Zoom, canvas_area, centred, clamp_pan,
+    crop_handle_at, drag_crop, editor_key, fit_viewport, notches, outer_px, shown_rect,
+    window_size, window_title, zoom_at_slider, zoom_slider_position,
+};
+use crate::markup::{InkTrail, Markup, PointerKind, Route, text_tools_for};
+use crate::picker::{BarKey, bar_again, bar_key, copy_format};
+use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
+use crate::text_actions::{
+    DRAG_TO_SELECT, QrClick, TextActions, TextSink, TextState, chip_of, message_text, qr_click,
+    redaction_kind, remove_all_redactions, status_kind,
+};
+use crate::tool_memory::ToolMemory;
+use crate::win_input::{MK_LBUTTON, client_point, copy_text_now, key_down, open_address_now};
+
+mod keys;
+mod scan_glow;
+mod unsaved;
+
+const CLASS: PCWSTR = w!("snip editor");
+/// Posted by the clipboard's thread and the recognition thread: an answer waits in
+/// [`Answers`].
+const WM_EDITOR_WAKE: u32 = WM_APP + 0x51;
+/// The tooltip's timer: the pointer has rested on a button for Windows' hover time.
+const TOOLTIP_TIMER: usize = 0x534E_4554;
+/// The toast's timer: it starts to leave, or it has gone.
+const TOAST_TIMER: usize = 0x534E_4341;
+/// The check's timer: a copy button's check goes back to Copy's glyph.
+const CHECK_TIMER: usize = 0x534E_434B;
+/// The wheel's timer: no wheel message for [`WHEEL_SETTLE`], the picture is painted with
+/// its fine interpolation again.
+const WHEEL_TIMER: usize = 0x534E_5748;
+/// The automatic copy's timer: looks again whether the graphics card has copied the
+/// flattened picture back ([`State::poll_copy`]), while no other message comes.
+const COPY_TIMER: usize = 0x534E_4350;
+/// How long after the last wheel message a burst of them is over.
+const WHEEL_SETTLE: Duration = Duration::from_millis(120);
+/// How long a zoom from the buttons, their keys or Fit takes to glide to where it lands,
+/// on [`snip_render::decelerate`]: the wheel and the
+/// slider stay at once.
+const ZOOM_GLIDE: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
+
+/// A zoom gliding to the window's zoom and pan ([`ZOOM_GLIDE`]): the zoom and pan it
+/// started from, and when.
+#[derive(Debug, Clone, Copy)]
+struct ZoomGlide {
+    from: (Zoom, PointF),
+    since: Instant,
+}
+
+/// The zoom and pan `e` (0.0 to 1.0, eased) of the way from `from` to `to`: about the one
+/// window point that shows the same picture point in both (the point the buttons zoom
+/// about, or Fit's), the zoom changing at an even rate per frame (geometrically). Only
+/// the pan glides when the zoom stays.
+fn glide_view(from: (Zoom, PointF), to: (Zoom, PointF), e: f32) -> (Zoom, PointF) {
+    let ((z0, p0), (z1, p1)) = (from, to);
+    let (f0, f1) = (z0.factor, z1.factor);
+    if e >= 1.0 {
+        return to;
+    }
+    let lerp = |a: f32, b: f32| a + (b - a) * e;
+    if (f0 - f1).abs() <= f32::EPSILON * f0.max(f1) {
+        return (
+            z1,
+            PointF {
+                x: lerp(p0.x, p1.x),
+                y: lerp(p0.y, p1.y),
+            },
+        );
+    }
+    let f = f0 * (f1 / f0).powf(e);
+    // The picture point q with q * f0 + p0 == q * f1 + p1, shown at a == q * f0 + p0.
+    let axis = |p0: f32, p1: f32| {
+        let q = (p1 - p0) / (f0 - f1);
+        q * f0 + p0 - q * f
+    };
+    (
+        Zoom { factor: f },
+        PointF {
+            x: axis(p0.x, p1.x),
+            y: axis(p0.y, p1.y),
+        },
+    )
+}
+/// How far a flyout's or the magnifier's shadow paints past its panel, in DIPs.
+const SHADOW_REACH_DIP: f32 = 40.0;
+/// How far round a flyout its acrylic reads what is under it, in DIPs: three standard
+/// deviations of its 30-DIP blur.
+const ACRYLIC_REACH_DIP: f32 = 90.0;
+/// The smallest client height the window may be made, in DIPs.
+const MIN_CLIENT_HEIGHT_DIP: f32 = 300.0;
+/// How far one wheel notch scrolls the picture, in DIPs (TODO(observe)).
+const SCROLL_DIP: f32 = 48.0;
+/// The mouse messages' flag for the middle button held (`MK_MBUTTON`, in a feature this
+/// crate does not otherwise need).
+const MK_MBUTTON: usize = 0x0010;
+/// The editor's failures, each a [`ToastKind::Problem`] in its toast, in
+/// Snipping Tool's words: "Couldn't save that image." (`ErrorSaving`).
+const SAVE_FAILED: &str = "Couldn\u{2019}t save that image.";
+/// See [`SAVE_FAILED`]: `ErrorCopyToClipboard`.
+const COPY_FAILED: &str = "Couldn\u{2019}t copy that image.";
+/// See [`SAVE_FAILED`]: `ErrorSomethingWentWrong` (the automatic copy of an
+/// edit could not make its picture).
+const SOMETHING_WENT_WRONG: &str = "Something went wrong.";
+/// See [`SAVE_FAILED`]: `ColorPicker/Error/PickingFailed` (the picker could
+/// not read the picture as painted).
+const PICKING_FAILED: &str = "Unable to select a colour at this time";
+/// See [`SAVE_FAILED`]: `OpenScreenshotFolderErrorTitle` (Core could not open
+/// the screenshots folder this window asked for, [`Editor::folder_failed`]).
+const FOLDER_FAILED: &str = "Couldn\u{2019}t open screenshots folder";
+
+thread_local! {
+    /// The renderer the editor windows opened without one ([`EditorOptions::renderer`])
+    /// share, made once (making a device takes long enough to show in the window's
+    /// opening). Core gives its own instead, so it never makes this one.
+    static RENDERER: RefCell<Option<Rc<Renderer>>> = const { RefCell::new(None) };
+}
+
+/// The editors' own renderer ([`RENDERER`]), made now if there is none.
+fn own_renderer() -> Result<Rc<Renderer>, WinError> {
+    RENDERER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(r) = slot.as_ref() {
+            return Ok(Rc::clone(r));
+        }
+        let r = Rc::new(Renderer::new(Backend::Hardware)?);
+        *slot = Some(Rc::clone(&r));
+        Ok(r)
+    })
+}
+
+/// How an editor window opens.
+#[derive(Debug, Clone)]
+pub struct EditorOptions {
+    /// Show the window. Off for tests that drive it with messages and never show it; such
+    /// a window also never takes the mouse capture.
+    pub show: bool,
+    /// `auto_copy_edits`: each finished edit goes to the clipboard.
+    pub auto_copy: bool,
+    /// The area to open near (the corner card's): the window is centred on its monitor's
+    /// work area. `None`: the primary monitor.
+    pub near: Option<Rect>,
+    /// The tools' colours and widths to start with; `None`: the defaults.
+    pub style: Option<Style>,
+    /// Windows' "Animation effects" as the window takes it; `None`: as Windows has it.
+    pub animations: Option<bool>,
+    /// Acrylic flyouts as the window takes it; `None`: as Windows allows it
+    /// ([`snip_win::acrylic_allowed`]: "Transparency effects" on, energy saver off).
+    pub acrylic: Option<bool>,
+    /// The tool memory Core shares with the overlay: the editor starts with the tool it
+    /// gives and remembers the tools chosen in it. `None`: its own, which
+    /// starts on Select.
+    pub tools: Option<ToolMemory>,
+    /// `[text] enabled`: text recognition may run in this window. Off by default, so a
+    /// window opened without the settings never starts it.
+    pub text: bool,
+    /// The renderer to paint with: Core's, which the overlay shares, so no window makes a
+    /// graphics device of its own. `None`: one the editors opened without it share.
+    pub renderer: Option<Rc<Renderer>>,
+    /// The colour picker's "Copy on click" (`picker_copy_on_click`): a pick copies its
+    /// value at once. Off by default, so a window opened without the settings never
+    /// touches the clipboard by itself.
+    pub picker_copy_on_click: bool,
+    /// The format "Copy on click" copies in (`picker_copy_format`).
+    pub picker_copy_format: PickerCopyFormat,
+}
+
+impl Default for EditorOptions {
+    fn default() -> EditorOptions {
+        EditorOptions {
+            show: true,
+            auto_copy: true,
+            near: None,
+            style: None,
+            animations: None,
+            acrylic: None,
+            tools: None,
+            text: false,
+            renderer: None,
+            picker_copy_on_click: false,
+            picker_copy_format: PickerCopyFormat::Last,
+        }
+    }
+}
+
+/// What an editor window asks Core to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorRequest {
+    /// Open the screenshots folder ("Open screenshots folder" in More).
+    OpenFolder,
+    /// The colour picker's "Copy on click" switch was turned to this: remember it.
+    PickerCopyOnClick(bool),
+}
+
+/// What the colour picker's painted pixels were made from (`State::painted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaintedKey {
+    revision: u64,
+    crop: Option<Rect>,
+}
+
+/// The answers to this window's copies and scans, filled on the clipboard's and the
+/// recognition thread; the window reads them at its next message.
+#[derive(Default)]
+struct Answers {
+    /// `(by_hand, copied)` for each answer not yet read.
+    list: Mutex<Vec<(bool, bool)>>,
+    /// The recognitions finished and not yet read ([`State::text_sink`]).
+    texts: Mutex<Vec<Done>>,
+}
+
+/// Scan text's highlights as [`Shown`] tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WordsShown {
+    /// [`ScanState::revision`].
+    revision: u64,
+    /// The words, by [`WordLines::id`].
+    lines: u64,
+    /// Where the read part's top-left lies, in picture pixels.
+    origin: Point,
+    selected: Option<(WordIndex, WordIndex)>,
+}
+
+/// Where a drag of the crop rectangle started.
+#[derive(Debug, Clone, Copy)]
+struct CropDrag {
+    handle: Handle,
+    from: PointF,
+    original: Rect,
+}
+
+/// What shows besides the picture and its drawing, compared between frames to find what
+/// to repaint: each part by a hash of all it shows and where it paints, so a message costs
+/// no copy of the toolbar, the flyout, the tooltip or the magnifier's pixels.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    bar: Option<Print>,
+    /// With a hash of its kind and place: a flyout of another kind, or one moved, opens.
+    flyout: Option<(Print, u64)>,
+    tooltip: Option<Print>,
+    magnifier: Option<Print>,
+    crop: Option<Rect>,
+    /// The toast under the command row.
+    toast: Option<Print>,
+    /// Scan text's highlights, while they show.
+    words: Option<WordsShown>,
+    /// Scan text's QR chips with the button hovered, and where they paint.
+    chips: Option<Print>,
+    /// The colour picker's bar (with its menu, while open, and the focus), and whether its
+    /// menu is open.
+    picker: Option<(Print, bool)>,
+}
+
+/// The colour picker's bar while the picker is the tool: the overlay's own bar
+/// ([`editor_picker_bar`]), under the command row.
+struct PickerBar {
+    bar: Bar,
+    /// The button with the keyboard focus (Tab).
+    focus: Option<ControlId>,
+    /// The tool chosen before the picker, which Back (and Esc) returns to.
+    back: Tool,
+    /// The main button went down on the bar: it acts on release ([`Bar::click`]).
+    pressed: bool,
+    /// Its buttons' blends and its menu's reveal, as on the overlay.
+    motion: BarAnimations,
+}
+
+/// A message's toast while it shows ([`State::show_toast`]).
+struct ShownToast {
+    /// When it appeared.
+    since: Instant,
+    kind: ToastKind,
+    /// What it says ([`message_text`]).
+    text: Cow<'static, str>,
+    /// Its text measured, and the scale it was measured at.
+    measured: (ToastText, u32),
+    /// When a flyout or a menu opened and took its place: it fades out from then.
+    dismissed: Option<Instant>,
+}
+
+/// A part of [`Shown`]: a hash of what it shows, and where it paints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Print {
+    hash: u64,
+    rect: Rect,
+}
+
+fn print_of(what: &impl std::hash::Hash, rect: Rect) -> Print {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    what.hash(&mut h);
+    Print {
+        hash: h.finish(),
+        rect,
+    }
+}
+
+struct State {
+    hwnd: HWND,
+    /// Shared with the other editors and, from Core, the overlay.
+    renderer: Rc<Renderer>,
+    /// The renderer's [`Renderer::generation`] the swap chain and the picture were made
+    /// at: another one means they are on a lost device ([`State::recover`]).
+    built_on: u64,
+    target: Option<Target>,
+    image: Option<Image>,
+    picture: Arc<Bitmap>,
+    file: Option<PathBuf>,
+    markup: Markup,
+    /// The client area as one "monitor", which flyouts and tooltips stay inside.
+    layout: Layout,
+    scale: u32,
+    dark: bool,
+    accent: [u8; 4],
+    mica: bool,
+    client: Size,
+    zoom: Zoom,
+    /// Where the visible picture's top-left is in the window.
+    pan: PointF,
+    /// The zoom follows the window's size (fit) until the user zooms.
+    fitted: bool,
+    wheel_rest: i32,
+    /// The crop tool is on, with this rectangle in picture pixels.
+    crop: Option<Rect>,
+    crop_drag: Option<CropDrag>,
+    /// A middle-button pan: where it started and the pan then.
+    pan_drag: Option<(Point, PointF)>,
+    /// A mouse press is under way (the capture is ours when the window shows).
+    pressing: bool,
+    /// We are letting go of the capture ourselves: its WM_CAPTURECHANGED is no loss.
+    releasing: bool,
+    /// The colour picker's colour, `[b, g, r, a]`; alpha 0 before the first pick since it
+    /// became the tool.
+    picked: [u8; 4],
+    /// The colour picker's bar, while it is the tool.
+    picker: Option<PickerBar>,
+    /// The command row's button with the keyboard focus (Tab, the arrows);
+    /// `None` while the focus is on the picture. A mouse press hides it.
+    row_focus: Option<ControlId>,
+    /// The open flyout's control with the keyboard focus: its first one when the keyboard
+    /// opened it, then where the arrows take it.
+    flyout_focus: Option<ControlId>,
+    /// The format the picker's bar shows the colour in, as last chosen in this window.
+    picker_format: ColorFormat,
+    /// The colour picker's "Copy on click", and the format it copies in.
+    picker_copy_on_click: bool,
+    picker_copy_format: PickerCopyFormat,
+    /// The format last copied by hand from the picker's bar (HEX until then).
+    picker_last_copied: ColorFormat,
+    /// The picker's bar's acrylic and shadows, kept apart from the flyouts' and the toast's
+    /// (each reads its own picture of what is under it).
+    picker_backdrop: snip_render::Backdrop,
+    /// What the window shows under the picker's bar and its menu (and round them, by the
+    /// blur's reach), for its acrylic: made when it appears, and again only when the canvas
+    /// changes there.
+    picker_scene: Option<FlyoutScene>,
+    /// What the picker's bar's first frame needs was made ahead, as the pointer came to its
+    /// button ([`State::prepare_picker`]), for what this key describes.
+    picker_ready: Option<u64>,
+    /// When the picker opened, until its bar's first frame (logged with what it cost).
+    picker_opened: Option<(Instant, bool)>,
+    /// What the picker's bar's first frame cost to paint and present, and whether what it
+    /// needs was made ahead, for the tests.
+    #[cfg(test)]
+    picker_first_frame: Option<(std::time::Duration, bool)>,
+    magnifier: Option<(Magnifier, Bitmap)>,
+    /// What the colour picker reads while it is the tool: the picture as painted (with its
+    /// drawing, blurs applied, cut to the crop) and that bitmap's top-left in picture
+    /// pixels, made once per drawing revision and crop.
+    painted: Option<(PaintedKey, Arc<Bitmap>, Point)>,
+    tooltip: Option<Tooltip>,
+    /// The button the pointer rests on, waiting for the tooltip's time.
+    resting: Option<ControlId>,
+    /// The toolbar (or chip) a tooltip showed on, while the pointer stays over it: another
+    /// button's there shows at once, without the hover time, as WinUI's do.
+    tip_warm: Option<Rect>,
+    tracking_leave: bool,
+    last: Option<Shown>,
+    /// Window pixels to paint at the next frame; `whole` paints everything.
+    parts: Vec<Rect>,
+    whole: bool,
+    /// A frame waits for the display.
+    deferred: bool,
+    /// The message being handled is the wheel's ([`State::driven`]).
+    wheeled: bool,
+    /// A burst of wheel messages (zoom or scroll) goes on: the picture is drawn with
+    /// linear interpolation until it settles ([`WHEEL_TIMER`]).
+    wheeling: bool,
+    /// While the pen or the highlighter draws on a shown window: the pointer's path taken
+    /// so far, so a fast stroke gets every position, not only the move messages'.
+    ink: Option<InkTrail>,
+    auto: AutoCopy,
+    auto_copy: bool,
+    /// The automatic copy's picture on its way back from the graphics card, taken without
+    /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
+    copy_back: Option<Flattening>,
+    answers: Arc<Answers>,
+    /// Text recognition; its results come back through `answers`.
+    text: TextActions,
+    /// Scan text's words and chips on this picture.
+    scan: Scan,
+    /// Puts text on the clipboard (Scan text's copies); `false` when it could not. Tests
+    /// replace it: they never touch the clipboard.
+    copy_text: fn(&str) -> bool,
+    /// Hands a QR code's address to Windows (Open link, Send email, Call phone number);
+    /// `false` when it could not. Tests replace it: nothing ever opens.
+    open_address: fn(&str) -> bool,
+    /// Copies the flattened picture (Ctrl+C, Copy, the automatic copy).
+    copy_image: CopyImage,
+    requests: Vec<EditorRequest>,
+    show: bool,
+    closed: bool,
+    opened: Instant,
+    first_frame: Option<Duration>,
+    /// For tests: the next paints that find the device lost as they start, and how many
+    /// paints were tried.
+    #[cfg(test)]
+    lose_paints: (u32, u32),
+    /// For tests: making the flattened picture fails, as a graphics error makes it.
+    #[cfg(test)]
+    fail_flatten: bool,
+    /// For tests: what [`State::schedule`] last found changed (`None`: everything).
+    #[cfg(test)]
+    scheduled: Option<Vec<Rect>>,
+    backdrop: snip_render::Backdrop,
+    /// A message's toast under the command row ([`bar_toast`]), as the overlay's beside its
+    /// bars, while it shows.
+    toast: Option<ShownToast>,
+    /// The copy button confirming a copy in place (the picker's value, a QR chip's Copy):
+    /// its check instead of a toast.
+    copied: CopiedCheck,
+    /// The QR chips' copy buttons' cross-fades (the picker's bar has its own, in
+    /// [`PickerBar::motion`]).
+    chip_copies: CopyFades,
+    /// Windows' "Animation effects" when the window opened.
+    animations: bool,
+    /// The flyout showing, opening, or gone and fading out ([`snip_render::FLYOUT`]).
+    flyout_motion: Appearing<snip_render::Flyout>,
+    /// The picker's bar's animations once it went, while it fades out and slides up
+    /// ([`snip_render::BAR`]); opened again meanwhile, it comes back from there.
+    picker_leaving: Option<BarAnimations>,
+    /// The command row, which turns into the crop bar and back: the old buttons blend into
+    /// the new ([`snip_render::BLEND`]); shown at once with the window.
+    row_motion: Appearing<Bar>,
+    /// The command row's buttons blending into their hover, press and checked looks.
+    row_looks: BarLooks,
+    /// The open flyout's rows, swatches and switch knobs blending into their looks.
+    flyout_looks: FlyoutLooks,
+    /// A zoom from the buttons, their keys or Fit, while it glides ([`ZOOM_GLIDE`]).
+    zoom_glide: Option<ZoomGlide>,
+    /// The tooltip, fading in and out ([`snip_render::TIP`]).
+    tip_motion: Appearing<Tooltip>,
+    /// Scan text's highlights and its QR chips, fading in and out ([`snip_render::TIP`]).
+    words_motion: Appearing<Highlights>,
+    chips_motion: Appearing<Vec<Chip>>,
+    /// Flyouts are acrylic, over what the window shows under them.
+    acrylic: bool,
+    /// The acrylic was fixed by [`EditorOptions::acrylic`]: Windows' changes leave it.
+    acrylic_fixed: bool,
+    /// What the window shows under the open flyout (and round it, by the blur's reach),
+    /// for its acrylic: made when it opens and again when that changes.
+    flyout_scene: Option<FlyoutScene>,
+    /// The toast's acrylic: its blurred backdrop and its shadow, kept apart from the
+    /// flyouts' (a flyout opening while the toast fades out reads another picture).
+    toast_backdrop: snip_render::Backdrop,
+    /// What the window shows under the toast where it rests (and round it, by the blur's
+    /// reach), for its acrylic: made when it appears, and again only when the canvas
+    /// changes there ([`State::toast_scene_stale`]).
+    toast_scene: Option<FlyoutScene>,
+    /// For tests: how many times the toast's backdrop was made.
+    #[cfg(test)]
+    toast_scenes: usize,
+    /// The unsaved-changes question while it asks ([`State::ask_unsaved`]).
+    question: Option<unsaved::Question>,
+    /// The question showing, opening, or answered and fading out ([`snip_render::FLYOUT`]).
+    question_motion: Appearing<Bar>,
+    /// Its buttons blending into their hover and press looks.
+    question_looks: BarLooks,
+    /// Its panel's shadow, kept apart from the flyouts'.
+    question_backdrop: snip_render::Backdrop,
+    /// Scan text's glow round the picture: when the scan started, and when the glow began
+    /// to fade out ([`scan_glow`]).
+    scan_glow: Option<(Instant, Option<Instant>)>,
+}
+
+/// Scan text on the editor's picture. The words themselves are the
+/// window's [`TextActions`]'.
+#[derive(Default)]
+struct Scan {
+    /// The part of the picture read (picture pixels): the crop then, or all of it.
+    part: Option<Rect>,
+    /// What the overlay's scan keeps too: the part's origin, the words selected, the chip
+    /// hovered, a Quick redact waiting.
+    shared: ScanState,
+    /// The chips of the QR codes found, in window pixels, placed for [`Scan::chips_for`].
+    chips: Vec<Chip>,
+    /// The view the chips were placed for ([`State::chips_key`]).
+    chips_for: Option<u64>,
+    /// The chip button the main button went down on; it acts on release over it.
+    chip_press: Option<ControlId>,
+}
+
+/// Hands a flattened picture to the clipboard's thread, `done` called there once it is
+/// on the clipboard or could not be put there; `snip_output::copy_image_then`, which tests
+/// replace.
+type CopyImage = fn(Arc<Bitmap>, Box<dyn FnOnce(Result<(), ClipError>) + Send>);
+
+/// The canvas under an open flyout, painted off-screen once, for the flyout's acrylic.
+struct FlyoutScene {
+    target: Target,
+    /// Where its top-left pixel is in the window.
+    origin: Point,
+    /// What it shows ([`State::scene_key`], [`State::toast_scene_key`]).
+    key: u64,
+}
+
+impl FlyoutScene {
+    /// Where it lies in the window.
+    fn area(&self) -> Rect {
+        let size = self.target.size();
+        Rect {
+            left: self.origin.x,
+            top: self.origin.y,
+            right: self.origin.x + size.w as i32,
+            bottom: self.origin.y + size.h as i32,
+        }
+    }
+}
+
+/// An editor window on one picture. Dropping it closes the window (unsaved changes are
+/// dropped: Core asks before that, see [`Editor::is_modified`]).
+pub struct Editor {
+    state: Box<RefCell<State>>,
+}
+
+fn win(context: &'static str) -> impl Fn(windows::core::Error) -> WinError {
+    move |e| WinError::new(context, e.code().0)
+}
+
+fn grow(r: Rect, by: i32) -> Rect {
+    Rect {
+        left: r.left - by,
+        top: r.top - by,
+        right: r.right + by,
+        bottom: r.bottom + by,
+    }
+}
+
+fn single_layout(client: Size, scale: u32) -> Result<Layout, WinError> {
+    Layout::new(vec![Monitor {
+        id: MonitorId(0),
+        bounds: Rect {
+            left: 0,
+            top: 0,
+            right: client.w.max(1) as i32,
+            bottom: client.h.max(1) as i32,
+        },
+        scale_percent: scale,
+        hdr: false,
+    }])
+    .map_err(|_| WinError::new("editor: layout", windows::Win32::Foundation::E_FAIL.0))
+}
+
+impl Editor {
+    /// Makes the renderer the editor windows opened without one share
+    /// ([`EditorOptions::renderer`]) ahead of the first one, so opening one does not wait
+    /// for a graphics device. Not needed with Core's renderer.
+    pub fn prepare() -> Result<(), WinError> {
+        own_renderer().map(drop)
+    }
+
+    /// Opens an editor window on `picture` (the corner card's, shared, not copied), with
+    /// `file` the file it was saved to, if any, and the default options.
+    pub fn open(picture: Arc<Bitmap>, file: Option<PathBuf>) -> Result<Editor, WinError> {
+        Editor::open_with(picture, file, EditorOptions::default())
+    }
+
+    /// [`Editor::open`] with `options`.
+    pub fn open_with(
+        picture: Arc<Bitmap>,
+        file: Option<PathBuf>,
+        options: EditorOptions,
+    ) -> Result<Editor, WinError> {
+        let opened = Instant::now();
+        let renderer = match &options.renderer {
+            Some(r) => Rc::clone(r),
+            None => own_renderer()?,
+        };
+        // A graphics reset nobody has noticed yet: the new device for every window now.
+        renderer.recover_if_lost()?;
+        register_frame_class(CLASS, Some(window_proc))?;
+        let (work, scale) = match options.near {
+            Some(area) => work_area_for(area)?,
+            None => primary_work_area()?,
+        };
+        let size = window_size(picture.size, work, scale);
+        let at = centred(size, work);
+        // The size is the window as seen, title bar included; the frame's invisible
+        // borders are added round it.
+        let title = dip_to_px(32.0, scale);
+        let client = Rect {
+            left: at.left,
+            top: at.top + title,
+            right: at.right,
+            bottom: at.bottom,
+        };
+        let outer = frame_outer_for(client, scale * 96 / 100);
+        let name = HSTRING::from(window_title(file.as_deref()));
+        // SAFETY: the class is registered; the strings live through the call. The window
+        // is destroyed by `Editor`'s drop or by its own close.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
+                CLASS,
+                &name,
+                WS_OVERLAPPEDWINDOW,
+                outer.left,
+                outer.top,
+                outer.right - outer.left,
+                outer.bottom - outer.top,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(win("editor: CreateWindowExW"))?;
+        let made = Editor::finish_open(hwnd, renderer, picture, file, &options, opened);
+        let editor = match made {
+            Ok(e) => e,
+            Err(e) => {
+                // SAFETY: our window, made above, with no state pointer yet.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return Err(e);
+            }
+        };
+        if options.show {
+            // SAFETY: our window, on this thread.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
+        }
+        let state = editor.state.borrow();
+        info!(
+            ms = state.first_frame.map(|d| d.as_secs_f64() * 1000.0),
+            w = state.picture.size.w,
+            h = state.picture.size.h,
+            mica = state.mica,
+            "editor: opened"
+        );
+        drop(state);
+        Ok(editor)
+    }
+
+    fn finish_open(
+        hwnd: HWND,
+        renderer: Rc<Renderer>,
+        picture: Arc<Bitmap>,
+        file: Option<PathBuf>,
+        options: &EditorOptions,
+        opened: Instant,
+    ) -> Result<Editor, WinError> {
+        let dark = snip_win::is_dark_mode();
+        let mica = mica_or_solid(hwnd.0 as isize, dark);
+        let scale = frame_scale(hwnd.0 as isize);
+        let client = frame_client_size(hwnd.0 as isize);
+        let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
+        let image = renderer.image(&picture)?;
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: picture.size.w as i32,
+            bottom: picture.size.h as i32,
+        };
+        let style = options.style.unwrap_or_else(default_style);
+        let mut markup = Markup::for_editor(full, style, scale, client.w as i32);
+        markup.start_from(&options.tools.clone().unwrap_or_default());
+        markup.set_text_tools(text_tools_for(options.text));
+        let animations = options
+            .animations
+            .unwrap_or_else(snip_win::animations_enabled);
+        let state = State {
+            hwnd,
+            built_on: renderer.generation(),
+            renderer,
+            target: Some(target),
+            image: Some(image),
+            picture,
+            file,
+            markup,
+            layout: single_layout(client, scale)?,
+            scale,
+            dark,
+            accent: snip_win::accent_color_for_theme(dark),
+            mica,
+            client,
+            zoom: Zoom { factor: 1.0 },
+            pan: PointF { x: 0.0, y: 0.0 },
+            fitted: true,
+            wheel_rest: 0,
+            crop: None,
+            crop_drag: None,
+            pan_drag: None,
+            pressing: false,
+            releasing: false,
+            picked: [0; 4],
+            picker: None,
+            row_focus: None,
+            flyout_focus: None,
+            picker_format: ColorFormat::Hex,
+            picker_copy_on_click: options.picker_copy_on_click,
+            picker_copy_format: options.picker_copy_format,
+            picker_last_copied: ColorFormat::Hex,
+            picker_backdrop: snip_render::Backdrop::new(0.0),
+            picker_scene: None,
+            picker_ready: None,
+            picker_opened: None,
+            #[cfg(test)]
+            picker_first_frame: None,
+            magnifier: None,
+            painted: None,
+            tooltip: None,
+            tip_warm: None,
+            resting: None,
+            tracking_leave: false,
+            last: None,
+            parts: Vec::new(),
+            whole: true,
+            deferred: false,
+            wheeled: false,
+            wheeling: false,
+            ink: None,
+            auto: AutoCopy::default(),
+            auto_copy: options.auto_copy,
+            copy_back: None,
+            answers: Arc::new(Answers::default()),
+            text: TextActions::new(options.text),
+            scan: Scan::default(),
+            copy_text: |t| copy_text_now("editor", t),
+            open_address: |a| open_address_now("editor", a),
+            copy_image: copy_image_now,
+            requests: Vec::new(),
+            show: options.show,
+            closed: false,
+            opened,
+            first_frame: None,
+            #[cfg(test)]
+            lose_paints: (0, 0),
+            #[cfg(test)]
+            fail_flatten: false,
+            #[cfg(test)]
+            scheduled: None,
+            backdrop: snip_render::Backdrop::new(0.0),
+            toast: None,
+            copied: CopiedCheck::default(),
+            chip_copies: CopyFades::new(animations),
+            animations,
+            flyout_motion: Appearing::new(
+                snip_render::FLYOUT,
+                animations,
+                snip_render::same_flyout,
+            ),
+            row_looks: BarLooks::new(animations),
+            flyout_looks: FlyoutLooks::new(animations),
+            zoom_glide: None,
+            picker_leaving: None,
+            tip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
+            words_motion: Appearing::new(snip_render::TIP, animations, Highlights::same_scan),
+            chips_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
+            row_motion: Appearing::new(snip_render::BLEND, animations, |a, b| {
+                a.controls.len() == b.controls.len()
+                    && a.controls
+                        .iter()
+                        .zip(&b.controls)
+                        .all(|(x, y)| x.id == y.id)
+            }),
+            acrylic: options.acrylic.unwrap_or_else(snip_win::acrylic_allowed),
+            acrylic_fixed: options.acrylic.is_some(),
+            flyout_scene: None,
+            toast_backdrop: snip_render::Backdrop::new(0.0),
+            toast_scene: None,
+            #[cfg(test)]
+            toast_scenes: 0,
+            question: None,
+            question_motion: Appearing::new(snip_render::FLYOUT, animations, unsaved::same),
+            question_looks: BarLooks::new(animations),
+            question_backdrop: snip_render::Backdrop::new(0.0),
+            scan_glow: None,
+        };
+        let editor = Editor {
+            state: Box::new(RefCell::new(state)),
+        };
+        {
+            let mut s = editor.state.borrow_mut();
+            s.fit();
+            s.sync_handle_scale();
+            // The first frame, before the window shows: it opens with its content.
+            s.paint_now()?;
+            s.first_frame = Some(s.opened.elapsed());
+        }
+        let ptr = &raw const *editor.state as isize;
+        // SAFETY: `ptr` points to the boxed state, which outlives the window: the pointer
+        // is cleared before the window is destroyed and before the state is freed.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        Ok(editor)
+    }
+
+    /// Whether the drawing differs from what was last saved (or from the plain picture).
+    pub fn is_modified(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.markup.doc.is_modified())
+    }
+
+    /// Brings the window forward and asks to close it, as its close button does: with
+    /// unsaved changes the unsaved question asks first (Core quitting, the session ending).
+    /// True when the window closed; false while the question asks ([`Editor::asking`]),
+    /// when the user cancelled, a save failed, or the window is busy (inside a dialog of
+    /// its own).
+    pub fn ask_close(&self) -> bool {
+        let Ok(mut s) = self.state.try_borrow_mut() else {
+            return false;
+        };
+        if s.closed {
+            return true;
+        }
+        if s.show {
+            // SAFETY: our window, on its thread. A refused foreground only leaves the
+            // dialog behind other windows; it still shows on the taskbar.
+            unsafe {
+                if IsIconic(s.hwnd).as_bool() {
+                    let _ = ShowWindow(s.hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(s.hwnd);
+            }
+        }
+        s.close_asked();
+        s.closed
+    }
+
+    /// Whether the unsaved-changes question waits for an answer (or the window is busy
+    /// inside a dialog of its own).
+    pub fn asking(&self) -> bool {
+        self.state.try_borrow().map_or(true, |s| s.asking())
+    }
+
+    /// Whether the window is still open (the user has not closed it).
+    pub fn is_open(&self) -> bool {
+        self.state.try_borrow().map_or(true, |s| !s.closed)
+    }
+
+    /// The window's handle.
+    pub fn hwnd(&self) -> isize {
+        self.state.try_borrow().map_or(0, |s| s.hwnd.0 as isize)
+    }
+
+    /// The window's title.
+    pub fn title(&self) -> String {
+        self.state
+            .try_borrow()
+            .map(|s| window_title(s.file.as_deref()))
+            .unwrap_or_default()
+    }
+
+    /// How long opening took, to the first frame presented.
+    pub fn first_frame(&self) -> Option<Duration> {
+        self.state.try_borrow().ok().and_then(|s| s.first_frame)
+    }
+
+    /// The active tool.
+    pub fn tool(&self) -> Tool {
+        self.state
+            .try_borrow()
+            .map_or(Tool::Select, |s| s.markup.tools.tool())
+    }
+
+    /// Whether a press on the canvas or a control is under way.
+    pub fn pressed(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|s| s.markup.pressed())
+    }
+
+    /// The number of objects in the drawing, and whether one is being drawn or moved.
+    pub fn drawing(&self) -> (usize, bool) {
+        self.state.try_borrow().map_or((0, false), |s| {
+            (
+                s.markup.doc.objects().count(),
+                s.markup.tools.in_progress().is_some(),
+            )
+        })
+    }
+
+    /// What the toast under the command row says, while it shows.
+    pub fn toast(&self) -> Option<String> {
+        let s = self.state.try_borrow().ok()?;
+        s.toast_shown().map(|t| t.message.text.to_string())
+    }
+
+    /// A copy of the drawing, for tests.
+    pub fn document(&self) -> snip_draw::Document {
+        self.state.try_borrow().map_or_else(
+            |_| snip_draw::Document::new(Size { w: 0, h: 0 }),
+            |s| s.markup.doc.clone(),
+        )
+    }
+
+    /// The window point (client pixels) of the selected shape's rotation handle.
+    pub fn rotation_handle(&self) -> Option<Point> {
+        let s = self.state.try_borrow().ok()?;
+        let snip_draw::Object::Shape(shape) = s.markup.selected_object()? else {
+            return None;
+        };
+        let (handle, _) = snip_draw::rotation_handle(shape, s.markup.tools.handle_scale());
+        let q = s.view().point(handle);
+        Some(Point {
+            x: q.x.floor() as i32,
+            y: q.y.floor() as i32,
+        })
+    }
+
+    /// The crop applied to the picture, in picture pixels.
+    pub fn crop(&self) -> Option<Rect> {
+        self.state
+            .try_borrow()
+            .ok()
+            .and_then(|s| s.markup.doc.crop())
+    }
+
+    /// The zoom: screen pixels per picture pixel.
+    pub fn zoom(&self) -> f32 {
+        self.state.try_borrow().map_or(1.0, |s| s.zoom.factor)
+    }
+
+    /// For tests: the drawing gets an unsaved redaction.
+    #[cfg(test)]
+    pub(crate) fn mark_modified_for_tests(&self) {
+        self.state
+            .borrow_mut()
+            .markup
+            .doc
+            .add(snip_draw::Object::Redaction(snip_draw::Redaction {
+                rect: RectF {
+                    left: 10.0,
+                    top: 10.0,
+                    right: 40.0,
+                    bottom: 40.0,
+                },
+            }));
+    }
+
+    /// The window rectangle (client pixels) of command-row, flyout or colour picker's bar
+    /// button `id`, or of the picker's open menu's item `id`.
+    pub fn control_rect(&self, id: ControlId) -> Option<Rect> {
+        let s = self.state.try_borrow().ok()?;
+        let bar = s
+            .markup
+            .shown_toolbar()
+            .and_then(|b| b.controls.iter().find(|c| c.id == id));
+        let flyout = s
+            .markup
+            .flyout
+            .as_ref()
+            .and_then(|f| f.controls.iter().find(|c| c.id == id));
+        let picker = s.picker.as_ref().and_then(|k| {
+            let items = k.bar.menu.items.iter().filter(|_| k.bar.menu_open());
+            k.bar.controls.iter().chain(items).find(|c| c.id == id)
+        });
+        bar.or(flyout).or(picker).map(|c| c.rect)
+    }
+
+    /// The colour picker's bar, while the picker is the tool.
+    pub fn picker_bar(&self) -> Option<Bar> {
+        let s = self.state.try_borrow().ok()?;
+        s.picker.as_ref().map(|k| k.bar.clone())
+    }
+
+    /// The colour the magnifier shows in its middle cell, while it shows.
+    pub fn magnifier_centre(&self) -> Option<[u8; 4]> {
+        let s = self.state.try_borrow().ok()?;
+        let (_, cells) = s.magnifier.as_ref()?;
+        let mid = MAGNIFIER_CELLS / 2;
+        cells.pixel(mid, mid)
+    }
+
+    /// The open flyout's kind.
+    pub fn flyout(&self) -> Option<FlyoutKind> {
+        let s = self.state.try_borrow().ok()?;
+        s.markup.flyout.as_ref().map(|f| f.kind)
+    }
+
+    /// Whether the flyout showing is acrylic, over the canvas under it.
+    pub fn flyout_acrylic(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.markup.flyout.is_some() && s.flyout_scene.is_some())
+    }
+
+    /// Whether the flyout showing is still opening (it fades in and slides).
+    pub fn flyout_opening(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.flyout_reveal().is_some())
+    }
+
+    /// The window point (client pixels) over picture pixel `at`.
+    pub fn window_point(&self, at: PointF) -> Option<Point> {
+        let s = self.state.try_borrow().ok()?;
+        let q = s.view().point(at);
+        Some(Point {
+            x: q.x.floor() as i32,
+            y: q.y.floor() as i32,
+        })
+    }
+
+    /// The last frame's pixels, for tests (premultiplied BGRA), painted whole again first.
+    pub fn read_back(&self) -> Option<Bitmap> {
+        let mut s = self.state.try_borrow_mut().ok()?;
+        s.whole = true;
+        let mut target = s.target.take()?;
+        let painted = s.paint_into(&mut target, None);
+        let pixels = painted.ok().and_then(|()| target.read_back().ok());
+        let _ = target.present();
+        s.target = Some(target);
+        pixels
+    }
+
+    /// The capture's auto-save ended after this window opened from its card: a window
+    /// still without a file takes `path` and its name in the title (More then offers Save
+    /// over it); one the user has saved meanwhile keeps its own. Whether the drawing counts
+    /// as modified does not change: the file holds the picture the window opened with.
+    pub fn file_saved(&self, path: PathBuf) {
+        let hwnd = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if s.closed || s.file.is_some() {
+                return;
+            }
+            s.file = Some(path);
+            s.hwnd
+        };
+        let title = HSTRING::from(self.title());
+        // SAFETY: our window, on this thread; the string lives through the call.
+        let _ = unsafe { SetWindowTextW(hwnd, &title) };
+    }
+
+    /// Turns the automatic copy of edits on or off (`auto_copy_edits` changed).
+    pub fn set_auto_copy(&self, on: bool) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.auto_copy = on;
+        }
+    }
+
+    /// The colour picker's "Copy on click" and its format, from the settings (they changed,
+    /// or the toggle was turned in another window, the overlay's or an editor's); the
+    /// picker's bar shows the toggle so.
+    pub fn set_picker_options(&self, copy_on_click: bool, format: PickerCopyFormat) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.picker_copy_on_click = copy_on_click;
+            s.picker_copy_format = format;
+            if s.picker.is_some() {
+                s.picker_bar_again();
+                s.schedule();
+            }
+        }
+    }
+
+    /// What the window asks Core to do, since the last call.
+    pub fn take_requests(&self) -> Vec<EditorRequest> {
+        self.state
+            .try_borrow_mut()
+            .map(|mut s| std::mem::take(&mut s.requests))
+            .unwrap_or_default()
+    }
+
+    /// Core could not open the screenshots folder this window asked for
+    /// ([`EditorRequest::OpenFolder`]): the window says so in its toast, as the clip window
+    /// says its own.
+    pub fn folder_failed(&self) {
+        if let Ok(mut s) = self.state.try_borrow_mut()
+            && !s.closed
+        {
+            s.show_toast(ToastKind::Problem, FOLDER_FAILED.into());
+        }
+    }
+
+    /// The handle to wait on before the next frame, when one waits for the display.
+    pub fn frame_waits(&self) -> Option<HANDLE> {
+        let s = self.state.try_borrow().ok()?;
+        if s.closed || !s.deferred {
+            return None;
+        }
+        s.target.as_ref().and_then(Target::frame_waitable)
+    }
+
+    /// Paints the frame that waits, when `signalled` is this window's handle from
+    /// [`Editor::frame_waits`] (whose signal the wait took), or `None` (the wait timed out),
+    /// or the swap chain is ready anyway.
+    pub fn on_frame(&self, signalled: Option<HANDLE>) {
+        let Ok(mut s) = self.state.try_borrow_mut() else {
+            return;
+        };
+        if s.closed || !s.deferred {
+            return;
+        }
+        let mine = s.target.as_ref().and_then(Target::frame_waitable);
+        let ready = signalled.is_none()
+            || (signalled.is_some() && signalled == mine)
+            || s.target.as_mut().is_some_and(Target::frame_ready);
+        if ready {
+            s.paint_logged();
+        }
+    }
+
+    /// Follows a graphics reset another window saw first (Core calls it when the shared
+    /// renderer's [`Renderer::generation`] changed): the swap chain and the picture are made
+    /// again on the new device and the window repaints. Nothing when they are on the
+    /// device in use.
+    pub fn follow_device(&self) {
+        let Ok(mut s) = self.state.try_borrow_mut() else {
+            return;
+        };
+        if s.closed || !s.needs_recovery() {
+            return;
+        }
+        if s.recover() {
+            s.paint_logged();
+        }
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        let hwnd = self.state.borrow().hwnd;
+        let closed = self.state.borrow().closed;
+        if !closed {
+            // SAFETY: our window, on its own thread; the state pointer is cleared first so
+            // no message reaches the state while it is destroyed.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: GWLP_USERDATA is 0 or the pointer `Editor` stored: its `RefCell<State>`,
+    // which outlives the window (the pointer is cleared before the window is destroyed and
+    // before the state is freed). All of this runs on the thread that owns both.
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
+        if msg == WM_DPICHANGED
+            && let Some(cell) = ptr.as_ref()
+        {
+            // SAFETY: for WM_DPICHANGED, lParam points to the suggested window rectangle.
+            let r = *(lp.0 as *const RECT);
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            };
+            state.dpi_changing(wp);
+            drop(state);
+            // With the state free, so the WM_GETMINMAXINFO and WM_SIZE this sends reach
+            // it: the least size at the new scale holds, and the size is recorded.
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.dpi_changed();
+            }
+            return LRESULT(0);
+        }
+        if let Some(cell) = ptr.as_ref()
+            && let Ok(mut state) = cell.try_borrow_mut()
+            && let Some(result) = state.handle(msg, wp, lp)
+        {
+            return result;
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+impl State {
+    // ---------- Geometry ----------
+
+    fn px(&self, dip: f32) -> i32 {
+        dip_to_px(dip, self.scale)
+    }
+
+    /// The client area, window pixels.
+    fn client_rect(&self) -> Rect {
+        Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        }
+    }
+
+    fn full(&self) -> Rect {
+        Rect {
+            left: 0,
+            top: 0,
+            right: self.picture.size.w as i32,
+            bottom: self.picture.size.h as i32,
+        }
+    }
+
+    /// The part of the picture shown: all of it while cropping, else the crop.
+    fn visible(&self) -> Rect {
+        if self.crop.is_some() {
+            return self.full();
+        }
+        self.markup.doc.crop().unwrap_or_else(|| self.full())
+    }
+
+    fn canvas(&self) -> Rect {
+        canvas_area(self.client, self.px(COMMAND_ROW_DIP))
+    }
+
+    fn shown(&self) -> RectF {
+        shown_rect(self.pan, self.zoom, self.visible().size())
+    }
+
+    /// From picture pixels to window pixels.
+    fn view(&self) -> ViewTransform {
+        let v = self.visible();
+        ViewTransform {
+            scale: self.zoom.factor,
+            offset: PointF {
+                x: self.pan.x - v.left as f32 * self.zoom.factor,
+                y: self.pan.y - v.top as f32 * self.zoom.factor,
+            },
+        }
+    }
+
+    /// The picture point under window pixel `p` (its centre).
+    fn picture_at(&self, p: Point) -> PointF {
+        self.view().to_picture(PointF {
+            x: p.x as f32 + 0.5,
+            y: p.y as f32 + 0.5,
+        })
+    }
+
+    /// Whether window pixel `p` shows the picture.
+    fn on_picture(&self, p: Point) -> bool {
+        let at = PointF {
+            x: p.x as f32 + 0.5,
+            y: p.y as f32 + 0.5,
+        };
+        let s = self.shown();
+        self.canvas().contains(p)
+            && at.x >= s.left
+            && at.x < s.right
+            && at.y >= s.top
+            && at.y < s.bottom
+    }
+
+    /// The crop rectangle on screen.
+    fn crop_on_screen(&self) -> Option<Rect> {
+        let c = self.crop?;
+        let v = self.view();
+        let a = v.point(PointF {
+            x: c.left as f32,
+            y: c.top as f32,
+        });
+        let b = v.point(PointF {
+            x: c.right as f32,
+            y: c.bottom as f32,
+        });
+        Some(Rect {
+            left: a.x.round() as i32,
+            top: a.y.round() as i32,
+            right: b.x.round() as i32,
+            bottom: b.y.round() as i32,
+        })
+    }
+
+    /// The zoom that fits the picture in the window ("Best fit").
+    fn fit_zoom(&self) -> Zoom {
+        Zoom::fit(
+            self.visible().size(),
+            fit_viewport(self.canvas(), self.scale),
+        )
+    }
+
+    /// Zooms to fit the window and centres the picture, at once.
+    fn fit(&mut self) {
+        self.zoom_glide = None;
+        self.zoom = self.fit_zoom();
+        self.fitted = true;
+        self.pan = PointF { x: 0.0, y: 0.0 };
+        self.clamp();
+        self.whole = true;
+        self.sync_zoom_slider();
+    }
+
+    /// The open zoom flyout's slider and percentage show the zoom as it is now.
+    fn sync_zoom_slider(&mut self) {
+        let fit = self.fit_zoom().factor;
+        let factor = self.zoom.factor;
+        if let Some(f) = &mut self.markup.flyout {
+            let percent = (factor * 100.0).round() as u32;
+            f.set_zoom(zoom_slider_position(factor, fit), percent);
+        }
+    }
+
+    /// The zoom slider pressed or dragged at `x`: the zoom its position stands for, about
+    /// the canvas's centre, at once.
+    fn zoom_slide(&mut self, x: i32) {
+        let Some(s) = self
+            .markup
+            .flyout
+            .as_ref()
+            .filter(|f| f.kind == FlyoutKind::Zoom)
+            .and_then(|f| f.slider)
+        else {
+            return;
+        };
+        let factor = zoom_at_slider(s.value_at(x), self.fit_zoom().factor);
+        if factor != self.zoom.factor {
+            let (z, pan) = self.zoom.set(factor, self.canvas_centre(), self.pan);
+            self.set_view(z, pan);
+        }
+    }
+
+    /// The arrow keys on the zoom slider: `n` zoom steps (as Ctrl+plus and Ctrl+minus)
+    /// about the canvas's centre, kept between best fit and maximum zoom, the slider's
+    /// ends.
+    fn zoom_slider_step(&mut self, n: i32) {
+        let fit = self.fit_zoom().factor;
+        let factor = (self.zoom.factor * ZOOM_STEP.powi(n)).clamp(fit, MAX_ZOOM);
+        self.zoom_slider_to(factor);
+    }
+
+    /// Home and End on the zoom slider: best fit, or maximum zoom (`end`), its ends.
+    fn zoom_slider_end(&mut self, end: bool) {
+        let factor = if end {
+            MAX_ZOOM
+        } else {
+            self.fit_zoom().factor
+        };
+        self.zoom_slider_to(factor);
+    }
+
+    fn zoom_slider_to(&mut self, factor: f32) {
+        if factor != self.zoom.factor {
+            let (z, pan) = self.zoom.set(factor, self.canvas_centre(), self.pan);
+            self.set_view(z, pan);
+        }
+    }
+
+    fn clamp(&mut self) {
+        let v = self.visible().size();
+        let shown = (v.w as f32 * self.zoom.factor, v.h as f32 * self.zoom.factor);
+        self.pan = clamp_pan(self.pan, shown, self.canvas());
+    }
+
+    /// Zooms by `n` steps around window point `around`, at once.
+    fn zoom_by(&mut self, n: i32, around: PointF) {
+        let (z, pan) = self.zoom.step(n, around, self.pan);
+        self.set_view(z, pan);
+    }
+
+    /// The zoom and pan shown at `now`: where a zoom glides ([`ZoomGlide`]), else the
+    /// window's own.
+    fn shown_view_at(&self, now: Instant) -> (Zoom, PointF) {
+        let to = (self.zoom, self.pan);
+        let Some(g) = self.zoom_glide else { return to };
+        let t = now.saturating_duration_since(g.since).as_secs_f32() / ZOOM_GLIDE.as_secs_f32();
+        glide_view(g.from, to, snip_render::decelerate(t.min(1.0)))
+    }
+
+    /// Whether a zoom still glides at `now`.
+    fn zoom_gliding(&self, now: Instant) -> bool {
+        self.zoom_glide
+            .is_some_and(|g| now.saturating_duration_since(g.since) < ZOOM_GLIDE)
+    }
+
+    /// `change` changes the zoom (a zoom button, its key, Fit): it glides there from what
+    /// shows now, over [`ZOOM_GLIDE`] (at once with Windows' "Animation effects" off).
+    /// Input uses where it lands from now on.
+    fn glide(&mut self, change: impl FnOnce(&mut State)) {
+        let now = Instant::now();
+        let from = self.shown_view_at(now);
+        let origin = self.visible();
+        change(self);
+        self.glide_from(from, origin, now);
+    }
+
+    /// The view glides from `from` (zoom and pan), shown at `since` for the part of the
+    /// picture `origin`, to the window's own. The pan places the visible part's top-left,
+    /// so when that part changed (the crop tool on or off, a crop undone) the old pan is
+    /// first moved to the new part's top-left: the glide starts from what showed.
+    fn glide_from(&mut self, from: (Zoom, PointF), origin: Rect, since: Instant) {
+        let (zoom, pan) = from;
+        let v = self.visible();
+        let from = (
+            zoom,
+            PointF {
+                x: pan.x + (v.left - origin.left) as f32 * zoom.factor,
+                y: pan.y + (v.top - origin.top) as f32 * zoom.factor,
+            },
+        );
+        if self.animations && from != (self.zoom, self.pan) {
+            self.zoom_glide = Some(ZoomGlide { from, since });
+        }
+    }
+
+    /// A zoom or a scroll: only the canvas changes, the command row stays (the closest safe step to
+    /// `Present1`'s scroll rectangle). A zoom
+    /// gliding stops where it lands.
+    fn set_view(&mut self, zoom: Zoom, pan: PointF) {
+        self.zoom_glide = None;
+        self.zoom = zoom;
+        self.pan = pan;
+        self.fitted = false;
+        self.clamp();
+        self.parts.push(self.canvas());
+        self.sync_zoom_slider();
+    }
+
+    fn canvas_centre(&self) -> PointF {
+        let c = self.canvas();
+        PointF {
+            x: (c.left + c.right) as f32 / 2.0,
+            y: (c.top + c.bottom) as f32 / 2.0,
+        }
+    }
+
+    // ---------- Messages ----------
+
+    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        self.sync_handle_scale();
+        self.read_answers();
+        self.poll_copy();
+        if let Some(result) = self.question_message(msg, wp, lp) {
+            if !self.closed {
+                self.after_message();
+            }
+            return result;
+        }
+        let result = match msg {
+            WM_EDITOR_WAKE => Some(LRESULT(0)),
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                // SAFETY: our window; the content is DirectComposition's, nothing to paint.
+                let _ = unsafe { ValidateRect(Some(self.hwnd), None) };
+                Some(LRESULT(0))
+            }
+            WM_SIZE => {
+                self.resized();
+                Some(LRESULT(0))
+            }
+            WM_GETMINMAXINFO => {
+                self.min_size(lp);
+                Some(LRESULT(0))
+            }
+            WM_SETTINGCHANGE => {
+                if snip_win::is_theme_change(msg, lp.0) {
+                    self.theme_changed();
+                }
+                None
+            }
+            WM_POWERBROADCAST => {
+                // The energy saver may have come on or gone off.
+                self.acrylic_changed();
+                self.schedule();
+                None
+            }
+            WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+                self.set_cursor();
+                Some(LRESULT(1))
+            }
+            WM_LBUTTONDOWN => {
+                self.left_down(client_point(lp), Self::mods(wp));
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE => {
+                self.mouse_move(client_point(lp), Self::mods(wp), wp.0);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                self.left_up(client_point(lp), Self::mods(wp));
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONDOWN => Some(LRESULT(0)),
+            WM_RBUTTONUP => {
+                self.right_up(client_point(lp));
+                Some(LRESULT(0))
+            }
+            WM_MBUTTONDOWN => {
+                self.hide_tooltip();
+                if !self.pressing {
+                    self.pan_drag = Some((client_point(lp), self.pan));
+                    self.press();
+                }
+                Some(LRESULT(0))
+            }
+            WM_MBUTTONUP => {
+                if self.pan_drag.take().is_some() {
+                    self.release();
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                self.wheel(msg == WM_MOUSEHWHEEL, wp, lp, Instant::now());
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                self.tracking_leave = false;
+                self.markup.hover(None);
+                if let Some(k) = &mut self.picker {
+                    k.bar.hover(None);
+                }
+                self.scan.shared.chip_hover = None;
+                self.hide_tooltip();
+                self.magnifier = None;
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                if !self.releasing && lp.0 != self.hwnd.0 as isize {
+                    self.capture_lost();
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == scan_glow::SCAN_GLOW_TIMER => {
+                self.scan_glow_due();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == TOOLTIP_TIMER => {
+                self.show_tooltip();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == WHEEL_TIMER => {
+                // SAFETY: our window and timer.
+                let _ = unsafe { KillTimer(Some(self.hwnd), WHEEL_TIMER) };
+                if std::mem::take(&mut self.wheeling) {
+                    // The settled frame: the picture with its fine interpolation.
+                    self.parts.push(self.canvas());
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == CHECK_TIMER => {
+                self.arm_check_timer();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == TOAST_TIMER => {
+                // SAFETY: our window and timer.
+                let _ = unsafe { KillTimer(Some(self.hwnd), TOAST_TIMER) };
+                self.toast_frame();
+                Some(LRESULT(0))
+            }
+            // Polled above.
+            WM_TIMER if wp.0 == COPY_TIMER => Some(LRESULT(0)),
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = (wp.0 & 0xffff) as u16;
+                let ctrl = key_down(VK_CONTROL.0);
+                let shift = key_down(VK_SHIFT.0);
+                // The key's flags: Alt held (the context code), and a key held down.
+                let mods = ArrowMods {
+                    ctrl,
+                    shift,
+                    alt: lp.0 & (1 << 29) != 0,
+                };
+                let repeat = lp.0 & (1 << 30) != 0;
+                // The colour picker's bar first, as on the overlay (Alt+Down comes as a
+                // system key).
+                // Then the keyboard focus's keys (the command row, the flyout, the arrows).
+                if (!ctrl && self.picker_key(vk, shift, msg == WM_SYSKEYDOWN))
+                    || self.focus_key(vk, mods, repeat)
+                {
+                    self.hide_tooltip();
+                    Some(LRESULT(0))
+                } else if msg == WM_SYSKEYDOWN {
+                    None
+                } else {
+                    match editor_key(vk, ctrl) {
+                        Some(k) => {
+                            self.hide_tooltip();
+                            self.key(k);
+                            Some(LRESULT(0))
+                        }
+                        None => None,
+                    }
+                }
+            }
+            // The context-menu key or Shift+F10, which Windows turns into this message
+            // with no point; a right click is the window's own (WM_RBUTTONUP).
+            WM_CONTEXTMENU if lp.0 as i32 == -1 => {
+                self.hide_tooltip();
+                self.context_menu_by_key();
+                Some(LRESULT(0))
+            }
+            WM_CLOSE => {
+                self.close_asked();
+                Some(LRESULT(0))
+            }
+            _ => None,
+        };
+        if !self.closed {
+            self.after_message();
+        }
+        result
+    }
+
+    fn mods(wp: WPARAM) -> Mods {
+        // MK_SHIFT.
+        Mods {
+            shift: wp.0 & 0x4 != 0,
+        }
+    }
+
+    /// The tools place the rotation handle in picture pixels: as many to a DIP as the zoom
+    /// and the monitor's scale make.
+    fn sync_handle_scale(&mut self) {
+        let per_dip = self.scale as f32 / 100.0 / self.zoom.factor.max(f32::EPSILON);
+        self.markup.tools.set_handle_scale(per_dip);
+    }
+
+    /// After each message: the automatic copy, then the frame.
+    fn after_message(&mut self) {
+        self.sync_handle_scale();
+        let pressed = self.markup.pressed() || self.crop_drag.is_some();
+        let before = self.auto;
+        let mut go = self.auto.settle(self.auto_copy, pressed);
+        if !go && self.auto_copy && self.copy_back.is_some() && self.auto != before {
+            // A newer step while the last one's picture is still on the graphics card (the
+            // step made a copy wanted): that picture never reaches the clipboard, this
+            // one goes instead.
+            go = self.auto.answered();
+        }
+        if go {
+            self.copy(false);
+        }
+        self.schedule();
+        self.wheeled = false;
+    }
+
+    fn press(&mut self) {
+        self.pressing = true;
+        if self.show {
+            // SAFETY: our window, on its thread.
+            unsafe { SetCapture(self.hwnd) };
+        }
+    }
+
+    fn release(&mut self) {
+        self.pressing = false;
+        if self.show {
+            self.releasing = true;
+            // SAFETY: plain call; it sends WM_CAPTURECHANGED, which `releasing` marks ours.
+            let _ = unsafe { ReleaseCapture() };
+            self.releasing = false;
+        }
+    }
+
+    /// The capture went elsewhere mid-press (another window took it, Alt+Tab): what the
+    /// press was doing is dropped.
+    fn capture_lost(&mut self) {
+        if !self.pressing && !self.markup.pressed() {
+            return;
+        }
+        self.pressing = false;
+        if let Some(id) = self.scan.chip_press.take() {
+            self.chip_look(id, ControlState::Normal);
+        }
+        let e = self.markup.capture_lost();
+        self.auto.note(e);
+        if let Some(d) = self.crop_drag.take() {
+            self.crop = Some(d.original);
+        }
+        self.pan_drag = None;
+        if let Some(k) = &mut self.picker {
+            k.pressed = false;
+        }
+        self.markup.refresh_toolbar();
+        self.unpress_buttons(None);
+    }
+
+    /// Ends any press under way as a lost capture does, and lets go of the capture: before
+    /// a modal dialog, whose loop takes the capture while this window's state is busy (so
+    /// its WM_CAPTURECHANGED never reaches [`State::capture_lost`]), and on a lost release.
+    fn end_press(&mut self) {
+        if !self.pressing && !self.markup.pressed() {
+            return;
+        }
+        self.capture_lost();
+        self.release();
+    }
+
+    fn left_down(&mut self, p: Point, mods: Mods) {
+        self.hide_tooltip();
+        self.row_focus = None;
+        self.flyout_focus = None;
+        if self.pressing {
+            return;
+        }
+        // The colour picker's bar, as on the overlay: a press anywhere else while its menu is
+        // open only closes the menu; one on the bar acts on release.
+        if let Some(k) = &mut self.picker
+            && k.bar.menu_open()
+            && !over_bar(&k.bar, p)
+        {
+            k.bar.click(p);
+            return;
+        }
+        let on_controls = self.markup.over_controls(p);
+        let flyout_open = self.markup.flyout.is_some();
+        if !on_controls
+            && !flyout_open
+            && let Some(k) = &mut self.picker
+            && over_bar(&k.bar, p)
+        {
+            if let Some(id) = k.bar.hit(p)
+                && let Some(c) = k.bar.controls.iter_mut().find(|c| c.id == id)
+                && c.state != ControlState::Checked
+            {
+                c.state = ControlState::Pressed;
+            }
+            k.pressed = true;
+            self.press();
+            return;
+        }
+        // A QR chip, under the controls: its buttons act on release.
+        if !on_controls && let Some((_, button)) = self.chip_at(p) {
+            self.markup.close_flyout();
+            self.scan.chip_press = button;
+            if let Some(id) = button {
+                self.chip_look(id, ControlState::Pressed);
+            }
+            self.press();
+            return;
+        }
+        // The crop rectangle's handles, under the controls.
+        if self.crop.is_some() && !on_controls {
+            if self.markup.close_flyout() {
+                return;
+            }
+            if let (Some(on_screen), Some(original)) = (self.crop_on_screen(), self.crop) {
+                let reach = self.px(8.0);
+                if let Some(handle) = crop_handle_at(on_screen, p, reach) {
+                    self.crop_drag = Some(CropDrag {
+                        handle,
+                        from: self.picture_at(p),
+                        original,
+                    });
+                    self.press();
+                }
+            }
+            return;
+        }
+        // The colour picker picks on the picture (a press while a flyout is open only closes
+        // it, as for every tool).
+        if self.markup.tools.tool() == Tool::ColorPicker && !on_controls && !flyout_open {
+            if self.on_picture(p) {
+                self.pick(p);
+            }
+            return;
+        }
+        let at = self.picture_at(p);
+        let on_picture = self.on_picture(p);
+        let route = self
+            .markup
+            .route_canvas(p, at, on_picture, PointerKind::Down, mods);
+        self.press();
+        // Never on a window that does not show (tests): the history is the real pointer's.
+        self.ink = (self.show && self.markup.inking()).then(|| {
+            InkTrail::new(MovePoint {
+                at: self.to_screen(p),
+                time: snip_win::message_time(),
+            })
+        });
+        match route {
+            Route::ToTool(e) => self.auto.note(e),
+            Route::ToToolbar(id) => {
+                if let Some(bar) = self.markup.shown_toolbar_mut()
+                    && let Some(c) = bar.controls.iter_mut().find(|c| c.id == id)
+                    && c.state != ControlState::Checked
+                {
+                    c.state = ControlState::Pressed;
+                }
+            }
+            Route::ToFlyout(id @ (ControlId::Thickness | ControlId::BlurStrength)) => {
+                self.click_flyout(id, p);
+            }
+            Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
+            Route::ToText => self.select_words(p, true),
+            Route::ToFlyout(_) | Route::ToSelection | Route::Swallowed => {}
+        }
+    }
+
+    /// `buttons` is the message's MK_ flags.
+    fn mouse_move(&mut self, p: Point, mods: Mods, buttons: usize) {
+        let held = if self.pan_drag.is_some() {
+            MK_MBUTTON
+        } else {
+            MK_LBUTTON
+        };
+        if (self.pressing || self.markup.pressed()) && buttons & held == 0 {
+            // The release went elsewhere: a modal dialog or another window took the capture
+            // while this one could not hear it. As for a lost capture, the press is dropped
+            // (the overlay's handle_move does the same).
+            self.end_press();
+        }
+        if !self.tracking_leave && self.show {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
+            self.tracking_leave = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+        }
+        if let Some((from, pan)) = self.pan_drag {
+            let to = PointF {
+                x: pan.x + (p.x - from.x) as f32,
+                y: pan.y + (p.y - from.y) as f32,
+            };
+            self.set_view(self.zoom, to);
+            return;
+        }
+        if let Some(d) = self.crop_drag {
+            let now = self.picture_at(p);
+            let (dx, dy) = (
+                (now.x - d.from.x).round() as i32,
+                (now.y - d.from.y).round() as i32,
+            );
+            self.crop = Some(drag_crop(d.original, d.handle, dx, dy, self.full()));
+            return;
+        }
+        if self.markup.inking() && self.ink.is_some() {
+            self.add_ink(p, mods);
+            return;
+        }
+        if self.markup.pressed() {
+            let at = self.picture_at(p);
+            match self
+                .markup
+                .route_canvas(p, at, false, PointerKind::Move, mods)
+            {
+                Route::ToTool(e) => self.auto.note(e),
+                Route::ToFlyout(ControlId::Thickness | ControlId::BlurStrength) => {
+                    let e = self.markup.slide(p.x, &self.layout);
+                    self.auto.note(e);
+                }
+                Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
+                Route::ToText => self.select_words(p, false),
+                _ => {}
+            }
+            return;
+        }
+        if self.pressing {
+            // A press on a QR chip: nothing follows the pointer.
+            return;
+        }
+        // Nothing held: hover, the tooltip's wait, the colour picker's magnifier.
+        self.markup.hover(Some(p));
+        let on_markup = self.markup.over_controls(p);
+        // The picker's bar, under the flyouts; no tooltip while its menu is open.
+        let on_picker = self.picker.as_mut().and_then(|k| {
+            k.bar.hover((!on_markup).then_some(p));
+            (!on_markup && !k.bar.menu_open())
+                .then(|| k.bar.hit(p))
+                .flatten()
+        });
+        // A QR chip's button looks hovered, unless the toolbar or the flyout lies over it.
+        self.scan.shared.chip_hover = (!self.over_controls(p))
+            .then(|| self.chip_at(p).and_then(|(_, b)| b))
+            .flatten();
+        let on = self
+            .markup
+            .shown_toolbar()
+            .and_then(|b| b.hit(p))
+            .or(on_picker)
+            .or(self.scan.shared.chip_hover);
+        if self.tip_warm.is_some_and(|r| !r.contains(p)) {
+            self.tip_warm = None;
+        }
+        if on != self.resting {
+            // Between buttons the bar stays warm.
+            let warm = self.tip_warm;
+            self.hide_tooltip();
+            self.tip_warm = warm;
+            self.resting = on;
+            if on == Some(ControlId::ColorPick) {
+                self.prepare_picker();
+            }
+            if on.is_some() && warm.is_some() {
+                // A tooltip showed on this bar: the next one replaces it at once.
+                self.show_tooltip();
+            } else if on.is_some() {
+                let ms = snip_win::mouse_hover_time().as_millis() as u32;
+                // SAFETY: our window and timer.
+                unsafe { SetTimer(Some(self.hwnd), TOOLTIP_TIMER, ms, None) };
+            }
+        }
+        let picking = self.markup.tools.tool() == Tool::ColorPicker;
+        if !picking {
+            self.painted = None;
+        }
+        self.magnifier = (picking && self.on_picture(p) && !self.over_controls(p)).then(|| {
+            let at = self.picture_at(p);
+            let px = Point {
+                x: at.x.floor() as i32,
+                y: at.y.floor() as i32,
+            };
+            let bounds = Rect {
+                left: 0,
+                top: 0,
+                right: self.client.w as i32,
+                bottom: self.client.h as i32,
+            };
+            let (pixels, origin) = self.painted();
+            (
+                magnifier(p, bounds, self.scale),
+                cells_around(&pixels, origin, px),
+            )
+        });
+    }
+
+    fn left_up(&mut self, p: Point, mods: Mods) {
+        if self.crop_drag.take().is_some() {
+            self.release();
+            return;
+        }
+        if let Some(k) = &mut self.picker
+            && std::mem::take(&mut k.pressed)
+        {
+            for c in &mut k.bar.controls {
+                if c.state == ControlState::Pressed {
+                    c.state = ControlState::Normal;
+                }
+            }
+            let response = k.bar.click(p);
+            k.bar.hover(Some(p));
+            self.release();
+            if let BarResponse::Activated(id) = response {
+                self.picker_act(id);
+            }
+            return;
+        }
+        if let Some(id) = self.scan.chip_press.take() {
+            self.release();
+            self.chip_look(id, ControlState::Normal);
+            if self.chip_at(p).and_then(|(_, b)| b) == Some(id) {
+                self.click_chip(id);
+            }
+            return;
+        }
+        if !self.markup.pressed() {
+            if self.pressing && self.pan_drag.is_none() {
+                self.release();
+            }
+            return;
+        }
+        if self.markup.inking() && self.ink.is_some() {
+            // The stroke first takes the path up to where it ends.
+            self.add_ink(p, mods);
+        }
+        self.ink = None;
+        let at = self.picture_at(p);
+        let route = self
+            .markup
+            .route_canvas(p, at, false, PointerKind::Up, mods);
+        self.release();
+        self.unpress_buttons(Some(p));
+        match route {
+            Route::ToTool(e) => self.auto.note(e),
+            Route::ToToolbar(id) => self.click_toolbar(id),
+            Route::ToFlyout(
+                ControlId::Thickness | ControlId::BlurStrength | ControlId::ZoomLevel,
+            ) => {}
+            Route::ToFlyout(id) => self.click_flyout(id, p),
+            Route::ToSelection | Route::ToText | Route::Swallowed => {}
+        }
+        self.markup.refresh_toolbar();
+        self.unpress_buttons(Some(p));
+    }
+
+    /// Adds to the stroke the pointer's positions up to the move message's `p` (window
+    /// pixels), oldest first ([`InkTrail::take`]).
+    fn add_ink(&mut self, p: Point, mods: Mods) {
+        let origin = self.to_screen(Point { x: 0, y: 0 });
+        let m = MovePoint {
+            at: self.to_screen(p),
+            time: snip_win::message_time(),
+        };
+        let Some(ink) = &mut self.ink else { return };
+        for q in ink.take(m, false, snip_win::move_history) {
+            let q = Point {
+                x: q.x - origin.x,
+                y: q.y - origin.y,
+            };
+            let at = self.picture_at(q);
+            if let Route::ToTool(e) =
+                self.markup
+                    .route_canvas(q, at, false, PointerKind::Move, mods)
+            {
+                self.auto.note(e);
+            }
+        }
+    }
+
+    /// `p` (window pixels) in screen pixels.
+    fn to_screen(&self, p: Point) -> Point {
+        let mut pt = POINT { x: p.x, y: p.y };
+        // SAFETY: our window; `pt` is a live local.
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut pt) };
+        Point { x: pt.x, y: pt.y }
+    }
+
+    /// Buttons left pressed go back to rest, or hovered under `p`.
+    fn unpress_buttons(&mut self, p: Option<Point>) {
+        if let Some(bar) = self.markup.shown_toolbar_mut() {
+            for c in &mut bar.controls {
+                if c.state == ControlState::Pressed {
+                    c.state = ControlState::Normal;
+                }
+            }
+        }
+        self.markup.hover(p);
+    }
+
+    fn right_up(&mut self, p: Point) {
+        self.hide_tooltip();
+        self.row_focus = None;
+        self.flyout_focus = None;
+        if self.markup.holds_tool() {
+            // The right button during a stroke drops it, as on the overlay.
+            let e = self.markup.cancel();
+            self.auto.note(e);
+            return;
+        }
+        if self.pressing || self.crop.is_some() || !self.on_picture(p) {
+            return;
+        }
+        // In Scan text mode, on a word or a redaction: the text menu.
+        if self.open_text_menu(p) {
+            return;
+        }
+        let kind = self.context_kind();
+        let anchor = Rect {
+            left: p.x,
+            top: p.y,
+            right: p.x + 1,
+            bottom: p.y + 1,
+        };
+        self.markup.show_flyout(kind, anchor, &self.layout);
+    }
+
+    /// A wheel message at `now`: a zoom (Ctrl) about the pointer or a scroll, at once. A
+    /// zoom still gliding stops where it shows, and the wheel starts from there.
+    fn wheel(&mut self, horizontal: bool, wp: WPARAM, lp: LPARAM, now: Instant) {
+        self.wheeled = true;
+        if self.zoom_glide.is_some() {
+            (self.zoom, self.pan) = self.shown_view_at(now);
+            self.zoom_glide = None;
+            self.parts.push(self.canvas());
+            self.sync_zoom_slider();
+        }
+        if self.show {
+            // Never on a window that does not show (tests): no timer settles it there.
+            self.wheeling = true;
+            let ms = WHEEL_SETTLE.as_millis() as u32;
+            // SAFETY: our window and timer; a new SetTimer restarts it.
+            unsafe { SetTimer(Some(self.hwnd), WHEEL_TIMER, ms, None) };
+        }
+        let delta = i32::from(((wp.0 >> 16) & 0xffff) as u16 as i16);
+        let keys = wp.0 & 0xffff;
+        // The wheel's position is in screen coordinates.
+        let at = client_point(lp);
+        let mut pt = POINT { x: at.x, y: at.y };
+        // SAFETY: our window; `pt` is a live local.
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
+        let ctrl = keys & 0x8 != 0;
+        if ctrl && !horizontal {
+            let n = notches(&mut self.wheel_rest, delta);
+            if n != 0 {
+                self.zoom_by(
+                    n,
+                    PointF {
+                        x: pt.x as f32,
+                        y: pt.y as f32,
+                    },
+                );
+            }
+            return;
+        }
+        let step = self.px(SCROLL_DIP) as f32 * delta as f32 / 120.0;
+        let sideways = horizontal || keys & 0x4 != 0;
+        let pan = if sideways {
+            // WM_MOUSEHWHEEL: positive is to the right, so the picture moves left.
+            let sign = if horizontal { -1.0 } else { 1.0 };
+            PointF {
+                x: self.pan.x + sign * step,
+                y: self.pan.y,
+            }
+        } else {
+            PointF {
+                x: self.pan.x,
+                y: self.pan.y + step,
+            }
+        };
+        self.set_view(self.zoom, pan);
+    }
+
+    fn key(&mut self, k: EditorKey) {
+        let cropping = self.crop.is_some();
+        match k {
+            EditorKey::Escape => {
+                if self.markup.close_flyout() {
+                } else if self.picker.is_some() {
+                    // The picker's bar: its menu closes, else Back.
+                    self.picker_key(VK_ESCAPE.0, false, false);
+                } else if self.markup.holds_tool() {
+                    let e = self.markup.cancel();
+                    self.auto.note(e);
+                } else if cropping {
+                    self.end_crop(false);
+                } else if self.markup.scan_text_on() {
+                    // Scan text mode ends, its words and a scan under way with it.
+                    self.drop_scan();
+                }
+            }
+            EditorKey::Enter if cropping => self.end_crop(true),
+            EditorKey::Enter => {
+                if self.markup.flyout.is_none() {
+                    self.picker_key(VK_RETURN.0, false, false);
+                }
+            }
+            _ if cropping => {}
+            // With words selected, Ctrl+C copies them (Copy selected text).
+            EditorKey::Copy
+                if self.markup.scan_text_on() && self.scan.shared.selected.is_some() =>
+            {
+                self.copy_selected_text();
+            }
+            EditorKey::Copy => {
+                self.finish_drag();
+                self.copy(true);
+            }
+            EditorKey::SelectAll => {
+                if self.markup.scan_text_on() {
+                    self.select_all_words();
+                }
+            }
+            EditorKey::SaveAs => {
+                self.finish_drag();
+                self.save_as();
+            }
+            EditorKey::Undo => self.history(true),
+            EditorKey::Redo => self.history(false),
+            EditorKey::Blur => {
+                if let Some(e) = self.markup.choose_blur(&self.layout) {
+                    self.auto.note(e);
+                }
+            }
+            EditorKey::Select => {
+                if let Some(e) = self.markup.choose_select(&self.layout) {
+                    self.auto.note(e);
+                }
+            }
+            EditorKey::Fit => self.glide(State::fit),
+            EditorKey::ZoomIn => self.glide(|s| s.zoom_by(1, s.canvas_centre())),
+            EditorKey::ZoomOut => self.glide(|s| s.zoom_by(-1, s.canvas_centre())),
+            EditorKey::Delete => {
+                if self.markup.delete_selected() {
+                    self.auto.note(Effect::Changed);
+                    self.markup.refresh_toolbar();
+                }
+            }
+        }
+    }
+
+    /// A tool's drag under way ends where it last went, as one undo step, before a copy or
+    /// a save, so the output holds it.
+    fn finish_drag(&mut self) {
+        let e = self.markup.finish_drag();
+        if e == Effect::Changed {
+            self.markup.refresh_toolbar();
+        }
+        self.auto.note(e);
+    }
+
+    /// Undo (`back`) or redo; a step that changed the crop shows the new part fitted.
+    fn history(&mut self, back: bool) {
+        let crop = self.markup.doc.crop();
+        let e = if back {
+            self.markup.undo()
+        } else {
+            self.markup.redo()
+        };
+        self.markup.refresh_toolbar();
+        self.auto.note(e);
+        if self.markup.doc.crop() != crop {
+            self.crop_changed(crop);
+        }
+    }
+
+    /// An undo or redo changed the crop from `old`: the view glides to the new part
+    /// fitted, and the words of the old one go.
+    fn crop_changed(&mut self, old: Option<Rect>) {
+        self.drop_scan();
+        let now = Instant::now();
+        let from = self.shown_view_at(now);
+        let origin = match self.crop {
+            Some(_) => self.full(),
+            None => old.unwrap_or_else(|| self.full()),
+        };
+        self.fit();
+        self.glide_from(from, origin, now);
+    }
+
+    fn click_toolbar(&mut self, id: ControlId) {
+        match id {
+            ControlId::Crop => self.start_crop(),
+            ControlId::CropApply => self.end_crop(true),
+            ControlId::CropCancel => self.end_crop(false),
+            // A toggle: a second click ends Scan text mode.
+            ControlId::ScanText if self.markup.scan_text_on() => self.leave_scan_text(),
+            ControlId::ScanText => self.start_scan(),
+            ControlId::CopyAllText => self.copy_all_text(),
+            ControlId::CopySelectedText => self.copy_selected_text(),
+            ControlId::QuickRedact => {
+                self.markup.close_flyout();
+                self.quick_redact();
+            }
+            ControlId::ColorPick => {
+                // As a drawing tool does, the colour picker ends Scan text mode.
+                self.markup.set_scan_text(false);
+                self.markup.close_flyout();
+                // Chosen again it has no flyout: picking goes on.
+                if self.markup.tools.tool() != Tool::ColorPicker {
+                    self.open_picker();
+                }
+            }
+            ControlId::Zoom => self.toggle_flyout(FlyoutKind::Zoom),
+            ControlId::More => self.toggle_flyout(FlyoutKind::More {
+                save: self.file.is_some(),
+            }),
+            ControlId::SaveAs => {
+                self.markup.close_flyout();
+                self.save_as();
+            }
+            ControlId::Copy => {
+                self.markup.close_flyout();
+                self.copy(true);
+            }
+            _ => {
+                let crop = self.markup.doc.crop();
+                if let Some(e) = self.markup.click_toolbar(id, &self.layout) {
+                    self.auto.note(e);
+                }
+                if self.markup.doc.crop() != crop {
+                    self.crop_changed(crop);
+                }
+            }
+        }
+    }
+
+    fn toggle_flyout(&mut self, kind: FlyoutKind) {
+        let same = self
+            .markup
+            .flyout
+            .as_ref()
+            .is_some_and(|f| std::mem::discriminant(&f.kind) == std::mem::discriminant(&kind));
+        if same {
+            self.markup.close_flyout();
+        } else {
+            self.markup.open_flyout_of(kind, &self.layout);
+            self.sync_zoom_slider();
+        }
+    }
+
+    fn click_flyout(&mut self, id: ControlId, p: Point) {
+        let close = |s: &mut State| {
+            s.markup.close_flyout();
+        };
+        match id {
+            ControlId::ZoomIn => {
+                close(self);
+                self.glide(|s| s.zoom_by(1, s.canvas_centre()));
+            }
+            ControlId::ZoomOut => {
+                close(self);
+                self.glide(|s| s.zoom_by(-1, s.canvas_centre()));
+            }
+            ControlId::ZoomFit => {
+                close(self);
+                self.glide(State::fit);
+            }
+            ControlId::ZoomActual => {
+                close(self);
+                self.glide(|s| {
+                    let (z, pan) = s.zoom.set(1.0, s.canvas_centre(), s.pan);
+                    s.set_view(z, pan);
+                });
+            }
+            ControlId::MoreSave => {
+                close(self);
+                self.save_over_file();
+            }
+            ControlId::MoreFolder => {
+                close(self);
+                self.requests.push(EditorRequest::OpenFolder);
+            }
+            ControlId::MenuCopy => {
+                close(self);
+                self.copy(true);
+            }
+            ControlId::MenuSaveAs => {
+                close(self);
+                self.save_as();
+            }
+            ControlId::MenuDelete => {
+                close(self);
+                if self.markup.delete_selected() {
+                    self.auto.note(Effect::Changed);
+                    self.markup.refresh_toolbar();
+                }
+            }
+            ControlId::MenuUndo => {
+                close(self);
+                self.history(true);
+            }
+            ControlId::MenuRedo => {
+                close(self);
+                self.history(false);
+            }
+            ControlId::TextMenu(item) => {
+                close(self);
+                self.text_menu_item(item);
+            }
+            ControlId::RemoveAllRedactions => {
+                close(self);
+                self.edit_redactions(|_, doc, _| remove_all_redactions(doc).into());
+            }
+            _ => {
+                let e = self.markup.click_flyout(id, p, &self.layout);
+                self.auto.note(e);
+            }
+        }
+    }
+
+    // ---------- Scan text ----------
+
+    /// "Scan text" was clicked: Scan text mode starts, and unless the picture's words (as
+    /// cropped now) are found or being found, that part of the picture goes to the
+    /// recogniser. It is in memory already: nothing is read back.
+    fn start_scan(&mut self) {
+        if !self.text.enabled() {
+            return;
+        }
+        self.markup.set_scan_text(true);
+        let part = self.markup.doc.crop().unwrap_or_else(|| self.full());
+        let found = matches!(
+            self.text.state(),
+            TextState::Running { .. } | TextState::Ready { .. }
+        );
+        if found && self.scan.part == Some(part) {
+            // The words kept show again, none selected.
+            self.scan.shared.deselect();
+            return;
+        }
+        self.cancel_scan();
+        let full = self.full();
+        if part.is_empty() || part.intersect(&full) != Some(part) {
+            warn!("text: the crop lies outside the picture");
+            return;
+        }
+        self.scan.part = Some(part);
+        self.scan.shared.origin = Some(Point {
+            x: part.left,
+            y: part.top,
+        });
+        let sink = self.text_sink();
+        // The picture is shared, not copied: the recognition thread cuts the crop out and
+        // whitens what is transparent ([`snip_ocr::Job::part`]).
+        let crop = (part != full).then_some(part);
+        if self
+            .text
+            .start_shared(Arc::clone(&self.picture), crop, &sink)
+            .is_some()
+        {
+            self.markup.set_scanning(true);
+            self.start_scan_glow();
+        } else if let Some(status) = self.text.status() {
+            // The recognition thread could not start.
+            self.show_toast(status_kind(&status), status.into());
+        }
+    }
+
+    /// "Scan text" clicked in Scan text mode: the mode ends, as when a drawing tool is
+    /// picked. The words (or a scan under way) stay for this part, hidden and none
+    /// selected, so Ctrl+C copies the picture again.
+    fn leave_scan_text(&mut self) {
+        self.markup.set_scan_text(false);
+        self.scan.shared.deselect();
+    }
+
+    /// A recognition's result: kept only when it belongs to the scan running.
+    /// Then the words and the QR codes' chips show, with a hint on how to select the
+    /// words, or the notice says why there are none.
+    fn text_done(&mut self, done: Done) {
+        let running =
+            matches!(self.text.state(), TextState::Running { token } if *token == done.token);
+        if !running {
+            // Late, or of an older scan: dropped.
+            return;
+        }
+        self.text.finish(done);
+        self.markup.set_scanning(false);
+        self.end_scan_glow();
+        self.scan.chips_for = None;
+        self.prepare_chips();
+        match self
+            .scan
+            .shared
+            .scan_done(&self.text, self.markup.scan_text_on())
+        {
+            AfterScan::Redact => self.apply_quick_redact(),
+            AfterScan::Status(status) => {
+                self.show_toast(status_kind(&status), status.into());
+            }
+            AfterScan::Hint => self.show_toast(ToastKind::Note, DRAG_TO_SELECT.into()),
+            AfterScan::Quiet => {}
+        }
+    }
+
+    /// Places the QR chips just found and makes what their fade in needs (their shadows
+    /// and the layer they fade in) before their first frame, painting nothing: their frames
+    /// then only paint.
+    fn prepare_chips(&mut self) {
+        self.place_chips();
+        if !self.chips_shown() || self.scan.chips.is_empty() {
+            return;
+        }
+        let Some(target) = self.target.as_mut() else {
+            return;
+        };
+        let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
+        let (dark, accent, backdrop) = (self.dark, self.accent, &self.backdrop);
+        let chips = &self.scan.chips;
+        let prepared = target.begin().and_then(|mut p| {
+            // Each once at its place, fully transparent: nothing shows.
+            for c in chips {
+                p.clip(RectF::from(grow(c.rect, reach)), |p| {
+                    p.opacity(0.0, |p| {
+                        paint_chip_with(p, c, None, dark, accent, backdrop, None, &[]);
+                    });
+                });
+            }
+            p.finish()
+        });
+        if let Err(e) = prepared {
+            warn!("editor: cannot prepare the QR chips: {e}");
+        }
+    }
+
+    /// Drops the picture's words, its chips and a scan under way, whose result is then
+    /// dropped when it comes.
+    fn cancel_scan(&mut self) {
+        self.text.cancel();
+        self.scan = Scan {
+            shared: self.scan.shared.cleared(),
+            ..Scan::default()
+        };
+        self.markup.set_scanning(false);
+        self.end_scan_glow();
+    }
+
+    /// [`State::cancel_scan`], and Scan text mode ends.
+    fn drop_scan(&mut self) {
+        self.cancel_scan();
+        self.markup.set_scan_text(false);
+    }
+
+    /// The words that show, and where their part's top-left lies (picture pixels): in
+    /// Scan text mode only, outside the crop tool.
+    fn shown_words(&self) -> Option<(&Recognised, &WordLines, Point)> {
+        if !self.markup.scan_text_on() || self.crop.is_some() {
+            return None;
+        }
+        match (self.text.state(), self.scan.shared.origin) {
+            (TextState::Ready { text, lines, .. }, Some(origin)) if !text.is_empty() => {
+                Some((text, lines, origin))
+            }
+            _ => None,
+        }
+    }
+
+    /// The highlights that show ([`State::shown_words`]), shared, for their fades.
+    fn shown_highlights(&self) -> Option<Highlights> {
+        if !self.markup.scan_text_on() || self.crop.is_some() {
+            return None;
+        }
+        match (self.text.state(), self.scan.shared.origin) {
+            (TextState::Ready { text, lines, .. }, Some(origin)) if !text.is_empty() => {
+                Some(Highlights {
+                    words: Arc::clone(text),
+                    lines: Arc::clone(lines),
+                    selected: self.scan.shared.selected,
+                    origin,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Where highlights `h` paint, in window pixels: round all their words, in the canvas.
+    fn highlights_area(&self, h: &Highlights) -> Option<Rect> {
+        let r = self.words_view(h.origin).to_target(h.lines.area()?);
+        grow(r, TEXT_LAYER_REACH_PX + 1).intersect(&self.canvas())
+    }
+
+    /// Where `chips` paint, shadows included, in window pixels.
+    fn chips_area(&self, chips: &[Chip]) -> Option<Rect> {
+        let reach = self.px(SHADOW_REACH_DIP);
+        chips
+            .iter()
+            .map(|c| grow(c.rect, reach))
+            .reduce(|a, b| a.union(&b))
+    }
+
+    /// A press (`start`) or a drag to `p` in Scan text mode: the press selects the word
+    /// under it (none off the words); the drag selects the words from the press's to the
+    /// pointer's, in reading order.
+    fn select_words(&mut self, p: Point, start: bool) {
+        let at = self.picture_at(p);
+        self.scan.shared.select_words(&self.text, at, start);
+    }
+
+    /// Ctrl+A in Scan text mode: every word is selected.
+    fn select_all_words(&mut self) {
+        self.scan.shared.select_all_words(&self.text);
+    }
+
+    /// Ctrl+C or "Copy selected text": the selected words go to the clipboard as text,
+    /// those under a redaction as `[REDACTED]`.
+    fn copy_selected_text(&mut self) {
+        if let Some(copied) = self.scan.shared.selected_text(&self.text, &self.markup.doc) {
+            self.copy_words(&copied);
+        }
+    }
+
+    /// "Copy all text": every word goes to the clipboard as text. With none, the scan's
+    /// status shows instead.
+    fn copy_all_text(&mut self) {
+        match self.scan.shared.all_text(&self.text, &self.markup.doc) {
+            Some(Ok(all)) => self.copy_words(&all),
+            Some(Err(status)) => self.show_toast(status_kind(&status), status.into()),
+            None => {}
+        }
+    }
+
+    /// Puts `text` on the clipboard, and the notice says so: "Text copied", as for a QR
+    /// code's, so it tells from a copy of the picture.
+    fn copy_words(&mut self, text: &str) {
+        if (self.copy_text)(text) {
+            self.show_toast(ToastKind::Done, QR_TEXT_COPIED.into());
+        }
+    }
+
+    /// A right-click at `p` on the picture in Scan text mode: on a redaction it opens the
+    /// text menu with Remove redaction; on a recognised word, with Copy text, Select all
+    /// and Redact text, that word selected first unless it already is. False elsewhere:
+    /// the editor's own menu opens.
+    fn open_text_menu(&mut self, p: Point) -> bool {
+        if !self.markup.scan_text_on() {
+            return false;
+        }
+        let at = self.picture_at(p);
+        let Some(on_redaction) = self.scan.shared.open_menu(&self.text, &self.markup.doc, at)
+        else {
+            return false;
+        };
+        self.markup.open_text_menu(on_redaction, p, &self.layout);
+        true
+    }
+
+    /// A click on the text menu's `item`, the menu already closed.
+    fn text_menu_item(&mut self, item: TextMenuItem) {
+        match item {
+            TextMenuItem::CopyText => self.copy_selected_text(),
+            TextMenuItem::SelectAll => self.select_all_words(),
+            TextMenuItem::RedactText => self.redact_selected_text(),
+            TextMenuItem::RemoveRedaction => {
+                if let Some(at) = self.scan.shared.menu_at.take() {
+                    self.edit_redactions(|_, doc, _| remove_redactions_at(doc, at).into());
+                }
+            }
+        }
+    }
+
+    /// "Quick redact": with the picture's words in, their email addresses and phone numbers
+    /// are covered at once (as the session's options say). A scan under way covers them
+    /// when its result comes; with none, one starts first. A failed scan says why.
+    fn quick_redact(&mut self) {
+        // The picture is in memory: nothing is ever on its way to the recogniser.
+        match self.scan.shared.quick_redact(&self.text, false) {
+            QuickRedact::Now => self.apply_quick_redact(),
+            QuickRedact::Waits => {}
+            QuickRedact::Fails(message) => {
+                self.show_toast(status_kind(&message), message.into());
+            }
+            QuickRedact::Scan => {
+                self.start_scan();
+                self.scan.shared.redact_when_ready =
+                    matches!(self.text.state(), TextState::Running { .. });
+            }
+        }
+    }
+
+    /// Quick redact on the words found, its message in the notice. No word stays selected,
+    /// so Ctrl+C copies the redacted picture.
+    fn apply_quick_redact(&mut self) {
+        self.scan.shared.deselect();
+        let opts = self.markup.redact_options();
+        self.edit_redactions(|text, doc, origin| text.quick_redact(doc, origin, opts).into());
+    }
+
+    /// Runs `edit` on the drawing with the scan's words and where their part's top-left lies
+    /// in the picture (0, 0 with no scan: then there are no words either); what it changed
+    /// repaints and its message shows in the notice.
+    fn edit_redactions(
+        &mut self,
+        edit: impl FnOnce(&TextActions, &mut snip_draw::Document, PointF) -> Cow<'static, str>,
+    ) {
+        let at = self.scan.shared.drawing_origin();
+        let text = &self.text;
+        let (said, effect) = self.markup.edit_drawing(|doc| edit(text, doc, at));
+        self.auto.note(effect);
+        self.show_toast(redaction_kind(&said), said);
+    }
+
+    /// The text menu's "Redact text": a box over each line of the selected words, one undo
+    /// step. The words are then no longer selected, so Ctrl+C copies the redacted picture.
+    fn redact_selected_text(&mut self) {
+        let Some(range) = self.scan.shared.deselect() else {
+            return;
+        };
+        self.edit_redactions(|text, doc, origin| text.redact_selection(doc, origin, range).into());
+    }
+
+    /// A click on QR chip button `id`. Copy puts what the code says on the clipboard and
+    /// the notice says so; the primary button (Open link, Send email, Call phone number)
+    /// hands the code's text to Windows. The editor stays open: it is a normal window, and
+    /// the program that opens comes in front of it.
+    fn click_chip(&mut self, id: ControlId) {
+        match qr_click(self.text.qr(), id) {
+            Some(QrClick::Copy(text)) => {
+                if (self.copy_text)(&text) {
+                    self.confirm_copy(id);
+                }
+            }
+            Some(QrClick::Open(address)) => {
+                (self.open_address)(&address);
+            }
+            None => {}
+        }
+    }
+
+    /// What the chips' places depend on: the view, the canvas and the scale.
+    fn chips_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let v = self.view();
+        (
+            v.scale.to_bits(),
+            v.offset.x.to_bits(),
+            v.offset.y.to_bits(),
+        )
+            .hash(&mut h);
+        (self.canvas(), self.scale, self.scan.shared.revision).hash(&mut h);
+        h.finish()
+    }
+
+    /// Places the QR codes' chips again when the view changed: each under its code as the
+    /// window shows it, kept inside the picture as shown. Nothing to do without codes.
+    fn place_chips(&mut self) {
+        let Some(origin) = self
+            .scan
+            .shared
+            .origin
+            .filter(|_| !self.text.qr().is_empty())
+        else {
+            self.scan.chips.clear();
+            return;
+        };
+        let key = self.chips_key();
+        if self.scan.chips_for == Some(key) {
+            return;
+        }
+        self.scan.chips_for = Some(key);
+        let view = self.view();
+        let picture = outer_px(self.shown());
+        let bounds = picture.intersect(&self.canvas()).unwrap_or(picture);
+        let on_screen = |r: Rect| {
+            let a = view.point(PointF {
+                x: (r.left + origin.x) as f32,
+                y: (r.top + origin.y) as f32,
+            });
+            let b = view.point(PointF {
+                x: (r.right + origin.x) as f32,
+                y: (r.bottom + origin.y) as f32,
+            });
+            outer_px(RectF {
+                left: a.x,
+                top: a.y,
+                right: b.x,
+                bottom: b.y,
+            })
+        };
+        self.scan.chips = (0..u8::MAX)
+            .zip(self.text.qr())
+            .map(|(index, hit)| chip_of(hit, on_screen(hit.rect), bounds, self.scale, index))
+            .collect();
+        if let Some(id) = self.scan.chip_press {
+            self.chip_look(id, ControlState::Pressed);
+        }
+    }
+
+    /// The QR chips that show: in Scan text mode only, outside the crop tool.
+    fn shown_chips(&self) -> &[Chip] {
+        if self.chips_shown() {
+            &self.scan.chips
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether the QR chips show ([`State::shown_chips`]).
+    fn chips_shown(&self) -> bool {
+        self.markup.scan_text_on() && self.crop.is_none()
+    }
+
+    /// Marks the copy buttons shown (the picker's value, the chips' Copy) with the check
+    /// showing, if any; it ends once its time is over or its button has gone
+    /// ([`CopiedCheck::mark`]).
+    fn mark_copied(&mut self) {
+        let now = Instant::now();
+        let chips: &mut [Chip] = if self.chips_shown() {
+            &mut self.scan.chips
+        } else {
+            &mut []
+        };
+        let bar = self
+            .picker
+            .iter_mut()
+            .flat_map(|k| k.bar.controls.iter_mut());
+        let copies = chips.iter_mut().map(|c| &mut c.copy);
+        self.copied.mark(bar.chain(copies), now);
+    }
+
+    /// The QR chip under `p` (the last painted, on top, first), and its button there if
+    /// any.
+    fn chip_at(&self, p: Point) -> Option<(&Chip, Option<ControlId>)> {
+        scan_state::chip_at(self.shown_chips(), p)
+    }
+
+    /// Shows QR chip button `id` in `state` (pressed, or at rest).
+    fn chip_look(&mut self, id: ControlId, state: ControlState) {
+        scan_state::chip_look(&mut self.scan.chips, id, state);
+    }
+
+    // ---------- Crop ----------
+
+    fn start_crop(&mut self) {
+        // The words stay until the crop changes the picture ([`State::end_crop`]).
+        self.markup.set_scan_text(false);
+        let e = self.markup.choose_tool(Tool::Crop);
+        self.auto.note(e);
+        self.markup.set_row(self.scale, self.client.w as i32);
+        // The whole picture glides into view round the crop, which stays where it showed.
+        self.glide(|s| {
+            s.crop = Some(s.markup.doc.crop().unwrap_or_else(|| s.full()));
+            s.fit();
+        });
+    }
+
+    /// Leaves the crop tool, applying the rectangle (`apply`, Enter or Apply: one undo
+    /// step if it changed) or not (Esc or Cancel).
+    fn end_crop(&mut self, apply: bool) {
+        let now = Instant::now();
+        let (from, origin) = (self.shown_view_at(now), self.visible());
+        let Some(r) = self.crop.take() else { return };
+        self.crop_drag = None;
+        // Recognised before the crop, or still being recognised: dropped.
+        self.drop_scan();
+        if apply {
+            let new = (r != self.full()).then_some(r);
+            if self.markup.doc.set_crop(new) {
+                self.auto.note(Effect::Changed);
+            }
+        }
+        let e = self.markup.choose_tool(Tool::Select);
+        self.auto.note(e);
+        self.markup.set_row(self.scale, self.client.w as i32);
+        // The part kept glides to fill the window.
+        self.fit();
+        self.glide_from(from, origin, now);
+    }
+
+    // ---------- Colour picker ----------
+
+    /// The colour picker becomes the tool: its bar (the overlay's) under the command row,
+    /// with no colour yet, and the magnifier at the pointer over the picture
+    /// ([`State::mouse_move`]). Back returns to the tool chosen before.
+    fn open_picker(&mut self) {
+        let back = self.markup.tools.tool();
+        let e = self.markup.choose_tool(Tool::ColorPicker);
+        self.auto.note(e);
+        self.picked = [0; 4];
+        // What was made ahead for its bar, if it still shows what lies under the bar now.
+        let bar = self.new_picker_bar();
+        let ready = self.picker_ready.take() == Some(self.picker_ready_key(&bar));
+        if !ready && self.picker_leaving.is_none() {
+            self.picker_scene = None;
+        }
+        self.picker_opened = Some((Instant::now(), ready));
+        self.picker = Some(PickerBar {
+            bar,
+            focus: None,
+            back,
+            pressed: false,
+            motion: self
+                .picker_leaving
+                .take()
+                .unwrap_or_else(|| BarAnimations::new(self.animations)),
+        });
+        info!(?back, "editor: colour picker");
+    }
+
+    /// What decides what [`State::prepare_picker`] makes for `bar`: where it is, what lies
+    /// under it (the canvas, the drawing, Scan text's highlights and chips), the theme and
+    /// the acrylic.
+    fn picker_ready_key(&self, bar: &Bar) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let area = self.picker_scene_area_of(bar);
+        (bar.rect, bar.menu.rect, area).hash(&mut h);
+        area.map(|a| self.canvas_key(a)).hash(&mut h);
+        self.markup.revision().hash(&mut h);
+        (
+            self.shown_words().map(|_| self.scan.shared.revision),
+            self.chips_print().map(|c| c.hash),
+        )
+            .hash(&mut h);
+        (self.acrylic, self.dark, self.accent, self.built_on).hash(&mut h);
+        h.finish()
+    }
+
+    /// The pointer came to the colour picker's button: what its bar's first frame needs is
+    /// made now, before the click, so that frame only paints (as the overlay makes its
+    /// picker's bar when it opens): the picture of the canvas under the bar and its format
+    /// menu (their acrylic), their blurred backdrops and shadows, and the layer the bar's
+    /// entrance fades in. Made once while it holds ([`State::picker_ready_key`]); nothing
+    /// while the picker is open or its bar still fades out (it has all that already).
+    fn prepare_picker(&mut self) {
+        if self.picker.is_some() || self.picker_leaving.is_some() {
+            return;
+        }
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        };
+        // As it opens: no colour yet.
+        let mut bar = editor_picker_bar(
+            client,
+            self.scale,
+            [0; 4],
+            self.picker_format,
+            self.picker_copy_on_click,
+        );
+        let key = self.picker_ready_key(&bar);
+        if self.picker_ready == Some(key) {
+            return;
+        }
+        let started = Instant::now();
+        self.picker_scene = None;
+        if self.acrylic
+            && let Some(area) = self.picker_scene_area_of(&bar)
+        {
+            match self.scene_under(area) {
+                Ok(target) => {
+                    self.picker_scene = Some(FlyoutScene {
+                        target,
+                        origin: Point {
+                            x: area.left,
+                            y: area.top,
+                        },
+                        key: self.canvas_key(area),
+                    });
+                }
+                Err(e) => warn!("editor: cannot paint under the colour picker's bar: {e}"),
+            }
+        }
+        let scene = self
+            .picker_scene
+            .as_ref()
+            .map(|s| (s.target.as_image(), s.origin));
+        let Some(target) = self.target.as_mut() else {
+            return;
+        };
+        let nowhere = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        let (dark, accent) = (self.dark, self.accent);
+        let backdrop = &self.picker_backdrop;
+        let behind = || {
+            scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            })
+        };
+        let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
+        let place = RectF::from(grow(bar.rect, reach));
+        let prepared = target.begin().and_then(|mut p| {
+            // Its entrance fades in a layer: one at its place, fully transparent, so
+            // Direct2D has the layer's surface before the first frame needs it. Nothing
+            // shows.
+            p.clip(place, |p| {
+                p.opacity(0.0, |p| {
+                    let settled = Motion::SETTLED;
+                    paint_bar_with(p, &bar, dark, accent, None, &settled, backdrop, behind());
+                });
+            });
+            // Clipped to nothing: the backdrops and shadows are made, nothing is drawn. The
+            // bar's, then with its format menu open.
+            bar.menu.open = true;
+            p.clip(nowhere, |p| {
+                let settled = Motion::SETTLED;
+                paint_bar_with(p, &bar, dark, accent, None, &settled, backdrop, behind());
+            });
+            p.finish()
+        });
+        if let Err(e) = prepared {
+            warn!("editor: cannot prepare the colour picker's bar: {e}");
+            return;
+        }
+        self.picker_ready = Some(key);
+        debug!(
+            us = started.elapsed().as_micros() as u64,
+            acrylic = self.picker_scene.is_some(),
+            "editor: colour picker's bar made ahead"
+        );
+    }
+
+    /// The picker's bar for the window's size and the colour, format and toggle now.
+    fn new_picker_bar(&self) -> Bar {
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        };
+        editor_picker_bar(
+            client,
+            self.scale,
+            self.picked,
+            self.picker_format,
+            self.picker_copy_on_click,
+        )
+    }
+
+    /// Makes the picker's bar again (the colour, the format or the toggle changed, or the
+    /// window), keeping its buttons' looks; its menu closes.
+    fn picker_bar_again(&mut self) {
+        let fresh = self.new_picker_bar();
+        let (color, format, on) = (self.picked, self.picker_format, self.picker_copy_on_click);
+        if let Some(k) = &mut self.picker {
+            k.bar = bar_again(&k.bar, fresh, color, format, on);
+        }
+    }
+
+    /// Picking ends: the tool `to`, no bar, no magnifier.
+    fn leave_picker(&mut self, to: Tool) {
+        let e = self.markup.choose_tool(to);
+        self.auto.note(e);
+        self.picker_goes();
+        self.magnifier = None;
+        self.copied.clear();
+    }
+
+    /// The picker is no longer the tool (another was chosen, the crop started): its bar
+    /// goes.
+    fn sync_picker(&mut self) {
+        if self.picker.is_some() && self.markup.tools.tool() != Tool::ColorPicker {
+            self.picker_goes();
+            self.magnifier = None;
+            self.copied.clear();
+        }
+    }
+
+    /// The picker's bar goes, gone for input at once: it fades out and slides up over its
+    /// acrylic, kept until it has ([`State::paint_now`]).
+    fn picker_goes(&mut self) {
+        let Some(mut k) = self.picker.take() else {
+            return;
+        };
+        let now = Instant::now();
+        k.motion.update(&k.bar, None, now);
+        k.motion.leave(now);
+        if k.motion.bar_ghost(now).is_some() {
+            if let Some(area) = self.picker_ghost_area(&k.motion, now) {
+                self.parts.push(area);
+            }
+            self.picker_leaving = Some(k.motion);
+        } else {
+            self.picker_scene = None;
+        }
+    }
+
+    /// Where the picker's bar that went still paints at `now`, its shadow and slide with it.
+    fn picker_ghost_area(&self, motion: &BarAnimations, now: Instant) -> Option<Rect> {
+        let (bar, _) = motion.bar_ghost(now)?;
+        Some(grow(bar.rect, self.px(SHADOW_REACH_DIP)))
+    }
+
+    /// Virtual-key `vk` for the picker's bar, as the overlay's takes it ([`bar_key`]),
+    /// while no flyout is open; false when it is not the bar's.
+    fn picker_key(&mut self, vk: u16, shift: bool, alt: bool) -> bool {
+        if self.markup.flyout.is_some() {
+            return false;
+        }
+        let Some(k) = &mut self.picker else {
+            return false;
+        };
+        match bar_key(&mut k.bar, &mut k.focus, vk, shift, alt) {
+            BarKey::NotMine => return false,
+            BarKey::Used => {}
+            BarKey::Activate(id) => self.picker_act(id),
+            BarKey::Back => self.picker_act(ControlId::Back),
+            BarKey::Pick => {
+                if let Some(p) = self.pointer() {
+                    self.pick(p);
+                }
+            }
+        }
+        true
+    }
+
+    /// Where the pointer is in the window, if it is over the picture.
+    fn pointer(&self) -> Option<Point> {
+        let mut pt = POINT::default();
+        // SAFETY: `pt` is a live local; our window.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).ok()?;
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        let p = Point { x: pt.x, y: pt.y };
+        (self.on_picture(p) && !self.over_controls(p)).then_some(p)
+    }
+
+    /// A button or menu item of the picker's bar acts. The overlay's meanings, as far as an
+    /// editor allows: Back (and Esc) returns to the tool chosen before the picker, Close
+    /// leaves picking for the Select tool (the editor stays open); the value copies the
+    /// colour, the format menu sets how the bar shows it, the toggle turns "Copy on click"
+    /// over in every window.
+    fn picker_act(&mut self, id: ControlId) {
+        match id {
+            ControlId::Back => {
+                let back = self.picker.as_ref().map_or(Tool::Select, |k| k.back);
+                self.leave_picker(back);
+            }
+            ControlId::Close => self.leave_picker(Tool::Select),
+            ControlId::FormatHex | ControlId::FormatRgb => {
+                if let Some(format) = ColorFormat::of(id) {
+                    self.picker_format = format;
+                }
+                self.picker_bar_again();
+            }
+            ControlId::HexValue | ControlId::RgbValue => {
+                // Copied by hand: "Copy on click" set to `last` copies in this format.
+                self.picker_last_copied = self.picker_format;
+                self.copy_colour(self.picker_format);
+            }
+            ControlId::CopyOnClick => {
+                self.picker_copy_on_click = !self.picker_copy_on_click;
+                self.picker_bar_again();
+                self.requests
+                    .push(EditorRequest::PickerCopyOnClick(self.picker_copy_on_click));
+            }
+            _ => {}
+        }
+    }
+
+    /// A click (or Enter) at `p` on the picture while picking: the colour there shows on
+    /// the bar; with "Copy on click" it also goes to the clipboard at once, and the bar
+    /// confirms it in place, as on the overlay. A new colour not copied ends a check
+    /// showing: the bar no longer shows what was copied.
+    fn pick(&mut self, p: Point) {
+        let at = self.picture_at(p);
+        let (pixels, origin) = self.painted();
+        let (x, y) = (
+            at.x.floor() - origin.x as f32,
+            at.y.floor() - origin.y as f32,
+        );
+        if x < 0.0 || y < 0.0 {
+            return;
+        }
+        let Some(c) = pixels.pixel(x as u32, y as u32) else {
+            return;
+        };
+        let colour = [c[0], c[1], c[2], 0xff];
+        if colour != self.picked {
+            self.copied.clear();
+        }
+        self.picked = colour;
+        self.picker_bar_again();
+        if self.picker_copy_on_click {
+            self.copy_colour(copy_format(
+                self.picker_copy_format,
+                self.picker_last_copied,
+            ));
+        }
+    }
+
+    /// Copies the colour picked in `format` (the tests' stand-in, never the clipboard, in
+    /// tests); the bar shows it, so it confirms it in place: the value's copy button shows
+    /// the check, as on the overlay ([`State::confirm_copy`]).
+    fn copy_colour(&mut self, format: ColorFormat) {
+        if self.picked[3] == 0 {
+            return;
+        }
+        let text = format.text(self.picked);
+        if (self.copy_text)(&text) {
+            info!(text, "editor: colour value copied");
+            self.confirm_copy(self.picker_format.value_id());
+        }
+    }
+
+    /// Copy button `id` copied what its bar shows: it confirms it with the check for 1.5 s
+    /// instead of a toast ([`CopiedCheck`]); a new copy starts it again.
+    fn confirm_copy(&mut self, id: ControlId) {
+        self.copied.copied(id, Instant::now());
+        self.arm_check_timer();
+    }
+
+    /// Sets [`CHECK_TIMER`] for when the check showing goes back to Copy's glyph (the next
+    /// schedule then paints it), or stops it with none.
+    fn arm_check_timer(&mut self) {
+        let now = Instant::now();
+        self.copied.expire(now);
+        match self.copied.ends() {
+            Some(end) => {
+                let ms = u32::try_from(end.saturating_duration_since(now).as_millis())
+                    .unwrap_or(u32::MAX)
+                    .max(1);
+                // SAFETY: our window and timer; setting it again replaces it.
+                unsafe { SetTimer(Some(self.hwnd), CHECK_TIMER, ms, None) };
+            }
+            None => {
+                // SAFETY: our window and timer.
+                let _ = unsafe { KillTimer(Some(self.hwnd), CHECK_TIMER) };
+            }
+        }
+    }
+
+    /// Whether `p` is on the command row, the open flyout, or the picker's bar or its open
+    /// menu.
+    fn over_controls(&self, p: Point) -> bool {
+        self.markup.over_controls(p) || self.picker.as_ref().is_some_and(|k| over_bar(&k.bar, p))
+    }
+
+    /// The pixels the colour picker reads and where their top-left is, in picture pixels:
+    /// the picture itself while nothing is drawn, else the picture as painted, so it never
+    /// shows what a blur hides. Made again only when the drawing or the crop changed.
+    fn painted(&mut self) -> (Arc<Bitmap>, Point) {
+        let origin = Point { x: 0, y: 0 };
+        if !self.markup.has_drawing() {
+            return (Arc::clone(&self.picture), origin);
+        }
+        let key = PaintedKey {
+            revision: self.markup.revision(),
+            crop: self.markup.doc.crop(),
+        };
+        if let Some((k, b, o)) = &self.painted
+            && *k == key
+        {
+            return (Arc::clone(b), *o);
+        }
+        let Some(b) = self.flattened() else {
+            // Nothing to show rather than what the drawing hides, kept for this drawing
+            // and crop: it says so once, not at every move.
+            let blank = Arc::new(Bitmap::new(self.picture.size));
+            self.painted = Some((key, Arc::clone(&blank), origin));
+            self.show_toast(ToastKind::Problem, PICKING_FAILED.into());
+            return (blank, origin);
+        };
+        let crop = key.crop.unwrap_or_else(|| self.full());
+        let origin = Point {
+            x: crop.left,
+            y: crop.top,
+        };
+        self.painted = Some((key, Arc::clone(&b), origin));
+        (b, origin)
+    }
+
+    // ---------- Clipboard and files ----------
+
+    /// The picture with its drawing, cut to the crop.
+    fn flattened(&self) -> Option<Arc<Bitmap>> {
+        let image = self.image.as_ref()?;
+        let out = Region::Rect(self.markup.doc.crop().unwrap_or_else(|| self.full()));
+        let started = Instant::now();
+        #[cfg(test)]
+        if self.fail_flatten {
+            warn!("editor: cannot flatten the picture: failed for the test");
+            return None;
+        }
+        match flatten_image(
+            &self.renderer,
+            &self.picture,
+            image,
+            &self.markup.doc,
+            Point { x: 0, y: 0 },
+            &out,
+        ) {
+            Ok(b) => {
+                info!(
+                    ms = started.elapsed().as_secs_f64() * 1000.0,
+                    "editor: flattened"
+                );
+                Some(Arc::new(b))
+            }
+            Err(e) => {
+                warn!("editor: cannot flatten the picture: {e}");
+                None
+            }
+        }
+    }
+
+    /// Copies the flattened picture: by hand (Ctrl+C, Copy; the toast follows) or by
+    /// itself after an edit.
+    fn copy(&mut self, by_hand: bool) {
+        if by_hand {
+            // The picture goes out: its words go. The automatic copy of
+            // an edit leaves them.
+            self.drop_scan();
+            // This copy has the newest picture: an automatic one still on the graphics
+            // card never follows it.
+            if self.drop_copy_back() {
+                self.auto.not_copied();
+            }
+        }
+        // The frame first: the edit shows before the copy takes the thread.
+        self.schedule();
+        if !by_hand {
+            self.start_auto_copy();
+            return;
+        }
+        let Some(b) = self.flattened() else {
+            warn!("editor: nothing copied: the picture could not be flattened");
+            self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+            return;
+        };
+        self.auto.copied_by_hand();
+        self.send_copy(b, true);
+    }
+
+    /// The automatic copy: the picture is flattened now and read back from the graphics
+    /// card without waiting for it ([`State::poll_copy`]), through a staging texture made
+    /// for it and dropped once its pixels are delivered (a 4K one holds ~33 MB). A copy
+    /// still on its way is replaced, in its texture: it never comes.
+    fn start_auto_copy(&mut self) {
+        let keep = self.copy_back.take().and_then(Flattening::into_kept);
+        let started = Instant::now();
+        let made = self.image.as_ref().map(|image| {
+            start_flatten_image(
+                &self.renderer,
+                &self.picture,
+                image,
+                &self.markup.doc,
+                Point { x: 0, y: 0 },
+                &Region::Rect(self.markup.doc.crop().unwrap_or_else(|| self.full())),
+                keep,
+            )
+        });
+        #[cfg(test)]
+        let made = match made {
+            Some(_) if self.fail_flatten => Some(Err(WinError::new(
+                "editor: failed for the test",
+                windows::Win32::Foundation::E_FAIL.0,
+            ))),
+            made => made,
+        };
+        match made {
+            Some(Ok(f)) => {
+                info!(
+                    ms = started.elapsed().as_secs_f64() * 1000.0,
+                    ready = f.is_ready(),
+                    "editor: auto-copy flattening started"
+                );
+                let ready = f.is_ready();
+                self.copy_back = Some(f);
+                if ready {
+                    // Made on the processor (no drawing): it goes at once.
+                    self.poll_copy();
+                } else {
+                    // SAFETY: our window, on its thread; the timer ends at the picture.
+                    unsafe { SetTimer(Some(self.hwnd), COPY_TIMER, USER_TIMER_MINIMUM, None) };
+                }
+            }
+            Some(Err(e)) => {
+                warn!("editor: cannot flatten the picture: {e}");
+                self.auto.not_copied();
+                self.show_toast(ToastKind::Problem, SOMETHING_WENT_WRONG.into());
+            }
+            // Nothing reaches the clipboard thread, so nothing will answer: the automatic
+            // copy must not wait for it.
+            None => self.auto.not_copied(),
+        }
+    }
+
+    /// Takes the automatic copy's picture once the graphics card has copied it back, never
+    /// waiting, and hands it to the clipboard's thread.
+    fn poll_copy(&mut self) {
+        let Some(f) = &mut self.copy_back else {
+            return;
+        };
+        let started = Instant::now();
+        let taken = f.poll();
+        let b = match taken {
+            Ok(None) => return,
+            Ok(Some(b)) => b,
+            Err(e) => {
+                warn!("editor: cannot read the flattened picture back: {e}");
+                self.drop_copy_back();
+                self.auto.not_copied();
+                self.show_toast(ToastKind::Problem, SOMETHING_WENT_WRONG.into());
+                return;
+            }
+        };
+        info!(
+            ms = started.elapsed().as_secs_f64() * 1000.0,
+            "editor: auto-copy read back"
+        );
+        self.drop_copy_back();
+        self.send_copy(Arc::new(b), false);
+    }
+
+    /// Drops the automatic copy on its way back from the graphics card, with its staging
+    /// texture, and its timer; whether there was one.
+    fn drop_copy_back(&mut self) -> bool {
+        if self.copy_back.take().is_none() {
+            return false;
+        }
+        // SAFETY: our window and timer; a timer already gone only makes the call fail.
+        let _ = unsafe { KillTimer(Some(self.hwnd), COPY_TIMER) };
+        true
+    }
+
+    /// Hands the flattened picture `b` to the clipboard's thread, whose answer comes back
+    /// through [`Answers::list`].
+    fn send_copy(&mut self, b: Arc<Bitmap>, by_hand: bool) {
+        let answers = Arc::clone(&self.answers);
+        let hwnd = self.hwnd.0 as isize;
+        (self.copy_image)(
+            b,
+            Box::new(move |result| {
+                if let Err(e) = &result {
+                    warn!("editor: copy failed: {e}");
+                }
+                answers
+                    .list
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((by_hand, result.is_ok()));
+                // SAFETY: posting to a window handle is safe from any thread; a window gone
+                // meanwhile only makes the call fail.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd as *mut core::ffi::c_void)),
+                        WM_EDITOR_WAKE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }),
+        );
+    }
+
+    /// Where this window's recognition results go: from the recognition thread into
+    /// [`Answers::texts`], then `WM_EDITOR_WAKE`, as the clipboard's answers come.
+    fn text_sink(&self) -> TextSink {
+        let answers = Arc::clone(&self.answers);
+        let hwnd = self.hwnd.0 as isize;
+        TextSink::new(move |done| {
+            answers
+                .texts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(done);
+            // SAFETY: posting to a window handle is safe from any thread; a window gone
+            // meanwhile only makes the call fail.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd as *mut core::ffi::c_void)),
+                    WM_EDITOR_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        })
+    }
+
+    /// Takes the clipboard's answers: a copy by hand asks for the toast ("Copied to
+    /// clipboard", or [`COPY_FAILED`] when it failed); an automatic one lets the newest
+    /// wanted copy go. Finished recognitions go to the text state, which keeps only the one
+    /// still running.
+    fn read_answers(&mut self) {
+        let texts: Vec<Done> = std::mem::take(
+            &mut *self
+                .answers
+                .texts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for done in texts {
+            self.text_done(done);
+        }
+        let answers: Vec<(bool, bool)> = std::mem::take(
+            &mut *self
+                .answers
+                .list
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (by_hand, copied) in answers {
+            if by_hand {
+                if copied {
+                    self.show_toast(ToastKind::Done, "Copied to clipboard".into());
+                } else {
+                    self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+                }
+            } else if self.auto.answered() {
+                if self.auto_copy {
+                    self.copy(false);
+                } else {
+                    // Turned off meanwhile: the wanted copy never goes.
+                    self.auto.not_copied();
+                }
+            }
+        }
+    }
+
+    /// "Save as" (: Ctrl+S): the dialog opens in the file's folder with its name, or
+    /// with a new screenshot name. True when the picture was saved.
+    fn save_as(&mut self) -> bool {
+        self.end_press();
+        let folder = self
+            .file
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let suggested = self
+            .file
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                snip_output::file_name(Kind::Screenshot, crate::app::local_now(), "png")
+            });
+        let Some((path, format)) =
+            snip_output::save_as_dialog_in(self.hwnd.0 as isize, &suggested, folder.as_deref())
+        else {
+            return false;
+        };
+        self.save_to(path, format)
+    }
+
+    /// "Save" in More: over the open file. Without one, Save as.
+    fn save_over_file(&mut self) -> bool {
+        match self.file.clone() {
+            Some(path) => {
+                let format = snip_output::format_of(&path).unwrap_or(ImageFormat::Png);
+                self.save_to(path, format)
+            }
+            None => self.save_as(),
+        }
+    }
+
+    fn save_to(&mut self, path: PathBuf, format: ImageFormat) -> bool {
+        let Some(b) = self.flattened() else {
+            self.save_failed();
+            return false;
+        };
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            self.save_failed();
+            return false;
+        };
+        match snip_output::auto_save(&b, folder, &name.to_string_lossy(), format) {
+            SaveOutcome::Saved(saved) => {
+                info!(path = %saved.display(), "editor: saved");
+                self.show_toast(ToastKind::Done, "File saved".into());
+                self.markup.doc.mark_saved();
+                self.file = Some(saved);
+                let title = HSTRING::from(window_title(self.file.as_deref()));
+                // SAFETY: our window; the string lives through the call.
+                let _ = unsafe { SetWindowTextW(self.hwnd, &title) };
+                true
+            }
+            SaveOutcome::NeedsOtherFolder { reason, .. } => {
+                warn!("editor: not saved: {reason}");
+                self.save_failed();
+                false
+            }
+        }
+    }
+
+    /// A save failed: it says so in the toast, as every message of the window.
+    fn save_failed(&mut self) {
+        self.end_press();
+        warn!("editor: {SAVE_FAILED}");
+        self.show_toast(ToastKind::Problem, SAVE_FAILED.into());
+    }
+
+    // ---------- Closing ----------
+
+    /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
+    /// the window, Windows' task dialog when its swap chain is lost); Save without a file
+    /// is Save as.
+    fn close_asked(&mut self) {
+        if self.asking() {
+            return;
+        }
+        if self.markup.doc.is_modified() {
+            self.end_press();
+            if self.can_ask_in_window() {
+                self.ask_unsaved();
+                return;
+            }
+            match snip_win::ask_unsaved(self.hwnd.0 as isize) {
+                CloseChoice::Cancel => return,
+                CloseChoice::Save => {
+                    if !self.save_over_file() {
+                        return;
+                    }
+                }
+                CloseChoice::Discard => {}
+            }
+        }
+        self.close_now();
+    }
+
+    /// Closes the window, whatever its changes.
+    fn close_now(&mut self) {
+        // A scan under way is dropped: its result never reaches the closed window.
+        self.cancel_scan();
+        // So is an automatic copy still on the graphics card.
+        self.drop_copy_back();
+        self.closed = true;
+        // The blurs' scratch bitmaps and the ink tessellations go back to the video memory
+        // now, not when Core next drops closed editors.
+        if let Some(t) = &mut self.target {
+            t.trim();
+        }
+        // SAFETY: our window, on its thread; the state pointer is cleared first, so the
+        // messages of its destruction get the default handling.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TOOLTIP_TIMER);
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+        }
+        info!("editor: closed");
+    }
+
+    // ---------- Window changes ----------
+
+    fn relayout(&mut self) {
+        if let Ok(l) = single_layout(self.client, self.scale) {
+            self.layout = l;
+        }
+        self.markup.close_flyout();
+        self.hide_tooltip();
+        self.markup.set_row(self.scale, self.client.w as i32);
+        self.picker_bar_again();
+        self.place_question();
+    }
+
+    fn resized(&mut self) {
+        let size = frame_client_size(self.hwnd.0 as isize);
+        if size == self.client || size.w == 0 || size.h == 0 {
+            return;
+        }
+        self.client = size;
+        if let Some(t) = self.target.as_mut()
+            && let Err(e) = t.resize(size)
+        {
+            warn!("editor: cannot resize the swap chain: {e}");
+        }
+        self.relayout();
+        if self.fitted {
+            self.fit();
+        } else {
+            self.clamp();
+        }
+        self.whole = true;
+        // At once, so the window never shows a stretched or missing frame while resized.
+        self.paint_logged();
+    }
+
+    /// WM_DPICHANGED, before the window takes its suggested rectangle (the window
+    /// procedure applies it with the state free): the new scale, and the command row at
+    /// it, so the least size asked for then is the new scale's.
+    fn dpi_changing(&mut self, wp: WPARAM) {
+        let dpi = (wp.0 & 0xffff) as u32;
+        self.scale = ((dpi * 100 + 48) / 96).clamp(100, 500);
+        self.markup.set_row(self.scale, self.client.w as i32);
+    }
+
+    /// WM_DPICHANGED, after the window took its new rectangle (its WM_SIZE recorded the
+    /// size): laid out again at the new scale.
+    fn dpi_changed(&mut self) {
+        self.relayout();
+        self.whole = true;
+    }
+
+    fn min_size(&self, lp: LPARAM) {
+        let bar = self.markup.shown_toolbar();
+        let row = bar.map_or(0, command_row_min_width);
+        // Low enough for every flyout to open under its button inside the window.
+        let flyouts = bar.map_or(0, command_row_min_height);
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: row,
+            bottom: self.px(MIN_CLIENT_HEIGHT_DIP).max(flyouts),
+        };
+        let outer = frame_outer_for(client, self.scale * 96 / 100);
+        // SAFETY: for WM_GETMINMAXINFO, lParam points to the window's MINMAXINFO.
+        let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+        info.ptMinTrackSize.x = outer.right - outer.left;
+        info.ptMinTrackSize.y = outer.bottom - outer.top;
+    }
+
+    /// Windows' "Transparency effects" or energy saver may have changed: flyouts follow.
+    fn acrylic_changed(&mut self) {
+        if self.acrylic_fixed {
+            return;
+        }
+        let now = snip_win::acrylic_allowed();
+        if now != self.acrylic {
+            self.acrylic = now;
+            self.make_flyout_scene();
+            self.make_toast_scene();
+            self.make_picker_scene();
+            self.whole = true;
+        }
+    }
+
+    fn theme_changed(&mut self) {
+        self.acrylic_changed();
+        self.dark = snip_win::is_dark_mode();
+        self.accent = snip_win::accent_color_for_theme(self.dark);
+        snip_win::set_dark_frame(self.hwnd.0 as isize, self.dark);
+        self.whole = true;
+    }
+
+    fn set_cursor(&self) {
+        let mut p = POINT::default();
+        // SAFETY: `p` is a live local; our window.
+        let pos = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p)
+                .ok()
+                .map(|()| ScreenToClient(self.hwnd, &mut p))
+        };
+        let here = Point { x: p.x, y: p.y };
+        let shape = if self.pan_drag.is_some() {
+            IDC_SIZEALL
+        } else if let Some(d) = self.crop_drag {
+            cursor_of(d.handle)
+        } else if pos.is_some()
+            && !self.over_controls(here)
+            && let Some(on) = self.crop_on_screen()
+            && let Some(h) = crop_handle_at(on, here, self.px(8.0))
+        {
+            cursor_of(h)
+        } else {
+            IDC_ARROW
+        };
+        // SAFETY: a system cursor.
+        unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
+    }
+
+    // ---------- Toast ----------
+
+    /// Shows `text`, any message of the window, of `kind`, as the toast under the command
+    /// row, replacing one showing: the overlay's toast beside its bars, the same look and
+    /// motion ([`bar_toast`]).
+    fn show_toast(&mut self, kind: ToastKind, text: Cow<'static, str>) {
+        let text = message_text(text);
+        let measured = measure_toast_text(&self.renderer, &text, self.scale).unwrap_or_else(|e| {
+            warn!("editor: cannot measure the toast's text: {e}");
+            ToastText::line(text.chars().count() as f32 * self.px(7.5) as f32)
+        });
+        // The one showing goes where it is: its area repaints with the new one's.
+        if let Some(t) = self.toast_shown() {
+            self.parts.push(t.area());
+        }
+        self.toast = Some(ShownToast {
+            since: Instant::now(),
+            kind,
+            text,
+            measured: (measured, self.scale),
+            dismissed: None,
+        });
+        self.make_toast_scene();
+        self.toast_frame();
+    }
+
+    /// A flyout or a menu opened: the toast showing gives way, the Windows way, fading out
+    /// at once over Fluent's fast 167 ms without moving ([`bar_toast`]).
+    fn dismiss_toast(&mut self) {
+        if let Some(t) = &mut self.toast
+            && t.dismissed.is_none()
+        {
+            t.dismissed = Some(Instant::now());
+            self.toast_frame();
+        }
+    }
+
+    /// The area under the toast its acrylic reads: where it rests, grown by the blur's
+    /// reach (three standard deviations), inside the window.
+    fn toast_scene_area(&self) -> Option<Rect> {
+        let t = self.toast_shown()?;
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        };
+        grow(t.rest, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
+    }
+
+    /// What decides the picture of the canvas in `area` under the toast or the picker's bar,
+    /// besides the drawing, Scan text's words and chips, which [`State::schedule`] tells by
+    /// where they changed: where it is, the view, the crop and the theme.
+    fn canvas_key(&self, area: Rect) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        area.hash(&mut h);
+        let v = self.view();
+        (
+            v.scale.to_bits(),
+            v.offset.x.to_bits(),
+            v.offset.y.to_bits(),
+        )
+            .hash(&mut h);
+        (self.visible(), self.crop).hash(&mut h);
+        (self.dark, self.mica, self.client.w, self.client.h).hash(&mut h);
+        self.wheeling.hash(&mut h);
+        h.finish()
+    }
+
+    /// Whether the toast's picture of what is under it is out of date: the view, the crop
+    /// or the theme changed, or one of `changed` (window pixels where the canvas changed:
+    /// an edit, Scan text's highlights or chips) lies under it. Other repaints leave it.
+    fn toast_scene_stale(&self, changed: &[Rect]) -> bool {
+        self.acrylic
+            && self.toast.is_some()
+            && self.canvas_scene_stale(self.toast_scene_area(), self.toast_scene.as_ref(), changed)
+    }
+
+    /// Whether `scene`, the picture of the canvas in `area` (the toast's, the picker's
+    /// bar's), is out of date: the view, the crop or the theme changed, or one of `changed`
+    /// lies under it.
+    fn canvas_scene_stale(
+        &self,
+        area: Option<Rect>,
+        scene: Option<&FlyoutScene>,
+        changed: &[Rect],
+    ) -> bool {
+        match (area, scene) {
+            (Some(area), Some(scene)) => {
+                scene.key != self.canvas_key(area)
+                    || changed.iter().any(|c| c.intersect(&scene.area()).is_some())
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// Where the picker's bar and its menu paint, shadows included.
+    fn picker_area(&self) -> Option<Rect> {
+        let k = self.picker.as_ref()?;
+        let mut r = k.bar.rect;
+        // The menu while open, and while it fades out once closed.
+        if k.bar.menu_open() || k.motion.menu_closing(Instant::now()) {
+            r = r.union(&k.bar.menu.rect);
+        }
+        Some(grow(r, self.px(SHADOW_REACH_DIP)))
+    }
+
+    /// The area under the picker's bar and its menu (open or not) its acrylic reads, grown
+    /// by the blur's reach, inside the window.
+    fn picker_scene_area(&self) -> Option<Rect> {
+        self.picker_scene_area_of(&self.picker.as_ref()?.bar)
+    }
+
+    /// [`State::picker_scene_area`] of the picker's bar `bar`.
+    fn picker_scene_area_of(&self, bar: &Bar) -> Option<Rect> {
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        };
+        let r = bar.rect.union(&bar.menu.rect);
+        grow(r, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
+    }
+
+    /// Paints what the window shows under the picker's bar and its menu off-screen, for
+    /// their acrylic. None without acrylic or without the bar.
+    fn make_picker_scene(&mut self) {
+        if self.picker.is_none() {
+            // A bar that goes keeps its acrylic until it has.
+            return;
+        }
+        self.picker_scene = None;
+        if !self.acrylic {
+            return;
+        }
+        let Some(area) = self.picker_scene_area() else {
+            return;
+        };
+        match self.scene_under(area) {
+            Ok(target) => {
+                self.picker_scene = Some(FlyoutScene {
+                    target,
+                    origin: Point {
+                        x: area.left,
+                        y: area.top,
+                    },
+                    key: self.canvas_key(area),
+                });
+            }
+            Err(e) => warn!("editor: cannot paint under the colour picker's bar: {e}"),
+        }
+    }
+
+    /// Paints what the window shows under the toast where it rests (the canvas, on Mica's
+    /// base colour) off-screen, for its acrylic, then makes its blurred backdrop and its
+    /// shadow ([`State::toast_backdrop`]) before its next frame, painting nothing: its
+    /// frames then only move and fade pictures already made. Without acrylic, its shadow
+    /// only.
+    fn make_toast_scene(&mut self) {
+        self.toast_scene = None;
+        if self.toast.is_none() {
+            return;
+        }
+        let started = Instant::now();
+        if self.acrylic
+            && let Some(area) = self.toast_scene_area()
+        {
+            match self.scene_under(area) {
+                Ok(target) => {
+                    self.toast_scene = Some(FlyoutScene {
+                        target,
+                        origin: Point {
+                            x: area.left,
+                            y: area.top,
+                        },
+                        key: self.canvas_key(area),
+                    });
+                }
+                Err(e) => warn!("editor: cannot paint under the toast: {e}"),
+            }
+        }
+        #[cfg(test)]
+        {
+            self.toast_scenes += 1;
+        }
+        let Some(mut target) = self.target.take() else {
+            return;
+        };
+        if let Some(t) = self.toast_shown().map(|t| t.at_rest()) {
+            let nowhere = RectF {
+                left: 0.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            };
+            let scene = self
+                .toast_scene
+                .as_ref()
+                .map(|s| (s.target.as_image(), s.origin));
+            let behind = scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            });
+            let prepared = target.begin().and_then(|mut p| {
+                p.clip(nowhere, |p| {
+                    paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, behind)
+                });
+                p.finish()
+            });
+            if let Err(e) = prepared {
+                warn!("editor: cannot prepare the toast: {e}");
+            }
+        }
+        self.target = Some(target);
+        // The processor's part: the graphics card runs the blur after.
+        debug!(
+            us = started.elapsed().as_micros() as u64,
+            scale = self.scale,
+            acrylic = self.toast_scene.is_some(),
+            "editor: toast backdrop made"
+        );
+    }
+
+    /// The toast now: 8 DIPs under the command row, centred in the window, over the canvas.
+    fn toast_shown(&self) -> Option<BarToast<'_>> {
+        let t = self.toast.as_ref()?;
+        let canvas = self.canvas();
+        let anchor = ToastAnchor {
+            bar: Rect {
+                left: canvas.left,
+                top: 0,
+                right: canvas.right,
+                bottom: canvas.top,
+            },
+            side: ToastSide::Below,
+        };
+        let message = ToastMessage {
+            kind: t.kind,
+            text: &t.text,
+        };
+        let (text, at) = t.measured;
+        let text = text.rescaled(at, self.scale);
+        let since = t.since.elapsed();
+        let dismissed = t.dismissed.map(|d| d.saturating_duration_since(t.since));
+        bar_toast(
+            anchor,
+            message,
+            text,
+            canvas,
+            self.scale,
+            since,
+            dismissed,
+            self.animations,
+        )
+    }
+
+    /// After a frame, at its timer, or as it appears: a toast that comes in or fades out
+    /// asks for the display's next frame (its area again), one that has gone for a last
+    /// frame without it, one that holds for its timer.
+    fn toast_frame(&mut self) {
+        let Some(t) = &self.toast else { return };
+        let (since, hold) = (t.since.elapsed(), t.kind.hold());
+        let dismissed = t.dismissed.map(|d| d.saturating_duration_since(t.since));
+        let Some(shown) = self.toast_shown() else {
+            self.toast = None;
+            self.toast_scene = None;
+            self.deferred = true;
+            return;
+        };
+        if toast_moving(since, hold, dismissed, self.animations) {
+            self.parts.push(shown.area());
+            self.deferred = true;
+            return;
+        }
+        let leaves = toast_leaves(hold, dismissed, self.animations);
+        let next = if since < leaves {
+            leaves - since
+        } else {
+            toast_gone(hold, dismissed, self.animations).saturating_sub(since)
+        };
+        let ms = u32::try_from(next.as_millis()).unwrap_or(u32::MAX).max(1);
+        // SAFETY: our window and timer.
+        unsafe { SetTimer(Some(self.hwnd), TOAST_TIMER, ms, None) };
+    }
+
+    // ---------- Tooltips ----------
+
+    fn show_tooltip(&mut self) {
+        // SAFETY: our window and timer.
+        let _ = unsafe { KillTimer(Some(self.hwnd), TOOLTIP_TIMER) };
+        let Some(id) = self.resting else {
+            return;
+        };
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        };
+        let shown = match id {
+            // A QR chip's Copy says what it copies.
+            ControlId::QrCopy(_) => self
+                .shown_chips()
+                .iter()
+                .find(|c| c.copy.id == id)
+                .and_then(|c| chip_tooltip(c, id, bounds).map(|t| (t, c.rect))),
+            _ => {
+                let picker = self
+                    .picker
+                    .as_ref()
+                    .map(|k| &k.bar)
+                    .filter(|b| b.controls.iter().any(|c| c.id == id));
+                picker
+                    .or(self.markup.shown_toolbar())
+                    .and_then(|bar| tooltip_for(bar, id, bounds).map(|t| (t, bar.rect)))
+            }
+        };
+        let (tooltip, area) = shown.unzip();
+        self.tooltip = tooltip;
+        if area.is_some() {
+            self.tip_warm = area;
+        }
+    }
+
+    fn hide_tooltip(&mut self) {
+        self.tooltip = None;
+        self.tip_warm = None;
+        if self.resting.take().is_some() {
+            // SAFETY: our window and timer.
+            let _ = unsafe { KillTimer(Some(self.hwnd), TOOLTIP_TIMER) };
+        }
+    }
+
+    // ---------- Frames ----------
+
+    fn shown_now(&self) -> Shown {
+        Shown {
+            bar: self
+                .markup
+                .shown_toolbar()
+                .map(|b| print_of(&(b, self.row_focus), b.rect)),
+            flyout: self.markup.flyout.as_ref().map(|f| {
+                // Which flyout and where: one that only shows something else (a new pick,
+                // a switch turned, another shape) has not opened again.
+                let which = (std::mem::discriminant(&f.kind), f.rect.left, f.rect.top);
+                (
+                    print_of(&(f, self.flyout_focus), f.rect),
+                    print_of(&which, f.rect).hash,
+                )
+            }),
+            tooltip: self.tooltip.as_ref().map(|t| print_of(t, t.rect)),
+            magnifier: self
+                .magnifier
+                .as_ref()
+                .map(|(m, cells)| print_of(&(m, &cells.size, &cells.bgra), m.area())),
+            crop: self.crop_on_screen(),
+            toast: self.toast_shown().map(|t| print_of(&t, t.area())),
+            words: self.shown_words().map(|(_, lines, origin)| WordsShown {
+                revision: self.scan.shared.revision,
+                lines: lines.id(),
+                origin,
+                selected: self.scan.shared.selected,
+            }),
+            chips: self.chips_print(),
+            picker: self
+                .picker
+                .as_ref()
+                .zip(self.picker_area())
+                .map(|(k, area)| (print_of(&(&k.bar, k.focus), area), k.bar.menu_open())),
+        }
+    }
+
+    /// The chips that show, with the button hovered, and where they paint (shadows
+    /// included); `None` without any.
+    fn chips_print(&self) -> Option<Print> {
+        let chips = self.shown_chips();
+        let reach = self.px(SHADOW_REACH_DIP);
+        let area = chips
+            .iter()
+            .map(|c| grow(c.rect, reach))
+            .reduce(|a, b| a.union(&b))?;
+        Some(print_of(&(chips, self.scan.shared.chip_hover), area))
+    }
+
+    /// Where Scan text's highlights changed from `a` to `b`, in window pixels: when only
+    /// the selection changed, the lines it changed ([`WordLines::changed`]); otherwise the
+    /// whole canvas, as they lie on the picture, under its drawing. A zoom or a scroll
+    /// repaints the canvas by itself ([`State::set_view`]).
+    fn words_parts(&self, a: Option<WordsShown>, b: Option<WordsShown>) -> Vec<Rect> {
+        let canvas = self.canvas();
+        if let (Some(a), Some(b), Some((_, lines, origin))) = (a, b, self.shown_words())
+            && a.lines == b.lines
+            && a.origin == b.origin
+            && lines.id() == b.lines
+            && origin == b.origin
+        {
+            let place = self.words_view(origin);
+            return lines
+                .changed(a.selected, b.selected)
+                .into_iter()
+                .filter_map(|band| {
+                    grow(place.to_target(band), TEXT_LAYER_REACH_PX).intersect(&canvas)
+                })
+                .collect();
+        }
+        vec![canvas]
+    }
+
+    /// From the pixels of the part read, whose top-left lies at `origin` of the picture, to
+    /// window pixels.
+    fn words_view(&self, origin: Point) -> ViewTransform {
+        let view = self.view();
+        ViewTransform {
+            scale: view.scale,
+            offset: PointF {
+                x: view.offset.x + origin.x as f32 * view.scale,
+                y: view.offset.y + origin.y as f32 * view.scale,
+            },
+        }
+    }
+
+    /// Collects what changed since the last frame and paints it now if the display can
+    /// take a frame, else when it can ([`Editor::on_frame`]).
+    fn schedule(&mut self) {
+        self.place_chips();
+        self.sync_picker();
+        self.mark_copied();
+        let now = self.shown_now();
+        let reach = self.px(SHADOW_REACH_DIP);
+        // Where the canvas changed this time (window pixels), for the toast's acrylic.
+        let mut under: Vec<Rect> = Vec::new();
+        // A flyout that appears (or replaces another kind) opens; one that goes fades out
+        // over its acrylic, kept until it has. Its frames need their resources first, so
+        // its opening starts after.
+        let opened = match (&now.flyout, self.last.as_ref().map(|l| &l.flyout)) {
+            (Some((_, kind)), Some(Some((_, before)))) => kind != before,
+            (Some(_), _) => true,
+            (None, _) => false,
+        };
+        if now.flyout.is_none() {
+            if !self.flyout_motion.running(Instant::now()) {
+                self.flyout_scene = None;
+            }
+        } else if opened {
+            // Any flyout or menu opening takes the toast's place (the Windows way).
+            self.dismiss_toast();
+            self.prepare_flyout();
+        } else if self.scene_stale() {
+            // What lies under it changed (a drawing restyled by its slider): its acrylic
+            // is made again.
+            self.make_flyout_scene();
+            if let Some((f, _)) = &now.flyout {
+                self.parts.push(grow(f.rect, reach));
+            }
+        }
+        self.flyout_motion
+            .update(self.markup.flyout.as_ref(), Instant::now());
+        if let Some(last) = self.last.take() {
+            if now.bar != last.bar {
+                for b in [&now.bar, &last.bar].into_iter().flatten() {
+                    self.parts.push(b.rect);
+                }
+            }
+            if now.flyout != last.flyout {
+                for (f, _) in [&now.flyout, &last.flyout].into_iter().flatten() {
+                    self.parts.push(grow(f.rect, reach));
+                }
+            }
+            if now.tooltip != last.tooltip {
+                for t in [&now.tooltip, &last.tooltip].into_iter().flatten() {
+                    self.parts.push(grow(t.rect, reach));
+                }
+            }
+            if now.magnifier != last.magnifier {
+                for m in [&now.magnifier, &last.magnifier].into_iter().flatten() {
+                    self.parts.push(m.rect);
+                }
+            }
+            if now.toast != last.toast {
+                for c in [&now.toast, &last.toast].into_iter().flatten() {
+                    self.parts.push(c.rect);
+                }
+            }
+            if now.words != last.words {
+                let changed = self.words_parts(last.words, now.words);
+                under.extend(&changed);
+                self.parts.extend(changed);
+            }
+            if now.chips != last.chips {
+                for c in [&now.chips, &last.chips].into_iter().flatten() {
+                    under.push(c.rect);
+                    self.parts.push(c.rect);
+                }
+            }
+            if now.picker != last.picker {
+                for (k, _) in [&now.picker, &last.picker].into_iter().flatten() {
+                    self.parts.push(k.rect);
+                }
+                // The picker's format menu opening takes the toast's place too.
+                let menu = |s: &Option<(Print, bool)>| s.is_some_and(|(_, open)| open);
+                if menu(&now.picker) && !menu(&last.picker) {
+                    self.dismiss_toast();
+                }
+            }
+            if now.crop != last.crop {
+                // The dim outside the crop changes over the whole picture.
+                let r = grow(outer_px(self.shown()), crop_marks_reach(self.scale));
+                under.push(r);
+                self.parts.push(r);
+            }
+        } else {
+            self.whole = true;
+        }
+        self.last = Some(now);
+        #[cfg(test)]
+        {
+            self.scheduled = (!self.whole).then(|| self.parts.clone());
+        }
+        for d in self.markup.take_dirty_parts() {
+            let r = self.view().to_target(RectF::from(d));
+            if let Some(r) = r.intersect(&self.canvas()) {
+                under.push(r);
+                self.parts.push(r);
+            }
+        }
+        // The toast's acrylic is made again only when the canvas under it changed; so is the
+        // picker's bar's.
+        if self.toast_scene_stale(&under) {
+            self.make_toast_scene();
+            if let Some(t) = self.toast_shown() {
+                self.parts.push(t.area());
+            }
+        }
+        if self.acrylic
+            && self.canvas_scene_stale(self.picker_scene_area(), self.picker_scene.as_ref(), &under)
+        {
+            self.make_picker_scene();
+            if let Some(r) = self.picker_area() {
+                self.parts.push(r);
+            }
+        }
+        if !self.whole && self.parts.is_empty() {
+            return;
+        }
+        let driven = self.driven();
+        let target = &mut self.target;
+        if presents_now(self.show, driven, || {
+            target.as_mut().is_some_and(Target::frame_ready)
+        }) {
+            self.paint_logged();
+        } else {
+            self.deferred = true;
+        }
+    }
+
+    /// Whether the pointer or the wheel drives the picture: a markup drag (a stroke, a
+    /// shape, the slider), the crop's or a pan's drag, a wheel message. Its frames then
+    /// come on the swap chain's signal only ([`presents_now`]).
+    fn driven(&self) -> bool {
+        self.markup.drags() || self.crop_drag.is_some() || self.pan_drag.is_some() || self.wheeled
+    }
+
+    /// Paints the frame; after a graphics reset (seen here or by another window sharing
+    /// the renderer), recovers and tries once more. A device lost again then gives this
+    /// frame up (the next one recovers again), so recovery never calls itself.
+    fn paint_logged(&mut self) {
+        if let Err(e) = self.paint_now() {
+            warn!("editor: cannot paint: {e}");
+            if self.needs_recovery()
+                && self.recover()
+                && let Err(e) = self.paint_now()
+            {
+                warn!("editor: cannot paint after the graphics reset; frame given up: {e}");
+            }
+        }
+    }
+
+    /// Whether the device is lost, or the swap chain and the picture are on one lost
+    /// before (another window made the new device).
+    fn needs_recovery(&self) -> bool {
+        self.built_on != self.renderer.generation() || self.renderer.device_lost()
+    }
+
+    /// Makes the swap chain and the picture again after a graphics reset, to paint
+    /// everything with, and the shared renderer's device first unless another window made
+    /// it already. False when they cannot be made.
+    fn recover(&mut self) -> bool {
+        self.target = None;
+        self.image = None;
+        // An automatic copy on the lost device never comes: the next step copies again.
+        if self.drop_copy_back() {
+            self.auto.not_copied();
+        }
+        let r = &self.renderer;
+        let made = r.recover_if_lost().and_then(|_| {
+            let t = r.for_paced_window(self.hwnd.0 as isize, true)?;
+            let i = r.image(&self.picture)?;
+            Ok((t, i))
+        });
+        match made {
+            Ok((t, i)) => {
+                self.built_on = self.renderer.generation();
+                self.target = Some(t);
+                self.image = Some(i);
+                self.whole = true;
+                self.backdrop = snip_render::Backdrop::new(0.0);
+                self.toast_backdrop = snip_render::Backdrop::new(0.0);
+                self.picker_backdrop = snip_render::Backdrop::new(0.0);
+                self.picker_ready = None;
+                if self.picker.is_none() && self.picker_leaving.is_none() {
+                    self.picker_scene = None;
+                }
+                self.make_flyout_scene();
+                self.make_toast_scene();
+                self.make_picker_scene();
+                true
+            }
+            Err(e) => {
+                warn!("editor: cannot recover from the graphics reset: {e}");
+                false
+            }
+        }
+    }
+
+    /// Paints what waits ([`State::parts`], or everything) and presents it.
+    fn paint_now(&mut self) -> Result<(), WinError> {
+        self.deferred = false;
+        #[cfg(test)]
+        {
+            let (lose, tried) = &mut self.lose_paints;
+            *tried += 1;
+            if *lose > 0 {
+                *lose -= 1;
+                self.renderer.simulate_device_lost();
+            }
+        }
+        let Some(mut target) = self.target.take() else {
+            return Ok(());
+        };
+        let parts = (!self.whole && target.can_present_parts()).then(|| merge(&self.parts));
+        let now = Instant::now();
+        if let Some(k) = &mut self.picker {
+            k.motion.update(&k.bar, None, now);
+        }
+        self.tip_motion.update(self.tooltip.as_ref(), now);
+        self.update_question(now);
+        if let Some(row) = self.markup.shown_toolbar() {
+            if self.row_motion.showing() {
+                self.row_motion.update(Some(row), now);
+            } else {
+                self.row_motion.show_at_once(row);
+            }
+            self.row_looks.update(row, now);
+        }
+        self.flyout_looks.update(self.markup.flyout.as_ref(), now);
+        let chips = if self.chips_shown() {
+            self.scan.chips.as_slice()
+        } else {
+            &[]
+        };
+        self.chip_copies.update_chips(chips, now);
+        let highlights = self.shown_highlights();
+        self.words_motion.update(highlights.as_ref(), now);
+        let chips = Some(&self.scan.chips).filter(|c| !c.is_empty() && self.chips_shown());
+        self.chips_motion.update(chips, now);
+        let painting = Instant::now();
+        // A zoom gliding: this frame paints where it has got to; everything else keeps
+        // where it lands.
+        let gliding = self.zoom_gliding(now);
+        let landed = (self.zoom, self.pan);
+        if gliding {
+            (self.zoom, self.pan) = self.shown_view_at(now);
+        } else {
+            self.zoom_glide = None;
+        }
+        let painted = self.paint_into(&mut target, parts.as_deref());
+        (self.zoom, self.pan) = landed;
+        let presented = painted.and_then(|()| match &parts {
+            Some(p) => target.present_parts(p),
+            None => target.present(),
+        });
+        if self.picker.is_some()
+            && let Some((opened, ready)) = self.picker_opened.take()
+        {
+            let frame = painting.elapsed();
+            #[cfg(test)]
+            {
+                self.picker_first_frame = Some((frame, ready));
+            }
+            // Provisional: a debug build's or a loaded machine's numbers only hint.
+            debug!(
+                frame_us = frame.as_micros() as u64,
+                since_click_us = opened.elapsed().as_micros() as u64,
+                made_ahead = ready,
+                "editor: colour picker's first frame"
+            );
+        }
+        self.target = Some(target);
+        self.parts.clear();
+        self.whole = false;
+        // A flyout still opening: its area again at the display's next frame.
+        if let (Some(f), Some(_)) = (&self.markup.flyout, self.flyout_reveal()) {
+            let r = grow(f.rect, self.px(SHADOW_REACH_DIP));
+            self.parts.push(r);
+            self.deferred = true;
+        }
+        // The same for one that closed while it fades out; its acrylic goes after it.
+        match self.flyout_motion.ghost(now) {
+            Some((g, _)) => {
+                self.parts.push(grow(g.rect, self.px(SHADOW_REACH_DIP)));
+                self.deferred = true;
+            }
+            None if self.markup.flyout.is_none() => self.flyout_scene = None,
+            None => {}
+        }
+        // The same for the picker's bar while it enters, a button blends or its menu opens
+        // or closes.
+        if let Some(area) = self.picker_area()
+            && self.picker.as_ref().is_some_and(|k| k.motion.running(now))
+        {
+            self.parts.push(area);
+            self.deferred = true;
+        }
+        // The tooltip while it fades in or out.
+        if self.tip_motion.running(now) {
+            let reach = self.px(SHADOW_REACH_DIP);
+            let ghost = self.tip_motion.ghost(now).map(|(t, _)| t.rect);
+            for r in self
+                .tooltip
+                .as_ref()
+                .map(|t| t.rect)
+                .into_iter()
+                .chain(ghost)
+            {
+                self.parts.push(grow(r, reach));
+            }
+            self.deferred = true;
+        }
+        // The command row while it turns into the crop bar or back, or a button blends.
+        if (self.row_motion.running(now) || self.row_looks.running(now))
+            && let Some(row) = self.markup.shown_toolbar()
+        {
+            self.parts.push(row.rect);
+            self.deferred = true;
+        }
+        // The open flyout while a row, a swatch or a knob blends.
+        if self.flyout_looks.running(now)
+            && let Some(f) = &self.markup.flyout
+        {
+            self.parts.push(grow(f.rect, self.px(SHADOW_REACH_DIP)));
+            self.deferred = true;
+        }
+        // The canvas while a zoom glides, and once more where it lands.
+        if gliding {
+            self.parts.push(self.canvas());
+            self.deferred = true;
+        }
+        // And for the bar that went, while it fades out and slides up.
+        if let Some(leaving) = self.picker_leaving.take() {
+            match self.picker_ghost_area(&leaving, now) {
+                Some(area) => {
+                    self.parts.push(area);
+                    self.deferred = true;
+                    self.picker_leaving = Some(leaving);
+                }
+                None if self.picker.is_none() => self.picker_scene = None,
+                None => {}
+            }
+        }
+        // Scan text's highlights and chips while they fade in or out: round them only.
+        if self.words_motion.running(now) {
+            let ghost = self.words_motion.ghost(now).map(|(h, _)| h);
+            let live = highlights.filter(|_| self.words_motion.live(now).is_some());
+            for h in ghost.as_deref().into_iter().chain(live.as_ref()) {
+                if let Some(r) = self.highlights_area(h) {
+                    self.parts.push(r);
+                }
+            }
+            self.deferred = true;
+        }
+        if self.chips_motion.running(now) {
+            let ghost = self.chips_motion.ghost(now);
+            let ghost = ghost.and_then(|(c, _)| self.chips_area(&c));
+            let live = self.chips_motion.live(now);
+            let live = live.and_then(|_| self.chips_area(self.shown_chips()));
+            self.parts.extend([ghost, live].into_iter().flatten());
+            self.deferred = true;
+        }
+        // The same for the chips while a copy button's glyph cross-fades.
+        if self.chip_copies.running(now)
+            && let Some(chips) = self.chips_print()
+        {
+            self.parts.push(chips.rect);
+            self.deferred = true;
+        }
+        // The same for a toast that comes in or fades out.
+        self.toast_frame();
+        // Scan text's glow while it turns or fades out.
+        self.scan_glow_frame(now);
+        // The unsaved-changes question while it opens, fades out or a button blends: its
+        // smoke darkens the whole window.
+        if self.question_moving(now) {
+            self.whole = true;
+            self.deferred = true;
+        }
+        presented
+    }
+
+    /// How far the flyout showing is into its opening, `None` once open (or with none).
+    fn flyout_reveal(&self) -> Option<f32> {
+        self.flyout_appear().map(|a| a.opacity)
+    }
+
+    /// How the flyout showing looks while it opens: its opacity and its slide; `None` once
+    /// open (or with none).
+    fn flyout_appear(&self) -> Option<snip_render::Appear> {
+        self.markup.flyout.as_ref()?;
+        self.flyout_motion.live(Instant::now())
+    }
+
+    /// The area under the open flyout its acrylic reads: the flyout grown by the blur's
+    /// reach (three standard deviations), inside the window.
+    fn scene_area(&self) -> Option<Rect> {
+        let f = self.markup.flyout.as_ref()?;
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        };
+        grow(f.rect, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
+    }
+
+    /// What decides the picture under the open flyout: where it is, the view, the drawing,
+    /// the crop and the theme.
+    fn scene_key(&self, area: Rect) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        area.hash(&mut h);
+        let v = self.view();
+        (
+            v.scale.to_bits(),
+            v.offset.x.to_bits(),
+            v.offset.y.to_bits(),
+        )
+            .hash(&mut h);
+        self.markup.revision().hash(&mut h);
+        self.crop.hash(&mut h);
+        (
+            self.shown_words().map(|_| self.scan.shared.revision),
+            self.chips_print().map(|c| c.hash),
+        )
+            .hash(&mut h);
+        (self.dark, self.mica, self.client.w, self.client.h).hash(&mut h);
+        self.wheeling.hash(&mut h);
+        h.finish()
+    }
+
+    /// Whether the acrylic flyout's picture of what is under it is out of date.
+    fn scene_stale(&self) -> bool {
+        if !self.acrylic || self.markup.flyout.is_none() {
+            return false;
+        }
+        match (self.scene_area(), &self.flyout_scene) {
+            (Some(area), Some(scene)) => scene.key != self.scene_key(area),
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// Paints what the window shows under the open flyout (the canvas, on Mica's base
+    /// colour) off-screen, for its acrylic. None without acrylic.
+    fn make_flyout_scene(&mut self) {
+        self.flyout_scene = None;
+        if !self.acrylic {
+            return;
+        }
+        let Some(area) = self.scene_area() else {
+            return;
+        };
+        match self.scene_under(area) {
+            Ok(target) => {
+                self.flyout_scene = Some(FlyoutScene {
+                    target,
+                    origin: Point {
+                        x: area.left,
+                        y: area.top,
+                    },
+                    key: self.scene_key(area),
+                });
+            }
+            Err(e) => warn!("editor: cannot paint under the flyout: {e}"),
+        }
+    }
+
+    /// Paints what the window shows in `area` under its panels (the canvas, on Mica's base
+    /// colour) off-screen.
+    fn scene_under(&self, area: Rect) -> Result<Target, WinError> {
+        let mut target = self.renderer.offscreen(area.size())?;
+        {
+            let mut p = target.begin()?;
+            p.translate(-area.left as f32, -area.top as f32, |p| {
+                let base = if self.dark {
+                    MICA_BASE_DARK
+                } else {
+                    MICA_BASE_LIGHT
+                };
+                p.fill_rect(RectF::from(area), base);
+                // As it is once the highlights and chips have faded in or out.
+                self.paint_canvas_layer(p, None);
+            });
+            p.finish()?;
+        }
+        Ok(target)
+    }
+
+    /// Makes what the flyout's frames need (what lies under it, its blurred backdrop and
+    /// its shadow, in [`State::backdrop`]) before its first frame, painting nothing.
+    fn prepare_flyout(&mut self) {
+        self.make_flyout_scene();
+        let Some(f) = self.markup.flyout.clone() else {
+            return;
+        };
+        let scene = self
+            .flyout_scene
+            .as_ref()
+            .map(|s| (s.target.as_image(), s.origin));
+        let Some(target) = self.target.as_mut() else {
+            return;
+        };
+        let nowhere = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        let (dark, accent) = (self.dark, self.accent);
+        let backdrop = &self.backdrop;
+        let behind = scene.as_ref().map(|(image, origin)| Behind {
+            image,
+            origin: *origin,
+        });
+        let prepared = target.begin().and_then(|mut p| {
+            p.clip(nowhere, |p| {
+                paint_flyout_with(
+                    p,
+                    &f,
+                    dark,
+                    accent,
+                    None,
+                    &Motion::SETTLED,
+                    backdrop,
+                    behind,
+                );
+            });
+            p.finish()
+        });
+        if let Err(e) = prepared {
+            warn!("editor: cannot prepare the flyout: {e}");
+        }
+    }
+
+    /// Paints `parts` (window pixels; all of it with `None`) into `target`.
+    fn paint_into(&self, target: &mut Target, parts: Option<&[Rect]>) -> Result<(), WinError> {
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        };
+        let areas: Vec<Rect> = match parts {
+            Some(p) => p.iter().filter_map(|r| r.intersect(&client)).collect(),
+            None => vec![client],
+        };
+        let mut p = target.begin()?;
+        for area in areas {
+            p.clip(RectF::from(area), |p| {
+                p.clear([0, 0, 0, 0]);
+                self.paint_scene(p);
+            });
+        }
+        p.finish()
+    }
+
+    fn paint_scene(&self, p: &mut Painter<'_>) {
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: self.client.w as i32,
+            bottom: self.client.h as i32,
+        };
+        if !self.mica {
+            let base = if self.dark {
+                MICA_BASE_DARK
+            } else {
+                MICA_BASE_LIGHT
+            };
+            p.fill_rect(RectF::from(client), base);
+        }
+        self.paint_canvas_layer(p, Some(Instant::now()));
+        // Scan text's glow round the picture while it reads.
+        p.clip(RectF::from(self.canvas()), |p| {
+            self.paint_scan_glow(p, Instant::now());
+        });
+        // A message's toast over the canvas, under the command row: it comes out from under
+        // the row.
+        if let Some(t) = self.toast_shown() {
+            let scene = self
+                .toast_scene
+                .as_ref()
+                .map(|s| (s.target.as_image(), s.origin));
+            let behind = scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            });
+            p.clip(RectF::from(self.canvas()), |p| {
+                paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, behind);
+            });
+        }
+        if let Some(bar) = self.markup.shown_toolbar() {
+            // Turning into the crop bar or back: the old buttons blend into the new, inside
+            // the row.
+            let now = Instant::now();
+            p.clip(RectF::from(bar.rect), |p| {
+                if let Some((ghost, a)) = self.row_motion.ghost(now) {
+                    bar_appearing(p, ghost.scale_percent, Some(a.into()), |p| {
+                        let settled = &Motion::SETTLED;
+                        paint_command_row(p, &ghost, self.dark, self.accent, None, settled);
+                    });
+                }
+                let entering = self.row_motion.live(now).map(Into::into);
+                let looks = self.row_looks.motion(now);
+                bar_appearing(p, bar.scale_percent, entering, |p| {
+                    let (dark, accent) = (self.dark, self.accent);
+                    paint_command_row(p, bar, dark, accent, self.row_focus, &looks);
+                });
+            });
+        }
+        // The colour picker's bar that went, fading out and sliding up over its acrylic.
+        if let Some((ghost, e)) = self
+            .picker_leaving
+            .as_ref()
+            .and_then(|m| m.bar_ghost(Instant::now()))
+        {
+            let scene = self
+                .picker_scene
+                .as_ref()
+                .filter(|_| self.picker.is_none())
+                .map(|s| (s.target.as_image(), s.origin));
+            let behind = scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            });
+            let motion = Motion {
+                bar_entrance: Some(e),
+                ..Motion::SETTLED
+            };
+            paint_bar_with(
+                p,
+                &ghost,
+                self.dark,
+                self.accent,
+                None,
+                &motion,
+                &self.picker_backdrop,
+                behind,
+            );
+        }
+        // The colour picker's bar over the canvas and its toast, under the flyouts.
+        if let Some(k) = &self.picker {
+            let scene = self
+                .picker_scene
+                .as_ref()
+                .map(|s| (s.target.as_image(), s.origin));
+            let behind = scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            });
+            paint_bar_with(
+                p,
+                &k.bar,
+                self.dark,
+                self.accent,
+                k.focus,
+                &k.motion.motion(Instant::now()),
+                &self.picker_backdrop,
+                behind,
+            );
+        }
+        self.paint_over_canvas(p);
+    }
+
+    /// The canvas with the picture, its drawing, the selected shape's frame and the crop:
+    /// what the flyouts' acrylic shows blurred. Scan text's highlights and chips as they
+    /// fade in and out at `at`; settled with `None` (for the acrylic's picture).
+    fn paint_canvas_layer(&self, p: &mut Painter<'_>, at: Option<Instant>) {
+        let words_ghost = at
+            .and_then(|now| self.words_motion.ghost(now))
+            .map(|(h, a)| (h, a.opacity));
+        let words_fade = at
+            .and_then(|now| self.words_motion.live(now))
+            .map(|a| a.opacity);
+        let chips_ghost = at
+            .and_then(|now| self.chips_motion.ghost(now))
+            .map(|(c, a)| (c, a.opacity));
+        let chips_fade = at
+            .and_then(|now| self.chips_motion.live(now))
+            .map(|a| a.opacity);
+        let canvas = self.canvas();
+        let shown = self.shown();
+        let shown_px = outer_px(shown);
+        let view = self.view();
+        paint_canvas(p, canvas, shown_px, self.dark, self.scale);
+        p.clip(RectF::from(canvas), |p| {
+            if let Some(image) = &self.image {
+                // A wheel burst, or a zoom gliding: the quick interpolation until it settles.
+                if self.wheeling || self.zoom_glide.is_some() {
+                    p.bitmap_quick(image, self.visible(), shown);
+                } else {
+                    p.bitmap(image, self.visible(), shown);
+                }
+                let backing = Backing {
+                    image,
+                    origin: Point { x: 0, y: 0 },
+                };
+                p.clip(shown, |p| {
+                    // Scan text's highlights lie on the picture, under the drawing; those
+                    // that went fade out under those shown.
+                    if let Some((g, opacity)) = &words_ghost {
+                        let place = self.words_view(g.origin);
+                        paint_text_layer_faded(p, g, place, self.accent, *opacity);
+                    }
+                    if let Some(h) = self.shown_highlights() {
+                        let place = self.words_view(h.origin);
+                        let opacity = words_fade.unwrap_or(1.0);
+                        paint_text_layer_faded(p, &h, place, self.accent, opacity);
+                    }
+                    paint_document(
+                        p,
+                        Some(&backing),
+                        &self.markup.doc,
+                        self.markup.tools.in_progress(),
+                        self.markup.tools.hidden(),
+                        view,
+                    );
+                });
+            }
+            paint_picture_edge(p, shown_px, self.dark, self.scale);
+            if let Some(o) = self.markup.selected_object() {
+                paint_selection_frame(p, o, view, self.accent, self.markup.tools.handle_scale());
+            }
+            if let Some(c) = self.crop_on_screen() {
+                paint_crop(p, shown_px, c, self.scale);
+            }
+            let fades = self.chip_copies.fades(Instant::now());
+            // Chips that went fade out, under those shown, which fade in: each in a layer
+            // while it fades, opaque once in.
+            let chip = |p: &mut Painter<'_>, c: &Chip, hovered: Option<ControlId>| {
+                let (dark, accent) = (self.dark, self.accent);
+                paint_chip_with(p, c, hovered, dark, accent, &self.backdrop, None, &fades);
+            };
+            if let Some((ghost, opacity)) = &chips_ghost {
+                for c in ghost.iter() {
+                    p.opacity(*opacity, |p| chip(p, c, None));
+                }
+            }
+            for c in self.shown_chips() {
+                let hovered = self.scan.shared.chip_hover;
+                match chips_fade {
+                    Some(o) if o <= 0.0 => {}
+                    Some(o) if o < 1.0 => p.opacity(o, |p| chip(p, c, hovered)),
+                    _ => chip(p, c, hovered),
+                }
+            }
+        });
+    }
+
+    /// The open flyout, the magnifier and the tooltip, over everything.
+    fn paint_over_canvas(&self, p: &mut Painter<'_>) {
+        // A flyout that closed fades out and slides back, over its acrylic while no other
+        // flyout has taken it.
+        if let Some((g, t)) = self.flyout_motion.ghost(Instant::now()) {
+            let scene = self
+                .flyout_scene
+                .as_ref()
+                .filter(|_| self.markup.flyout.is_none())
+                .map(|s| (s.target.as_image(), s.origin));
+            let behind = scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            });
+            paint_flyout_with(
+                p,
+                &g,
+                self.dark,
+                self.accent,
+                None,
+                &Motion::flyout_appearing(t),
+                &self.backdrop,
+                behind,
+            );
+        }
+        if let Some(f) = &self.markup.flyout {
+            let mut motion = match self.flyout_appear() {
+                Some(a) => Motion::flyout_appearing(a),
+                None => Motion::SETTLED,
+            };
+            self.flyout_looks.add_to(&mut motion, Instant::now());
+            let scene = self
+                .flyout_scene
+                .as_ref()
+                .map(|s| (s.target.as_image(), s.origin));
+            let behind = scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            });
+            paint_flyout_with(
+                p,
+                f,
+                self.dark,
+                self.accent,
+                self.flyout_focus,
+                &motion,
+                &self.backdrop,
+                behind,
+            );
+        }
+        if let Some((m, cells)) = &self.magnifier
+            && cells.size.w == MAGNIFIER_CELLS
+        {
+            paint_magnifier(p, m, cells, self.dark, &self.backdrop);
+        }
+        let now = Instant::now();
+        if let Some((t, a)) = self.tip_motion.ghost(now) {
+            paint_tooltip_with(p, &t, self.dark, self.scale, a.opacity, &self.backdrop);
+        }
+        if let Some(t) = &self.tooltip {
+            let opacity = self.tip_motion.live(now).map_or(1.0, |a| a.opacity);
+            paint_tooltip_with(p, t, self.dark, self.scale, opacity, &self.backdrop);
+        }
+        self.paint_question(p, now);
+    }
+}
+
+/// Whether `p` is on `bar` or its open menu.
+fn over_bar(bar: &Bar, p: Point) -> bool {
+    bar.rect.contains(p) || (bar.menu_open() && bar.menu.rect.contains(p))
+}
+
+/// Whether a frame changed by input presents now: always on a window never shown (tests);
+/// while the pointer or the wheel drives the picture (`driven`), never, so the frame signal
+/// is left for the loop's wait and the frame comes there, once per refresh with all the
+/// input handled before it (a move that took the signal only to find the display busy
+/// left that refresh without a frame, as on the overlay before it was fixed there); otherwise
+/// when the display can take one (`ready`, which takes the signal).
+fn presents_now(show: bool, driven: bool, ready: impl FnOnce() -> bool) -> bool {
+    !show || (!driven && ready())
+}
+
+/// The resize cursor of a crop handle.
+fn cursor_of(h: Handle) -> PCWSTR {
+    match h {
+        Handle::NW | Handle::SE => IDC_SIZENWSE,
+        Handle::NE | Handle::SW => IDC_SIZENESW,
+        Handle::N | Handle::S => IDC_SIZENS,
+        Handle::E | Handle::W => IDC_SIZEWE,
+        Handle::Body => IDC_SIZEALL,
+    }
+}
+
+/// [`snip_output::copy_image_then`].
+fn copy_image_now(b: Arc<Bitmap>, done: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
+    snip_output::copy_image_then(b, done);
+}
+
+/// `parts` with overlapping ones joined, at most eight (more are one bounding box).
+fn merge(parts: &[Rect]) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    for r in parts.iter().filter(|r| !r.is_empty()) {
+        let mut r = *r;
+        while let Some(i) = out.iter().position(|o| o.intersect(&r).is_some()) {
+            r = r.union(&out.swap_remove(i));
+        }
+        out.push(r);
+    }
+    if out.len() > 8 {
+        let all = out.iter().skip(1).fold(out[0], |a, b| a.union(b));
+        return vec![all];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    /// `status` as the toast says it: without its full stop.
+    fn as_toast(status: &str) -> String {
+        status.strip_suffix('.').unwrap_or(status).to_owned()
+    }
+
+    use super::*;
+    use crate::text_actions::redacted_rects;
+    use crate::win_input::hold_keys_for_tests;
+    use snip_ocr::QrHit;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn while_input_drives_the_picture_it_never_takes_the_frame_signal() {
+        // A drag or the wheel leaves the signal to the loop.
+        let asked = std::cell::Cell::new(false);
+        let ready = || {
+            asked.set(true);
+            true
+        };
+        assert!(!presents_now(true, true, ready));
+        assert!(!asked.get());
+        assert!(presents_now(true, false, || true));
+        assert!(!presents_now(true, false, || false));
+        // A window never shown paints at once.
+        assert!(presents_now(false, true, || false));
+    }
+
+    #[test]
+    fn overlapping_parts_are_joined() {
+        let parts = [
+            rect(0, 0, 10, 10),
+            rect(5, 5, 20, 20),
+            rect(100, 100, 110, 110),
+        ];
+        let mut m = merge(&parts);
+        m.sort_by_key(|r| r.left);
+        assert_eq!(m, [rect(0, 0, 20, 20), rect(100, 100, 110, 110)]);
+    }
+
+    #[test]
+    fn many_parts_become_one() {
+        let parts: Vec<Rect> = (0..12).map(|i| rect(i * 20, 0, i * 20 + 10, 10)).collect();
+        assert_eq!(merge(&parts), [rect(0, 0, 230, 10)]);
+    }
+
+    #[test]
+    fn a_device_lost_again_while_recovering_gives_the_frame_up_after_one_retry() {
+        // Recovery paints once, never recursing into itself.
+        snip_win::set_dpi_awareness().unwrap();
+        let picture = Arc::new(Bitmap::new(Size { w: 200, h: 100 }));
+        let e = Editor::open_with(
+            picture,
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        let mut s = e.state.borrow_mut();
+        s.lose_paints = (3, 0);
+        s.whole = true;
+        s.paint_logged();
+        assert_eq!(s.lose_paints, (1, 2), "(losses left, paints tried)");
+    }
+
+    /// The clipboard's answers reach the window as they do from its thread, without the
+    /// clipboard: a copy by hand that worked says "Copied to clipboard" (no top toast), one
+    /// that failed (on the clipboard, or before it as the picture was made) says "Couldn't
+    /// copy that image." (`ErrorCopyToClipboard`), an automatic one
+    /// says nothing.
+    #[test]
+    fn editor_copy_says_copied_or_couldn_t_and_auto_copy_says_nothing() {
+        snip_win::set_dpi_awareness().unwrap();
+        let picture = Arc::new(Bitmap::new(Size { w: 200, h: 100 }));
+        let e = Editor::open_with(
+            picture,
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        let answer = |by_hand: bool, copied: bool| {
+            let (hwnd, answers) = {
+                let s = e.state.borrow();
+                (s.hwnd, Arc::clone(&s.answers))
+            };
+            answers.list.lock().unwrap().push((by_hand, copied));
+            // SAFETY: our own window, on its thread.
+            unsafe { SendMessageW(hwnd, WM_EDITOR_WAKE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        };
+        answer(false, true);
+        assert_eq!(e.toast(), None, "an automatic copy says nothing");
+        answer(true, false);
+        assert_eq!(
+            e.toast().as_deref(),
+            Some("Couldn\u{2019}t copy that image")
+        );
+        assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+        answer(true, true);
+        assert_eq!(e.toast().as_deref(), Some("Copied to clipboard"));
+        assert!(
+            e.take_requests().is_empty(),
+            "the editor's own toast, not the app's top one"
+        );
+        // The picture could not be made: nothing reaches the clipboard, the same message.
+        e.state.borrow_mut().fail_flatten = true;
+        e.state.borrow_mut().copy(true);
+        assert_eq!(
+            e.toast().as_deref(),
+            Some("Couldn\u{2019}t copy that image")
+        );
+        assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+    }
+
+    /// What kind of message the toast showing is.
+    fn toast_kind(e: &Editor) -> Option<ToastKind> {
+        e.state.borrow().toast.as_ref().map(|t| t.kind)
+    }
+
+    /// A hidden editor on a blank picture, saved as `file`, with the automatic copy `auto`.
+    fn plain_editor(file: Option<PathBuf>, auto: bool) -> Editor {
+        snip_win::set_dpi_awareness().unwrap();
+        let picture = Arc::new(Bitmap::new(Size { w: 200, h: 100 }));
+        let options = EditorOptions {
+            show: false,
+            auto_copy: auto,
+            ..EditorOptions::default()
+        };
+        Editor::open_with(picture, file, options).unwrap()
+    }
+
+    /// Every editor message goes in its toast, a failed save too (no message
+    /// box), in Snipping Tool's words (`ErrorSaving`).
+    #[test]
+    fn a_failed_save_says_so_in_the_toast() {
+        let file = PathBuf::from("never-written.png");
+        let e = plain_editor(Some(file.clone()), false);
+        e.state.borrow_mut().fail_flatten = true;
+        assert!(!e.state.borrow_mut().save_over_file());
+        assert_eq!(
+            e.toast().as_deref(),
+            Some("Couldn\u{2019}t save that image")
+        );
+        assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+        assert!(!file.exists());
+    }
+
+    /// A hidden editor with an unsaved redaction, its unsaved question asked (WM_CLOSE).
+    fn asking_editor(file: Option<PathBuf>) -> Editor {
+        let e = plain_editor(file, false);
+        e.mark_modified_for_tests();
+        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        assert!(e.is_open() && e.asking(), "the question asks in the window");
+        e
+    }
+
+    /// The unsaved question is a state of the window, not a modal call: it takes the keys
+    /// and the mouse while it asks (a click on the picture or another close does nothing),
+    /// Esc is Cancel, and Don't save closes without saving.
+    #[test]
+    fn the_unsaved_question_asks_in_the_window_esc_cancels_and_don_t_save_closes() {
+        let e = asking_editor(None);
+        click_at(&e, Point { x: 5, y: 5 });
+        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        assert!(e.is_open() && e.asking());
+        press_key(&e, VK_ESCAPE.0);
+        assert!(e.is_open() && !e.asking() && e.is_modified());
+        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        let discard = e.state.borrow().question.as_ref().unwrap().bar.controls[1].rect;
+        click_at(&e, centre(discard));
+        assert!(!e.is_open(), "closed without saving");
+    }
+
+    /// Enter is Save: with a file, the picture is saved over it and the window closes.
+    #[test]
+    fn enter_in_the_unsaved_question_saves_and_closes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("edited.png");
+        let e = asking_editor(Some(file.clone()));
+        press_key(&e, VK_RETURN.0);
+        assert!(!e.is_open());
+        assert!(file.exists(), "saved over its file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ErrorSomethingWentWrong`: the automatic copy of an edit whose picture
+    /// cannot be made says "Something went wrong." in the toast, not only in the log.
+    #[test]
+    fn an_automatic_copy_without_its_picture_says_something_went_wrong() {
+        let e = plain_editor(None, true);
+        e.state.borrow_mut().fail_flatten = true;
+        e.state.borrow_mut().copy(false);
+        assert_eq!(e.toast().as_deref(), Some("Something went wrong"));
+        assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+    }
+
+    /// `ColorPicker/Error/PickingFailed`: the picker cannot read the painted
+    /// picture: it says "Unable to select a colour at this time", once while the drawing
+    /// stays the same, not at every move.
+    #[test]
+    fn the_picker_says_when_it_cannot_read_the_picture() {
+        let e = picker_editor(false, PickerCopyFormat::Last);
+        let _ = e.state.borrow_mut().markup.choose_tool(Tool::Pen);
+        stroke(&e, over(&e, 20.0, 20.0), over(&e, 120.0, 80.0));
+        assert!(e.state.borrow().markup.has_drawing());
+        e.state.borrow_mut().fail_flatten = true;
+        click(&e, ControlId::ColorPick);
+        send(&e, WM_MOUSEMOVE, 0, over(&e, 30.5, 250.5));
+        assert_eq!(
+            e.toast().as_deref(),
+            Some("Unable to select a colour at this time")
+        );
+        assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+        let since = e.state.borrow().toast.as_ref().unwrap().since;
+        send(&e, WM_MOUSEMOVE, 0, over(&e, 31.5, 250.5));
+        click_at(&e, over(&e, 31.5, 250.5));
+        assert_eq!(e.state.borrow().toast.as_ref().unwrap().since, since);
+    }
+
+    // Scan text in the editor. The recogniser is a stand-in that keeps
+    // each job with the callback its result goes back through; the clipboard and Windows
+    // are stand-ins too, so nothing is copied or opened.
+
+    type Reply = Box<dyn FnOnce(Done) + Send>;
+
+    thread_local! {
+        /// The jobs the stand-in recogniser was given, on this test's thread.
+        static JOBS: RefCell<Vec<(snip_ocr::Job, Reply)>> = const { RefCell::new(Vec::new()) };
+        /// The text the stand-in clipboard was given.
+        static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// What the stand-in for Windows was asked to open.
+        static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// How many pictures the stand-in clipboard was given.
+        static IMAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn keep_job(job: snip_ocr::Job, done: Reply) -> bool {
+        JOBS.with(|j| j.borrow_mut().push((job, done)));
+        true
+    }
+
+    fn record_copy(text: &str) -> bool {
+        COPIED.with(|c| c.borrow_mut().push(text.to_owned()));
+        true
+    }
+
+    fn record_open(address: &str) -> bool {
+        OPENED.with(|o| o.borrow_mut().push(address.to_owned()));
+        true
+    }
+
+    fn record_image(_: Arc<Bitmap>, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
+        IMAGES.with(|n| n.set(n.get() + 1));
+    }
+
+    fn copied() -> Vec<String> {
+        COPIED.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
+    fn opened() -> Vec<String> {
+        OPENED.with(|o| std::mem::take(&mut *o.borrow_mut()))
+    }
+
+    fn images() -> usize {
+        IMAGES.with(std::cell::Cell::take)
+    }
+
+    // The automatic copy, read back without waiting. The
+    // stand-in clipboard keeps the pictures it is given.
+
+    thread_local! {
+        static PICTURES: RefCell<Vec<Arc<Bitmap>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn keep_image(b: Arc<Bitmap>, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
+        PICTURES.with(|p| p.borrow_mut().push(b));
+    }
+
+    fn pictures() -> Vec<Arc<Bitmap>> {
+        PICTURES.with(|p| std::mem::take(&mut *p.borrow_mut()))
+    }
+
+    /// A hidden editor on a pattern with the automatic copy on, its pictures kept.
+    fn auto_copying() -> Editor {
+        snip_win::set_dpi_awareness().unwrap();
+        let e = Editor::open_with(
+            pattern(300, 200),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: true,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        e.state.borrow_mut().copy_image = keep_image;
+        pictures();
+        e
+    }
+
+    /// A finished step: a redaction over `rect`, then the end of its message.
+    fn redact_step(s: &mut State, rect: RectF) {
+        s.markup
+            .doc
+            .add(snip_draw::Object::Redaction(snip_draw::Redaction { rect }));
+        s.auto.note(Effect::Changed);
+        s.after_message();
+    }
+
+    /// Polls the automatic copy as the window's messages do, until it has gone.
+    fn poll_until_sent(s: &mut State) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while s.copy_back.is_some() && Instant::now() < end {
+            s.poll_copy();
+            std::thread::yield_now();
+        }
+        assert!(s.copy_back.is_none(), "the picture came back");
+    }
+
+    fn redaction(left: f32) -> RectF {
+        RectF {
+            left,
+            top: 30.0,
+            right: left + 40.0,
+            bottom: 70.0,
+        }
+    }
+
+    #[test]
+    fn the_automatic_copy_reaches_the_clipboard_later_with_the_flattened_pixels() {
+        let e = auto_copying();
+        let mut s = e.state.borrow_mut();
+        assert!(s.markup.doc.set_crop(Some(rect(10, 10, 250, 180))));
+        redact_step(&mut s, redaction(20.0));
+        assert!(s.copy_back.is_some(), "on its way, not waited for");
+        assert_eq!(s.renderer.staging_textures(), 1);
+        assert!(pictures().is_empty());
+        poll_until_sent(&mut s);
+        let sent = pictures();
+        assert_eq!(sent.len(), 1);
+        // The pixels the copy waited for before: the same flattening, read back at once.
+        assert_eq!(*sent[0], *s.flattened().unwrap());
+        assert_eq!(
+            sent[0].pixel(20, 30),
+            Some([0, 0, 0, 0xff]),
+            "the redaction"
+        );
+        assert_eq!(
+            s.renderer.staging_textures(),
+            0,
+            "no staging texture is kept once the pixels are delivered"
+        );
+    }
+
+    #[test]
+    fn a_newer_step_replaces_a_copy_still_on_the_graphics_card() {
+        let e = auto_copying();
+        let mut s = e.state.borrow_mut();
+        redact_step(&mut s, redaction(20.0));
+        let first = s.flattened().unwrap();
+        assert!(s.copy_back.is_some());
+        redact_step(&mut s, redaction(120.0));
+        poll_until_sent(&mut s);
+        let sent = pictures();
+        assert_eq!(sent.len(), 1, "the older picture never comes");
+        assert_eq!(*sent[0], *s.flattened().unwrap());
+        assert_ne!(*sent[0], *first);
+        // Nothing more follows: the clipboard's answer lets the next step go.
+        for _ in 0..3 {
+            s.poll_copy();
+        }
+        assert!(pictures().is_empty());
+    }
+
+    #[test]
+    fn closing_or_losing_the_device_drops_a_copy_on_its_way() {
+        let e = auto_copying();
+        {
+            let mut s = e.state.borrow_mut();
+            redact_step(&mut s, redaction(20.0));
+            assert!(s.copy_back.is_some());
+            // Lost: the copy never comes, and the next step copies again.
+            s.renderer.simulate_device_lost();
+            s.poll_copy();
+            assert!(s.copy_back.is_none());
+            assert_eq!(s.auto, AutoCopy::default(), "no copy waits for an answer");
+            assert!(s.recover());
+            redact_step(&mut s, redaction(120.0));
+            assert!(s.copy_back.is_some());
+            // Saved, so closing asks nothing. Closed straight away: a message would first
+            // take the picture should the graphics card be done.
+            s.markup.doc.mark_saved();
+            s.close_asked();
+            assert!(s.copy_back.is_none());
+            assert_eq!(s.renderer.staging_textures(), 0);
+        }
+        assert!(!e.is_open());
+        pump();
+        std::thread::sleep(Duration::from_millis(50));
+        pump();
+        assert!(
+            pictures().is_empty(),
+            "nothing reaches the clipboard after closing"
+        );
+    }
+
+    /// A picture with a different colour in every pixel.
+    fn pattern(w: u32, h: u32) -> Arc<Bitmap> {
+        let mut b = Bitmap::new(Size { w, h });
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y * w + x) * 4) as usize;
+                b.bgra[at..at + 4].copy_from_slice(&[(x % 256) as u8, (y % 256) as u8, 0x60, 0xff]);
+            }
+        }
+        Arc::new(b)
+    }
+
+    /// A hidden editor on `picture` with text on and the stand-ins.
+    fn editor_with_text(picture: Arc<Bitmap>) -> Editor {
+        snip_win::set_dpi_awareness().unwrap();
+        let e = Editor::open_with(
+            picture,
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                text: true,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        {
+            let mut s = e.state.borrow_mut();
+            s.text = TextActions::with_submit(true, keep_job);
+            s.copy_text = record_copy;
+            s.open_address = record_open;
+            s.copy_image = record_image;
+        }
+        JOBS.with(|j| j.borrow_mut().clear());
+        e
+    }
+
+    fn send(e: &Editor, msg: u32, wp: usize, p: Point) {
+        let hwnd = e.state.borrow().hwnd;
+        let lp = LPARAM((((p.y as u16 as u32) << 16) | (p.x as u16 as u32)) as isize);
+        // SAFETY: our own window, on its thread.
+        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(lp)) };
+    }
+
+    fn click_at(e: &Editor, p: Point) {
+        send(e, WM_LBUTTONDOWN, MK_LBUTTON, p);
+        send(e, WM_LBUTTONUP, 0, p);
+    }
+
+    fn centre(r: Rect) -> Point {
+        Point {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        }
+    }
+
+    fn click(e: &Editor, id: ControlId) {
+        click_at(e, centre(e.control_rect(id).unwrap()));
+    }
+
+    /// The window point over picture point `x`, `y`.
+    fn over(e: &Editor, x: f32, y: f32) -> Point {
+        e.window_point(PointF { x, y }).unwrap()
+    }
+
+    fn key(e: &Editor, k: EditorKey) {
+        e.state.borrow_mut().key(k);
+    }
+
+    /// Clicks Scan text: the job the stand-in recogniser got, and where its result goes.
+    fn scan(e: &Editor) -> (snip_ocr::Job, Reply) {
+        click(e, ControlId::ScanText);
+        JOBS.with(|j| j.borrow_mut().pop())
+            .expect("Scan text started a scan")
+    }
+
+    /// Runs the messages waiting for this thread's windows.
+    fn pump() {
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        // SAFETY: `msg` is a live local; messages of this thread only.
+        unsafe {
+            while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                &mut msg,
+                None,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+            )
+            .as_bool()
+            {
+                windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// The recogniser answers `job` with `words` and `qr`, from its thread as the real one
+    /// does; the window takes it at its next message.
+    fn answer(job: &snip_ocr::Job, reply: Reply, words: snip_text::Recognised, qr: Vec<QrHit>) {
+        let token = job.token;
+        std::thread::spawn(move || {
+            reply(Done {
+                token,
+                text: Ok(words),
+                qr,
+            });
+        })
+        .join()
+        .unwrap();
+        pump();
+    }
+
+    /// Words of one line in the scanned picture's pixels, each 50 by 20 at `(x, y)`.
+    fn words_at(words: &[(&str, f32, f32)]) -> snip_text::Recognised {
+        snip_text::Recognised {
+            lines: vec![snip_text::Line {
+                words: words
+                    .iter()
+                    .map(|&(text, x, y)| snip_text::Word {
+                        text: text.to_owned(),
+                        rect: RectF {
+                            left: x,
+                            top: y,
+                            right: x + 50.0,
+                            bottom: y + 20.0,
+                        },
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    fn hello_world() -> snip_text::Recognised {
+        words_at(&[("Hello", 10.0, 10.0), ("world", 70.0, 10.0)])
+    }
+
+    #[test]
+    fn a_scan_after_a_crop_reads_the_cropped_picture_and_its_words_lie_there() {
+        let picture = pattern(400, 300);
+        let e = editor_with_text(Arc::clone(&picture));
+        {
+            let mut s = e.state.borrow_mut();
+            assert!(s.markup.doc.set_crop(Some(rect(100, 50, 300, 250))));
+            s.fit();
+        }
+        let (job, reply) = scan(&e);
+        // The editor's own picture goes, not a copy, with the crop to read.
+        assert!(Arc::ptr_eq(&job.picture, &picture));
+        assert_eq!(job.crop, Some(rect(100, 50, 300, 250)));
+        let part = job.part().unwrap();
+        assert_eq!(part.size, Size { w: 200, h: 200 });
+        assert_eq!(part.pixel(0, 0), picture.pixel(100, 50));
+        assert_eq!(part.pixel(199, 199), picture.pixel(299, 249));
+        answer(&job, reply, hello_world(), Vec::new());
+        // "Hello" lies at 10,10 of the cropped picture: 110,60 of the whole.
+        click_at(&e, over(&e, 130.0, 70.0));
+        key(&e, EditorKey::Copy);
+        assert_eq!(copied(), vec!["Hello".to_owned()]);
+        // Zoomed in, the words follow: "world" is where the zoom shows it.
+        key(&e, EditorKey::ZoomIn);
+        key(&e, EditorKey::ZoomIn);
+        click_at(&e, over(&e, 190.0, 70.0));
+        key(&e, EditorKey::Copy);
+        assert_eq!(copied(), vec!["world".to_owned()]);
+        assert_eq!(images(), 0);
+    }
+
+    /// Scan text's glow shows only once a scan has run for 167 ms, round the picture, and
+    /// fades out over the words; a scan answered sooner never shows it.
+    #[test]
+    fn a_slow_scan_glows_round_the_picture_and_a_quick_one_never_does() {
+        let e = animated_editor_with_text(true);
+        let (job, reply) = scan(&e);
+        let started = {
+            let s = e.state.borrow();
+            let (started, fading) = s.scan_glow.expect("a scan runs");
+            assert!(fading.is_none());
+            assert!(s.glow_at(started + Duration::from_millis(160)).is_none());
+            assert!(s.glow_at(started + snip_render::SCAN_GLOW_DELAY).is_some());
+            started
+        };
+        // Answered late (as if 300 ms had passed): the glow fades out over the words.
+        e.state.borrow_mut().scan_glow = Some((started - Duration::from_millis(300), None));
+        answer(&job, reply, hello_world(), Vec::new());
+        let s = e.state.borrow();
+        let (_, fading) = s.scan_glow.expect("fading out");
+        let fading = fading.unwrap();
+        assert!(s.glow_at(fading).is_some());
+        assert!(s.glow_at(fading + snip_render::GLOW_FADE).is_none());
+        drop(s);
+        // A quick scan: answered at once, nothing glows.
+        let e = animated_editor_with_text(true);
+        let (job, reply) = scan(&e);
+        answer(&job, reply, hello_world(), Vec::new());
+        assert!(e.state.borrow().scan_glow.is_none());
+    }
+
+    #[test]
+    fn a_scan_result_after_the_window_closed_is_dropped_without_touching_it() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        assert_eq!(
+            *e.state.borrow().text.state(),
+            TextState::Running { token: job.token }
+        );
+        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        assert!(!e.is_open());
+        assert_eq!(*e.state.borrow().text.state(), TextState::Off);
+        answer(&job, reply, hello_world(), Vec::new());
+        let s = e.state.borrow();
+        assert_eq!(*s.text.state(), TextState::Off);
+        // Never read: no message reaches the closed window.
+        assert_eq!(s.answers.texts.lock().unwrap().len(), 1);
+        assert!(s.toast.is_none());
+        assert!(s.scan.part.is_none());
+    }
+
+    #[test]
+    fn ctrl_c_with_words_selected_copies_their_text_and_not_the_picture() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        answer(&job, reply, hello_world(), Vec::new());
+        // A drag from "Hello" to "world" selects both.
+        let (from, to) = (over(&e, 20.0, 20.0), over(&e, 100.0, 22.0));
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, from);
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, to);
+        send(&e, WM_LBUTTONUP, 0, to);
+        key(&e, EditorKey::Copy);
+        assert_eq!(copied(), vec!["Hello world".to_owned()]);
+        assert_eq!(images(), 0);
+        assert_eq!(e.toast(), Some(as_toast("Text copied")));
+        // Copy all text, Ctrl+A then Copy selected text: the same.
+        click(&e, ControlId::CopyAllText);
+        click_at(&e, over(&e, 20.0, 20.0));
+        key(&e, EditorKey::SelectAll);
+        click(&e, ControlId::CopySelectedText);
+        assert_eq!(copied(), vec!["Hello world".to_owned(); 2]);
+        // With no word selected, Ctrl+C copies the picture, and the words go.
+        click_at(&e, over(&e, 300.0, 200.0));
+        key(&e, EditorKey::Copy);
+        assert!(copied().is_empty());
+        assert_eq!(images(), 1);
+        assert_eq!(*e.state.borrow().text.state(), TextState::Off);
+        assert!(e.is_open());
+    }
+
+    #[test]
+    fn a_selection_dragged_down_a_line_repaints_that_line_not_the_canvas() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        // Four lines of three words, 30 px apart.
+        let lines = (0..4)
+            .map(|line| {
+                let y = 10.0 + line as f32 * 30.0;
+                words_at(&[("one", 10.0, y), ("two", 70.0, y), ("six", 130.0, y)])
+                    .lines
+                    .remove(0)
+            })
+            .collect();
+        answer(&job, reply, snip_text::Recognised { lines }, Vec::new());
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, over(&e, 20.0, 20.0));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, over(&e, 170.0, 50.0));
+        {
+            // Nothing else changes meanwhile: the toast saying how to select words goes, and
+            // what waits to be painted is dropped.
+            let mut s = e.state.borrow_mut();
+            s.toast = None;
+            s.schedule();
+            s.parts.clear();
+        }
+        // Down to the last word of line 3: only that line's highlights change.
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, over(&e, 170.0, 80.0));
+        let (canvas, parts) = {
+            let s = e.state.borrow();
+            (s.canvas(), s.scheduled.clone())
+        };
+        let parts = parts.expect("parts, not the whole window");
+        let (a, z) = (over(&e, 10.0, 70.0), over(&e, 180.0, 90.0));
+        let band = Rect {
+            left: a.x - 8,
+            top: a.y - 8,
+            right: z.x + 8,
+            bottom: z.y + 8,
+        };
+        assert!(!parts.is_empty());
+        for r in &parts {
+            assert_ne!(*r, canvas);
+            assert_eq!(r.intersect(&band), Some(*r), "{r:?} outside {band:?}");
+        }
+        send(&e, WM_LBUTTONUP, 0, over(&e, 170.0, 80.0));
+    }
+
+    #[test]
+    fn in_scan_text_mode_a_right_click_on_a_word_opens_the_text_menu() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        answer(&job, reply, hello_world(), Vec::new());
+        send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
+        assert_eq!(
+            e.flyout(),
+            Some(FlyoutKind::TextMenu {
+                on_redaction: false
+            })
+        );
+        click(&e, ControlId::TextMenu(TextMenuItem::CopyText));
+        assert_eq!(copied(), vec!["world".to_owned()]);
+        assert_eq!(e.flyout(), None);
+        // Off the words, the editor's own menu.
+        send(&e, WM_RBUTTONUP, 0, over(&e, 300.0, 200.0));
+        assert!(matches!(e.flyout(), Some(FlyoutKind::Context { .. })));
+    }
+
+    /// The drawing's redactions, in picture pixels.
+    fn redactions(e: &Editor) -> Vec<RectF> {
+        redacted_rects(&e.state.borrow().markup.doc, Point { x: 0, y: 0 })
+    }
+
+    #[test]
+    fn quick_redact_waits_for_the_scan_and_the_redactions_can_be_removed() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        // Clicked while the scan runs: applied when its result comes.
+        click(&e, ControlId::QuickRedact);
+        assert!(redactions(&e).is_empty());
+        let words = words_at(&[("Mail", 10.0, 10.0), ("anna@example.com", 70.0, 10.0)]);
+        answer(&job, reply, words, Vec::new());
+        let boxed = RectF {
+            left: 68.0,
+            top: 8.0,
+            right: 122.0,
+            bottom: 32.0,
+        };
+        assert_eq!(redactions(&e), vec![boxed]);
+        assert_eq!(e.toast(), Some(as_toast("1 email redacted.")));
+        click(&e, ControlId::CopyAllText);
+        assert_eq!(copied(), vec!["Mail [REDACTED]".to_owned()]);
+        // A right-click on the box: Remove redaction.
+        send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
+        click(&e, ControlId::TextMenu(TextMenuItem::RemoveRedaction));
+        assert!(redactions(&e).is_empty());
+        assert_eq!(e.toast(), Some(as_toast(snip_text::SELECTION_UNREDACTED)));
+        // Redact text on the word under a right-click.
+        send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
+        click(&e, ControlId::TextMenu(TextMenuItem::RedactText));
+        assert_eq!(redactions(&e), vec![boxed]);
+        assert_eq!(e.toast(), Some(as_toast(snip_text::SELECTION_REDACTED)));
+        // The chevron's flyout: Remove all redactions.
+        click(&e, ControlId::RedactOptions);
+        assert_eq!(
+            e.flyout(),
+            Some(FlyoutKind::Redact {
+                emails: true,
+                phones: true
+            })
+        );
+        click(&e, ControlId::RemoveAllRedactions);
+        assert!(redactions(&e).is_empty());
+        assert_eq!(e.toast(), Some(as_toast(snip_text::ALL_REDACTIONS_REMOVED)));
+        assert_eq!(e.flyout(), None);
+        assert!(e.is_open());
+    }
+
+    fn mail_words() -> snip_text::Recognised {
+        words_at(&[("Mail", 10.0, 10.0), ("anna@example.com", 70.0, 10.0)])
+    }
+
+    /// Ctrl+C copied the picture, and no text.
+    fn ctrl_c_copies_the_picture(e: &Editor, what: &str) {
+        key(e, EditorKey::Copy);
+        assert_eq!(images(), 1, "{what}");
+        assert!(copied().is_empty(), "{what}");
+    }
+
+    #[test]
+    fn ctrl_c_after_redact_text_copies_the_picture() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        answer(&job, reply, hello_world(), Vec::new());
+        send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
+        click(&e, ControlId::TextMenu(TextMenuItem::RedactText));
+        assert_eq!(redactions(&e).len(), 1);
+        ctrl_c_copies_the_picture(&e, "Redact text");
+    }
+
+    #[test]
+    fn ctrl_c_after_quick_redact_copies_the_picture() {
+        // At once, with every word selected; and when the scan it waited for lands.
+        for waits in [false, true] {
+            let e = editor_with_text(pattern(400, 300));
+            let (job, reply) = scan(&e);
+            if waits {
+                click(&e, ControlId::QuickRedact);
+                answer(&job, reply, mail_words(), Vec::new());
+            } else {
+                answer(&job, reply, mail_words(), Vec::new());
+                key(&e, EditorKey::SelectAll);
+                click(&e, ControlId::QuickRedact);
+            }
+            assert_eq!(redactions(&e).len(), 1, "waits {waits}");
+            ctrl_c_copies_the_picture(&e, if waits { "waits" } else { "at once" });
+        }
+    }
+
+    #[test]
+    fn every_text_copy_says_text_copied() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        answer(&job, reply, hello_world(), Vec::new());
+        let says = |what: &str| {
+            assert_eq!(copied().len(), 1, "{what}");
+            assert_eq!(e.toast(), Some(as_toast("Text copied")), "{what}");
+            e.state.borrow_mut().toast = None;
+        };
+        key(&e, EditorKey::SelectAll);
+        key(&e, EditorKey::Copy);
+        says("Ctrl+C");
+        click(&e, ControlId::CopySelectedText);
+        says("Copy selected text");
+        click(&e, ControlId::CopyAllText);
+        says("Copy all text");
+        send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
+        click(&e, ControlId::TextMenu(TextMenuItem::CopyText));
+        says("Copy text");
+        assert_eq!(images(), 0);
+    }
+
+    #[test]
+    fn a_scan_with_words_says_how_to_select_them_but_not_one_quick_redact_started() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        answer(&job, reply, hello_world(), Vec::new());
+        assert_eq!(e.toast(), Some(as_toast(DRAG_TO_SELECT)));
+        // Quick redact with no scan yet (Scan text mode with none run): its own message.
+        let e = editor_with_text(pattern(400, 300));
+        e.state.borrow_mut().markup.set_scan_text(true);
+        click(&e, ControlId::QuickRedact);
+        let (job, reply) = JOBS
+            .with(|j| j.borrow_mut().pop())
+            .expect("Quick redact started a scan");
+        answer(&job, reply, hello_world(), Vec::new());
+        assert_eq!(e.toast(), Some(as_toast(snip_text::NOTHING_TO_REDACT)));
+    }
+
+    #[test]
+    fn a_scan_that_finds_nothing_shows_the_shared_toast_under_the_command_row() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        answer(&job, reply, snip_text::Recognised::default(), Vec::new());
+        assert_eq!(e.toast(), Some(as_toast(snip_text::NO_TEXT_OR_QR)));
+        let s = e.state.borrow();
+        let toast = s.toast_shown().unwrap();
+        // The overlay's toast, a note, 8 DIPs under the row, centred over the canvas.
+        assert_eq!(toast.message.kind, ToastKind::Note);
+        let canvas = s.canvas();
+        assert_eq!(toast.anchor.bar.bottom, canvas.top);
+        assert_eq!(toast.anchor.side, ToastSide::Below);
+        assert_eq!(toast.rest.top, canvas.top + s.px(8.0));
+        let centre = toast.rest.left + toast.rest.right - canvas.left - canvas.right;
+        assert!(centre.abs() <= 1);
+    }
+
+    #[test]
+    fn scan_text_clicked_again_turns_the_mode_off_and_a_third_click_shows_the_words_again() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        answer(&job, reply, hello_world(), Vec::new());
+        key(&e, EditorKey::SelectAll);
+        click(&e, ControlId::ScanText);
+        assert!(!e.state.borrow().markup.scan_text_on());
+        assert!(e.control_rect(ControlId::CopyAllText).is_none());
+        assert!(matches!(
+            *e.state.borrow().text.state(),
+            TextState::Ready { .. }
+        ));
+        click(&e, ControlId::ScanText);
+        assert!(e.state.borrow().markup.scan_text_on());
+        // One scan in all: the stand-in recogniser got no second job.
+        assert_eq!(JOBS.with(|j| j.borrow().len()), 0);
+        click(&e, ControlId::CopyAllText);
+        assert_eq!(copied(), vec!["Hello world".to_owned()]);
+        ctrl_c_copies_the_picture(&e, "after the third click");
+    }
+
+    #[test]
+    fn a_link_codes_open_button_opens_it_and_the_editor_stays() {
+        let e = editor_with_text(pattern(1200, 800));
+        let (job, reply) = scan(&e);
+        let code = QrHit {
+            text: "https://example.com/menu".to_owned(),
+            rect: rect(500, 100, 600, 200),
+        };
+        answer(&job, reply, snip_text::Recognised::default(), vec![code]);
+        let chips = e.state.borrow().scan.chips.clone();
+        assert_eq!(chips.len(), 1);
+        // Under the code as the window shows it, inside the picture.
+        let bottom = over(&e, 550.0, 200.0).y;
+        let picture = outer_px(e.state.borrow().shown());
+        assert!(chips[0].rect.top >= bottom, "{:?}", chips[0].rect);
+        assert!(picture.contains(Point {
+            x: chips[0].rect.left,
+            y: chips[0].rect.top
+        }));
+        let primary = chips[0].primary.clone().unwrap();
+        click_at(&e, centre(primary.rect));
+        assert_eq!(opened(), vec!["https://example.com/menu".to_owned()]);
+        assert!(e.is_open());
+        click_at(&e, centre(chips[0].copy.rect));
+        assert_eq!(copied(), vec!["https://example.com/menu".to_owned()]);
+        // The chip shows what it copied: its copy button confirms it with the check, no
+        // toast (the scan's note, no words found, stays its time).
+        e.state.borrow_mut().schedule();
+        assert_ne!(e.toast(), Some(as_toast(snip_text::QR_TEXT_COPIED)));
+        assert!(e.state.borrow().scan.chips[0].copy.copied);
+        assert!(opened().is_empty());
+    }
+
+    #[test]
+    fn a_tooltip_showing_swaps_to_the_next_button_at_once() {
+        // As on the overlay.
+        let e = editor_with_text(pattern(400, 300));
+        let tip = |e: &Editor| {
+            e.state
+                .borrow()
+                .tooltip
+                .as_ref()
+                .map(|t| t.text.to_string())
+        };
+        let pen = centre(e.control_rect(ControlId::Pen).unwrap());
+        let highlighter = centre(e.control_rect(ControlId::Highlighter).unwrap());
+        send(&e, WM_MOUSEMOVE, 0, pen);
+        assert_eq!(tip(&e), None);
+        e.state.borrow_mut().show_tooltip();
+        let first = tip(&e).expect("Pen's tooltip");
+        send(&e, WM_MOUSEMOVE, 0, highlighter);
+        let (shown, wanted) = {
+            let s = e.state.borrow();
+            let bar = s.markup.shown_toolbar().unwrap();
+            let bounds = Rect {
+                left: 0,
+                top: 0,
+                right: s.client.w as i32,
+                bottom: s.client.h as i32,
+            };
+            (
+                s.tooltip.clone(),
+                tooltip_for(bar, ControlId::Highlighter, bounds),
+            )
+        };
+        assert!(shown.is_some());
+        assert_eq!(shown, wanted);
+        assert_ne!(tip(&e), Some(first));
+        // Off the toolbar it goes; back on a button, the hover time is waited again.
+        send(&e, WM_MOUSEMOVE, 0, over(&e, 200.0, 150.0));
+        assert_eq!(tip(&e), None);
+        send(&e, WM_MOUSEMOVE, 0, pen);
+        assert_eq!(tip(&e), None);
+    }
+
+    /// A hidden editor on `picture`, its flyouts and toast acrylic, with Windows'
+    /// "Animation effects" as `animations`.
+    fn acrylic_editor(picture: Arc<Bitmap>, animations: bool) -> Editor {
+        snip_win::set_dpi_awareness().unwrap();
+        Editor::open_with(
+            picture,
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                acrylic: Some(true),
+                animations: Some(animations),
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// The toast's clock moved back by `by`, as if it had appeared (and was dismissed)
+    /// that much earlier.
+    fn toast_earlier(e: &Editor, by: Duration) {
+        let mut s = e.state.borrow_mut();
+        let t = s.toast.as_mut().unwrap();
+        t.since -= by;
+        t.dismissed = t.dismissed.map(|d| d - by);
+    }
+
+    /// A pen stroke from `a` to `b`, window pixels.
+    fn stroke(e: &Editor, a: Point, b: Point) {
+        send(e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        send(e, WM_MOUSEMOVE, MK_LBUTTON, b);
+        send(e, WM_LBUTTONUP, 0, b);
+    }
+
+    #[test]
+    fn the_toast_s_acrylic_is_made_again_only_when_the_canvas_under_it_changes() {
+        // A tall picture fills the canvas's height: the toast lies over its top.
+        let e = acrylic_editor(pattern(800, 2000), false);
+        let _ = e.state.borrow_mut().markup.choose_tool(Tool::Pen);
+        e.state
+            .borrow_mut()
+            .show_toast(ToastKind::Note, "There was no text detected".into());
+        e.state.borrow_mut().schedule();
+        // What the toast's frames read is made once, with it (the blur with its shadow).
+        let made = |e: &Editor| {
+            let s = e.state.borrow();
+            (s.toast_scenes, s.toast_backdrop.made())
+        };
+        assert_eq!(made(&e), (1, 1));
+        let (area, picture) = {
+            let s = e.state.borrow();
+            (s.toast_scene.as_ref().unwrap().area(), outer_px(s.shown()))
+        };
+        // Repaints elsewhere leave it: the pointer over the command row, a stroke far
+        // below the toast.
+        let highlighter = centre(e.control_rect(ControlId::Highlighter).unwrap());
+        send(&e, WM_MOUSEMOVE, 0, highlighter);
+        let far = Point {
+            x: picture.left + 20,
+            y: picture.bottom - 40,
+        };
+        assert!(far.y > area.bottom + 40, "{area:?} {picture:?}");
+        stroke(
+            &e,
+            far,
+            Point {
+                x: far.x + 60,
+                ..far
+            },
+        );
+        assert_eq!(e.state.borrow().markup.doc.objects().count(), 1);
+        assert_eq!(made(&e), (1, 1));
+        // An edit under it: made again at each step that changed the canvas there (the
+        // stroke's press, move and release), only then.
+        let under = Point {
+            x: (area.left + area.right) / 2,
+            y: area.bottom - 20,
+        };
+        assert!(picture.contains(under), "{area:?} {picture:?}");
+        stroke(
+            &e,
+            under,
+            Point {
+                x: under.x + 40,
+                ..under
+            },
+        );
+        assert_eq!(e.state.borrow().markup.doc.objects().count(), 2);
+        assert_eq!(made(&e), (4, 4));
+        send(&e, WM_MOUSEMOVE, 0, highlighter);
+        assert_eq!(made(&e), (4, 4));
+        // A zoom changes what lies under it.
+        key(&e, EditorKey::ZoomIn);
+        e.state.borrow_mut().schedule();
+        assert_eq!(made(&e).0, 5);
+        assert!(e.toast().is_some());
+    }
+
+    #[test]
+    fn a_flyout_or_menu_opening_fades_the_toast_out_at_once() {
+        let e = acrylic_editor(pattern(400, 300), true);
+        e.state
+            .borrow_mut()
+            .show_toast(ToastKind::Done, "File saved".into());
+        // In and held.
+        toast_earlier(&e, Duration::from_millis(500));
+        let rest = {
+            let s = e.state.borrow();
+            let t = s.toast_shown().unwrap();
+            assert_eq!((t.offset, t.opacity), (0, 255));
+            t.now()
+        };
+        click(&e, ControlId::More);
+        assert!(e.flyout().is_some(), "the More menu opened");
+        {
+            let s = e.state.borrow();
+            assert!(s.toast.as_ref().unwrap().dismissed.is_some());
+            // Fading out where it is.
+            let leaving = s.toast_shown().unwrap();
+            assert_eq!(leaving.now(), rest);
+        }
+        // 167 ms on, it has gone, long before its hold of 1.5 s would end.
+        toast_earlier(&e, Duration::from_millis(168));
+        e.state.borrow_mut().toast_frame();
+        assert_eq!(e.toast(), None);
+        // A toast while the menu stays open is not dismissed.
+        e.state
+            .borrow_mut()
+            .show_toast(ToastKind::Done, "Copied to clipboard".into());
+        e.state.borrow_mut().schedule();
+        assert!(e.state.borrow().toast.as_ref().unwrap().dismissed.is_none());
+    }
+
+    // The colour picker: the overlay's own bar under the command row,
+    // not a flyout; choosing it starts picking.
+
+    /// [`editor_with_text`] with the picker's "Copy on click" as `on`, in `format`.
+    fn picker_editor(on: bool, format: PickerCopyFormat) -> Editor {
+        let e = editor_with_text(pattern(400, 300));
+        e.set_picker_options(on, format);
+        copied();
+        e
+    }
+
+    /// The colour of picture pixel `x`, `y` of [`pattern`].
+    fn pattern_colour(x: u32, y: u32) -> [u8; 4] {
+        [(x % 256) as u8, (y % 256) as u8, 0x60, 0xff]
+    }
+
+    fn picker_bar(e: &Editor) -> Bar {
+        e.picker_bar().expect("the picker's bar shows")
+    }
+
+    fn state_of(bar: &Bar, id: ControlId) -> Option<ControlState> {
+        bar.controls.iter().find(|c| c.id == id).map(|c| c.state)
+    }
+
+    /// A key, as Windows sends it, with no key held ([`hold_keys_for_tests`]): the window
+    /// reads Shift and Ctrl with [`key_down`], which under test never reads the real
+    /// keyboard, so a key the user holds while the tests run cannot turn a Tab into
+    /// Shift+Tab.
+    fn press_key(e: &Editor, vk: u16) {
+        hold_keys_for_tests(&[]);
+        send(e, WM_KEYDOWN, usize::from(vk), Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn choosing_the_colour_picker_shows_the_shared_bar_under_the_command_row() {
+        use ControlId::*;
+        let e = picker_editor(true, PickerCopyFormat::Last);
+        click(&e, ColorPick);
+        assert_eq!(e.tool(), Tool::ColorPicker);
+        assert_eq!(e.flyout(), None, "no flyout: the bar");
+        let bar = picker_bar(&e);
+        assert_eq!(
+            bar.controls.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [Back, HexValue, ColorFormat, CopyOnClick, Close]
+        );
+        // Nothing picked yet: the value cannot be copied; the toggle shows the setting.
+        assert_eq!(state_of(&bar, HexValue), Some(ControlState::Disabled));
+        assert_eq!(state_of(&bar, CopyOnClick), Some(ControlState::Checked));
+        // Centred 8 DIPs under the command row, over the canvas.
+        let (client, scale) = {
+            let s = e.state.borrow();
+            (s.client, s.scale)
+        };
+        let px = |dip: f32| dip_to_px(dip, scale);
+        assert_eq!(bar.rect.top, px(COMMAND_ROW_DIP) + px(8.0));
+        assert!(((bar.rect.left + bar.rect.right) / 2 - client.w as i32 / 2).abs() <= 1);
+        // The magnifier at the pointer over the picture; the bar shows picks only.
+        send(&e, WM_MOUSEMOVE, 0, over(&e, 30.5, 250.5));
+        assert_eq!(e.magnifier_centre(), Some(pattern_colour(30, 250)));
+        assert_eq!(picker_bar(&e).ink, bar.ink);
+        assert!(copied().is_empty());
+        // The magnifier never shows over the bar.
+        send(&e, WM_MOUSEMOVE, 0, centre(bar.rect));
+        assert_eq!(e.magnifier_centre(), None);
+        // The button again: it has no flyout, picking goes on.
+        click(&e, ColorPick);
+        assert_eq!(e.flyout(), None);
+        assert_eq!(e.tool(), Tool::ColorPicker);
+        assert!(e.picker_bar().is_some());
+    }
+
+    /// The overlay and the editor build the picker's bar with the same code: the editor's is
+    /// [`snip_render::color_picker_bar`], the overlay's, moved under its command row.
+    #[test]
+    fn the_editor_s_picker_bar_is_the_overlay_s_bar() {
+        let e = picker_editor(false, PickerCopyFormat::Last);
+        click(&e, ControlId::ColorPick);
+        click_at(&e, over(&e, 30.5, 250.5));
+        let bar = picker_bar(&e);
+        let (client, scale) = {
+            let s = e.state.borrow();
+            (s.client, s.scale)
+        };
+        let monitor = Monitor {
+            id: MonitorId(0),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: client.w as i32,
+                bottom: client.h as i32,
+            },
+            scale_percent: scale,
+            hdr: false,
+        };
+        let overlay = snip_render::color_picker_bar(
+            &monitor,
+            pattern_colour(30, 250),
+            ColorFormat::Hex,
+            false,
+        );
+        let (dx, dy) = (
+            bar.rect.left - overlay.rect.left,
+            bar.rect.top - overlay.rect.top,
+        );
+        let moved = overlay.with_states_of(&bar).translate(dx, dy);
+        assert_eq!(bar, moved);
+    }
+
+    /// The copy button showing the check on the picker's bar, as the window shows it now.
+    fn checked(e: &Editor) -> Option<ControlId> {
+        e.state.borrow_mut().schedule();
+        let marked: Vec<ControlId> = picker_bar(e)
+            .controls
+            .iter()
+            .filter(|c| c.copied)
+            .map(|c| c.id)
+            .collect();
+        assert!(marked.len() <= 1, "{marked:?}");
+        marked.first().copied()
+    }
+
+    /// The check's clock moved on by `ms`, as if that much time had passed.
+    fn check_later(e: &Editor, ms: u64) {
+        e.state
+            .borrow_mut()
+            .copied
+            .age_by(Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn a_pick_copies_its_value_and_the_bar_confirms_it_with_the_check() {
+        use ControlId::{ColorPick, FormatRgb, HexValue, RgbValue};
+        let e = picker_editor(true, PickerCopyFormat::Last);
+        click(&e, ColorPick);
+        let at = over(&e, 30.5, 250.5);
+        click_at(&e, at);
+        let first = pattern_colour(30, 250);
+        let hex = ColorFormat::Hex.text(first);
+        assert_eq!(
+            copied(),
+            vec![hex.clone()],
+            "HEX until one is copied by hand"
+        );
+        let bar = picker_bar(&e);
+        assert_eq!(bar.ink, vec![(HexValue, first)]);
+        assert_eq!(state_of(&bar, HexValue), Some(ControlState::Normal));
+        assert_eq!(e.flyout(), None);
+        // The bar shows what was copied: its value's copy button shows the check,
+        // not a toast.
+        assert_eq!(checked(&e), Some(HexValue));
+        assert_eq!(e.toast(), None);
+        // The bar's value copies it again.
+        click(&e, HexValue);
+        assert_eq!(copied(), vec![hex]);
+        assert_eq!(checked(&e), Some(HexValue));
+        // RGB from the format menu: the value shown is no longer what was copied.
+        click(&e, ControlId::ColorFormat);
+        assert!(picker_bar(&e).menu_open());
+        click(&e, FormatRgb);
+        let bar = picker_bar(&e);
+        assert!(!bar.menu_open());
+        assert_eq!(state_of(&bar, RgbValue), Some(ControlState::Normal));
+        assert_eq!(e.state.borrow().picker_format, ColorFormat::Rgb);
+        assert_eq!(checked(&e), None);
+        // RGB copied by hand: the next pick copies RGB, and its check shows.
+        click(&e, RgbValue);
+        assert_eq!(copied(), vec![ColorFormat::Rgb.text(first)]);
+        assert_eq!(checked(&e), Some(RgbValue));
+        let second = pattern_colour(60, 270);
+        click_at(&e, over(&e, 60.5, 270.5));
+        assert_eq!(copied(), vec![ColorFormat::Rgb.text(second)]);
+        assert_eq!(picker_bar(&e).ink, vec![(RgbValue, second)]);
+        assert_eq!(checked(&e), Some(RgbValue));
+        assert_eq!(e.toast(), None);
+        // With the menu open, a click on the picture only closes it.
+        click(&e, ControlId::ColorFormat);
+        click_at(&e, over(&e, 40.5, 260.5));
+        assert!(!picker_bar(&e).menu_open());
+        assert!(copied().is_empty());
+        assert_eq!(picker_bar(&e).ink, vec![(RgbValue, second)]);
+    }
+
+    /// The check shows for 1.5 s, a new copy starting it again, then goes back to Copy's
+    /// glyph; leaving the picker ends it at once. Its tooltip says "Copied" meanwhile.
+    #[test]
+    fn the_picker_s_check_lasts_1_5_s_and_ends_when_picking_does() {
+        use ControlId::{Back, ColorPick, HexValue};
+        let e = picker_editor(true, PickerCopyFormat::Hex);
+        click(&e, ColorPick);
+        click_at(&e, over(&e, 30.5, 250.5));
+        assert_eq!(checked(&e), Some(HexValue));
+        let tip = {
+            let s = e.state.borrow();
+            let k = s.picker.as_ref().unwrap();
+            let bounds = Rect {
+                left: 0,
+                top: 0,
+                right: s.client.w as i32,
+                bottom: s.client.h as i32,
+            };
+            tooltip_for(&k.bar, HexValue, bounds).unwrap().text
+        };
+        assert_eq!(tip, snip_render::COPIED_TIP);
+        check_later(&e, 1000);
+        click(&e, HexValue);
+        check_later(&e, 1000);
+        assert_eq!(
+            checked(&e),
+            Some(HexValue),
+            "started again by the second copy"
+        );
+        check_later(&e, 500);
+        assert_eq!(checked(&e), None, "1.5 s after the last copy");
+        // Copied again, then Back: gone at once, and not there when picking again.
+        click(&e, HexValue);
+        assert_eq!(checked(&e), Some(HexValue));
+        click(&e, Back);
+        assert!(e.picker_bar().is_none());
+        assert_eq!(e.state.borrow().copied.id(), None);
+        click(&e, ColorPick);
+        assert_eq!(checked(&e), None);
+        copied();
+    }
+
+    /// The check cross-fades with Copy's glyph; with Windows' "Animation effects" off the
+    /// glyphs swap at once.
+    #[test]
+    fn the_picker_s_check_fades_in_only_with_animation_effects_on() {
+        for animations in [true, false] {
+            let e = acrylic_editor(pattern(400, 300), animations);
+            e.state.borrow_mut().copy_text = record_copy;
+            e.set_picker_options(true, PickerCopyFormat::Hex);
+            click(&e, ControlId::ColorPick);
+            click_at(&e, over(&e, 30.5, 250.5));
+            e.state.borrow_mut().schedule();
+            let fading = {
+                let mut s = e.state.borrow_mut();
+                let k = s.picker.as_mut().unwrap();
+                let now = Instant::now();
+                k.motion.update(&k.bar, None, now);
+                k.motion.motion(now).copy_fades
+            };
+            assert_eq!(!fading.is_empty(), animations, "{fading:?}");
+            copied();
+        }
+    }
+
+    /// "Copy on click" is one setting for every window: the editor's toggle asks Core to
+    /// remember it (Core then tells the other editors), and a change from elsewhere (the
+    /// overlay's toggle, the settings) shows on the bar.
+    #[test]
+    fn the_copy_on_click_toggle_is_the_overlay_s_setting() {
+        let e = picker_editor(true, PickerCopyFormat::Last);
+        click(&e, ControlId::ColorPick);
+        e.take_requests();
+        click(&e, ControlId::CopyOnClick);
+        assert_eq!(
+            e.take_requests(),
+            vec![EditorRequest::PickerCopyOnClick(false)]
+        );
+        assert_ne!(
+            state_of(&picker_bar(&e), ControlId::CopyOnClick),
+            Some(ControlState::Checked)
+        );
+        // Off: a pick only shows.
+        click_at(&e, over(&e, 30.5, 250.5));
+        assert!(copied().is_empty());
+        assert_eq!(e.toast(), None);
+        // Turned on elsewhere, in RGB.
+        e.set_picker_options(true, PickerCopyFormat::Rgb);
+        assert_eq!(
+            state_of(&picker_bar(&e), ControlId::CopyOnClick),
+            Some(ControlState::Checked)
+        );
+        click_at(&e, over(&e, 30.5, 250.5));
+        assert_eq!(
+            copied(),
+            vec![ColorFormat::Rgb.text(pattern_colour(30, 250))]
+        );
+    }
+
+    /// The overlay's meanings, as an editor allows: Back and Esc return to the tool chosen
+    /// before the picker, Close leaves picking for Select; Esc first closes the open menu.
+    #[test]
+    fn back_esc_and_close_leave_the_picker() {
+        let e = picker_editor(false, PickerCopyFormat::Last);
+        let gone = |e: &Editor| {
+            assert!(e.picker_bar().is_none());
+            assert_eq!(e.magnifier_centre(), None);
+        };
+        click(&e, ControlId::Pen);
+        click(&e, ControlId::ColorPick);
+        send(&e, WM_MOUSEMOVE, 0, over(&e, 30.5, 250.5));
+        assert!(e.magnifier_centre().is_some());
+        click(&e, ControlId::Back);
+        assert_eq!(e.tool(), Tool::Pen);
+        gone(&e);
+        click(&e, ControlId::ColorPick);
+        click(&e, ControlId::ColorFormat);
+        press_key(&e, VK_ESCAPE.0);
+        assert!(!picker_bar(&e).menu_open(), "Esc closes the menu first");
+        assert_eq!(e.tool(), Tool::ColorPicker);
+        press_key(&e, VK_ESCAPE.0);
+        assert_eq!(e.tool(), Tool::Pen);
+        gone(&e);
+        click(&e, ControlId::ColorPick);
+        click(&e, ControlId::Close);
+        assert_eq!(e.tool(), Tool::Select);
+        gone(&e);
+        // Another tool chosen: the bar goes with the picker.
+        click(&e, ControlId::ColorPick);
+        click(&e, ControlId::Highlighter);
+        assert_eq!(e.tool(), Tool::Highlighter);
+        gone(&e);
+    }
+
+    /// The bar's keyboard is the overlay's ([`bar_key`]): Tab moves the focus, Enter or
+    /// Alt+Down opens the focused drop-down, the arrows and Enter choose in its menu, Enter
+    /// with nothing focused picks under the pointer.
+    #[test]
+    fn the_picker_s_bar_answers_the_overlay_s_keys() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_TAB};
+        let e = picker_editor(false, PickerCopyFormat::Last);
+        click(&e, ControlId::ColorPick);
+        click_at(&e, over(&e, 30.5, 250.5));
+        // Back, the value, then the format drop-down.
+        for _ in 0..3 {
+            press_key(&e, VK_TAB.0);
+        }
+        let focus = |e: &Editor| e.state.borrow().picker.as_ref().and_then(|k| k.focus);
+        assert_eq!(focus(&e), Some(ControlId::ColorFormat));
+        press_key(&e, VK_RETURN.0);
+        assert!(picker_bar(&e).menu_open());
+        press_key(&e, VK_DOWN.0);
+        press_key(&e, VK_RETURN.0);
+        assert!(!picker_bar(&e).menu_open());
+        assert_eq!(e.state.borrow().picker_format, ColorFormat::Rgb);
+        // Alt+Down opens it too, as a system key.
+        send(
+            &e,
+            WM_SYSKEYDOWN,
+            usize::from(VK_DOWN.0),
+            Point { x: 0, y: 0 },
+        );
+        assert!(picker_bar(&e).menu_open());
+        press_key(&e, VK_ESCAPE.0);
+        assert!(!picker_bar(&e).menu_open());
+        assert_eq!(e.tool(), Tool::ColorPicker);
+    }
+
+    /// Every flyout of the command row opens under its button inside the window, even in
+    /// the lowest and narrowest window the editor lets itself be made; the colour picker's
+    /// bar fits under the row there, with its menu under it.
+    #[test]
+    fn the_smallest_editor_window_holds_each_flyout_under_its_button() {
+        let e = editor_with_text(pattern(400, 300));
+        let hwnd = e.state.borrow().hwnd;
+        // Far smaller than it allows: it stops at its least size.
+        // SAFETY: our own window, on its thread.
+        unsafe {
+            SetWindowPos(hwnd, None, 0, 0, 200, 150, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+        }
+        let (client, scale, row) = {
+            let s = e.state.borrow();
+            let bar = s.markup.shown_toolbar().unwrap().clone();
+            (s.client, s.scale, bar)
+        };
+        let px = |dip: f32| dip_to_px(dip, scale);
+        assert_eq!(client.w as i32, command_row_min_width(&row));
+        assert_eq!(client.h as i32, command_row_min_height(&row));
+        let inner = Rect {
+            left: px(8.0),
+            top: 0,
+            right: client.w as i32 - px(8.0),
+            bottom: client.h as i32 - px(8.0),
+        };
+        for id in [
+            ControlId::Pen,
+            ControlId::Highlighter,
+            ControlId::Eraser,
+            ControlId::Shapes,
+            ControlId::Blur,
+            ControlId::Zoom,
+            ControlId::More,
+        ] {
+            // Chosen, then its flyout (a command's opens at once).
+            click(&e, id);
+            if e.flyout().is_none() {
+                click(&e, id);
+            }
+            let s = e.state.borrow();
+            let f = s.markup.flyout.as_ref().unwrap_or_else(|| panic!("{id:?}"));
+            let button = s
+                .markup
+                .shown_toolbar()
+                .and_then(|b| b.controls.iter().find(|c| c.id == id))
+                .unwrap()
+                .rect;
+            let r = f.rect;
+            assert!(
+                r.left >= inner.left
+                    && r.right <= inner.right
+                    && r.bottom <= inner.bottom
+                    && r.top == button.bottom + px(4.0),
+                "{id:?}: {r:?} in {client:?}, button {button:?}"
+            );
+            drop(s);
+            key(&e, EditorKey::Escape);
+            key(&e, EditorKey::Escape);
+        }
+        let fits =
+            |r: Rect| r.left >= inner.left && r.right <= inner.right && r.bottom <= inner.bottom;
+        click(&e, ControlId::ColorPick);
+        let bar = picker_bar(&e);
+        assert!(fits(bar.rect), "{:?} in {client:?}", bar.rect);
+        assert_eq!(bar.rect.top, px(COMMAND_ROW_DIP) + px(8.0));
+        click(&e, ControlId::ColorFormat);
+        let menu = picker_bar(&e).menu.rect;
+        assert!(fits(menu), "{menu:?} in {client:?}");
+        key(&e, EditorKey::Escape);
+    }
+
+    /// A move to a monitor of another DPI: the window takes the suggested rectangle with
+    /// its state free, so it records its new size and keeps the least size of the new
+    /// scale, even when the rectangle suggested is smaller.
+    #[test]
+    fn a_dpi_change_records_the_new_size_and_keeps_the_new_least_size() {
+        let e = editor_with_text(pattern(400, 300));
+        let hwnd = e.state.borrow().hwnd;
+        // SAFETY: a plain query on our window.
+        let now = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = if now == 192 { 144 } else { 192 };
+        // Far smaller than the least size.
+        let mut suggested = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 150,
+        };
+        // SAFETY: our own window, on its thread; `suggested` lives through the call.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((dpi | (dpi << 16)) as usize)),
+                Some(LPARAM(std::ptr::from_mut(&mut suggested) as isize)),
+            );
+        }
+        let s = e.state.borrow();
+        assert_eq!(s.scale, dpi * 100 / 96);
+        assert_eq!(
+            s.client,
+            frame_client_size(hwnd.0 as isize),
+            "the size the window has"
+        );
+        let row = s.markup.shown_toolbar().unwrap();
+        assert_eq!(row.scale_percent, s.scale);
+        assert!(
+            s.client.w as i32 >= command_row_min_width(row),
+            "{:?}",
+            s.client
+        );
+        assert!(
+            s.client.h as i32 >= command_row_min_height(row),
+            "{:?}",
+            s.client
+        );
+    }
+
+    /// [`editor_with_text`] at 150 %, 600 x 400 DIPs, with Windows' "Animation effects" as
+    /// `on` and acrylic.
+    fn animated_editor_with_text(on: bool) -> Editor {
+        snip_win::set_dpi_awareness().unwrap();
+        let e = Editor::open_with(
+            pattern(1200, 800),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                text: true,
+                animations: Some(on),
+                acrylic: Some(true),
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        {
+            let mut s = e.state.borrow_mut();
+            s.text = TextActions::with_submit(true, keep_job);
+            s.copy_text = record_copy;
+            s.open_address = record_open;
+            s.copy_image = record_image;
+        }
+        JOBS.with(|j| j.borrow_mut().clear());
+        e
+    }
+
+    /// Scan text's highlights and QR chips fade in when the scan is done and out when
+    /// Scan text turns off, as tooltips do, their frames repainting round them
+    /// only; at once with Windows' "Animation effects" off.
+    #[test]
+    fn scan_text_s_highlights_and_chips_fade_in_and_out_round_themselves() {
+        use std::time::Instant;
+        for on in [true, false] {
+            let e = animated_editor_with_text(on);
+            let (job, reply) = scan(&e);
+            let code = QrHit {
+                text: "https://example.com".to_owned(),
+                rect: rect(500, 100, 600, 200),
+            };
+            answer(&job, reply, hello_world(), vec![code]);
+            let mut s = e.state.borrow_mut();
+            s.paint_now().unwrap();
+            let now = Instant::now();
+            assert_eq!(s.words_motion.live(now).is_some(), on);
+            assert_eq!(s.chips_motion.live(now).is_some(), on);
+            // The next frames repaint round the words and the chip, not the canvas.
+            let canvas = s.canvas();
+            let area = |r: &Rect| u64::from(r.width()) * u64::from(r.height());
+            assert_eq!(s.deferred, on);
+            assert_eq!(!s.parts.is_empty(), on, "{:?}", s.parts);
+            for r in &s.parts {
+                assert!(area(r) * 4 < area(&canvas), "{r:?} of {canvas:?}");
+            }
+            drop(s);
+            click(&e, ControlId::ScanText);
+            let mut s = e.state.borrow_mut();
+            assert!(!s.markup.scan_text_on());
+            s.paint_now().unwrap();
+            let now = Instant::now();
+            assert_eq!(s.words_motion.ghost(now).is_some(), on);
+            assert_eq!(s.chips_motion.ghost(now).is_some(), on);
+            assert!(!s.words_motion.running(now + snip_render::CLOSE));
+            assert!(!s.chips_motion.running(now + snip_render::CLOSE));
+        }
+    }
+
+    /// The pointer on the colour picker's button makes what its bar's first frame needs
+    /// ahead (its acrylic's picture, backdrops, shadows), so that frame only paints; a
+    /// click without it makes them on the way, as before.
+    #[test]
+    fn the_picker_s_bar_is_made_ahead_when_its_button_is_hovered() {
+        for hover in [true, false] {
+            let e = animated_editor_with_text(true);
+            e.state.borrow_mut().paint_now().unwrap();
+            let button = centre(e.control_rect(ControlId::ColorPick).unwrap());
+            if hover {
+                send(&e, WM_MOUSEMOVE, 0, button);
+                let s = e.state.borrow();
+                assert!(s.picker_ready.is_some());
+                assert!(s.picker_scene.is_some(), "its acrylic's picture");
+            }
+            click_at(&e, button);
+            let s = e.state.borrow();
+            assert!(s.picker.is_some());
+            let first = s.picker_first_frame.map(|(_, ready)| ready);
+            assert_eq!(first, Some(hover));
+            assert!(s.picker_ready.is_none());
+        }
+    }
+
+    /// A command row button blends into its hover over 83 ms: the row is painted again at
+    /// the next frames until it has; with Windows' "Animation effects" off, nothing runs.
+    #[test]
+    fn a_command_row_button_blends_into_its_hover() {
+        for on in [true, false] {
+            let e = animated_editor_with_text(on);
+            e.state.borrow_mut().paint_now().unwrap();
+            let button = centre(e.control_rect(ControlId::ColorPick).unwrap());
+            send(&e, WM_MOUSEMOVE, 0, button);
+            let mut s = e.state.borrow_mut();
+            s.paint_now().unwrap();
+            let now = Instant::now();
+            let row = s.markup.shown_toolbar().unwrap().rect;
+            assert_eq!(s.row_looks.running(now), on);
+            assert_eq!(s.parts.contains(&row), on, "{:?}", s.parts);
+            assert!(!s.row_looks.running(now + snip_render::BUTTON_BLEND));
+        }
+    }
+
+    /// The picture point under window point `at` with the zoom and pan `view`.
+    fn picture_under(view: (Zoom, PointF), at: PointF) -> PointF {
+        let (z, pan) = view;
+        PointF {
+            x: (at.x - pan.x) / z.factor,
+            y: (at.y - pan.y) / z.factor,
+        }
+    }
+
+    /// The zoom buttons' keys and Fit glide over 167 ms about the point they zoom about,
+    /// input already where they land; the wheel's zoom is at once; nothing glides with
+    /// Windows' "Animation effects" off.
+    #[test]
+    fn a_zoom_from_the_buttons_glides_about_its_anchor_and_lands() {
+        let e = animated_editor_with_text(true);
+        let mut s = e.state.borrow_mut();
+        let centre = s.canvas_centre();
+        let start = (s.zoom, s.pan);
+        s.key(EditorKey::ZoomIn);
+        let g = s.zoom_glide.unwrap();
+        let landed = (s.zoom, s.pan);
+        assert!(landed.0.factor > start.0.factor);
+        let mid = s.shown_view_at(g.since + Duration::from_millis(40));
+        assert!(mid.0.factor > start.0.factor && mid.0.factor < landed.0.factor);
+        let (a, b) = (picture_under(start, centre), picture_under(mid, centre));
+        assert!(
+            (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01,
+            "{a:?} {b:?}"
+        );
+        assert_eq!(s.shown_view_at(g.since + ZOOM_GLIDE), landed);
+        assert_eq!(s.zoom.factor, landed.0.factor, "input uses where it lands");
+        // Fit from there: back to the fitted view, through views in between.
+        s.key(EditorKey::Fit);
+        let g = s.zoom_glide.unwrap();
+        let mid = s.shown_view_at(g.since + Duration::from_millis(40));
+        assert!(mid.0.factor < landed.0.factor && mid.0.factor > s.zoom.factor);
+        assert_eq!(s.shown_view_at(g.since + ZOOM_GLIDE), (s.zoom, s.pan));
+        // The wheel: at once.
+        s.zoom_by(1, centre);
+        assert!(s.zoom_glide.is_none());
+        drop(s);
+        let off = animated_editor_with_text(false);
+        let mut s = off.state.borrow_mut();
+        s.key(EditorKey::ZoomIn);
+        assert!(s.zoom_glide.is_none());
+    }
+
+    /// Entering the crop tool on a cropped picture glides to the whole picture fitted: the
+    /// glide starts with the kept part where it showed (its top-left on the same window
+    /// point), though the pan now places the whole picture's; Apply glides back the same
+    /// way.
+    #[test]
+    fn entering_and_applying_the_crop_glide_from_what_showed() {
+        let e = animated_editor_with_text(true);
+        let mut s = e.state.borrow_mut();
+        let kept = Rect {
+            left: 100,
+            top: 60,
+            right: 300,
+            bottom: 200,
+        };
+        s.markup.doc.set_crop(Some(kept));
+        s.fit();
+        let before = (s.zoom, s.pan);
+        s.start_crop();
+        let g = s.zoom_glide.expect("it glides");
+        let (z, pan) = s.shown_view_at(g.since);
+        // The kept part's top-left, in the whole picture now shown.
+        let corner = PointF {
+            x: pan.x + kept.left as f32 * z.factor,
+            y: pan.y + kept.top as f32 * z.factor,
+        };
+        assert_eq!(z.factor, before.0.factor);
+        assert!((corner.x - before.1.x).abs() < 0.01 && (corner.y - before.1.y).abs() < 0.01);
+        assert_eq!(s.shown_view_at(g.since + ZOOM_GLIDE), (s.zoom, s.pan));
+        // Apply, once it has landed: from the whole picture back to the part, starting
+        // where it showed.
+        s.zoom_glide = None;
+        let whole = (s.zoom, s.pan);
+        s.end_crop(true);
+        let g = s.zoom_glide.expect("it glides back");
+        let (z, pan) = s.shown_view_at(g.since);
+        assert_eq!(z.factor, whole.0.factor);
+        let want = PointF {
+            x: whole.1.x + kept.left as f32 * whole.0.factor,
+            y: whole.1.y + kept.top as f32 * whole.0.factor,
+        };
+        assert!((pan.x - want.x).abs() < 0.01 && (pan.y - want.y).abs() < 0.01);
+    }
+
+    /// A Ctrl+wheel while a zoom glides starts from the zoom shown then, not from where
+    /// the glide would land, about the pointer; the glide ends there.
+    #[test]
+    fn a_wheel_mid_glide_starts_from_the_zoom_shown() {
+        let e = animated_editor_with_text(true);
+        let mut s = e.state.borrow_mut();
+        let centre = s.canvas_centre();
+        // Zoomed in far enough that the picture covers the canvas: nothing clamps.
+        s.zoom_by(4, centre);
+        s.key(EditorKey::ZoomIn);
+        let g = s.zoom_glide.unwrap();
+        let landed = (s.zoom, s.pan);
+        let now = g.since + Duration::from_millis(40);
+        let shown = s.shown_view_at(now);
+        assert!(shown.0.factor < landed.0.factor);
+        let at = Point {
+            x: centre.x as i32 - 60,
+            y: centre.y as i32 + 40,
+        };
+        let screen = s.to_screen(at);
+        let lp = LPARAM((((screen.y as u16 as u32) << 16) | (screen.x as u16 as u32)) as isize);
+        s.wheel(false, WPARAM((120 << 16) | 0x8), lp, now);
+        let pointer = PointF {
+            x: at.x as f32,
+            y: at.y as f32,
+        };
+        let want = shown.0.step(1, pointer, shown.1);
+        assert!(s.zoom_glide.is_none());
+        assert!(
+            (s.zoom.factor - want.0.factor).abs() < 1e-4,
+            "{} {}",
+            s.zoom.factor,
+            want.0.factor
+        );
+        let (a, b) = (
+            picture_under(shown, pointer),
+            picture_under((s.zoom, s.pan), pointer),
+        );
+        assert!(
+            (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01,
+            "{a:?} {b:?}"
+        );
+    }
+
+    /// Provisional timing (a debug build, on a loaded machine) of the colour picker's bar's first frame in the editor at 150 %, with and
+    /// without what it needs made ahead on hovering its button: the click's handling
+    /// (scene, backdrops, first frame) and the first frame's paint and present alone. Run
+    /// with `--run-ignored only --no-capture`; nothing is asserted.
+    #[test]
+    #[ignore = "timing only: prints numbers"]
+    fn time_the_picker_s_first_frame() {
+        let mut cold = (Vec::new(), Vec::new());
+        let mut warm = (Vec::new(), Vec::new());
+        let mut ahead = Vec::new();
+        for round in 0..12 {
+            let hover = round % 2 == 1;
+            let e = animated_editor_with_text(true);
+            e.state.borrow_mut().paint_now().unwrap();
+            let button = centre(e.control_rect(ControlId::ColorPick).unwrap());
+            send(&e, WM_MOUSEMOVE, 0, Point { x: 2, y: 300 });
+            if hover {
+                let hovered = std::time::Instant::now();
+                send(&e, WM_MOUSEMOVE, 0, button);
+                ahead.push(hovered.elapsed().as_secs_f64() * 1000.0);
+            }
+            let started = std::time::Instant::now();
+            click_at(&e, button);
+            let click = started.elapsed().as_secs_f64() * 1000.0;
+            let (frame, ready) = e.state.borrow().picker_first_frame.unwrap();
+            assert_eq!(ready, hover);
+            let to = if hover { &mut warm } else { &mut cold };
+            to.0.push(click);
+            to.1.push(frame.as_secs_f64() * 1000.0);
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        println!(
+            "picker's bar made ahead on hovering its button: {:.2} ms",
+            median(&mut ahead)
+        );
+        for (name, (c, f)) in [("not made ahead", &mut cold), ("made ahead", &mut warm)] {
+            println!(
+                "picker's first frame, {name}: click {:.2} ms (median of {}), paint and present {:.2} ms",
+                median(c),
+                c.len(),
+                median(f),
+            );
+        }
+    }
+
+    fn animated_editor(on: bool) -> Editor {
+        snip_win::set_dpi_awareness().unwrap();
+        let e = Editor::open_with(
+            pattern(400, 300),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                text: true,
+                animations: Some(on),
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        e.state.borrow_mut().copy_text = record_copy;
+        e
+    }
+
+    /// Every element that appears or disappears uses its category's motion: the
+    /// picker's bar enters as a bar (fading in over 83 ms, sliding over 367 ms) on the
+    /// display's frames and, once closed, is gone for input at once but fades out and
+    /// slides up over 167 ms. With Windows' "Animation effects" off it comes and goes at
+    /// once.
+    #[test]
+    fn the_picker_s_bar_enters_and_leaves_as_a_bar() {
+        use ControlId::*;
+        use std::time::{Duration, Instant};
+        let e = animated_editor(true);
+        click(&e, ColorPick);
+        {
+            let mut s = e.state.borrow_mut();
+            s.paint_now().unwrap();
+            let now = Instant::now();
+            let k = s.picker.as_ref().unwrap();
+            let entering = k.motion.motion(now).bar_entrance;
+            assert!(entering.is_some_and(|e| e.slide < 1.0), "{entering:?}");
+            let later = now + Duration::from_millis(367);
+            assert_eq!(k.motion.motion(later).bar_entrance, None);
+            assert!(s.deferred, "its next frame waits for the display");
+        }
+        click(&e, Back);
+        {
+            let s = e.state.borrow();
+            assert!(s.picker.is_none(), "gone for input at once");
+            let now = Instant::now();
+            let leaving = s.picker_leaving.as_ref().expect("it fades out");
+            assert!(leaving.bar_ghost(now).is_some());
+            assert!(leaving.bar_ghost(now + snip_render::CLOSE).is_none());
+            assert!(s.picker_scene.is_some() || !s.acrylic, "over its acrylic");
+        }
+        // Opened again while it fades: it comes back from there, not from nothing.
+        click(&e, ColorPick);
+        {
+            let mut s = e.state.borrow_mut();
+            assert!(s.picker_leaving.is_none());
+            s.paint_now().unwrap();
+            let k = s.picker.as_ref().unwrap();
+            // Resumed (one bar, no second ghost); where from is motion.rs's test.
+            let m = k.motion.motion(Instant::now());
+            assert!(m.bar_entrance.is_some() && m.bar_ghost.is_none(), "{m:?}");
+        }
+        let off = animated_editor(false);
+        click(&off, ColorPick);
+        {
+            let mut s = off.state.borrow_mut();
+            s.paint_now().unwrap();
+            let k = s.picker.as_ref().unwrap();
+            assert_eq!(k.motion.motion(Instant::now()).bar_entrance, None);
+        }
+        click(&off, Back);
+        assert!(off.state.borrow().picker_leaving.is_none(), "gone at once");
+    }
+
+    /// The picker's format drop-down unrolls from its top as the mode menu does and, once
+    /// closed, fades out where it was, its frames painting no more than the bar and the
+    /// menu; at once with Windows' "Animation effects" off.
+    #[test]
+    fn the_picker_s_format_menu_unrolls_and_fades_out_as_a_menu() {
+        use ControlId::*;
+        use std::time::Instant;
+        for on in [true, false] {
+            let e = animated_editor(on);
+            click(&e, ColorPick);
+            click(&e, ColorFormat);
+            let menu = {
+                let mut s = e.state.borrow_mut();
+                s.paint_now().unwrap();
+                let k = s.picker.as_ref().unwrap();
+                assert!(k.bar.menu_open());
+                let reveal = k.motion.motion(Instant::now()).menu_reveal;
+                assert_eq!(reveal.is_some(), on, "{reveal:?}");
+                k.bar.menu.rect
+            };
+            click(&e, ColorFormat);
+            let mut s = e.state.borrow_mut();
+            s.paint_now().unwrap();
+            let now = Instant::now();
+            let k = s.picker.as_ref().unwrap();
+            assert!(!k.bar.menu_open(), "closed for input at once");
+            assert_eq!(k.motion.menu_closing(now), on);
+            assert!(!k.motion.menu_closing(now + snip_render::CLOSE));
+            if on {
+                let area = s.picker_area().unwrap();
+                assert_eq!(area.union(&menu), area, "its frames cover the menu");
+                assert!(s.deferred);
+            }
+        }
+    }
+
+    /// A flyout that closes fades out and slides back over 167 ms, gone for input at once;
+    /// at once with Windows' "Animation effects" off.
+    #[test]
+    fn a_closed_flyout_fades_out_before_its_acrylic_goes() {
+        use std::time::Instant;
+        for on in [true, false] {
+            let e = animated_editor(on);
+            click(&e, ControlId::Pen);
+            click(&e, ControlId::Pen);
+            assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
+            e.state.borrow_mut().paint_now().unwrap();
+            press_key(&e, VK_ESCAPE.0);
+            assert_eq!(e.flyout(), None);
+            let mut s = e.state.borrow_mut();
+            s.paint_now().unwrap();
+            let now = Instant::now();
+            let ghost = s.flyout_motion.ghost(now).map(|(f, _)| f.kind);
+            assert_eq!(ghost, on.then_some(FlyoutKind::Pen));
+            assert_eq!(
+                s.flyout_scene.is_some(),
+                on && s.acrylic,
+                "kept while it fades"
+            );
+            assert!(s.flyout_motion.ghost(now + snip_render::CLOSE).is_none());
+        }
+    }
+
+    /// The command row turning into the crop bar: its buttons blend into the crop bar's
+    /// over 83 ms as a button into a new look; the row shows at once with the window.
+    #[test]
+    fn the_command_row_turns_into_the_crop_bar_with_the_bar_s_motion() {
+        use std::time::Instant;
+        let e = animated_editor(true);
+        {
+            let mut s = e.state.borrow_mut();
+            s.paint_now().unwrap();
+            assert!(
+                !s.row_motion.running(Instant::now()),
+                "at once with the window"
+            );
+        }
+        click(&e, ControlId::Crop);
+        let mut s = e.state.borrow_mut();
+        s.paint_now().unwrap();
+        let now = Instant::now();
+        assert!(s.row_motion.live(now).is_some(), "the crop bar blends in");
+        assert!(
+            s.row_motion.ghost(now).is_some(),
+            "the command row blends out"
+        );
+        assert!(
+            !s.row_motion
+                .running(now + std::time::Duration::from_millis(83))
+        );
+    }
+
+    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+
+    /// A key as Windows sends it, with `held` down as [`key_down`] reads them (and nothing
+    /// else): with Alt as a system key, its context code set; `repeat` as a key held down.
+    fn press_with(e: &Editor, vk: VIRTUAL_KEY, held: &[VIRTUAL_KEY], alt: bool, repeat: bool) {
+        hold_keys_for_tests(&held.iter().map(|k| k.0).collect::<Vec<_>>());
+        let lp = 1 | if alt { 1 << 29 } else { 0 } | if repeat { 1 << 30 } else { 0 };
+        let msg = if alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+        let hwnd = e.state.borrow().hwnd;
+        // SAFETY: our own window, on its thread.
+        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(usize::from(vk.0))), Some(LPARAM(lp))) };
+        hold_keys_for_tests(&[]);
+    }
+
+    fn only_shape(e: &Editor) -> snip_draw::Shape {
+        match e.document().objects().next() {
+            Some((_, snip_draw::Object::Shape(s))) => *s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// With a shape selected, the arrows move it
+    /// by a picture pixel (Ctrl: 10), Alt and the arrows turn it, Shift and the arrows
+    /// resize it; each press is an undo step, a held key's repeats join it.
+    #[test]
+    fn the_arrows_move_turn_and_resize_the_selected_shape() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT};
+        let e = plain_editor(None, false);
+        click(&e, ControlId::Shapes);
+        let (a, b) = (over(&e, 50.0, 20.0), over(&e, 150.0, 80.0));
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
+        send(&e, WM_LBUTTONUP, 0, b);
+        let s0 = only_shape(&e);
+        press_with(&e, VK_RIGHT, &[], false, false);
+        press_with(&e, VK_RIGHT, &[], false, true);
+        assert_eq!(only_shape(&e).a.x, s0.a.x + 2.0);
+        press_with(&e, VK_LEFT, &[VK_CONTROL], false, false);
+        assert_eq!(only_shape(&e).a.x, s0.a.x - 8.0);
+        press_with(&e, VK_DOWN, &[VK_SHIFT], false, false);
+        let s = only_shape(&e);
+        assert_eq!((s.b.y - s.a.y).abs(), (s0.b.y - s0.a.y).abs() + 1.0);
+        press_with(&e, VK_RIGHT, &[], true, false);
+        assert!((only_shape(&e).angle.to_degrees() - 1.0).abs() < 1e-3);
+        // Four presses, four steps (the repeat joined the first).
+        for _ in 0..4 {
+            key(&e, EditorKey::Undo);
+        }
+        assert_eq!(only_shape(&e), s0);
+        // The shape repainted where it went: the drawing's revision moved.
+        let before = e.state.borrow().markup.revision();
+        press_with(&e, VK_DOWN, &[], false, false);
+        assert_ne!(e.state.borrow().markup.revision(), before);
+    }
+
+    fn row_focus(e: &Editor) -> Option<ControlId> {
+        e.state.borrow().row_focus
+    }
+
+    /// Tab walks the command row's buttons (and back to the picture after the
+    /// last), the arrows move along it, Enter or Space presses the focused button; the
+    /// focus ring shows in the row's picture.
+    #[test]
+    fn tab_and_the_arrows_walk_the_command_row_and_enter_presses_the_focused_button() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT, VK_SPACE, VK_TAB};
+        let e = plain_editor(None, false);
+        let row = |e: &Editor| e.state.borrow().markup.shown_toolbar().cloned().unwrap();
+        let print = |e: &Editor| e.state.borrow().shown_now().bar;
+        let unfocused = print(&e);
+        press_key(&e, VK_TAB.0);
+        let first = row(&e).next_focus(None, false);
+        assert_eq!(row_focus(&e), Some(first));
+        assert_ne!(print(&e), unfocused, "the focus ring repaints the row");
+        press_key(&e, VK_RIGHT.0);
+        assert_eq!(row_focus(&e), Some(row(&e).next_focus(Some(first), false)));
+        press_key(&e, VK_LEFT.0);
+        assert_eq!(row_focus(&e), Some(first));
+        // Shift+Tab from the first button: back to the picture.
+        press_with(&e, VK_TAB, &[VK_SHIFT], false, false);
+        assert_eq!(row_focus(&e), None);
+        // Space on the Shapes button chooses the tool, as a click does.
+        for _ in 0..40 {
+            press_key(&e, VK_TAB.0);
+            if row_focus(&e) == Some(ControlId::Shapes) {
+                break;
+            }
+        }
+        press_key(&e, VK_SPACE.0);
+        assert!(matches!(e.tool(), Tool::Shape(_)), "{:?}", e.tool());
+        // A press with the mouse hides the focus.
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, over(&e, 10.0, 10.0));
+        send(&e, WM_LBUTTONUP, 0, over(&e, 10.0, 10.0));
+        assert_eq!(row_focus(&e), None);
+    }
+
+    /// Enter on
+    /// the focused Crop button starts cropping with the crop bar focused; once the focus
+    /// is back on the picture, the arrows move the crop area within the picture, Shift
+    /// and the arrows resize it, and Enter applies it.
+    #[test]
+    fn the_arrows_move_and_resize_the_crop_area() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT, VK_TAB, VK_UP};
+        let e = plain_editor(None, false);
+        let live = |e: &Editor| e.state.borrow().crop;
+        for _ in 0..40 {
+            press_key(&e, VK_TAB.0);
+            if row_focus(&e) == Some(ControlId::Crop) {
+                break;
+            }
+        }
+        press_key(&e, VK_RETURN.0);
+        assert_eq!(live(&e), Some(rect(0, 0, 200, 100)));
+        let focus = row_focus(&e).expect("the crop bar keeps the focus");
+        let bar = e.state.borrow().markup.shown_toolbar().cloned().unwrap();
+        assert!(bar.controls.iter().any(|c| c.id == focus), "{focus:?}");
+        for _ in 0..40 {
+            if row_focus(&e).is_none() {
+                break;
+            }
+            press_key(&e, VK_TAB.0);
+        }
+        assert_eq!(row_focus(&e), None);
+        press_with(&e, VK_LEFT, &[VK_SHIFT, VK_CONTROL], false, false);
+        assert_eq!(live(&e), Some(rect(0, 0, 190, 100)));
+        press_with(&e, VK_UP, &[VK_SHIFT], false, false);
+        assert_eq!(live(&e), Some(rect(0, 0, 190, 99)));
+        press_key(&e, VK_RIGHT.0);
+        press_key(&e, VK_RIGHT.0);
+        assert_eq!(live(&e), Some(rect(2, 0, 192, 99)));
+        // Never out of the picture.
+        press_with(&e, VK_RIGHT, &[VK_CONTROL], false, false);
+        assert_eq!(live(&e), Some(rect(10, 0, 200, 99)));
+        press_key(&e, VK_RETURN.0);
+        assert_eq!(live(&e), None);
+        assert_eq!(e.crop(), Some(rect(10, 0, 200, 99)));
+    }
+
+    /// The context-menu key and Shift+F10 (Windows sends WM_CONTEXTMENU with no
+    /// point) open the right-click menu at the selected shape, its first item focused; the
+    /// arrows move in it and Enter picks the item.
+    #[test]
+    fn the_context_menu_key_opens_the_menu_and_the_keys_use_it() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
+        use windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
+        let e = plain_editor(None, false);
+        click(&e, ControlId::Shapes);
+        let (a, b) = (over(&e, 50.0, 20.0), over(&e, 150.0, 80.0));
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
+        send(&e, WM_LBUTTONUP, 0, b);
+        let hwnd = e.state.borrow().hwnd;
+        // SAFETY: our own window, on its thread.
+        unsafe { SendMessageW(hwnd, WM_CONTEXTMENU, Some(WPARAM(0)), Some(LPARAM(-1))) };
+        assert_eq!(
+            e.flyout(),
+            Some(FlyoutKind::Context {
+                delete: true,
+                undo: true,
+                redo: false
+            })
+        );
+        let flyout_focus = |e: &Editor| e.state.borrow().flyout_focus;
+        assert_eq!(flyout_focus(&e), Some(ControlId::MenuCopy));
+        // At the shape: its top-left corner inside the shape's box on screen.
+        let at = e
+            .state
+            .borrow()
+            .markup
+            .flyout
+            .as_ref()
+            .map(|f| f.rect)
+            .unwrap();
+        assert!(
+            at.left >= a.x && at.left <= b.x && at.top >= a.y && at.top <= b.y,
+            "{at:?}"
+        );
+        // Up from the first item wraps to the last enabled one (Redo is disabled).
+        press_key(&e, VK_UP.0);
+        assert_eq!(flyout_focus(&e), Some(ControlId::MenuUndo));
+        press_key(&e, VK_DOWN.0);
+        assert_eq!(flyout_focus(&e), Some(ControlId::MenuCopy));
+        press_key(&e, VK_UP.0);
+        press_key(&e, VK_RETURN.0);
+        assert_eq!(e.flyout(), None);
+        assert_eq!(
+            e.document().objects().count(),
+            0,
+            "Undo took the shape away"
+        );
+    }
+
+    /// The zoom flyout has a slider from "Best fit" to "Maximum zoom". A drag
+    /// zooms live about the canvas's centre, the slider follows a zoom made elsewhere, and
+    /// with the keyboard focus on it Left and Right step the zoom.
+    #[test]
+    fn the_zoom_flyout_s_slider_zooms_and_follows_the_zoom() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT};
+        let e = editor_with_text(pattern(400, 300));
+        click(&e, ControlId::Zoom);
+        let flyout = |e: &Editor| e.state.borrow().markup.flyout.clone().unwrap();
+        let f = flyout(&e);
+        assert_eq!(f.kind, FlyoutKind::Zoom);
+        assert_eq!(f.slider_id(), ControlId::ZoomLevel);
+        let s = f.slider.expect("the zoom flyout has a slider");
+        assert_eq!((s.min, s.max), (0.0, snip_render::ZOOM_SLIDER_END));
+        // Opened fitted, at its "Best fit" end, showing the zoom.
+        let fit = e.zoom();
+        assert_eq!(s.value, 0.0);
+        assert_eq!(f.zoom_percent, Some((fit * 100.0).round() as u32));
+        // Dragged past its right end: maximum zoom, the canvas's centre kept.
+        let middle = |e: &Editor| {
+            let s = e.state.borrow();
+            s.picture_at(Point {
+                x: s.canvas_centre().x as i32,
+                y: s.canvas_centre().y as i32,
+            })
+        };
+        let before = middle(&e);
+        let thumb = centre(s.thumb);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, thumb);
+        let mid = Point {
+            x: (s.track.left + s.track.right) / 2,
+            y: thumb.y,
+        };
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, mid);
+        let halfway = e.zoom();
+        assert!(halfway > fit && halfway < MAX_ZOOM, "{halfway}");
+        let end = Point {
+            x: s.track.right + 60,
+            y: thumb.y + 40,
+        };
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, end);
+        send(&e, WM_LBUTTONUP, 0, end);
+        assert_eq!(e.zoom(), MAX_ZOOM);
+        let after = middle(&e);
+        assert!(
+            (after.x - before.x).abs() < 1.0 && (after.y - before.y).abs() < 1.0,
+            "{before:?} -> {after:?}"
+        );
+        let f = flyout(&e);
+        assert_eq!(f.slider.unwrap().value, snip_render::ZOOM_SLIDER_END);
+        assert_eq!(f.zoom_percent, Some(800));
+        // Ctrl+minus: the open slider follows.
+        key(&e, EditorKey::ZoomOut);
+        let s = flyout(&e).slider.unwrap();
+        assert!((s.value - zoom_slider_position(e.zoom(), fit)).abs() < 1e-3);
+        assert!(s.value < snip_render::ZOOM_SLIDER_END);
+        // The keyboard: the slider is the flyout's first stop; Left and Right step the zoom.
+        press_key(&e, VK_DOWN.0);
+        assert_eq!(e.state.borrow().flyout_focus, Some(ControlId::ZoomLevel));
+        let z = e.zoom();
+        press_key(&e, VK_LEFT.0);
+        assert!((e.zoom() - z / ZOOM_STEP).abs() < 1e-3, "{}", e.zoom());
+        press_key(&e, VK_RIGHT.0);
+        assert!((e.zoom() - z).abs() < 1e-3);
+        assert_eq!(e.state.borrow().flyout_focus, Some(ControlId::ZoomLevel));
+        // Down leaves it for the items.
+        press_key(&e, VK_DOWN.0);
+        assert_eq!(e.state.borrow().flyout_focus, Some(ControlId::ZoomIn));
+        assert!((e.zoom() - z).abs() < 1e-3);
+    }
+
+    /// The pen flyout's thickness slider is a stop of its Tab order, after
+    /// the swatches; Right steps the pen's width live, End and Home send it to the ends.
+    #[test]
+    fn tab_reaches_the_pen_s_thickness_slider_and_the_keys_set_it() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_RIGHT, VK_TAB};
+        let e = plain_editor(None, false);
+        let width = |e: &Editor| e.state.borrow().markup.tools.style().pen.1;
+        let flyout_focus = |e: &Editor| e.state.borrow().flyout_focus;
+        for _ in 0..40 {
+            press_key(&e, VK_TAB.0);
+            if row_focus(&e) == Some(ControlId::Pen) {
+                break;
+            }
+        }
+        // The first press chooses the pen, the second opens its flyout.
+        press_key(&e, VK_RETURN.0);
+        if e.flyout().is_none() {
+            press_key(&e, VK_RETURN.0);
+        }
+        assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
+        for _ in 0..40 {
+            if flyout_focus(&e) == Some(ControlId::Thickness) {
+                break;
+            }
+            press_key(&e, VK_TAB.0);
+        }
+        assert_eq!(flyout_focus(&e), Some(ControlId::Thickness));
+        let w = width(&e);
+        press_key(&e, VK_RIGHT.0);
+        assert_eq!(width(&e), w + 1.0);
+        let shown = |e: &Editor| e.state.borrow().markup.flyout.as_ref().unwrap().slider;
+        assert_eq!(shown(&e).map(|s| s.value), Some(w + 1.0));
+        assert_eq!(flyout_focus(&e), Some(ControlId::Thickness));
+        press_key(&e, VK_END.0);
+        assert_eq!(width(&e), 12.0);
+        press_key(&e, VK_HOME.0);
+        assert_eq!(width(&e), 1.0);
+        assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
+    }
+
+    /// Enter on the focused Undo that empties the history leaves the focus
+    /// on Redo, not on the now disabled Undo (WinUI moves it off a disabled control).
+    #[test]
+    fn undo_disabled_by_its_own_press_hands_the_focus_to_redo() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        let e = plain_editor(None, false);
+        click(&e, ControlId::Shapes);
+        let (a, b) = (over(&e, 50.0, 20.0), over(&e, 150.0, 80.0));
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
+        send(&e, WM_LBUTTONUP, 0, b);
+        for _ in 0..40 {
+            press_key(&e, VK_TAB.0);
+            if row_focus(&e) == Some(ControlId::Undo) {
+                break;
+            }
+        }
+        assert_eq!(row_focus(&e), Some(ControlId::Undo));
+        press_key(&e, VK_RETURN.0);
+        assert_eq!(e.document().objects().count(), 0);
+        assert_eq!(row_focus(&e), Some(ControlId::Redo));
+    }
+}

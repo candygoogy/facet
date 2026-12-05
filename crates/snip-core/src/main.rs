@@ -1,0 +1,700 @@
+//! facet.exe: the always-running Core program.
+//!
+//! `snip [capture [rectangle|window|full-screen|freeform] [--delay 3|5|10] | pause | resume |
+//! quit | home | settings | screenclip on|off|status | --uri <ms-screenclip link> |
+//! uninstall-cleanup]`. `home` and `settings` start the windows helper, `facet-ui.exe`, from
+//! this program's folder with the same word, and exit; they need no Core. With no argument
+//! it starts Core, or does nothing if Core runs. While Core runs, a later launch sends `capture`,
+//! `pause`, `resume`, `quit` and `screenclip on|off` over Core's named pipe and exits once
+//! Core has answered; `--uri` (and a launch that finds no pipe, such as one while Core is
+//! still starting) hands its arguments to the running Core through the single-instance
+//! window. `screenclip status` only prints where the "Always use this tool for
+//! Win+Shift+S" switch stands; `screenclip on|off` prints it once Core has applied it.
+//! `--uri` is what Windows runs for an `ms-screenclip:` link once snip handles them.
+//! `uninstall-cleanup` is what the uninstaller runs first: it ends the running Core and puts
+//! back every Windows setting the journal records (see [`uninstall_cleanup`]).
+//!
+//! The settings file is `%APPDATA%\Facet\settings.toml`, the journal and the logs are in
+//! `%LOCALAPPDATA%\Facet`. With `SNIP_DATA_DIR` set, all three live in that folder, and the
+//! single instance and the pipe are per folder, so a test copy runs beside the user's own.
+//! A start that finds the folders of the copy installed under the working name (`...\snip`)
+//! moves them first and takes that copy's journal over: see "The start-up order" in
+//! [`main`] and [`snip_win::legacy`].
+//! On a fresh install (no settings file, no `logs` folder) Core takes no key and changes no
+//! Windows setting until "Done" on the first-run page, `facet-ui.exe first-run`, which it
+//! starts.
+//!
+//! When Core crashes (a panic nothing catches, a Windows exception nothing handles) it writes
+//! the reason to `logs\panic.log`, removes its keyboard hook, and starts `snip --restarted`
+//! unless the loop guard (`restarts.txt` in the data folder) counts 3 restarts in the last 5
+//! minutes; then it stays down, and the keys behave as plain Windows. A `--restarted` start
+//! shows nothing to the user.
+
+#![windows_subsystem = "windows"]
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use snip_core::logging::CrashLog;
+use snip_core::{
+    App, Command, DATA_DIR_VAR, Options, Switch, USAGE, cleanup, core_pipe_name, helper_path,
+    keep_ipc, logging, parse_command, ran_before, request_for, start_ui, system_store,
+    test_registry, video_helper_path,
+};
+use snip_ipc::{IpcError, Reply, Request, data_dir_instance};
+use snip_win::legacy::{self, FolderMove};
+use snip_win::screenclip::{self, AlwaysStatus};
+use snip_win::{
+    Launch, RestartGuard, end_instance, end_programs_at, install_crash_handlers, open_address,
+    print_to_console, relaunch, remove_keyboard_hooks, single_instance, wait_for_instance_free,
+};
+use tracing::{error, info, warn};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, MB_ICONERROR, MB_OK, MessageBoxW,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+/// The argument of a start after a crash, taken off before the command is read.
+const RESTARTED: &str = "--restarted";
+/// How long a restarted Core waits for the copy that crashed to end.
+const RESTART_WAIT: Duration = Duration::from_secs(5);
+/// The loop guard's file, in the data folder.
+const RESTARTS_FILE: &str = "restarts.txt";
+/// How long Core runs before the restarts counted so far are forgotten.
+const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+/// How long a later launch waits for Core's answer over the pipe.
+const PIPE_TIMEOUT_MS: u32 = 5000;
+/// How long `uninstall-cleanup` gives Core to quit before it ends Core's process.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+/// How often `uninstall-cleanup` ends a Core that came back and puts everything back again.
+const CLEANUP_TRIES: usize = 3;
+/// How long `uninstall-cleanup` waits after putting everything back for a Core that is
+/// about to take the instance (one restarted after a crash polls every 20 ms).
+const RESTART_SETTLE: Duration = Duration::from_millis(300);
+/// How long `uninstall-cleanup` waits for an ended helper (windows or recording) to be gone.
+const HELPER_WAIT: Duration = Duration::from_secs(2);
+/// Set to 1, a test copy's `uninstall-cleanup` ends the helpers beside it as the installed
+/// program's does. A test copy otherwise leaves them: other tests run `facet-ui.exe` and
+/// `facet-video.exe` from the same folder.
+const END_HELPERS_VAR: &str = "SNIP_TEST_END_HELPERS";
+/// Core's program files: only a process of one of these names is ended. `snip.exe` is the
+/// copy installed under the working name, which an upgrade may find still running.
+const CORE_IMAGES: [&str; 2] = ["facet.exe", "snip.exe"];
+/// Set once Core's loop has ended (`snip quit`, the session ending): a crash while it shuts
+/// down is logged, and Core is not started again against the user's wish.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+fn main() -> ExitCode {
+    // Windows' own error boxes stay away (Microsoft's advice for every program): a helper
+    // that cannot load, e.g. facet-video.exe on an N edition without mfplat.dll, would
+    // otherwise show "MFPlat.DLL was not found" before Facet's own message. Children
+    // inherit the mode.
+    // SAFETY: a plain call setting this process's error mode.
+    unsafe {
+        windows::Win32::System::Diagnostics::Debug::SetErrorMode(
+            windows::Win32::System::Diagnostics::Debug::SEM_FAILCRITICALERRORS,
+        );
+    }
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let restarted = args.first().is_some_and(|a| a == RESTARTED);
+    if restarted {
+        args.remove(0);
+    }
+    #[cfg(feature = "crash-test")]
+    let crash_test = match crash_test::take(&mut args) {
+        Ok(kind) => kind,
+        Err(e) => {
+            message(&e);
+            return ExitCode::from(2);
+        }
+    };
+    let command = match parse_command(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            message(&format!("{e}\n\n{USAGE}"));
+            return ExitCode::from(2);
+        }
+    };
+    if command == Command::Screenclip(Switch::Status) {
+        print_switch();
+        return ExitCode::SUCCESS;
+    }
+    if let Command::Window(window) = command {
+        // The helper needs no Core: the home window starts Core itself when it is needed.
+        return match start_ui(window) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                if !restarted {
+                    message(&format!("Facet could not open its window: {e}"));
+                }
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let Some(mut folders) = Folders::find() else {
+        if !restarted {
+            message("Facet could not find its folders (APPDATA and LOCALAPPDATA are not set).");
+        }
+        return ExitCode::FAILURE;
+    };
+    let instance = folders.instance.clone();
+    if command == Command::UninstallCleanup {
+        return uninstall_cleanup(&folders.journal_dirs(), &instance);
+    }
+    if let Some(code) = request_for(command).and_then(|r| send_to_core(&r, command)) {
+        return code;
+    }
+    if restarted {
+        // The copy that crashed started this one and is ending; until it has, the instance
+        // is still its own. Past the wait another copy runs, and this launch goes to it.
+        let _ = wait_for_instance_free(&instance, RESTART_WAIT);
+    }
+    let guard = match single_instance(&instance, &args) {
+        Ok(Launch::Forwarded) => {
+            if let Command::Screenclip(switch) = command {
+                wait_for_switch(switch == Switch::On);
+                print_switch();
+            }
+            return ExitCode::SUCCESS;
+        }
+        Ok(Launch::First(guard)) => guard,
+        Err(e) => {
+            if !restarted {
+                message(&format!("Facet could not start: {e}"));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    if command == Command::Quit {
+        // Nothing runs that could be ended.
+        return ExitCode::SUCCESS;
+    }
+    // ---------- The start-up order ----------
+    // 1. The folders. Holding the instance, so no other Core runs (an old snip.exe Core
+    //    shares it): the folders of the copy named snip become Facet's, BEFORE anything
+    //    reads the data folder. `ran_before` below looks for its `logs`, and
+    //    `App::start_with` opens the journal in it; a Core that found no folder would take
+    //    the upgrade for a fresh install. Two metadata calls when there is nothing to move.
+    //    The log is not open yet: the outcomes are logged once it is.
+    let moves = folders.settle();
+    let (settings_path, data_dir) = (folders.settings_file, folders.data_dir);
+    // 2. Before the log makes its folder: an earlier run's logs tell an existing install
+    //    without a settings file from a fresh one.
+    let ran_before = ran_before(&data_dir);
+    let logs_dir = data_dir.join("logs");
+    let _log = logging::init(&logs_dir);
+    logging::log_panics(&logs_dir);
+    log_moves(&moves);
+    // 3. `App::start_with` opens the journal and takes snip's entries over
+    //    (`snip_win::legacy::reconcile`) BEFORE `apply_system` writes any Windows setting.
+    restart_after_crash(&data_dir, &logs_dir);
+    if restarted {
+        info!("Core restarted after a crash");
+    }
+    #[cfg(feature = "crash-test")]
+    if let Some(kind) = crash_test {
+        crash_test::arm(kind);
+    }
+    let mut options = Options::core();
+    options.ran_before = ran_before;
+    // A start after a crash shows nothing; the first-run page waits for the next start.
+    options.first_run_page = !restarted;
+    let mut app = match App::start_with(settings_path, data_dir, options) {
+        Ok(app) => app,
+        Err(e) => {
+            error!("start failed: {e}");
+            if !restarted {
+                message(&format!("Facet could not start: {e}"));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    // After the overlay's warm-up (in `App::start_with`), on a thread of its own.
+    preload_uia();
+    // Tried again in the background while it cannot listen.
+    let server = keep_ipc(Arc::new(app.handle()));
+    guard.on_args(app.command_sender());
+    app.on_command(command);
+    if let Command::Screenclip(_) = command {
+        print_switch();
+    }
+    app.run();
+    QUITTING.store(true, Ordering::Release);
+    info!("Core ended");
+    // The App first: a request still waiting for it is then answered as Core closing, and
+    // the server's connections end.
+    drop(app);
+    drop(server);
+    drop(guard);
+    ExitCode::SUCCESS
+}
+
+/// Sends a later launch's `request` to the running Core over its pipe, and returns how the
+/// launch ends. `None` when no Core listens there that this launch trusts (none runs, one
+/// is still starting, or this launch runs elevated and Core does not): the launch then goes
+/// on as before, starting Core or handing it the command line.
+///
+/// Core gets this launch's right to bring a window to the front first, as the command
+/// line's forwarding gives it: a capture's overlay must take the focus.
+fn send_to_core(request: &snip_ipc::Request, command: Command) -> Option<ExitCode> {
+    let name = core_pipe_name().ok()?;
+    let allow_front = |pid| {
+        // SAFETY: plain call; it fails harmlessly when this launch holds no such right.
+        let _ = unsafe { AllowSetForegroundWindow(pid) };
+    };
+    match snip_ipc::send_with(&name, request, PIPE_TIMEOUT_MS, allow_front) {
+        Err(IpcError::NoServer) => None,
+        Ok(Reply::Refused { reason }) => {
+            print_to_console(&format!("facet: {reason}\n"));
+            Some(ExitCode::FAILURE)
+        }
+        Ok(_) => {
+            if let Command::Screenclip(_) = command {
+                print_switch();
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            print_to_console(&format!("Facet did not answer ({e:?})\n"));
+            Some(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// `uninstall-cleanup`: first ends the windows helper beside this program (it could start
+/// Core again, and its file must go), then the running Core (asked over the pipe, or through
+/// the command line for a copy without one, then its process ended after [`QUIT_WAIT`]),
+/// then the recording helper beside this program ([`end_video_helper`]), then puts back
+/// every Windows setting the journals in `journal_dirs` record and removes the keys Facet
+/// and the copy named snip created ([`cleanup::undo_system_changes`]), and what Windows
+/// keeps about them by itself ([`cleanup::remove_windows_records`]).
+/// `journal_dirs` is Facet's data folder, then snip's while it is still there (a Facet that
+/// never started, or one whose folder could not be moved): restored in that order, so where
+/// both journals name a setting, snip's original is what stays.
+///
+/// A Core that started meanwhile (a restart after a crash, a home window asking for Core)
+/// takes the instance first thing, before it changes a setting; if the instance is held
+/// again afterwards, that Core is ended and everything put back again, up to
+/// [`CLEANUP_TRIES`] times. If Windows still opens `ms-screenclip:` links in snip, Default
+/// apps opens so the user can choose Snipping Tool again.
+///
+/// Writes no log and creates nothing in the data folders. Safe to run again. Fails (and the
+/// uninstaller keeps the journal) when Core cannot be ended, keeps coming back, or a setting
+/// does not take.
+fn uninstall_cleanup(journal_dirs: &[PathBuf], instance: &str) -> ExitCode {
+    let test = test_registry().is_some();
+    // A test copy leaves the helpers alone unless asked ([`END_HELPERS_VAR`]): other tests
+    // run them from the same folder.
+    let end_helpers = !test || std::env::var(END_HELPERS_VAR).is_ok_and(|v| v == "1");
+    if end_helpers {
+        end_helper();
+    }
+    let mut store = system_store();
+    // Windows keys the tray icon's settings by this path: the installed program's.
+    let exe = std::env::current_exe().ok();
+    let mut handler_removed = false;
+    for _ in 0..CLEANUP_TRIES {
+        if !quit_core(instance) {
+            print_to_console("facet: Facet is still running and could not be ended\n");
+            return ExitCode::FAILURE;
+        }
+        // After Core, which finished a recording it could reach as it quit.
+        if end_helpers {
+            end_video_helper();
+        }
+        let mut undone = cleanup::Undone {
+            always: AlwaysStatus::Off,
+            handler_removed: false,
+        };
+        for dir in journal_dirs {
+            match cleanup::undo_system_changes(dir, store.as_mut()) {
+                Ok(u) => {
+                    undone.handler_removed |= u.handler_removed;
+                    // The last one looked at the store as it is now.
+                    undone.always = u.always;
+                }
+                Err(e) => {
+                    print_to_console(&format!("facet: a Windows setting was not put back: {e}\n"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if let Some(exe) = &exe {
+            cleanup::remove_windows_records(exe, store.as_mut());
+        }
+        // A copy restarted after a crash waits for the instance and takes it at once.
+        std::thread::sleep(RESTART_SETTLE);
+        handler_removed |= undone.handler_removed;
+        if wait_for_instance_free(instance, Duration::ZERO) {
+            finish_cleanup(&undone.always, handler_removed, test);
+            return ExitCode::SUCCESS;
+        }
+    }
+    print_to_console("facet: Facet keeps starting again; not every setting may be back\n");
+    ExitCode::FAILURE
+}
+
+/// What the user and the shell hear once every setting is back. A test copy's store is not
+/// where Windows looks: the shell and Settings stay out of it.
+fn finish_cleanup(always: &AlwaysStatus, handler_removed: bool, test: bool) {
+    if handler_removed && !test {
+        screenclip::associations_changed();
+    }
+    if let AlwaysStatus::NeedsUserStep(step) = always {
+        print_to_console(&format!("facet: {step}\n"));
+        if !test && open_address(screenclip::DEFAULT_APPS_PAGE).is_err() {
+            print_to_console("facet: cannot open Default apps\n");
+        }
+    }
+    print_to_console("facet: every Windows setting Facet changed is back as it was\n");
+}
+
+/// Ends every `facet-ui.exe` in this session that runs from this program's folder. It keeps
+/// nothing unsaved (each setting is written as it changes), so it is ended at once.
+fn end_helper() {
+    let Some(helper) = helper_path() else {
+        return;
+    };
+    let (_, left) = end_programs_at(&helper, HELPER_WAIT);
+    if left > 0 {
+        print_to_console("facet: the Facet window could not be closed\n");
+    }
+}
+
+/// Ends every `facet-video.exe` in this session that runs from this program's folder: a
+/// recording or a clip window holds a file, and the helper can outlive Core while a clip
+/// window is open. A recording ended here keeps its fragmented clip, which still plays.
+fn end_video_helper() {
+    let Some(helper) = video_helper_path() else {
+        return;
+    };
+    let (_, left) = end_programs_at(&helper, HELPER_WAIT);
+    if left > 0 {
+        print_to_console("facet: the recording helper could not be ended\n");
+    }
+}
+
+/// Asks the Core of `instance` to quit and waits up to [`QUIT_WAIT`] in all, then ends its
+/// process. True once no Core holds the instance (at once when none ran).
+fn quit_core(instance: &str) -> bool {
+    if wait_for_instance_free(instance, Duration::ZERO) {
+        return true;
+    }
+    let start = Instant::now();
+    let answered = core_pipe_name().is_ok_and(|name| {
+        let ms = u32::try_from(QUIT_WAIT.as_millis()).unwrap_or(PIPE_TIMEOUT_MS);
+        snip_ipc::send(&name, &Request::Quit, ms).is_ok()
+    });
+    if !answered {
+        // No pipe yet (Core still starting) or none at all (an older copy): the
+        // command line's forwarding. Claiming the instance instead means Core has just ended.
+        if let Ok(Launch::First(guard)) = single_instance(instance, &["quit".to_owned()]) {
+            drop(guard);
+        }
+    }
+    end_instance(
+        instance,
+        &CORE_IMAGES,
+        QUIT_WAIT.saturating_sub(start.elapsed()),
+    )
+}
+
+/// Sets up what happens on a crash, and forgets the restarts once Core has run for
+/// [`HEALTHY_AFTER`].
+///
+/// What the crash handler needs (the guard's file, the log file, this program's path) is
+/// opened or found here, so that in the crash it only writes to open files, removes the
+/// hook and starts the new copy: the program it runs in may be broken.
+fn restart_after_crash(data_dir: &Path, logs_dir: &Path) {
+    let guard = Arc::new(Mutex::new(RestartGuard::open(
+        &data_dir.join(RESTARTS_FILE),
+    )));
+    let log = CrashLog::open(logs_dir);
+    let exe = std::env::current_exe().ok();
+    let crash_guard = Arc::clone(&guard);
+    install_crash_handlers(move |reason| {
+        log.crashed(reason);
+        // First of all, the keys go back to Windows.
+        remove_keyboard_hooks();
+        if QUITTING.load(Ordering::Acquire) {
+            log.outcome("not restarted: Core was quitting");
+            return;
+        }
+        let now = now_unix();
+        let allowed = match crash_guard.try_lock() {
+            Ok(mut g) => g.may_restart(now),
+            Err(TryLockError::Poisoned(p)) => p.into_inner().may_restart(now),
+            // Being cleared this very moment: no restart rather than a wait.
+            Err(TryLockError::WouldBlock) => false,
+        };
+        let outcome = match (&exe, allowed) {
+            (_, false) => "not restarted: 3 restarts in the last 5 minutes (or none recordable)",
+            (None, true) => "not restarted: the path of facet.exe is unknown",
+            (Some(exe), true) => match relaunch(exe, &[RESTARTED]) {
+                Ok(()) => "restarted",
+                Err(_) => "not restarted: the new copy could not be started",
+            },
+        };
+        log.outcome(outcome);
+    });
+    let spawned = std::thread::Builder::new()
+        .name("snip-healthy".into())
+        .spawn(move || {
+            std::thread::sleep(HEALTHY_AFTER);
+            guard.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        });
+    if spawned.is_err() {
+        error!("restart guard: cannot start the timer that clears it");
+    }
+}
+
+/// UI Automation's DLL, which facet.exe delay-loads (build.rs).
+const UIA_DLL: PCWSTR = w!("uiautomationcore.dll");
+
+/// Loads [`UIA_DLL`] on a background thread and keeps it. Delay-loaded, it no longer slows
+/// Core's start; but a UI Automation client (Narrator, Voice Access) asks an overlay window
+/// for its tree as soon as it appears, and the DLL must be there by then, not load on the
+/// overlay's thread before its first frame. Never waits and never fails the start: a
+/// failure is logged, and the DLL then loads at its first use as before.
+fn preload_uia() {
+    let spawned = std::thread::Builder::new()
+        .name("facet-uia-preload".into())
+        .spawn(|| {
+            let started = Instant::now();
+            match load_system_dll(UIA_DLL) {
+                Ok(_) => info!(
+                    ms = started.elapsed().as_millis() as u64,
+                    "UI Automation preloaded"
+                ),
+                Err(e) => warn!("UI Automation not preloaded: {e}"),
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("UI Automation not preloaded: no thread ({e})");
+    }
+}
+
+/// Loads `name` from System32 and keeps it loaded for the rest of the process.
+fn load_system_dll(name: PCWSTR) -> windows::core::Result<HMODULE> {
+    // SAFETY: `name` is a NUL-terminated string; no file handle. The module is never freed.
+    unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+/// Seconds since 1970; 0 with the clock set before it.
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Where this copy keeps its files.
+struct Folders {
+    settings_file: PathBuf,
+    data_dir: PathBuf,
+    /// The single-instance name.
+    instance: String,
+    /// The settings folder and the data folder of the copy named snip, each with Facet's
+    /// folder it moves to (old, new). Empty with `SNIP_DATA_DIR` set: a test folder is
+    /// never moved.
+    legacy: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Folders {
+    /// The folders: `SNIP_DATA_DIR` for all three files, else `%APPDATA%\Facet` and
+    /// `%LOCALAPPDATA%\Facet`. `None` when the variables are not set. Looks at no file.
+    fn find() -> Option<Folders> {
+        if let Some(dir) = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty()) {
+            let dir = PathBuf::from(dir);
+            return Some(Folders {
+                settings_file: dir.join("settings.toml"),
+                instance: data_dir_instance(&dir),
+                data_dir: dir,
+                legacy: Vec::new(),
+            });
+        }
+        let appdata = PathBuf::from(std::env::var_os("APPDATA")?);
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        let settings_file = snip_settings::settings_file(&appdata);
+        let data_dir = snip_settings::data_dir(&local);
+        let settings_dir = settings_file.parent()?.to_path_buf();
+        Some(Folders {
+            legacy: vec![
+                (snip_settings::legacy_settings_dir(&appdata), settings_dir),
+                (snip_settings::legacy_data_dir(&local), data_dir.clone()),
+            ],
+            settings_file,
+            data_dir,
+            instance: legacy::CORE_INSTANCE.to_owned(),
+        })
+    }
+
+    /// Moves the copy named snip's folders to Facet's ([`legacy::migrate_folder`]); where
+    /// one cannot move this run, the old folder is used. Only while holding the instance.
+    /// Returns each old folder with what happened to it.
+    fn settle(&mut self) -> Vec<(PathBuf, FolderMove)> {
+        let mut moves = Vec::new();
+        for (old, new) in &self.legacy {
+            let outcome = legacy::migrate_folder(old, new);
+            if let FolderMove::UseOld(_) = outcome {
+                if self.data_dir == *new {
+                    self.data_dir.clone_from(old);
+                } else if let Some(name) = self.settings_file.file_name() {
+                    self.settings_file = old.join(name);
+                }
+            }
+            moves.push((old.clone(), outcome));
+        }
+        moves
+    }
+
+    /// The folders whose journal `uninstall-cleanup` puts back: Facet's data folder, then
+    /// the copy named snip's.
+    fn journal_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.data_dir.clone()];
+        dirs.extend(
+            self.legacy
+                .iter()
+                .filter(|(_, new)| *new == self.data_dir)
+                .map(|(old, _)| old.clone()),
+        );
+        dirs
+    }
+}
+
+/// Logs what [`Folders::settle`] did, once the log is open.
+fn log_moves(moves: &[(PathBuf, FolderMove)]) {
+    for (old, outcome) in moves {
+        match outcome {
+            FolderMove::Nothing => {}
+            FolderMove::Moved => info!(folder = %old.display(), "moved to Facet's folder"),
+            FolderMove::UseOld(why) => warn!(
+                folder = %old.display(),
+                "cannot move it to Facet's folder ({why}); used this run, tried again next start"
+            ),
+            FolderMove::Conflict => error!(
+                folder = %old.display(),
+                "both this folder and Facet's exist: nothing merged, Facet's is used; \
+                 the old one is left for a person to look at"
+            ),
+        }
+    }
+}
+
+/// How long `screenclip on|off` waits for the running Core to apply it.
+const SWITCH_WAIT: Duration = Duration::from_secs(3);
+
+/// Waits, up to [`SWITCH_WAIT`], until snip's `ms-screenclip:` handler is registered (`on`)
+/// or gone.
+fn wait_for_switch(on: bool) {
+    let end = Instant::now() + SWITCH_WAIT;
+    let store = system_store();
+    while screenclip::is_registered(store.as_ref()) != on && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Prints where the "Always use this tool for Win+Shift+S" switch stands to the terminal
+/// that ran this launch.
+fn print_switch() {
+    let status = screenclip::status(system_store().as_ref());
+    print_to_console(&format!("Always use Facet for Win+Shift+S: {status}\n"));
+}
+
+fn message(text: &str) {
+    // SAFETY: both strings live through the call; no owner window.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            w!("Facet"),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
+/// `--crash-test panic|exception`: Core crashes 1 s after it starts, with a panic or a
+/// Windows exception. `SNIP_CRASH_TEST=panic|exception` does the same, and the copies Core
+/// restarts inherit it, so each of them crashes too. Only in builds with the `crash-test`
+/// feature, for `tests\crash.rs`.
+#[cfg(feature = "crash-test")]
+mod crash_test {
+    use std::time::Duration;
+
+    use windows::Win32::System::Diagnostics::Debug::RaiseException;
+
+    const ARG: &str = "--crash-test";
+    const VAR: &str = "SNIP_CRASH_TEST";
+    const AFTER: Duration = Duration::from_secs(1);
+    /// The exception raised: a customer code with "SNP" in its low bytes.
+    const EXCEPTION_CODE: u32 = 0xE053_4E50;
+    /// `EXCEPTION_NONCONTINUABLE`.
+    const NONCONTINUABLE: u32 = 1;
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Kind {
+        Panic,
+        Exception,
+    }
+
+    /// Takes `--crash-test <kind>` off the front of `args`, or else reads
+    /// `SNIP_CRASH_TEST`.
+    pub fn take(args: &mut Vec<String>) -> Result<Option<Kind>, String> {
+        if args.first().is_some_and(|a| a == ARG) {
+            let kind = args
+                .get(1)
+                .and_then(|k| parse(k))
+                .ok_or_else(|| format!("{ARG} takes panic or exception"))?;
+            args.drain(..2);
+            return Ok(Some(kind));
+        }
+        Ok(std::env::var(VAR).ok().as_deref().and_then(parse))
+    }
+
+    fn parse(word: &str) -> Option<Kind> {
+        match word {
+            "panic" => Some(Kind::Panic),
+            "exception" => Some(Kind::Exception),
+            _ => None,
+        }
+    }
+
+    /// Crashes [`AFTER`] from now, on a thread of its own.
+    pub fn arm(kind: Kind) {
+        let _ = std::thread::Builder::new()
+            .name("snip-crash-test".into())
+            .spawn(move || {
+                std::thread::sleep(AFTER);
+                crash(kind);
+            });
+    }
+
+    #[allow(clippy::panic, reason = "the crash test's purpose")]
+    fn crash(kind: Kind) {
+        match kind {
+            Kind::Panic => panic!("crash test"),
+            // SAFETY: raises an exception that nothing handles; the crash handler ends the
+            // process before anything unwinds.
+            Kind::Exception => unsafe { RaiseException(EXCEPTION_CODE, NONCONTINUABLE, None) },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    use super::*;
+
+    /// The preload's call loads UI Automation's DLL, and it stays loaded.
+    #[test]
+    fn the_uia_dll_preloads_from_system32() {
+        let module = load_system_dll(UIA_DLL).unwrap();
+        // SAFETY: a NUL-terminated name; the handle is only compared.
+        assert_eq!(unsafe { GetModuleHandleW(UIA_DLL) }.unwrap(), module);
+    }
+}

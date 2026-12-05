@@ -1,0 +1,58 @@
+//! Core's parts, shared by `facet.exe` and its tests.
+
+mod app;
+pub mod cleanup;
+mod command;
+mod compositor_stats;
+mod editor;
+mod editor_window;
+mod frame_pacing;
+mod frame_trace;
+mod ipc_server;
+mod late_latch;
+pub mod logging;
+mod markup;
+mod notify;
+mod overlay_window;
+mod picker;
+mod pointer_watch;
+mod preview_window;
+mod record_flow;
+mod scan_state;
+mod sound;
+mod text_actions;
+mod tool_memory;
+mod tray_menu;
+mod ui_helper;
+mod uia;
+mod vblank_guard;
+mod video_helper;
+mod warm;
+mod watch;
+mod win_input;
+mod window_copy;
+
+pub use app::{
+    App, AppHandle, Applied, CALL_WAIT, CopyFileFn, DATA_DIR_VAR, NO_SYSTEM_CHANGES_VAR, Options,
+    RevealFn, TEST_REGISTRY_VAR, TrayFactory, TrayIcon, UiLauncher, ran_before, system_store,
+    test_registry,
+};
+pub use command::{
+    Command, LINK_ECHO, Switch, USAGE, UiWindow, link_is_echo, mode_from_name, name_from_mode,
+    parse_command,
+};
+pub use editor::{MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, Zoom, window_size};
+pub use editor_window::{Editor, EditorOptions, EditorRequest};
+pub use ipc_server::{KeptIpc, answer, core_pipe_name, keep_ipc, request_for, start_ipc};
+pub use notify::{ClipNotice, Notice, Notifier, NotifierFactory, no_notifier, windows_notifier};
+pub use overlay_window::{CloseReason, Overlay, OverlayResult};
+pub use preview_window::Preview;
+pub use record_flow::{RecordRefusal, RecordSelection, start_recording};
+pub use snip_render::window::Toast;
+pub use snip_render::{PreviewAction, PreviewNote};
+pub use text_actions::{RedactOptions, TextActions, TextSink, TextState};
+pub use tool_memory::ToolMemory;
+pub use ui_helper::{helper_path, start_ui};
+pub use video_helper::{
+    VIDEO_HELPER, VideoChild, VideoLauncher, send_to_helper, start_video_helper, video_helper_path,
+};

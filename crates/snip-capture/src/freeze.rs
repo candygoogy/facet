@@ -1,0 +1,1866 @@
+//! Freezing every monitor into textures on the caller's Direct3D device.
+//!
+//! Each monitor is captured on its own, trying the allowed methods in order. Desktop
+//! Duplication is only tried for monitors driven by the device's adapter, and its session lives
+//! for one call only. Every kept texture is BGRA8 with normal colours: an HDR monitor's picture
+//! is converted once, here.
+//!
+//! When Desktop Duplication's picture may hold the pointer, the next methods run on a worker
+//! thread ([`crate::clean`]): [`freeze_quick`] returns with that picture, and the pointer-free
+//! one replaces it when it arrives ([`Frozen::take_clean`], [`Frozen::settle`]).
+
+use std::fmt;
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use snip_geometry::{Layout, MonitorId, Rect};
+use snip_win::WinError;
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{
+    E_ACCESSDENIED, E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, POINT,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput, IDXGIOutput5,
+    IDXGIOutputDuplication,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW, HDC, HMONITOR,
+    MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, ReleaseDC, SRCCOPY,
+    SelectObject,
+};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::core::{IInspectable, Interface};
+
+use crate::clean::{self, CleanSlot, Job, Notify};
+use crate::hdr::HalfToSrgb8;
+use crate::warm::{WarmDuplication, WarmSet};
+use crate::{CaptureError, Method};
+
+/// The formats a Desktop Duplication session hands frames in: normal colours, and
+/// half-float for a monitor in HDR.
+pub(crate) const DUPLICATION_FORMATS: [DXGI_FORMAT; 2] =
+    [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT];
+/// When set to `1`, the copy out of a Desktop Duplication frame is waited for on the CPU
+/// before the frame is released, as it once was; otherwise it is only sent to the
+/// graphics card (see [`keep`]). For comparing the two on screen.
+pub const KEEP_WAIT_VAR: &str = "SNIP_KEEP_WAIT";
+
+/// Whether [`keep`] waits for the copy out of a Desktop Duplication frame ([`KEEP_WAIT_VAR`]).
+fn keep_waits() -> bool {
+    static WAITS: OnceLock<bool> = OnceLock::new();
+    *WAITS.get_or_init(|| std::env::var(KEEP_WAIT_VAR).is_ok_and(|v| v == "1"))
+}
+
+/// How long a fresh capture session may take to deliver its first frame.
+const FRAME_WAIT: Duration = Duration::from_secs(1);
+/// How long the graphics card may take to finish a copy.
+const GPU_WAIT: Duration = Duration::from_secs(1);
+/// How long a capture waits for a pointer-free picture still being fetched
+/// ([`Frozen::settle`]): the worker's Graphics Capture session gets [`FRAME_WAIT`], then the
+/// screen copy is tried.
+const CLEAN_WAIT: Duration = Duration::from_millis(1250);
+/// The SDR white level Windows uses by default, and here when it cannot be read.
+const DEFAULT_SDR_WHITE_NITS: f32 = 80.0;
+
+/// Every monitor of a layout as it was at one moment, kept on the graphics card.
+///
+/// Each monitor's texture lives on the device given to [`freeze`], is
+/// `DXGI_FORMAT_B8G8R8A8_UNORM` with shader-resource binding, has the monitor's size, and holds
+/// normal (SDR) colours. Its alpha channel carries no meaning: draw it as opaque.
+pub struct Frozen {
+    layout: Layout,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    monitors: Vec<FrozenMonitor>,
+}
+
+struct FrozenMonitor {
+    id: MonitorId,
+    bounds: Rect,
+    texture: ID3D11Texture2D,
+    method: Method,
+    hdr: bool,
+    duplication_pointer: Option<DuplicationPointer>,
+    pointer_in_picture: bool,
+    pointer_avoided: bool,
+    clean: Clean,
+    timing: FreezeTiming,
+}
+
+/// Where one monitor's freeze spent its time, for the log ([`FreezeNote::timing`]). Each
+/// step is `None` when it did not run; a step that ran twice (a Desktop Duplication session
+/// lost and made again) counts both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FreezeTiming {
+    /// A Desktop Duplication session made ahead ([`WarmDuplication`]) delivered the frame:
+    /// no session was made here.
+    pub warm: bool,
+    /// A session made ahead was there but failed; a new one was made, as without it.
+    pub warm_failed: bool,
+    /// Making the Desktop Duplication session (`DuplicateOutput1`).
+    pub session: Option<Duration>,
+    /// From the session to its first frame with a desktop image (`AcquireNextFrame`).
+    pub first_frame: Option<Duration>,
+    /// Copying Desktop Duplication's frame into the kept texture (and converting HDR).
+    pub copy: Option<Duration>,
+    /// Graphics Capture, whole, when it ran here rather than on the worker.
+    pub graphics_capture: Option<Duration>,
+    /// The screen copy, whole.
+    pub screen_copy: Option<Duration>,
+    /// The whole monitor.
+    pub total: Duration,
+}
+
+/// Adds `d` to a step's time.
+fn add(step: &mut Option<Duration>, d: Duration) {
+    *step = Some(step.unwrap_or_default() + d);
+}
+
+/// A duration in milliseconds, for the log.
+pub fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// A monitor's pointer-free picture, when the one kept first may hold the pointer.
+enum Clean {
+    /// The picture kept is final.
+    NotNeeded,
+    /// The worker fetches it; `since` is when the first picture was kept.
+    Pending {
+        slot: Arc<CleanSlot>,
+        since: Instant,
+    },
+    /// It replaced the first picture this long after that one was kept.
+    Replaced(Duration),
+    /// No method delivered one in time: the first picture stays.
+    NotDelivered,
+}
+
+/// What became of a monitor's pointer-free picture, for the log ([`FreezeNote::clean`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanPicture {
+    /// The first picture was final: it could not hold the pointer, or no later method was
+    /// allowed.
+    NotNeeded,
+    /// Still being fetched: the picture shown may hold the pointer for now.
+    Pending,
+    /// It replaced the first picture this long after that one was kept.
+    Replaced(Duration),
+    /// No method delivered one in time: the picture may hold the pointer.
+    NotDelivered,
+}
+
+impl CleanPicture {
+    /// Milliseconds from the first picture to the pointer-free one that replaced it.
+    pub fn ms(self) -> Option<f64> {
+        match self {
+            CleanPicture::Replaced(after) => Some(after.as_secs_f64() * 1000.0),
+            _ => None,
+        }
+    }
+}
+
+impl FrozenMonitor {
+    fn clean_note(&self) -> CleanPicture {
+        match self.clean {
+            Clean::NotNeeded => CleanPicture::NotNeeded,
+            Clean::Pending { .. } => CleanPicture::Pending,
+            Clean::Replaced(after) => CleanPicture::Replaced(after),
+            Clean::NotDelivered => CleanPicture::NotDelivered,
+        }
+    }
+
+    /// Takes the pointer-free picture if it is in, or with `until`, waits for it until then.
+    /// True when this settled the matter, the picture replaced or given up.
+    fn resolve_clean(&mut self, until: Option<Instant>) -> bool {
+        let Clean::Pending { slot, since } = &self.clean else {
+            return false;
+        };
+        let since = *since;
+        let outcome = match until {
+            None => match slot.take() {
+                Some(r) => Some(r),
+                None => return false,
+            },
+            Some(until) => slot.wait_take(until),
+        };
+        match outcome {
+            Some(Ok((method, shot))) => {
+                self.texture = shot.texture;
+                self.method = method;
+                self.hdr |= shot.hdr;
+                self.pointer_in_picture = false;
+                self.pointer_avoided = true;
+                self.clean = Clean::Replaced(since.elapsed());
+            }
+            // A capture with the pointer beats none: the first picture stays.
+            Some(Err(_)) | None => self.clean = Clean::NotDelivered,
+        }
+        true
+    }
+}
+
+impl Frozen {
+    /// The layout the screen was frozen with.
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// The method used. When monitors needed different methods, the one furthest down the
+    /// fallback order ([`Method::ALL`]).
+    pub fn method(&self) -> Method {
+        self.monitors
+            .iter()
+            .map(|m| m.method)
+            .max()
+            .unwrap_or(Method::Duplication)
+    }
+
+    /// How each monitor was frozen, in layout order.
+    pub fn notes(&self) -> Vec<FreezeNote> {
+        self.monitors
+            .iter()
+            .map(|m| FreezeNote {
+                monitor: m.id,
+                method: m.method,
+                duplication_pointer: m.duplication_pointer,
+                pointer_in_picture: m.pointer_in_picture,
+                pointer_avoided: m.pointer_avoided,
+                clean: m.clean_note(),
+                timing: m.timing,
+            })
+            .collect()
+    }
+
+    /// Some monitor's pointer-free picture is still being fetched ([`freeze_quick`]): until
+    /// it is in, that monitor's picture may hold the pointer. Take it with
+    /// [`Frozen::take_clean`] while it is only shown, and [`Frozen::settle`] before anything
+    /// is read back. Meanwhile the worker captures the live screen, so a window put over it
+    /// must be left out of captures (`WDA_EXCLUDEFROMCAPTURE`) or it would be in the picture.
+    pub fn clean_pending(&self) -> bool {
+        self.monitors
+            .iter()
+            .any(|m| matches!(m.clean, Clean::Pending { .. }))
+    }
+
+    /// Has `notify` called, on the worker thread, as each pending pointer-free picture comes
+    /// in or is given up; at once for one already in. Then call [`Frozen::take_clean`] on
+    /// this frozen screen's own thread.
+    pub fn notify_clean(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let notify: Notify = Arc::new(notify);
+        for m in &self.monitors {
+            if let Clean::Pending { slot, .. } = &m.clean {
+                slot.on_put(Arc::clone(&notify));
+            }
+        }
+    }
+
+    /// Takes the pointer-free pictures that came in, never waiting. Returns the monitors
+    /// settled by this call; those whose [`FreezeNote::clean`] is [`CleanPicture::Replaced`]
+    /// have a new texture, and everything made from the old one must be made again.
+    pub fn take_clean(&mut self) -> Vec<MonitorId> {
+        self.monitors
+            .iter_mut()
+            .filter_map(|m| m.resolve_clean(None).then_some(m.id))
+            .collect()
+    }
+
+    /// Waits for every pending pointer-free picture, each until [`CLEAN_WAIT`] after its
+    /// first picture was kept; a monitor whose picture does not come by then keeps the
+    /// first one (a capture with the pointer beats none). Returns the monitors settled, as
+    /// [`Frozen::take_clean`] does. Call it before reading anything back.
+    pub fn settle(&mut self) -> Vec<MonitorId> {
+        self.monitors
+            .iter_mut()
+            .filter_map(|m| {
+                let until = match &m.clean {
+                    Clean::Pending { since, .. } => *since + CLEAN_WAIT,
+                    _ => return None,
+                };
+                m.resolve_clean(Some(until)).then_some(m.id)
+            })
+            .collect()
+    }
+
+    /// Monitor `m`'s frozen picture, for drawing, or `None` if `m` is not in the layout.
+    pub fn texture(&self, m: MonitorId) -> Option<&ID3D11Texture2D> {
+        self.monitors.iter().find(|f| f.id == m).map(|f| &f.texture)
+    }
+
+    /// Each monitor's bounds and texture.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = (Rect, &ID3D11Texture2D)> {
+        self.monitors.iter().map(|m| (m.bounds, &m.texture))
+    }
+
+    /// Queues the copy of `part` (inside `monitor`, in desktop coordinates) of `texture` into
+    /// a staging texture, BGRA8 rows. [`Frozen::flush`] sends it to the graphics card.
+    pub(crate) fn stage_part(
+        &self,
+        texture: &ID3D11Texture2D,
+        monitor: Rect,
+        part: Rect,
+    ) -> Result<Option<Staged>, CaptureError> {
+        let offset = |v: i32, origin: i32| u32::try_from(v - origin).ok();
+        let area = (|| {
+            Some(D3D11_BOX {
+                left: offset(part.left, monitor.left)?,
+                top: offset(part.top, monitor.top)?,
+                front: 0,
+                right: offset(part.right, monitor.left)?,
+                bottom: offset(part.bottom, monitor.top)?,
+                back: 1,
+            })
+        })()
+        .ok_or(CaptureError::Unsupported)?;
+        self.gpu().stage(texture, &area, DXGI_FORMAT_B8G8R8A8_UNORM)
+    }
+
+    /// Sends the queued work to the graphics card without waiting for it, so staged copies
+    /// get done while nobody waits on them.
+    pub(crate) fn flush(&self) {
+        // SAFETY: a plain call on the immediate context, on its own thread.
+        unsafe { self.context.Flush() };
+    }
+
+    fn gpu(&self) -> Gpu<'_> {
+        Gpu {
+            device: &self.device,
+            context: &self.context,
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Frozen {
+    /// A frozen screen made of `pictures`, one per monitor of `layout` in its order, each the
+    /// size of its monitor: for tests that must not capture the real screen. The textures are
+    /// on `device` like those of [`freeze`]; [`Frozen::method`] reports `ScreenCopy`.
+    pub fn from_pictures(
+        device: &ID3D11Device,
+        layout: &Layout,
+        pictures: &[snip_geometry::Bitmap],
+    ) -> Result<Frozen, CaptureError> {
+        if pictures.len() != layout.monitors().len() {
+            return Err(CaptureError::Unsupported);
+        }
+        // SAFETY: a plain getter on a valid device.
+        let context = unsafe { device.GetImmediateContext() }
+            .map_err(|e| capture_error("GetImmediateContext", &e))?;
+        let gpu = Gpu {
+            device,
+            context: &context,
+        };
+        let mut monitors = Vec::with_capacity(pictures.len());
+        for (m, picture) in layout.monitors().iter().zip(pictures) {
+            let size = m.bounds.size();
+            if picture.size != size {
+                return Err(CaptureError::Unsupported);
+            }
+            let texture = gpu.texture(
+                size.w,
+                size.h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Use::Shown,
+                Some(&picture.bgra),
+            )?;
+            monitors.push(FrozenMonitor {
+                id: m.id,
+                bounds: m.bounds,
+                texture,
+                method: Method::ScreenCopy,
+                hdr: false,
+                duplication_pointer: None,
+                pointer_in_picture: false,
+                pointer_avoided: false,
+                clean: Clean::NotNeeded,
+                timing: FreezeTiming::default(),
+            });
+        }
+        Ok(Frozen {
+            layout: layout.clone(),
+            device: device.clone(),
+            context,
+            monitors,
+        })
+    }
+
+    /// Makes the picture of the monitor at `index` (layout order) one that may hold the
+    /// pointer, replaced by `clean` (the monitor's size) `after` this call, as a freeze
+    /// whose pointer-free picture comes from the worker; with `clean` `None`, none comes
+    /// then.
+    pub fn clean_later(
+        &mut self,
+        index: usize,
+        clean: Option<snip_geometry::Bitmap>,
+        after: Duration,
+    ) -> Result<(), CaptureError> {
+        let m = self
+            .monitors
+            .get_mut(index)
+            .ok_or(CaptureError::Unsupported)?;
+        let slot = CleanSlot::new();
+        let size = m.bounds.size();
+        let device = self.device.clone();
+        let filler = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let shot = clean.ok_or(CaptureError::Unsupported).and_then(|picture| {
+                // SAFETY: a plain getter; only the device is used here, which is free-threaded.
+                let context = unsafe { device.GetImmediateContext() }
+                    .map_err(|e| capture_error("GetImmediateContext", &e))?;
+                let gpu = Gpu {
+                    device: &device,
+                    context: &context,
+                };
+                let texture = gpu.texture(
+                    size.w,
+                    size.h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Use::Shown,
+                    Some(&picture.bgra),
+                )?;
+                Ok((
+                    Method::GraphicsCapture,
+                    Shot {
+                        texture,
+                        hdr: false,
+                        pointer: None,
+                        cursor_drawn: false,
+                    },
+                ))
+            });
+            filler.put(shot);
+        });
+        m.method = Method::Duplication;
+        m.pointer_in_picture = true;
+        m.clean = Clean::Pending {
+            slot,
+            since: Instant::now(),
+        };
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Frozen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for m in &self.monitors {
+            list.entry(&(m.id, m.bounds, m.method, m.hdr, m.duplication_pointer));
+        }
+        list.finish()
+    }
+}
+
+/// Freezes every monitor of `layout` into textures on `device`, trying Desktop Duplication,
+/// then Windows Graphics Capture, then the screen copy, for each monitor. The pointer is not
+/// in the picture, except a pointer Windows draws in software, which Desktop Duplication
+/// leaves in its image ([`FreezeNote`] tells, for the log).
+///
+/// `device` must be a hardware device with BGRA support. The process must be per-monitor DPI
+/// aware (`snip_win::set_dpi_awareness`), which Desktop Duplication needs and which makes the
+/// layout's bounds physical pixels. Call this on the thread that uses the device's immediate
+/// context. Fails with `NoDisplay` when the layout no longer matches the monitors.
+pub fn freeze(device: &ID3D11Device, layout: &Layout) -> Result<Frozen, CaptureError> {
+    freeze_with(device, layout, &Method::ALL)
+}
+
+/// [`freeze`] with only `methods` allowed, tried in the order given. Used to test the
+/// fallbacks.
+pub fn freeze_with(
+    device: &ID3D11Device,
+    layout: &Layout,
+    methods: &[Method],
+) -> Result<Frozen, CaptureError> {
+    let mut frozen = freeze_methods(device, layout, methods, true, None)?;
+    frozen.settle();
+    Ok(frozen)
+}
+
+/// [`freeze`] without waiting for pointer-free pictures: where Desktop Duplication's
+/// picture may hold the pointer (its frames carry no pointer information, or a software
+/// pointer is drawn into the image), that picture is kept and the next methods run on a
+/// worker thread ([`Frozen::clean_pending`]). The possible pointer in it sits exactly under
+/// the real one, so it can be shown at once; [`Frozen::settle`] before anything is read back.
+///
+/// `device`'s immediate context must be protected for use from more than one thread
+/// (`ID3D11Multithread::SetMultithreadProtected`), as the renderer's is: the worker copies
+/// with it.
+///
+/// `warm`, Desktop Duplication sessions made ahead on `device` ([`WarmDuplication::make`]),
+/// spares making them: a monitor with one only acquires its frame. A session made ahead
+/// that fails is dropped and a new one made, as without it; those not used end here.
+pub fn freeze_quick(
+    device: &ID3D11Device,
+    layout: &Layout,
+    warm: Option<WarmDuplication>,
+) -> Result<Frozen, CaptureError> {
+    freeze_methods(device, layout, &Method::ALL, true, warm)
+}
+
+/// Whether a picture from `method` that may hold the pointer is kept for now while the
+/// worker tries `rest`, the methods after it: only Desktop Duplication's, the fastest, and
+/// only when Graphics Capture, which leaves the pointer out, is among them.
+fn defers(method: Method, rest: &[Method], allowed: bool) -> bool {
+    allowed && method == Method::Duplication && rest.contains(&Method::GraphicsCapture)
+}
+
+fn freeze_methods(
+    device: &ID3D11Device,
+    layout: &Layout,
+    methods: &[Method],
+    defer: bool,
+    warm: Option<WarmDuplication>,
+) -> Result<Frozen, CaptureError> {
+    // SAFETY: a plain getter on a valid device.
+    let context = unsafe { device.GetImmediateContext() }
+        .map_err(|e| capture_error("GetImmediateContext", &e))?;
+    let gpu = Gpu {
+        device,
+        context: &context,
+    };
+    // Sessions made on another device (the renderer was made again since) are no use.
+    let mut warm: WarmSet<IDXGIOutputDuplication> = warm
+        .filter(|w| w.device == *device)
+        .map(|w| w.sessions)
+        .unwrap_or_default();
+    let outputs = adapter_outputs(device);
+    let live = snip_win::cursor_state().filter(|c| c.drawn());
+    // The worker shares the immediate context, which only a protected device allows.
+    let defer = defer && multithread_protected(device);
+    // Graphics Capture run here, when the worker does not take it.
+    let mut cache = WgcCache::default();
+    let mut monitors = Vec::with_capacity(layout.monitors().len());
+    for m in layout.monitors() {
+        let started = Instant::now();
+        let mut timing = FreezeTiming::default();
+        if m.bounds.is_empty() {
+            return Err(CaptureError::NoDisplay);
+        }
+        let screen = screen_of(m.bounds)?;
+        let output = outputs
+            .iter()
+            .find(|(handle, _)| *handle == screen.handle)
+            .map(|(_, o)| o);
+        let drawn_here =
+            live.is_some_and(|c| m.bounds.contains(snip_geometry::Point { x: c.x, y: c.y }));
+        let mut first_error = None;
+        let mut kept = None;
+        let mut duplication_pointer = None;
+        // The first picture that holds the pointer: kept only when no later method delivers
+        // one without it, as a capture with the pointer beats no capture.
+        let mut with_pointer = None;
+        let mut clean = Clean::NotNeeded;
+        let order = methods_for(methods, output.is_some());
+        for (index, &method) in order.iter().enumerate() {
+            let step = Instant::now();
+            let shot = match (method, output) {
+                (Method::Duplication, Some(o)) => {
+                    let made_ahead = warm.take(screen.handle.0 as isize, m.bounds);
+                    duplicate_warm(&gpu, made_ahead, o, &screen, m.bounds, &mut timing)
+                }
+                (Method::Duplication, None) => Err(CaptureError::Unsupported),
+                (Method::GraphicsCapture, _) => {
+                    let shot = graphics_capture(&gpu, &screen, m.bounds, m.hdr, &mut cache);
+                    add(&mut timing.graphics_capture, step.elapsed());
+                    shot
+                }
+                (Method::ScreenCopy, _) => {
+                    let shot = screen_copy(&gpu, m.bounds);
+                    add(&mut timing.screen_copy, step.elapsed());
+                    shot
+                }
+            };
+            match shot {
+                Ok(mut shot) => {
+                    if let Some(p) = &mut shot.pointer {
+                        p.drawn_here = drawn_here;
+                        duplication_pointer = Some(*p);
+                    }
+                    if holds_pointer(shot.pointer.as_ref(), shot.cursor_drawn, drawn_here) {
+                        // Snipping Tool never shows the pointer: the next method, which
+                        // leaves it out, takes this monitor; on the worker, when it can,
+                        // while this picture is shown.
+                        let rest = &order[index + 1..];
+                        if defers(method, rest, defer) {
+                            let slot = CleanSlot::new();
+                            let job = Job {
+                                device: device.clone(),
+                                context: context.clone(),
+                                monitor: screen.handle.0 as isize,
+                                monitor_name: screen.device,
+                                bounds: m.bounds,
+                                hdr: m.hdr,
+                                drawn_here,
+                                methods: rest.to_vec(),
+                                slot: Arc::downgrade(&slot),
+                            };
+                            if clean::queue(job) {
+                                clean = Clean::Pending {
+                                    slot,
+                                    since: Instant::now(),
+                                };
+                                with_pointer = Some((method, shot));
+                                break;
+                            }
+                        }
+                        with_pointer.get_or_insert((method, shot));
+                        continue;
+                    }
+                    kept = Some((method, shot));
+                    break;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let pointer_avoided = kept.is_some() && with_pointer.is_some();
+        let pointer_in_picture = kept.is_none() && with_pointer.is_some();
+        let Some((method, shot)) = kept.or(with_pointer) else {
+            return Err(first_error.unwrap_or(CaptureError::Unsupported));
+        };
+        timing.total = started.elapsed();
+        monitors.push(FrozenMonitor {
+            id: m.id,
+            bounds: m.bounds,
+            texture: shot.texture,
+            method,
+            hdr: shot.hdr || m.hdr,
+            duplication_pointer,
+            pointer_in_picture,
+            pointer_avoided,
+            clean,
+            timing,
+        });
+    }
+    // Sessions made ahead for monitors that did not use one end here.
+    drop(warm);
+    Ok(Frozen {
+        layout: layout.clone(),
+        device: device.clone(),
+        context,
+        monitors,
+    })
+}
+
+/// The methods to try for one monitor: `allowed` in order without repeats, leaving out
+/// Desktop Duplication when another adapter drives the monitor.
+fn methods_for(allowed: &[Method], on_device_adapter: bool) -> Vec<Method> {
+    let mut out = Vec::with_capacity(allowed.len());
+    for &m in allowed {
+        let skip = m == Method::Duplication && !on_device_adapter;
+        if !skip && !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// One monitor's frozen picture.
+pub(crate) struct Shot {
+    texture: ID3D11Texture2D,
+    hdr: bool,
+    /// What Desktop Duplication said about the pointer; `None` from the other methods.
+    pointer: Option<DuplicationPointer>,
+    /// Graphics Capture drew the pointer in: Windows refused to leave it out
+    /// (`IsCursorCaptureEnabled`, before Windows 10 2004).
+    cursor_drawn: bool,
+}
+
+/// Whether a monitor's picture may hold the pointer: Desktop Duplication's as its frames tell
+/// ([`DuplicationPointer::in_picture`]); another method's when it drew the pointer in
+/// (`cursor_drawn`) and the pointer was on this monitor (`drawn_here`). The screen copy
+/// never draws it.
+fn holds_pointer(
+    duplication: Option<&DuplicationPointer>,
+    cursor_drawn: bool,
+    drawn_here: bool,
+) -> bool {
+    match duplication {
+        Some(p) => p.in_picture(),
+        None => cursor_drawn && drawn_here,
+    }
+}
+
+/// What Desktop Duplication said about the pointer in the frames of the session that froze a
+/// monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuplicationPointer {
+    /// A frame of the session carried pointer information (`LastMouseUpdateTime` not zero).
+    /// The values below are from the last such frame, which may be a pointer-only frame
+    /// before the one kept: a frame with `LastMouseUpdateTime` zero means "no change since
+    /// the last frame", not "no pointer".
+    pub updated: bool,
+    /// The graphics card shows the pointer apart from the desktop image
+    /// (`PointerPosition.Visible`).
+    pub separate: bool,
+    /// `PointerPosition.Position.x`: the pointer's left, relative to the monitor.
+    pub x: i32,
+    /// `PointerPosition.Position.y`: the pointer's top, relative to the monitor.
+    pub y: i32,
+    /// Windows drew a pointer on this monitor when it was frozen (`GetCursorInfo`).
+    pub drawn_here: bool,
+}
+
+impl DuplicationPointer {
+    /// Whether the desktop image may hold the pointer. Desktop Duplication: "If the mouse
+    /// pointer is drawn onto the desktop image, the pointer position data [...] indicates that
+    /// a separate pointer isn't visible", as when Windows draws the pointer in software.
+    /// A pointer drawn on this monitor counts as in the picture unless the session said it is
+    /// shown apart; with no pointer information at all, it cannot be ruled out.
+    pub fn in_picture(&self) -> bool {
+        self.drawn_here && !(self.updated && self.separate)
+    }
+
+    /// Takes the pointer information of one acquired frame, if it has any.
+    fn take_frame(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
+        if info.LastMouseUpdateTime == 0 {
+            return;
+        }
+        self.updated = true;
+        self.separate = info.PointerPosition.Visible.as_bool();
+        self.x = info.PointerPosition.Position.x;
+        self.y = info.PointerPosition.Position.y;
+    }
+}
+
+/// How one monitor was frozen, for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreezeNote {
+    /// The monitor.
+    pub monitor: MonitorId,
+    /// The method whose picture was kept.
+    pub method: Method,
+    /// What Desktop Duplication said about the pointer, when it delivered a frame (also when
+    /// its picture was then left for another method's).
+    pub duplication_pointer: Option<DuplicationPointer>,
+    pointer_in_picture: bool,
+    pointer_avoided: bool,
+    clean: CleanPicture,
+    timing: FreezeTiming,
+}
+
+impl FreezeNote {
+    /// Where this monitor's freeze spent its time.
+    pub fn timing(&self) -> FreezeTiming {
+        self.timing
+    }
+
+    /// Whether the first picture, which may hold the pointer, waits for a pointer-free one
+    /// from the worker, and what came of it ([`freeze_quick`]).
+    pub fn clean(&self) -> CleanPicture {
+        self.clean
+    }
+
+    /// The kept picture may hold the pointer: every method that delivered a picture drew it
+    /// in ([`holds_pointer`]), and a capture with the pointer beats none.
+    pub fn pointer_in_picture(&self) -> bool {
+        self.pointer_in_picture
+    }
+
+    /// A picture held the pointer and a later method's, without it, was kept instead.
+    pub fn pointer_avoided(&self) -> bool {
+        self.pointer_avoided
+    }
+}
+
+/// A monitor as Windows knows it now.
+pub(crate) struct Screen {
+    pub(crate) handle: HMONITOR,
+    /// GDI device name such as `\\.\DISPLAY1`, NUL-terminated.
+    pub(crate) device: [u16; 32],
+}
+
+/// The monitor whose bounds are exactly `bounds`, or `NoDisplay` if the layout changed.
+pub(crate) fn screen_of(bounds: Rect) -> Result<Screen, CaptureError> {
+    let corner = POINT {
+        x: bounds.left,
+        y: bounds.top,
+    };
+    // SAFETY: a plain query.
+    let handle = unsafe { MonitorFromPoint(corner, MONITOR_DEFAULTTONULL) };
+    if handle.is_invalid() {
+        return Err(CaptureError::NoDisplay);
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` is a MONITORINFOEXW with cbSize set, which GetMonitorInfoW accepts
+    // through a MONITORINFO pointer.
+    if !unsafe { GetMonitorInfoW(handle, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+        return Err(CaptureError::NoDisplay);
+    }
+    let r = info.monitorInfo.rcMonitor;
+    if (r.left, r.top, r.right, r.bottom) != (bounds.left, bounds.top, bounds.right, bounds.bottom)
+    {
+        return Err(CaptureError::NoDisplay);
+    }
+    Ok(Screen {
+        handle,
+        device: info.szDevice,
+    })
+}
+
+/// The outputs (monitors) of the adapter `device` was created on.
+pub(crate) fn adapter_outputs(device: &ID3D11Device) -> Vec<(HMONITOR, IDXGIOutput)> {
+    let Ok(dxgi) = device.cast::<IDXGIDevice>() else {
+        return Vec::new();
+    };
+    // SAFETY: a plain getter on a valid device.
+    let Ok(adapter) = (unsafe { dxgi.GetAdapter() }) else {
+        return Vec::new();
+    };
+    (0..)
+        // SAFETY: enumeration ends at the first index Windows refuses.
+        .map_while(|i| unsafe { adapter.EnumOutputs(i) }.ok())
+        .filter_map(|output| {
+            // SAFETY: a plain getter on a valid output.
+            let desc = unsafe { output.GetDesc() }.ok()?;
+            Some((desc.Monitor, output))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Desktop Duplication
+
+/// Freezes one monitor with `made_ahead`, a session made before the capture, if there is
+/// one; if it fails, it ends and [`duplicate`] makes a new one, as without it.
+fn duplicate_warm(
+    gpu: &Gpu<'_>,
+    made_ahead: Option<IDXGIOutputDuplication>,
+    output: &IDXGIOutput,
+    screen: &Screen,
+    bounds: Rect,
+    timing: &mut FreezeTiming,
+) -> Result<Shot, CaptureError> {
+    if let Some(session) = made_ahead {
+        match first_frame(gpu, &session, screen, bounds, timing) {
+            Ok(shot) => {
+                timing.warm = true;
+                return Ok(shot);
+            }
+            // Access lost (a mode change, the lock screen) or anything else: a process may
+            // have one session per monitor, so this one ends before the next is made.
+            Err(_) => {
+                timing.warm_failed = true;
+                drop(session);
+            }
+        }
+    }
+    duplicate(gpu, output, screen, bounds, timing)
+}
+
+/// Freezes one monitor with a Desktop Duplication session made for this call. Access lost
+/// (a mode change, for example) gets one more try with a new session.
+fn duplicate(
+    gpu: &Gpu<'_>,
+    output: &IDXGIOutput,
+    screen: &Screen,
+    bounds: Rect,
+    timing: &mut FreezeTiming,
+) -> Result<Shot, CaptureError> {
+    let output: IDXGIOutput5 = output
+        .cast()
+        .map_err(|e| capture_error("IDXGIOutput5", &e))?;
+    match duplicate_once(gpu, &output, screen, bounds, timing) {
+        Err(CaptureError::AccessLost) => duplicate_once(gpu, &output, screen, bounds, timing),
+        other => other,
+    }
+}
+
+fn duplicate_once(
+    gpu: &Gpu<'_>,
+    output: &IDXGIOutput5,
+    screen: &Screen,
+    bounds: Rect,
+    timing: &mut FreezeTiming,
+) -> Result<Shot, CaptureError> {
+    let started = Instant::now();
+    // SAFETY: the device is valid and on the output's adapter; the format list outlives the
+    // call. The session is released when `session` drops at the end of this function.
+    let session = unsafe { output.DuplicateOutput1(gpu.device, 0, &DUPLICATION_FORMATS) }
+        .map_err(|e| capture_error("DuplicateOutput1", &e));
+    add(&mut timing.session, started.elapsed());
+    first_frame(gpu, &session?, screen, bounds, timing)
+}
+
+/// The first frame of `session` with a desktop image, copied into a texture of our own.
+fn first_frame(
+    gpu: &Gpu<'_>,
+    session: &IDXGIOutputDuplication,
+    screen: &Screen,
+    bounds: Rect,
+    timing: &mut FreezeTiming,
+) -> Result<Shot, CaptureError> {
+    let started = Instant::now();
+    // SAFETY: a plain getter on a valid session.
+    let rotation = unsafe { session.GetDesc() }.Rotation;
+    if rotation != DXGI_MODE_ROTATION_IDENTITY && rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
+        // The frame would arrive unrotated; the next method delivers it upright.
+        return Err(CaptureError::Unsupported);
+    }
+    let deadline = started + FRAME_WAIT;
+    let waited = |timing: &mut FreezeTiming| add(&mut timing.first_frame, started.elapsed());
+    // The pointer as the session's frames report it, pointer-only frames included.
+    let mut pointer = DuplicationPointer {
+        updated: false,
+        separate: false,
+        x: 0,
+        y: 0,
+        drawn_here: false,
+    };
+    loop {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        // SAFETY: both out pointers are valid for the call.
+        match unsafe { session.AcquireNextFrame(100, &mut info, &mut resource) } {
+            Ok(()) => {
+                let held = HeldFrame(session);
+                pointer.take_frame(&info);
+                if !has_desktop_image(&info) {
+                    // Only the pointer changed. On a session this new the frame holds no
+                    // desktop image yet (all zero: a black capture), so wait for one; past
+                    // the deadline, the next method takes over.
+                    drop(held);
+                    if Instant::now() >= deadline {
+                        waited(timing);
+                        return Err(CaptureError::Unsupported);
+                    }
+                    continue;
+                }
+                waited(timing);
+                let _held = held;
+                let texture: ID3D11Texture2D = resource
+                    .ok_or(CaptureError::Unsupported)?
+                    .cast()
+                    .map_err(|e| capture_error("desktop frame texture", &e))?;
+                // `keep` has queued and sent its copy of the frame before `_held` releases it.
+                let copying = Instant::now();
+                let shot = keep(gpu, &texture, screen, bounds, keep_waits());
+                add(&mut timing.copy, copying.elapsed());
+                let mut shot = shot?;
+                shot.pointer = Some(pointer);
+                return Ok(shot);
+            }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT && Instant::now() < deadline => {}
+            Err(e) => {
+                waited(timing);
+                return Err(capture_error("AcquireNextFrame", &e));
+            }
+        }
+    }
+}
+
+/// Whether an acquired frame carries a desktop image. When only the pointer was updated,
+/// `LastPresentTime` is zero (DXGI_OUTDUPL_FRAME_INFO).
+fn has_desktop_image(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+    info.LastPresentTime != 0
+}
+
+/// A frame acquired from a duplication session; released on drop.
+struct HeldFrame<'a>(&'a IDXGIOutputDuplication);
+
+impl Drop for HeldFrame<'_> {
+    fn drop(&mut self) {
+        // SAFETY: a frame was acquired on this session and not released yet.
+        let _ = unsafe { self.0.ReleaseFrame() };
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows Graphics Capture
+
+/// What Graphics Capture keeps between captures on one thread: each monitor's capture item
+/// (an item "can be associated with multiple capture sessions", Microsoft's screen capture
+/// guide) and the device's WinRT wrapper. An item is dropped when a capture with it fails,
+/// and all of them when the display layout changes ([`crate::forget_monitors`]).
+#[derive(Default)]
+pub(crate) struct WgcCache {
+    items: Vec<(isize, Rect, GraphicsCaptureItem)>,
+    device: Option<(ID3D11Device, IDirect3DDevice)>,
+}
+
+impl WgcCache {
+    fn item(&mut self, screen: &Screen, bounds: Rect) -> Result<GraphicsCaptureItem, CaptureError> {
+        let key = screen.handle.0 as isize;
+        if let Some((_, _, item)) = self
+            .items
+            .iter()
+            .find(|(k, b, _)| *k == key && *b == bounds)
+        {
+            return Ok(item.clone());
+        }
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| capture_error("IGraphicsCaptureItemInterop", &e))?;
+        // SAFETY: `screen.handle` is a monitor handle Windows gave moments ago.
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(screen.handle) }
+            .map_err(|e| capture_error("CreateForMonitor", &e))?;
+        self.items.push((key, bounds, item.clone()));
+        Ok(item)
+    }
+
+    fn forget_item(&mut self, screen: &Screen) {
+        let key = screen.handle.0 as isize;
+        self.items.retain(|(k, _, _)| *k != key);
+    }
+
+    fn device(&mut self, d3d: &ID3D11Device) -> Result<IDirect3DDevice, CaptureError> {
+        if let Some((kept, wrapper)) = &self.device
+            && kept == d3d
+        {
+            return Ok(wrapper.clone());
+        }
+        let dxgi: IDXGIDevice = d3d.cast().map_err(|e| capture_error("IDXGIDevice", &e))?;
+        // SAFETY: `dxgi` is a valid DXGI device.
+        let wrapper: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .and_then(|d| d.cast())
+            .map_err(|e| capture_error("CreateDirect3D11DeviceFromDXGIDevice", &e))?;
+        // Holding the device keeps its address from being reused by another one.
+        self.device = Some((d3d.clone(), wrapper.clone()));
+        Ok(wrapper)
+    }
+}
+
+/// Freezes one monitor with a Graphics Capture session made for this call, without the
+/// pointer and, where Windows allows it, without the yellow border.
+fn graphics_capture(
+    gpu: &Gpu<'_>,
+    screen: &Screen,
+    bounds: Rect,
+    hdr: bool,
+    cache: &mut WgcCache,
+) -> Result<Shot, CaptureError> {
+    let shot = graphics_capture_with(gpu, screen, bounds, hdr, cache);
+    if shot.is_err() {
+        // The item may be what failed (its monitor gone): the next capture makes a new one.
+        cache.forget_item(screen);
+    }
+    shot
+}
+
+fn graphics_capture_with(
+    gpu: &Gpu<'_>,
+    screen: &Screen,
+    bounds: Rect,
+    hdr: bool,
+    cache: &mut WgcCache,
+) -> Result<Shot, CaptureError> {
+    let err = |context: &'static str| move |e: windows::core::Error| capture_error(context, &e);
+    if !GraphicsCaptureSession::IsSupported().map_err(err("GraphicsCaptureSession"))? {
+        return Err(CaptureError::Unsupported);
+    }
+    let item = cache.item(screen, bounds)?;
+    let size = item.Size().map_err(err("GraphicsCaptureItem::Size"))?;
+    if i64::from(size.Width) != i64::from(bounds.width())
+        || i64::from(size.Height) != i64::from(bounds.height())
+    {
+        return Err(CaptureError::Unsupported);
+    }
+    let device = cache.device(gpu.device)?;
+    let format = if hdr {
+        DirectXPixelFormat::R16G16B16A16Float
+    } else {
+        DirectXPixelFormat::B8G8R8A8UIntNormalized
+    };
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, format, 1, size)
+        .map_err(err("Direct3D11CaptureFramePool"))?;
+    // A free-threaded pool raises FrameArrived on its own worker thread; the wait below
+    // wakes on it instead of polling. Without it, the wait polls.
+    let (arrived, frames) = mpsc::channel::<()>();
+    let handler =
+        TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+            let _ = arrived.send(());
+            Ok(())
+        });
+    let token = pool.FrameArrived(&handler).ok();
+    let session = pool
+        .CreateCaptureSession(&item)
+        .map_err(err("CreateCaptureSession"));
+    let shot = match &session {
+        Ok(s) => first_capture_frame(gpu, &pool, s, screen, bounds, token.map(|_| &frames)),
+        Err(e) => Err(*e),
+    };
+    if let Ok(s) = &session {
+        let _ = s.Close();
+    }
+    if let Some(t) = token {
+        let _ = pool.RemoveFrameArrived(t);
+    }
+    let _ = pool.Close();
+    shot
+}
+
+fn first_capture_frame(
+    gpu: &Gpu<'_>,
+    pool: &Direct3D11CaptureFramePool,
+    session: &GraphicsCaptureSession,
+    screen: &Screen,
+    bounds: Rect,
+    arrived: Option<&mpsc::Receiver<()>>,
+) -> Result<Shot, CaptureError> {
+    // Both are refused on some Windows versions; the capture works without them, but then
+    // holds the pointer, which the caller weighs (`holds_pointer`).
+    let _ = session.SetIsBorderRequired(false);
+    let cursor_drawn = session.SetIsCursorCaptureEnabled(false).is_err();
+    session
+        .StartCapture()
+        .map_err(|e| capture_error("StartCapture", &e))?;
+    let deadline = Instant::now() + FRAME_WAIT;
+    loop {
+        if let Ok(frame) = pool.TryGetNextFrame() {
+            let texture = frame
+                .Surface()
+                .and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>())
+                // SAFETY: the frame's surface wraps a Direct3D 11 texture; it stays valid
+                // until the frame is closed below.
+                .and_then(|a| unsafe { a.GetInterface::<ID3D11Texture2D>() })
+                .map_err(|e| capture_error("capture frame texture", &e));
+            // Waited for, as before: the frame pool's surface is used again once the frame is
+            // closed, and Graphics Capture mostly runs on the worker, off the way to showing
+            // the overlay.
+            let shot = texture.and_then(|t| keep(gpu, &t, screen, bounds, true));
+            let _ = frame.Close();
+            return shot.map(|shot| Shot {
+                cursor_drawn,
+                ..shot
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(CaptureError::Unsupported);
+        }
+        let woken = arrived.map(|frames| frames.recv_timeout(deadline - now));
+        if !matches!(woken, Some(Ok(()) | Err(mpsc::RecvTimeoutError::Timeout))) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// On the worker: the first of `methods` to deliver a picture of the monitor without the
+/// pointer (`drawn_here`: Windows drew a pointer on it when it was frozen).
+pub(crate) fn clean_shot(
+    gpu: &Gpu<'_>,
+    screen: &Screen,
+    bounds: Rect,
+    hdr: bool,
+    drawn_here: bool,
+    methods: &[Method],
+    cache: &mut WgcCache,
+) -> Result<(Method, Shot), CaptureError> {
+    let mut first_error = None;
+    for &method in methods {
+        let shot = match method {
+            Method::GraphicsCapture => graphics_capture(gpu, screen, bounds, hdr, cache),
+            Method::ScreenCopy => screen_copy(gpu, bounds),
+            Method::Duplication => Err(CaptureError::Unsupported),
+        };
+        match shot {
+            Ok(shot) if !holds_pointer(None, shot.cursor_drawn, drawn_here) => {
+                return Ok((method, shot));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_error.unwrap_or(CaptureError::Unsupported))
+}
+
+/// Whether `device`'s immediate context may be used from more than one thread.
+fn multithread_protected(device: &ID3D11Device) -> bool {
+    device
+        .cast::<ID3D11Multithread>()
+        // SAFETY: a plain getter on a live device.
+        .is_ok_and(|mt| unsafe { mt.GetMultithreadProtected() }.as_bool())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Screen copy
+
+/// Freezes one monitor with GDI. Windows hands over normal colours, also in HDR.
+fn screen_copy(gpu: &Gpu<'_>, bounds: Rect) -> Result<Shot, CaptureError> {
+    // SAFETY: no window means the whole screen.
+    let screen = unsafe { GetDC(None) };
+    if screen.is_invalid() {
+        return Err(CaptureError::Win(WinError::new(
+            "GetDC",
+            windows::core::Error::from_thread().code().0,
+        )));
+    }
+    let shot = blit(gpu, screen, bounds);
+    // SAFETY: `screen` came from GetDC(None) and is not used afterwards.
+    unsafe { ReleaseDC(None, screen) };
+    shot
+}
+
+fn blit(gpu: &Gpu<'_>, screen: HDC, bounds: Rect) -> Result<Shot, CaptureError> {
+    let (w, h) = (bounds.width(), bounds.height());
+    let (Ok(wi), Ok(hi)) = (i32::try_from(w), i32::try_from(h)) else {
+        return Err(CaptureError::Unsupported);
+    };
+    let failed = |context: &'static str| {
+        CaptureError::Win(WinError::new(
+            context,
+            windows::core::Error::from_thread().code().0,
+        ))
+    };
+    // SAFETY: `screen` is a valid device context.
+    let memory = unsafe { CreateCompatibleDC(Some(screen)) };
+    if memory.is_invalid() {
+        return Err(failed("CreateCompatibleDC"));
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: wi,
+            // Negative: rows run top to bottom.
+            biHeight: -hi,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: `info` describes a 32-bit top-down DIB; `bits` receives its pixel pointer.
+    let shot = match unsafe {
+        CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+    } {
+        Err(e) => Err(capture_error("CreateDIBSection", &e)),
+        Ok(bitmap) => {
+            // SAFETY: both handles are valid; the old object is put back below.
+            let old = unsafe { SelectObject(memory, bitmap.into()) };
+            // SAFETY: both device contexts are valid; the copy stays inside the DIB.
+            // CAPTUREBLT includes layered windows; SRCCOPY alone leaves the pointer out.
+            let copied = unsafe {
+                BitBlt(
+                    memory,
+                    0,
+                    0,
+                    wi,
+                    hi,
+                    Some(screen),
+                    bounds.left,
+                    bounds.top,
+                    SRCCOPY | CAPTUREBLT,
+                )
+            };
+            // SAFETY: plain call; makes sure GDI has written the pixels.
+            let _ = unsafe { GdiFlush() };
+            let shot = copied
+                .map_err(|e| capture_error("BitBlt", &e))
+                .and_then(|()| {
+                    let len = (w as usize) * (h as usize) * 4;
+                    if bits.is_null() {
+                        return Err(CaptureError::Unsupported);
+                    }
+                    // SAFETY: CreateDIBSection allocated w * h 32-bit pixels at `bits`; the
+                    // bitmap is alive until DeleteObject below.
+                    let pixels = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), len) };
+                    let texture =
+                        gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, Some(pixels))?;
+                    Ok(Shot {
+                        texture,
+                        hdr: false,
+                        pointer: None,
+                        cursor_drawn: false,
+                    })
+                });
+            // SAFETY: restores the original object, then frees the DIB, which is no longer
+            // selected and not used afterwards.
+            unsafe {
+                SelectObject(memory, old);
+                let _ = DeleteObject(bitmap.into());
+            }
+            shot
+        }
+    };
+    // SAFETY: `memory` came from CreateCompatibleDC and is not used afterwards.
+    let _ = unsafe { DeleteDC(memory) };
+    shot
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keeping a frame
+
+/// Copies a captured frame (a texture on our device) into a texture of our own, converting
+/// HDR to normal colours.
+///
+/// With `wait`, the graphics card has finished reading the source when this returns.
+/// Without it, a normal-colour copy is only queued and sent to the graphics card (`Flush`),
+/// not waited for: the CPU goes on to show the overlay while the card copies. Our own later
+/// work on the texture comes after the copy on the same immediate context. For the source,
+/// a Desktop Duplication frame, this relies on DXGI ordering what Windows writes into the
+/// frame after `ReleaseFrame` behind the work sent before it, as for any surface shared
+/// across processes; the HDR conversion always waits, as the CPU reads the pixels.
+/// [`KEEP_WAIT_VAR`] brings the wait back.
+fn keep(
+    gpu: &Gpu<'_>,
+    src: &ID3D11Texture2D,
+    screen: &Screen,
+    bounds: Rect,
+    wait: bool,
+) -> Result<Shot, CaptureError> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` is a valid out pointer.
+    unsafe { src.GetDesc(&mut desc) };
+    let (w, h) = (bounds.width(), bounds.height());
+    if (desc.Width, desc.Height) != (w, h) {
+        return Err(CaptureError::Unsupported);
+    }
+    if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+        let texture = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)?;
+        // SAFETY: both textures are on our device, of the same size and format.
+        unsafe {
+            gpu.context
+                .CopySubresourceRegion(&texture, 0, 0, 0, 0, src, 0, None)
+        };
+        if wait {
+            gpu.wait()?;
+        } else {
+            // SAFETY: a plain call on the immediate context, on its own thread (or under
+            // the protected context's lock).
+            unsafe { gpu.context.Flush() };
+        }
+        Ok(Shot {
+            texture,
+            hdr: false,
+            pointer: None,
+            cursor_drawn: false,
+        })
+    } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        let area = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        let halves = gpu.read(src, &area, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        let table = HalfToSrgb8::new(sdr_white_nits(screen));
+        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        for (s, d) in halves
+            .chunks_exact(w as usize * 8)
+            .zip(bgra.chunks_exact_mut(w as usize * 4))
+        {
+            table.convert_row(s, d);
+        }
+        let texture = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, Some(&bgra))?;
+        Ok(Shot {
+            texture,
+            hdr: true,
+            pointer: None,
+            cursor_drawn: false,
+        })
+    } else {
+        Err(CaptureError::Unsupported)
+    }
+}
+
+/// The SDR white level in nits of the monitor with handle `monitor` (an `HMONITOR` as a
+/// number): the same value the freeze converts HDR pictures with. 80 when it cannot be read.
+pub fn sdr_white_level(monitor: isize) -> f32 {
+    let handle = HMONITOR(monitor as *mut _);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` is a MONITORINFOEXW with cbSize set, which GetMonitorInfoW accepts
+    // through a MONITORINFO pointer; a stale handle only makes the call fail.
+    if !unsafe { GetMonitorInfoW(handle, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+        return DEFAULT_SDR_WHITE_NITS;
+    }
+    sdr_white_nits(&Screen {
+        handle,
+        device: info.szDevice,
+    })
+}
+
+/// The monitor's SDR white level in nits ("SDR content brightness"), or 80 when it cannot be
+/// read.
+fn sdr_white_nits(screen: &Screen) -> f32 {
+    let Some(paths) = active_paths() else {
+        return DEFAULT_SDR_WHITE_NITS;
+    };
+    for p in &paths {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: p.sourceInfo.adapterId,
+                id: p.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the header describes `source`, whose size it states.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0
+            || !same_name(&source.viewGdiDeviceName, &screen.device)
+        {
+            continue;
+        }
+        let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                adapterId: p.targetInfo.adapterId,
+                id: p.targetInfo.id,
+            },
+            SDRWhiteLevel: 0,
+        };
+        // SAFETY: the header describes `white`, whose size it states.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0 && white.SDRWhiteLevel > 0
+        {
+            // Windows counts in thousandths of 80 nits.
+            return white.SDRWhiteLevel as f32 * 80.0 / 1000.0;
+        }
+        return DEFAULT_SDR_WHITE_NITS;
+    }
+    DEFAULT_SDR_WHITE_NITS
+}
+
+fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    for _ in 0..3 {
+        let (mut n_paths, mut n_modes) = (0u32, 0u32);
+        // SAFETY: both pointers are valid.
+        let sized = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes)
+        };
+        if sized != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+        // SAFETY: an all-zero DISPLAYCONFIG_MODE_INFO is a valid value of this plain C struct.
+        let mut modes =
+            vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>() }; n_modes as usize];
+        // SAFETY: the arrays hold the element counts passed with them.
+        let got = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut n_paths,
+                paths.as_mut_ptr(),
+                &mut n_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if got == ERROR_SUCCESS {
+            paths.truncate(n_paths as usize);
+            return Some(paths);
+        }
+        if got != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        // The layout changed between the two calls; ask again.
+    }
+    None
+}
+
+/// Two NUL-terminated device names, compared without case.
+fn same_name(a: &[u16], b: &[u16]) -> bool {
+    let text = |s: &[u16]| {
+        let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        String::from_utf16_lossy(&s[..end])
+    };
+    text(a).eq_ignore_ascii_case(&text(b))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Graphics card helpers
+
+/// What a texture is for.
+enum Use {
+    /// Kept and drawn: default usage, shader-resource binding.
+    Shown,
+    /// Read back by the CPU.
+    Staging,
+}
+
+pub(crate) struct Gpu<'a> {
+    pub(crate) device: &'a ID3D11Device,
+    pub(crate) context: &'a ID3D11DeviceContext,
+}
+
+impl Gpu<'_> {
+    /// A new texture of `w` x `h`, optionally filled from packed rows.
+    fn texture(
+        &self,
+        w: u32,
+        h: u32,
+        format: DXGI_FORMAT,
+        usage: Use,
+        init: Option<&[u8]>,
+    ) -> Result<ID3D11Texture2D, CaptureError> {
+        let pitch = w.saturating_mul(bytes_per_pixel(format));
+        if let Some(bytes) = init
+            && bytes.len() < pitch as usize * h as usize
+        {
+            return Err(CaptureError::Unsupported);
+        }
+        let (usage, bind, cpu) = match usage {
+            Use::Shown => (D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0),
+            Use::Staging => (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32),
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let data = init.map(|bytes| D3D11_SUBRESOURCE_DATA {
+            pSysMem: bytes.as_ptr().cast(),
+            SysMemPitch: pitch,
+            SysMemSlicePitch: 0,
+        });
+        let mut texture = None;
+        // SAFETY: `desc` is complete; `data`, when given, points to at least `pitch * h` bytes
+        // (checked above) that outlive the call.
+        unsafe {
+            self.device.CreateTexture2D(
+                &desc,
+                data.as_ref().map(|d| d as *const D3D11_SUBRESOURCE_DATA),
+                Some(&mut texture),
+            )
+        }
+        .map_err(|e| capture_error("CreateTexture2D", &e))?;
+        texture.ok_or(CaptureError::Unsupported)
+    }
+
+    /// Waits until the graphics card has finished the work submitted so far.
+    fn wait(&self) -> Result<(), CaptureError> {
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query = None;
+        // SAFETY: `desc` is complete; `query` receives the new query.
+        unsafe { self.device.CreateQuery(&desc, Some(&mut query)) }
+            .map_err(|e| capture_error("CreateQuery", &e))?;
+        let query = query.ok_or(CaptureError::Unsupported)?;
+        // SAFETY: the query is on the same device as the context.
+        unsafe {
+            self.context.End(&query);
+            self.context.Flush();
+        }
+        let deadline = Instant::now() + GPU_WAIT;
+        loop {
+            let mut done = windows::core::BOOL(0);
+            // SAFETY: an event query writes one BOOL, the size given.
+            unsafe {
+                self.context.GetData(
+                    &query,
+                    Some((&raw mut done).cast()),
+                    size_of::<windows::core::BOOL>() as u32,
+                    0,
+                )
+            }
+            .map_err(|e| capture_error("GetData", &e))?;
+            if done.as_bool() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(CaptureError::Win(WinError::new(
+                    "freeze: graphics card wait",
+                    DXGI_ERROR_WAIT_TIMEOUT.0,
+                )));
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// The pixels of `area` of `src` as packed rows, read through a staging texture. Waits
+    /// for the graphics card.
+    fn read(
+        &self,
+        src: &ID3D11Texture2D,
+        area: &D3D11_BOX,
+        format: DXGI_FORMAT,
+    ) -> Result<Vec<u8>, CaptureError> {
+        let Some(staged) = self.stage(src, area, format)? else {
+            return Ok(Vec::new());
+        };
+        // Waited for here, not in Map: on the worker, a Map that waits would hold the
+        // protected context's lock, and the UI thread's drawing with it, until the copy is done.
+        self.wait()?;
+        let packed = staged.map_rows(true, |data, pitch| {
+            let mut out = Vec::with_capacity(staged.row * staged.rows);
+            for y in 0..staged.rows {
+                if let Some(line) = data.get(y * pitch..y * pitch + staged.row) {
+                    out.extend_from_slice(line);
+                }
+            }
+            out
+        })?;
+        packed.ok_or(CaptureError::Unsupported)
+    }
+
+    /// Has the graphics card copy `area` of `src` into a new staging texture, for
+    /// [`Staged::map_rows`]. Only queues the copy (not even flushed); `None` for an empty area.
+    fn stage(
+        &self,
+        src: &ID3D11Texture2D,
+        area: &D3D11_BOX,
+        format: DXGI_FORMAT,
+    ) -> Result<Option<Staged>, CaptureError> {
+        let w = area.right.saturating_sub(area.left);
+        let h = area.bottom.saturating_sub(area.top);
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        let staging = self.texture(w, h, format, Use::Staging, None)?;
+        // SAFETY: both textures are on our device with the same format; `area` lies inside
+        // `src` (callers derive it from its size) and fits the staging texture.
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(area))
+        };
+        Ok(Some(Staged {
+            context: self.context.clone(),
+            texture: staging,
+            rows: h as usize,
+            row: w as usize * bytes_per_pixel(format) as usize,
+        }))
+    }
+}
+
+/// A staging texture the graphics card copies a picture into (`Gpu::stage`). Holds its
+/// own references: the source may be released meanwhile.
+pub(crate) struct Staged {
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    rows: usize,
+    /// Bytes of one row of pixels.
+    row: usize,
+}
+
+impl Staged {
+    /// Maps the texture and hands `f` its rows (`rows` rows of `row` bytes, `pitch` apart),
+    /// then unmaps it. With `wait` false, `Ok(None)` while the graphics card has not finished
+    /// the copy (`D3D11_MAP_FLAG_DO_NOT_WAIT`, `DXGI_ERROR_WAS_STILL_DRAWING`): ask again
+    /// later. With `wait`, blocks until the copy is done.
+    pub(crate) fn map_rows<R>(
+        &self,
+        wait: bool,
+        f: impl FnOnce(&[u8], usize) -> R,
+    ) -> Result<Option<R>, CaptureError> {
+        let flags = if wait {
+            0
+        } else {
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: a staging texture with CPU read access, not mapped (every map is undone
+        // before this returns). Without DO_NOT_WAIT, Map waits for the copy.
+        let result = unsafe {
+            self.context
+                .Map(&self.texture, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
+        };
+        match result {
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+            Err(e) => return Err(capture_error("Map", &e)),
+            Ok(()) => {}
+        }
+        let pitch = mapped.RowPitch as usize;
+        let out = if mapped.pData.is_null() || pitch < self.row || self.rows == 0 {
+            Err(CaptureError::Unsupported)
+        } else {
+            // SAFETY: while mapped, `pData` holds `rows` rows `RowPitch` apart, each at
+            // least `row` bytes long.
+            let data = unsafe {
+                std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>(),
+                    pitch * (self.rows - 1) + self.row,
+                )
+            };
+            Ok(Some(f(data, pitch)))
+        };
+        // SAFETY: the texture was mapped above; `data` does not outlive `f`.
+        unsafe { self.context.Unmap(&self.texture, 0) };
+        out
+    }
+}
+
+fn bytes_per_pixel(format: DXGI_FORMAT) -> u32 {
+    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        8
+    } else {
+        4
+    }
+}
+
+/// Sorts a Windows error into the capture errors.
+fn capture_error(context: &'static str, e: &windows::core::Error) -> CaptureError {
+    let code = e.code();
+    if [
+        DXGI_ERROR_ACCESS_LOST,
+        DXGI_ERROR_ACCESS_DENIED,
+        DXGI_ERROR_SESSION_DISCONNECTED,
+        E_ACCESSDENIED,
+    ]
+    .contains(&code)
+    {
+        CaptureError::AccessLost
+    } else if [
+        DXGI_ERROR_UNSUPPORTED,
+        DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        E_NOINTERFACE,
+    ]
+    .contains(&code)
+    {
+        CaptureError::Unsupported
+    } else {
+        CaptureError::Win(WinError::new(context, code.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
+
+    #[test]
+    fn pointer_only_frames_have_no_desktop_image() {
+        let pointer_only = DXGI_OUTDUPL_FRAME_INFO {
+            LastMouseUpdateTime: 42,
+            ..Default::default()
+        };
+        assert!(!has_desktop_image(&pointer_only));
+        let image = DXGI_OUTDUPL_FRAME_INFO {
+            LastPresentTime: 42,
+            AccumulatedFrames: 1,
+            ..Default::default()
+        };
+        assert!(has_desktop_image(&image));
+    }
+
+    #[test]
+    fn the_pointer_is_in_the_picture_only_when_drawn_here_and_not_apart() {
+        let p = |updated, separate, drawn_here| DuplicationPointer {
+            updated,
+            separate,
+            x: 10,
+            y: 20,
+            drawn_here,
+        };
+        assert!(p(true, false, true).in_picture());
+        // The graphics card shows it apart: the image has no pointer.
+        assert!(!p(true, true, true).in_picture());
+        // No pointer here (hidden, or on another monitor): nothing drawn into this image.
+        assert!(!p(true, false, false).in_picture());
+        assert!(!p(false, false, false).in_picture());
+        // No pointer information in the session: it cannot be ruled out.
+        assert!(p(false, false, true).in_picture());
+    }
+
+    fn frame(mouse_time: i64, visible: bool, x: i32) -> DXGI_OUTDUPL_FRAME_INFO {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO {
+            LastMouseUpdateTime: mouse_time,
+            ..Default::default()
+        };
+        info.PointerPosition.Visible = visible.into();
+        info.PointerPosition.Position.x = x;
+        info
+    }
+
+    #[test]
+    fn the_pointer_state_carries_over_frames_without_pointer_information() {
+        let mut p = DuplicationPointer {
+            updated: false,
+            separate: false,
+            x: 0,
+            y: 0,
+            drawn_here: true,
+        };
+        // A pointer-only frame says the card shows it apart; the desktop frame after it has
+        // no pointer information (no change), which must not undo that.
+        p.take_frame(&frame(7, true, 40));
+        p.take_frame(&frame(0, false, 0));
+        assert!(p.updated && p.separate && p.x == 40);
+        assert!(!p.in_picture());
+        // A later frame says the pointer is no longer apart (Windows draws it in software).
+        p.take_frame(&frame(9, false, 41));
+        assert!(p.in_picture());
+    }
+
+    #[test]
+    fn a_picture_holds_the_pointer_as_its_method_tells() {
+        let dda = |separate| DuplicationPointer {
+            updated: true,
+            separate,
+            x: 0,
+            y: 0,
+            drawn_here: true,
+        };
+        // Desktop Duplication: its frames decide (a software pointer is in the image).
+        assert!(holds_pointer(Some(&dda(false)), false, true));
+        assert!(!holds_pointer(Some(&dda(true)), false, true));
+        // Graphics Capture that could not leave the pointer out, with the pointer here.
+        assert!(holds_pointer(None, true, true));
+        assert!(!holds_pointer(None, true, false));
+        // Graphics Capture with the pointer left out, and the screen copy: never.
+        assert!(!holds_pointer(None, false, true));
+    }
+
+    #[test]
+    fn only_a_duplication_picture_is_shown_first_while_graphics_capture_follows() {
+        // The overlay opens with Desktop Duplication's picture; the worker runs the rest.
+        assert!(defers(D, &[G, S], true));
+        assert!(defers(D, &[G], true));
+        // Nothing to fetch a pointer-free picture with but the screen copy: as before.
+        assert!(!defers(D, &[S], true));
+        assert!(!defers(D, &[], true));
+        // Graphics Capture's own picture with the pointer leaves only the screen copy.
+        assert!(!defers(G, &[S], true));
+        // Not allowed (an unprotected device, or a blocking freeze that wants no worker).
+        assert!(!defers(D, &[G, S], false));
+    }
+
+    #[test]
+    fn methods_keep_the_given_order_without_repeats() {
+        assert_eq!(methods_for(&Method::ALL, true), vec![D, G, S]);
+        assert_eq!(methods_for(&[S, G, S, G], true), vec![S, G]);
+    }
+
+    #[test]
+    fn duplication_is_skipped_on_another_adapter() {
+        assert_eq!(methods_for(&Method::ALL, false), vec![G, S]);
+        assert!(methods_for(&[D], false).is_empty());
+    }
+}

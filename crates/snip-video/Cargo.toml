@@ -1,0 +1,58 @@
+[package]
+name = "snip-video"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "facet-video"
+path = "src/main.rs"
+
+[dependencies]
+snip-geometry = { path = "../snip-geometry" }
+snip-ipc = { path = "../snip-ipc" }
+snip-media = { path = "../snip-media" }
+snip-output = { path = "../snip-output" }
+snip-render = { path = "../snip-render" }
+snip-settings = { path = "../snip-settings" }
+snip-win = { path = "../snip-win" }
+tracing.workspace = true
+# The helper's own log file beside Core's (`<data>\logs\video-helper.<date>.log`), as Core's.
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+# `Renderer::simulate_device_lost` for the clip window's recovery test.
+snip-render = { path = "../snip-render", features = ["test-support"] }
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[lints]
+workspace = true

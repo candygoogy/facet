@@ -1,0 +1,297 @@
+//! Core's end of the named pipe: requests from snip-ui and from later
+//! `facet.exe` launches, run on Core's UI thread, where the [`App`] lives.
+//!
+//! A request is untrusted input. Each maps onto the App call a command line or a key makes
+//! already; no request names a program, a file or a folder, so none can start, delete or
+//! write one.
+
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use snip_ipc::{Always, IpcError, Reply, Request, Server, session_pipe_name};
+use snip_win::WinError;
+use snip_win::screenclip::AlwaysStatus;
+use tracing::{error, info};
+use windows::Win32::Foundation::E_FAIL;
+
+use crate::app::{App, AppHandle, DATA_DIR_VAR};
+use crate::command::{Command, Switch, mode_from_name, name_from_mode};
+
+/// How often [`keep_ipc`] tries again to listen.
+const LISTEN_RETRY: Duration = Duration::from_secs(3);
+
+/// The pipe of this session's Core ([`session_pipe_name`]), for the data folder that
+/// `SNIP_DATA_DIR` names, if any: a test copy's pipe is its own, and a test's `snip quit`
+/// never reaches the user's Core.
+pub fn core_pipe_name() -> Result<String, WinError> {
+    let dir = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty());
+    session_pipe_name(dir.as_deref().map(Path::new))
+        .map_err(|e| win_error("pipe: find this session's user", e))
+}
+
+fn win_error(context: &'static str, e: IpcError) -> WinError {
+    match e {
+        IpcError::Windows(code) => WinError::new(context, code),
+        _ => WinError::new(context, E_FAIL.0),
+    }
+}
+
+/// Listens on [`core_pipe_name`] and answers each request on `app`'s thread.
+pub fn start_ipc(app: Arc<AppHandle>) -> Result<Server, WinError> {
+    let name = core_pipe_name()?;
+    let server = Server::listen(&name, move |request| {
+        // A panic here is caught, not a crash: the connection closes without a reply.
+        snip_win::catch_panic(AssertUnwindSafe(|| answer(&app, request))).unwrap_or_else(|_| {
+            error!("pipe: answering a request failed");
+            Reply::Refused {
+                reason: "Facet could not do that".to_owned(),
+            }
+        })
+    })
+    .map_err(|e| win_error("pipe: listen", e))?;
+    info!("pipe: listening");
+    Ok(server)
+}
+
+/// Core's pipe server for as long as it is kept: [`start_ipc`] now, and while that fails
+/// (the name still held by a Core that crashed and is ending, or taken by another
+/// program), again every [`LISTEN_RETRY`] on a thread of its own. The failure is logged
+/// once, the success that follows once. Dropping it stops the server and the retries.
+pub struct KeptIpc {
+    state: Arc<(Mutex<Kept>, Condvar)>,
+    retry: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Kept {
+    server: Option<Server>,
+    ended: bool,
+}
+
+/// Starts Core's pipe server, and keeps trying while it cannot listen ([`KeptIpc`]).
+pub fn keep_ipc(app: Arc<AppHandle>) -> KeptIpc {
+    let state = Arc::new((Mutex::new(Kept::default()), Condvar::new()));
+    let e = match start_ipc(Arc::clone(&app)) {
+        Ok(server) => {
+            lock(&state.0).server = Some(server);
+            return KeptIpc { state, retry: None };
+        }
+        Err(e) => e,
+    };
+    // Meanwhile later launches hand over their command line, as before the pipe.
+    error!("pipe: cannot listen: {e}; trying again every few seconds");
+    let thread_state = Arc::clone(&state);
+    let retry = std::thread::Builder::new()
+        .name("snip-pipe-retry".into())
+        .spawn(move || retry_listen(&thread_state, &app));
+    if retry.is_err() {
+        error!("pipe: cannot start the thread that tries again; no pipe until Core restarts");
+    }
+    KeptIpc {
+        state,
+        retry: retry.ok(),
+    }
+}
+
+fn lock(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn retry_listen(state: &(Mutex<Kept>, Condvar), app: &Arc<AppHandle>) {
+    let (kept, wake) = state;
+    loop {
+        let guard = lock(kept);
+        let (guard, _) = wake
+            .wait_timeout_while(guard, LISTEN_RETRY, |k| !k.ended)
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.ended {
+            return;
+        }
+        drop(guard);
+        if let Ok(server) = start_ipc(Arc::clone(app)) {
+            let mut guard = lock(kept);
+            if guard.ended {
+                drop(guard);
+                drop(server);
+            } else {
+                guard.server = Some(server);
+            }
+            return;
+        }
+    }
+}
+
+impl Drop for KeptIpc {
+    fn drop(&mut self) {
+        let server = {
+            let mut guard = lock(&self.state.0);
+            guard.ended = true;
+            guard.server.take()
+        };
+        self.state.1.notify_all();
+        if let Some(retry) = self.retry.take() {
+            let _ = retry.join();
+        }
+        // A server the retry made after the lock above was dropped there.
+        drop(server);
+    }
+}
+
+/// The request a command line makes over the pipe; `None` for the commands that keep the
+/// command-line forwarding (`--uri` links), print by themselves (`screenclip status`) or
+/// only start Core.
+pub fn request_for(command: Command) -> Option<Request> {
+    Some(match command {
+        Command::Capture { mode, delay } => Request::Capture {
+            mode: mode.map(name_from_mode),
+            delay_seconds: delay.unwrap_or(0),
+        },
+        Command::Record { mode } => Request::Record { mode },
+        Command::Pause => Request::Pause,
+        Command::Resume => Request::Resume,
+        Command::Quit => Request::Quit,
+        Command::Screenclip(Switch::On) => Request::Screenclip { on: true },
+        Command::Screenclip(Switch::Off) => Request::Screenclip { on: false },
+        Command::Start
+        | Command::Link(_)
+        | Command::Screenclip(Switch::Status)
+        | Command::Window(_)
+        | Command::UninstallCleanup => return None,
+    })
+}
+
+/// The reason given when Core's UI thread did not get to a request in time, or Core ended.
+const CLOSING: &str = "Facet is busy or closing";
+
+/// Runs `request` on the App behind `app` and gives its reply. Called on a pipe
+/// connection's thread; it waits for the UI thread.
+pub fn answer(app: &AppHandle, request: Request) -> Reply {
+    let ok = |done: Option<()>| match done {
+        Some(()) => Reply::Ok,
+        None => refused(CLOSING),
+    };
+    match request {
+        Request::Capture {
+            mode,
+            delay_seconds,
+        } => ok(app.call(move |a| {
+            a.on_command(Command::Capture {
+                mode: mode.map(mode_from_name),
+                delay: (delay_seconds > 0).then_some(delay_seconds),
+            });
+        })),
+        Request::TextExtractor => match app.call(App::open_text_extractor) {
+            Some(true) => Reply::Ok,
+            Some(false) => refused("Text recognition is off in the settings"),
+            None => refused(CLOSING),
+        },
+        // The overlay on its Record side; Freeform becomes Rectangle there.
+        Request::Record { mode } => match app.call(move |a| a.record_request(mode)) {
+            Some(Ok(())) => Reply::Ok,
+            Some(Err(reason)) => refused(reason),
+            None => refused(CLOSING),
+        },
+        // From `facet-video.exe`, on every change of the recording.
+        Request::RecordingState { state } => ok(app.call(move |a| a.on_recording_state(state))),
+        Request::Pause => ok(app.call(|a| a.on_command(Command::Pause))),
+        Request::Resume => ok(app.call(|a| a.on_command(Command::Resume))),
+        // Answered first; Core then ends as `snip quit` ends it: each editor with unsaved
+        // edits asks, the keys go back to Windows, Windows settings stay as they are.
+        Request::Quit => {
+            app.post(|a| a.on_command(Command::Quit));
+            Reply::Ok
+        }
+        Request::SettingsChanged => ok(app.call(App::on_settings_file_changed)),
+        Request::Screenclip { on } => app
+            .call(move |a| {
+                let switch = if on { Switch::On } else { Switch::Off };
+                a.on_command(Command::Screenclip(switch));
+                status(a)
+            })
+            .unwrap_or_else(|| refused(CLOSING)),
+        Request::Status => app
+            .call(|a| {
+                a.retry_failed_keys();
+                status(a)
+            })
+            .unwrap_or_else(|| refused(CLOSING)),
+    }
+}
+
+fn refused(reason: &str) -> Reply {
+    Reply::Refused {
+        reason: reason.to_owned(),
+    }
+}
+
+fn status(app: &App) -> Reply {
+    Reply::Status {
+        paused: app.is_paused(),
+        recording: app.recording(),
+        hook_alive: app.hook_alive(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        always: match app.always_status() {
+            AlwaysStatus::Off => Always::Off,
+            AlwaysStatus::Active => Always::On,
+            AlwaysStatus::NeedsUserStep(step) => Always::NeedsUserStep {
+                step: step.to_owned(),
+            },
+            AlwaysStatus::Failed(why) => Always::Failed { why },
+        },
+        failed_shortcuts: app
+            .last_applied()
+            .failed_shortcuts
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use snip_geometry::Mode;
+
+    use super::*;
+
+    #[test]
+    fn a_command_line_and_its_request_mean_the_same() {
+        let capture = Command::Capture {
+            mode: Some(Mode::Window),
+            delay: Some(5),
+        };
+        assert_eq!(
+            request_for(capture),
+            Some(Request::Capture {
+                mode: Some(snip_settings::ModeName::Window),
+                delay_seconds: 5
+            })
+        );
+        assert_eq!(
+            request_for(Command::Capture {
+                mode: None,
+                delay: None
+            }),
+            Some(Request::Capture {
+                mode: None,
+                delay_seconds: 0
+            })
+        );
+        assert_eq!(
+            request_for(Command::Screenclip(Switch::Off)),
+            Some(Request::Screenclip { on: false })
+        );
+        assert_eq!(request_for(Command::Screenclip(Switch::Status)), None);
+        assert_eq!(request_for(Command::Start), None);
+        assert_eq!(
+            request_for(Command::Record {
+                mode: Some(snip_settings::ModeName::FullScreen)
+            }),
+            Some(Request::Record {
+                mode: Some(snip_settings::ModeName::FullScreen)
+            })
+        );
+    }
+}

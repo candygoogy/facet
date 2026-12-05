@@ -1,0 +1,144 @@
+//! Moving and sizing a window by its client area, in physical pixels: what a window that
+//! grows or shrinks over a few frames needs (GPUI sizes a window but cannot move it in the
+//! same step), kept within its monitor's work area.
+
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+};
+
+/// A window's client area on the screen, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientRect {
+    /// The left edge on the virtual screen.
+    pub left: i32,
+    /// The top edge on the virtual screen.
+    pub top: i32,
+    /// The width.
+    pub width: i32,
+    /// The height.
+    pub height: i32,
+}
+
+/// How far the window's frame reaches past its client area on each side.
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameEdges {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+fn handle(hwnd: isize) -> HWND {
+    HWND(hwnd as *mut core::ffi::c_void)
+}
+
+/// The window's client area and its frame's edges, as they are now.
+fn measure(hwnd: isize) -> Option<(ClientRect, FrameEdges)> {
+    let hwnd = handle(hwnd);
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: plain queries into live locals; a stale handle only makes them fail.
+    unsafe {
+        GetWindowRect(hwnd, &mut outer).ok()?;
+        GetClientRect(hwnd, &mut client).ok()?;
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return None;
+        }
+    }
+    let rect = ClientRect {
+        left: origin.x,
+        top: origin.y,
+        width: client.right - client.left,
+        height: client.bottom - client.top,
+    };
+    let edges = FrameEdges {
+        left: rect.left - outer.left,
+        top: rect.top - outer.top,
+        right: outer.right - (rect.left + rect.width),
+        bottom: outer.bottom - (rect.top + rect.height),
+    };
+    Some((rect, edges))
+}
+
+/// The client area of `hwnd` on the screen; `None` when it can't be read.
+pub fn client_rect(hwnd: isize) -> Option<ClientRect> {
+    measure(hwnd).map(|(rect, _)| rect)
+}
+
+/// `rect` (a client area `hwnd` is to take) moved, if need be, so the whole window fits its
+/// monitor's work area: its top-left stays where it is unless the window would cross the
+/// work area's right or bottom edge, and never goes past its left or top edge. Unchanged
+/// when the work area can't be read.
+pub fn fit_work_area(hwnd: isize, rect: ClientRect) -> ClientRect {
+    let Some((_, edges)) = measure(hwnd) else {
+        return rect;
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a live local with its size set, as GetMonitorInfoW expects.
+    let read = unsafe {
+        let monitor = MonitorFromWindow(handle(hwnd), MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).as_bool()
+    };
+    if !read {
+        return rect;
+    }
+    let work = info.rcWork;
+    let fit = |start: i32, size: i32, before: i32, after: i32, low: i32, high: i32| {
+        let outer_start = start - before;
+        let outer_end = start + size + after;
+        let shifted = if outer_end > high {
+            outer_start - (outer_end - high)
+        } else {
+            outer_start
+        };
+        shifted.max(low) + before
+    };
+    ClientRect {
+        left: fit(
+            rect.left,
+            rect.width,
+            edges.left,
+            edges.right,
+            work.left,
+            work.right,
+        ),
+        top: fit(
+            rect.top,
+            rect.height,
+            edges.top,
+            edges.bottom,
+            work.top,
+            work.bottom,
+        ),
+        ..rect
+    }
+}
+
+/// Moves and sizes `hwnd` so its client area is `rect`, in one step, without activating it
+/// or changing its place in the Z order. True when it worked.
+pub fn set_client_rect(hwnd: isize, rect: ClientRect) -> bool {
+    let Some((_, edges)) = measure(hwnd) else {
+        return false;
+    };
+    // SAFETY: a plain call; a stale handle only makes it fail.
+    unsafe {
+        SetWindowPos(
+            handle(hwnd),
+            None,
+            rect.left - edges.left,
+            rect.top - edges.top,
+            rect.width + edges.left + edges.right,
+            rect.height + edges.top + edges.bottom,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+    }
+    .is_ok()
+}

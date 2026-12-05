@@ -1,0 +1,79 @@
+# Contributing to Facet
+
+Bug reports and pull requests are welcome. For anything larger than a fix, open an issue first so we can agree on the approach before you write it.
+
+Facet aims to behave like Windows 11's Snipping Tool, only faster. A change that adds a feature Snipping Tool lacks needs a good reason; one that makes Facet slower needs a very good one.
+
+## Build and test
+
+You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust-toolchain.toml` pins the Rust version.
+
+| Command | Does |
+|---|---|
+| `cargo build --release` | Builds `facet.exe`, `facet-ui.exe` and `facet-video.exe` into `target\release` |
+| `cargo xtask check` | Formatter check, clippy, the tests and the licence check. Must pass before every commit |
+| `cargo xtask e2e [--dir <folder>]` | Builds `facet.exe`, the test pattern and the harness, then presses the keys and checks the captures |
+| `cargo xtask bench [--runs N] [--idle-minutes M] [--tool snip\|snipping-tool] [--out <file>]` | Key press to overlay, frozen screen, clipboard and save times, idle memory and processor use |
+| `cargo xtask demo [--only <take,...>] [--out <folder>]` | Films the README's GIFs and stills over a demo backdrop of its own (about ten minutes; any real input stops it). `--help` lists the takes |
+| `installer\build.ps1` | Builds the setup program into `target\installer` (needs Inno Setup 6) |
+
+`e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. The desktop tests are marked `#[ignore = "desktop: ..."]`:
+
+```
+cargo test --workspace -- --ignored --test-threads=1
+```
+
+Timing numbers count only from a run you start yourself, from your own terminal, on a quiet PC.
+
+## Code rules
+
+- `cargo fmt` and clippy with the workspace lints, no warnings.
+- No `unwrap`, `expect` or `panic!` in product code (tests may use them). Every error is handled or reported.
+- `unsafe` only in the crates that call Windows, wrapped in safe functions, with a comment on each block saying why it is sound.
+- Logic lives in the pure crates (`snip-geometry`, `snip-draw`, `snip-text`, `snip-settings`) wherever it can, where it is easy to test.
+- Tests come with the change: one focused test for each fix, deterministic rather than timing-based. Picture tests compare against the reference pictures in `crates/snip-render/tests/pictures/`.
+- Every element that appears or disappears animates, and all animation stops when Windows' "Animation effects" setting is off.
+- Text a person reads uses the typographic apostrophe (’), which a test checks.
+- **No network.** Facet never opens a connection; no telemetry, update check or online service.
+- **Permissive dependencies only.** The licence check accepts MIT, MIT-0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, BSL-1.0, CC0-1.0, Unlicense and 0BSD, and MPL-2.0 for libraries used unmodified. No GPL or LGPL code.
+- Never: code injection into other programs, drivers, DRM bypass, bypassing an app's "exclude from capture" flag, or anything that needs Facet to run as administrator.
+
+## Crates
+
+The programs are called Facet; the code keeps its working name, so crates are `snip-*` and environment variables `SNIP_*`.
+
+| Crate | Holds |
+|---|---|
+| `snip-core` | The `facet` program: the overlay, editor and preview windows, settings watch, logging |
+| `snip-ui` | The `facet-ui` program: Home, Settings and the first-run page, built with GPUI |
+| `snip-video` | The `facet-video` program: recording and the clip window |
+| `snip-media` | What the video side shares: timeline maths, the graphics device, sound capture and mixing |
+| `snip-render` | The Direct2D renderer, the control set, the capture bar and the overlay |
+| `snip-capture` | Freezing the screen, window snapshots and reading regions back |
+| `snip-draw` | Drawings on a capture, their undo history and the drawing tools. No Windows calls |
+| `snip-geometry` | Rectangles, bitmaps, monitor layout and the selection state machines. No Windows calls |
+| `snip-text` | Recognised text: selection, email and phone detection for redaction, QR code kinds. No Windows calls |
+| `snip-ocr` | Text recognition with Windows' built-in recogniser |
+| `snip-output` | Clipboard, PNG and JPEG encoding, file names and saving |
+| `snip-settings` | The settings file: schema, defaults, parsing and shortcut text |
+| `snip-ipc` | The messages the programs send each other over a named pipe |
+| `snip-win` | Single instance, system queries, the journal of Windows-setting changes, keys, restart after a crash |
+| `snip-e2e` | The full-screen test pattern and the end-to-end, benchmark and recording harness |
+| `xtask` | The `cargo xtask` commands |
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `SNIP_DATA_DIR` | Settings, journal and logs go in this folder instead of `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet` |
+| `SNIP_NO_SYSTEM_CHANGES=1` | `facet` logs the Windows-setting changes it would make instead of making them |
+| `SNIP_BLESS=1` | Picture tests write their reference picture instead of comparing; a failed picture test writes the actual picture to `target/picture-failures/` |
+| `SNIP_RESULTS_DIR` | Where `cargo xtask bench`, `smooth`, `rec-test` and `soak` write their reports without `--out` (default `target\results`) |
+| `SNIP_DEMO_SHOW_CHROME=1` | For demos only: Facet leaves its own windows (overlay, recording bar and border, corner card, toast) capturable instead of hiding them from screen captures. Never touches other programs' windows. `cargo xtask demo` sets it |
+| `SNIP_DEMO_DIR` | Where `cargo xtask demo` puts its `demo-<date>` folder without `--out` (default `target\demo`) |
+| `SNIP_ISCC` | Inno Setup's `ISCC.exe` for `installer\build.ps1` (default: Inno Setup 6 under Program Files (x86)) |
+| `SNIP_CARGO_LOCK` | Optional script that `installer\build.ps1` runs heavy cargo commands through, for a machine-wide build lock |
+
+## Licence
+
+By contributing, you agree that your contributions are dual licensed under MIT or Apache-2.0, as described in the README.

@@ -1,0 +1,1417 @@
+//! Core's side of a screen recording: the job made from the overlay's
+//! zone, the helper started and told, the state it reports, and what shows when a recording
+//! ends. The helper, `facet-video.exe`, does the recording itself.
+//!
+//! A crash of the helper never stops Core: its exit is heard on a thread of its own, and a
+//! recording that was under way ends with a message.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
+
+use snip_geometry::Rect;
+use snip_geometry::video::{recording_zone, zone_is_recordable};
+use snip_ipc::{
+    HELPER_FORWARDED_EXIT, IpcError, MicState, RecState, RecordJob, StopReason, Target, VideoReply,
+    VideoRequest,
+};
+use snip_output::{Kind, LocalTime, file_name, unique_path};
+use snip_render::ClipWarning;
+use snip_settings::{AfterStop, Settings};
+use tracing::{error, info, warn};
+
+use crate::app::App;
+use crate::video_helper::{VideoChild, VideoLauncher, send_to_helper};
+
+/// The launcher, shared with the worker thread that starts the helper ahead of a job.
+type SharedLauncher = Arc<dyn Fn(&[&str]) -> Result<VideoChild, snip_win::WinError> + Send + Sync>;
+
+/// The title of every message a recording ends with.
+pub(crate) const STOPPED_TITLE: &str = "Recording stopped";
+/// The lines under it ("Snipping Tool" becomes "Facet").
+pub(crate) const DISK_FULL: &str = "Free up some disk space, then try again.";
+pub(crate) const WRITE_FAILED: &str = "Facet can\u{2019}t save your video in the current save \
+                                       location. Change your default save location to a \
+                                       folder you can use, then record again.";
+pub(crate) const DISPLAY_LOST: &str =
+    "A display has been disconnected. Check the connection, then try again.";
+pub(crate) const ENCODER_FAILED: &str =
+    "Something happened, and we\u{2019}ve stopped recording. Your progress was saved.";
+// Snipping Tool's texts end "If this continues, send us your feedback."; Facet has no
+// feedback channel, so the sentence is left out.
+pub(crate) const HELPER_CRASHED: &str =
+    "Something happened, and we\u{2019}ve stopped recording. Your progress was saved.";
+pub(crate) const FAILED: &str =
+    "Something happened, and we\u{2019}ve stopped recording. Wait a bit, then try again.";
+/// Windows without its media features (an "N" edition without the Media Feature Pack):
+/// Facet's own message, as Snipping Tool's is not known.
+pub(crate) const NO_MEDIA_TITLE: &str = "Screen recording isn\u{2019}t available";
+pub(crate) const NO_MEDIA: &str = "Recording needs Windows\u{2019} media features, which this \
+                                   edition of Windows doesn\u{2019}t have.";
+/// facet-video.exe's exit code when Windows cannot load a DLL it imports
+/// (`STATUS_DLL_NOT_FOUND`): on an "N" edition, Media Foundation's `mfplat.dll`.
+const DLL_NOT_FOUND_EXIT: u32 = 0xC000_0135;
+/// A clip saved without the sound asked for.
+pub(crate) const WITHOUT_SOUND_TITLE: &str = "Your video was saved without sound";
+pub(crate) const WITHOUT_SOUND: &str = "Make sure your audio device is on, isn\u{2019}t being used \
+                                        by another app, and Facet can use it.";
+/// A clip made with auto-save off that could not go on the clipboard: the clip window's
+/// words, and what is left to do (the clip is in the temporary folder).
+pub(crate) const COPY_FAILED_TITLE: &str = "Couldn\u{2019}t copy to clipboard";
+pub(crate) const COPY_FAILED: &str =
+    "Automatic save is turned off. Try Copy again, or open it and use Save as.";
+/// Top toasts.
+pub(crate) const COPIED: &str = "Copied to clipboard";
+pub(crate) const TOO_SHORT: &str = "The recording was too short to save";
+pub(crate) const MIC_BLOCKED: &str = "We don\u{2019}t have access to your microphone.";
+pub(crate) use snip_ipc::ALREADY_RUNNING;
+pub(crate) const RECORDING_OFF: &str = "Recording is off in the settings";
+/// A clip that could not be opened (the helper ending as it was asked, or not starting).
+pub(crate) const CANNOT_OPEN: &str = "Facet could not do that";
+/// How long Core's exit waits for the helper to close the file of a recording under way.
+pub(crate) const FINISH_WAIT: Duration = Duration::from_secs(3);
+/// How long after the overlay shows its Record side the helper is started ahead of the job:
+/// past the overlay's opening frames, so the new process takes nothing from them.
+const AHEAD_DELAY: Duration = Duration::from_millis(100);
+/// How long a Start that got no answer waits for its helper's exit, to tell a helper that
+/// ended (the job is sent again) from one that did not answer (the recording ends).
+const ENDED_WAIT: Duration = Duration::from_millis(100);
+
+/// What the overlay chose to record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordSelection {
+    /// A zone in virtual-desktop pixels (Rectangle, or Full screen: a whole monitor), and
+    /// the monitors' rectangles: a zone across monitors is clipped to the one holding most
+    /// of it.
+    Zone {
+        /// The zone.
+        zone: Rect,
+        /// Every monitor's rectangle.
+        monitors: Vec<Rect>,
+    },
+    /// A window (Window mode).
+    Window {
+        /// Its handle, as a number.
+        hwnd: u64,
+        /// Its bounds now.
+        bounds: Rect,
+    },
+}
+
+/// Why a recording does not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordRefusal {
+    /// `[recording] enabled = false`.
+    Off,
+    /// A recording is under way.
+    AlreadyRunning,
+    /// Under 16 by 16 pixels once even, or on no monitor.
+    ZoneTooSmall,
+    /// `facet-video.exe` cannot be started.
+    NoHelper,
+    /// The recordings folder cannot be made or used (Facet's own refusal: the message says
+    /// so).
+    NoFolder,
+    /// The job fails its other checks (the thumbnail's place in the data folder, the frame
+    /// rate): nothing the user can fix; the usual failure message shows.
+    BadJob,
+}
+
+/// Starts recording `selection`: the job goes to the helper (started first when none runs)
+/// on a worker thread; this returns at once. The overlay has closed by then.
+pub fn start_recording(app: &mut App, selection: RecordSelection) -> Result<(), RecordRefusal> {
+    app.start_recording(selection)
+}
+
+/// What the helper's threads hand to Core's UI thread.
+#[derive(Debug)]
+pub(crate) enum VideoEvent {
+    /// The helper started as child `child` exited with `code`.
+    Exited { child: u64, code: u32 },
+    /// The helper started ahead of a job as child `child` (or the error starting it).
+    Launched {
+        child: u64,
+        result: Result<VideoChild, snip_win::WinError>,
+    },
+    /// The answer to a request sent while child `child` ran.
+    Reply {
+        child: u64,
+        start: bool,
+        /// The request was `OpenClip`.
+        clip: bool,
+        reply: Result<VideoReply, IpcError>,
+        /// The process id of the helper that was reached.
+        server: Option<u32>,
+    },
+}
+
+/// What shows once a recording has ended (or could not start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// The clip is saved: "Screen recording saved", governed by `preview`; or, with a
+    /// warning (it stopped early, or has no sound), that warning with the clip's actions,
+    /// governed by `preview_errors`.
+    Saved {
+        path: PathBuf,
+        thumbnail: Option<PathBuf>,
+        warning: Option<ClipWarning>,
+    },
+    /// A message, governed by `preview_errors`.
+    Message {
+        title: &'static str,
+        line: &'static str,
+    },
+    /// A top toast: a note, or a problem.
+    Toast { problem: bool, text: &'static str },
+    /// The clip was made with auto-save off, in the temporary recordings folder: its file
+    /// goes on the clipboard at once. Comes before the clip's other endings.
+    Copy { path: PathBuf },
+}
+
+/// Where Core's recording is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    /// No recording.
+    Idle,
+    /// The job is on its way; no report yet.
+    Starting,
+    /// The helper's last report.
+    Live(RecState),
+}
+
+/// Core's recording: the helper it started, the recording's state, and the zone (for where
+/// a toast shows).
+pub(crate) struct Recorder {
+    launcher: SharedLauncher,
+    core_pipe: String,
+    /// The folder arguments every launch of the helper starts with.
+    helper_folders: Vec<String>,
+    sink: Arc<dyn Fn(VideoEvent) + Send + Sync>,
+    child: Option<VideoChild>,
+    /// The number of the last child started (a late exit of an earlier one is ignored).
+    serial: u64,
+    phase: Phase,
+    /// The zone of the recording under way or last made, in virtual-desktop pixels.
+    area: Option<Rect>,
+    /// "We don't have access to your microphone" already said for this recording.
+    mic_told: bool,
+    /// Thumbnails made so far, for their names.
+    thumbnails: u64,
+    /// The thumbnail file the recording under way was asked for: a report naming any other
+    /// file is not read.
+    thumbnail: Option<PathBuf>,
+    /// The process id of the helper last reached on its pipe: the one Core watches when the
+    /// `facet-video.exe` it started only handed its arguments to it.
+    server: Option<u32>,
+    /// Core has no helper of its own to watch and takes the one that answers: at start (a
+    /// helper may outlive an earlier Core) and after a launch that only forwarded.
+    adopt_wanted: bool,
+    /// A start of the helper ahead of a job is on its way (since then), and whether a job or
+    /// clip was sent to it meanwhile: no other launch is made, and a job or clip goes to its
+    /// pipe, which it waits for.
+    launching: Option<(Instant, bool)>,
+    /// The helper running was started ahead and has had no job or clip yet (since then):
+    /// it is told to end when the overlay closes without a recording.
+    ahead: Option<Instant>,
+    /// The helper was started ahead for the overlay open now: once per opening, however
+    /// often the sides are switched.
+    ahead_tried: bool,
+    /// The job sent, until the helper reports a state for it: should the helper end before
+    /// then (one ending as the job reached it), a new one is started and given it, once.
+    unreported: Option<RecordJob>,
+    /// The job was given to a new helper already.
+    resent: bool,
+    /// The temporary recordings folder of the data folder of the last start: a clip
+    /// finished in it was made with auto-save off and goes on the clipboard.
+    temporary: Option<PathBuf>,
+}
+
+impl Recorder {
+    pub(crate) fn new(
+        launcher: VideoLauncher,
+        core_pipe: String,
+        helper_folders: Vec<String>,
+        sink: Arc<dyn Fn(VideoEvent) + Send + Sync>,
+    ) -> Recorder {
+        Recorder {
+            launcher: Arc::from(launcher),
+            core_pipe,
+            helper_folders,
+            sink,
+            child: None,
+            serial: 0,
+            phase: Phase::Idle,
+            area: None,
+            mic_told: false,
+            thumbnails: 0,
+            thumbnail: None,
+            server: None,
+            adopt_wanted: true,
+            launching: None,
+            ahead: None,
+            ahead_tried: false,
+            unreported: None,
+            resent: false,
+            temporary: None,
+        }
+    }
+
+    /// Starts `facet-video.exe <command>` on this thread and watches its exit as the
+    /// current child.
+    fn launch(&mut self, command: &[&str]) -> Result<(), snip_win::WinError> {
+        let mut child = (self.launcher)(&self.helper_args(command))?;
+        self.serial += 1;
+        let (sink, serial) = (Arc::clone(&self.sink), self.serial);
+        child.watch(move |code| {
+            sink(VideoEvent::Exited {
+                child: serial,
+                code,
+            })
+        });
+        self.child = Some(child);
+        self.adopt_wanted = false;
+        Ok(())
+    }
+
+    /// The helper given the job ended (with `code`) before reporting any state for it: a
+    /// new one is started and given the same job, once. False when that is not done (the
+    /// job was resent already or reported, or no helper starts): the recording then ends
+    /// as before.
+    fn resend(&mut self, code: u32) -> bool {
+        if self.resent || self.phase != Phase::Starting {
+            return false;
+        }
+        let Some(job) = self.unreported.clone() else {
+            return false;
+        };
+        self.resent = true;
+        warn!(
+            code = format_args!("{code:#010x}"),
+            "record: the helper ended before taking the job; the job goes to a new one"
+        );
+        if let Err(e) = self.launch(&["record"]) {
+            error!("record: cannot start facet-video.exe again: {e}");
+            return false;
+        }
+        self.ahead = None;
+        self.send(VideoRequest::Start { job });
+        true
+    }
+
+    /// Follows the overlay: `open`, and on its Record side (`record_side`) with recording
+    /// `offered`. The first time an opening shows the Record side, the helper is started
+    /// ahead of the job, unless one runs, so Start finds it ready. Once the overlay has
+    /// closed, a helper started ahead that got no job is told to end.
+    pub(crate) fn sync_ahead(&mut self, open: bool, record_side: bool, offered: bool) {
+        if !open {
+            self.ahead_tried = false;
+            if self.ahead.take().is_some() && !self.active() {
+                info!("record: the helper started ahead got no job; told to end");
+                self.send(VideoRequest::Finish);
+            }
+            return;
+        }
+        if !record_side || !offered || self.ahead_tried {
+            return;
+        }
+        self.ahead_tried = true;
+        if self.active() || self.child.is_some() || self.launching.is_some() {
+            return;
+        }
+        self.launch_ahead();
+    }
+
+    /// Starts `facet-video.exe record` on a worker thread, after [`AHEAD_DELAY`]; the child
+    /// comes back as [`VideoEvent::Launched`].
+    fn launch_ahead(&mut self) {
+        self.serial += 1;
+        let (sink, serial) = (Arc::clone(&self.sink), self.serial);
+        let launcher = Arc::clone(&self.launcher);
+        let args: Vec<String> = self
+            .helper_args(&["record"])
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let spawned = std::thread::Builder::new()
+            .name("facet-video-ahead".into())
+            .spawn(move || {
+                std::thread::sleep(AHEAD_DELAY);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let result = launcher(&args);
+                sink(VideoEvent::Launched {
+                    child: serial,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.launching = Some((Instant::now(), false));
+                self.adopt_wanted = false;
+                info!("record: starting the helper ahead of the job");
+            }
+            Err(e) => warn!("record: no thread to start the helper ahead: {e}"),
+        }
+    }
+
+    /// The helper started ahead as `child` is running (or could not be started). A job
+    /// sent meanwhile went to its pipe, which it waited for.
+    pub(crate) fn on_launched(
+        &mut self,
+        child: u64,
+        result: Result<VideoChild, snip_win::WinError>,
+    ) -> Vec<Ending> {
+        let asked = self.launching.take();
+        if child != self.serial {
+            // Not reachable while one launch at a time is made; a helper left so ends by
+            // itself once idle.
+            warn!(child, "record: a helper started ahead is no longer wanted");
+            return Vec::new();
+        }
+        let launch_ms = asked.map(|(t, _)| t.elapsed().as_millis() as u64);
+        let taken = asked.is_some_and(|(_, taken)| taken);
+        match result {
+            Ok(mut c) => {
+                let sink = Arc::clone(&self.sink);
+                c.watch(move |code| sink(VideoEvent::Exited { child, code }));
+                self.child = Some(c);
+                if !taken {
+                    self.ahead = Some(Instant::now());
+                }
+                info!(launch_ms, taken, "record: helper started ahead");
+            }
+            // A job sent meanwhile finds no pipe, and ends with a message when its send
+            // gives up.
+            Err(e) => error!("record: cannot start facet-video.exe ahead: {e}"),
+        }
+        Vec::new()
+    }
+
+    /// A recording is under way: starting, counting down, recording, paused or finishing.
+    pub(crate) fn active(&self) -> bool {
+        self.phase != Phase::Idle
+    }
+
+    /// The helper counts down: Esc discards.
+    pub(crate) fn counting_down(&self) -> bool {
+        matches!(self.phase, Phase::Live(RecState::Countdown { .. }))
+    }
+
+    /// The zone of the recording, for where its toasts show.
+    pub(crate) fn area(&self) -> Option<Rect> {
+        self.area
+    }
+
+    /// Makes the job for `selection` from `settings` and sends it, starting the helper
+    /// first when none runs. Refused while a recording is under way.
+    pub(crate) fn start(
+        &mut self,
+        settings: &Settings,
+        data_dir: &Path,
+        session: &str,
+        selection: RecordSelection,
+    ) -> Result<(), RecordRefusal> {
+        if !settings.recording_offered() {
+            return Err(RecordRefusal::Off);
+        }
+        let r = &settings.recording;
+        if self.active() {
+            return Err(RecordRefusal::AlreadyRunning);
+        }
+        let target = target_for(&selection)?;
+        let temporary = snip_ipc::temporary_recordings_folder(data_dir);
+        // Auto-save off: the clip goes to the temporary folder, and to the clipboard once
+        // it is done.
+        let folder = if r.auto_save {
+            snip_win::recordings_folder(&r.folder).map_err(|e| {
+                warn!("record: no recordings folder: {e}");
+                RecordRefusal::NoFolder
+            })?
+        } else {
+            std::fs::create_dir_all(&temporary).map_err(|e| {
+                warn!("record: no temporary recordings folder: {e}");
+                RecordRefusal::NoFolder
+            })?;
+            temporary.clone()
+        };
+        let out_path = clip_path(&folder, crate::app::local_now());
+        self.thumbnails += 1;
+        let thumbnail_path = data_dir
+            .join("notifications")
+            .join(format!("{session}-clip-{}.png", self.thumbnails));
+        let job = RecordJob {
+            target,
+            fps: r.fps,
+            system_sound: r.system_sound,
+            microphone: r.microphone,
+            pointer: r.pointer,
+            countdown: r.countdown,
+            out_path,
+            thumbnail_path,
+            // Snipping Tool's way: the helper opens a clip the user stops in its clip window
+            // itself, at once, and says so in its report.
+            review: r.after_stop == AfterStop::Review,
+        };
+        if let Err(e) = snip_ipc::validate(&job, &folder, data_dir) {
+            warn!(?e, "record: the job does not pass its checks");
+            return Err(match e {
+                snip_ipc::JobError::ZoneTooSmall => RecordRefusal::ZoneTooSmall,
+                // The clip's own path: the recordings folder is not one Facet can use.
+                snip_ipc::JobError::BadPath
+                    if !snip_ipc::clip_path_allowed(&job.out_path, &folder) =>
+                {
+                    RecordRefusal::NoFolder
+                }
+                snip_ipc::JobError::BadPath | snip_ipc::JobError::BadFps => RecordRefusal::BadJob,
+            });
+        }
+        // A helper started ahead takes the job: running, or still starting (the job waits
+        // for its pipe).
+        let ahead_ms = self.ahead.take().map(|t| t.elapsed().as_millis() as u64);
+        let still_starting = self.launching.is_some();
+        if let Some((_, taken)) = &mut self.launching {
+            *taken = true;
+        }
+        if self.child.is_none() && !still_starting {
+            self.launch(&["record"]).map_err(|e| {
+                error!("record: cannot start facet-video.exe: {e}");
+                RecordRefusal::NoHelper
+            })?;
+            info!("record: facet-video.exe started");
+        }
+        self.area = Some(match &job.target {
+            Target::Zone { rect, .. } => (*rect).into(),
+            Target::Window { bounds, .. } => (*bounds).into(),
+        });
+        info!(
+            fps = job.fps,
+            system_sound = job.system_sound,
+            microphone = job.microphone,
+            countdown = job.countdown,
+            review = job.review,
+            ahead_ms,
+            still_starting,
+            "record: job sent"
+        );
+        self.phase = Phase::Starting;
+        self.temporary = Some(temporary);
+        self.mic_told = false;
+        self.thumbnail = Some(job.thumbnail_path.clone());
+        self.unreported = Some(job.clone());
+        self.resent = false;
+        self.send(VideoRequest::Start { job });
+        Ok(())
+    }
+
+    /// Sends `r` to the helper; its answer comes back as [`VideoEvent::Reply`].
+    /// Also without a child of this Core's: a Core restarted after its own crash reaches
+    /// the helper that kept recording through its pipe.
+    pub(crate) fn send(&self, r: VideoRequest) {
+        let start = matches!(r, VideoRequest::Start { .. });
+        let clip = matches!(r, VideoRequest::OpenClip { .. });
+        let (sink, child) = (Arc::clone(&self.sink), self.serial);
+        send_to_helper(&self.core_pipe, r, move |reply, server| {
+            sink(VideoEvent::Reply {
+                child,
+                start,
+                clip,
+                reply,
+                server,
+            });
+        });
+    }
+
+    /// The folder arguments, then `command`.
+    fn helper_args<'a>(&'a self, command: &[&'a str]) -> Vec<&'a str> {
+        self.helper_folders
+            .iter()
+            .map(String::as_str)
+            .chain(command.iter().copied())
+            .collect()
+    }
+
+    /// Asks the helper to open the clip at `path` in its player: through its pipe when it
+    /// runs, else by starting `facet-video.exe clip <path>`.
+    /// A helper that cannot be started says so with a problem toast.
+    pub(crate) fn open_clip(&mut self, path: &Path) -> Vec<Ending> {
+        if self.child.is_some() || self.launching.is_some() {
+            // The helper holds a clip window now: no longer one to end at the overlay's close.
+            self.ahead = None;
+            if let Some((_, taken)) = &mut self.launching {
+                *taken = true;
+            }
+            self.send(VideoRequest::OpenClip {
+                path: path.to_path_buf(),
+            });
+            return Vec::new();
+        }
+        let path = path.to_string_lossy().into_owned();
+        match self.launch(&["clip", &path]) {
+            Ok(()) => Vec::new(),
+            Err(e) => {
+                error!("clip: cannot start facet-video.exe: {e}");
+                vec![Ending::Toast {
+                    problem: true,
+                    text: CANNOT_OPEN,
+                }]
+            }
+        }
+    }
+
+    /// The helper's report: the new state, and what shows for it when the recording ended.
+    /// A report with no job of this Core's (a Core restarted after its own crash) is taken
+    /// as it comes.
+    pub(crate) fn on_state(&mut self, state: RecState) -> Vec<Ending> {
+        let mut shown = Vec::new();
+        if state != RecState::Idle {
+            self.unreported = None;
+        }
+        match state {
+            RecState::Idle => {
+                // The helper's start-up report, before the job reached it.
+                if self.phase != Phase::Starting {
+                    self.phase = Phase::Idle;
+                }
+            }
+            RecState::Countdown { .. } | RecState::Finishing => self.phase = Phase::Live(state),
+            RecState::Recording { mic, .. } | RecState::Paused { mic, .. } => {
+                if mic == MicState::Blocked && !self.mic_told {
+                    self.mic_told = true;
+                    shown.push(Ending::Toast {
+                        problem: true,
+                        text: MIC_BLOCKED,
+                    });
+                }
+                self.phase = Phase::Live(state);
+            }
+            RecState::Finished {
+                path,
+                duration_ms,
+                stopped,
+                without_sound,
+                thumbnail,
+                opened,
+            } => {
+                info!(duration_ms, ?stopped, without_sound, "record: clip saved");
+                // Only the file Core named is read for the notification's picture.
+                let asked = self.thumbnail.take();
+                let thumbnail = thumbnail.filter(|t| {
+                    let ours = asked.as_ref() == Some(t);
+                    if !ours {
+                        warn!("record: the report names a thumbnail Core did not ask for");
+                    }
+                    ours
+                });
+                self.phase = Phase::Idle;
+                // One notice says it all: the clip's actions stay with its warning. A stop
+                // says more than missing sound.
+                let stop = finished_line(stopped).map(|line| ClipWarning::new(STOPPED_TITLE, line));
+                let no_sound =
+                    without_sound.then(|| ClipWarning::new(WITHOUT_SOUND_TITLE, WITHOUT_SOUND));
+                if stop.is_some() && no_sound.is_some() {
+                    info!("record: also saved without sound; the stop is what the notice says");
+                }
+                let warning = stop.or(no_sound);
+                if self
+                    .temporary
+                    .as_ref()
+                    .is_some_and(|folder| snip_ipc::clip_path_allowed(&path, folder))
+                {
+                    shown.push(Ending::Copy { path: path.clone() });
+                }
+                if opened {
+                    // The helper opened it in its clip window, in place of the notice, and
+                    // stays for that window. Missing sound is still said, as a message.
+                    info!("record: the clip opened for review");
+                    shown.extend(warning.map(|w| Ending::Message {
+                        title: w.title,
+                        line: w.line,
+                    }));
+                } else {
+                    shown.push(Ending::Saved {
+                        path,
+                        thumbnail,
+                        warning,
+                    });
+                }
+            }
+            RecState::TooShort => {
+                info!("record: too short to keep");
+                self.phase = Phase::Idle;
+                shown.push(Ending::Toast {
+                    problem: false,
+                    text: TOO_SHORT,
+                });
+            }
+            RecState::Discarded => {
+                info!("record: discarded");
+                self.phase = Phase::Idle;
+            }
+            RecState::Failed { reason } => {
+                warn!(?reason, "record: no clip came out");
+                self.phase = Phase::Idle;
+                shown.push(Ending::Message {
+                    title: failed_title(reason),
+                    line: failed_line(reason),
+                });
+            }
+        }
+        shown
+    }
+
+    /// The helper started as `child` exited with `code`. With a recording under way it
+    /// crashed: the fragmented file stays and plays, the recording ends with a message.
+    /// [`HELPER_FORWARDED_EXIT`] is no crash: it found a helper running (one that outlived
+    /// an earlier Core) and handed it its arguments; that helper records, and is watched.
+    pub(crate) fn on_exit(&mut self, child: u64, code: u32) -> Vec<Ending> {
+        if child != self.serial {
+            return Vec::new();
+        }
+        self.child = None;
+        self.ahead = None;
+        if code == u32::from(HELPER_FORWARDED_EXIT) {
+            info!("record: facet-video.exe handed its arguments to the helper already running");
+            self.adopt_wanted = true;
+            self.adopt();
+            return Vec::new();
+        }
+        self.server = None;
+        self.adopt_wanted = false;
+        if self.resend(code) {
+            return Vec::new();
+        }
+        if !self.active() {
+            info!(code, "record: facet-video.exe ended");
+            return Vec::new();
+        }
+        if code == DLL_NOT_FOUND_EXIT && self.phase == Phase::Starting {
+            error!("record: facet-video.exe cannot start: a DLL it needs is missing");
+            self.phase = Phase::Idle;
+            return vec![Ending::Message {
+                title: NO_MEDIA_TITLE,
+                line: NO_MEDIA,
+            }];
+        }
+        error!(
+            code = format_args!("{code:#010x}"),
+            phase = ?self.phase,
+            "record: facet-video.exe ended during a recording"
+        );
+        self.phase = Phase::Idle;
+        vec![Ending::Message {
+            title: STOPPED_TITLE,
+            line: HELPER_CRASHED,
+        }]
+    }
+
+    /// The answer to a request sent to the helper started as `child`. A Start refused, or
+    /// one that never reached the helper, ends the recording with a message.
+    pub(crate) fn on_reply(
+        &mut self,
+        child: u64,
+        start: bool,
+        clip: bool,
+        reply: Result<VideoReply, IpcError>,
+        server: Option<u32>,
+    ) -> Vec<Ending> {
+        // The answer is judged first, against the child it was sent to: adopting raises the
+        // serial, and a refused Start judged after it would leave Core "starting".
+        let current = child == self.serial;
+        let endings = self.judge_reply(child, start, clip, reply);
+        if let Some(pid) = server
+            && current
+        {
+            self.server = Some(pid);
+            // A helper Core did not start answered (the one a forwarding launch handed its
+            // arguments to, or one that outlived an earlier Core): watch it when wanted.
+            self.adopt();
+        }
+        endings
+    }
+
+    fn judge_reply(
+        &mut self,
+        child: u64,
+        start: bool,
+        clip: bool,
+        reply: Result<VideoReply, IpcError>,
+    ) -> Vec<Ending> {
+        // An OpenClip that did not reach a helper (one ending as it was asked).
+        if clip && !matches!(reply, Ok(VideoReply::Ok | VideoReply::State { .. })) {
+            warn!(?reply, "clip: the helper did not open it");
+            return vec![Ending::Toast {
+                problem: true,
+                text: CANNOT_OPEN,
+            }];
+        }
+        match reply {
+            Ok(VideoReply::Ok) => Vec::new(),
+            // The reports are what count: answers and reports come on two channels, in no
+            // order between them. An answer only tells where a Start got to before any
+            // report came (an answer to Stop handled after the report `Finished` would set
+            // the phase back to "finishing").
+            Ok(VideoReply::State { state }) => {
+                if start && child == self.serial && self.phase == Phase::Starting {
+                    self.on_state(state)
+                } else {
+                    Vec::new()
+                }
+            }
+            Ok(VideoReply::Refused { reason }) => {
+                warn!(reason, start, "record: the helper refused a request");
+                self.start_failed(child, start)
+            }
+            Err(e) => {
+                warn!(?e, start, "record: the helper did not answer");
+                // A helper that ended as the job reached it: the job goes to a new one, here
+                // or when its exit is heard.
+                let ended = (start && child == self.serial && self.unreported.is_some())
+                    .then(|| self.child.as_ref()?.ended_within(ENDED_WAIT))
+                    .flatten()
+                    .filter(|&code| code != u32::from(HELPER_FORWARDED_EXIT));
+                if let Some(code) = ended
+                    && self.resend(code)
+                {
+                    return Vec::new();
+                }
+                self.start_failed(child, start)
+            }
+        }
+    }
+
+    fn start_failed(&mut self, child: u64, start: bool) -> Vec<Ending> {
+        if !start || child != self.serial || self.phase != Phase::Starting {
+            return Vec::new();
+        }
+        self.phase = Phase::Idle;
+        vec![Ending::Message {
+            title: STOPPED_TITLE,
+            line: FAILED,
+        }]
+    }
+
+    /// Watches the helper last reached on the pipe as Core's own, while Core has none.
+    fn adopt(&mut self) {
+        if self.child.is_some() || !self.adopt_wanted {
+            return;
+        }
+        let Some(pid) = self.server else {
+            return;
+        };
+        let Some(mut child) = VideoChild::adopt(pid) else {
+            warn!(pid, "record: cannot watch the running helper");
+            self.server = None;
+            return;
+        };
+        self.serial += 1;
+        let (sink, serial) = (Arc::clone(&self.sink), self.serial);
+        child.watch(move |code| {
+            sink(VideoEvent::Exited {
+                child: serial,
+                code,
+            })
+        });
+        self.child = Some(child);
+        self.adopt_wanted = false;
+        info!(pid, "record: watching the helper that was already running");
+    }
+
+    /// Core is quitting: a recording under way is told to finish (the file is kept), and
+    /// its answer is waited for, at most [`FINISH_WAIT`].
+    pub(crate) fn finish_for_quit(&mut self) {
+        if !self.active() {
+            // A helper started ahead ends at once rather than when its idle time runs out.
+            if self.ahead.take().is_some() {
+                self.send(VideoRequest::Finish);
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        send_to_helper(&self.core_pipe, VideoRequest::Finish, move |r, _| {
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(FINISH_WAIT) {
+            Ok(Ok(_)) => info!("record: finished as Core ends"),
+            Ok(Err(e)) => warn!(?e, "record: the helper did not finish as Core ends"),
+            Err(_) => warn!("record: the helper took too long to finish as Core ends"),
+        }
+        self.phase = Phase::Idle;
+    }
+}
+
+/// The file of a recording begun at `when`, in `folder`: its time's name, numbered when a
+/// file of that name exists (a second recording in the same second, or the clock set back).
+pub(crate) fn clip_path(folder: &Path, when: LocalTime) -> PathBuf {
+    let name = file_name(Kind::Recording, when, "mp4");
+    unique_path(folder, &name, Path::exists)
+}
+
+/// How long a clip of the temporary recordings folder (auto-save off) is kept: Core
+/// removes older ones when it starts.
+pub(crate) const TEMPORARY_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Removes the files of the temporary recordings folder `folder` last written more than
+/// [`TEMPORARY_KEPT`] before `now`, and returns how many went. Only plain files right in
+/// the folder: no subfolder, no link, nothing outside it. A file that cannot be removed
+/// (open in a clip window) stays until a later start.
+pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        // The entry's own type: a link is not followed.
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|written| {
+                now.duration_since(written)
+                    .is_ok_and(|age| age > TEMPORARY_KEPT)
+            });
+        if !old {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) => info!("record: a temporary clip stays: {e}"),
+        }
+    }
+    removed
+}
+
+/// At Core's start: removes the clips of the temporary recordings folder of `data_dir`
+/// over a day old ([`sweep_temporary`]), on a thread of its own. No folder (auto-save never
+/// turned off): nothing starts.
+pub(crate) fn sweep_temporary_at_start(data_dir: &Path) {
+    let folder = snip_ipc::temporary_recordings_folder(data_dir);
+    if !folder.is_dir() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("facet-temporary-sweep".into())
+        .spawn(move || {
+            let removed = sweep_temporary(&folder, SystemTime::now());
+            if removed > 0 {
+                info!(removed, "record: temporary clips over a day old removed");
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("record: no thread to remove old temporary clips: {e}");
+    }
+}
+
+/// What a selection records: a zone clipped to the monitor holding most of it, or a
+/// window. Refused when under 16 by 16 pixels once even.
+pub(crate) fn target_for(selection: &RecordSelection) -> Result<Target, RecordRefusal> {
+    match selection {
+        RecordSelection::Zone { zone, monitors } => {
+            let (i, rect) = recording_zone(*zone, monitors).ok_or(RecordRefusal::ZoneTooSmall)?;
+            let monitor = monitors.get(i).ok_or(RecordRefusal::ZoneTooSmall)?;
+            if !zone_is_recordable(rect.size()) {
+                return Err(RecordRefusal::ZoneTooSmall);
+            }
+            Ok(Target::Zone {
+                monitor: (*monitor).into(),
+                rect: rect.into(),
+            })
+        }
+        RecordSelection::Window { hwnd, bounds } => {
+            if !zone_is_recordable(bounds.size()) {
+                return Err(RecordRefusal::ZoneTooSmall);
+            }
+            Ok(Target::Window {
+                hwnd: *hwnd,
+                bounds: (*bounds).into(),
+            })
+        }
+    }
+}
+
+/// The line of a clip that was saved but stopped by something else than the user.
+fn finished_line(stopped: StopReason) -> Option<&'static str> {
+    match stopped {
+        StopReason::User | StopReason::TargetClosed => None,
+        StopReason::DiskFull => Some(DISK_FULL),
+        StopReason::WriteFailed => Some(WRITE_FAILED),
+        StopReason::DisplayLost => Some(DISPLAY_LOST),
+        StopReason::EncoderFailed => Some(ENCODER_FAILED),
+        StopReason::HelperCrashed => Some(HELPER_CRASHED),
+        StopReason::NoMediaFeatures => Some(NO_MEDIA),
+    }
+}
+
+/// The title of a recording that left no clip.
+fn failed_title(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::NoMediaFeatures => NO_MEDIA_TITLE,
+        _ => STOPPED_TITLE,
+    }
+}
+
+/// The line of a recording that left no clip.
+fn failed_line(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::NoMediaFeatures => NO_MEDIA,
+        StopReason::DiskFull => DISK_FULL,
+        StopReason::WriteFailed => WRITE_FAILED,
+        StopReason::DisplayLost => DISPLAY_LOST,
+        StopReason::User
+        | StopReason::TargetClosed
+        | StopReason::EncoderFailed
+        | StopReason::HelperCrashed => FAILED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each of the seven messages a recording can end with fits the corner card's room,
+    /// title on one line and line on the lines it is given, at 100, 125 and 150 %, both as
+    /// a message and as a saved clip's warning: none ends with "…". Measured with the
+    /// renderer's own text layout (software, nothing shown).
+    #[test]
+    fn every_message_fits_the_card() {
+        use snip_render::{Backend, PreviewNote, Renderer, fit_clip_lines, preview_text_fits};
+        let messages = [
+            (STOPPED_TITLE, DISK_FULL),
+            (STOPPED_TITLE, WRITE_FAILED),
+            (STOPPED_TITLE, DISPLAY_LOST),
+            (STOPPED_TITLE, ENCODER_FAILED),
+            (STOPPED_TITLE, HELPER_CRASHED),
+            (STOPPED_TITLE, FAILED),
+            (NO_MEDIA_TITLE, NO_MEDIA),
+            (WITHOUT_SOUND_TITLE, WITHOUT_SOUND),
+            (COPY_FAILED_TITLE, COPY_FAILED),
+        ];
+        let Ok(renderer) = Renderer::new(Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let Ok(mut target) = renderer.offscreen(snip_geometry::Size { w: 8, h: 8 }) else {
+            panic!("no target");
+        };
+        let Ok(mut p) = target.begin() else {
+            panic!("cannot paint");
+        };
+        for (title, line) in messages {
+            let warning = ClipWarning::new(title, line);
+            let notes = [
+                PreviewNote::ClipMessage(warning),
+                PreviewNote::ClipSaved {
+                    warning: Some(warning),
+                },
+            ];
+            for scale in [100, 125, 150] {
+                for mut note in notes.clone() {
+                    // As the card's window does before it places the card.
+                    assert!(fit_clip_lines(&renderer, &mut note, scale).is_ok());
+                    assert!(
+                        preview_text_fits(&mut p, &note, scale),
+                        "{title} / {line} at {scale} %"
+                    );
+                }
+            }
+        }
+        assert!(p.finish().is_ok());
+    }
+
+    /// The start's clean-up of the temporary recordings folder removes a file over a day
+    /// old and keeps a newer one, and a folder inside it with what is in that.
+    #[test]
+    fn the_temporary_folder_loses_only_files_over_a_day_old() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let dir = root.join("target").join("tmp").join("record-sweep");
+        let _ = std::fs::remove_dir_all(&dir);
+        let inner = dir.join("inner");
+        assert!(std::fs::create_dir_all(&inner).is_ok());
+        let now = SystemTime::now();
+        let write = |path: &Path, age: Duration| {
+            assert!(std::fs::write(path, b"clip").is_ok());
+            let file = std::fs::File::options().write(true).open(path);
+            assert!(file.and_then(|f| f.set_modified(now - age)).is_ok());
+        };
+        let (old, new, nested) = (
+            dir.join("Screen Recording 1.mp4"),
+            dir.join("Screen Recording 2.mp4"),
+            inner.join("Screen Recording 3.mp4"),
+        );
+        write(&old, TEMPORARY_KEPT + Duration::from_secs(60));
+        write(&new, TEMPORARY_KEPT - Duration::from_secs(60));
+        write(&nested, TEMPORARY_KEPT * 2);
+        assert_eq!(sweep_temporary(&dir, now), 1);
+        assert!(!old.exists() && new.exists() && nested.exists());
+        // No folder: nothing to do.
+        assert_eq!(sweep_temporary(&dir.join("missing"), now), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_zone_on_no_monitor_or_too_small_is_refused() {
+        let monitors = vec![r(0, 0, 1920, 1080)];
+        let off = RecordSelection::Zone {
+            zone: r(2000, 0, 2400, 400),
+            monitors: monitors.clone(),
+        };
+        assert_eq!(target_for(&off), Err(RecordRefusal::ZoneTooSmall));
+        // 17 wide is 16 once even; 15 high is not enough.
+        let thin = RecordSelection::Zone {
+            zone: r(0, 0, 17, 15),
+            monitors,
+        };
+        assert_eq!(target_for(&thin), Err(RecordRefusal::ZoneTooSmall));
+    }
+
+    /// The answer to Stop (`Finishing`) handled after the report
+    /// `Finished` does not set the recording going again.
+    #[test]
+    fn an_answer_handled_after_a_newer_report_is_not_applied() {
+        let mut r = Recorder::new(
+            Box::new(|_| Err(snip_win::WinError::new("none", 1))),
+            "pipe".into(),
+            Vec::new(),
+            Arc::new(|_| {}),
+        );
+        r.phase = Phase::Live(RecState::Recording {
+            elapsed_ms: 2000,
+            mic: MicState::Off,
+        });
+        let _ = r.on_state(RecState::Discarded);
+        let late = Ok(VideoReply::State {
+            state: RecState::Finishing,
+        });
+        assert!(r.on_reply(0, false, false, late, None).is_empty());
+        assert!(!r.active());
+        // A Start's answer before any report: taken.
+        r.phase = Phase::Starting;
+        let first = Ok(VideoReply::State {
+            state: RecState::Countdown { seconds_left: 3 },
+        });
+        let _ = r.on_reply(0, true, false, first, None);
+        assert!(r.counting_down());
+    }
+
+    /// The facet-video.exe Core started only forwarded (its exit came
+    /// first), and the helper that outlived an earlier Core refuses the Start. Core says so
+    /// and is idle, not stuck "starting" behind the adoption that the answer brings.
+    #[test]
+    fn a_start_refused_by_a_helper_being_adopted_ends_the_recording() {
+        let mut r = Recorder::new(
+            Box::new(|_| Err(snip_win::WinError::new("none", 1))),
+            "pipe".into(),
+            Vec::new(),
+            Arc::new(|_| {}),
+        );
+        r.serial = 1;
+        r.phase = Phase::Starting;
+        assert!(r.on_exit(1, u32::from(HELPER_FORWARDED_EXIT)).is_empty());
+        assert!(r.active());
+        let refused = Ok(VideoReply::Refused {
+            reason: ALREADY_RUNNING.into(),
+        });
+        // The answering helper: this test's own process stands in for it.
+        let shown = r.on_reply(1, true, false, refused, Some(std::process::id()));
+        assert_eq!(
+            shown,
+            [Ending::Message {
+                title: STOPPED_TITLE,
+                line: FAILED,
+            }]
+        );
+        assert!(!r.active());
+    }
+
+    /// On Windows without its media features, facet-video.exe cannot load
+    /// Media Foundation (its exit at start) or Media Foundation is not there (its report):
+    /// either way Core says so in Facet's own words, not the generic message.
+    #[test]
+    fn windows_without_media_features_gets_its_own_message() {
+        let no_media = [Ending::Message {
+            title: NO_MEDIA_TITLE,
+            line: NO_MEDIA,
+        }];
+        let mut r = Recorder::new(
+            Box::new(|_| Err(snip_win::WinError::new("none", 1))),
+            "pipe".into(),
+            Vec::new(),
+            Arc::new(|_| {}),
+        );
+        r.serial = 1;
+        r.phase = Phase::Starting;
+        assert_eq!(r.on_exit(1, DLL_NOT_FOUND_EXIT), no_media);
+        assert!(!r.active());
+        r.phase = Phase::Starting;
+        let failed = RecState::Failed {
+            reason: StopReason::NoMediaFeatures,
+        };
+        assert_eq!(r.on_state(failed), no_media);
+        assert!(!r.active());
+    }
+
+    fn quiet_recorder() -> Recorder {
+        Recorder::new(
+            Box::new(|_| Err(snip_win::WinError::new("none", 1))),
+            "pipe".into(),
+            Vec::new(),
+            Arc::new(|_| {}),
+        )
+    }
+
+    fn finished(stopped: StopReason, without_sound: bool, opened: bool) -> RecState {
+        RecState::Finished {
+            path: PathBuf::from("clip.mp4"),
+            duration_ms: 4000,
+            stopped,
+            without_sound,
+            thumbnail: None,
+            opened,
+        }
+    }
+
+    /// A clip the helper opened for review shows no notice, only missing sound as a
+    /// message; one it did not open (a recording that stopped by itself, a job that did not
+    /// ask, a window that could not open) shows its notice at once.
+    #[test]
+    fn a_clip_opened_for_review_shows_no_notice() {
+        let mut r = quiet_recorder();
+        assert_eq!(r.on_state(finished(StopReason::User, false, true)), []);
+        assert_eq!(
+            r.on_state(finished(StopReason::User, true, true)),
+            [Ending::Message {
+                title: WITHOUT_SOUND_TITLE,
+                line: WITHOUT_SOUND,
+            }]
+        );
+        let notice = |warning| {
+            [Ending::Saved {
+                path: PathBuf::from("clip.mp4"),
+                thumbnail: None,
+                warning,
+            }]
+        };
+        assert_eq!(
+            r.on_state(finished(StopReason::User, false, false)),
+            notice(None)
+        );
+        assert_eq!(
+            r.on_state(finished(StopReason::DiskFull, false, false)),
+            notice(Some(ClipWarning::new(STOPPED_TITLE, DISK_FULL)))
+        );
+    }
+
+    /// A recorder whose launcher counts its starts and hands out stand-in helpers, its events
+    /// on a channel, and a stand-in helper's pipe that passes on each request it gets.
+    struct Ahead {
+        recorder: Recorder,
+        starts: Arc<std::sync::Mutex<u32>>,
+        events: mpsc::Receiver<VideoEvent>,
+        requests: mpsc::Receiver<VideoRequest>,
+        _exits: Arc<std::sync::Mutex<Vec<mpsc::Sender<u32>>>>,
+        _server: snip_ipc::Server,
+    }
+
+    impl Ahead {
+        fn new(test: &str) -> Ahead {
+            let core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-{test}", std::process::id());
+            let (req_tx, requests) = mpsc::channel();
+            let req_tx = std::sync::Mutex::new(req_tx);
+            let server = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+                &snip_ipc::video_pipe_name(&core_pipe),
+                move |r| {
+                    let _ = req_tx.lock().unwrap().send(r);
+                    VideoReply::Ok
+                },
+            )
+            .unwrap();
+            let starts = Arc::new(std::sync::Mutex::new(0));
+            let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (counted, kept) = (Arc::clone(&starts), Arc::clone(&exits));
+            let (ev_tx, events) = mpsc::channel();
+            let ev_tx = std::sync::Mutex::new(ev_tx);
+            let recorder = Recorder::new(
+                Box::new(move |_| {
+                    *counted.lock().unwrap() += 1;
+                    let (tx, rx) = mpsc::channel();
+                    kept.lock().unwrap().push(tx);
+                    Ok(VideoChild::simulated(rx))
+                }),
+                core_pipe,
+                Vec::new(),
+                Arc::new(move |e| {
+                    let _ = ev_tx.lock().unwrap().send(e);
+                }),
+            );
+            Ahead {
+                recorder,
+                starts,
+                events,
+                requests,
+                _exits: exits,
+                _server: server,
+            }
+        }
+
+        fn starts(&self) -> u32 {
+            *self.starts.lock().unwrap()
+        }
+
+        /// Hands the next launch's result to the recorder, as Core's UI thread does.
+        fn take_launch(&mut self) {
+            let wait = Duration::from_secs(5);
+            loop {
+                match self.events.recv_timeout(wait) {
+                    Ok(VideoEvent::Launched { child, result }) => {
+                        assert!(self.recorder.on_launched(child, result).is_empty());
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("no launch: {e}"),
+                }
+            }
+        }
+
+        /// No launch comes back for a while (other events are passed over).
+        fn no_launch(&self) {
+            let end = Instant::now() + AHEAD_DELAY * 4;
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                match self.events.recv_timeout(left) {
+                    Ok(VideoEvent::Launched { .. }) => panic!("a second helper was started"),
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        }
+
+        /// The next request the stand-in helper got.
+        fn next_request(&self) -> VideoRequest {
+            self.requests
+                .recv_timeout(Duration::from_secs(5))
+                .expect("no request reached the helper")
+        }
+    }
+
+    /// The overlay's Record side starts one helper ahead, however often the sides are
+    /// switched, and Start sends the job to it without starting another.
+    #[test]
+    fn the_record_side_starts_one_helper_ahead_and_start_uses_it() {
+        let mut a = Ahead::new("ahead-start");
+        a.recorder.sync_ahead(true, false, true);
+        a.recorder.sync_ahead(true, true, true);
+        a.take_launch();
+        a.recorder.sync_ahead(true, false, true);
+        a.recorder.sync_ahead(true, true, true);
+        a.no_launch();
+        assert_eq!(a.starts(), 1);
+
+        // The repository's own folder, with no `..` in it: the job's paths are checked.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let dir = root.join("target").join("tmp").join("record-ahead");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.folder = dir.join("videos").to_string_lossy().into_owned();
+        let selection = RecordSelection::Zone {
+            zone: r(0, 0, 400, 300),
+            monitors: vec![r(0, 0, 1920, 1080)],
+        };
+        let data = dir.join("data");
+        assert_eq!(a.recorder.start(&settings, &data, "s", selection), Ok(()));
+        assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
+        assert_eq!(a.starts(), 1);
+        // Closing the overlay after Start leaves the recording's helper alone.
+        a.recorder.sync_ahead(false, false, true);
+        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The overlay closing without a recording tells the helper started ahead to end; the
+    /// next opening on the Record side starts one again once it has ended.
+    #[test]
+    fn closing_without_a_recording_ends_the_helper_started_ahead() {
+        let mut a = Ahead::new("ahead-close");
+        a.recorder.sync_ahead(true, true, true);
+        a.take_launch();
+        a.recorder.sync_ahead(false, false, true);
+        assert_eq!(a.next_request(), VideoRequest::Finish);
+        // Told once only.
+        a.recorder.sync_ahead(false, false, true);
+        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(a.recorder.on_exit(a.recorder.serial, 0).is_empty());
+        a.recorder.sync_ahead(true, true, true);
+        a.take_launch();
+        assert_eq!(a.starts(), 2);
+        // Recording off: no start ahead.
+        a.recorder.sync_ahead(false, false, false);
+        assert_eq!(a.next_request(), VideoRequest::Finish);
+        assert!(a.recorder.on_exit(a.recorder.serial, 0).is_empty());
+        a.recorder.sync_ahead(true, true, false);
+        a.no_launch();
+        assert_eq!(a.starts(), 2);
+    }
+
+    /// The helper given the job ends before reporting any state for it (one that was
+    /// ending as the job reached it): a new helper is started and given the same job, once;
+    /// a second such end stops the recording with a message, as before.
+    #[test]
+    fn a_helper_ending_before_the_job_is_reported_gets_the_job_resent_once() {
+        let mut a = Ahead::new("resend");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let dir = root.join("target").join("tmp").join("record-resend");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.folder = dir.join("videos").to_string_lossy().into_owned();
+        let selection = RecordSelection::Zone {
+            zone: r(0, 0, 400, 300),
+            monitors: vec![r(0, 0, 1920, 1080)],
+        };
+        let data = dir.join("data");
+        assert_eq!(a.recorder.start(&settings, &data, "s", selection), Ok(()));
+        let VideoRequest::Start { job: first } = a.next_request() else {
+            panic!("no job sent");
+        };
+        assert_eq!(a.starts(), 1);
+
+        assert!(a.recorder.on_exit(a.recorder.serial, 0).is_empty());
+        assert_eq!(a.starts(), 2);
+        assert_eq!(a.next_request(), VideoRequest::Start { job: first });
+        assert!(a.recorder.active());
+
+        let shown = a.recorder.on_exit(a.recorder.serial, 0);
+        assert_eq!(
+            shown,
+            [Ending::Message {
+                title: STOPPED_TITLE,
+                line: HELPER_CRASHED,
+            }]
+        );
+        assert_eq!(a.starts(), 2);
+        assert!(!a.recorder.active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_saved_clip_s_message_follows_why_it_stopped() {
+        assert_eq!(finished_line(StopReason::User), None);
+        assert_eq!(finished_line(StopReason::DiskFull), Some(DISK_FULL));
+        assert_eq!(failed_line(StopReason::EncoderFailed), FAILED);
+    }
+}

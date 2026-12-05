@@ -1,0 +1,1307 @@
+//! The GIF panel in the clip window: Ctrl+G or Create GIF opens it over
+//! the clip bar (the too-long dialog first for a clip, or kept part, over 30 s); the size
+//! estimate, Export and Copy run on workers that report back as the trim does
+//! ([`Done`]); the panel, the dialog, the "…" turning into the size and the buttons
+//! turning into the progress row all fade (the flyouts' 250 ms in and 167 ms out, the
+//! tooltips' 167 ms cross-fade). The dialog's Continue opens the panel at once, under the
+//! dialog as it fades out.
+//!
+//! The pure part (the choice, the estimates, the work) is [`crate::gif_panel`].
+
+use super::*;
+
+use std::cell::Cell;
+
+use snip_media::{GIF_MAX_SECONDS, GifSizes, estimate_gif_sizes, export_gif};
+use snip_render::{GIF_WIDTHS, GifPanelState, gif_too_long_dialog, paint_gif_too_long_dialog};
+
+use super::temp_work::TempWorker;
+use super::trimming::RemoveOnDrop;
+use crate::gif_panel::{
+    COPIES_KEPT, COPY_FOLDER, GIF_DONE, GIF_FAILED, GifPanel, copy_path, gif_name, keep_newest,
+    remember, remembered,
+};
+
+/// Size estimates a window keeps (clip, range and width each).
+const ESTIMATES_KEPT: usize = 12;
+
+/// The G and E keys.
+const VK_G: u16 = 0x47;
+const VK_E: u16 = 0x45;
+
+/// Export's Save dialog: owner window, suggested name, folder; the path chosen.
+pub type SaveDialog = Arc<dyn Fn(isize, &str, &Path) -> Option<PathBuf> + Send + Sync>;
+/// Puts files on the clipboard.
+pub type Clipboard = Arc<dyn Fn(&[PathBuf]) -> Result<(), String> + Send + Sync>;
+
+/// What the GIF panel's workers call outside the process: the real ones by default; tests
+/// put their own in ([`ClipWindow::set_gif_seams`]).
+#[derive(Clone)]
+pub struct GifSeams {
+    /// Export's Save dialog.
+    pub save_dialog: SaveDialog,
+    /// Copy's clipboard.
+    pub clipboard: Clipboard,
+    /// Where Copy writes its GIFs; `None`: the data folder's `gif` folder.
+    pub copy_folder: Option<PathBuf>,
+}
+
+impl Default for GifSeams {
+    fn default() -> GifSeams {
+        GifSeams {
+            save_dialog: Arc::new(snip_output::save_gif_dialog),
+            clipboard: Arc::new(|files: &[PathBuf]| {
+                snip_output::copy_files(files).map_err(|e| e.to_string())
+            }),
+            copy_folder: None,
+        }
+    }
+}
+
+/// How a GIF job ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GifEnd {
+    /// Exported: the GIF written (removed still if a cancel or a closed window comes
+    /// before the window takes it).
+    Done(PathBuf),
+    /// Copied and on the clipboard: done for good. Nothing removes this GIF, whatever
+    /// comes after (a cancel, a closed window, a stale end): the clipboard points to it.
+    Copied(PathBuf),
+    /// Cancelled (or Export's dialog closed): no file.
+    Cancelled,
+    /// Failed: no file.
+    Failed,
+}
+
+/// The window's GIF panel and its motion.
+pub(super) struct GifUi {
+    /// The panel (while it asks, opens, shows or closes).
+    pub(super) panel: Option<GifPanel>,
+    /// The panel's controls, placed.
+    bar: Option<Bar>,
+    /// The too-long dialog's controls, placed.
+    dialog: Option<Bar>,
+    shown: Presence,
+    dialog_shown: Presence,
+    /// Button, radio-card and chip blends inside the panel and the too-long dialog.
+    panel_anims: BarAnimations,
+    dialog_anims: BarAnimations,
+    /// Checked radio dot radii (`[High, Low]`): 6 -> 7 -> 5 DIP over 83 ms decelerate.
+    radio_dots: [ScalarBlend; 2],
+    /// Sliding width-chip pill index (`0.0..=2.0`) over 167 ms decelerate.
+    width_pill: ScalarBlend,
+    /// Smoothed progress bar fill (`0.0..=1.0`) over 167 ms decelerate.
+    progress_chase: ScalarBlend,
+    /// "…" turning into the size, and the buttons into the progress row.
+    size: Presence,
+    work: Presence,
+    /// The progress row as it was, while it fades back into the buttons (a failure) or the
+    /// panel closes on a finished job.
+    work_ghost: Option<(bool, u8)>,
+    /// The size as it was (or "Size unknown", `None`), while it fades back into "…" (a
+    /// width not estimated yet).
+    size_ghost: Option<Option<u64>>,
+    /// Estimates made in this window: clip, range, width.
+    cache: Vec<(PathBuf, Option<TrimRange>, u32, GifSizes)>,
+    backdrop: Backdrop,
+    dialog_backdrop: Backdrop,
+    pressed: Option<ControlId>,
+    /// Something of the panel moved at the last frame.
+    moved: bool,
+    /// Dialog smoke opacity moved at the last frame (only smoke changes need `whole = true`).
+    dialog_smoke_moved: bool,
+    pub(super) seams: GifSeams,
+}
+
+impl GifUi {
+    pub(super) fn new(animate: bool) -> GifUi {
+        GifUi {
+            panel: None,
+            bar: None,
+            dialog: None,
+            shown: Presence::new(FLYOUT, animate),
+            dialog_shown: Presence::new(FLYOUT, animate),
+            panel_anims: BarAnimations::new(animate),
+            dialog_anims: BarAnimations::new(animate),
+            radio_dots: [ScalarBlend::new(6.0, STATE_BLEND); 2],
+            width_pill: ScalarBlend::new(1.0, FAST_EASE),
+            progress_chase: ScalarBlend::new(0.0, FAST_EASE),
+            size: Presence::new(TIP, animate),
+            work: Presence::new(TIP, animate),
+            work_ghost: None,
+            size_ghost: None,
+            cache: Vec::new(),
+            backdrop: Backdrop::new(0.0),
+            dialog_backdrop: Backdrop::new(0.0),
+            pressed: None,
+            moved: false,
+            dialog_smoke_moved: false,
+            seams: GifSeams::default(),
+        }
+    }
+
+    pub(super) fn new_backdrops(&mut self) {
+        self.backdrop = Backdrop::new(0.0);
+        self.dialog_backdrop = Backdrop::new(0.0);
+    }
+
+    fn running(&self, now: Instant, animate: bool) -> bool {
+        self.shown.running(now)
+            || self.dialog_shown.running(now)
+            || self.size.running(now)
+            || self.work.running(now)
+            || self.panel_anims.running(now)
+            || self.dialog_anims.running(now)
+            || self.radio_dots[0].running(now, animate)
+            || self.radio_dots[1].running(now, animate)
+            || self.width_pill.running(now, animate)
+            || self.progress_chase.running(now, animate)
+    }
+
+    /// The too-long dialog's Continue at `now`: the dialog fades out and the panel opens at
+    /// once, under it (it is painted first), as a flyout replaced by another does.
+    fn dialog_continues(&mut self, now: Instant) {
+        self.dialog_shown.set(false, now);
+        self.shown.set(true, now);
+    }
+
+    /// The too-long dialog's motion at `now`: its buttons' blends, and its opacity and its
+    /// scale's progress each on their own curve, as a flyout's opacity and slide (closing,
+    /// it fades out evenly while its scale accelerates).
+    fn dialog_motion(&self, now: Instant) -> Motion {
+        let mut m = self.dialog_anims.motion(now);
+        set_flyout_motion(&mut m, &self.dialog_shown, now);
+        m
+    }
+
+    /// Whether it needs frames: moving, or one more after it moved.
+    pub(super) fn moving(&self, now: Instant, animate: bool) -> bool {
+        self.moved || self.dialog_smoke_moved || self.running(now, animate)
+    }
+
+    /// How far a presence is in, 0.0 to 1.0.
+    fn amount(p: &Presence, now: Instant) -> f32 {
+        match p.at(now) {
+            Some(a) => a.opacity.clamp(0.0, 1.0),
+            None if p.shown() => 1.0,
+            None => 0.0,
+        }
+    }
+}
+
+/// The continuous chip index for `width` in `GIF_WIDTHS`.
+fn width_index(width: u32) -> f32 {
+    GIF_WIDTHS.iter().position(|&w| w == width).unwrap_or(0) as f32
+}
+
+/// Export or Copy's GIF of `src` (`range`, `opts`) into `to` (through a temporary beside
+/// it); `percent` is told each whole percent; `cancel` stops it. A cancelled or failed
+/// job leaves no file, even one that finished as it was cancelled.
+fn write_gif(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: snip_media::GifOptions,
+    to: &Path,
+    cancel: &AtomicBool,
+    percent: &dyn Fn(u8),
+) -> GifEnd {
+    let told = Cell::new(0u8);
+    let r = export_gif(src, range, opts, to, |share| {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let p = ((share * 100.0).floor() as u32).min(100) as u8;
+        if p != told.get() {
+            told.set(p);
+            percent(p);
+        }
+        true
+    });
+    match r {
+        Ok(()) if cancel.load(Ordering::Relaxed) => {
+            let _ = std::fs::remove_file(to);
+            GifEnd::Cancelled
+        }
+        Ok(()) => GifEnd::Done(to.to_path_buf()),
+        Err(MediaError::Cancelled) => GifEnd::Cancelled,
+        Err(e) => {
+            warn!("clip: cannot make the GIF: {e}");
+            GifEnd::Failed
+        }
+    }
+}
+
+impl State {
+    // ---------- The GIF panel ----------
+
+    /// Whether the GIF panel shows (not closing, not asking).
+    pub(super) fn gif_open(&self) -> bool {
+        self.gif.panel.as_ref().is_some_and(|g| !g.asking) && self.gif.shown.shown()
+    }
+
+    fn gif_asking(&self) -> bool {
+        self.gif.dialog_shown.shown()
+    }
+
+    fn gif_working(&self) -> bool {
+        self.gif.panel.as_ref().is_some_and(GifPanel::working)
+    }
+
+    /// Ctrl+G, Create GIF: the panel (or, for more than 30 s, the too-long dialog first),
+    /// over the kept part in trim mode. Again while it shows: it closes.
+    pub(super) fn gif_requested(&mut self, now: Instant, from_keys: bool) {
+        if self.gif_open() {
+            if !self.gif_working() {
+                self.close_gif(now);
+            }
+            return;
+        }
+        if self.gif_asking()
+            || self.player.is_none()
+            || self.frames == 0
+            || self.preparing()
+            || self.trim_job.is_some()
+        {
+            return;
+        }
+        if self.flyout_open() {
+            self.close_flyout(now);
+        }
+        if self.timeline_hover || self.handle_hover.is_some() {
+            self.timeline_hover = false;
+            self.handle_hover = None;
+            self.sync_timeline_motion(now);
+        }
+        self.rest_on(None, now);
+        self.tip_presence.set(false, now);
+        let range = self.trim.map(|t| t.range);
+        let mut panel = GifPanel::open(self.video, self.fps(), self.frames, range, remembered());
+        // Estimates made before for this clip and range are taken again.
+        for (path, r, w, s) in &self.gif.cache {
+            if *path == self.path && *r == range {
+                panel.seed(*w, *s);
+            }
+        }
+        info!(asking = panel.asking, "clip: GIF");
+        let asking = panel.asking;
+        self.gif.panel = Some(panel);
+        self.gif.work_ghost = None;
+        if asking {
+            self.gif.dialog_shown.set(true, now);
+            self.gif.dialog_backdrop = Backdrop::new(0.0);
+            self.focus = from_keys.then_some(ControlId::GifContinue);
+            self.relayout_gif();
+            let mut anims = BarAnimations::new(self.animate);
+            if let Some(d) = &self.gif.dialog {
+                anims.bar_at_once(d);
+                anims.update(d, None, now);
+            }
+            self.gif.dialog_anims = anims;
+            self.bar.hover(None);
+            self.whole = true;
+        } else {
+            self.show_gif_panel(now, from_keys);
+        }
+    }
+
+    fn show_gif_panel(&mut self, now: Instant, from_keys: bool) {
+        self.gif.size = if self.gif_bytes_known() {
+            // Estimate already cached: show settled at 1.0 without fading from "…".
+            settled_presence(TIP, self.animate, now)
+        } else {
+            Presence::new(TIP, self.animate)
+        };
+        self.gif.work = Presence::new(TIP, self.animate);
+        self.gif.size_ghost = None;
+        self.gif.progress_chase.snap(0.0);
+        if let Some(g) = &self.gif.panel {
+            self.gif.width_pill.snap(width_index(g.choice.width));
+        }
+        for dot in &mut self.gif.radio_dots {
+            dot.snap(6.0);
+        }
+        self.gif.shown.set(true, now);
+        self.gif.backdrop = Backdrop::new(0.0);
+        self.focus = if from_keys {
+            self.gif
+                .panel
+                .as_ref()
+                .map(|g| quality_id(g.choice.quality))
+        } else {
+            None
+        };
+        self.relayout_gif();
+        let mut anims = BarAnimations::new(self.animate);
+        if let Some(b) = &self.gif.bar {
+            anims.bar_at_once(b);
+            anims.update(b, None, now);
+        }
+        self.gif.panel_anims = anims;
+        self.sync_gif_radio_dots(now);
+        self.bar.hover(None);
+        self.parts.push(self.time_area());
+        self.gif_estimate();
+    }
+
+    fn gif_bytes_known(&self) -> bool {
+        self.gif.panel.as_ref().is_some_and(GifPanel::size_settled)
+    }
+
+    /// The panel closes (Esc, a click outside, Create GIF again, a finished job): its
+    /// estimate stops.
+    fn close_gif(&mut self, now: Instant) {
+        if let Some(r) = self.gif_area() {
+            self.parts.push(r);
+        }
+        if let Some(g) = self.gif.panel.as_mut() {
+            g.stop_estimate();
+        }
+        self.gif.shown.set(false, now);
+        self.gif.pressed = None;
+        if self.focus.is_some_and(is_gif_control) {
+            self.focus = (self.trim.is_none()).then_some(ControlId::ClipGif);
+        }
+        if !self.animate {
+            self.drop_gif();
+        }
+        self.bar.hover(self.pointer);
+        self.parts.push(self.time_area());
+    }
+
+    fn drop_gif(&mut self) {
+        if let Some(r) = self.gif_area() {
+            self.parts.push(r);
+        }
+        self.gif.panel = None;
+        self.gif.bar = None;
+        self.gif.work_ghost = None;
+    }
+
+    /// The too-long dialog's Continue (`go_on`) or Cancel.
+    fn gif_answer(&mut self, go_on: bool, now: Instant) {
+        let Some(panel) = self.gif.panel.take() else {
+            return;
+        };
+        let from_keys = self.focus.is_some();
+        self.gif.dialog_shown.set(false, now);
+        self.gif.pressed = None;
+        self.whole = true;
+        match panel.answer(go_on) {
+            Some(p) => {
+                self.gif.panel = Some(p);
+                // At once, under the leaving dialog and its smoke.
+                self.gif.dialog_continues(now);
+                self.show_gif_panel(now, from_keys);
+            }
+            None => {
+                self.focus = (from_keys && self.trim.is_none()).then_some(ControlId::ClipGif);
+                self.bar.hover(self.pointer);
+                self.relayout_gif();
+            }
+        }
+    }
+
+    /// The panel's area, its shadow and slide included.
+    fn gif_area(&self) -> Option<Rect> {
+        self.gif
+            .bar
+            .as_ref()
+            .map(|b| grow(b.rect, self.px(SHADOW_DIP)))
+    }
+
+    /// The too-long dialog's box and its shadow (for dirty-rect repaints while settled).
+    fn dialog_area(&self) -> Option<Rect> {
+        self.gif
+            .dialog
+            .as_ref()
+            .map(|d| grow(d.rect, self.px(SHADOW_DIP)))
+    }
+
+    /// Updates the checked radio card's inner dot (6 -> 7 hover -> 5 press, 83 ms decelerate).
+    fn sync_gif_radio_dots(&mut self, now: Instant) {
+        let working = self.gif_working();
+        let mut dirty = false;
+        for (i, id) in [ControlId::GifHigh, ControlId::GifLow]
+            .into_iter()
+            .enumerate()
+        {
+            let target = self
+                .gif
+                .bar
+                .as_ref()
+                .filter(|_| self.gif_open() && !working)
+                .and_then(|b| b.controls.iter().find(|c| c.id == id))
+                .filter(|c| c.state == ControlState::Checked)
+                .map_or(6.0, |c| {
+                    if self.gif.pressed == Some(id) {
+                        5.0
+                    } else if self.pointer.is_some_and(|p| c.rect.contains(p)) {
+                        7.0
+                    } else {
+                        6.0
+                    }
+                });
+            dirty |= self.gif.radio_dots[i].set(target, now, self.animate);
+        }
+        if dirty && let Some(r) = self.gif_area() {
+            self.parts.push(r);
+        }
+    }
+
+    /// What the panel shows at `now`, its cross-fades included.
+    fn gif_view(&self, now: Instant) -> Option<GifPanelState> {
+        let g = self.gif.panel.as_ref()?;
+        let mut v = g.view(
+            GifUi::amount(&self.gif.size, now),
+            GifUi::amount(&self.gif.work, now),
+        );
+        if v.progress.is_none() {
+            v.progress = self.gif.work_ghost;
+        }
+        if v.bytes.is_none()
+            && !v.size_unknown
+            && let Some(ghost) = self.gif.size_ghost
+        {
+            v.bytes = ghost;
+            v.size_unknown = ghost.is_none();
+        }
+        Some(v)
+    }
+
+    /// The panel and the dialog placed again (a new size, a choice, work starting).
+    pub(super) fn relayout_gif(&mut self) {
+        if let Some(r) = self.gif_area() {
+            self.parts.push(r);
+        }
+        let client = self.client_rect();
+        self.gif.dialog = (self.gif.dialog_shown.shown() || self.gif.dialog.is_some())
+            .then(|| gif_too_long_dialog(client, self.scale));
+        if let Some(d) = self.gif.dialog.as_mut() {
+            d.hover(self.pointer);
+        }
+        let Some(view) = self.gif_view(Instant::now()) else {
+            self.gif.bar = None;
+            return;
+        };
+        let anchor = match self.control_rect(ControlId::ClipGif) {
+            Some(r) if self.trim.is_none() => r,
+            _ => self.layout.bar,
+        };
+        let mut bar = crate::gif_panel::panel_bar(anchor, self.scale, &view, self.video.w);
+        bar.hover(self.pointer);
+        if let Some(id) = self.gif.pressed {
+            mark_pressed(&mut bar, id);
+        }
+        self.gif.bar = Some(bar);
+        if let Some(r) = self.gif_area() {
+            self.parts.push(r);
+        }
+    }
+
+    /// The size estimate for the width chosen, on a worker, unless it is made or being made.
+    fn gif_estimate(&mut self) {
+        let jobs = &mut self.jobs;
+        let Some(g) = self.gif.panel.as_mut() else {
+            return;
+        };
+        let Some(job) = g.wanted_estimate(|| {
+            *jobs += 1;
+            *jobs
+        }) else {
+            return;
+        };
+        let (src, range) = (self.path.clone(), g.range);
+        let spawned = self.spawn("facet-clip-gif-size", move || {
+            let t0 = Instant::now();
+            let cancel = Arc::clone(&job.cancel);
+            let r = estimate_gif_sizes(&src, range, job.width, GIF_MAX_SECONDS, || {
+                cancel.load(Ordering::Relaxed)
+            });
+            match &r {
+                Ok(s) => info!(
+                    ms = t0.elapsed().as_millis() as u64,
+                    width = job.width,
+                    high = s.high,
+                    low = s.low,
+                    "clip: GIF size estimated"
+                ),
+                Err(MediaError::Cancelled) => {}
+                Err(e) => warn!("clip: cannot estimate the GIF's size: {e}"),
+            }
+            Done::GifEstimated(job.id, r.ok())
+        });
+        if !spawned && let Some(g) = self.gif.panel.as_mut() {
+            g.stop_estimate();
+        }
+    }
+
+    pub(super) fn gif_estimated(&mut self, id: u64, sizes: Option<GifSizes>, now: Instant) {
+        let Some(g) = self.gif.panel.as_mut() else {
+            return;
+        };
+        let width = g.estimating().filter(|j| j.id == id).map(|j| j.width);
+        let (range, shown) = (g.range, g.estimated(id, sizes));
+        if let (Some(w), Some(s)) = (width, sizes) {
+            let key = (self.path.clone(), range, w);
+            let cache = &mut self.gif.cache;
+            cache.retain(|(p, r, cw, _)| (p, r, cw) != (&key.0, &key.1, &key.2));
+            cache.push((key.0, key.1, key.2, s));
+            if cache.len() > ESTIMATES_KEPT {
+                cache.remove(0);
+            }
+        }
+        if shown {
+            // "…" turns into the size.
+            self.gif.size_ghost = None;
+            self.gif.size.set(true, now);
+            if let Some(r) = self.gif_area() {
+                self.parts.push(r);
+            }
+        }
+    }
+
+    /// A panel control pressed (a click, or Enter or Space on its focus).
+    pub(super) fn gif_act(&mut self, id: ControlId, now: Instant) {
+        match id {
+            ControlId::GifContinue => self.gif_answer(true, now),
+            ControlId::GifCancel => self.gif_answer(false, now),
+            ControlId::GifHigh | ControlId::GifLow | ControlId::GifWidth(_) => {
+                let Some(g) = self.gif.panel.as_mut().filter(|_| self.gif.shown.shown()) else {
+                    return;
+                };
+                let before = g.size_settled().then(|| g.bytes());
+                let changed = match id {
+                    ControlId::GifHigh => g.set_quality(snip_media::GifQuality::High),
+                    ControlId::GifLow => g.set_quality(snip_media::GifQuality::Low),
+                    ControlId::GifWidth(w) => g.set_width(w),
+                    _ => false,
+                };
+                if !changed {
+                    return;
+                }
+                if let ControlId::GifWidth(w) = id {
+                    self.gif.width_pill.set(width_index(w), now, self.animate);
+                }
+                remember(g.choice);
+                if !g.size_settled() {
+                    // The size fades back into "…" until this width's estimate is there.
+                    if before.is_some() {
+                        self.gif.size_ghost = before;
+                    }
+                    self.gif.size.set(false, now);
+                } else if !self.gif.size.shown() {
+                    self.gif.size_ghost = None;
+                    self.gif.size.set(true, now);
+                }
+                self.relayout_gif();
+                self.sync_gif_radio_dots(now);
+                self.gif_estimate();
+            }
+            ControlId::GifExport => self.gif_start(false, now),
+            ControlId::GifCopy => self.gif_start(true, now),
+            _ => {}
+        }
+    }
+
+    /// Export (its Save dialog first) or Copy (`copying`), on a worker.
+    fn gif_start(&mut self, copying: bool, now: Instant) {
+        if !self.gif_open() || self.gif_working() {
+            return;
+        }
+        self.jobs += 1;
+        let id = self.jobs;
+        let Some(g) = self.gif.panel.as_mut() else {
+            return;
+        };
+        let cancel = g.start_work(id, copying);
+        let (src, range, opts) = (self.path.clone(), g.range, g.options());
+        let seams = self.gif.seams.clone();
+        let owner = self.hwnd.0 as isize;
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        // Counted from here, so the helper does not end before a cancelled job has removed
+        // its temporary file.
+        let worker = TempWorker::new();
+        let spawned = std::thread::Builder::new()
+            .name("facet-clip-gif".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let told = |p: u8| {
+                    let _ = tx.send(Done::GifProgress(id, p));
+                    wake();
+                };
+                let end = if copying {
+                    copy_gif(&src, range, opts, &seams, &cancel, &told)
+                } else {
+                    export_to_chosen(&src, range, opts, &seams, owner, &cancel, &told)
+                };
+                info!(
+                    ms = t0.elapsed().as_millis() as u64,
+                    copying,
+                    ?end,
+                    "clip: GIF ended"
+                );
+                report_gif(end, &cancel, |e| tx.send(Done::GifEnded(id, e)).is_ok());
+                drop(worker);
+                wake();
+            });
+        if let Err(e) = spawned {
+            warn!("clip: no thread for the GIF: {e}");
+            if let Some(g) = self.gif.panel.as_mut() {
+                g.work_ended(id);
+            }
+            self.show_toast(ToastKind::Problem, GIF_FAILED);
+            return;
+        }
+        if copying {
+            self.gif_working_shows(now);
+        }
+    }
+
+    /// The progress row takes the buttons' place.
+    fn gif_working_shows(&mut self, now: Instant) {
+        self.gif.work_ghost = None;
+        self.gif.progress_chase.snap(0.0);
+        self.gif.work.set(true, now);
+        if self
+            .focus
+            .is_some_and(|f| matches!(f, ControlId::GifCopy | ControlId::GifExport))
+        {
+            self.focus = None;
+        }
+        self.relayout_gif();
+        self.sync_gif_radio_dots(now);
+    }
+
+    pub(super) fn gif_progress(&mut self, id: u64, percent: u8, now: Instant) {
+        let Some(g) = self.gif.panel.as_mut() else {
+            return;
+        };
+        let first = g
+            .work
+            .as_ref()
+            .is_some_and(|w| w.id == id && w.percent.is_none());
+        if !g.work_progress(id, percent) {
+            return;
+        }
+        if first {
+            // Export's dialog has given its path: the work shows.
+            self.gif_working_shows(now);
+        } else if let Some(r) = self.gif_area() {
+            self.parts.push(r);
+        }
+        self.gif
+            .progress_chase
+            .set(f32::from(percent.min(100)) / 100.0, now, self.animate);
+    }
+
+    pub(super) fn gif_ended(&mut self, id: u64, end: GifEnd, now: Instant) {
+        let Some(work) = self.gif.panel.as_mut().and_then(|g| g.work_ended(id)) else {
+            // Cancelled with Esc before its end came: what it wrote goes, off this thread.
+            // A Copy already on the clipboard stays, quietly.
+            if let GifEnd::Done(path) = end {
+                drop_elsewhere("facet-clip-gif", RemoveOnDrop(path));
+            }
+            return;
+        };
+        let shown = work.percent.map(|p| (work.copying, p));
+        match end {
+            GifEnd::Done(_) | GifEnd::Copied(_) => {
+                // The progress row glides to full as the panel closes.
+                self.gif.work_ghost = Some((work.copying, 100));
+                self.gif.progress_chase.set(1.0, now, self.animate);
+                self.relayout_gif();
+                self.close_gif(now);
+                self.show_toast(ToastKind::Done, GIF_DONE);
+                return;
+            }
+            GifEnd::Failed => self.show_toast(ToastKind::Problem, GIF_FAILED),
+            GifEnd::Cancelled => {}
+        }
+        self.gif_work_goes(shown, now);
+    }
+
+    /// The work stopped (cancelled, failed): the progress row `shown` fades back into the
+    /// buttons; the estimate goes on.
+    fn gif_work_goes(&mut self, shown: Option<(bool, u8)>, now: Instant) {
+        if shown.is_some() {
+            self.gif.work_ghost = shown;
+            self.gif.work.set(false, now);
+        }
+        self.relayout_gif();
+        if self.gif_open() {
+            self.gif_estimate();
+        }
+    }
+
+    /// Esc while Export or Copy runs: it stops, leaving no file.
+    fn gif_cancel_work(&mut self, now: Instant) {
+        let shown = self
+            .gif
+            .panel
+            .as_ref()
+            .and_then(|g| g.work.as_ref())
+            .and_then(|w| w.percent.map(|p| (w.copying, p)));
+        if let Some(g) = self.gif.panel.as_mut()
+            && g.cancel_work()
+        {
+            info!("clip: GIF cancelled");
+            self.gif_work_goes(shown, now);
+        }
+    }
+
+    // ---------- Keys and the mouse ----------
+
+    /// A key while the panel or the dialog shows: `Some(taken)`, or `None` when they do not
+    /// show. The dialog takes every key; the panel Esc (cancels work, else closes), Tab,
+    /// Enter and Space, Ctrl+G and Ctrl+E, and leaves the rest to the window.
+    pub(super) fn gif_key(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+        repeat: bool,
+        now: Instant,
+    ) -> Option<bool> {
+        let asking = self.gif_asking();
+        if !asking && !self.gif_open() {
+            return None;
+        }
+        let bar = if asking {
+            self.gif.dialog.as_ref()
+        } else {
+            self.gif.bar.as_ref()
+        };
+        if vk == VK_TAB.0 && !ctrl {
+            let next = bar.map(|b| b.next_focus(self.focus, shift));
+            self.set_focus(next);
+            if asking {
+                if let Some(r) = self.dialog_area() {
+                    self.parts.push(r);
+                }
+            } else if let Some(r) = self.gif_area() {
+                self.parts.push(r);
+            }
+            return Some(true);
+        }
+        // A held key does the panel's keys once; the window's (a held arrow) go on.
+        let panel_key = asking || ctrl || [VK_ESCAPE.0, VK_RETURN.0, VK_SPACE.0].contains(&vk);
+        if repeat && panel_key {
+            return Some(true);
+        }
+        if vk == VK_ESCAPE.0 {
+            if asking {
+                self.gif_answer(false, now);
+            } else if self.gif_working() {
+                // Not in the moment before Export's dialog opens: the dialog decides then.
+                if self.gif_view(now).is_some_and(|v| v.progress.is_some()) {
+                    self.gif_cancel_work(now);
+                }
+            } else {
+                self.close_gif(now);
+            }
+            return Some(true);
+        }
+        if (vk == VK_RETURN.0 || vk == VK_SPACE.0) && !ctrl {
+            let focused = self
+                .focus
+                .filter(|f| bar.is_some_and(|b| b.controls.iter().any(|c| c.id == *f)));
+            match focused {
+                Some(id) => self.gif_act(id, now),
+                // Continue is the dialog's default button.
+                None if asking && vk == VK_RETURN.0 => self.gif_answer(true, now),
+                None if asking => {}
+                // Enter never applies a trim under the panel; Space plays as ever.
+                None if vk == VK_RETURN.0 => {}
+                None => return None,
+            }
+            return Some(true);
+        }
+        if ctrl && vk == VK_G {
+            if !asking && !self.gif_working() {
+                self.close_gif(now);
+            }
+            return Some(true);
+        }
+        // The dialog takes every key; trim mode does not start under the panel.
+        (asking || (ctrl && vk == VK_E)).then_some(true)
+    }
+
+    /// The pointer over the panel or the dialog: their hover; true when nothing under them
+    /// takes it.
+    pub(super) fn gif_mouse_move(&mut self, p: Point, now: Instant) -> bool {
+        if self.gif_asking() {
+            if let Some(d) = self.gif.dialog.as_mut()
+                && d.hover(Some(p))
+                && let Some(r) = self.dialog_area()
+            {
+                self.parts.push(r);
+            }
+            self.rest_on(None, now);
+            return true;
+        }
+        if !self.gif_open() {
+            return false;
+        }
+        if let Some(b) = self.gif.bar.as_mut()
+            && b.hover(Some(p))
+            && let Some(r) = self.gif_area()
+        {
+            self.parts.push(r);
+        }
+        self.sync_gif_radio_dots(now);
+        self.rest_on(None, now);
+        true
+    }
+
+    /// The pointer left the window: no control of the panel or the dialog is hovered.
+    pub(super) fn gif_mouse_left(&mut self, now: Instant) {
+        if let Some(b) = self.gif.bar.as_mut()
+            && b.hover(None)
+            && let Some(r) = self.gif_area()
+        {
+            self.parts.push(r);
+        }
+        if let Some(d) = self.gif.dialog.as_mut()
+            && d.hover(None)
+            && let Some(r) = self.dialog_area()
+        {
+            self.parts.push(r);
+        }
+        self.sync_gif_radio_dots(now);
+    }
+
+    /// A press while the panel or the dialog shows; true when taken. Outside the panel it
+    /// closes and the press does nothing else (light dismiss), unless work runs.
+    pub(super) fn gif_left_down(&mut self, p: Point, now: Instant) -> bool {
+        let asking = self.gif_asking();
+        if !asking && !self.gif_open() {
+            return false;
+        }
+        let bar = if asking {
+            self.gif.dialog.as_mut()
+        } else {
+            self.gif.bar.as_mut()
+        };
+        let Some(bar) = bar else {
+            return true;
+        };
+        if let Some(id) = bar.hit(p) {
+            self.gif.pressed = Some(id);
+            mark_pressed(bar, id);
+            self.capture();
+            if asking {
+                if let Some(r) = self.dialog_area() {
+                    self.parts.push(r);
+                }
+            } else {
+                self.sync_gif_radio_dots(now);
+                if let Some(r) = self.gif_area() {
+                    self.parts.push(r);
+                }
+            }
+            return true;
+        }
+        if !asking && !bar.rect.contains(p) && !self.gif_working() {
+            self.close_gif(now);
+        }
+        true
+    }
+
+    /// The press let go; true when it was the panel's or the dialog's.
+    pub(super) fn gif_left_up(&mut self, p: Point, now: Instant) -> bool {
+        let Some(id) = self.gif.pressed.take() else {
+            return false;
+        };
+        // SAFETY: plain call; releasing a capture we may not hold does nothing.
+        let _ = unsafe { ReleaseCapture() };
+        let asking = self.gif_asking();
+        let bar = if asking {
+            self.gif.dialog.as_ref()
+        } else {
+            self.gif.bar.as_ref()
+        };
+        let hit = bar.and_then(|b| b.hit(p));
+        if asking && let Some(r) = self.dialog_area() {
+            self.parts.push(r);
+        }
+        self.relayout_gif();
+        self.sync_gif_radio_dots(now);
+        if hit == Some(id) {
+            self.gif_act(id, now);
+        }
+        true
+    }
+
+    // ---------- Frames and painting ----------
+
+    /// Feeds the panel's and the dialog's controls into their button-blend trackers.
+    pub(super) fn gif_update_anims(&mut self, now: Instant) {
+        if let Some(bar) = &self.gif.bar {
+            self.gif.panel_anims.update(bar, None, now);
+        }
+        if let Some(dialog) = &self.gif.dialog {
+            self.gif.dialog_anims.update(dialog, None, now);
+        }
+    }
+
+    /// The panel's motion: its area repaints while it moves and once after; a closed panel
+    /// goes once it has faded out.
+    pub(super) fn gif_frame(&mut self, now: Instant) {
+        let running = self.gif.running(now, self.animate);
+        let dialog_smoke_running = self.gif.dialog_shown.running(now);
+        if running || self.gif.moved {
+            if let Some(r) = self.gif_area() {
+                self.parts.push(r);
+            }
+            if !dialog_smoke_running
+                && (self.gif.dialog_anims.running(now)
+                    || (self.gif.moved && self.gif.dialog.is_some()))
+                && let Some(r) = self.dialog_area()
+            {
+                self.parts.push(r);
+            }
+        }
+        if dialog_smoke_running || self.gif.dialog_smoke_moved {
+            // Only the modal smoke fading in/out affects pixels outside the dialog box.
+            self.whole = true;
+        }
+        self.gif.moved = running;
+        self.gif.dialog_smoke_moved = dialog_smoke_running;
+        if !self.gif.dialog_shown.shown() && !dialog_smoke_running {
+            self.gif.dialog = None;
+        }
+        let closed = self.gif.panel.as_ref().is_some_and(|g| !g.asking)
+            && !self.gif.shown.shown()
+            && !self.gif.shown.running(now);
+        if closed {
+            self.drop_gif();
+        } else if self.gif.size_ghost.is_some()
+            && !self.gif.size.shown()
+            && !self.gif.size.running(now)
+        {
+            self.gif.size_ghost = None;
+        }
+        if self.gif.work_ghost.is_some() && !self.gif.work.shown() && !self.gif.work.running(now) {
+            // The buttons are back.
+            self.gif.work_ghost = None;
+            self.relayout_gif();
+        }
+    }
+
+    pub(super) fn paint_gif_panel(&self, p: &mut Painter<'_>, look: &ClipLook<'_>, now: Instant) {
+        let (Some(bar), Some(view)) = (self.gif.bar.as_ref(), self.gif_view(now)) else {
+            return;
+        };
+        let reveal = reveal_of(&self.gif.shown, now);
+        if reveal.is_some_and(|r| r <= 0.0) {
+            return;
+        }
+        let mut m = self.gif.panel_anims.motion(now);
+        set_flyout_motion(&mut m, &self.gif.shown, now);
+        let look = ClipLook {
+            motion: &m,
+            backdrop: &self.gif.backdrop,
+            ..*look
+        };
+        let dots = [
+            self.gif.radio_dots[0].at(now, self.animate),
+            self.gif.radio_dots[1].at(now, self.animate),
+        ];
+        let pill = self.gif.width_pill.at(now, self.animate);
+        let fill = self.gif.progress_chase.at(now, self.animate);
+        view.paint_smooth(p, bar, &look, dots, pill, fill);
+    }
+
+    pub(super) fn paint_gif_dialog(&self, p: &mut Painter<'_>, look: &ClipLook<'_>, now: Instant) {
+        let Some(bar) = self.gif.dialog.as_ref() else {
+            return;
+        };
+        let m = self.gif.dialog_motion(now);
+        if m.flyout_reveal.is_some_and(|r| r <= 0.0) {
+            return;
+        }
+        let look = ClipLook {
+            motion: &m,
+            backdrop: &self.gif.dialog_backdrop,
+            ..*look
+        };
+        paint_gif_too_long_dialog(p, bar, self.client_rect(), &look);
+    }
+}
+
+/// Control `id` of `bar` looks pressed (a chosen one keeps its checked look).
+fn mark_pressed(bar: &mut Bar, id: ControlId) {
+    if let Some(c) = bar
+        .controls
+        .iter_mut()
+        .find(|c| c.id == id && c.state != ControlState::Checked)
+    {
+        c.state = ControlState::Pressed;
+    }
+}
+
+/// The quality's radio card.
+fn quality_id(q: snip_media::GifQuality) -> ControlId {
+    match q {
+        snip_media::GifQuality::High => ControlId::GifHigh,
+        snip_media::GifQuality::Low => ControlId::GifLow,
+    }
+}
+
+/// Whether `id` is the GIF panel's or the dialog's.
+fn is_gif_control(id: ControlId) -> bool {
+    matches!(
+        id,
+        ControlId::GifHigh
+            | ControlId::GifLow
+            | ControlId::GifWidth(_)
+            | ControlId::GifCopy
+            | ControlId::GifExport
+            | ControlId::GifContinue
+            | ControlId::GifCancel
+    )
+}
+
+/// Export: the Save dialog ("GIF", the clip's name, the recordings folder), then the GIF
+/// into the path chosen. The first percent tells the window the dialog has closed.
+fn export_to_chosen(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: snip_media::GifOptions,
+    seams: &GifSeams,
+    owner: isize,
+    cancel: &AtomicBool,
+    told: &dyn Fn(u8),
+) -> GifEnd {
+    let folder = snip_win::recordings_folder(&crate::link::settings().recording.folder)
+        .unwrap_or_else(|_| src.parent().map(Path::to_path_buf).unwrap_or_default());
+    // Cancelled before its dialog opens (Esc in that moment): no dialog.
+    if cancel.load(Ordering::Relaxed) {
+        return GifEnd::Cancelled;
+    }
+    let Some(to) = (seams.save_dialog)(owner, &gif_name(src), &folder) else {
+        return GifEnd::Cancelled;
+    };
+    told(0);
+    write_gif(src, range, opts, &to, cancel, told)
+}
+
+/// Copy: the GIF into the data folder's `gif` folder ("<stem>.gif", the newest
+/// [`COPIES_KEPT`] kept), then on the clipboard.
+fn copy_gif(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: snip_media::GifOptions,
+    seams: &GifSeams,
+    cancel: &AtomicBool,
+    told: &dyn Fn(u8),
+) -> GifEnd {
+    let Some(folder) = seams
+        .copy_folder
+        .clone()
+        .or_else(|| crate::link::data_dir().map(|d| d.join(COPY_FOLDER)))
+    else {
+        warn!("clip: no data folder for the GIF");
+        return GifEnd::Failed;
+    };
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        warn!("clip: cannot make {}: {e}", folder.display());
+        return GifEnd::Failed;
+    }
+    let mut to = copy_path(&folder, src);
+    // The last copy of this clip may still be open in the program it was pasted into: then
+    // this one takes a numbered name beside it.
+    if to.exists() && std::fs::remove_file(&to).is_err() {
+        to = unique_path(&folder, &gif_name(src), Path::exists);
+    }
+    match write_gif(src, range, opts, &to, cancel, told) {
+        GifEnd::Done(to) => finish_copy(to, &folder, cancel, &seams.clipboard),
+        end => end,
+    }
+}
+
+/// Copy's last steps once the GIF `to` is written in `folder`: the older copies pruned,
+/// then `to` on the clipboard.
+/// Each step looks at `cancel` first: a cancelled Copy prunes nothing, leaves the
+/// clipboard alone and removes its GIF. A Copy that cannot reach the clipboard removes it
+/// too.
+pub(super) fn finish_copy(
+    to: PathBuf,
+    folder: &Path,
+    cancel: &AtomicBool,
+    clipboard: &Clipboard,
+) -> GifEnd {
+    let cancelled = || {
+        cancel.load(Ordering::Relaxed) && {
+            let _ = std::fs::remove_file(&to);
+            true
+        }
+    };
+    if cancelled() {
+        return GifEnd::Cancelled;
+    }
+    keep_newest(folder, COPIES_KEPT);
+    if cancelled() {
+        return GifEnd::Cancelled;
+    }
+    match clipboard(std::slice::from_ref(&to)) {
+        // On the clipboard: no cancel takes it back from here.
+        Ok(()) => GifEnd::Copied(to),
+        Err(e) => {
+            warn!("clip: cannot put the GIF on the clipboard: {e}");
+            let _ = std::fs::remove_file(&to);
+            GifEnd::Failed
+        }
+    }
+}
+
+/// Reports GIF job end `end` with `send` (false: no window is left to take it), as the
+/// trim's report does: an exported GIF finished as it was cancelled (`cancel`), or that no
+/// window takes (a closed window cancelled its job), is removed. A copied one
+/// ([`GifEnd::Copied`]) never is: the clipboard points to it.
+pub(super) fn report_gif(end: GifEnd, cancel: &AtomicBool, send: impl FnOnce(GifEnd) -> bool) {
+    let end = match end {
+        GifEnd::Done(p) if cancel.load(Ordering::Relaxed) => {
+            let _ = std::fs::remove_file(&p);
+            GifEnd::Cancelled
+        }
+        end => end,
+    };
+    let written = match &end {
+        GifEnd::Done(p) => Some(p.clone()),
+        _ => None,
+    };
+    if !send(end)
+        && let Some(p) = written
+    {
+        info!("clip: the GIF finished after its window closed; it goes");
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Continue on the too-long dialog: the panel opens at once under the leaving dialog,
+    /// as a flyout replaced by another does, rather than after its 167 ms fade.
+    /// At the next frame the dialog still fades out and the panel shows.
+    #[test]
+    fn the_panel_shows_in_the_frame_after_the_dialog_begins_to_leave() {
+        let t0 = Instant::now();
+        let mut g = GifUi::new(true);
+        g.dialog_shown.set(true, t0);
+        let left = t0 + std::time::Duration::from_millis(500);
+        g.dialog_continues(left);
+        let next = left + std::time::Duration::from_millis(4);
+        assert!(g.dialog_shown.running(next), "the dialog still leaves");
+        assert!(!g.dialog_shown.shown());
+        assert!(g.shown.shown());
+        assert!(GifUi::amount(&g.shown, next) > 0.0, "the panel shows");
+    }
+
+    /// Halfway through its close, the too-long dialog has faded out evenly to half while its
+    /// scale, on the slide's accelerating curve, has barely begun to grow back.
+    #[test]
+    fn the_dialog_halfway_through_closing_fades_evenly_while_its_scale_accelerates() {
+        let t0 = Instant::now();
+        let mut g = GifUi::new(true);
+        g.dialog_shown.set(true, t0);
+        let left = t0 + std::time::Duration::from_millis(500);
+        g.dialog_shown.set(false, left);
+        let m = g.dialog_motion(left + std::time::Duration::from_micros(83_500));
+        let (opacity, scale) = (m.flyout_reveal, m.flyout_slide);
+        assert!(
+            opacity.is_some_and(|o| (o - 0.5).abs() < 0.01),
+            "{opacity:?}"
+        );
+        assert!(scale.is_some_and(|s| s > 0.8), "{scale:?}");
+    }
+
+    /// A GIF job cancelled as it finishes leaves nothing: a Copy cancelled before its
+    /// clipboard call neither prunes the older copies nor touches the clipboard and
+    /// removes its GIF; a finished GIF whose flag is set when it reports, or that no
+    /// window takes, is removed; a taken one stays. But a Copy whose clipboard call
+    /// succeeded is done: a cancel or a closed window after it keeps its file.
+    #[test]
+    fn a_gif_cancelled_as_it_finishes_leaves_nothing() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ))
+        .join(format!("gif-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        // Each file a second newer than the one before: written within the clock's
+        // resolution, they would tie, and the pruning could take the newest.
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let gif = |n: u32| {
+            let p = dir.join(format!("g{n}.gif"));
+            let _ = std::fs::write(&p, b"GIF89a");
+            if let Ok(f) = std::fs::File::options().write(true).open(&p) {
+                let _ = f.set_modified(base + std::time::Duration::from_secs(u64::from(n)));
+            }
+            p
+        };
+        let older: Vec<PathBuf> = (1..=4).map(gif).collect();
+        let copied = gif(5);
+        let touched = Arc::new(AtomicBool::new(false));
+        let t = Arc::clone(&touched);
+        let clipboard: Clipboard = Arc::new(move |_: &[PathBuf]| {
+            t.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        let yes = AtomicBool::new(true);
+        let no = AtomicBool::new(false);
+        let copy_end = finish_copy(copied.clone(), &dir, &yes, &clipboard);
+        let after_copy = (
+            touched.load(Ordering::Relaxed),
+            copied.exists(),
+            older.iter().all(|p| p.exists()),
+        );
+
+        let (late, gone, taken) = (gif(6), gif(7), gif(8));
+        let mut sent = Vec::new();
+        report_gif(GifEnd::Done(late.clone()), &yes, |e| {
+            sent.push(e);
+            true
+        });
+        report_gif(GifEnd::Done(gone.clone()), &no, |_| false);
+        report_gif(GifEnd::Done(taken.clone()), &no, |e| {
+            sent.push(e);
+            true
+        });
+        let exist = [late.exists(), gone.exists(), taken.exists()];
+
+        // The cancel lands just after the clipboard call succeeded.
+        let on_clipboard = gif(9);
+        let late_cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&late_cancel);
+        let clipboard: Clipboard = Arc::new(move |_: &[PathBuf]| {
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        let copied_end = finish_copy(on_clipboard.clone(), &dir, &late_cancel, &clipboard);
+        let mut copied_sent = Vec::new();
+        report_gif(copied_end.clone(), &late_cancel, |e| {
+            copied_sent.push(e);
+            true
+        });
+        // Its window closed meanwhile: no one takes the end.
+        report_gif(copied_end, &late_cancel, |_| false);
+        let kept = on_clipboard.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(copy_end, GifEnd::Cancelled);
+        assert_eq!(after_copy, (false, false, true));
+        assert_eq!(sent, [GifEnd::Cancelled, GifEnd::Done(taken)]);
+        assert_eq!(exist, [false, false, true]);
+        assert!(
+            copied_sent
+                .iter()
+                .all(|e| !matches!(e, GifEnd::Cancelled | GifEnd::Failed)),
+            "{copied_sent:?}"
+        );
+        assert!(kept, "the file on the clipboard was removed");
+    }
+}

@@ -1,0 +1,299 @@
+; Facet's installer, for Inno Setup 6.7. Built by build.ps1, which passes:
+;   /DAppVersion=<x.y.z>   the version shown in Windows' installed-apps list
+;   /DFilesDir=<folder>    facet.exe, facet-ui.exe, facet-video.exe, THIRD-PARTY.txt
+;
+; A per-user install into %LOCALAPPDATA%\Programs\Facet with no administrator prompt. The
+; installer itself changes nothing in the registry but its own uninstall entry: every Windows
+; setting Facet changes goes through Core and its journal, and `facet.exe uninstall-cleanup`
+; puts each back before the files go (spec 9.7).
+;
+; Upgrading the copy installed under the working name snip (same AppId; the rename plan,
+; section 3): Setup asks the old Core to quit, installs into the new folder, and removes the
+; old program files, the old folder and the old Start menu entry. Facet itself moves the data
+; folders (%APPDATA%\snip, %LOCALAPPDATA%\snip) and takes over the old journal when it starts.
+
+#ifndef AppVersion
+  #error AppVersion is not defined: build with installer\build.ps1
+#endif
+#ifndef FilesDir
+  #error FilesDir is not defined: build with installer\build.ps1
+#endif
+
+; The Start menu shortcut's app ID. Windows notifications are shown under it
+; (snip-win's notification.rs, APP_ID). Never change it once the app is installed anywhere.
+#define AppUserModelID "Facet.Capture"
+; The CLSID of Core's notification activator, on the same shortcut: a click on a notification
+; reaches Core through it (snip-win's notification.rs, ACTIVATOR_CLSID). Core registers the
+; class's LocalServer32 itself, through its journal. Never change it.
+#define ToastActivatorCLSID "03240D39-C68C-440E-973A-E2E941704E6B"
+; Core's single instance for the default data folder (snip-win's instance.rs and legacy.rs,
+; CORE_INSTANCE). Kept from the working name, so it names an old snip Core too.
+#define CoreMutex "Local\snip-instance-snip"
+
+[Setup]
+; Never change AppId: it names the uninstall entry, and a new one would install beside the old.
+; The uninstall key it names is also read in [Code] (UninstallKey).
+AppId={{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}
+AppName=Facet
+AppVersion={#AppVersion}
+AppVerName=Facet {#AppVersion}
+UninstallDisplayName=Facet
+UninstallDisplayIcon={app}\facet.exe
+; Setup's own icon: the app icon both exes carry (relative to this script).
+SetupIconFile=..\assets\snip.ico
+VersionInfoVersion={#AppVersion}
+; Per user, never elevated: {autopf} is {userpf}, %LOCALAPPDATA%\Programs.
+PrivilegesRequired=lowest
+DefaultDirName={autopf}\Facet
+; Not the folder of the copy installed before: an upgrade of snip moves from Programs\snip to
+; Programs\Facet, and [InstallDelete] empties the old folder.
+UsePreviousAppDir=no
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+; Windows 11 22H2 or later, x64.
+MinVersion=10.0.22621
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+WizardStyle=modern dynamic
+Compression=lzma2
+SolidCompression=yes
+OutputBaseFilename=facet-setup-{#AppVersion}
+; A running Core is asked to quit in PrepareToInstall; Restart Manager closes anything else
+; that holds a file of [Files] or [InstallDelete] (an open window of an old snip-ui.exe, say;
+; facet-video.exe, whose recording then ends as a fragmented clip that still plays).
+; Core is started again by [Run], not by Restart Manager.
+CloseApplications=yes
+RestartApplications=no
+
+[InstallDelete]
+; The copy installed under the working name snip: its Start menu entry; then, when its folder
+; is not this install's (HasLegacyDir), exactly the files its setup put there and the folder
+; itself once that left it empty.
+Type: files; Name: "{autoprograms}\snip.lnk"
+Type: files; Name: "{code:LegacyDir}\snip.exe"; Check: HasLegacyDir
+Type: files; Name: "{code:LegacyDir}\snip-ui.exe"; Check: HasLegacyDir
+Type: files; Name: "{code:LegacyDir}\THIRD-PARTY.txt"; Check: HasLegacyDir
+Type: files; Name: "{code:LegacyDir}\unins000.exe"; Check: HasLegacyDir
+Type: files; Name: "{code:LegacyDir}\unins000.dat"; Check: HasLegacyDir
+Type: dirifempty; Name: "{code:LegacyDir}"; Check: HasLegacyDir
+
+[Files]
+Source: "{#FilesDir}\facet.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FilesDir}\facet-video.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FilesDir}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+; Facet's own licence, beside the third-party notices (paths relative to this script).
+Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\Facet"; Filename: "{app}\facet-ui.exe"; Parameters: "home"; WorkingDir: "{app}"; AppUserModelID: "{#AppUserModelID}"; AppUserModelToastActivatorCLSID: "{#ToastActivatorCLSID}"
+
+[Run]
+; Core starts at once, with the credentials of the user who started Setup. Never as
+; administrator: runasoriginaluser has no effect when Setup itself was started with "Run as
+; administrator" (Inno Setup's [Run] documentation), so such a Setup leaves the start to the
+; Start menu entry.
+Filename: "{app}\facet.exe"; Flags: nowait runasoriginaluser; Check: not IsAdmin
+
+[Code]
+const
+  { This install's uninstall entry (AppId plus "_is1"), under HKA: HKCU, as Setup never runs
+    in administrative install mode. }
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}_is1';
+  { The program folder's name under the working name. }
+  LegacyFolderName = 'snip';
+
+var
+  DeleteSettings: Boolean;
+  CleanupSkipped: Boolean;
+  { The folder of the copy installed before this Setup ran, from its uninstall entry, without
+    a trailing backslash; empty when there is none. }
+  PreviousDir: String;
+
+function InitializeSetup(): Boolean;
+begin
+  if RegQueryStringValue(HKA, UninstallKey, 'Inno Setup: App Path', PreviousDir) then
+    PreviousDir := RemoveBackslashUnlessRoot(PreviousDir)
+  else
+    PreviousDir := '';
+  Log('Installed before in: ' + PreviousDir);
+  Result := True;
+end;
+
+{ True when the copy installed before lives in a folder named snip that is not this
+  install's: the working name's folder, which [InstallDelete] empties and removes. }
+function HasLegacyDir(): Boolean;
+begin
+  Result := (PreviousDir <> '') and SameText(ExtractFileName(PreviousDir), LegacyFolderName)
+    and not PathSame(PreviousDir, ExpandConstant('{app}')) and DirExists(PreviousDir);
+end;
+
+{ The code constant LegacyDir of [InstallDelete]: the old folder when HasLegacyDir is true,
+  otherwise a folder inside Setup's own temporary folder that does not exist, so that an entry
+  never names anything else. }
+function LegacyDir(Param: String): String;
+begin
+  if HasLegacyDir() then
+    Result := PreviousDir
+  else
+    Result := ExpandConstant('{tmp}\no-legacy-folder');
+end;
+
+{ Asks a running Core to quit through Exe, when that file exists. }
+procedure AskCoreToQuit(const Exe: String);
+var
+  Code: Integer;
+begin
+  if not FileExists(Exe) then
+    Exit;
+  Log('Asking Core to quit: ' + Exe);
+  Exec(Exe, 'quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+{ Asks a running Core to quit, through the copy installed before (an old snip.exe) and this
+  install's facet.exe, and waits up to 5 s for it to end, so its files can be replaced or
+  deleted. Either exe reaches the same Core: the single instance kept its name. }
+procedure QuitCore();
+var
+  Waited: Integer;
+begin
+  if PreviousDir <> '' then
+    AskCoreToQuit(AddBackslash(PreviousDir) + 'snip.exe');
+  AskCoreToQuit(ExpandConstant('{app}\facet.exe'));
+  Waited := 0;
+  while CheckForMutexes('{#CoreMutex}') and (Waited < 5000) do
+  begin
+    Sleep(100);
+    Waited := Waited + 100;
+  end;
+  if CheckForMutexes('{#CoreMutex}') then
+    Log('Core still runs after 5 s');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  QuitCore();
+  Result := '';
+end;
+
+{ The uninstaller's one question, after Windows' confirmation: whether the settings, the
+  journal and the logs go too. Off unless ticked; closing the window keeps them. }
+function AskDeleteSettings(): Boolean;
+var
+  Form: TSetupForm;
+  Text: TNewStaticText;
+  Box: TNewCheckBox;
+  OkButton: TNewButton;
+  W: Integer;
+begin
+  Result := False;
+  Form := CreateCustomForm(ScaleX(380), ScaleY(124), False, False);
+  try
+    Form.Caption := 'Uninstall Facet';
+
+    Text := TNewStaticText.Create(Form);
+    Text.Parent := Form;
+    Text.Left := ScaleX(12);
+    Text.Top := ScaleY(12);
+    Text.Width := Form.ClientWidth - ScaleX(24);
+    Text.WordWrap := True;
+    Text.Caption := 'Facet puts back every Windows setting it changed. Your Facet settings and logs stay on this PC unless you delete them too.';
+
+    Box := TNewCheckBox.Create(Form);
+    Box.Parent := Form;
+    Box.Left := ScaleX(12);
+    Box.Top := ScaleY(56);
+    Box.Width := Form.ClientWidth - ScaleX(24);
+    Box.Height := ScaleY(17);
+    Box.Caption := 'Also delete my settings';
+    Box.Checked := False;
+
+    OkButton := TNewButton.Create(Form);
+    OkButton.Parent := Form;
+    OkButton.Caption := SetupMessage(msgButtonOK);
+    W := Form.CalculateButtonWidth([OkButton.Caption]);
+    OkButton.Width := W;
+    OkButton.Height := ScaleY(23);
+    OkButton.Left := Form.ClientWidth - ScaleX(12) - W;
+    OkButton.Top := Form.ClientHeight - ScaleY(23 + 12);
+    OkButton.ModalResult := mrOk;
+    OkButton.Default := True;
+
+    Form.ActiveControl := OkButton;
+    if Form.ShowModal() = mrOk then
+      Result := Box.Checked;
+  finally
+    Form.Free();
+  end;
+end;
+
+{ Ends Facet's windows, its recording helper and Core and puts back every Windows setting
+  Facet changed, before any file goes. True when it did; false keeps the journal, so the
+  old values are not lost.
+  Never runs facet.exe as administrator: an elevated uninstaller skips it (CleanupSkipped). }
+function RunCleanup(): Boolean;
+var
+  Exe: String;
+  Code: Integer;
+begin
+  Exe := ExpandConstant('{app}\facet.exe');
+  Result := True;
+  if not FileExists(Exe) then
+    Exit;
+  if IsAdmin() then
+  begin
+    CleanupSkipped := True;
+    Result := False;
+    Exit;
+  end;
+  Result := Exec(Exe, 'uninstall-cleanup', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ The folder that holds Core's record of the old values: Facet's, or the working name's when
+  Facet has not moved that one yet. }
+function JournalDir(): String;
+begin
+  Result := ExpandConstant('{localappdata}\Facet');
+  if not FileExists(Result + '\journal.toml')
+    and FileExists(ExpandConstant('{localappdata}\snip\journal.toml')) then
+    Result := ExpandConstant('{localappdata}\snip');
+end;
+
+{ The settings folders, under the app's name and under the working name. }
+procedure DeleteSettingsFolders();
+begin
+  DelTree(ExpandConstant('{userappdata}\Facet'), True, True, True);
+  DelTree(ExpandConstant('{userappdata}\snip'), True, True, True);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  case CurUninstallStep of
+    usAppMutexCheck:
+      if not UninstallSilent() then
+        DeleteSettings := AskDeleteSettings();
+    usUninstall:
+      if not RunCleanup() then
+      begin
+        if not UninstallSilent() then
+        begin
+          if CleanupSkipped then
+            MsgBox('Facet was uninstalled with administrator rights, so it did not put back the Windows settings it changed. Its record of them stays in ' + JournalDir() + '; install Facet again and uninstall it without administrator rights to put them back.', mbError, MB_OK)
+          else
+            MsgBox('Facet could not put back every Windows setting it changed. Its record of them stays in ' + JournalDir() + '; installing Facet again and uninstalling it tries again.', mbError, MB_OK);
+        end;
+        { Only the settings files go: the record of the old values stays. }
+        if DeleteSettings then
+          DeleteSettingsFolders();
+        DeleteSettings := False;
+      end;
+    usPostUninstall:
+      if DeleteSettings then
+      begin
+        DeleteSettingsFolders();
+        DelTree(ExpandConstant('{localappdata}\Facet'), True, True, True);
+        DelTree(ExpandConstant('{localappdata}\snip'), True, True, True);
+      end;
+  end;
+end;

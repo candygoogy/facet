@@ -1,0 +1,1136 @@
+//! Facet's floating menu and drop-down list, one family with the overlay's menus and the tray
+//! menu: the same geometry, read from
+//! [`snip_geometry::design::menu`] (8 corners, 4 of padding, 36-DIP rows 2 apart with corners
+//! of 4, the icon from 12 to 28 and the label from 40, edge-to-edge separators), a 3 × 16
+//! accent bar on the chosen row, and acrylic's resting colour as the surface. It serves Home's
+//! New options and "…", the delay list, the Settings folder's "…" and every Settings
+//! drop-down.
+//!
+//! A row may carry keycaps (small, dimmed while the shortcuts are paused) or a switch (the
+//! menu stays open when it turns). The row under the pointer lights at once (fill and
+//! hairline) and fades out over 83 ms on the decelerate curve; there is no gliding pill and
+//! no row stagger. Arrow keys move a double focus ring. Motion is the renderer's table:
+//! a command menu fades in and slides 8 DIPs from its button over 167 ms on the
+//! decelerate curve; a list is revealed from its chosen row outwards over 204 ms on Snipping
+//! Tool's reveal curve, without a fade, as the overlay's mode menu. Any menu fades out evenly
+//! over 167 ms, a picked row's too; only a row that starts a capture
+//! ([`MenuItem::closes_at_once`]) takes its menu away at once, as the tray's do. With
+//! Windows' "Animation effects" off, menus come and go at once.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Anchor, AnyElement, App, Bounds, BoxShadow, Context, Edges, ElementId, Entity, FocusHandle,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, Pixels, RenderOnce, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, anchored, canvas, deferred,
+    div, point, px, svg,
+};
+use gpui_base::motion::{Easing, Presence};
+use gpui_base::{Transition, transition};
+use snip_geometry::design::menu as m;
+
+use crate::theme::{FONT_TEXT, Palette, RADIUS_CONTROL, TypeRamp as _, palette, text_width};
+use crate::widgets::controls::{Toggle, focus_ring, shows_focus};
+use crate::widgets::dial::DelayDial;
+use crate::widgets::icon::glyph;
+use crate::widgets::keycaps::{CapSize, Keycaps};
+use crate::widgets::motion::{
+    FAST, HOVER_FADE, LIST, NORMAL, decelerate, faded, hover_state, list_reveal, set_hover,
+};
+use crate::widgets::smooth_scroll::SmoothScroll;
+
+/// Height of a separator: 1 DIP with its gap above and below.
+const SEP_H: f32 = 1.0 + 2.0 * m::SEPARATOR_GAP;
+/// The tallest a list gets before it scrolls.
+const MAX_LIST_H: f32 = 348.0;
+/// A field's height.
+const FIELD_H: f32 = 32.0;
+
+/// Leading visual of a menu row.
+#[derive(Clone)]
+pub enum MenuLeading {
+    /// No leading icon: the label starts at 12.
+    None,
+    /// A 16 px Segoe Fluent Icons glyph.
+    Glyph(&'static str),
+    /// A 16 px monochrome SVG drawn in the row's icon colour.
+    Svg(&'static [u8]),
+    /// A 16 px static delay dial (`0.0..=1.0`).
+    Dial(f32),
+}
+
+/// Callback invoked when a menu row is activated.
+pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// One selectable item inside a [`crate::widgets::menu_button::FacetMenuButton`] or
+/// [`FacetSelect`].
+#[derive(Clone)]
+pub struct MenuItem {
+    /// The row's visible label (and screen-reader name).
+    pub label: SharedString,
+    /// Optional leading icon, SVG or dial.
+    pub leading: MenuLeading,
+    /// Marked with the accent bar.
+    pub selected: bool,
+    /// Greyed and skipped by pointer and keyboard.
+    pub disabled: bool,
+    /// Keycaps at the row's right (none: no keys).
+    pub keys: Vec<SharedString>,
+    /// The keycaps are dimmed (the shortcuts are paused).
+    pub keys_dim: bool,
+    /// A switch at the row's right, on or off: picking the row turns it, and the menu stays.
+    pub switch: Option<bool>,
+    /// Picking the row takes the menu away at once, without its fade: the row starts a
+    /// capture, which must find nothing of the menu on the screen.
+    pub at_once: bool,
+    /// Found by tests under this selector.
+    pub selector: Option<&'static str>,
+    /// Run when clicked or activated with Enter/Space.
+    pub on_select: Option<MenuAction>,
+}
+
+impl MenuItem {
+    /// A plain item titled `label`.
+    pub fn new(label: impl Into<SharedString>) -> MenuItem {
+        MenuItem {
+            label: label.into(),
+            leading: MenuLeading::None,
+            selected: false,
+            disabled: false,
+            keys: Vec::new(),
+            keys_dim: false,
+            switch: None,
+            at_once: false,
+            selector: None,
+            on_select: None,
+        }
+    }
+
+    /// Leading Segoe Fluent Icons glyph.
+    pub fn glyph(mut self, code: &'static str) -> MenuItem {
+        self.leading = MenuLeading::Glyph(code);
+        self
+    }
+
+    /// Leading 16 px monochrome SVG.
+    pub fn svg(mut self, data: &'static [u8]) -> MenuItem {
+        self.leading = MenuLeading::Svg(data);
+        self
+    }
+
+    /// Leading 16 px static delay dial.
+    pub fn dial(mut self, fraction: f32) -> MenuItem {
+        self.leading = MenuLeading::Dial(fraction);
+        self
+    }
+
+    /// Marks the item as chosen (the accent bar).
+    pub fn selected(mut self, selected: bool) -> MenuItem {
+        self.selected = selected;
+        self
+    }
+
+    /// Disables the item.
+    pub fn disabled(mut self, disabled: bool) -> MenuItem {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Its keys as small keycaps at the right, dimmed when `dim` (the shortcuts paused).
+    pub fn keys(mut self, keys: Vec<SharedString>, dim: bool) -> MenuItem {
+        self.keys = keys;
+        self.keys_dim = dim;
+        self
+    }
+
+    /// A switch at the right, `on` or off; the menu stays open when the row is picked.
+    pub fn switch(mut self, on: bool) -> MenuItem {
+        self.switch = Some(on);
+        self
+    }
+
+    /// Picking the row takes the menu away at once (a row that starts a capture); any other
+    /// pick lets the menu fade out.
+    pub fn closes_at_once(mut self) -> MenuItem {
+        self.at_once = true;
+        self
+    }
+
+    /// Found by tests under `selector`.
+    pub fn test_selector(mut self, selector: &'static str) -> MenuItem {
+        self.selector = Some(selector);
+        self
+    }
+
+    /// Handler run on click or Enter/Space.
+    pub fn on_select(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> MenuItem {
+        self.on_select = Some(Rc::new(f));
+        self
+    }
+}
+
+/// An entry in a floating menu.
+#[derive(Clone)]
+pub enum MenuEntry {
+    /// A 1 px line between groups, edge to edge.
+    Separator,
+    /// An interactive item row.
+    Item(MenuItem),
+}
+
+/// State held per keyed menu or select instance across frames.
+pub(crate) struct PopupSlot {
+    pub(crate) open: bool,
+    /// The surface is on screen: open, or fading away after it closed.
+    pub(crate) shown: bool,
+    /// The last closing was a pick that starts a capture: the menu went at once, without its
+    /// fade.
+    pub(crate) instant: bool,
+    /// Trigger bounds measured on the last frame (in window coordinates).
+    pub(crate) trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Index into interactive items currently hovered by the pointer.
+    pub(crate) hovered_ix: Option<usize>,
+    /// Index into interactive items currently focused by keyboard.
+    pub(crate) focused_ix: Option<usize>,
+    /// Focus handle for the open menu surface.
+    pub(crate) menu_focus: FocusHandle,
+    /// Focus handle for the trigger button (restored on Escape).
+    pub(crate) trigger_focus: FocusHandle,
+    /// Scroll state for lists taller than [`MAX_LIST_H`].
+    pub(crate) scroll: ScrollHandle,
+    /// Closes the popup when the window loses activation.
+    pub(crate) deactivation: Option<Subscription>,
+}
+
+impl PopupSlot {
+    pub(crate) fn new(cx: &mut App) -> PopupSlot {
+        PopupSlot {
+            open: false,
+            shown: false,
+            instant: false,
+            trigger_bounds: Rc::new(Cell::new(Bounds::default())),
+            hovered_ix: None,
+            focused_ix: None,
+            menu_focus: cx.focus_handle(),
+            trigger_focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            deactivation: None,
+        }
+    }
+
+    pub(crate) fn open_with(
+        &mut self,
+        initial_focus: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open = true;
+        self.shown = true;
+        self.instant = false;
+        self.hovered_ix = None;
+        self.focused_ix = initial_focus;
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        let sub = cx.observe_window_activation(window, |slot, window, _| {
+            if !window.is_window_active() {
+                slot.close();
+                window.refresh();
+            }
+        });
+        self.deactivation = Some(sub);
+        self.menu_focus.focus(window, cx);
+    }
+
+    /// Closes the menu with its fade (Esc, a click elsewhere, the trigger again, a pick).
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+        self.instant = false;
+        self.hovered_ix = None;
+        self.deactivation = None;
+    }
+
+    /// Closes the menu at once: a row that starts a capture was picked.
+    pub(crate) fn close_now(&mut self) {
+        self.close();
+        self.instant = true;
+    }
+}
+
+/// The top of each item row, from the top of the rows (inside the padding), and the rows'
+/// whole height.
+fn measure_entries(entries: &[MenuEntry]) -> (Vec<f32>, f32) {
+    let mut y = 0.0_f32;
+    let mut item_tops = Vec::new();
+    let mut after_row = false;
+    for entry in entries {
+        match entry {
+            MenuEntry::Separator => {
+                y += SEP_H;
+                after_row = false;
+            }
+            MenuEntry::Item(_) => {
+                if after_row {
+                    y += m::ROW_GAP;
+                }
+                item_tops.push(y);
+                y += m::ROW;
+                after_row = true;
+            }
+        }
+    }
+    (item_tops, y)
+}
+
+/// The chosen row's 3 × 16 accent bar, at the row's left edge.
+fn accent_bar(p: &Palette) -> gpui::Div {
+    let (w, h, r) = m::BAR;
+    div()
+        .absolute()
+        .left_0()
+        .top(px((m::ROW - h) / 2.0))
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(r))
+        .bg(p.accent)
+}
+
+/// The surface's two shadows at `strength` (0 to 1).
+fn fly_shadows(p: &Palette, strength: f32) -> Vec<BoxShadow> {
+    let [far, near] = p.fly_shadow;
+    vec![
+        BoxShadow::new(px(0.0), px(8.0), Hsla::black().opacity(far * strength))
+            .blur_radius(px(16.0)),
+        BoxShadow::new(px(0.0), px(2.0), Hsla::black().opacity(near * strength))
+            .blur_radius(px(4.0)),
+    ]
+}
+
+/// Finds the next enabled item index stepping forwards or back, wrapping around.
+fn step_enabled(disabled: &[bool], from: Option<usize>, forward: bool) -> Option<usize> {
+    let n = disabled.len();
+    if n == 0 {
+        return None;
+    }
+    let start = match (from, forward) {
+        (None, true) => 0,
+        (None, false) => n - 1,
+        (Some(i), true) => (i + 1) % n,
+        (Some(i), false) => (i + n - 1) % n,
+    };
+    (0..n)
+        .map(|offset| {
+            if forward {
+                (start + offset) % n
+            } else {
+                (start + n - offset) % n
+            }
+        })
+        .find(|&ix| !disabled[ix])
+}
+
+/// How a surface opens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Opening {
+    /// A command menu: it fades in and slides [`m::SLIDE`] down from its button above it
+    /// over 167 ms.
+    Command,
+    /// A list over its field: revealed from the chosen item's row outwards over 204 ms, on
+    /// Snipping Tool's reveal curve, without a fade.
+    List {
+        /// The chosen item.
+        chosen: usize,
+    },
+}
+
+/// The band of a list shown `shown` of the way through its reveal, from the top and bottom
+/// of the chosen row (whose top is `row_top`) to the whole list of `content_h` (as tall as
+/// it shows, scrolling past [`MAX_LIST_H`]); `None` once it is fully open, so that no clip
+/// is left to cut the list's shadows.
+fn reveal_band(shown: f32, row_top: f32, content_h: f32) -> Option<(f32, f32)> {
+    if shown >= 1.0 {
+        return None;
+    }
+    let total = content_h.min(MAX_LIST_H) + 2.0 * m::PAD;
+    let top = row_top * (1.0 - shown);
+    let bottom = (row_top + m::ROW) + (total - row_top - m::ROW).max(0.0) * shown;
+    Some((top, bottom.max(top)))
+}
+
+/// How a picked row leaves its menu.
+#[derive(Clone, Copy, PartialEq)]
+enum OnPick {
+    /// A switch row: the menu stays.
+    Stay,
+    /// The menu fades out.
+    Close,
+    /// The menu goes at once (the row starts a capture).
+    CloseNow,
+}
+
+impl OnPick {
+    fn of(item: &MenuItem) -> OnPick {
+        if item.switch.is_some() {
+            OnPick::Stay
+        } else if item.at_once {
+            OnPick::CloseNow
+        } else {
+            OnPick::Close
+        }
+    }
+}
+
+/// Runs a picked item: a switch row keeps the menu open; any other closes it, with its fade
+/// unless the row starts a capture.
+fn pick(
+    slot: &Entity<PopupSlot>,
+    on_pick: OnPick,
+    action: Option<&MenuAction>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if on_pick != OnPick::Stay {
+        slot.update(cx, |s, _| {
+            if on_pick == OnPick::CloseNow {
+                s.close_now();
+            } else {
+                s.close();
+            }
+        });
+        // The focus goes back to what opened the menu, as on Escape (WinUI's menus and combo
+        // boxes), so the next Tab moves on from there.
+        let trigger = slot.read(cx).trigger_focus.clone();
+        trigger.focus(window, cx);
+    }
+    if let Some(f) = action {
+        f(window, cx);
+    }
+    window.refresh();
+}
+
+/// One row of a menu.
+struct Row {
+    item: MenuItem,
+    ix: usize,
+    count: usize,
+    gap_above: bool,
+    listbox: bool,
+    leaving: bool,
+    hovered: bool,
+    focused: bool,
+}
+
+fn render_row(
+    id: &ElementId,
+    slot: &Entity<PopupSlot>,
+    row: Row,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let Row {
+        item,
+        ix,
+        count,
+        gap_above,
+        listbox,
+        leaving,
+        hovered,
+        focused,
+    } = row;
+    let row_id = ElementId::from((id.clone(), format!("row-{ix}")));
+    let disabled = item.disabled;
+    let over = hovered && !disabled && !leaving;
+    // At once under the pointer; fading out over 83 ms (decelerate) once it leaves.
+    let lit: f32 = transition(
+        ElementId::from((row_id.clone(), "lit")),
+        if over { 1.0_f32 } else { 0.0 },
+        Transition::new(if over { Duration::ZERO } else { HOVER_FADE }).easing(decelerate()),
+        window,
+        cx,
+    );
+    let ink = if disabled { p.text_disabled } else { p.text };
+    let leading: Option<AnyElement> = match item.leading {
+        MenuLeading::None => None,
+        MenuLeading::Glyph(code) => Some(glyph(code, 16.0).text_color(ink).into_any_element()),
+        MenuLeading::Svg(data) => Some(
+            svg()
+                .flex_none()
+                .size(px(16.0))
+                .data(data)
+                .text_color(ink)
+                .into_any_element(),
+        ),
+        MenuLeading::Dial(frac) => Some(DelayDial::static_dial(frac).ink(ink).into_any_element()),
+    };
+    let has_icon = leading.is_some();
+    let keeps_open = item.switch.is_some();
+    let on_pick = OnPick::of(&item);
+    let slot_hover = slot.clone();
+    let slot_click = slot.clone();
+    let action = item.on_select.clone();
+    let row_hover = p.row_hover;
+    let row_line = p.row_line;
+    let (press, press_text) = (p.row_press, p.text_secondary);
+    div()
+        .id(row_id.clone())
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(m::LABEL - m::ICON.1))
+        .h(px(m::ROW))
+        .when(gap_above, |this| this.mt(px(m::ROW_GAP)))
+        .pl(px(if has_icon { m::ICON.0 } else { m::LABEL_BARE }))
+        .pr(px(m::RIGHT))
+        .rounded(px(m::ROW_RADIUS))
+        .type_body()
+        .text_color(ink)
+        .whitespace_nowrap()
+        .role(if listbox {
+            Role::ListBoxOption
+        } else if keeps_open {
+            Role::MenuItemCheckBox
+        } else {
+            Role::MenuItem
+        })
+        .aria_label(item.label.clone())
+        .aria_selected(item.selected)
+        .aria_position_in_set(ix + 1)
+        .aria_size_of_set(count)
+        .when_some(item.selector, |this, s| {
+            this.debug_selector(move || s.into())
+        })
+        .when(lit > 0.0, |this| {
+            this.bg(row_hover.opacity(lit)).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(m::ROW_RADIUS))
+                    .border_1()
+                    .border_color(row_line.opacity(lit)),
+            )
+        })
+        .when(!disabled && !leaving, |this| {
+            this.cursor_pointer()
+                .on_hover(move |over, window, cx| {
+                    slot_hover.update(cx, |s, _| {
+                        if *over {
+                            s.hovered_ix = Some(ix);
+                        } else if s.hovered_ix == Some(ix) {
+                            s.hovered_ix = None;
+                        }
+                    });
+                    window.refresh();
+                })
+                .active(move |s| s.bg(press).text_color(press_text))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    pick(&slot_click, on_pick, action.as_ref(), window, cx);
+                })
+        })
+        .when(item.selected, |this| this.child(accent_bar(p)))
+        .when_some(leading, |this, el| this.child(el))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(item.label.clone()),
+        )
+        .when(!item.keys.is_empty(), |this| {
+            this.child(
+                Keycaps::new(item.keys)
+                    .id(ElementId::from((row_id.clone(), "keys")))
+                    .size(CapSize::Small)
+                    .dim(item.keys_dim),
+            )
+        })
+        .when_some(item.switch, |this, on| {
+            this.child(
+                Toggle::new(ElementId::from((row_id.clone(), "switch")), item.label)
+                    .checked(on)
+                    .disabled(disabled)
+                    .inert(),
+            )
+        })
+        .when(focused, |this| this.child(focus_ring(m::ROW_RADIUS, p)))
+        .into_any_element()
+}
+
+/// Renders the floating surface of a menu or list, while it is open or fading away; `None`
+/// once it has gone.
+pub(crate) fn render_surface(
+    id: &ElementId,
+    slot: &Entity<PopupSlot>,
+    entries: Vec<MenuEntry>,
+    width: f32,
+    opening: Opening,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let p = palette(cx);
+    let snap = slot.read(cx);
+    let open = snap.open;
+    let was_shown = snap.shown;
+    let motion = if snap.instant {
+        Transition::new(Duration::ZERO)
+    } else if !open {
+        // Leaving fades evenly (the same for every leave): no hang, then no snap.
+        Transition::new(FAST).easing(Easing::Linear)
+    } else {
+        match opening {
+            Opening::Command => Transition::new(FAST).easing(decelerate()),
+            Opening::List { .. } => Transition::new(LIST).easing(list_reveal()),
+        }
+    };
+    let presence = Presence::new(ElementId::from((id.clone(), "presence")), open)
+        .transition(motion)
+        .sample(window, cx);
+    if !presence.should_render() {
+        if was_shown && !open {
+            slot.update(cx, |s, _| s.shown = false);
+        }
+        return None;
+    }
+    let shown = presence.progress.clamp(0.0, 1.0);
+    let leaving = !open;
+
+    let snap = slot.read(cx);
+    let hovered_ix = snap.hovered_ix;
+    let focused_ix = snap.focused_ix;
+    let menu_focus = snap.menu_focus.clone();
+    let trigger_focus = snap.trigger_focus.clone();
+    let menu_scroll = snap.scroll.clone();
+    let show_kb_ring = shows_focus(&menu_focus, window);
+    let listbox = matches!(opening, Opening::List { .. });
+    let (item_tops, content_h) = measure_entries(&entries);
+
+    // What the keyboard needs of each item: disabled, how a pick leaves the menu, its action.
+    let item_meta: Vec<(bool, OnPick, Option<MenuAction>)> = entries
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item(it) => Some((it.disabled, OnPick::of(it), it.on_select.clone())),
+            MenuEntry::Separator => None,
+        })
+        .collect();
+    let count = item_meta.len();
+
+    let mut ix = 0usize;
+    let mut after_row = false;
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            MenuEntry::Separator => {
+                after_row = false;
+                rows.push(
+                    div()
+                        .flex_none()
+                        .h(px(1.0))
+                        .mx(px(-m::PAD))
+                        .my(px(m::SEPARATOR_GAP))
+                        .bg(p.divider)
+                        .into_any_element(),
+                );
+            }
+            MenuEntry::Item(item) => {
+                let row = Row {
+                    item,
+                    ix,
+                    count,
+                    gap_above: after_row,
+                    listbox,
+                    leaving,
+                    hovered: hovered_ix == Some(ix),
+                    focused: show_kb_ring && focused_ix == Some(ix),
+                };
+                rows.push(render_row(id, slot, row, &p, window, cx));
+                ix += 1;
+                after_row = true;
+            }
+        }
+    }
+
+    let scrollable = content_h > MAX_LIST_H;
+    let slot_keys = slot.clone();
+    let slot_out = slot.clone();
+    let disabled: Vec<bool> = item_meta.iter().map(|(d, _, _)| *d).collect();
+
+    let body = div()
+        .id(ElementId::from((id.clone(), "surface")))
+        .relative()
+        .flex()
+        .flex_col()
+        .w(px(width))
+        .p(px(m::PAD))
+        .rounded(px(m::RADIUS))
+        .bg(p.fly)
+        // The shadow grows with the surface, so no dark slab shows while it fades.
+        .shadow(fly_shadows(&p, shown * shown * shown))
+        .font_family(FONT_TEXT)
+        .when(scrollable, |this| {
+            this.max_h(px(MAX_LIST_H + m::PAD * 2.0))
+                .track_scroll(&menu_scroll)
+                .overflow_y_scroll()
+        })
+        .when(!leaving, |this| {
+            this.occlude()
+                .track_focus(&menu_focus)
+                .role(if listbox { Role::ListBox } else { Role::Menu })
+                .on_mouse_down_out(move |_, window, cx| {
+                    slot_out.update(cx, |s, _| s.close());
+                    window.refresh();
+                })
+                .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                    // (forward, from the start or the end rather than the focused row)
+                    let step = match e.keystroke.key.as_str() {
+                        "escape" => {
+                            cx.stop_propagation();
+                            slot_keys.update(cx, |s, _| s.close());
+                            trigger_focus.focus(window, cx);
+                            window.refresh();
+                            return;
+                        }
+                        "enter" | "space" => {
+                            cx.stop_propagation();
+                            let ix = slot_keys.read(cx).focused_ix;
+                            if let Some(ix) = ix
+                                && let Some((false, on_pick, action)) = item_meta.get(ix)
+                            {
+                                pick(&slot_keys, *on_pick, action.as_ref(), window, cx);
+                            }
+                            return;
+                        }
+                        "down" => (true, false),
+                        "up" => (false, false),
+                        "home" => (true, true),
+                        "end" => (false, true),
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    let (forward, from_end) = step;
+                    slot_keys.update(cx, |s, _| {
+                        s.hovered_ix = None;
+                        let from = if from_end { None } else { s.focused_ix };
+                        s.focused_ix = step_enabled(&disabled, from, forward);
+                    });
+                    window.refresh();
+                })
+        })
+        .children(rows)
+        // The 1 px edge, drawn over the padding rather than taking room inside it.
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(m::RADIUS))
+                .border_1()
+                .border_color(p.fly_stroke),
+        );
+
+    let body = if scrollable {
+        SmoothScroll::new(ElementId::from((id.clone(), "scroll")), &menu_scroll, body)
+            .into_any_element()
+    } else {
+        body.into_any_element()
+    };
+
+    let surface = match opening {
+        _ if leaving => div().opacity(shown).child(body),
+        Opening::Command => div()
+            .relative()
+            .top(px(-m::SLIDE * (1.0 - shown)))
+            .opacity(shown)
+            .child(body),
+        Opening::List { chosen } => {
+            let row_top = item_tops.get(chosen).copied().unwrap_or(0.0) + m::PAD;
+            match reveal_band(shown, row_top, content_h) {
+                // Fully open: nothing clips the surface, so its shadows show.
+                None => div().child(body),
+                Some((top, bottom)) => div()
+                    .relative()
+                    .top(px(top))
+                    .h(px(bottom - top))
+                    .overflow_hidden()
+                    .rounded(px(m::RADIUS))
+                    .child(div().relative().top(px(-top)).child(body)),
+            }
+        }
+    };
+    Some(surface.into_any_element())
+}
+
+/// A Facet drop-down that opens its list over the field, its chosen row over the field (as
+/// Windows 11's ComboBox does). A form field by default (Settings); [`FacetSelect::quiet`]
+/// makes it a bar's quiet control that hugs its label (Home's delay).
+#[derive(IntoElement)]
+pub struct FacetSelect {
+    id: ElementId,
+    name: SharedString,
+    items: Vec<MenuItem>,
+    selected: Option<usize>,
+    placeholder: Option<SharedString>,
+    width: f32,
+    quiet: bool,
+    disabled: bool,
+    armed: bool,
+    dial_fraction: Option<f32>,
+    selector: Option<SharedString>,
+}
+
+/// What a quiet field holds beside its label: its padding (10 at the left, 9 at the right),
+/// the dial (16) and its gap (8), the chevron's gap (8 and 2) and the chevron (10).
+pub const QUIET_CHROME: f32 = 10.0 + 16.0 + 8.0 + 8.0 + 2.0 + 10.0 + 9.0;
+
+impl FacetSelect {
+    /// Creates a drop-down keyed by `id`, announced to screen readers as `name`.
+    pub fn new(id: impl Into<ElementId>, name: impl Into<SharedString>) -> FacetSelect {
+        FacetSelect {
+            id: id.into(),
+            name: name.into(),
+            items: Vec::new(),
+            selected: None,
+            placeholder: None,
+            width: 200.0,
+            quiet: false,
+            disabled: false,
+            armed: false,
+            dial_fraction: None,
+            selector: None,
+        }
+    }
+
+    /// Sets the selectable options.
+    pub fn items(mut self, items: Vec<MenuItem>) -> FacetSelect {
+        self.items = items;
+        self
+    }
+
+    /// Sets the chosen option index.
+    pub fn selected(mut self, selected: Option<usize>) -> FacetSelect {
+        self.selected = selected;
+        self
+    }
+
+    /// Label shown when `selected` is `None`.
+    pub fn placeholder(mut self, text: impl Into<SharedString>) -> FacetSelect {
+        self.placeholder = Some(text.into());
+        self
+    }
+
+    /// A form field's width in DIPs.
+    pub fn width(mut self, width: f32) -> FacetSelect {
+        self.width = width;
+        self
+    }
+
+    /// A bar's quiet control (no edge, a faint fill) as wide as its label, never cut; it
+    /// grows or shrinks to a new label over 250 ms.
+    pub fn quiet(mut self) -> FacetSelect {
+        self.quiet = true;
+        self
+    }
+
+    /// Greyed and non-interactive.
+    pub fn disabled(mut self, disabled: bool) -> FacetSelect {
+        self.disabled = disabled;
+        self
+    }
+
+    /// The accent's wash, edge and text on the field (a capture delay is armed).
+    pub fn armed(mut self, armed: bool) -> FacetSelect {
+        self.armed = armed;
+        self
+    }
+
+    /// Shows an animated [`DelayDial`] at the start of the field.
+    pub fn dial(mut self, fraction: f32) -> FacetSelect {
+        self.dial_fraction = Some(fraction);
+        self
+    }
+
+    /// Test selector for `VisualTestContext::debug_bounds`.
+    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> FacetSelect {
+        self.selector = Some(selector.into());
+        self
+    }
+}
+
+impl RenderOnce for FacetSelect {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = palette(cx);
+        let id = self.id.clone();
+        let slot =
+            window.use_keyed_state(ElementId::from((id.clone(), "select-slot")), cx, |_, cx| {
+                PopupSlot::new(cx)
+            });
+        let open = slot.read(cx).open;
+        let trigger_focus = slot.read(cx).trigger_focus.clone();
+        let bounds_cell = Rc::clone(&slot.read(cx).trigger_bounds);
+        let show_ring = shows_focus(&trigger_focus, window);
+
+        let hover = hover_state(&id, window, cx);
+        let hovered = (*hover.read(cx) || open) && !self.disabled;
+        let armed = self.armed;
+        let armed_mix: f32 = transition(
+            ElementId::from((id.clone(), "armed-mix")),
+            if armed { 1.0_f32 } else { 0.0 },
+            Transition::new(FAST).easing(decelerate()),
+            window,
+            cx,
+        );
+        let quiet = self.quiet;
+        let (rest, lit, pressed) = if quiet {
+            (p.quiet, p.quiet_hover, p.quiet_pressed)
+        } else {
+            (p.ctrl, p.ctrl_hover, p.ctrl_pressed)
+        };
+        let fill = faded(
+            &id,
+            "select-fill",
+            if hovered { lit } else { rest },
+            window,
+            cx,
+        )
+        .blend(p.accent.opacity(p.accent_soft.a * armed_mix));
+
+        let label: SharedString = self
+            .selected
+            .and_then(|ix| self.items.get(ix))
+            .map(|it| it.label.clone())
+            .or(self.placeholder)
+            .unwrap_or_default();
+        let label_colour = if self.disabled {
+            p.text_disabled
+        } else if armed {
+            p.accent_text
+        } else {
+            p.text
+        };
+        // The quiet field hugs its label; a new label's width is reached over 250 ms.
+        let width = if quiet {
+            let weight = if armed {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            let natural = QUIET_CHROME + text_width(&label, 14.0, weight, window);
+            transition(
+                ElementId::from((id.clone(), "hug")),
+                natural,
+                Transition::new(NORMAL).easing(decelerate()),
+                window,
+                cx,
+            )
+        } else {
+            self.width
+        };
+
+        let list_selector = self.selector.clone().map(|s| format!("{s}-list"));
+        let selected_ix = self.selected;
+        let slot_click = slot.clone();
+        let slot_key = slot.clone();
+        let disabled = self.disabled;
+        let edge = p.accent_edge.opacity(armed_mix);
+        let trigger = div()
+            .id(id.clone())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(width))
+            .h(px(FIELD_H))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(fill)
+            .map(|this| {
+                if quiet {
+                    this.gap(px(8.0))
+                        .pl(px(10.0))
+                        .pr(px(9.0))
+                        .when(armed_mix > 0.0, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(RADIUS_CONTROL))
+                                    .border_1()
+                                    .border_color(edge),
+                            )
+                        })
+                } else {
+                    this.gap(px(9.0))
+                        .pl(px(11.0))
+                        .pr(px(10.0))
+                        .border_1()
+                        .border_color(p.ctrl_stroke)
+                        .shadow(vec![
+                            BoxShadow::new(px(0.0), px(1.0), p.edge).inset(),
+                            BoxShadow::new(px(0.0), px(-1.0), p.ctrl_stroke_bottom).inset(),
+                        ])
+                }
+            })
+            .role(Role::ComboBox)
+            .aria_label(self.name)
+            .aria_expanded(open)
+            .when_some(self.selector, |this, s| {
+                this.debug_selector(move || s.to_string())
+            })
+            .when(!disabled, |this| {
+                this.cursor_pointer()
+                    .track_focus(&trigger_focus.clone().tab_stop(true))
+                    .on_hover(set_hover(hover))
+                    .active(move |s| s.bg(pressed).pt(px(1.0)))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        let was_open = slot_click.read(cx).open;
+                        if was_open {
+                            slot_click.update(cx, |s, _| s.close());
+                        } else {
+                            slot_click.update(cx, |s, cx| {
+                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx)
+                            });
+                        }
+                        window.refresh();
+                    })
+                    .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space" | "down" | "up") {
+                            cx.stop_propagation();
+                            slot_key.update(cx, |s, cx| {
+                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx)
+                            });
+                            window.refresh();
+                        }
+                    })
+            })
+            .when(disabled, |this| this.opacity(0.55))
+            // Invisible bounds tracker so the open list lands directly over the trigger.
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .when_some(self.dial_fraction, |this, frac| {
+                this.child(DelayDial::animated(id.clone(), frac).ink(label_colour))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(!quiet, |this| this.truncate())
+                    .whitespace_nowrap()
+                    .type_body()
+                    .when(armed, |this| this.font_weight(FontWeight::SEMIBOLD))
+                    .text_color(label_colour)
+                    .child(label),
+            )
+            .child(
+                glyph(glyph::CHEVRON_DOWN, if quiet { 10.0 } else { 11.0 })
+                    .when(quiet, |this| this.ml(px(2.0)))
+                    .text_color(p.text_secondary),
+            )
+            .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)));
+
+        let shown = slot.read(cx).shown;
+        let b = slot.read(cx).trigger_bounds.get();
+        let chosen = selected_ix.unwrap_or(0);
+        let list_w = f32::from(b.size.width).max(m::LIST_MIN_WIDTH);
+        let entries: Vec<MenuEntry> = self
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(ix, mut it)| {
+                it.selected = selected_ix == Some(ix);
+                MenuEntry::Item(it)
+            })
+            .collect();
+        let (tops, _) = measure_entries(&entries);
+        // The chosen row lies over the field, as much above it as below (36 over 32).
+        let row_top = tops.get(chosen).copied().unwrap_or(0.0);
+        let anchor_y = b.origin.y - px(m::PAD + row_top + (m::ROW - FIELD_H) / 2.0);
+        let anchor_pos = point(b.origin.x, anchor_y);
+        let popup = shown
+            .then(|| {
+                render_surface(
+                    &id,
+                    &slot,
+                    entries,
+                    list_w,
+                    Opening::List { chosen },
+                    window,
+                    cx,
+                )
+            })
+            .flatten()
+            .map(|surface| {
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .position(anchor_pos)
+                        // A field at the window's very top (Home's delay, 4 DIPs down) may
+                        // put its list at the top edge, so no sliver of it shows above.
+                        .snap_to_window_with_margin(Edges {
+                            top: px(0.0),
+                            right: px(8.0),
+                            bottom: px(8.0),
+                            left: px(8.0),
+                        })
+                        .child(
+                            div()
+                                .when_some(list_selector, |this, s| this.debug_selector(move || s))
+                                .child(surface),
+                        ),
+                )
+                .with_priority(1)
+            });
+
+        div()
+            .flex_none()
+            .child(trigger)
+            .when_some(popup, |this, p| this.child(p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item() -> MenuEntry {
+        MenuEntry::Item(MenuItem::new("x"))
+    }
+
+    /// The overlay's geometry: rows 36 high and 2 apart, a separator 4 + 1 + 4 with no row
+    /// gap beside it (as the tray's).
+    #[test]
+    fn rows_and_separators_take_the_overlays_spacing() {
+        let (tops, h) = measure_entries(&[item(), item(), MenuEntry::Separator, item()]);
+        assert_eq!(tops, [0.0, 38.0, 83.0]);
+        assert_eq!(h, 119.0);
+    }
+
+    /// A list's reveal clips only while it runs, never once the list is open,
+    /// and a long list's band ends where the list does, not past it.
+    #[test]
+    fn a_revealed_list_is_not_clipped() {
+        assert_eq!(reveal_band(1.0, 4.0, 150.0), None);
+        let (top, bottom) = reveal_band(0.0, 42.0, 150.0).unwrap_or_default();
+        assert_eq!((top, bottom), (42.0, 78.0));
+        let (_, bottom) = reveal_band(0.99, 4.0, 1000.0).unwrap_or_default();
+        assert!(bottom <= MAX_LIST_H + 2.0 * m::PAD, "{bottom}");
+    }
+
+    #[test]
+    fn keys_skip_disabled_rows_and_wrap() {
+        let disabled = [false, true, false];
+        assert_eq!(step_enabled(&disabled, Some(0), true), Some(2));
+        assert_eq!(step_enabled(&disabled, Some(2), true), Some(0));
+        assert_eq!(step_enabled(&disabled, None, false), Some(2));
+        assert_eq!(step_enabled(&[true], None, true), None);
+    }
+}

@@ -1,0 +1,267 @@
+//! At Stop: the fragmented MP4 rewritten as a plain MP4 (D6). Only the container changes; the
+//! encoded video and sound are copied as they are.
+
+#![allow(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Media::MediaFoundation::{
+    IMFSample, MF_E_INVALIDSTREAMNUMBER, MF_MT_SUBTYPE, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MF_SOURCE_READERF_STREAMTICK, MF_TRANSCODE_CONTAINERTYPE, MFCreateSinkWriterFromURL,
+    MFCreateSourceReaderFromURL, MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4,
+    MFVideoFormat_H264,
+};
+use windows::core::HSTRING;
+
+use crate::MediaError;
+use crate::encoder::{MfRuntime, attributes, mf};
+
+/// A temporary beside `path`, named as `snip-output` names its temporaries:
+/// `~<name>.<pid>-<n>.facet-tmp`.
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("~{name}.{}-{n}.facet-tmp", std::process::id()))
+}
+
+/// Rewrites the fragmented MP4 at `fragmented` as a plain MP4, without re-encoding, into a
+/// temporary file in the same folder that then replaces it. On failure or after `timeout`
+/// the fragmented file stays as it is (it plays), the temporary is removed and the error is
+/// logged and returned.
+pub fn remux_to_plain(fragmented: &Path, timeout: Duration) -> Result<(), MediaError> {
+    remux_unless(fragmented, timeout, &|| false)
+}
+
+/// How often a running remux asks `cancelled`.
+const CANCEL_CHECK: Duration = Duration::from_millis(20);
+
+/// [`remux_to_plain`], given up (`Err(Cancelled)`, the file as it was, no temporary) as soon
+/// as `cancelled` returns true; it is asked every 20 ms while the copy runs.
+pub fn remux_unless(
+    fragmented: &Path,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), MediaError> {
+    let temp = temporary_path(fragmented);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let job = {
+        let (from, to, cancel) = (fragmented.to_path_buf(), temp.clone(), cancel.clone());
+        std::thread::Builder::new()
+            .name("remux".into())
+            .spawn(move || {
+                let _ = tx.send(copy(&from, &to, &cancel));
+            })
+            .map_err(|e| MediaError::Encoder(format!("remux thread: {e}")))?
+    };
+    let deadline = Instant::now() + timeout;
+    let result = loop {
+        if cancelled() {
+            cancel.store(true, Ordering::Relaxed);
+            break Err(MediaError::Cancelled);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(CANCEL_CHECK)) {
+            Ok(r) => break r,
+            Err(mpsc::RecvTimeoutError::Timeout) if left > CANCEL_CHECK => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancel.store(true, Ordering::Relaxed);
+                break Err(MediaError::Encoder(format!(
+                    "remux took over {} ms",
+                    timeout.as_millis()
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(MediaError::Encoder("remux thread ended".into()));
+            }
+        }
+    };
+    // After a timeout or a cancel the copy stops at its next sample.
+    let _ = job.join();
+    let result = result.and_then(|()| {
+        // On the disk before it replaces the original (as `snip-output` saves).
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&temp)
+            .and_then(|f| f.sync_all())
+            .and_then(|()| std::fs::rename(&temp, fragmented))
+            .map_err(|e| MediaError::Disk(format!("cannot replace {}: {e}", fragmented.display())))
+    });
+    if let Err(e) = &result {
+        let _ = std::fs::remove_file(&temp);
+        tracing::warn!(
+            "remux of {} failed, the fragmented file stays: {e}",
+            fragmented.display()
+        );
+    }
+    result
+}
+
+/// Copies every stream's samples from `from` into a new plain MP4 at `to`.
+fn copy(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
+    let _mf = MfRuntime::start()?;
+    let a = attributes(2)?;
+    // SAFETY: plain Media Foundation calls on objects this function owns; every out pointer is
+    // valid for its call. The reader and writer are released before `_mf`.
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(from.as_os_str()), None)
+            .map_err(mf("MFCreateSourceReaderFromURL"))?;
+        a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
+            .map_err(mf("container type"))?;
+        a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)
+            .map_err(mf("throttling"))?;
+        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(to.as_os_str()), None, &a)
+            .map_err(mf("MFCreateSinkWriterFromURL"))?;
+        // Each stream in its stored (compressed) type: without an input type the sink writer
+        // passes the samples through.
+        let mut streams = Vec::new();
+        let mut h264 = Vec::new();
+        for i in 0u32.. {
+            match reader.GetNativeMediaType(i, 0) {
+                Ok(t) => {
+                    reader
+                        .SetStreamSelection(i, true)
+                        .map_err(mf("SetStreamSelection"))?;
+                    streams.push(writer.AddStream(&t).map_err(mf("AddStream"))?);
+                    h264.push(t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_H264));
+                }
+                Err(e) if e.code() == MF_E_INVALIDSTREAMNUMBER => break,
+                Err(e) => return Err(mf("GetNativeMediaType")(e)),
+            }
+        }
+        writer.BeginWriting().map_err(mf("BeginWriting"))?;
+        let mut ended = vec![false; streams.len()];
+        while ended.contains(&false) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MediaError::Cancelled);
+            }
+            let (mut index, mut flags, mut time) = (0u32, 0u32, 0i64);
+            let mut sample: Option<IMFSample> = None;
+            reader
+                .ReadSample(
+                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                    0,
+                    Some(&mut index),
+                    Some(&mut flags),
+                    Some(&mut time),
+                    Some(&mut sample),
+                )
+                .map_err(mf("ReadSample"))?;
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err(MediaError::Encoder(
+                    "remux: the source reader failed".into(),
+                ));
+            }
+            let Some(&out) = streams.get(index as usize) else {
+                continue;
+            };
+            if let Some(s) = sample {
+                if h264.get(index as usize).copied().unwrap_or(false) {
+                    keep_key_flag_on_idr_only(&s)?;
+                }
+                writer.WriteSample(out, &s).map_err(mf("WriteSample"))?;
+            }
+            if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
+                writer
+                    .SendStreamTick(out, time)
+                    .map_err(mf("SendStreamTick"))?;
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                ended[index as usize] = true;
+            }
+        }
+        writer.Finalize().map_err(mf("Finalize"))
+    }
+}
+
+/// Clears the key frame mark of an H.264 sample that is not an IDR picture. The fragmented
+/// MP4 sink marks the frame where it starts its first fragment as a key frame even when it
+/// is a P-frame (with the parameter sets put in front of it); a seek that starts decoding
+/// there shows the wrong frame.
+fn keep_key_flag_on_idr_only(s: &IMFSample) -> Result<(), MediaError> {
+    // SAFETY: the buffer stays locked while its `len` bytes are read; plain attribute calls
+    // on a live sample.
+    unsafe {
+        if s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 0 {
+            return Ok(());
+        }
+        // A frame that cannot be read, or holds no slice this parser knows, keeps its mark:
+        // a doubtful key frame costs a slower seek, a lost one costs every seek after it.
+        let Ok(buf) = s.ConvertToContiguousBuffer() else {
+            return Ok(());
+        };
+        let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+        if buf.Lock(&mut p, None, Some(&mut len)).is_err() {
+            return Ok(());
+        }
+        let first = first_slice_type(std::slice::from_raw_parts(p, len as usize));
+        buf.Unlock().map_err(mf("Unlock"))?;
+        if first.is_some_and(|t| t != IDR_SLICE) {
+            s.SetUINT32(&MFSampleExtension_CleanPoint, 0)
+                .map_err(mf("CleanPoint"))?;
+        }
+    }
+    Ok(())
+}
+
+/// NAL unit type of a slice of an IDR picture.
+const IDR_SLICE: u8 = 5;
+
+/// The NAL unit type of the first slice (type 1 to 5) in an H.264 sample, start-code
+/// delimited (Annex B) or with 4-byte lengths. Stops there: the units before it (delimiter,
+/// parameter sets, SEI) are short, so this reads a few dozen bytes of a frame.
+pub(crate) fn first_slice_type(data: &[u8]) -> Option<u8> {
+    let is_slice = |t: u8| (1..=5).contains(&t);
+    if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
+        let mut i = 0;
+        while i + 3 < data.len() {
+            if data[i..i + 3] == [0, 0, 1] {
+                let t = data[i + 3] & 0x1f;
+                if is_slice(t) {
+                    return Some(t);
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+    } else {
+        let mut i = 0;
+        while let Some(l) = data.get(i..i + 4) {
+            let t = data.get(i + 4)? & 0x1f;
+            if is_slice(t) {
+                return Some(t);
+            }
+            i += 4 + u32::from_be_bytes([l[0], l[1], l[2], l[3]]) as usize;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_slice_type;
+
+    #[test]
+    fn first_slice_type_skips_parameter_sets() {
+        // Delimiter, SPS, PPS, then a P slice: the fragmented sink's false key frame.
+        let annex_b = [
+            0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1, 7, 0x64, 0, 0, 1, 8, 0xee, 0, 0, 1, 1, 0x9a,
+        ];
+        assert_eq!(first_slice_type(&annex_b), Some(1));
+        let idr = [0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1, 0x65, 0x88];
+        assert_eq!(first_slice_type(&idr), Some(5));
+        let lengths = [0, 0, 0, 2, 9, 0x10, 0, 0, 0, 2, 0x65, 0x88];
+        assert_eq!(first_slice_type(&lengths), Some(5));
+        assert_eq!(first_slice_type(&[0, 0, 0, 1, 9, 0x10]), None);
+    }
+}

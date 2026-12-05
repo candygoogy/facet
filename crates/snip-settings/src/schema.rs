@@ -1,0 +1,1137 @@
+//! The settings schema, its defaults, and reading and writing the TOML text.
+//!
+//! Every section has `#[serde(default)]`, so a missing key takes its default. Unknown keys
+//! and sections are ignored. Checks that serde can't express run after deserialising.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use toml::Table;
+
+use crate::shortcut::{Key, Shortcut};
+
+/// The whole settings file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// `[general]`.
+    pub general: General,
+    /// `[shortcuts]`.
+    pub shortcuts: Shortcuts,
+    /// `[screenshots]`.
+    pub screenshots: Screenshots,
+    /// `[recording]`.
+    pub recording: Recording,
+    /// `[text]`: text recognition.
+    pub text: TextRecognition,
+}
+
+/// `[general]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct General {
+    /// Start at sign-in through the per-user startup entry. Default on.
+    pub start_at_sign_in: bool,
+    /// Show an icon in the notification area. Default off.
+    pub tray_icon: bool,
+    /// The first-run page has been shown. Default off.
+    pub first_run_done: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            start_at_sign_in: true,
+            tray_icon: false,
+            first_run_done: false,
+        }
+    }
+}
+
+/// `[shortcuts]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcuts {
+    /// The screenshot key. Default `Win+Shift+S`.
+    pub screenshot: Shortcut,
+    /// The record key. Default `Win+Shift+R`.
+    pub record: Shortcut,
+    /// The Text extractor's key. Default `Win+Shift+T`, as Snipping Tool's.
+    pub text_extractor: Shortcut,
+    /// Take the screenshot key over from Windows. Default on.
+    pub take_screenshot_key: bool,
+    /// Take the record key over from Windows. Default on.
+    pub take_record_key: bool,
+    /// Take PrtScn over from Windows. Default on.
+    pub take_print_screen: bool,
+    /// What plain PrtScn does once taken: off (the default) opens the overlay, as Windows
+    /// and Snipping Tool do; on takes the whole screen at once, with no overlay.
+    pub print_screen_full_screen: bool,
+    /// Take the Text extractor's key over from Windows. Default on; it is left alone
+    /// anyway while `[text] enabled` is off.
+    pub take_text_key: bool,
+    /// "Always use this tool for Win+Shift+S": snip registers as a handler of
+    /// `ms-screenclip:` links, so the key opens snip also over administrator windows, where
+    /// the hook can't see it, once the user picks snip in Default apps. Default off.
+    pub always_win_shift_s: bool,
+    /// An extra screenshot key of the user's own. Default none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_screenshot: Option<Shortcut>,
+    /// An extra record key of the user's own. Default none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_record: Option<Shortcut>,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        let win_shift = |letter| Shortcut {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            win: true,
+            key: Key::Letter(letter),
+        };
+        Self {
+            screenshot: win_shift('S'),
+            record: win_shift('R'),
+            text_extractor: win_shift('T'),
+            take_screenshot_key: true,
+            take_record_key: true,
+            take_print_screen: true,
+            print_screen_full_screen: false,
+            take_text_key: true,
+            always_win_shift_s: false,
+            extra_screenshot: None,
+            extra_record: None,
+        }
+    }
+}
+
+/// `[screenshots]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screenshots {
+    /// Quick markup after a selection; the overlay's switch, remembered here across
+    /// restarts. Default on; off takes the capture when the mouse is
+    /// released.
+    pub quick_markup: bool,
+    /// The selection mode the overlay opens in; the last one used. Default Rectangle.
+    pub mode: ModeName,
+    /// Save every screenshot to `folder` too, besides the clipboard. Default on, as
+    /// Snipping Tool's "Automatically save original screenshots".
+    pub auto_save: bool,
+    /// Where auto-saved screenshots go. Empty means the Windows Screenshots folder.
+    pub folder: String,
+    /// The auto-save file format. Default PNG.
+    pub format: ImageFormat,
+    /// Seconds the corner preview stays. Default 4; values outside 1 to 30 are clamped.
+    pub preview_seconds: u8,
+    /// Show the corner preview after a capture or a recording that went well. Default on.
+    /// This key and the three beside it govern recordings too; Settings shows them on the
+    /// General page, under Notifications.
+    pub preview: bool,
+    /// Show the corner preview when a capture was not copied or saved, or came out all
+    /// black, or a recording had a problem, also with `preview` off. Default on.
+    pub preview_errors: bool,
+    /// What shows after a capture or a recording (and after an error) while `preview`
+    /// (`preview_errors`) allows it: Windows' own notification, as Snipping Tool's (the
+    /// default), or snip's corner card.
+    pub notification: Notification,
+    /// Play the Windows notification sound when the capture is on the clipboard. Default on.
+    pub sound: bool,
+    /// Show the "Screenshot copied to clipboard" toast at the top of the screen when the
+    /// capture is on the clipboard. Default on.
+    pub copied_toast: bool,
+    /// In the editor, put the edited picture on the clipboard after each finished edit, as
+    /// Snipping Tool's "Automatically copy changes". Default on.
+    pub auto_copy_edits: bool,
+    /// The colour picker's "Copy on click": a click on a pixel copies its colour at once.
+    /// Default on; the toggle on the picker's bar writes it.
+    pub picker_copy_on_click: bool,
+    /// The format "Copy on click" copies in. Default `last`: the format last copied by
+    /// hand (HEX until then).
+    pub picker_copy_format: PickerCopyFormat,
+    /// When the magnifier shows while a zone is chosen:
+    /// a lens centred on the pixel it magnifies (the moving corner, or the
+    /// pointer before the press), ×6 by default (Ctrl+wheel: ×4, ×6, ×10), with that pixel's
+    /// "x, y" under it. Default `ctrl`. An older file's bool still reads: `true` as `auto`,
+    /// `false` (the old default) as `ctrl`.
+    pub selection_magnifier: MagnifierMode,
+    /// While Ctrl shows the lens (`selection_magnifier = "ctrl"`), the pointer moves at a
+    /// quarter of its speed, for placing an edge on a pixel. Default on.
+    pub magnifier_slow_pointer: bool,
+    /// How many times the overlay has shown its "Hold Ctrl to look closer" hint; it stops
+    /// at 3, and sets 3 once Ctrl has been used. Default 0. Not in the Settings window.
+    pub magnifier_hint_shown: u8,
+    /// The tool a new capture and a new editor start with. Default `last`: the
+    /// tool last chosen in either, `last_tool`.
+    pub start_tool: StartTool,
+    /// The tool last chosen on the overlay or in an editor; snip writes it, a moment after
+    /// the choice. Default Select (the first time ever).
+    pub last_tool: ToolName,
+}
+
+impl Default for Screenshots {
+    fn default() -> Self {
+        Self {
+            quick_markup: true,
+            mode: ModeName::Rectangle,
+            auto_save: true,
+            folder: String::new(),
+            format: ImageFormat::Png,
+            preview_seconds: 4,
+            preview: true,
+            preview_errors: true,
+            notification: Notification::Windows,
+            sound: true,
+            copied_toast: true,
+            auto_copy_edits: true,
+            picker_copy_on_click: true,
+            picker_copy_format: PickerCopyFormat::Last,
+            selection_magnifier: MagnifierMode::Ctrl,
+            magnifier_slow_pointer: true,
+            magnifier_hint_shown: 0,
+            start_tool: StartTool::Last,
+            last_tool: ToolName::Select,
+        }
+    }
+}
+
+/// `[recording]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recording {
+    /// Screen recording is available. Default on.
+    pub enabled: bool,
+    /// Frames per second: 30 or 60. Default 60.
+    pub fps: u8,
+    /// Record the system sound. Default on.
+    pub system_sound: bool,
+    /// Record the microphone. Default off.
+    pub microphone: bool,
+    /// Show the mouse pointer in the video. Default on.
+    pub pointer: bool,
+    /// Count down 3-2-1 before recording. Default on.
+    pub countdown: bool,
+    /// Save every recording to `folder`, as Snipping Tool's "Automatically save screen
+    /// recordings". Default on. Off writes it to Facet's temporary recordings folder
+    /// instead and copies it to the clipboard when it stops.
+    pub auto_save: bool,
+    /// Where recordings go. Empty means the Windows `Videos\Screen Recordings` folder.
+    pub folder: String,
+    /// What follows a recording the user stopped: its clip window, as Snipping Tool opens
+    /// it (the default), or the notice `[screenshots] notification` names.
+    pub after_stop: AfterStop,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fps: 60,
+            system_sound: true,
+            microphone: false,
+            pointer: true,
+            countdown: true,
+            auto_save: true,
+            folder: String::new(),
+            after_stop: AfterStop::Review,
+        }
+    }
+}
+
+/// `[text]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextRecognition {
+    /// Text recognition is available. Default on.
+    pub enabled: bool,
+    /// The Text extractor's "Automatically copy text": the area's text goes to the
+    /// clipboard when the drag ends and the overlay closes. Default on; the
+    /// switch on its capture bar writes it.
+    pub extractor_auto_copy: bool,
+    /// The Text extractor's "Remove line breaks": the text it copies is one line, the lines
+    /// joined by spaces. Default on; the switch on its capture bar writes it.
+    pub extractor_remove_line_breaks: bool,
+}
+
+impl Default for TextRecognition {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            extractor_auto_copy: true,
+            extractor_remove_line_breaks: true,
+        }
+    }
+}
+
+/// A selection mode, written `rectangle`, `window`, `full-screen` or `freeform`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModeName {
+    /// Drag a rectangle.
+    #[default]
+    Rectangle,
+    /// Pick a window.
+    Window,
+    /// The whole monitor under the mouse.
+    FullScreen,
+    /// Draw a closed shape.
+    Freeform,
+}
+
+impl ModeName {
+    /// The name as settings.toml writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModeName::Rectangle => "rectangle",
+            ModeName::Window => "window",
+            ModeName::FullScreen => "full-screen",
+            ModeName::Freeform => "freeform",
+        }
+    }
+}
+
+/// What shows after a capture, written `windows` or `card`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Notification {
+    /// A Windows notification, as Snipping Tool's: the two lines, the picture and
+    /// "Mark-up and share"; Windows decides where and how long, and keeps it in the
+    /// notification centre.
+    #[default]
+    Windows,
+    /// snip's own corner card, for `preview_seconds`.
+    Card,
+}
+
+/// What follows a recording the user stopped, written `review` or `notify`. A recording
+/// that stopped by itself always ends with its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AfterStop {
+    /// The clip opens in its clip window, in front, as Snipping Tool's does; no notice.
+    #[default]
+    Review,
+    /// The notice "Screen recording saved", as `[screenshots] notification` says.
+    Notify,
+}
+
+/// The colour format "Copy on click" copies in, written `last`, `hex` or `rgb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PickerCopyFormat {
+    /// The format of the value last copied by hand from the picker's bar; HEX until then.
+    #[default]
+    Last,
+    /// Always HEX, `#RRGGBB`.
+    Hex,
+    /// Always RGB, `rgb(r, g, b)`.
+    Rgb,
+}
+
+/// When the magnifier shows while a zone is chosen, written `off`, `ctrl` or `auto`.
+///
+/// Reads a bool too, as older files wrote the key: `true` (it showed by itself) as `Auto`,
+/// `false` as `Ctrl`, so a file that kept the old default gets the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MagnifierMode {
+    /// Never.
+    Off,
+    /// While Ctrl is held, and on an arrow-key nudge.
+    #[default]
+    Ctrl,
+    /// By itself, when the pointer slows down during a drag.
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for MagnifierMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = MagnifierMode;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("`off`, `ctrl` or `auto`")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<MagnifierMode, E> {
+                Ok(if v {
+                    MagnifierMode::Auto
+                } else {
+                    MagnifierMode::Ctrl
+                })
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<MagnifierMode, E> {
+                match v {
+                    "off" => Ok(MagnifierMode::Off),
+                    "ctrl" => Ok(MagnifierMode::Ctrl),
+                    "auto" => Ok(MagnifierMode::Auto),
+                    _ => Err(E::unknown_variant(v, &["off", "ctrl", "auto"])),
+                }
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+/// A tool a capture or an editor can start with, written `select`, `pen`, `highlighter`,
+/// `shapes` or `blur`. Never the eraser, the crop or the colour picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolName {
+    /// Select.
+    #[default]
+    Select,
+    /// Ballpoint pen.
+    Pen,
+    /// Highlighter.
+    Highlighter,
+    /// Shapes.
+    Shapes,
+    /// Blur.
+    Blur,
+}
+
+impl ToolName {
+    /// The name as settings.toml writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolName::Select => "select",
+            ToolName::Pen => "pen",
+            ToolName::Highlighter => "highlighter",
+            ToolName::Shapes => "shapes",
+            ToolName::Blur => "blur",
+        }
+    }
+}
+
+/// `start_tool`: `last` (the tool last chosen) or a fixed tool, written as [`ToolName`]s are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartTool {
+    /// The tool last chosen on the overlay or in an editor (`last_tool`).
+    #[default]
+    Last,
+    /// Always Select.
+    Select,
+    /// Always the pen.
+    Pen,
+    /// Always the highlighter.
+    Highlighter,
+    /// Always Shapes.
+    Shapes,
+    /// Always Blur.
+    Blur,
+}
+
+impl StartTool {
+    /// The tool it fixes; `None` for `last`.
+    pub fn fixed(self) -> Option<ToolName> {
+        match self {
+            StartTool::Last => None,
+            StartTool::Select => Some(ToolName::Select),
+            StartTool::Pen => Some(ToolName::Pen),
+            StartTool::Highlighter => Some(ToolName::Highlighter),
+            StartTool::Shapes => Some(ToolName::Shapes),
+            StartTool::Blur => Some(ToolName::Blur),
+        }
+    }
+}
+
+/// `text` (a settings file) with `key = value` in `[section]`: the key's line rewritten
+/// where it is (keeping its trailing comment), else the line added after the section's last
+/// line that holds something, else the section added at the end. Every other line, comment
+/// and blank stays as it was; the file's line endings are kept. `value` is TOML as written
+/// (`true`, `"hex"`).
+pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let line = format!("{key} = {value}");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let start = lines.iter().position(|l| is_header(l, section));
+    match start {
+        Some(start) => {
+            let end = section_end(&lines, start);
+            if let Some(i) = (start + 1..end).find(|&i| is_key(&lines[i], key)) {
+                lines[i] = match line_comment(&lines[i]) {
+                    Some((gap, comment)) => {
+                        let gap = if gap.is_empty() { " " } else { gap };
+                        format!("{line}{gap}{comment}")
+                    }
+                    None => line,
+                };
+            } else {
+                let last = (start + 1..end)
+                    .rev()
+                    .find(|&i| !lines[i].trim().is_empty())
+                    .unwrap_or(start);
+                lines.insert(last + 1, line);
+            }
+        }
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{section}]"));
+            lines.push(line);
+        }
+    }
+    let mut out = lines.join(newline);
+    out.push_str(newline);
+    out
+}
+
+/// `text` with the line of `key` in `[section]` removed, for an optional key set back to
+/// none. Every other line, comment and blank stays as it was and the line endings are kept;
+/// text without the key comes back unchanged.
+pub fn remove_value(text: &str, section: &str, key: &str) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines.iter().position(|l| is_header(l, section)) else {
+        return text.to_owned();
+    };
+    let end = section_end(&lines, start);
+    let Some(i) = (start + 1..end).find(|&i| is_key(lines[i], key)) else {
+        return text.to_owned();
+    };
+    lines.remove(i);
+    let mut out = lines.join(newline);
+    out.push_str(newline);
+    out
+}
+
+/// The index just past the section whose header is at `start`: the next line that starts
+/// with `[`, else the end.
+fn section_end(lines: &[impl AsRef<str>], start: usize) -> usize {
+    lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, l)| l.as_ref().trim_start().starts_with('['))
+        .map_or(lines.len(), |(i, _)| i)
+}
+
+/// Whether `line` is the header of `section`, written as TOML allows: `[name]`,
+/// `[ name ]`, `["name"]` or `['name']`, with or without a trailing `# comment`. A UTF-8
+/// byte order mark at the start of the file is not part of the first line's text.
+fn is_header(line: &str, section: &str) -> bool {
+    let t = line.trim_start_matches('\u{FEFF}').trim();
+    let Some(inner) = t.strip_prefix('[') else {
+        return false;
+    };
+    if inner.starts_with('[') {
+        return false; // an array of tables
+    }
+    let Some((name, rest)) = split_key(inner.trim_start()) else {
+        return false;
+    };
+    let Some(after) = rest.trim_start().strip_prefix(']') else {
+        return false;
+    };
+    let after = after.trim_start();
+    name == section && (after.is_empty() || after.starts_with('#'))
+}
+
+/// Whether `line` sets `key`, written bare (`key =`) or quoted (`"key" =`, `'key' =`).
+fn is_key(line: &str, key: &str) -> bool {
+    split_key(line.trim_start())
+        .is_some_and(|(name, rest)| name == key && rest.trim_start().starts_with('='))
+}
+
+/// The key at the start of `t` (bare, or in basic or literal quotes, the quotes dropped)
+/// and the text after it; `None` if `t` starts with no key.
+fn split_key(t: &str) -> Option<(&str, &str)> {
+    for quote in ['"', '\''] {
+        if let Some(rest) = t.strip_prefix(quote) {
+            let close = rest.find(quote)?;
+            return Some((&rest[..close], &rest[close + 1..]));
+        }
+    }
+    let len = t
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(t.len());
+    (len > 0).then(|| (&t[..len], &t[len..]))
+}
+
+/// The trailing comment of a `key = value` line, as the spaces before it and the comment
+/// from its `#`: the first `#` outside a quoted string after the `=`. `None` without one.
+fn line_comment(line: &str) -> Option<(&str, &str)> {
+    let eq = line.find('=')?;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in line.char_indices().skip_while(|&(i, _)| i <= eq) {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' => {
+                let before = line[..i].trim_end();
+                return Some((&line[before.len()..i], &line[i..]));
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// An image file format, written `png` or `jpg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    /// PNG.
+    #[default]
+    Png,
+    /// JPEG.
+    Jpg,
+}
+
+/// Why the settings text could not be used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsError {
+    /// The text is not valid TOML, for example a half-written file.
+    #[error("settings file, line {line}: {message}")]
+    Syntax {
+        /// The line of the error, counted from 1; 0 if the parser gave no position.
+        line: usize,
+        /// What the parser reported.
+        message: String,
+    },
+    /// A value has the wrong type or is out of range.
+    #[error("settings file, {key}: {message}")]
+    Invalid {
+        /// The key's full name, such as `recording.fps`.
+        key: String,
+        /// What is wrong with the value.
+        message: String,
+    },
+}
+
+/// Reads the settings text. Missing keys take their defaults; unknown keys are ignored.
+pub fn parse(text: &str) -> Result<Settings, SettingsError> {
+    let table: Table = text.parse().map_err(|e: toml::de::Error| {
+        let line = e.span().map_or(0, |span| {
+            let before = text.as_bytes().get(..span.start).unwrap_or(text.as_bytes());
+            before.iter().filter(|&&b| b == b'\n').count() + 1
+        });
+        SettingsError::Syntax {
+            line,
+            message: e.message().trim().to_owned(),
+        }
+    })?;
+
+    let mut settings = Settings {
+        general: section(&table, "general")?,
+        shortcuts: section(&table, "shortcuts")?,
+        screenshots: section(&table, "screenshots")?,
+        recording: section(&table, "recording")?,
+        text: section(&table, "text")?,
+    };
+
+    if !matches!(settings.recording.fps, 30 | 60) {
+        return Err(SettingsError::Invalid {
+            key: "recording.fps".to_owned(),
+            message: format!("must be 30 or 60, not {}", settings.recording.fps),
+        });
+    }
+    settings.screenshots.preview_seconds = settings.screenshots.preview_seconds.clamp(1, 30);
+    Ok(settings)
+}
+
+/// Where first run stands, as Core decides it once at start from the settings file as it is
+/// before anything writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstRun {
+    /// No settings file and no earlier run: a fresh install.
+    NoFile,
+    /// `[general] first_run_done = false`: a fresh install whose first-run page has not been
+    /// finished with "Done".
+    NotDone,
+    /// `[general] first_run_done = true`.
+    Done,
+    /// A copy that ran before the key existed: a file without the key, a file that cannot be
+    /// read as the settings, or no file but a `logs` folder from an earlier run. Counts as
+    /// done, so an upgrade never switches an existing install's keys off.
+    ExistingInstall,
+}
+
+/// Where first run stands for the settings file's text `file` (`None`: no file), with
+/// `logs_exist` telling whether the data folder holds a `logs` folder (every run of Core
+/// makes one). Only a file that parses and holds `[general] first_run_done` is read as
+/// `NotDone` or `Done`; anything else that exists is an existing install.
+pub fn first_run(file: Option<&str>, logs_exist: bool) -> FirstRun {
+    let Some(text) = file else {
+        return if logs_exist {
+            FirstRun::ExistingInstall
+        } else {
+            FirstRun::NoFile
+        };
+    };
+    if parse(text).is_err() {
+        return FirstRun::ExistingInstall;
+    }
+    let Ok(table) = text.parse::<Table>() else {
+        return FirstRun::ExistingInstall;
+    };
+    let done = table
+        .get("general")
+        .and_then(toml::Value::as_table)
+        .and_then(|general| general.get("first_run_done"))
+        .and_then(toml::Value::as_bool);
+    match done {
+        Some(true) => FirstRun::Done,
+        Some(false) => FirstRun::NotDone,
+        None => FirstRun::ExistingInstall,
+    }
+}
+
+/// Reads one section, or its default when the section is missing.
+fn section<T: DeserializeOwned + Default>(table: &Table, name: &str) -> Result<T, SettingsError> {
+    let Some(value) = table.get(name) else {
+        return Ok(T::default());
+    };
+    let Some(inner) = value.as_table() else {
+        return Err(SettingsError::Invalid {
+            key: name.to_owned(),
+            message: "must be a section".to_owned(),
+        });
+    };
+    inner.clone().try_into::<T>().map_err(|whole| {
+        // Find the key at fault: with `#[serde(default)]`, a table holding only that key
+        // fails on its own.
+        inner
+            .iter()
+            .find_map(|(key, value)| {
+                let mut one = Table::new();
+                one.insert(key.clone(), value.clone());
+                one.try_into::<T>().err().map(|e| SettingsError::Invalid {
+                    key: format!("{name}.{key}"),
+                    message: e.message().trim().to_owned(),
+                })
+            })
+            .unwrap_or_else(|| SettingsError::Invalid {
+                key: name.to_owned(),
+                message: whole.message().trim().to_owned(),
+            })
+    })
+}
+
+/// Writes the settings as TOML text that [`parse`] reads back unchanged.
+pub fn to_toml(s: &Settings) -> String {
+    // Every field is a bool, an integer, a string, a unit enum or a shortcut written as a
+    // string, which the TOML writer always accepts; the round-trip property test guards this.
+    toml::to_string(s).unwrap_or_default()
+}
+
+impl Settings {
+    /// Recording is offered: while `[recording] enabled` is on. The one condition for every
+    /// way in: the tray menu's and Home's New recording, the capture bar's Snip and Record
+    /// switch, Core's recording keys (Win+Shift+R and the extra one) and its Record requests.
+    pub fn recording_offered(&self) -> bool {
+        self.recording.enabled
+    }
+}
+
+/// The keys a menu shows beside its commands (the tray menu, Home's New options), each as its
+/// parts (`Win`, `Shift`, `S`); empty while the key is not snip's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MenuKeys {
+    /// New screenshot's: the screenshot key, or PrtScn when only it is snip's and it opens
+    /// the overlay.
+    pub screenshot: Vec<String>,
+    /// New recording's.
+    pub record: Vec<String>,
+    /// Text extractor's.
+    pub text: Vec<String>,
+}
+
+impl Shortcuts {
+    /// The keys menus show for New screenshot, New recording and Text extractor.
+    pub fn menu_keys(&self) -> MenuKeys {
+        let parts = |k: Shortcut| k.to_string().split('+').map(str::to_string).collect();
+        MenuKeys {
+            screenshot: if self.take_screenshot_key {
+                parts(self.screenshot)
+            } else if self.take_print_screen && !self.print_screen_full_screen {
+                vec!["PrtScn".to_string()]
+            } else {
+                Vec::new()
+            },
+            record: if self.take_record_key {
+                parts(self.record)
+            } else {
+                Vec::new()
+            },
+            text: if self.take_text_key {
+                parts(self.text_extractor)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Shortcut;
+
+    #[test]
+    fn empty_file_is_all_defaults() {
+        assert_eq!(parse("").unwrap(), Settings::default());
+    }
+
+    /// The default settings.
+    #[test]
+    fn defaults_match_spec() {
+        let s = Settings::default();
+        assert_eq!(s.shortcuts.screenshot.to_string(), "Win+Shift+S");
+        assert_eq!(s.shortcuts.record.to_string(), "Win+Shift+R");
+        // Win+Shift+T, taken over, both switches on.
+        assert_eq!(s.shortcuts.text_extractor.to_string(), "Win+Shift+T");
+        assert!(s.shortcuts.take_text_key);
+        assert!(
+            s.text.enabled && s.text.extractor_auto_copy && s.text.extractor_remove_line_breaks
+        );
+        assert!(
+            s.screenshots.quick_markup
+                && s.screenshots.auto_save
+                && s.screenshots.preview
+                && s.screenshots.preview_errors
+                && s.screenshots.sound
+                && s.screenshots.copied_toast
+                // Automatically copy changes.
+                && s.screenshots.auto_copy_edits
+                && s.screenshots.magnifier_slow_pointer
+                && !s.general.tray_icon
+                && !s.shortcuts.always_win_shift_s
+        );
+        assert_eq!(s.screenshots.notification, Notification::Windows);
+        // Copy on click is on by default: it is more intuitive.
+        assert!(s.screenshots.picker_copy_on_click);
+        assert_eq!(s.screenshots.picker_copy_format, PickerCopyFormat::Last);
+        // The tool last chosen, Select the first time ever.
+        assert_eq!(
+            (s.screenshots.start_tool, s.screenshots.last_tool),
+            (StartTool::Last, ToolName::Select)
+        );
+        assert_eq!(
+            (
+                s.recording.fps,
+                s.recording.system_sound,
+                s.recording.microphone
+            ),
+            (60, true, false)
+        );
+        assert_eq!(s.recording.after_stop, AfterStop::Review);
+        assert!(s.recording.auto_save);
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored() {
+        assert!(parse("[future]\nx = 1\n").is_ok());
+    }
+
+    /// A value of the wrong type, out of range or not one of the choices names its key.
+    #[test]
+    fn bad_values_name_their_key() {
+        for (text, key) in [
+            ("[recording]\nfps = 24\n", "recording.fps"),
+            (
+                "[recording]\nafter_stop = \"open\"\n",
+                "recording.after_stop",
+            ),
+            ("[screenshots]\nmode = 3\n", "screenshots.mode"),
+            (
+                "[screenshots]\nnotification = \"toast\"\n",
+                "screenshots.notification",
+            ),
+            // A bare letter is no shortcut.
+            ("[shortcuts]\nscreenshot = \"S\"\n", "shortcuts.screenshot"),
+            // The eraser is never a start (a fresh capture has nothing to erase).
+            (
+                "[screenshots]\nstart_tool = \"eraser\"\n",
+                "screenshots.start_tool",
+            ),
+            ("general = 1\n", "general"),
+        ] {
+            assert!(
+                matches!(parse(text), Err(SettingsError::Invalid { key: k, .. }) if k == key),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_error_gives_the_line() {
+        assert!(matches!(
+            parse("[general]\ntray_icon = true\n= 5\n"),
+            Err(SettingsError::Syntax { line: 3, .. })
+        ));
+    }
+
+    /// The file format: each key is read by its name into its own field, and every key the
+    /// file leaves out keeps its default (an older file has fewer keys).
+    #[test]
+    fn keys_are_read_by_their_names() {
+        let s = parse(
+            "[screenshots]\nmode = \"full-screen\"\nformat = \"jpg\"\npreview_seconds = 99\n\
+             preview = false\npreview_errors = false\nnotification = \"card\"\nsound = false\n\
+             copied_toast = false\nauto_copy_edits = false\npicker_copy_on_click = false\n\
+             picker_copy_format = \"rgb\"\nmagnifier_slow_pointer = false\n\
+             start_tool = \"pen\"\nlast_tool = \"shapes\"\n\
+             [shortcuts]\nextra_record = \"Ctrl+Alt+F10\"\ntake_text_key = false\n\
+             text_extractor = \"Ctrl+Alt+T\"\n\
+             [recording]\nfps = 30\nafter_stop = \"notify\"\nauto_save = false\n\
+             [text]\nextractor_auto_copy = false\nextractor_remove_line_breaks = false\n",
+        );
+        let mut want = Settings::default();
+        let w = &mut want.screenshots;
+        w.mode = ModeName::FullScreen;
+        w.format = ImageFormat::Jpg;
+        // Clamped to 1..=30.
+        w.preview_seconds = 30;
+        w.preview = false;
+        w.preview_errors = false;
+        w.notification = Notification::Card;
+        w.sound = false;
+        w.copied_toast = false;
+        w.auto_copy_edits = false;
+        w.picker_copy_on_click = false;
+        w.picker_copy_format = PickerCopyFormat::Rgb;
+        w.magnifier_slow_pointer = false;
+        w.start_tool = StartTool::Pen;
+        w.last_tool = ToolName::Shapes;
+        want.shortcuts.extra_record = Some("Ctrl+Alt+F10".parse::<Shortcut>().unwrap());
+        want.shortcuts.take_text_key = false;
+        want.shortcuts.text_extractor = "Ctrl+Alt+T".parse::<Shortcut>().unwrap();
+        want.recording.fps = 30;
+        want.recording.after_stop = AfterStop::Notify;
+        want.recording.auto_save = false;
+        want.text.extractor_auto_copy = false;
+        want.text.extractor_remove_line_breaks = false;
+        assert_eq!(s, Ok(want));
+    }
+}
+
+#[cfg(test)]
+mod first_run_tests {
+    use super::*;
+
+    /// Every row of the decision table.
+    #[test]
+    fn first_run_reads_the_file_as_it_was_at_start() {
+        // No file: a fresh install, unless an earlier run left its logs folder.
+        assert_eq!(first_run(None, false), FirstRun::NoFile);
+        assert_eq!(first_run(None, true), FirstRun::ExistingInstall);
+        // The user's own file: no [general] at all.
+        let theirs = "[screenshots]\nauto_save = false\n";
+        assert_eq!(first_run(Some(theirs), false), FirstRun::ExistingInstall);
+        assert_eq!(
+            first_run(
+                Some("# mine\r\n[screenshots]\r\nauto_save = false\r\n"),
+                true
+            ),
+            FirstRun::ExistingInstall
+        );
+        // [general] without the key, and an empty file.
+        assert_eq!(
+            first_run(Some("[general]\ntray_icon = true\n"), false),
+            FirstRun::ExistingInstall
+        );
+        assert_eq!(first_run(Some(""), false), FirstRun::ExistingInstall);
+        // The key, either way; the logs folder changes nothing once the file says so.
+        let not_done = "[general]\nfirst_run_done = false\n";
+        assert_eq!(first_run(Some(not_done), false), FirstRun::NotDone);
+        assert_eq!(first_run(Some(not_done), true), FirstRun::NotDone);
+        let done = "[general]\nfirst_run_done = true\n";
+        assert_eq!(first_run(Some(done), false), FirstRun::Done);
+        // Text that does not parse, or not as the settings: never read as not done.
+        assert_eq!(
+            first_run(Some("= broken"), false),
+            FirstRun::ExistingInstall
+        );
+        assert_eq!(
+            first_run(
+                Some("[general]\nfirst_run_done = false\n[recording]\nfps = 24\n"),
+                false
+            ),
+            FirstRun::ExistingInstall
+        );
+        assert_eq!(
+            first_run(Some("[general]\nfirst_run_done = \"no\"\n"), false),
+            FirstRun::ExistingInstall
+        );
+    }
+
+    /// Adding the key to an existing install's file keeps every other byte.
+    #[test]
+    fn the_key_is_added_after_everything_else() {
+        let theirs = "# my settings\n[screenshots]\nauto_save = false # off\n";
+        let out = set_value(theirs, "general", "first_run_done", "true");
+        assert_eq!(out, format!("{theirs}\n[general]\nfirst_run_done = true\n"));
+        assert_eq!(first_run(Some(&out), false), FirstRun::Done);
+    }
+
+    /// A file saved with a byte order mark, its first line a section header: the key goes
+    /// into that section, not into a second one of the same name, and can be removed again.
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_header() {
+        let text = "\u{FEFF}[general]\r\ntray_icon = true\r\n";
+        let out = set_value(text, "general", "first_run_done", "true");
+        assert_eq!(
+            out,
+            "\u{FEFF}[general]\r\ntray_icon = true\r\nfirst_run_done = true\r\n"
+        );
+        assert_eq!(remove_value(&out, "general", "first_run_done"), text);
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    #[test]
+    fn selection_magnifier_defaults_to_ctrl_and_reads_old_bools() {
+        // Ctrl by default.
+        let d = Settings::default().screenshots;
+        assert_eq!(d.selection_magnifier, MagnifierMode::Ctrl);
+        let read = |value: &str| {
+            parse(&format!(
+                "[screenshots]
+selection_magnifier = {value}
+"
+            ))
+            .map(|s| s.screenshots.selection_magnifier)
+        };
+        for (value, want) in [
+            ("\"off\"", MagnifierMode::Off),
+            ("\"ctrl\"", MagnifierMode::Ctrl),
+            ("\"auto\"", MagnifierMode::Auto),
+            // An older file's bool: on showed it by itself; off was the old default.
+            ("true", MagnifierMode::Auto),
+            ("false", MagnifierMode::Ctrl),
+        ] {
+            assert_eq!(read(value), Ok(want), "{value}");
+        }
+        for bad in ["3", "\"always\""] {
+            assert!(
+                matches!(read(bad), Err(SettingsError::Invalid { key, .. }) if key == "screenshots.selection_magnifier"),
+                "{bad}"
+            );
+        }
+        // Written as its name, never as a bool.
+        let mut s = Settings::default();
+        s.screenshots.selection_magnifier = MagnifierMode::Auto;
+        s.screenshots.magnifier_hint_shown = 2;
+        let text = to_toml(&s);
+        assert!(text.contains("selection_magnifier = \"auto\""), "{text}");
+        // The hint counter: 0 by default, read back as written.
+        assert_eq!(d.magnifier_hint_shown, 0);
+        assert_eq!(parse(&text), Ok(s));
+    }
+
+    #[test]
+    fn set_value_rewrites_adds_or_appends_and_keeps_the_rest() {
+        let text = "# mine\r\n[screenshots]\r\nsound = false # quiet\r\npicker_copy_on_click = false\r\n\r\n[text]\r\nenabled = true\r\n";
+        let out = set_value(text, "screenshots", "picker_copy_on_click", "true");
+        assert_eq!(
+            out,
+            text.replace(
+                "picker_copy_on_click = false",
+                "picker_copy_on_click = true"
+            )
+        );
+        // Not there yet: added at the end of its section, before the blank line.
+        let text = "[screenshots]\nsound = false\n\n[text]\nenabled = true\n";
+        let out = set_value(text, "screenshots", "picker_copy_on_click", "true");
+        assert_eq!(
+            out,
+            "[screenshots]\nsound = false\npicker_copy_on_click = true\n\n[text]\nenabled = true\n"
+        );
+        // No section: added at the end.
+        let out = set_value(
+            "[text]\nenabled = true\n",
+            "screenshots",
+            "picker_copy_on_click",
+            "true",
+        );
+        assert_eq!(
+            out,
+            "[text]\nenabled = true\n\n[screenshots]\npicker_copy_on_click = true\n"
+        );
+        assert_eq!(
+            set_value("", "screenshots", "picker_copy_on_click", "false"),
+            "[screenshots]\npicker_copy_on_click = false\n"
+        );
+        // A key whose name starts the same is another key.
+        let out = set_value(
+            "[screenshots]\npicker_copy_on_click_x = 1\n",
+            "screenshots",
+            "picker_copy_on_click",
+            "true",
+        );
+        assert!(out.contains("picker_copy_on_click_x = 1\npicker_copy_on_click = true"));
+    }
+
+    /// Headers written `[ name ]` or followed by a comment, and quoted keys, are the same
+    /// section and key (valid TOML): the value is rewritten in place, not added in a second
+    /// section the parser would then refuse.
+    #[test]
+    fn spaced_or_commented_headers_and_quoted_keys_are_found() {
+        for text in [
+            "[screenshots] # mine\nmode = \"rectangle\"\n",
+            "[ screenshots ]\nmode = \"rectangle\"\n",
+            "[\"screenshots\"]\nmode = \"rectangle\"\n",
+            "[screenshots]\n\"mode\" = \"rectangle\"\n",
+            "[screenshots]\n'mode' = \"rectangle\"\n",
+        ] {
+            let out = set_value(text, "screenshots", "mode", "\"window\"");
+            let s = parse(&out).unwrap_or_else(|e| panic!("{text:?} -> {out:?}: {e}"));
+            assert_eq!(s.screenshots.mode, crate::ModeName::Window, "{text:?}");
+            assert_eq!(out.lines().count(), 2, "{text:?} -> {out:?}");
+            assert_eq!(
+                remove_value(&out, "screenshots", "mode").lines().count(),
+                1,
+                "{text:?}"
+            );
+        }
+        // A quoted key is matched whole, not by its start.
+        let out = set_value(
+            "[screenshots]\n\"mode_x\" = 1\n",
+            "screenshots",
+            "mode",
+            "\"window\"",
+        );
+        assert_eq!(out, "[screenshots]\n\"mode_x\" = 1\nmode = \"window\"\n");
+    }
+
+    /// A key line's own comment stays when its value is replaced; a `#` inside a quoted
+    /// value is not a comment.
+    #[test]
+    fn a_replaced_value_keeps_its_line_comment() {
+        let cases = [
+            (
+                "auto_save = false # off at work",
+                "true",
+                "auto_save = true # off at work",
+            ),
+            (
+                r#"folder = "D:\\a#b"   # mine"#,
+                r#""E:\\c""#,
+                r#"folder = "E:\\c"   # mine"#,
+            ),
+            (r"folder = 'D:\a#b'", r"'E:\c'", r"folder = 'E:\c'"),
+            (r##"folder = "a\"#b"#c"##, r#""x""#, r#"folder = "x" #c"#),
+        ];
+        for (before, value, after) in cases {
+            let key = before.split(' ').next().unwrap_or_default();
+            let out = set_value(
+                &format!("[screenshots]\n{before}\n"),
+                "screenshots",
+                key,
+                value,
+            );
+            assert_eq!(out, format!("[screenshots]\n{after}\n"), "{before}");
+        }
+    }
+}

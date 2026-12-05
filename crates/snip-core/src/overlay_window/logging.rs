@@ -1,0 +1,213 @@
+//! What the overlay writes to the log.
+
+use std::time::Duration;
+
+use tracing::info;
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
+
+use super::{LateLatch, Shape, State, cursor_pos, system_cursor};
+use crate::compositor_stats::CompositorSample;
+use crate::frame_pacing::{DragFrames, FramePacing, HighlightTiming};
+
+impl State {
+    /// Logs whether the pointer can be seen: Windows' cursor flags (0 hidden, 1 showing,
+    /// 2 suppressed), whether the shape shown is the one the overlay chose (`shape`, `None`
+    /// when it set none), whether no shape is shown at all, and the monitor (layout index)
+    /// the pointer is on. `when` tells the moment: "shown" or "settled" (the entrance
+    /// animation over).
+    pub(super) fn log_pointer(&self, shape: Option<Shape>, when: &'static str) {
+        let monitor = cursor_pos().and_then(|p| {
+            self.layout
+                .monitors()
+                .iter()
+                .position(|m| m.bounds.contains(p))
+        });
+        let shape_name = shape.map(Shape::name);
+        match snip_win::cursor_state() {
+            Some(state) => {
+                let ours =
+                    shape.and_then(system_cursor).map(|c| c.0 as isize) == Some(state.handle);
+                info!(
+                    when,
+                    flags = state.flags,
+                    ours,
+                    shape = ?shape_name,
+                    blank = state.handle == 0,
+                    present = ?self.presentation_mode(),
+                    monitor = ?monitor,
+                    "overlay pointer"
+                );
+            }
+            None => info!(
+                when,
+                shape = ?shape_name,
+                monitor = ?monitor,
+                "overlay pointer: GetCursorInfo failed"
+            ),
+        }
+    }
+
+    /// How the bar's window reaches the screen ("composed" or "overlay"), for the log.
+    fn presentation_mode(&self) -> Option<&'static str> {
+        let s = self.session.as_ref()?;
+        self.windows.get(s.bar_window)?.pacer().presentation_mode()
+    }
+}
+
+/// Logs a fade of the dim the compositor ran on the bar's monitor: `phase` is "entrance"
+/// (the dim rising) or "exit" (the dim fading out after closing), `compositor_ms` its
+/// length, and `frames` (over `ms`, with `longest_gap_ms` between two) the frames painted
+/// meanwhile, for input or the bars' own animations: none when the user did nothing.
+/// `complete` is false when it was cut short (the overlay closed, or a new capture started).
+pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FramePacing, complete: bool) {
+    let s = own.summary();
+    info!(
+        phase,
+        compositor_ms = length.as_secs_f64() * 1000.0,
+        frames = s.map_or(0, |s| s.frames),
+        ms = s.map_or(0.0, |s| s.span.as_secs_f64() * 1000.0),
+        longest_gap_ms = s.map_or(0.0, |s| s.longest_gap.as_secs_f64() * 1000.0),
+        complete,
+        "overlay animation"
+    );
+}
+
+/// Logs how the frames of a drag of the selection came (button down to up, on every
+/// monitor): how many, over how long, the longest time between two, and what painting and
+/// presenting one took (`paint_ms`, on the UI thread) and how many pixels it changed.
+/// With late latching ([`late_latch`]; `late_latch` false when it is off): how many frames
+/// were late latched, how many refreshes went without a new frame while it latched
+/// (`missed`, from the frame statistics), the margin at the end (`latch_margin_ms`), and
+/// whether the drag gave up late latching as misses kept coming (`latch_gave_up`).
+///
+/// Then which of the displays' refreshes showed a new frame, from the marks layers' frame
+/// statistics after each frame ([`crate::frame_pacing::RefreshCount`], every monitor added
+/// up): `dxgi_refreshes` counted, `dxgi_new_frames` of them with a new frame, `dxgi_missed`
+/// without, `dxgi_worst_gap` the most refreshes one frame stayed (1: none missed);
+/// `dxgi_pauses` stretches left out as the pointer held still, `dxgi_unavailable` samples
+/// without statistics, `dxgi_resets` samples whose counts went back. `dxgi_refresh_ms_first`
+/// and `dxgi_refresh_ms_mean` are the display's refresh period the samples measured, over
+/// the drag's first stretch and on average, pauses included: 4.17 at a fixed 240 Hz, longer
+/// where the refresh follows the frames (variable refresh).
+///
+/// Then what made up the longest gap (`worst_gap_*`, each frame timed from the start of its
+/// painting; absent with fewer than two frames): `signal_ms` from the previous frame's
+/// signal to this one's, as the loop's wait returned them; `wait_ms` from this frame's
+/// signal to its painting (`prev_wait_ms` the previous frame's), of which `handling_ms` went
+/// on `messages` messages handled first; this frame's `paint_ms` (to the present call),
+/// `present_ms` (the call) and `commit_ms` (the dim's bands); `prev_present_ms` the previous
+/// frame's present call and commit. The gap is `signal_ms + wait_ms - prev_wait_ms`.
+/// `still_looks` counts the loop's reads of the pointer at frame signals inside the gap that
+/// found it unmoved, and `since_still_ms` runs from the last of them to the frame: many,
+/// up to just before the frame, mean the pointer was held still; none (and no
+/// `since_still_ms`), that nothing looked: a stall.
+///
+/// Then how the presents reached the screen, sampled after each
+/// ([`crate::frame_pacing::PresentModes`]): `present_composed` by the desktop compositor,
+/// `present_overlay` on their own (independent flip or a hardware overlay plane), then
+/// `present_none`, `present_failed`, `present_unknown` (Windows could not say), and
+/// `present_last`, the last sample's.
+///
+/// `vblank_waits` counts the frames whose signal came just before a refresh and that
+/// waited until just past it ([`crate::vblank_guard`]); `vrr_frames` those a move presented
+/// at once, without waiting for the frame signal, as the display was in variable refresh
+/// ([`crate::vblank_guard::VblankClock::input_frame_due`]).
+///
+/// Last, from the press to this line (`comp_ms`), the desktop compositor's frames
+/// (`comp_frames`), the frames it presented to the first display (`display_presents`) and
+/// that display's vblanks (`display_refreshes`), by DirectComposition's statistics
+/// ([`crate::compositor_stats`]): at 240 Hz about 240 vblanks a second whatever the
+/// presents; far fewer means the display ran at a variable rate.
+pub(super) fn log_drag(drag: Option<DragFrames>, latch: &LateLatch) {
+    if let Some(s) = drag.as_ref().and_then(DragFrames::summary) {
+        let to_ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let w = s.worst_gap;
+        let r = s.refreshes;
+        let mut freq = 0i64;
+        // SAFETY: `freq` is a live local. Once per drag, at its end.
+        let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
+        let (refresh_first, refresh_mean) = r.refresh_ms(freq);
+        let c = drag
+            .as_ref()
+            .and_then(|d| d.compositor_start)
+            .map(|start| CompositorSample::now().since(&start, freq));
+        info!(
+            frames = s.pacing.frames,
+            ms = to_ms(s.pacing.span),
+            longest_gap_ms = to_ms(s.pacing.longest_gap),
+            paint_ms_p50 = s.paint_ms_p50,
+            paint_ms_p95 = s.paint_ms_p95,
+            dirty_px_p95 = s.dirty_px_p95,
+            late_latch = latch.timer.is_some(),
+            latch_margin_ms = to_ms(latch.margin.get()),
+            latched = latch.margin.latched,
+            missed = latch.margin.missed,
+            latch_gave_up = latch.margin.gave_up(),
+            dxgi_refreshes = r.refreshes,
+            dxgi_new_frames = r.new_frames,
+            dxgi_missed = r.missed,
+            dxgi_worst_gap = r.worst_gap,
+            dxgi_pauses = r.pauses,
+            dxgi_unavailable = r.unavailable,
+            dxgi_resets = r.resets,
+            dxgi_refresh_ms_first = refresh_first,
+            dxgi_refresh_ms_mean = refresh_mean,
+            worst_gap_signal_ms = w.and_then(|w| w.signal_gap).map(to_ms),
+            worst_gap_wait_ms = w.and_then(|w| w.wait).map(to_ms),
+            worst_gap_prev_wait_ms = w.and_then(|w| w.prev_wait).map(to_ms),
+            worst_gap_handling_ms = w.map(|w| to_ms(w.handling)),
+            worst_gap_messages = w.map(|w| w.messages),
+            worst_gap_paint_ms = w.map(|w| to_ms(w.paint)),
+            worst_gap_present_ms = w.map(|w| to_ms(w.present)),
+            worst_gap_commit_ms = w.map(|w| to_ms(w.commit)),
+            worst_gap_prev_present_ms = w.map(|w| to_ms(w.prev_present)),
+            worst_gap_still_looks = w.map(|w| w.still_looks),
+            worst_gap_since_still_ms = w.and_then(|w| w.since_still).map(to_ms),
+            present_composed = s.modes.composed,
+            present_overlay = s.modes.overlay,
+            present_none = s.modes.none,
+            present_failed = s.modes.failed,
+            present_unknown = s.modes.unknown,
+            present_last = ?s.modes.last,
+            vblank_waits = s.vblank_waits,
+            vrr_frames = s.vrr_frames,
+            comp_ms = c.map(|c| c.ms),
+            comp_frames = c.and_then(|c| c.frames),
+            display_presents = c.and_then(|c| c.presents),
+            display_refreshes = c.and_then(|c| c.refreshes),
+            "overlay drag"
+        );
+    }
+}
+
+/// Logs the frames that changed Window mode's highlight, if there were any: what each cost
+/// to paint and present, how many pixels it changed, and how many were painted whole. Then
+/// how they came (`timing`): `at_once` presented while their move was handled, `deferred`
+/// waited for their window's frame signal; `how` counts them by reason ([`Go::name`] for
+/// those at once: `ready` the signal was there, `taken` taken earlier with no frame since,
+/// `shown` missing but the display had shown the last frame; [`deferred_name`] for the
+/// others, by what had taken the signal); `by_clock` caught by reading the pointer at a
+/// compositor frame while it moved ([`State::watch_pointer`]), `by_message` by a move
+/// message; `delay_us_*` from the handling of the move (the message, or the clock's look)
+/// to the present call.
+pub(super) fn log_highlight(frames: &DragFrames, whole: u32, timing: &HighlightTiming) {
+    if let Some(s) = frames.summary() {
+        let t = timing.summary();
+        info!(
+            frames = s.pacing.frames,
+            whole,
+            paint_ms_p50 = s.paint_ms_p50,
+            paint_ms_p95 = s.paint_ms_p95,
+            dirty_px_p95 = s.dirty_px_p95,
+            at_once = t.at_once,
+            deferred = t.deferred,
+            by_clock = t.by_clock,
+            by_message = t.by_message,
+            how = %t.how,
+            delay_us_p50 = t.delay_us_p50,
+            delay_us_p95 = t.delay_us_p95,
+            delay_us_max = t.delay_us_max,
+            "overlay highlight"
+        );
+    }
+}

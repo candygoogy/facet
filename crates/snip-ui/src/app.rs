@@ -1,0 +1,602 @@
+//! The GPUI application: one window per [`Kind`] (Home and Settings share the main one), Mica
+//! behind each, the theme following
+//! Windows, and the program kept warm a while after its last window (see the crate's
+//! documentation).
+//!
+//! With no window open the program is idle: it has let the GPU go (GPUI's headless mode:
+//! no Direct3D devices, no vsync thread) and counts down to its end. A window asked for
+//! meanwhile stops the count, takes the GPU back, reads Windows' look again and opens; each
+//! window reads the settings file as it opens.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedSender, unbounded};
+use gpui::{
+    AnyView, App, AppContext as _, Bounds, Global, GraphicalEnvironment, QuitMode, Task,
+    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowOptions, WindowingRequest, px, size,
+};
+use gpui_component::Root;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use snip_win::{ColourWatch, InstanceGuard};
+use tracing::warn;
+
+use crate::client::{CoreClient, SettingsRead, SettingsStore};
+use crate::first_run::FirstRunPage;
+use crate::main_window::{self, MainWindow};
+use crate::measure;
+use crate::theme::{self, Theme, theme_from_system};
+use crate::{Ask, Kind, Open, parse_ask};
+use snip_settings::Settings;
+
+/// How long the program stays, idle, once its last window has closed.
+pub const LINGER: Duration = Duration::from_secs(3 * 60);
+/// How long a copy started with `warm` waits for its first window.
+pub const WARM_LINGER: Duration = Duration::from_secs(15);
+/// The variable that replaces [`LINGER`], in milliseconds.
+const LINGER_VAR: &str = "SNIP_UI_LINGER_MS";
+
+/// What reaches GPUI's thread from other threads.
+enum Event {
+    /// A later launch (or Core) asked for something.
+    Ask(Ask),
+    /// Windows' colours changed.
+    Colours,
+}
+
+/// The open windows, by kind, the theme they show, and the program's idle state.
+struct State {
+    windows: HashMap<Kind, Opened>,
+    theme: Theme,
+    /// How long the program stays once its last window has closed.
+    linger: Duration,
+    /// Whether the platform holds the GPU, as snip last asked (GPUI's test platform cannot
+    /// switch, so this is snip's own record).
+    windowed: bool,
+    /// The count to the program's end while no window is open; dropping it stops it.
+    idle: Option<Task<()>>,
+    /// The count ran out: the program is ending.
+    ending: bool,
+}
+
+impl Global for State {}
+
+/// A window that was opened. Its handle stops working once the window has closed.
+struct Opened {
+    handle: WindowHandle<Root>,
+    /// The main window's content, which turns to the view a later ask wants.
+    main: Option<WeakEntity<MainWindow>>,
+}
+
+/// What [`read_ahead`] reads.
+struct Reads {
+    theme: Theme,
+    settings: Option<SettingsRead>,
+}
+
+/// Windows' look and the settings file, read on a thread of their own while GPUI starts.
+pub struct ReadAhead(Option<JoinHandle<Reads>>);
+
+/// Starts reading Windows' look (its first WinRT call takes a few milliseconds) and, when
+/// `ask` opens a window, the settings file, off the UI thread, so the reads overlap GPUI's
+/// own start. Call once this copy holds the single instance, before [`run`].
+pub fn read_ahead(ask: Ask) -> ReadAhead {
+    let settings = matches!(ask, Ask::Open(_));
+    let thread = std::thread::Builder::new()
+        .name("snip-ui-reads".into())
+        .spawn(move || {
+            // UISettings on a thread of snip's own, in an apartment of its own.
+            let theme = snip_win::with_mta(theme_from_system);
+            measure::stamp("theme_read");
+            let settings = settings.then(|| {
+                let read = SettingsStore::read_ahead();
+                measure::stamp("settings_read");
+                read
+            });
+            Reads { theme, settings }
+        });
+    if thread.is_err() {
+        warn!("start: no reading thread; reading on the UI thread");
+    }
+    ReadAhead(thread.ok())
+}
+
+impl ReadAhead {
+    /// The reads, waited for; read here when the thread could not.
+    fn join(self) -> Reads {
+        self.0.and_then(|t| t.join().ok()).unwrap_or_else(|| Reads {
+            theme: theme_from_system(),
+            settings: None,
+        })
+    }
+}
+
+/// Runs the application, opening the window `ask` asks for first (none for `warm`), until
+/// it has stayed idle long enough. Later launches' words arrive through `guard`; `ahead`
+/// holds the reads [`read_ahead`] started.
+pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
+    let (tx, mut rx) = unbounded::<Event>();
+    let launches = tx.clone();
+    guard.on_args(move |args| match parse_ask(&args) {
+        Ok(ask) => {
+            if matches!(ask, Ask::Open(_)) {
+                measure::begin_warm();
+            }
+            let _ = launches.unbounded_send(Event::Ask(ask));
+        }
+        Err(e) => warn!("a later launch: {e}"),
+    });
+    let measure = measure::close_after();
+    let linger = linger_from_env();
+    measure::stamp("app_start");
+    // gpui-component's icons (a drop-down's chevron), embedded in the program.
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    // Warming up opens no window, so the GPU waits for the first one.
+    let app = if ask == Ask::Warm {
+        app.with_windowing(WindowingRequest::Headless)
+    } else {
+        app
+    };
+    app.run(move |cx: &mut App| {
+        measure::stamp("app_ready");
+        gpui_component::init(cx);
+        measure::stamp("kit_init");
+        let reads = ahead.join();
+        theme::apply(reads.theme, cx);
+        measure::stamp("theme_applied");
+        install(reads.theme, linger, ask != Ask::Warm, cx);
+        // The colour watch starts off this thread, so the first window does not wait for
+        // it (its first start takes a few milliseconds). As before, a change between the
+        // theme's read and the watch's start is seen only at the next one (dark and light
+        // mode also through GPUI).
+        let watch = cx.background_spawn(async move { watch_colours(tx) });
+        match ask {
+            Ask::Open(open) => show(open, measure, reads.settings, cx),
+            Ask::Warm => go_idle(WARM_LINGER, cx),
+        }
+        cx.spawn(async move |cx| {
+            // Kept, and so watching, for as long as the program runs.
+            let _watch = watch.await;
+            while let Some(event) = rx.next().await {
+                match event {
+                    Event::Ask(ask) => {
+                        let Some((open, attach)) = cx.update(|cx| take_ask(ask, cx)) else {
+                            continue;
+                        };
+                        if let Some(attach) = attach {
+                            if let Err(e) = attach.await {
+                                warn!("window: cannot take the GPU back: {e:#}");
+                            }
+                            measure::stamp("gpu_attached");
+                        }
+                        cx.update(|cx| show(open, measure, None, cx));
+                    }
+                    Event::Colours => cx.update(|cx| {
+                        follow_theme(cx);
+                        gpui_base::apply_system_reduce_motion(cx);
+                    }),
+                }
+            }
+        })
+        .detach();
+    });
+}
+
+/// `SNIP_UI_LINGER_MS`, else [`LINGER`].
+fn linger_from_env() -> Duration {
+    std::env::var(LINGER_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(LINGER, Duration::from_millis)
+}
+
+/// Sets up the program's state with `theme` applied, staying `linger` once its last window
+/// has closed; `windowed` when the platform started with the GPU. The program ends only by
+/// [`end_if_idle`].
+fn install(theme: Theme, linger: Duration, windowed: bool, cx: &mut App) {
+    cx.set_quit_mode(QuitMode::Explicit);
+    cx.set_global(State {
+        windows: HashMap::new(),
+        theme,
+        linger,
+        windowed,
+        idle: None,
+        ending: false,
+    });
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            let linger = cx.global::<State>().linger;
+            // Once the window is gone entirely, its GPU resources with it.
+            cx.defer(move |cx| go_idle(linger, cx));
+        }
+    })
+    .detach();
+}
+
+/// No window is open: lets the GPU go and ends the program `after` this, unless a window is
+/// asked for meanwhile ([`wake`]).
+fn go_idle(after: Duration, cx: &mut App) {
+    if !cx.windows().is_empty() || cx.global::<State>().ending {
+        return;
+    }
+    if std::mem::take(&mut cx.global_mut::<State>().windowed) {
+        let release = cx.request_windowing(WindowingRequest::Headless);
+        cx.foreground_executor()
+            .spawn(async move {
+                if let Err(e) = release.await {
+                    warn!("idle: the GPU is kept: {e:#}");
+                }
+            })
+            .detach();
+    }
+    let count = cx.spawn(async move |cx| {
+        cx.background_executor().timer(after).await;
+        cx.update(end_if_idle);
+    });
+    cx.global_mut::<State>().idle = Some(count);
+}
+
+/// The idle count ran out: the program ends, unless a window opened meanwhile.
+fn end_if_idle(cx: &mut App) {
+    if cx.windows().is_empty() {
+        cx.global_mut::<State>().ending = true;
+        cx.quit();
+    }
+}
+
+/// What a later launch's `ask` does at once: `warm` nothing, since this copy runs already;
+/// a window [`wake`]s the program. The window to open, and the GPU request to wait for
+/// before it opens.
+fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()>>>)> {
+    match ask {
+        Ask::Warm => None,
+        Ask::Open(open) => Some((open, wake(cx))),
+    }
+}
+
+/// A window was asked for: the idle count stops, and an idle program reads Windows' look
+/// again and asks for the GPU back (the task to wait for before the window opens).
+fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
+    let state = cx.global_mut::<State>();
+    state.idle = None;
+    if std::mem::replace(&mut state.windowed, true) {
+        return None;
+    }
+    follow_theme(cx);
+    gpui_base::apply_system_reduce_motion(cx);
+    Some(cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())))
+}
+
+/// Watches Windows' colours, each change sent as [`Event::Colours`]. `None` when it cannot:
+/// each window then still follows dark and light mode through GPUI.
+fn watch_colours(tx: UnboundedSender<Event>) -> Option<ColourWatch> {
+    match ColourWatch::start(move || {
+        let _ = tx.unbounded_send(Event::Colours);
+    }) {
+        Ok(watch) => Some(watch),
+        Err(e) => {
+            warn!("theme: cannot watch Windows' colours: {e}");
+            None
+        }
+    }
+}
+
+/// Reads Windows' theme again and applies it if it changed.
+fn follow_theme(cx: &mut App) {
+    let now = theme_from_system();
+    if cx.global::<State>().theme == now {
+        return;
+    }
+    cx.global_mut::<State>().theme = now;
+    theme::apply(now, cx);
+}
+
+/// Brings the window `open` asks for forward (the main window turned to Home or Settings),
+/// or opens it (with the settings read ahead, if given, else read now).
+fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, cx: &mut App) {
+    let kind = open.kind();
+    if bring_forward(open, cx) {
+        return;
+    }
+    match open_window(open, measure, settings, cx) {
+        Ok(opened) => {
+            // A cold start's window comes forward by itself; a running program's needs the
+            // right its asker handed over (`AllowSetForegroundWindow`), used here. Nothing
+            // happens to a window that is in front already.
+            let _ = opened.handle.update(cx, |_, window, _| {
+                if let Some(hwnd) = hwnd(window) {
+                    snip_win::bring_to_front(hwnd);
+                }
+            });
+            cx.global_mut::<State>().windows.insert(kind, opened);
+        }
+        Err(e) => {
+            warn!("window: cannot open {kind:?}: {e}");
+            let linger = cx.global::<State>().linger;
+            go_idle(linger, cx);
+        }
+    }
+}
+
+/// Brings the window `open` asks for forward, turned to the view it asks for, if it is
+/// open; false when it is not.
+fn bring_forward(open: Open, cx: &mut App) -> bool {
+    let known = cx
+        .global::<State>()
+        .windows
+        .get(&open.kind())
+        .map(|o| (o.handle, o.main.clone()));
+    let Some((handle, main)) = known else {
+        return false;
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            if let Some(hwnd) = hwnd(window) {
+                snip_win::bring_to_front(hwnd);
+            }
+            if let Some(main) = main {
+                let _ = main.update(cx, |m, cx| m.go(open, window, cx));
+            }
+        })
+        .is_ok()
+}
+
+/// The window's size in DIPs, and whether the user may resize it; `store` sizes the
+/// Welcome page.
+fn layout(open: Open, store: Option<&SettingsStore>) -> (f32, f32, bool) {
+    match open {
+        // The view's own size; the main window may be resized (as Snipping Tool's).
+        Open::Home | Open::Settings(_) => {
+            let size = main_window::View::of(open).design_size();
+            (f32::from(size.width), f32::from(size.height), true)
+        }
+        // Fits its page: one row taller while recording offers its key.
+        Open::FirstRun => (
+            660.0,
+            store.map_or(crate::first_run::window_height(&Settings::default()), |s| {
+                crate::first_run::window_height(s.get())
+            }),
+            false,
+        ),
+    }
+}
+
+fn open_window(
+    open: Open,
+    measure: Option<Duration>,
+    settings: Option<SettingsRead>,
+    cx: &mut App,
+) -> Result<Opened, String> {
+    // Each window reads the settings file as it opens (Core may have changed it while the
+    // program was idle); only the program's first window takes the read made ahead.
+    let mut store = Some(settings.map_or_else(SettingsStore::load, SettingsStore::from_read));
+    // The Welcome page's settings, read once: they size its window and fill it.
+    let (width, height, resizable) = layout(open, store.as_ref());
+    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+    let mut main = None;
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(open.title().into()),
+                    ..Default::default()
+                }),
+                focus: true,
+                show: true,
+                is_resizable: resizable,
+                // Home's size; Settings' navigation and a page beside it fit in it too.
+                window_min_size: resizable.then(main_window::min_size),
+                // Mica behind every window; the theme's background is clear.
+                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                // An unfocused window's fades and smooth scrolling run at the screen's rate,
+                // not GPUI's 30 fps default (frames still come only when something changed).
+                // Energy saver and thermal pressure keep their default limits.
+                inactive_frame_interval: None,
+                ..Default::default()
+            },
+            |window, cx| {
+                measure::stamp("window_made");
+                // Dark and light mode through GPUI too, for when the colour watch is missing.
+                window
+                    .observe_window_appearance(|_, cx| follow_theme(cx))
+                    .detach();
+                if let Some(after) = measure {
+                    report_first_frames(window, after);
+                }
+                let store = store.take().unwrap_or_else(SettingsStore::load);
+                let content: AnyView = match open {
+                    Open::Home | Open::Settings(_) => {
+                        let core = Arc::new(CoreClient::new());
+                        let view = cx.new(|cx| {
+                            MainWindow::new(core, store, SettingsStore::load, open, window, cx)
+                        });
+                        main = Some(view.downgrade());
+                        view.into()
+                    }
+                    Open::FirstRun => cx.new(|cx| FirstRunPage::new(store, window, cx)).into(),
+                };
+                let root = cx.new(|cx| Root::new(content, window, cx));
+                // Windows' "Animation effects" read again each time a window comes forward
+                // (gpui-base reads it once at start and Windows sends GPUI no change): a
+                // switch turned in Settings counts from the next look at snip.
+                root.update(cx, |_, cx| {
+                    cx.observe_window_activation(window, |_, window, cx| {
+                        if window.is_window_active() {
+                            gpui_base::apply_system_reduce_motion(cx);
+                        }
+                    })
+                    .detach();
+                });
+                root
+            },
+        )
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(Opened { handle, main })
+}
+
+/// The `HWND` of a GPUI window (none on GPUI's test platform).
+pub(crate) fn hwnd(window: &Window) -> Option<isize> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// Prints one line to standard output; a missing or closed output is ignored.
+fn out(line: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{line}");
+    let _ = stdout.flush();
+}
+
+/// Prints the open's phases and the time of the window's first frame, then of the next one
+/// (the first frame has been presented by then), and closes the window `after` the first.
+fn report_first_frames(window: &mut Window, after: Duration) {
+    window.on_next_frame(move |window, cx| {
+        let first = measure::unix_us();
+        for line in measure::take_lines() {
+            out(&line);
+        }
+        out(&format!("first_frame_unix_us={first}"));
+        window.on_next_frame(|_, _| out(&format!("presented_unix_us={}", measure::unix_us())));
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor().timer(after).await;
+                let _ = cx.update(|window, _| window.remove_window());
+            })
+            .detach();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use gpui::{Context, IntoElement, Render, TestAppContext, div};
+
+    use super::*;
+
+    /// A window with nothing in it.
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    const STAY: Duration = Duration::from_secs(60);
+
+    /// The program's state on GPUI's test platform (no window on the screen), started with
+    /// the GPU, staying [`STAY`] after its last window.
+    fn start(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install(theme_from_system(), STAY, true, cx);
+        });
+    }
+
+    /// Whether the program holds the GPU, counts down idle, and is ending.
+    fn state(cx: &mut TestAppContext) -> (bool, bool, bool) {
+        cx.read(|cx| {
+            let s = cx.global::<State>();
+            (s.windowed, s.idle.is_some(), s.ending)
+        })
+    }
+
+    fn close(cx: &mut TestAppContext, window: gpui::WindowHandle<Blank>) {
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_last_window_closing_leaves_the_program_idle_then_a_window_wakes_it(
+        cx: &mut TestAppContext,
+    ) {
+        start(cx);
+        let first = cx.add_window(|_, _| Blank);
+        let second = cx.add_window(|_, _| Blank);
+        close(cx, first);
+        assert_eq!(state(cx), (true, false, false), "a window is still open");
+
+        close(cx, second);
+        assert_eq!(
+            state(cx),
+            (false, true, false),
+            "the GPU let go, counting down"
+        );
+        cx.executor().advance_clock(STAY - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, true, false), "still there");
+
+        let woken = cx.update(|cx| take_ask(Ask::Open(Open::Settings(None)), cx));
+        let (open, attach) = woken.unwrap();
+        assert_eq!(open, Open::Settings(None));
+        assert!(
+            attach.is_some(),
+            "the GPU is asked back before the window opens"
+        );
+        assert_eq!(state(cx), (true, false, false));
+        cx.executor().advance_clock(STAY);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (true, false, false), "the count stopped");
+
+        // Open already: nothing to take back.
+        let again = cx.update(|cx| take_ask(Ask::Open(Open::Home), cx)).unwrap();
+        assert!(again.1.is_none());
+    }
+
+    #[gpui::test]
+    fn an_idle_program_ends_when_its_count_runs_out(cx: &mut TestAppContext) {
+        start(cx);
+        let only = cx.add_window(|_, _| Blank);
+        close(cx, only);
+        cx.executor().advance_clock(STAY);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, true, true));
+    }
+
+    #[gpui::test]
+    fn warm_to_a_running_copy_changes_nothing(cx: &mut TestAppContext) {
+        start(cx);
+        let window = cx.add_window(|_, _| Blank);
+        assert!(cx.update(|cx| take_ask(Ask::Warm, cx)).is_none());
+        assert_eq!(
+            state(cx),
+            (true, false, false),
+            "open: still open, with the GPU"
+        );
+
+        close(cx, window);
+        assert!(cx.update(|cx| take_ask(Ask::Warm, cx)).is_none());
+        assert_eq!(state(cx), (false, true, false), "idle: the count goes on");
+        cx.executor().advance_clock(STAY);
+        cx.run_until_parked();
+        assert_eq!(
+            state(cx),
+            (false, true, true),
+            "and ends the program as before"
+        );
+    }
+
+    #[gpui::test]
+    fn a_warm_start_waits_headless_for_its_first_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install(theme_from_system(), STAY, false, cx);
+            go_idle(WARM_LINGER, cx);
+        });
+        assert_eq!(state(cx), (false, true, false));
+        cx.executor().advance_clock(WARM_LINGER);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, true, true), "no window came: it leaves");
+    }
+}

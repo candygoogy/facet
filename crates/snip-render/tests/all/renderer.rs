@@ -1,0 +1,604 @@
+//! Renderer tests. All but the last run off-screen on the software backend.
+
+// Test helpers outside `#[test]` functions unwrap too.
+#![allow(clippy::unwrap_used)]
+
+use snip_geometry::{Bitmap, PointF, Rect, RectF, Size};
+use snip_render::{Backend, Painter, Renderer, TextAlign, TextStyle, UI_FONT, assert_picture};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
+
+const RED: [u8; 4] = [0, 0, 255, 255];
+const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+fn rectf(left: f32, top: f32, right: f32, bottom: f32) -> RectF {
+    RectF {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn fill_red(r: &Renderer) -> Bitmap {
+    let mut t = r.offscreen(Size { w: 8, h: 8 }).unwrap();
+    let mut p = t.begin().unwrap();
+    p.fill_rect(rectf(0.0, 0.0, 8.0, 8.0), RED);
+    p.finish().unwrap();
+    t.read_back().unwrap()
+}
+
+fn assert_all(b: &Bitmap, px: [u8; 4]) {
+    for y in 0..b.size.h {
+        for x in 0..b.size.w {
+            assert_eq!(b.pixel(x, y), Some(px), "pixel {x},{y}");
+        }
+    }
+}
+
+/// The overlay's marks wait for their frame's drawing alone (in real-use logs:
+/// a wait issued after the present ran to its 4 ms limit): the mark left after a painting
+/// is waited for once, and a mark not waited for never stands for a later painting.
+#[test]
+fn a_drawing_marked_is_waited_for_once_and_the_next_painting_drops_its_mark() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let mut t = r.offscreen(Size { w: 8, h: 8 }).unwrap();
+    let limit = std::time::Duration::from_secs(10);
+    assert_eq!(t.wait_for_drawn(limit), None, "nothing marked yet");
+    let mut p = t.begin().unwrap();
+    p.fill_rect(rectf(0.0, 0.0, 8.0, 8.0), RED);
+    p.finish().unwrap();
+    assert!(t.mark_drawn());
+    assert_eq!(t.wait_for_drawn(limit), Some(true));
+    assert_eq!(t.wait_for_drawn(limit), None, "taken by the wait");
+    assert!(t.mark_drawn());
+    let p = t.begin().unwrap();
+    p.finish().unwrap();
+    assert_eq!(
+        t.wait_for_drawn(limit),
+        None,
+        "dropped by the next painting"
+    );
+}
+
+/// Rect, line, ellipses, a polyline and the text "Aa" at fixed places, on white.
+fn paint_primitives(p: &mut Painter<'_>) {
+    p.clear(WHITE);
+    p.fill_rect(rectf(4.0, 4.0, 28.0, 20.0), RED);
+    p.stroke_rect(rectf(36.5, 4.5, 59.5, 19.5), 1.0, [255, 0, 0, 255]);
+    p.line(
+        PointF { x: 4.0, y: 28.0 },
+        PointF { x: 60.0, y: 44.0 },
+        2.0,
+        [0, 128, 0, 255],
+    );
+    p.fill_ellipse(PointF { x: 16.0, y: 52.0 }, 10.0, 7.0, [0, 0, 0, 255]);
+    p.stroke_ellipse(
+        PointF { x: 44.0, y: 52.0 },
+        12.0,
+        8.0,
+        2.0,
+        [200, 0, 200, 255],
+    );
+    p.polyline(
+        &[
+            PointF { x: 68.0, y: 4.0 },
+            PointF { x: 92.0, y: 12.0 },
+            PointF { x: 68.0, y: 20.0 },
+        ],
+        2.0,
+        [0, 140, 255, 255],
+        false,
+    );
+    p.opacity(0.5, |p| p.fill_rect(rectf(64.0, 24.0, 92.0, 36.0), RED));
+    p.clip(rectf(64.0, 40.0, 78.0, 60.0), |p| {
+        p.fill_rect(rectf(60.0, 40.0, 96.0, 60.0), [0, 128, 0, 255]);
+    });
+    let style = TextStyle {
+        family: UI_FONT,
+        size: 20.0,
+        weight: 400,
+        align: TextAlign::Center,
+    };
+    p.text("Aa", rectf(64.0, 40.0, 96.0, 64.0), &style, [0, 0, 0, 255]);
+}
+
+fn primitives() -> Bitmap {
+    primitives_on(&Renderer::new(Backend::Software).unwrap())
+}
+
+fn primitives_on(r: &Renderer) -> Bitmap {
+    let mut t = r.offscreen(Size { w: 96, h: 64 }).unwrap();
+    let mut p = t.begin().unwrap();
+    paint_primitives(&mut p);
+    p.finish().unwrap();
+    t.read_back().unwrap()
+}
+
+#[test]
+fn primitives_picture() {
+    assert_picture("primitives", &primitives());
+}
+
+/// The video helper's renderer: made on a device made elsewhere, here a fresh
+/// software one with Direct2D's BGRA support, it paints on that device, and paints the
+/// same picture as a renderer with a device of its own.
+#[test]
+fn with_device_paints() {
+    let mut made = None;
+    // SAFETY: every pointer refers to a live local; no adapter, no module.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut made),
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let device: ID3D11Device = made.unwrap();
+    let r = Renderer::with_device(&device).unwrap();
+    assert_eq!(
+        r.device().as_raw(),
+        device.as_raw(),
+        "painted on the device given"
+    );
+    assert_picture("primitives", &primitives_on(&r));
+}
+
+/// After a reset, a renderer on the video helper's device makes a device with video support
+/// (the player is opened again on it); one of its own still makes a plain one.
+#[test]
+fn with_device_recovers_with_video_support() {
+    let mut made = None;
+    // SAFETY: every pointer refers to a live local; no adapter, no module.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut made),
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let video = |r: &Renderer| {
+        // SAFETY: a plain getter on a live device.
+        let flags = unsafe { r.device().GetCreationFlags() };
+        flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0
+    };
+    let r = Renderer::with_device(&made.unwrap()).unwrap();
+    r.simulate_device_lost();
+    assert!(r.recover_if_lost().unwrap());
+    assert!(video(&r), "the new device has no video support");
+
+    let own = Renderer::new(Backend::Software).unwrap();
+    own.simulate_device_lost();
+    assert!(own.recover_if_lost().unwrap());
+    assert!(!video(&own), "Core's device is unchanged");
+}
+
+#[test]
+fn picture_test_detects_one_pixel() {
+    if std::env::var_os("SNIP_BLESS").is_some() {
+        // Blessing would store the altered picture as the reference.
+        return;
+    }
+    let mut b = primitives();
+    b.bgra[4 * (10 * 96 + 50)] ^= 1;
+    let caught = std::panic::catch_unwind(|| assert_picture("primitives", &b));
+    assert!(caught.is_err(), "a one-pixel difference was not caught");
+}
+
+#[test]
+fn recover_after_a_lost_device() {
+    let mut r = Renderer::new(Backend::Software).unwrap();
+    let mut old = r.offscreen(Size { w: 8, h: 8 }).unwrap();
+    r.simulate_device_lost();
+    assert!(r.device_lost());
+    assert!(old.begin().is_err());
+    assert!(r.offscreen(Size { w: 8, h: 8 }).is_err());
+    r.recover().unwrap();
+    assert!(!r.device_lost());
+    assert!(
+        old.begin().is_err(),
+        "a target of the lost device stays lost"
+    );
+    assert_all(&fill_red(&r), RED);
+}
+
+/// Without a working graphics card, Windows' software renderer is used, at
+/// start-up and when the device is made again after a reset.
+#[test]
+fn a_failing_graphics_card_falls_back_to_the_software_renderer() {
+    Renderer::fail_hardware(true);
+    let r = Renderer::new(Backend::Hardware).unwrap();
+    assert_eq!(r.backend(), Backend::Software);
+    assert_all(&fill_red(&r), RED);
+    r.simulate_device_lost();
+    assert!(r.recover_if_lost().unwrap());
+    assert_eq!(r.backend(), Backend::Software);
+    assert_all(&fill_red(&r), RED);
+    Renderer::fail_hardware(false);
+}
+
+/// A 4x2 picture with a different colour in every pixel.
+fn pattern() -> Bitmap {
+    let mut b = Bitmap::new(Size { w: 4, h: 2 });
+    for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px.copy_from_slice(&[(i * 30) as u8, 255 - (i * 20) as u8, (i * 7) as u8, 255]);
+    }
+    b
+}
+
+fn texture(r: &Renderer, b: &Bitmap) -> ID3D11Texture2D {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: b.size.w,
+        Height: b.size.h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: b.bgra.as_ptr().cast(),
+        SysMemPitch: b.size.w * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    // SAFETY: `desc` and `data` describe `b.bgra`, which outlives the call.
+    unsafe {
+        r.device()
+            .CreateTexture2D(&desc, Some(&data), Some(&mut tex))
+    }
+    .unwrap();
+    tex.unwrap()
+}
+
+#[test]
+fn bitmap_and_device_texture_draw_unchanged() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let src = pattern();
+    let cpu = r.image(&src).unwrap();
+    let gpu = r.texture_image(&texture(&r, &src)).unwrap();
+    assert_eq!(gpu.size(), src.size);
+    let mut t = r.offscreen(Size { w: 4, h: 4 }).unwrap();
+    let mut p = t.begin().unwrap();
+    p.clear(WHITE);
+    let all = Rect {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 2,
+    };
+    p.bitmap(&cpu, all, rectf(0.0, 0.0, 4.0, 2.0));
+    p.bitmap(&gpu, all, rectf(0.0, 2.0, 4.0, 4.0));
+    p.finish().unwrap();
+    let out = t.read_back().unwrap();
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(out.pixel(x, y), src.pixel(x, y % 2), "pixel {x},{y}");
+        }
+    }
+}
+
+#[test]
+fn hardware_device_is_shared() {
+    // Off-screen only: nothing is shown. Falls back to the software renderer without a graphics card.
+    let r = Renderer::new(Backend::Hardware).unwrap();
+    let _ = r.device();
+    assert_all(&fill_red(&r), RED);
+}
+
+#[test]
+#[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+fn window_targets_present() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        WS_VISIBLE,
+    };
+    use windows::core::w;
+    let r = Renderer::new(Backend::Hardware).unwrap();
+    for transparent in [false, true] {
+        let ex = if transparent {
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP
+        } else {
+            WS_EX_TOOLWINDOW
+        };
+        // SAFETY: a plain popup of the predefined STATIC class, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex,
+                w!("STATIC"),
+                w!("snip-render test"),
+                WS_POPUP | WS_VISIBLE,
+                100,
+                100,
+                200,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut t = r.for_paced_window(hwnd.0 as isize, transparent).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear([0, 0, 0, 0]);
+        p.fill_rect(rectf(10.0, 10.0, 190.0, 90.0), RED);
+        p.finish().unwrap();
+        t.present().unwrap();
+        t.resize(Size { w: 300, h: 150 }).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear(WHITE);
+        p.finish().unwrap();
+        t.present().unwrap();
+        drop(t);
+        // SAFETY: the window was created above on this thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}
+
+/// A frame presented by parts shows the earlier frame everywhere else: Windows copies it
+/// over (flip model with dirty rectangles). A hidden window, never shown; its swap chain
+/// gets frames all the same. With two buffers, the frame presented by parts is in the back
+/// buffer again two presents later, where it can be read.
+#[test]
+fn a_frame_presented_by_parts_keeps_the_rest_of_the_frame_before() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::w;
+        let r = Renderer::new(Backend::Software).unwrap();
+        // SAFETY: a plain hidden popup of the predefined STATIC class, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!("snip-render test"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut t = r.for_paced_window(hwnd.0 as isize, true).unwrap();
+        assert!(t.can_present_parts());
+        const BLUE: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        let frame = |t: &mut snip_render::Target, colour: [u8; 4], part: Option<Rect>| {
+            let mut p = t.begin().unwrap();
+            match part {
+                None => p.fill_rect(rectf(0.0, 0.0, 64.0, 32.0), colour),
+                Some(r) => p.fill_rect(
+                    rectf(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32),
+                    colour,
+                ),
+            }
+            p.finish().unwrap();
+            match part {
+                None => t.present().unwrap(),
+                Some(r) => t.present_parts(&[r]).unwrap(),
+            }
+        };
+        let part = |left, top| Rect {
+            left,
+            top,
+            right: left + 8,
+            bottom: top + 8,
+        };
+        frame(&mut t, RED, None);
+        frame(&mut t, BLUE, None);
+        // Painted over the buffer that still holds the red frame.
+        frame(&mut t, GREEN, Some(part(4, 4)));
+        frame(&mut t, GREEN, Some(part(40, 20)));
+        // The back buffer is the third frame's again.
+        let b = t.read_back().unwrap();
+        drop(t);
+        // SAFETY: the window was created above on this thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        tx.send(b).unwrap();
+    });
+    let b = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the swap chain took the frames");
+    assert_eq!(b.pixel(6, 6), Some([0, 255, 0, 255]), "the part");
+    assert_eq!(
+        b.pixel(30, 2),
+        Some([255, 0, 0, 255]),
+        "copied from the frame before"
+    );
+    assert_eq!(
+        b.pixel(60, 30),
+        Some([255, 0, 0, 255]),
+        "copied from the frame before"
+    );
+    // The fourth frame's part is not in this buffer.
+    assert_eq!(b.pixel(42, 22), Some([255, 0, 0, 255]));
+}
+
+/// A layered window's picture is a DirectComposition surface unless asked for the swap
+/// chain: painted and shown (a commit) like any target, resized, with no frame statistics,
+/// no parts and no read-back. A hidden window, never shown.
+#[test]
+fn a_layered_windows_picture_is_a_surface_unless_the_swap_chain_is_asked_for() {
+    use snip_render::PictureLayer;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::w;
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut kinds = Vec::new();
+        for kind in [PictureLayer::Surface, PictureLayer::SwapChain] {
+            // SAFETY: a plain hidden popup of the predefined STATIC class, destroyed below.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                    w!("STATIC"),
+                    w!("snip-render test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    32,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            let (mut picture, _marks, layers) =
+                r.for_layered_window(hwnd.0 as isize, 0.5, kind).unwrap();
+            assert_eq!(picture.size(), Size { w: 64, h: 32 });
+            for size in [Size { w: 64, h: 32 }, Size { w: 80, h: 40 }] {
+                picture.resize(size).unwrap();
+                let mut p = picture.begin().unwrap();
+                p.clear(WHITE);
+                p.clip(rectf(4.0, 4.0, 20.0, 20.0), |p| {
+                    p.fill_rect(rectf(0.0, 0.0, 80.0, 40.0), RED);
+                });
+                p.finish().unwrap();
+                picture.present().unwrap();
+                layers.commit().unwrap();
+            }
+            assert_eq!(picture.size(), Size { w: 80, h: 40 });
+            assert!(picture.frame_waitable().is_none());
+            let surface = picture.is_surface();
+            if surface {
+                assert!(picture.swap_sample().is_none() && picture.last_frame_shown().is_none());
+                assert!(picture.read_back().is_err() && picture.start_read_back(None).is_err());
+                assert!(!picture.can_present_parts());
+                let part = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 8,
+                    bottom: 8,
+                };
+                assert!(picture.present_parts(&[part]).is_err());
+            } else {
+                assert!(picture.can_present_parts());
+                assert_eq!(picture.read_back().unwrap().size, Size { w: 80, h: 40 });
+            }
+            drop((picture, _marks, layers));
+            // SAFETY: the window was created above on this thread.
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+            kinds.push(surface);
+        }
+        tx.send(kinds).unwrap();
+    });
+    let kinds = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the layers were made and painted");
+    assert_eq!(kinds, [true, false]);
+}
+
+/// The device's GPU priority can be raised without administrator rights, and put back.
+#[test]
+fn gpu_priority_rises_and_comes_back() {
+    let r = Renderer::new(Backend::Hardware).unwrap();
+    let before = r.gpu_priority().unwrap();
+    assert_eq!(before, 0, "normal at start");
+    let raised = (1..=7).rev().find(|p| r.set_gpu_priority(*p));
+    println!("GPU priority accepted: {raised:?}");
+    if let Some(p) = raised {
+        assert_eq!(r.gpu_priority(), Some(p));
+    }
+    assert!(!r.set_gpu_priority(8), "out of the documented range");
+    assert!(r.set_gpu_priority(before));
+    assert_eq!(r.gpu_priority(), Some(before));
+}
+
+#[test]
+fn a_dashed_rectangle_starts_a_dash_at_every_corner() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let mut t = r.offscreen(Size { w: 64, h: 48 }).unwrap();
+    let mut p = t.begin().unwrap();
+    p.clear([0, 0, 0, 0]);
+    // A 1-pixel line around the pixels (10, 10) to (50, 30): 3 on, 2 off.
+    let dashes = snip_render::Dashes {
+        dash: 3.0,
+        gap: 2.0,
+        offset: 0.0,
+    };
+    p.stroke_rect_dashed(rectf(10.5, 10.5, 50.5, 30.5), 1.0, dashes, WHITE);
+    p.finish().unwrap();
+    let b = t.read_back().unwrap();
+    let on = |x: u32, y: u32| b.pixel(x, y) == Some(WHITE);
+    let off = |x: u32, y: u32| b.pixel(x, y) == Some([0, 0, 0, 0]);
+    // The top, rightwards from its left corner.
+    assert!((10..13).all(|x| on(x, 10)) && off(13, 10) && off(14, 10) && on(15, 10));
+    // The right edge, down from its top corner.
+    assert!((10..13).all(|y| on(50, y)) && off(50, 13) && off(50, 14) && on(50, 15));
+    // The bottom, leftwards from its right corner.
+    assert!((48..51).all(|x| on(x, 30)) && off(47, 30) && off(46, 30) && on(45, 30));
+    // The left edge, up from its bottom corner.
+    assert!((28..31).all(|y| on(10, y)) && off(10, 27) && off(10, 26) && on(10, 25));
+    // Nothing inside or outside the line.
+    assert!(off(11, 11) && off(30, 20) && off(9, 10) && off(51, 30));
+}
+
+#[test]
+fn text_outside_the_clip_is_skipped_and_text_drawn_again_is_the_same() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let style = TextStyle {
+        family: UI_FONT,
+        size: 16.0,
+        weight: 400,
+        align: TextAlign::Start,
+    };
+    let draw = |clip: RectF| {
+        let mut t = r.offscreen(Size { w: 64, h: 32 }).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear(WHITE);
+        p.clip(clip, |p| {
+            // Twice: the second time from the layout kept the first.
+            for _ in 0..2 {
+                p.text("Aa", rectf(4.0, 4.0, 40.0, 28.0), &style, [0, 0, 0, 255]);
+            }
+        });
+        p.finish().unwrap();
+        t.read_back().unwrap()
+    };
+    let shown = draw(rectf(0.0, 0.0, 64.0, 32.0));
+    assert!((0..64).any(|x| (0..32).any(|y| shown.pixel(x, y) != Some(WHITE))));
+    assert_all(&draw(rectf(60.0, 0.0, 64.0, 32.0)), WHITE);
+}

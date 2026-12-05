@@ -1,0 +1,508 @@
+//! The colour picker.
+
+use super::*;
+
+/// A frozen screen whose every pixel tells where it is: blue `x`, green `y`, red 7.
+fn pattern_frozen(overlay: &mut Overlay, layout: &Layout) -> Frozen {
+    let device = overlay.device().unwrap();
+    let pictures: Vec<snip_geometry::Bitmap> = layout
+        .monitors()
+        .iter()
+        .map(|m| {
+            let size = m.bounds.size();
+            let mut b = snip_geometry::Bitmap::new(size);
+            for y in 0..size.h {
+                for x in 0..size.w {
+                    let i = ((y * size.w + x) * 4) as usize;
+                    b.bgra[i..i + 4].copy_from_slice(&[x as u8, y as u8, 7, 255]);
+                }
+            }
+            b
+        })
+        .collect();
+    Frozen::from_pictures(&device, layout, &pictures).unwrap()
+}
+
+fn bar_ids(overlay: &Overlay) -> Vec<ControlId> {
+    let state = overlay.state.borrow();
+    let bar = &state.session.as_ref().unwrap().bar;
+    bar.controls.iter().map(|c| c.id).collect()
+}
+
+fn picking(overlay: &Overlay) -> bool {
+    let state = overlay.state.borrow();
+    state.session.as_ref().unwrap().picker.is_some()
+}
+
+/// An overlay over `frozen` with a selection 200,200..800,600 (Quick markup on), then the
+/// colour picker opened from More tools.
+fn overlay_with_the_picker(grey: bool) -> Overlay {
+    picker_overlay(grey, false)
+}
+
+/// [`overlay_with_the_picker`], with Windows' "Animation effects" as `animations`.
+fn picker_overlay(grey: bool, animations: bool) -> Overlay {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, animations);
+    let frozen = if grey {
+        grey_frozen(&mut overlay, &layout)
+    } else {
+        pattern_frozen(&mut overlay, &layout)
+    };
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+    let more = bar_point(&overlay, ControlId::MoreTools);
+    click_at(&mut overlay, more);
+    {
+        let state = overlay.state.borrow();
+        let bar = &state.session.as_ref().unwrap().bar;
+        assert!(bar.menu_open());
+        assert_eq!(bar.menu.button, ControlId::MoreTools);
+    }
+    let item = bar_point(&overlay, ControlId::ToolColorPicker);
+    click_at(&mut overlay, item);
+    assert!(picking(&overlay));
+    settle_frames(&mut overlay);
+    overlay
+}
+
+fn bands_shown(overlay: &Overlay) -> bool {
+    let state = overlay.state.borrow();
+    state
+        .windows
+        .iter()
+        .any(|w| w.stack.bands().iter().any(Option::is_some))
+}
+
+/// The overlay's picker bar is [`snip_render::color_picker_bar`] where the capture bar is;
+/// the editor shows the same bar under its command row (`editor_window`'s
+/// `the_editor_s_picker_bar_is_the_overlay_s_bar`), and both run it with
+/// [`crate::picker::bar_key`].
+#[test]
+fn the_picker_s_bar_is_the_shared_one() {
+    let overlay = overlay_with_the_picker(false);
+    let state = overlay.state.borrow();
+    let bar = &state.session.as_ref().unwrap().bar;
+    let monitor = state.layout.nearest(centre_of_rect(bar.rect)).clone();
+    let shared = snip_render::color_picker_bar(&monitor, [0; 4], ColorFormat::Hex, false);
+    assert_eq!(*bar, shared.with_states_of(bar));
+}
+
+#[test]
+fn back_returns_to_the_capture_bar() {
+    let mut overlay = overlay_with_the_picker(true);
+    use ControlId::*;
+    assert_eq!(
+        bar_ids(&overlay),
+        [Back, HexValue, ColorFormat, CopyOnClick, Close]
+    );
+    // The screen is not dimmed while picking; the selection's toolbar is not shown.
+    assert!(!bands_shown(&overlay), "the dim shows while picking");
+    overlay.state.borrow_mut().on_move(at(400, 300), false);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        let picker = s.picker.as_ref().unwrap();
+        let view = picker.view().expect("the magnifier follows the pointer");
+        assert!(!view.magnifier.rect.contains(at(400, 300)));
+        assert_eq!(centre_cell(&view), Some([0x80, 0x80, 0x80, 0xff]));
+        assert!(!over_controls(s, at(500, 610)), "the toolbar is hidden");
+    }
+    let back = bar_point(&overlay, Back);
+    click_at(&mut overlay, back);
+    assert!(!picking(&overlay));
+    assert_eq!(bar_ids(&overlay), [ModeMenu, QuickMarkup, MoreTools, Close]);
+    settle_frames(&mut overlay);
+    assert!(bands_shown(&overlay), "the dim is back");
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.selection.region().is_some(), "the selection is kept");
+        assert!(s.markup.shown_toolbar().is_some(), "its toolbar is back");
+    }
+    // Esc leaves the picker too, and the overlay stays open.
+    let more = bar_point(&overlay, MoreTools);
+    click_at(&mut overlay, more);
+    let item = bar_point(&overlay, ToolColorPicker);
+    click_at(&mut overlay, item);
+    assert!(picking(&overlay));
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(!picking(&overlay));
+    assert!(overlay.is_open());
+    assert_eq!(bar_ids(&overlay), [ModeMenu, QuickMarkup, MoreTools, Close]);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// Opens the colour picker again on `overlay`, over the position pattern, as
+/// [`overlay_with_the_picker`] does.
+fn picker_again(overlay: &mut Overlay) {
+    let layout = overlay.state.borrow().layout.clone();
+    let frozen = pattern_frozen(overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(overlay);
+    let more = bar_point(overlay, ControlId::MoreTools);
+    click_at(overlay, more);
+    let item = bar_point(overlay, ControlId::ToolColorPicker);
+    click_at(overlay, item);
+    assert!(picking(overlay));
+    settle_frames(overlay);
+}
+
+fn copied_text(overlay: &mut Overlay) -> Option<String> {
+    match overlay.take_result().map(|(r, _)| r) {
+        Some(OverlayResult::ColorCopied { text, .. }) => Some(text),
+        _ => None,
+    }
+}
+
+#[test]
+fn copy_on_click_copies_the_clicked_pixel_in_the_set_format() {
+    // The toggle on the picker's bar; the pattern at 300,200
+    // is red 7, green 200, blue 44.
+    for (format, want) in [
+        (PickerCopyFormat::Hex, "#07C82C"),
+        (PickerCopyFormat::Rgb, "rgb(7, 200, 44)"),
+        (PickerCopyFormat::Last, "#07C82C"),
+    ] {
+        let mut overlay = overlay_with_the_picker(false);
+        overlay.set_picker_options(false, format);
+        let toggle = bar_point(&overlay, ControlId::CopyOnClick);
+        click_at(&mut overlay, toggle);
+        assert_eq!(overlay.take_copy_on_click_change(), Some(true));
+        assert_eq!(overlay.take_copy_on_click_change(), None);
+        {
+            let state = overlay.state.borrow();
+            let bar = &state.session.as_ref().unwrap().bar;
+            let c = bar.controls.iter().find(|c| c.id == ControlId::CopyOnClick);
+            assert_eq!(c.map(|c| c.state), Some(ControlState::Checked));
+        }
+        click_at(&mut overlay, at(300, 200));
+        assert_eq!(copied_on_click(), [want], "{format:?}");
+        // The picker stays open; the bar shows what was copied, so
+        // it confirms it in place: no toast.
+        assert!(picking(&overlay));
+        settle_frames(&mut overlay);
+        assert_eq!(toast_says(&overlay), None);
+        assert_eq!(checked(&overlay), Some(ControlId::HexValue), "{format:?}");
+        overlay.cancel(CloseReason::DisplayChanged);
+        settle_frames(&mut overlay);
+    }
+}
+
+/// The copy button showing the check on the picker's bar as last painted, if any.
+fn checked(overlay: &Overlay) -> Option<ControlId> {
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref().unwrap();
+    let marked: Vec<ControlId> = s
+        .bar
+        .controls
+        .iter()
+        .filter(|c| c.copied)
+        .map(|c| c.id)
+        .collect();
+    assert!(marked.len() <= 1, "{marked:?}");
+    marked.first().copied()
+}
+
+/// The check's clock moved on by `ms`, as if that much time had passed.
+fn check_later(overlay: &Overlay, ms: u64) {
+    let mut state = overlay.state.borrow_mut();
+    let s = state.session.as_mut().unwrap();
+    s.copied.age_by(Duration::from_millis(ms));
+}
+
+/// A picker copy shows the check on the value's copy button for 1.5 s, not a toast; a new
+/// copy starts it again; at its end (the timer) it goes back to Copy's glyph.
+#[test]
+fn a_picker_copy_shows_the_check_for_1_5_s_and_a_new_copy_starts_it_again() {
+    let mut overlay = overlay_with_the_picker(false);
+    overlay.set_picker_options(true, PickerCopyFormat::Hex);
+    click_at(&mut overlay, at(300, 200));
+    assert_eq!(copied_on_click(), ["#07C82C"]);
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), Some(ControlId::HexValue));
+    assert_eq!(toast_says(&overlay), None);
+    // Its tooltip says so meanwhile.
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        let bounds = state.layout.nearest(centre_of_rect(s.bar.rect)).bounds;
+        let tip = tooltip_for(&s.bar, ControlId::HexValue, bounds).unwrap();
+        assert_eq!(tip.text, snip_render::COPIED_TIP);
+    }
+    // 1 s on, another pick copies again: 1.5 s from then.
+    check_later(&overlay, 1000);
+    click_at(&mut overlay, at(310, 200));
+    assert_eq!(copied_on_click().len(), 1);
+    check_later(&overlay, 1000);
+    overlay.state.borrow_mut().on_extract_timer();
+    settle_frames(&mut overlay);
+    assert_eq!(
+        checked(&overlay),
+        Some(ControlId::HexValue),
+        "started again"
+    );
+    check_later(&overlay, 500);
+    overlay.state.borrow_mut().on_extract_timer();
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None, "back to Copy's glyph");
+    assert_eq!(toast_says(&overlay), None);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// Leaving the picker ends the check at once, and a colour picked without a copy ends it
+/// too: the bar no longer shows what was copied.
+#[test]
+fn leaving_the_picker_or_a_new_colour_ends_the_check() {
+    let mut overlay = overlay_with_the_picker(false);
+    overlay.set_picker_options(true, PickerCopyFormat::Hex);
+    click_at(&mut overlay, at(300, 200));
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), Some(ControlId::HexValue));
+    let back = bar_point(&overlay, ControlId::Back);
+    click_at(&mut overlay, back);
+    assert!(!picking(&overlay));
+    {
+        let state = overlay.state.borrow();
+        assert_eq!(state.session.as_ref().unwrap().copied.id(), None);
+    }
+    // Copy on click off: a new colour takes the check away.
+    let more = bar_point(&overlay, ControlId::MoreTools);
+    click_at(&mut overlay, more);
+    let item = bar_point(&overlay, ControlId::ToolColorPicker);
+    click_at(&mut overlay, item);
+    click_at(&mut overlay, at(300, 200));
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), Some(ControlId::HexValue));
+    let toggle = bar_point(&overlay, ControlId::CopyOnClick);
+    click_at(&mut overlay, toggle);
+    click_at(&mut overlay, at(320, 220));
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// The check cross-fades with Copy's glyph; with Windows' "Animation effects" off the
+/// glyphs swap at once.
+#[test]
+fn the_check_fades_in_only_with_animation_effects_on() {
+    for animations in [true, false] {
+        let mut overlay = picker_overlay(false, animations);
+        overlay.set_picker_options(true, PickerCopyFormat::Hex);
+        click_at(&mut overlay, at(300, 200));
+        let fading = {
+            let mut state = overlay.state.borrow_mut();
+            let s = state.session.as_mut().unwrap();
+            let now = Instant::now();
+            s.copied.mark(&mut s.bar.controls, now);
+            s.motion.update(&s.bar, None, now);
+            s.motion
+                .motion(now)
+                .copy_fades
+                .iter()
+                .any(|f| f.id == ControlId::HexValue)
+        };
+        assert_eq!(fading, animations);
+        overlay.cancel(CloseReason::DisplayChanged);
+        settle_frames(&mut overlay);
+    }
+}
+
+#[test]
+fn last_follows_the_format_copied_by_hand() {
+    let mut overlay = overlay_with_the_picker(false);
+    // By hand: RGB, from the format menu, then the value.
+    click_at(&mut overlay, at(300, 200));
+    let format = bar_point(&overlay, ControlId::ColorFormat);
+    click_at(&mut overlay, format);
+    let rgb = bar_point(&overlay, ControlId::FormatRgb);
+    click_at(&mut overlay, rgb);
+    let value = bar_point(&overlay, ControlId::RgbValue);
+    click_at(&mut overlay, value);
+    assert_eq!(
+        copied_text(&mut overlay).as_deref(),
+        Some("rgb(7, 200, 44)")
+    );
+    settle_frames(&mut overlay);
+    // The next picker shows HEX on its bar, yet "last" copies RGB.
+    overlay.set_picker_options(true, PickerCopyFormat::Last);
+    picker_again(&mut overlay);
+    let format = bar_point(&overlay, ControlId::ColorFormat);
+    click_at(&mut overlay, format);
+    let hex = bar_point(&overlay, ControlId::FormatHex);
+    click_at(&mut overlay, hex);
+    click_at(&mut overlay, at(300, 200));
+    assert_eq!(copied_on_click(), ["rgb(7, 200, 44)"]);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_click_fixes_the_colour_and_its_value_is_copied() {
+    let mut overlay = overlay_with_the_picker(false);
+    // Before a click the bar has no colour: only the magnifier follows the pointer.
+    overlay.state.borrow_mut().on_move(at(300, 200), false);
+    let color = |o: &Overlay| {
+        let state = o.state.borrow();
+        state
+            .session
+            .as_ref()
+            .unwrap()
+            .picker
+            .as_ref()
+            .unwrap()
+            .color
+    };
+    assert_eq!(color(&overlay), [0; 4]);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        let value = s.bar.controls.iter().find(|c| c.id == ControlId::HexValue);
+        assert_eq!(value.map(|c| c.state), Some(ControlState::Disabled));
+        let view = s.picker.as_ref().unwrap().view().unwrap();
+        assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
+    }
+    click_at(&mut overlay, at(300, 200));
+    // Copy on click off: the click only fixes the colour; nothing is copied, the overlay
+    // stays.
+    assert!(overlay.is_open());
+    assert!(copied_on_click().is_empty());
+    // The pattern: blue 300 % 256, green 200, red 7. Moving on leaves it.
+    assert_eq!(color(&overlay), [44, 200, 7, 255]);
+    overlay.state.borrow_mut().on_move(at(310, 210), false);
+    assert_eq!(color(&overlay), [44, 200, 7, 255]);
+    // RGB from the format drop-down, then the value is clicked.
+    let format = bar_point(&overlay, ControlId::ColorFormat);
+    click_at(&mut overlay, format);
+    let rgb = bar_point(&overlay, ControlId::FormatRgb);
+    click_at(&mut overlay, rgb);
+    assert_eq!(
+        bar_ids(&overlay),
+        [
+            ControlId::Back,
+            ControlId::RgbValue,
+            ControlId::ColorFormat,
+            ControlId::CopyOnClick,
+            ControlId::Close
+        ]
+    );
+    let value = bar_point(&overlay, ControlId::RgbValue);
+    click_at(&mut overlay, value);
+    let result = overlay.take_result().map(|(r, _)| r);
+    assert!(
+        matches!(
+            &result,
+            Some(OverlayResult::ColorCopied { text, .. }) if text == "rgb(7, 200, 44)"
+        ),
+        "{result:?}"
+    );
+    settle_frames(&mut overlay);
+    // The format is kept for the next picker; HEX as the value's text.
+    assert_eq!(overlay.state.borrow().picker_format, ColorFormat::Rgb);
+    assert_eq!(snip_render::format_hex([44, 200, 7, 255]), "#07C82C");
+}
+
+#[test]
+fn enter_picks_the_colour_under_the_pointer() {
+    let mut overlay = overlay_with_the_picker(false);
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 100, y: 50 });
+    assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker.as_ref().unwrap();
+        assert_eq!(picker.color, [100, 50, 7, 255]);
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn the_magnifier_repaints_only_around_itself() {
+    let mut overlay = overlay_with_the_picker(true);
+    overlay.state.borrow_mut().on_move(at(400, 300), false);
+    settle_frames(&mut overlay);
+    let mut presented = 0;
+    for x in (405..=600).step_by(5) {
+        overlay.state.borrow_mut().marks_px = 0;
+        overlay
+            .state
+            .borrow_mut()
+            .on_move(at(x, 300 + x % 7), false);
+        turn(&mut overlay);
+        let px = overlay.state.borrow().marks_px;
+        if px > 0 {
+            presented += 1;
+        }
+        // Where the magnifier was and where it is (with their shadows), not the bar or
+        // the screen: about 2 x 196 x 228 pixels at most.
+        assert!(px < 2 * 200 * 232, "{px} pixels at x {x}");
+    }
+    assert!(presented > 0, "the magnifier never moved on screen");
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// With the picker's format drop-down open, a click on the screen only closes the menu:
+/// nothing is copied, no check shows. A check showing stays while the menu opens: it is
+/// on the bar, never under the menu.
+#[test]
+fn with_the_format_menu_open_a_click_on_the_screen_only_closes_it() {
+    let mut overlay = overlay_with_the_picker(false);
+    let toggle = bar_point(&overlay, ControlId::CopyOnClick);
+    click_at(&mut overlay, toggle);
+    let format = bar_point(&overlay, ControlId::ColorFormat);
+    click_at(&mut overlay, format);
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .menu_open()
+    );
+    click_at(&mut overlay, at(300, 200));
+    assert!(copied_on_click().is_empty());
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None);
+    assert_eq!(toast_says(&overlay), None);
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .menu_open()
+    );
+    // Copied with the menu closed: the check; the menu opening leaves it.
+    click_at(&mut overlay, at(300, 200));
+    assert_eq!(copied_on_click(), ["#07C82C"]);
+    click_at(&mut overlay, format);
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), Some(ControlId::HexValue));
+    assert_eq!(toast_says(&overlay), None);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// The middle cell of the picker's magnifier.
+fn centre_cell(view: &snip_render::MagnifierView<'_>) -> Option<[u8; 4]> {
+    match view.cells {
+        snip_render::Cells::Pixels(b) => b.pixel(5, 5),
+        snip_render::Cells::Picture(_) => None,
+    }
+}

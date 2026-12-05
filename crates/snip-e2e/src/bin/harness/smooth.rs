@@ -1,0 +1,2743 @@
+//! `harness smooth`: how smoothly snip's overlay, toast and corner card move, in numbers
+//! (`cargo xtask smooth`).
+//!
+//! Each scenario drives snip with injected input at a realistic rate (one pointer move per
+//! millisecond along a straight line at a steady 500 or 4000 pixels per second; the `8k`
+//! scenarios one per 125 µs, as a gaming mouse polled at 8 kHz; each sent as a mouse's
+//! input is, [`snip_e2e::sys::mouse_move_to`], so it wakes snip as a real move does) while a
+//! Desktop Duplication thread takes every frame Windows composes ([`Recorder`]). From the
+//! frames' present times it counts **late frames**: gaps longer than 1.5 refresh intervals
+//! while the scenario is changing the picture (while the pointer moves, or inside a burst of
+//! changed frames for animations). Where the pointer moves less often than the display
+//! refreshes (the `125` scenarios: a move every 8 ms on a 240 Hz display), the limit grows
+//! by the refreshes the input itself leaves without news: `k + 0.5` intervals, `k` the
+//! longest wait between the moves around the gap in refreshes, rounded up
+//! (`snip_e2e::smooth::input_refreshes`); with a move at least once per refresh `k` is 1.
+//! For drags it measures **input-to-display latency**: the frame's present time minus the
+//! time the pointer first reached the position the frame's selection edge shows (found in
+//! one row of pixels and, for rectangles, confirmed on a row just below it, see
+//! `snip_e2e::smooth::confirmed`).
+//!
+//! Pass mark per scenario: no late frame, except at most one among the first two; latency
+//! p95 at most two refresh intervals. A late frame after the first two counts only when
+//! snip's side does not vouch against it, so the recorder and snip agree:
+//!
+//! - one the refresh grid shows as the recorder's stamp jitter alone (every refresh around
+//!   it showed a new frame), or closed by a frame that changed nothing, is listed, not
+//!   counted;
+//! - so is one snip's own frame trace shows on time. The harness starts snip with
+//!   `SNIP_FRAME_TRACE` naming a file in its scratch folder, so snip writes a line per frame
+//!   its overlay presents while a button is held on it (a drag of the selection, a markup
+//!   stroke, a press on a control: snip-core's `frame_trace`), and reads it after the run; its
+//!   times are QueryPerformanceCounter ticks, the recording's clock. Where every swap chain
+//!   with a traced frame near the late gap shows, from its frame statistics, that across
+//!   the gap (from one refresh before it to one after) each of snip's presents was shown
+//!   exactly as many refreshes after the one before as their present times lie apart
+//!   (rounded, at least 1), and no two lie further apart than the input allows (the `k` of
+//!   the late-frame limit: 1 at 1000 moves a second, 2 at 125), the late frame is the
+//!   recorder's alone (`snip_e2e::smooth::snip_on_time`). Every kind of frame of a window
+//!   vouches alike: they share its swap chain. Where the trace has no frame near it
+//!   (animations with no button held, the windows of other programs or snip's own toast
+//!   and card, which present nothing while they move) or cannot be
+//!   trusted there (a refresh count that jumped, a present not traced or not known to be
+//!   shown, a refresh interval over 10 % off), the frame counts.
+//! - A late frame in a stall of the PC itself is not counted either when the trace shows
+//!   snip presenting across it at the input's pace (`Pacing::excuse_input_stall`): a stall
+//!   is one of the harness's `SendInput` calls taking over 1 ms. On the PC this was built on
+//!   such calls came in bursts every ~4 s (2026-11-29), with the compositor skipping a
+//!   refresh at the same moment; each move counts as sent when its call returned.
+//!
+//! A gap closed by a frame that merged N presents (Desktop Duplication's
+//! `AccumulatedFrames`) counts as N gaps of a Nth each: Windows showed every one of those
+//! frames, the recorder only fetched the last. The Window sweeps, whose picture changes
+//! only when the pointer enters another window, are judged by latency alone, with every
+//! highlight change shown before the next. The exit code is 0 only if every scenario
+//! passes.
+//!
+//! Beside the late frames the report counts **missed refreshes** on the refresh grid
+//! (`snip_e2e::smooth::refresh_grid`), which stamp jitter alone does not make, and lists
+//! the frames around each late or missed one; of a gap the input made `k` refreshes long,
+//! `k - 1` empty refreshes had nothing new to show and are not missed. Missed refreshes do
+//! not decide the pass.
+//!
+//! A second judge, shown and not judged until it has been seen beside an on-screen run:
+//! snip's own `overlay drag` log line counts, from its swap chains' frame statistics after
+//! each frame (`IDXGISwapChain::GetFrameStatistics`), the refreshes of the measured drag
+//! that showed no new frame ([`snip_e2e::smooth::drag_log`]), beside its worst gap between
+//! two frame signals. `--no-recorder` runs the drag scenarios with no recorder at all, so
+//! these numbers show what the recorder's own load does to them.
+//!
+//! Every overlay opens focused, as in real use: the pattern's small focus window holds the
+//! foreground (see the harness's `main.rs`), so snip does not take the pattern for a
+//! full-screen program. The report shows how each scenario's overlays opened (snip's
+//! `capture: overlay shown` lines); a scenario fails when one opened otherwise. With
+//! `--unfocused` the pattern's main window holds the foreground and every overlay must open
+//! without the focus, as over a full-screen program (what this harness measured earlier).
+//!
+//! Safety, as for the e2e run: everything happens over `pattern.exe`, checked before each
+//! scenario; only hashes and selection spans of single rows are kept, no picture; snip runs
+//! with its own scratch data folder and changes no Windows setting; the clipboard is put
+//! back as it was; it refuses to run while another snip runs.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::Duration;
+
+use snip_e2e::recorder::{Job, Probe, Recorder, Recording, Strip};
+use snip_e2e::smooth::{
+    self as an, DragLog, EdgeSpec, Grid, Mark, OverlayShown, Pacing, SlowStretch, Stats, TraceKind,
+    TraceSession, TracedFrame, Transitions, longest, stats,
+};
+use snip_e2e::sys::{self, Qpc};
+use snip_geometry::{Mode, Rect, dip_to_px};
+use snip_render::{Bar, ControlId, FlyoutKind, ToolbarKind};
+
+use super::{Args, Ctx};
+
+/// The two pointer speeds, in pixels per second.
+const SLOW: f64 = 500.0;
+const FAST: f64 = 4000.0;
+/// Pointer moves per second: most mice's 1 kHz, and a gaming mouse's 8 kHz.
+const MOUSE_RATE: f64 = 1000.0;
+const GAMING_RATE: f64 = 8000.0;
+/// An office mouse's 125 moves per second (a Logitech MX Master, say): with fewer moves than
+/// refreshes, the display's refresh dropped in real use (2026-11-28) where 1 kHz kept it up.
+const OFFICE_RATE: f64 = 125.0;
+/// The speed of the drags that only set a scenario up.
+const SETUP_SPEED: f64 = 8000.0;
+/// How long the overlay stays still after opening before the `after still` drags press.
+const STILL_BEFORE_MS: u64 = 6000;
+/// The line snip logs once the Text extractor's scan is in, `words=false` when it found none.
+const EXTRACTED: &[&str] = &["overlay: text extractor's scan done"];
+/// How long the Text extractor's glow shows at least after a release; its "no text" card
+/// slides in then (snip-core's `GLOW_HELD`).
+const GLOW_HELD_MS: u64 = 300;
+/// How long the pointer stands still at the end of a measured drag, for the calibration.
+const HOLD_MS: f64 = 150.0;
+/// How far below the probe row a rectangle's edge is read again to confirm it, in DIPs:
+/// past the outline's width and its dark band, so the two rows never lie on the same
+/// horizontal line of the outline.
+const BESIDE_DIP: f32 = 4.0;
+/// How far apart, in DIPs, the two rows' edges may be and still agree: the vertical line's
+/// dashes put the edge a pixel further on one row than on the other.
+const BESIDE_TOL_DIP: f32 = 2.0;
+const OVERLAY: &str = "snip-overlay";
+const CARD: &str = "snip.preview";
+const TOAST: &str = "snip.toast";
+const PART: &str = "snip-e2e-pattern-part";
+const ESC: u16 = 0x1B;
+
+// ---------- Scenarios ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Entrance,
+    HoverBar,
+    ModeMenu,
+    NewSmall,
+    NewLarge,
+    ResizeCorner,
+    ResizeEdge,
+    MoveBody,
+    BlurDrag,
+    PenStroke,
+    PenScribble,
+    LineDrag,
+    ExtractorDrag,
+    RegionAfterStill,
+    ExtractorAfterStill,
+    ExtractorDuringCard,
+    RegionSecondDrag,
+    EscExit,
+    Confirm,
+    SecondCapture,
+    Freeform,
+    WindowSweep,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Entrance => "entrance",
+            Kind::HoverBar => "hover bar",
+            Kind::ModeMenu => "mode menu",
+            Kind::NewSmall => "new rect small",
+            Kind::NewLarge => "new rect large",
+            Kind::ResizeCorner => "resize corner",
+            Kind::ResizeEdge => "resize edge",
+            Kind::MoveBody => "move body",
+            Kind::BlurDrag => "blur drag large",
+            Kind::PenStroke => "pen stroke",
+            Kind::PenScribble => "pen scribble",
+            Kind::LineDrag => "shape drag line",
+            Kind::ExtractorDrag => "extractor drag",
+            Kind::RegionAfterStill => "region drag after still",
+            Kind::ExtractorAfterStill => "extractor drag after still",
+            Kind::ExtractorDuringCard => "extractor drag during no-text card",
+            Kind::RegionSecondDrag => "region second drag",
+            Kind::EscExit => "esc exit",
+            Kind::Confirm => "confirm toast card",
+            Kind::SecondCapture => "second capture",
+            Kind::Freeform => "freeform large",
+            Kind::WindowSweep => "window sweep",
+        }
+    }
+
+    fn mode(self) -> Mode {
+        match self {
+            Kind::Freeform => Mode::Freeform,
+            Kind::WindowSweep => Mode::Window,
+            _ => Mode::Rectangle,
+        }
+    }
+
+    /// The most bursts of change a single animation may come in; more means it stalled.
+    fn max_bursts(self) -> Option<usize> {
+        match self {
+            Kind::Entrance | Kind::EscExit => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Whether the scenario has a speed.
+    fn moves(self) -> bool {
+        matches!(
+            self,
+            Kind::HoverBar
+                | Kind::NewSmall
+                | Kind::NewLarge
+                | Kind::ResizeCorner
+                | Kind::ResizeEdge
+                | Kind::MoveBody
+                | Kind::BlurDrag
+                | Kind::PenStroke
+                | Kind::PenScribble
+                | Kind::LineDrag
+                | Kind::ExtractorDrag
+                | Kind::RegionAfterStill
+                | Kind::ExtractorAfterStill
+                | Kind::ExtractorDuringCard
+                | Kind::RegionSecondDrag
+                | Kind::Freeform
+                | Kind::WindowSweep
+        )
+    }
+
+    /// Whether the scenario measures a drag of the selection or of a markup tool, which
+    /// snip's log reports on (`overlay drag`).
+    fn drags(self) -> bool {
+        matches!(
+            self,
+            Kind::NewSmall
+                | Kind::NewLarge
+                | Kind::ResizeCorner
+                | Kind::ResizeEdge
+                | Kind::MoveBody
+                | Kind::BlurDrag
+                | Kind::PenStroke
+                | Kind::PenScribble
+                | Kind::LineDrag
+                | Kind::ExtractorDrag
+                | Kind::RegionAfterStill
+                | Kind::ExtractorAfterStill
+                | Kind::ExtractorDuringCard
+                | Kind::RegionSecondDrag
+                | Kind::Freeform
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Scenario {
+    kind: Kind,
+    speed: f64,
+    /// Pointer moves per second.
+    rate: f64,
+}
+
+impl Scenario {
+    fn name(&self) -> String {
+        if !self.kind.moves() {
+            return self.kind.label().to_owned();
+        }
+        let s = if self.speed <= SLOW { "slow" } else { "fast" };
+        let rate = if self.rate > MOUSE_RATE {
+            " 8k"
+        } else if self.rate < MOUSE_RATE {
+            " 125"
+        } else {
+            ""
+        };
+        format!("{} {s}{rate}", self.kind.label())
+    }
+}
+
+/// Every scenario, in the order they run (grouped by mode, so the settings change twice).
+fn all_scenarios() -> Vec<Scenario> {
+    let mut v = Vec::new();
+    let one = |kind| Scenario {
+        kind,
+        speed: 0.0,
+        rate: MOUSE_RATE,
+    };
+    let both = |v: &mut Vec<Scenario>, kind| {
+        for speed in [SLOW, FAST] {
+            v.push(Scenario {
+                kind,
+                speed,
+                rate: MOUSE_RATE,
+            });
+        }
+    };
+    v.push(one(Kind::Entrance));
+    both(&mut v, Kind::HoverBar);
+    v.push(one(Kind::ModeMenu));
+    for k in [
+        Kind::NewSmall,
+        Kind::NewLarge,
+        Kind::ResizeCorner,
+        Kind::ResizeEdge,
+        Kind::MoveBody,
+        Kind::BlurDrag,
+        Kind::PenStroke,
+        Kind::LineDrag,
+        Kind::ExtractorDrag,
+    ] {
+        both(&mut v, k);
+    }
+    // A shaky pen: every few moves the stroke turns sharply (Direct2D tessellates such turns
+    // slowly).
+    v.push(Scenario {
+        kind: Kind::PenScribble,
+        speed: SLOW,
+        rate: MOUSE_RATE,
+    });
+    // The overlay left still for a while before the press (the display may lower its
+    // refresh meanwhile), slow as when lining a box up with text.
+    for kind in [Kind::RegionAfterStill, Kind::ExtractorAfterStill] {
+        v.push(Scenario {
+            kind,
+            speed: SLOW,
+            rate: MOUSE_RATE,
+        });
+    }
+    // A drag started while the previous drag's "no text" card is up, slow so that it runs
+    // through the card's slide in, its hold and its leave.
+    v.push(Scenario {
+        kind: Kind::ExtractorDuringCard,
+        speed: SLOW,
+        rate: MOUSE_RATE,
+    });
+    // A second drag in the same overlay, after a first selection was made.
+    v.push(Scenario {
+        kind: Kind::RegionSecondDrag,
+        speed: SLOW,
+        rate: MOUSE_RATE,
+    });
+    // An office mouse moves the pointer only every other refresh or less.
+    for kind in [
+        Kind::NewLarge,
+        Kind::RegionAfterStill,
+        Kind::RegionSecondDrag,
+        Kind::ExtractorDrag,
+    ] {
+        v.push(Scenario {
+            kind,
+            speed: SLOW,
+            rate: OFFICE_RATE,
+        });
+    }
+    // A gaming mouse wakes snip's loop several times per refresh.
+    for kind in [Kind::NewLarge, Kind::ResizeCorner, Kind::PenStroke] {
+        v.push(Scenario {
+            kind,
+            speed: FAST,
+            rate: GAMING_RATE,
+        });
+    }
+    v.push(one(Kind::EscExit));
+    v.push(one(Kind::Confirm));
+    v.push(one(Kind::SecondCapture));
+    both(&mut v, Kind::Freeform);
+    both(&mut v, Kind::WindowSweep);
+    v
+}
+
+/// The scenarios whose names contain one of `only` (`-` stands for a space); all without.
+/// With `drags_only`, only those that measure a drag ([`Kind::drags`]).
+fn chosen(only: &[String], drags_only: bool) -> Vec<Scenario> {
+    all_scenarios()
+        .into_iter()
+        .filter(|s| !drags_only || s.kind.drags())
+        .filter(|s| {
+            only.is_empty()
+                || only
+                    .iter()
+                    .any(|o| s.name().contains(&o.replace('-', " ").to_lowercase()))
+        })
+        .collect()
+}
+
+// ---------- Geometry ----------
+
+/// Where everything is on the primary monitor.
+struct Geo {
+    p: Rect,
+    scale: u32,
+    vb: Rect,
+    bar: Bar,
+    /// Where the pointer waits when the overlay opens: away from the bar, the card and the
+    /// pattern's extra windows.
+    park: (i32, i32),
+    /// The rows whose hashes tell which frames changed.
+    rows: Vec<u32>,
+    /// The pattern's extra windows (`pattern.exe --windows`), left to right.
+    parts: Vec<Rect>,
+}
+
+impl Geo {
+    fn new(ctx: &Ctx) -> Result<Geo, String> {
+        let primary = ctx.primary().clone();
+        let p = primary.bounds;
+        if p.left != 0 || p.top != 0 {
+            return Err(format!("the primary monitor is at {p:?}, not at 0,0"));
+        }
+        let scale = primary.scale_percent;
+        let bar = super::capture_bar_model(&primary);
+        let px = |dip: f32| dip_to_px(dip, scale);
+        let (w, h) = (p.width() as i32, p.height() as i32);
+        if w < 1200 || h < 800 {
+            return Err(format!("the primary monitor is only {w}x{h}"));
+        }
+        let mut rows: Vec<u32> = (1..20).map(|k| (h * k / 20) as u32).collect();
+        let centre = |r: Rect| ((r.top + r.bottom) / 2) as u32;
+        rows.push(centre(bar.rect));
+        rows.push(centre(bar.menu.rect));
+        rows.push(px(40.0) as u32);
+        rows.push((h - px(80.0)) as u32);
+        rows.push((h - px(160.0)) as u32);
+        rows.retain(|&y| (y as i32) < h);
+        rows.sort_unstable();
+        rows.dedup();
+        let mut parts: Vec<Rect> = sys::windows_of(ctx.pattern_pid.get(), PART)
+            .into_iter()
+            .filter_map(sys::window_rect)
+            .map(|[left, top, right, bottom]| Rect {
+                left,
+                top,
+                right,
+                bottom,
+            })
+            .filter(|r| r.left >= p.left && r.right <= p.right)
+            .collect();
+        parts.sort_by_key(|r| r.left);
+        Ok(Geo {
+            p,
+            scale,
+            vb: ctx.virtual_bounds(),
+            park: (px(60.0), h * 85 / 100),
+            bar,
+            rows,
+            parts,
+        })
+    }
+
+    fn px(&self, dip: f32) -> i32 {
+        dip_to_px(dip, self.scale)
+    }
+
+    /// Whether the pattern's green channel is high (150 to 245) on row `y`, so the dim
+    /// shows clearly there.
+    fn is_bright(&self, y: i32) -> bool {
+        (150..=245).contains(&((y - self.vb.top) & 255))
+    }
+
+    /// The first bright row at or below `y`.
+    fn bright_row(&self, y: i32) -> i32 {
+        (y..y + 256).find(|r| self.is_bright(*r)).unwrap_or(y)
+    }
+
+    /// Where a selection may start: below the bar and its menu.
+    fn top_min(&self) -> i32 {
+        self.bar.rect.bottom.max(self.bar.menu.rect.bottom) + self.px(24.0)
+    }
+
+    /// A box `w` by `h` (shrunk to fit) from `x`, whose top lies `offset` above a bright
+    /// row: the corners and the row.
+    fn boxed(&self, x: i32, w: i32, h: i32, offset: i32) -> ((i32, i32), (i32, i32), i32) {
+        let m = self.px(40.0);
+        let row = self.bright_row(self.top_min() + offset);
+        let top = row - offset;
+        let w = w.min(self.p.right - m - x);
+        let h = h.min(self.p.bottom - m - top);
+        ((x, top), (x + w, top + h), row)
+    }
+
+    fn margin(&self) -> i32 {
+        self.px(40.0)
+    }
+
+    fn control(&self, id: ControlId) -> Option<(i32, i32)> {
+        self.bar.controls.iter().find(|c| c.id == id).map(|c| {
+            (
+                (c.rect.left + c.rect.right) / 2,
+                (c.rect.top + c.rect.bottom) / 2,
+            )
+        })
+    }
+}
+
+// ---------- Input ----------
+
+/// One step of scripted input.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// To this point at this speed, at the rate given to [`play`].
+    Move((i32, i32), f64),
+    /// As [`Step::Move`], each move set off up or down by up to this many pixels, to and fro
+    /// every [`WOBBLE_MOVES`] moves: a shaky hand, whose stroke turns sharply at each end.
+    Wobble((i32, i32), f64, i32),
+    /// Stand still this many ms.
+    Hold(f64),
+    Down,
+    Up,
+}
+
+/// What was sent: every move with its time (when its `SendInput` call returned: the move
+/// exists for snip only from then), each Move step's range of moves, each hold.
+#[derive(Debug, Default)]
+struct Played {
+    moves: Vec<(i64, i32, i32)>,
+    segments: Vec<(usize, usize)>,
+    holds: Vec<(i64, i64, (i32, i32))>,
+    /// When each move's `SendInput` call began (ticks): one slow to return (another
+    /// program's mouse hook, the harness's thread put aside) delivers its move late, and the
+    /// judge takes the pointer's pace from the returns.
+    called: Vec<i64>,
+}
+
+/// Plays `steps` from `from`, the moves `rate` per second (busy-waiting between them).
+fn play(clock: &Qpc, from: (i32, i32), steps: &[Step], rate: f64) -> Played {
+    let mut out = Played::default();
+    let mut at = from;
+    let interval_ms = 1000.0 / rate;
+    for step in steps {
+        match *step {
+            Step::Move(to, speed) | Step::Wobble(to, speed, _) => {
+                let amp = match *step {
+                    Step::Wobble(_, _, amp) => amp,
+                    _ => 0,
+                };
+                let path: Vec<(i32, i32)> = an::steady_path(at, to, speed, rate)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (x, y))| (x, y + wobble(i, amp)))
+                    .collect();
+                let start = out.moves.len();
+                let t0 = clock.now();
+                for (i, &(x, y)) in path.iter().enumerate() {
+                    sys::wait_until(clock, t0 + clock.ticks(interval_ms * (i as f64 + 1.0)));
+                    out.called.push(clock.now());
+                    sys::mouse_move_to(x, y);
+                    out.moves.push((clock.now(), x, y));
+                }
+                out.segments.push((start, out.moves.len()));
+                at = to;
+            }
+            Step::Hold(hold) => {
+                let t0 = clock.now();
+                sys::wait_until(clock, t0 + clock.ticks(hold));
+                out.holds.push((t0, clock.now(), at));
+            }
+            Step::Down => {
+                sys::left_button(true);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Step::Up => {
+                sys::left_button(false);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+    out
+}
+
+/// How many moves a shaky hand's stroke takes one way ([`Step::Wobble`]).
+const WOBBLE_MOVES: usize = 8;
+
+/// How far the `i`th move of a [`Step::Wobble`] is set off: from `-amp` to `amp` and back, in
+/// straight runs of [`WOBBLE_MOVES`] moves.
+fn wobble(i: usize, amp: i32) -> i32 {
+    if amp == 0 {
+        return 0;
+    }
+    let n = WOBBLE_MOVES as f64;
+    let phase = (i % (2 * WOBBLE_MOVES)) as f64;
+    let up = if phase < n {
+        phase / n
+    } else {
+        2.0 - phase / n
+    };
+    (f64::from(amp) * (2.0 * up - 1.0)).round() as i32
+}
+
+/// A move's `SendInput` call longer than this (ms) is a stall of the PC
+/// ([`an::Pacing::excuse_input_stall`]).
+const STALL_MS: f64 = 1.0;
+
+/// How long the moves' `SendInput` calls took: the longest, and when each over 1 ms
+/// returned (ms from `origin`).
+fn send_input_note(clock: &Qpc, origin: i64, played: &Played) -> String {
+    let took: Vec<(f64, f64)> = played
+        .called
+        .iter()
+        .zip(&played.moves)
+        .map(|(&c, m)| (clock.ms(c, m.0), clock.ms(origin, m.0)))
+        .collect();
+    let longest = took.iter().map(|t| t.0).fold(0.0, f64::max);
+    let slow: Vec<String> = took
+        .iter()
+        .filter(|t| t.0 > 1.0)
+        .map(|t| format!("{:.1} ms at {:.1}", t.0, t.1))
+        .collect();
+    format!(
+        "SendInput: longest {longest:.2} ms; {} over 1 ms{}{}",
+        slow.len(),
+        if slow.is_empty() { "" } else { ": " },
+        slow.join(", ")
+    )
+}
+
+/// Puts the pointer at `at` and lets the picture settle.
+fn place(at: (i32, i32), settle_ms: u64) {
+    sys::move_to(at.0, at.1);
+    std::thread::sleep(Duration::from_millis(settle_ms));
+}
+
+fn click(at: (i32, i32)) {
+    place(at, 30);
+    sys::left_button(true);
+    std::thread::sleep(Duration::from_millis(40));
+    sys::left_button(false);
+}
+
+// ---------- snip ----------
+
+fn write_settings(ctx: &Ctx, mode: Mode) -> Result<(), String> {
+    let mode = match mode {
+        Mode::Rectangle => "rectangle",
+        Mode::Window => "window",
+        Mode::FullScreen => "full-screen",
+        Mode::Freeform => "freeform",
+    };
+    // Each capture starts with Select: the tool one scenario chose (the pen) would carry
+    // into the next, whose click on it would then open its flyout instead.
+    let text = format!(
+        "[general]\nstart_at_sign_in = false\n\
+         [shortcuts]\ntake_print_screen = false\ntake_record_key = false\n\
+         [screenshots]\nmode = \"{mode}\"\nquick_markup = true\nauto_save = false\n\
+         folder = '{}'\npreview_seconds = 4\nsound = false\nstart_tool = \"select\"\n",
+        ctx.shots.display()
+    );
+    let path = ctx.data.join("settings.toml");
+    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    // The settings watch reacts after 100 ms.
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(())
+}
+
+fn visible(pid: u32, class: &str) -> bool {
+    sys::any_visible(pid, class)
+}
+
+/// Waits for the overlay, and unless `keep_card` the card and the toast, to be gone.
+fn wait_idle(pid: u32, keep_card: bool) {
+    sys::wait_for(Duration::from_secs(7), || {
+        !visible(pid, OVERLAY) && (keep_card || (!visible(pid, CARD) && !visible(pid, TOAST)))
+    });
+    std::thread::sleep(Duration::from_millis(150));
+}
+
+/// Opens the overlay with the pointer at the parking place and waits for its entrance.
+fn open_overlay(ctx: &Ctx, pid: u32, geo: &Geo) -> Result<(), String> {
+    open_with(ctx, pid, geo, sys::press_win_shift_s)
+}
+
+/// [`open_overlay`] with the key `press` presses (Win+Shift+T: the Text extractor's).
+fn open_with(ctx: &Ctx, pid: u32, geo: &Geo, press: fn(&Qpc) -> Option<i64>) -> Result<(), String> {
+    place(geo.park, 60);
+    ctx.ready_to_trigger()?;
+    press(&ctx.clock).ok_or("the key press was refused")?;
+    if !sys::wait_for(Duration::from_secs(2), || visible(pid, OVERLAY)) {
+        // Whatever took the key instead (Windows' own Snipping Tool) closes with Esc.
+        sys::press_key(ESC);
+        return Err("the overlay did not appear".to_owned());
+    }
+    // The dim takes 341 ms.
+    std::thread::sleep(Duration::from_millis(650));
+    Ok(())
+}
+
+/// Closes the overlay if it is open: Esc, then the bar's Close button (also after closing
+/// the mode menu). Returns how it closed; an error when it stays open.
+fn close_overlay(pid: u32, geo: &Geo) -> Result<Option<&'static str>, String> {
+    if !visible(pid, OVERLAY) {
+        return Ok(None);
+    }
+    let closed = || sys::wait_for(Duration::from_millis(1200), || !visible(pid, OVERLAY));
+    sys::press_key(ESC);
+    if closed() {
+        return Ok(Some("Esc"));
+    }
+    let close = geo.control(ControlId::Close);
+    let menu = geo.control(ControlId::ModeMenu);
+    if let Some(c) = close {
+        click(c);
+        if closed() {
+            return Ok(Some("the Close button"));
+        }
+    }
+    if let (Some(m), Some(c)) = (menu, close) {
+        click(m);
+        std::thread::sleep(Duration::from_millis(300));
+        click(c);
+        if closed() {
+            return Ok(Some("the mode button, then Close"));
+        }
+    }
+    Err("the overlay does not close (Esc and the Close button did nothing)".to_owned())
+}
+
+// ---------- One scenario ----------
+
+/// How a scenario's frames are judged.
+enum Judge {
+    /// Late frames inside bursts of changed frames.
+    Bursts,
+    /// Late frames while the pointer moves, and the latency of a right edge (or a line's
+    /// tip) that follows the pointer's x.
+    Edge {
+        /// The x of each move of the followed segment, with its time.
+        injected: Vec<(i64, i32)>,
+        /// The hold after it, and the x held.
+        hold: Option<(i64, i64, i32)>,
+        /// +1 when the edge moves right.
+        direction: i32,
+        /// Where the probe row starts.
+        strip_x: u32,
+        /// Whether the edge is read again on a row below the probe row ([`BESIDE_DIP`]).
+        beside: bool,
+    },
+    /// Late frames inside bursts, and the latency of the Window-mode highlight.
+    Windows {
+        /// When the pointer entered each state (0: no extra window, k: window k).
+        expected: Vec<(i64, usize)>,
+        strip_x: u32,
+        strip_w: u32,
+    },
+}
+
+/// What one scenario recorded.
+struct Outcome {
+    scenario: Scenario,
+    origin: i64,
+    recording: Recording,
+    /// While the pointer moved (for edge scenarios).
+    motion: Vec<(i64, i64)>,
+    /// When the pointer moved, every move (for edge scenarios): the input's own pace.
+    moves: Vec<i64>,
+    /// The moves' `SendInput` calls over [`STALL_MS`]: when each began and returned (ticks).
+    stalls: Vec<(i64, i64)>,
+    judge: Judge,
+    notes: Vec<String>,
+    error: Option<String>,
+    /// Wall-clock span, for snip's log lines.
+    wall: (f64, f64),
+    /// The wall-clock time the measurement began, if it did.
+    measured: Option<f64>,
+    logs: Vec<String>,
+    /// What snip logged about the last drag after the measurement began, if any.
+    drag: Option<DragLog>,
+    /// How each overlay shown during the scenario opened, from snip's log.
+    opened: Vec<OverlayShown>,
+    /// From before the scenario's first input to after its overlay closed (ticks).
+    span: (i64, i64),
+    /// The overlay sessions of snip's frame trace with a traced frame during `span`.
+    trace: Vec<TraceSession>,
+}
+
+impl Outcome {
+    fn new(scenario: Scenario) -> Outcome {
+        Outcome {
+            scenario,
+            origin: 0,
+            recording: Recording::default(),
+            motion: Vec::new(),
+            moves: Vec::new(),
+            stalls: Vec::new(),
+            judge: Judge::Bursts,
+            notes: Vec::new(),
+            error: None,
+            wall: (sys::wall_clock(), 0.0),
+            measured: None,
+            logs: Vec::new(),
+            drag: None,
+            opened: Vec::new(),
+            span: (0, 0),
+            trace: Vec::new(),
+        }
+    }
+}
+
+/// The job for a scenario: the change rows, and the probe row `probe` (full width) if any.
+fn job(ctx: &Ctx, geo: &Geo, probe: Option<(i32, EdgeSpec)>) -> Job {
+    job_within(ctx, geo, probe, &[], (0, geo.p.width() as i32))
+}
+
+/// [`job`] with the probe row only from `x0` to `x1`, and its runs found on the rows
+/// `beside` too, over the same span.
+fn job_within(
+    ctx: &Ctx,
+    geo: &Geo,
+    probe: Option<(i32, EdgeSpec)>,
+    beside: &[i32],
+    (x0, x1): (i32, i32),
+) -> Job {
+    let w = geo.p.width();
+    let mut strips: Vec<Strip> = geo.rows.iter().map(|&y| Strip::row(0, y, w)).collect();
+    let mut row = |y: i32| {
+        strips.push(Strip::row(x0 as u32, y as u32, (x1 - x0) as u32));
+        let expected: Vec<[u8; 4]> = (x0..x1).map(|x| ctx.expected(x, y)).collect();
+        (strips.len() - 1, expected)
+    };
+    let probe = probe.map(|(y, spec)| {
+        let (strip, expected) = row(y);
+        Probe {
+            strip,
+            expected,
+            spec,
+            beside: beside.iter().map(|&y| row(y)).collect(),
+        }
+    });
+    Job { strips, probe }
+}
+
+/// The blur's pixelated span: what it changed on the probe row.
+fn changed_spec(geo: &Geo) -> EdgeSpec {
+    EdgeSpec {
+        mark: Mark::Changed,
+        channel: 1,
+        merge_gap: geo.px(3.0).max(3) as usize,
+        min_len: geo.px(6.0).max(4) as usize,
+    }
+}
+
+fn inside_spec(geo: &Geo) -> EdgeSpec {
+    EdgeSpec {
+        mark: Mark::Inside,
+        channel: 1,
+        merge_gap: geo.px(2.0).max(2) as usize,
+        min_len: geo.px(8.0).max(4) as usize,
+    }
+}
+
+fn line_spec(geo: &Geo) -> EdgeSpec {
+    EdgeSpec {
+        mark: Mark::Line,
+        channel: 1,
+        merge_gap: geo.px(3.0).max(3) as usize,
+        min_len: geo.px(6.0).max(4) as usize,
+    }
+}
+
+/// The recording context of one scenario.
+struct Run<'a> {
+    ctx: &'a Ctx,
+    pid: u32,
+    geo: &'a Geo,
+    /// `None` with `--no-recorder`: nothing is recorded, snip's log tells all.
+    rec: Option<&'a Recorder>,
+}
+
+impl Run<'_> {
+    fn begin(&self, out: &mut Outcome, job: Job) -> Result<(), String> {
+        self.ctx.pattern_shown()?;
+        if let Some(rec) = self.rec {
+            rec.begin(job)?;
+        }
+        out.origin = self.ctx.clock.now();
+        out.measured = Some(sys::wall_clock());
+        Ok(())
+    }
+
+    fn end(&self, out: &mut Outcome, tail_ms: u64) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(tail_ms));
+        if let Some(rec) = self.rec {
+            out.recording = rec.end()?;
+        }
+        Ok(())
+    }
+
+    /// Makes a selected rectangle from `a` to `b` quickly (not measured).
+    fn make_box(&self, a: (i32, i32), b: (i32, i32)) {
+        place(a, 60);
+        play(
+            &self.ctx.clock,
+            a,
+            &[
+                Step::Down,
+                Step::Move(b, SETUP_SPEED),
+                Step::Hold(60.0),
+                Step::Up,
+            ],
+            MOUSE_RATE,
+        );
+        // The strip appears; the picture settles.
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    /// A drag from `a` along `steps` at the scenario's rate, following the right edge on
+    /// row `row` during the first Move step, then holding.
+    fn measured_drag(
+        &self,
+        out: &mut Outcome,
+        a: (i32, i32),
+        steps: &[Step],
+        row: i32,
+        spec: EdgeSpec,
+        direction: i32,
+    ) -> Result<(), String> {
+        let w = self.geo.p.width() as i32;
+        self.measured_drag_within(out, a, steps, (row, spec), direction, (0, w))
+    }
+
+    /// [`Run::measured_drag`] with the edge found only from `x0` to `x1` on the row.
+    fn measured_drag_within(
+        &self,
+        out: &mut Outcome,
+        a: (i32, i32),
+        steps: &[Step],
+        (row, spec): (i32, EdgeSpec),
+        direction: i32,
+        (x0, x1): (i32, i32),
+    ) -> Result<(), String> {
+        place(a, 120);
+        // A rectangle's edge is read again just below the probe row, on the pattern's
+        // bright band (which runs on 95 rows below the first bright one).
+        let below = row + self.geo.px(BESIDE_DIP).max(3);
+        let beside = spec.mark == Mark::Inside
+            && below < self.geo.p.height() as i32
+            && self.geo.is_bright(below);
+        let rows: &[i32] = if beside { &[below] } else { &[] };
+        self.begin(
+            out,
+            job_within(self.ctx, self.geo, Some((row, spec)), rows, (x0, x1)),
+        )?;
+        let played = play(&self.ctx.clock, a, steps, out.scenario.rate);
+        self.end(out, 250)?;
+        let Some(&(s, e)) = played.segments.first() else {
+            return Err("nothing was played".to_owned());
+        };
+        out.motion = played
+            .segments
+            .iter()
+            .filter(|(s, e)| e > s)
+            .map(|&(s, e)| (played.moves[s].0, played.moves[e - 1].0))
+            .collect();
+        out.moves = played.moves.iter().map(|m| m.0).collect();
+        out.notes
+            .push(send_input_note(&self.ctx.clock, out.origin, &played));
+        let slow = self.ctx.clock.ticks(STALL_MS);
+        out.stalls = played
+            .called
+            .iter()
+            .zip(&played.moves)
+            .filter(|(c, m)| m.0 - **c > slow)
+            .map(|(&c, m)| (c, m.0))
+            .collect();
+        let injected = played.moves[s..e].iter().map(|m| (m.0, m.1)).collect();
+        // The hold that follows the first segment.
+        let seg_end = played.moves.get(e.wrapping_sub(1)).map_or(0, |m| m.0);
+        let hold = played
+            .holds
+            .iter()
+            .find(|h| h.0 >= seg_end)
+            .map(|h| (h.0, h.1, h.2.0));
+        out.judge = Judge::Edge {
+            injected,
+            hold,
+            direction,
+            strip_x: x0 as u32,
+            beside,
+        };
+        Ok(())
+    }
+
+    /// Ctrl+U, then Pixelate in the Blur flyout, for a selection of `bounds`; the flyout
+    /// closed again by a press inside the selection at `inside` (which does nothing else).
+    fn choose_pixelate(&self, bounds: Rect, inside: (i32, i32)) -> Result<(), String> {
+        let geo = self.geo;
+        if !sys::press_ctrl(u16::from(b'U')) {
+            return Err("Ctrl+U was refused".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let monitor = snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(0),
+            bounds: geo.p,
+            scale_percent: geo.scale,
+            hdr: false,
+        };
+        let button = markup_button(&monitor, bounds, ControlId::Blur)
+            .ok_or("no Blur button on the toolbar")?;
+        let centre = |r: Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        click(centre(button));
+        std::thread::sleep(Duration::from_millis(300));
+        let f = snip_render::flyout(
+            FlyoutKind::Blur,
+            button,
+            geo.p,
+            geo.scale,
+            &snip_draw::default_style(),
+        );
+        let pixelate = f
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::BlurLookPixelate)
+            .ok_or("no Pixelate in the Blur flyout")?
+            .rect;
+        click(centre(pixelate));
+        std::thread::sleep(Duration::from_millis(200));
+        click(inside);
+        std::thread::sleep(Duration::from_millis(200));
+        Ok(())
+    }
+
+    /// The Pen (`line` false) or the Line shape (`line` true) on the Quick markup toolbar,
+    /// for a selection of `bounds`; the Shapes flyout closed again by a press inside the
+    /// selection at `inside` (which does nothing else).
+    fn choose_drawing_tool(
+        &self,
+        bounds: Rect,
+        inside: (i32, i32),
+        line: bool,
+    ) -> Result<(), String> {
+        let geo = self.geo;
+        let monitor = snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(0),
+            bounds: geo.p,
+            scale_percent: geo.scale,
+            hdr: false,
+        };
+        let id = if line {
+            ControlId::Shapes
+        } else {
+            ControlId::Pen
+        };
+        let button = markup_button(&monitor, bounds, id).ok_or("no such button on the toolbar")?;
+        let centre = |r: Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        // The first click chooses the tool.
+        click(centre(button));
+        std::thread::sleep(Duration::from_millis(300));
+        if line {
+            // The second opens its flyout.
+            click(centre(button));
+            std::thread::sleep(Duration::from_millis(400));
+            let f = snip_render::flyout(
+                FlyoutKind::Shapes(snip_draw::ShapeKind::Rectangle),
+                button,
+                geo.p,
+                geo.scale,
+                &snip_draw::default_style(),
+            );
+            let item = f
+                .controls
+                .iter()
+                .find(|c| c.id == ControlId::ShapeLine)
+                .ok_or("no Line in the Shapes flyout")?
+                .rect;
+            click(centre(item));
+            std::thread::sleep(Duration::from_millis(200));
+            click(inside);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+
+    fn scenario(&self, sc: Scenario, out: &mut Outcome) -> Result<(), String> {
+        let (ctx, pid, geo) = (self.ctx, self.pid, self.geo);
+        let clock = &ctx.clock;
+        let m = geo.margin();
+        let speed = sc.speed;
+        match sc.kind {
+            Kind::Entrance => {
+                wait_idle(pid, false);
+                place(geo.park, 100);
+                ctx.ready_to_trigger()?;
+                self.begin(out, job(ctx, geo, None))?;
+                sys::press_win_shift_s(clock).ok_or("the key press was refused")?;
+                self.end(out, 900)?;
+                if !visible(pid, OVERLAY) {
+                    out.notes.push("the overlay was not seen open".to_owned());
+                }
+            }
+            Kind::HoverBar => {
+                open_overlay(ctx, pid, geo)?;
+                let r = geo.bar.rect;
+                let y = (r.top + r.bottom) / 2;
+                let (a, b) = ((r.left - geo.px(40.0), y), (r.right + geo.px(40.0), y));
+                place(a, 250);
+                self.begin(out, job(ctx, geo, None))?;
+                play(clock, a, &[Step::Move(b, speed)], sc.rate);
+                self.end(out, 300)?;
+            }
+            Kind::ModeMenu => {
+                open_overlay(ctx, pid, geo)?;
+                let c = geo
+                    .control(ControlId::ModeMenu)
+                    .ok_or("the bar has no mode button")?;
+                place(c, 300);
+                self.begin(out, job(ctx, geo, None))?;
+                click(c);
+                std::thread::sleep(Duration::from_millis(500));
+                // A click outside the menu's items closes it.
+                click(c);
+                self.end(out, 400)?;
+            }
+            Kind::NewSmall
+            | Kind::NewLarge
+            | Kind::ExtractorDrag
+            | Kind::RegionAfterStill
+            | Kind::ExtractorAfterStill => {
+                if matches!(sc.kind, Kind::ExtractorDrag | Kind::ExtractorAfterStill) {
+                    // Win+Shift+T: the same rectangle drag on the Text extractor's overlay,
+                    // whose release reads the area's text.
+                    open_with(ctx, pid, geo, sys::press_win_shift_t)?;
+                } else {
+                    open_overlay(ctx, pid, geo)?;
+                }
+                let (w, h, x) = if sc.kind == Kind::NewSmall {
+                    (300, 200, geo.p.width() as i32 / 2 - 150)
+                } else {
+                    (3000, 1800, m)
+                };
+                let (a, b, row) = geo.boxed(x, w, h, geo.px(16.0));
+                note_box(out, a, b);
+                if matches!(sc.kind, Kind::RegionAfterStill | Kind::ExtractorAfterStill) {
+                    // At the drag's start, then nothing moves until the press.
+                    place(a, STILL_BEFORE_MS);
+                }
+                let steps = [
+                    Step::Down,
+                    Step::Move(b, speed),
+                    Step::Hold(HOLD_MS),
+                    Step::Up,
+                ];
+                self.measured_drag(out, a, &steps, row, inside_spec(geo), 1)?;
+            }
+            Kind::ExtractorDuringCard => {
+                open_with(ctx, pid, geo, sys::press_win_shift_t)?;
+                // The probe row lies below the card, which slides in from 72 DIPs under its
+                // place (9 to 60 DIPs under the bar), shadow included; the box's top edge
+                // runs under it.
+                let (a, b, row) = geo.boxed(m, 3000, 1800, geo.px(160.0));
+                note_box(out, a, b);
+                // A first drag over the pattern, which holds no text anywhere: once its glow
+                // has shown its time, the "no text" card slides in under the bar.
+                let scanned = ctx.log.count(EXTRACTED);
+                place(a, 60);
+                let first = (a.0 + geo.px(300.0), a.1 + geo.px(200.0));
+                play(
+                    clock,
+                    a,
+                    &[
+                        Step::Down,
+                        Step::Move(first, SETUP_SPEED),
+                        Step::Hold(60.0),
+                        Step::Up,
+                    ],
+                    MOUSE_RATE,
+                );
+                let released = std::time::Instant::now();
+                let line = ctx
+                    .log
+                    .wait_for_more(EXTRACTED, scanned, Duration::from_secs(5))?;
+                if !line.contains("words=false") {
+                    out.notes
+                        .push("the first drag's area held text: no card showed".to_owned());
+                }
+                // The measured drag presses as the card starts to slide in (placing the
+                // pointer takes 120 ms), and runs on through its hold and its leave.
+                let card = released + Duration::from_millis(GLOW_HELD_MS);
+                std::thread::sleep(card.saturating_duration_since(std::time::Instant::now()));
+                let steps = [
+                    Step::Down,
+                    Step::Move(b, speed),
+                    Step::Hold(HOLD_MS),
+                    Step::Up,
+                ];
+                self.measured_drag(out, a, &steps, row, inside_spec(geo), 1)?;
+            }
+            Kind::RegionSecondDrag => {
+                open_overlay(ctx, pid, geo)?;
+                let (a, b, row) = geo.boxed(m, 3000, 1800, geo.px(16.0));
+                note_box(out, a, b);
+                // A first, small selection right of the measured box, made quickly; the
+                // measured drag then starts outside it, which starts a new selection.
+                let w = geo.p.width() as i32;
+                let first = (w - geo.px(260.0), geo.px(200.0));
+                let first_end = (w - geo.px(80.0), geo.px(320.0));
+                place(first, 60);
+                play(
+                    clock,
+                    first,
+                    &[
+                        Step::Down,
+                        Step::Move(first_end, SETUP_SPEED),
+                        Step::Hold(60.0),
+                        Step::Up,
+                    ],
+                    MOUSE_RATE,
+                );
+                place(a, 500);
+                let steps = [
+                    Step::Down,
+                    Step::Move(b, speed),
+                    Step::Hold(HOLD_MS),
+                    Step::Up,
+                ];
+                self.measured_drag(out, a, &steps, row, inside_spec(geo), 1)?;
+            }
+            Kind::ResizeCorner | Kind::ResizeEdge => {
+                open_overlay(ctx, pid, geo)?;
+                let (a, b, row) = geo.boxed(m, 3000, 1800, geo.px(40.0));
+                self.make_box(a, b);
+                note_box(out, a, b);
+                let dx = ((b.0 - a.0) / 3).min(800);
+                let (from, to) = if sc.kind == Kind::ResizeCorner {
+                    (b, (b.0 - dx, b.1 - dx * 3 / 5))
+                } else {
+                    let y = (a.1 + b.1) / 2;
+                    ((b.0, y), (b.0 - dx, y))
+                };
+                let steps = [
+                    Step::Down,
+                    Step::Move(to, speed),
+                    Step::Hold(HOLD_MS),
+                    Step::Up,
+                ];
+                self.measured_drag(out, from, &steps, row, inside_spec(geo), -1)?;
+            }
+            Kind::MoveBody => {
+                open_overlay(ctx, pid, geo)?;
+                let w = 3000.min(geo.p.width() as i32 - 2 * m - geo.px(400.0));
+                let (a, b, row) = geo.boxed(m, w, 1500, geo.px(40.0));
+                self.make_box(a, b);
+                note_box(out, a, b);
+                let dx = 600.min(geo.p.right - m - b.0);
+                if dx < 100 {
+                    return Err(format!("no room to move the box ({dx} px)"));
+                }
+                let from = (a.0 + (b.0 - a.0) / 4, (a.1 + b.1) / 2);
+                let steps = [
+                    Step::Down,
+                    Step::Move((from.0 + dx, from.1), speed),
+                    Step::Hold(HOLD_MS),
+                    Step::Up,
+                ];
+                self.measured_drag(out, from, &steps, row, inside_spec(geo), 1)?;
+            }
+            Kind::BlurDrag => {
+                // A pixelated rectangle dragged out inside a large selection: on the
+                // gradient pattern a Gaussian blur changes too little to find its edge,
+                // blocks change every row but their middle ones.
+                open_overlay(ctx, pid, geo)?;
+                let (a, b, row) = geo.boxed(m, 3000, 1800, geo.px(40.0));
+                self.make_box(a, b);
+                note_box(out, a, b);
+                let bounds = Rect {
+                    left: a.0,
+                    top: a.1,
+                    right: b.0 + 1,
+                    bottom: b.1 + 1,
+                };
+                let inset = geo.px(8.0);
+                self.choose_pixelate(bounds, (a.0 + geo.px(80.0), b.1 - geo.px(80.0)))?;
+                // The blocks' top two pixels above the probe row: off their middle row.
+                let from = (a.0 + geo.px(60.0), row - 2);
+                let to = (
+                    b.0 - geo.px(60.0),
+                    (from.1 + geo.px(300.0)).min(b.1 - inset),
+                );
+                if to.0 - from.0 < 400 {
+                    return Err(format!("no room for the blur ({} px)", to.0 - from.0));
+                }
+                let steps = [
+                    Step::Down,
+                    Step::Move(to, speed),
+                    Step::Hold(HOLD_MS),
+                    Step::Up,
+                ];
+                self.measured_drag_within(
+                    out,
+                    from,
+                    &steps,
+                    (row, changed_spec(geo)),
+                    1,
+                    (a.0 + inset, b.0 - inset),
+                )?;
+            }
+            Kind::PenStroke | Kind::PenScribble | Kind::LineDrag => {
+                // A pen stroke, or a Line shape, drawn along the probe row inside a large
+                // selection: on that row the ink runs from where it started to the pointer.
+                // Markup drags are frame paced; ink takes every position.
+                // The scribble wobbles a pixel either side of the row, which its ink still
+                // covers.
+                open_overlay(ctx, pid, geo)?;
+                let (a, b, row) = geo.boxed(m, 3000, 1800, geo.px(40.0));
+                self.make_box(a, b);
+                note_box(out, a, b);
+                let bounds = Rect {
+                    left: a.0,
+                    top: a.1,
+                    right: b.0 + 1,
+                    bottom: b.1 + 1,
+                };
+                let inset = geo.px(8.0);
+                let line = sc.kind == Kind::LineDrag;
+                self.choose_drawing_tool(bounds, (a.0 + geo.px(80.0), b.1 - geo.px(80.0)), line)?;
+                let from = (a.0 + geo.px(60.0), row);
+                let to = (b.0 - geo.px(60.0), row);
+                if to.0 - from.0 < 400 {
+                    return Err(format!("no room for the stroke ({} px)", to.0 - from.0));
+                }
+                let stroke = if sc.kind == Kind::PenScribble {
+                    Step::Wobble(to, speed, 1)
+                } else {
+                    Step::Move(to, speed)
+                };
+                let steps = [Step::Down, stroke, Step::Hold(HOLD_MS), Step::Up];
+                self.measured_drag_within(
+                    out,
+                    from,
+                    &steps,
+                    (row, changed_spec(geo)),
+                    1,
+                    (a.0 + inset, b.0 - inset),
+                )?;
+            }
+            Kind::EscExit => {
+                open_overlay(ctx, pid, geo)?;
+                self.begin(out, job(ctx, geo, None))?;
+                sys::press_key(ESC);
+                self.end(out, 800)?;
+                if visible(pid, OVERLAY) {
+                    return Err("Esc did not close the overlay".to_owned());
+                }
+            }
+            Kind::Confirm => {
+                open_overlay(ctx, pid, geo)?;
+                let (a, b, _) = geo.boxed(geo.p.width() as i32 / 2 - 200, 400, 300, 0);
+                self.make_box(a, b);
+                self.begin(out, job(ctx, geo, None))?;
+                sys::press_enter();
+                self.end(out, 1600)?;
+                if visible(pid, OVERLAY) {
+                    return Err("Enter did not confirm the capture".to_owned());
+                }
+                for (class, what) in [(CARD, "corner card"), (TOAST, "toast")] {
+                    if !visible(pid, class) {
+                        out.notes.push(format!("the {what} was not seen"));
+                    }
+                }
+            }
+            Kind::SecondCapture => {
+                if !visible(pid, CARD) {
+                    out.notes
+                        .push("no card on screen: one capture made first".to_owned());
+                    wait_idle(pid, false);
+                    open_overlay(ctx, pid, geo)?;
+                    let (a, b, _) = geo.boxed(geo.p.width() as i32 / 2 - 200, 400, 300, 0);
+                    self.make_box(a, b);
+                    sys::press_enter();
+                    sys::wait_for(Duration::from_secs(2), || visible(pid, CARD));
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if !visible(pid, CARD) {
+                    return Err("the corner card is not on screen".to_owned());
+                }
+                place(geo.park, 100);
+                ctx.ready_to_trigger()?;
+                self.begin(out, job(ctx, geo, None))?;
+                sys::press_win_shift_s(clock).ok_or("the key press was refused")?;
+                self.end(out, 900)?;
+                if !visible(pid, OVERLAY) {
+                    out.notes.push("the overlay was not seen open".to_owned());
+                }
+            }
+            Kind::Freeform => {
+                open_overlay(ctx, pid, geo)?;
+                let row = geo.bright_row(geo.top_min() + geo.px(60.0));
+                let x0 = m + geo.px(40.0);
+                let x1 = (x0 + 1600).min(geo.p.right - m - geo.px(40.0));
+                let y1 = (row + 600).min(geo.p.bottom - m);
+                note_box(out, (x0, row), (x1, y1));
+                let steps = [
+                    Step::Down,
+                    Step::Move((x1, row), speed),
+                    Step::Hold(HOLD_MS),
+                    Step::Move((x1, y1), speed),
+                    Step::Move((x0, y1), speed),
+                    Step::Move((x0, row + geo.px(12.0)), speed),
+                    Step::Up,
+                ];
+                self.measured_drag(out, (x0, row), &steps, row, line_spec(geo), 1)?;
+            }
+            Kind::WindowSweep => {
+                if geo.parts.len() < 2 {
+                    return Err(format!(
+                        "pattern.exe --windows shows {} extra windows",
+                        geo.parts.len()
+                    ));
+                }
+                open_overlay(ctx, pid, geo)?;
+                let (first, last) = (geo.parts[0], geo.parts[geo.parts.len() - 1]);
+                let top = geo.parts.iter().map(|r| r.top).max().unwrap_or(first.top);
+                let bottom = geo
+                    .parts
+                    .iter()
+                    .map(|r| r.bottom)
+                    .min()
+                    .unwrap_or(first.bottom);
+                let inset = geo.px(12.0);
+                let centre = (top + bottom) / 2;
+                let row = (top + inset..bottom - inset)
+                    .filter(|y| geo.is_bright(*y))
+                    .min_by_key(|y| (y - centre).abs())
+                    .ok_or("no bright row crosses the extra windows")?;
+                let a = (first.left - geo.px(60.0), row);
+                let b = (last.right + geo.px(60.0), row);
+                place(a, 300);
+                self.begin(out, job(ctx, geo, Some((row, inside_spec(geo)))))?;
+                let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
+                self.end(out, 300)?;
+                let state = |x: i32| {
+                    geo.parts
+                        .iter()
+                        .position(|r| x >= r.left && x < r.right)
+                        .map_or(0, |k| k + 1)
+                };
+                let mut expected: Vec<(i64, usize)> = Vec::new();
+                let mut last_state = state(a.0);
+                for &(t, x, _) in &played.moves {
+                    let s = state(x);
+                    if s != last_state {
+                        expected.push((t, s));
+                        last_state = s;
+                    }
+                }
+                out.judge = Judge::Windows {
+                    expected,
+                    strip_x: 0,
+                    strip_w: geo.p.width(),
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The rectangle of the Quick markup toolbar's `id` button for a selection of `bounds` on
+/// `monitor`, as the overlay places it.
+fn markup_button(monitor: &snip_geometry::Monitor, bounds: Rect, id: ControlId) -> Option<Rect> {
+    let scale = monitor.scale_percent;
+    let bar = snip_render::markup_toolbar(
+        ToolbarKind::Overlay,
+        scale,
+        snip_draw::Tool::Select,
+        &snip_draw::default_style(),
+        false,
+        false,
+        // Text is on by default (these settings leave `[text]` out): Scan text shows.
+        snip_render::TextTools::Off,
+    );
+    let at = snip_render::place_toolbar(
+        bounds,
+        bar.rect.size(),
+        monitor.bounds,
+        dip_to_px(snip_render::TOOLBAR_GAP_DIP, scale),
+    );
+    bar.translate(at.x, at.y)
+        .controls
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.rect)
+}
+
+fn note_box(out: &mut Outcome, a: (i32, i32), b: (i32, i32)) {
+    out.notes.push(format!(
+        "from {},{} to {},{} ({}x{} px)",
+        a.0,
+        a.1,
+        b.0,
+        b.1,
+        b.0 - a.0,
+        b.1 - a.1
+    ));
+}
+
+// ---------- Analysis ----------
+
+/// One scenario's numbers and verdict.
+struct Row {
+    name: String,
+    frames: usize,
+    gaps: Option<Stats>,
+    pacing: Pacing,
+    grid: Grid,
+    bursts: usize,
+    latency: Option<Stats>,
+    /// What snip logged about the measured drag.
+    drag: Option<DragLog>,
+    /// How its overlays opened ([`an::activation_cell`]).
+    activation: String,
+    pass: bool,
+    reasons: Vec<String>,
+    details: Vec<String>,
+}
+
+/// A scenario's frames as the analysis reads them.
+struct Series {
+    /// Present times, ms from the scenario's start.
+    times: Vec<f64>,
+    /// Whether each frame changed the watched rows.
+    changed: Vec<bool>,
+    /// The presents each frame stood for.
+    merged: Vec<u32>,
+    /// The bursts of change.
+    bursts: Vec<(f64, f64)>,
+    /// Where the picture should change every refresh: the bursts, or the pointer's motion.
+    windows: Vec<(f64, f64)>,
+    /// When the pointer moved (edge scenarios; empty for the others): the input's pace.
+    moves: Vec<f64>,
+    /// The harness's `SendInput` calls over [`STALL_MS`]: start and return, ms.
+    stalls: Vec<(f64, f64)>,
+    quiet: f64,
+}
+
+/// Whether each recorded frame changed the picture from the frame before; the first is the
+/// reference and does not.
+fn changed_frames<'a>(hashes: impl Iterator<Item = &'a Vec<u64>>) -> Vec<bool> {
+    let mut prev: Option<&Vec<u64>> = None;
+    hashes
+        .map(|h| {
+            let changed = prev.is_some_and(|p| p != h);
+            prev = Some(h);
+            changed
+        })
+        .collect()
+}
+
+impl Series {
+    fn new(o: &Outcome, clock: &Qpc, refresh: f64) -> Series {
+        let ms = |q: i64| clock.ms(o.origin, q);
+        let frames = &o.recording.frames;
+        let times: Vec<f64> = frames.iter().map(|f| ms(f.qpc)).collect();
+        // The recording's first frame is what the screen showed before: the reference, not
+        // a change (counted as one, the time from it to the overlay's first frame was
+        // judged as a late gap: that is how long the overlay took to open, which the
+        // benchmark measures, not a stall while the picture changes).
+        let changed = changed_frames(frames.iter().map(|f| &f.hashes));
+        let quiet = (6.0 * refresh).max(50.0);
+        let bursts = an::bursts(&times, &changed, quiet);
+        let windows: Vec<(f64, f64)> = match &o.judge {
+            Judge::Edge { .. } => o.motion.iter().map(|&(a, b)| (ms(a), ms(b))).collect(),
+            _ => bursts.clone(),
+        };
+        Series {
+            times,
+            changed,
+            merged: frames.iter().map(|f| f.accumulated).collect(),
+            bursts,
+            windows,
+            moves: o.moves.iter().map(|&q| ms(q)).collect(),
+            stalls: o.stalls.iter().map(|&(a, b)| (ms(a), ms(b))).collect(),
+            quiet,
+        }
+    }
+
+    fn pacing(&self, refresh: f64) -> Pacing {
+        an::late_frames(
+            &self.times,
+            &self.merged,
+            &self.windows,
+            &self.moves,
+            refresh,
+        )
+    }
+
+    fn grid(&self, period: f64) -> Grid {
+        an::refresh_grid(
+            &self.times,
+            &self.merged,
+            &self.changed,
+            &self.windows,
+            &self.moves,
+            period,
+        )
+    }
+}
+
+/// The refresh grid's period: the median of every counted gap of the run (the monitor's
+/// real rate, as the stamps count it), unless that strays over 10 % from `refresh`.
+fn grid_period(series: &[Series], refresh: f64) -> f64 {
+    let gaps: Vec<f64> = series.iter().flat_map(|s| s.pacing(refresh).gaps).collect();
+    match stats(&gaps) {
+        Some(s) if (s.p50 / refresh - 1.0).abs() <= 0.1 => s.p50,
+        _ => refresh,
+    }
+}
+
+/// The most late or missed frames described per scenario.
+const CONTEXT_LINES: usize = 12;
+
+/// One line per frame that closes a late gap or comes after a missed refresh, with the
+/// frames around it.
+fn context_lines(
+    s: &Series,
+    pacing: &Pacing,
+    grid: &Grid,
+    edges: Option<&[Option<i32>]>,
+) -> Vec<String> {
+    let mut at: Vec<usize> = pacing
+        .late_at
+        .iter()
+        .copied()
+        .chain(grid.missed_at.iter().map(|m| m.0))
+        .collect();
+    at.sort_unstable();
+    at.dedup();
+    let mut out: Vec<String> = at
+        .iter()
+        .take(CONTEXT_LINES)
+        .map(|&i| {
+            let late = pacing.late_at.contains(&i);
+            let missed = grid.missed_at.iter().find(|m| m.0 == i).map_or(0, |m| m.1);
+            let what = if late { "late" } else { "missed" };
+            let grid_says = if grid.jitter_only(i) {
+                "stamp jitter, 0 missed (not counted)".to_owned()
+            } else if grid.nothing_new(i) {
+                "nothing new shown, 0 missed (not counted)".to_owned()
+            } else {
+                format!("{missed} missed")
+            };
+            let trace_says = if pacing.on_time_at.contains(&i) {
+                "; recorder only, Facet's frames on time (not counted)"
+            } else if pacing.stalled_at.contains(&i) {
+                "; in a stall of the PC (SendInput over 1 ms), Facet kept its pace (not counted)"
+            } else {
+                ""
+            };
+            let ctx = an::frame_context(&s.times, &s.merged, &s.changed, edges, i);
+            format!(
+                "{what} at {:.1} ms: {ctx}; grid: {grid_says}{trace_says}",
+                s.times[i]
+            )
+        })
+        .collect();
+    if at.len() > CONTEXT_LINES {
+        out.push(format!(
+            "... {} more late or missed frames",
+            at.len() - CONTEXT_LINES
+        ));
+    }
+    out
+}
+
+fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo: &Geo) -> Row {
+    let ms = |q: i64| clock.ms(o.origin, q);
+    let frames = &o.recording.frames;
+    let times = &s.times;
+    let (bursts, quiet) = (&s.bursts, s.quiet);
+    let mut details = o.notes.clone();
+    // Times in this report are ms from here: lets a reader line them up with the trace.
+    details.push(format!("time 0 at QPC {} ticks", o.origin));
+    let mut reasons = Vec::new();
+    let mut latency_values: Option<Vec<f64>> = None;
+    // In Window mode the picture changes only when the pointer crosses into another
+    // window, so the gaps between highlight changes say nothing: those scenarios are
+    // judged by latency, and by every change showing before the next, alone.
+    let judge_frames = !matches!(o.judge, Judge::Windows { .. });
+
+    let windows = &s.windows;
+    let mut pacing = s.pacing(refresh);
+    let grid = s.grid(period);
+    // A late stamp with every refresh around it filled is the recorder's, not snip's.
+    pacing.excuse_jitter(&grid);
+    // So is one where snip's own trace shows each present shown on time, at the input's pace.
+    let chains: Vec<Vec<TracedFrame>> = o.trace.iter().flat_map(|t| t.chains(ms)).collect();
+    pacing.excuse_confirmed_on_time(times, windows, &s.moves, &chains, refresh);
+    // And one in a stall of the PC itself (the harness's input stalled), snip on its pace.
+    pacing.excuse_input_stall(times, windows, &s.moves, &s.stalls, &chains, refresh);
+    // The edge each frame's probe row shows, where the scenario reads one.
+    let edges: Option<Vec<Option<i32>>> = match &o.judge {
+        Judge::Bursts => None,
+        Judge::Edge { strip_x, .. } | Judge::Windows { strip_x, .. } => Some(
+            frames
+                .iter()
+                .map(|f| longest(&f.runs).map(|r| (strip_x + r.1) as i32))
+                .collect(),
+        ),
+    };
+
+    match &o.judge {
+        Judge::Bursts => {}
+        Judge::Edge {
+            injected,
+            hold,
+            direction,
+            strip_x,
+            beside,
+        } => {
+            // The edge as the probe row shows it, confirmed by the row below it.
+            let tol = geo.px(BESIDE_TOL_DIP).max(2) as u32;
+            let at = |r: (u32, u32)| (strip_x + r.1) as i32;
+            let raw: Vec<(f64, Option<i32>)> = frames
+                .iter()
+                .zip(times)
+                .map(|(f, &t)| (t, an::confirmed(&f.runs, &f.beside, tol).map(at)))
+                .collect();
+            if *beside {
+                // From the first move to the end of the hold: what the latency reads.
+                let from = injected.first().map_or(0.0, |m| ms(m.0));
+                let to = hold.map_or(f64::INFINITY, |h| ms(h.1));
+                let read = (from, to);
+                details.extend(unconfirmed_line(frames, times, read, *strip_x, tol));
+            }
+            let known: Vec<(f64, i32)> =
+                raw.iter().filter_map(|(t, p)| p.map(|p| (*t, p))).collect();
+            let offset = hold.and_then(|(a, b, x)| an::calibrate(&known, (ms(a), ms(b)), x));
+            match offset {
+                None => {
+                    reasons.push("no frame showed the edge at rest (no calibration)".to_owned())
+                }
+                Some(off) => {
+                    if off.abs() > geo.px(12.0) {
+                        details.push(format!("offset {off} px is large: the edge may be misread"));
+                    } else {
+                        details.push(format!("edge offset {off} px"));
+                    }
+                    let inj: Vec<(f64, i32)> = injected.iter().map(|&(t, x)| (ms(t), x)).collect();
+                    let shown: Vec<(f64, Option<i32>)> =
+                        raw.iter().map(|&(t, p)| (t, p.map(|p| p - off))).collect();
+                    let l = an::latency(&inj, &shown, *direction);
+                    if l.beyond > 0 {
+                        details.push(format!(
+                            "{} frames showed the edge beyond the pointer",
+                            l.beyond
+                        ));
+                    }
+                    let seen = known.len();
+                    details.push(format!("{seen} of {} frames showed the edge", frames.len()));
+                    let limit = 2.0 * refresh;
+                    details.extend(slow_lines(&an::slow_stretches(&l, limit), &inj, limit));
+                    latency_values = Some(l.values);
+                }
+            }
+        }
+        Judge::Windows {
+            expected,
+            strip_x,
+            strip_w,
+        } => {
+            let tol = geo.px(8.0);
+            let shown: Vec<(f64, Option<usize>)> = frames
+                .iter()
+                .zip(times)
+                .map(|(f, &t)| {
+                    let state = longest(&f.runs).and_then(|r| {
+                        let (s, e) = ((strip_x + r.0) as i32, (strip_x + r.1) as i32);
+                        if (e - s) as f64 >= 0.95 * f64::from(*strip_w) {
+                            return Some(0);
+                        }
+                        geo.parts
+                            .iter()
+                            .position(|w| (s - w.left).abs() <= tol && (e - w.right).abs() <= tol)
+                            .map(|k| k + 1)
+                    });
+                    (t, state)
+                })
+                .collect();
+            let exp: Vec<(f64, usize)> = expected.iter().map(|&(t, s)| (ms(t), s)).collect();
+            let Transitions { values, missed } = an::transition_latency(&exp, &shown);
+            details.push(format!(
+                "{} highlight changes, {missed} not shown before the next",
+                exp.len()
+            ));
+            if missed > 0 {
+                reasons.push(format!(
+                    "{missed} highlight changes not shown before the next"
+                ));
+            }
+            latency_values = Some(values);
+        }
+    }
+
+    if let Some(e) = &o.error {
+        reasons.push(e.clone());
+    }
+    if frames.is_empty() {
+        reasons.push("no frame was recorded".to_owned());
+    } else if windows.is_empty() && judge_frames {
+        reasons.push("nothing changed on screen while measured".to_owned());
+    }
+    if pacing.excused > 0 {
+        details.push(format!(
+            "{} late frames were stamp jitter alone or showed nothing new (no refresh \
+             missed): not counted",
+            pacing.excused
+        ));
+    }
+    if pacing.on_time > 0 {
+        details.push(format!(
+            "{} late frames were the recorder's alone: Facet's frame trace shows each of its \
+             presents across them shown on time, at the input's pace: not counted",
+            pacing.on_time
+        ));
+    }
+    if pacing.stalled > 0 {
+        details.push(format!(
+            "{} late frames fell in a stall of the PC (one of the harness's SendInput calls              took over 1 ms) while Facet's frame trace shows it presenting at its pace: not              counted",
+            pacing.stalled
+        ));
+    }
+    if !o.trace.is_empty() {
+        details.push(format!(
+            "Facet's frame trace: {} in {} overlay sessions",
+            trace_counts(&o.trace),
+            o.trace.len()
+        ));
+    }
+    if judge_frames && !pacing.passes() {
+        reasons.push(format!(
+            "{} late frames ({} in the first two)",
+            pacing.late(),
+            pacing.late_start
+        ));
+    }
+    if let Some(max) = o.scenario.kind.max_bursts()
+        && judge_frames
+        && bursts.len() > max
+    {
+        reasons.push(format!(
+            "the animation came in {} bursts (it stalled for more than {quiet:.0} ms)",
+            bursts.len()
+        ));
+    }
+    let latency = latency_values.as_deref().and_then(stats);
+    match (&latency_values, latency) {
+        (Some(_), None) => reasons.push("no frame to measure the latency on".to_owned()),
+        (_, Some(l)) if l.p95 > 2.0 * refresh => reasons.push(format!(
+            "latency p95 {:.1} ms is over 2 refresh intervals ({:.1} ms)",
+            l.p95,
+            2.0 * refresh
+        )),
+        _ => {}
+    }
+    if bursts.len() > 1 {
+        let between: Vec<String> = bursts
+            .windows(2)
+            .map(|w| format!("{:.0}", w[1].0 - w[0].1))
+            .collect();
+        details.push(format!(
+            "{} bursts of change, quiet {} ms between",
+            bursts.len(),
+            between.join(", ")
+        ));
+    }
+    let merged = frames.iter().filter(|f| f.accumulated > 1).count();
+    let busy = frames.iter().map(|f| f.busy_us).max().unwrap_or(0);
+    details.push(format!(
+        "recorder: {merged} frames merged presents ({} counted gaps split by them), longest \
+         {:.1} ms over a frame, {} lost",
+        pacing.split,
+        f64::from(busy) / 1000.0,
+        o.recording.lost
+    ));
+    if grid.slots > 0 {
+        details.push(format!(
+            "refresh grid: {} refreshes, {} missed, {} frames moved a slot for stamp jitter",
+            grid.slots,
+            grid.missed,
+            grid.jitter_at.len()
+        ));
+    }
+    if pacing.input_paced > 0 {
+        details.push(format!(
+            "{} counted gaps judged at the pointer's pace: it moved less often than once per \
+             refresh around them",
+            pacing.input_paced
+        ));
+    }
+    details.extend(context_lines(s, &pacing, &grid, edges.as_deref()));
+    if let Some(d) = &o.drag {
+        details.push(drag_detail(d));
+    }
+    Row {
+        name: o.scenario.name(),
+        frames: frames.len(),
+        gaps: stats(&pacing.gaps),
+        pass: reasons.is_empty(),
+        pacing,
+        grid,
+        bursts: bursts.len(),
+        latency,
+        drag: o.drag,
+        activation: an::activation_cell(&o.opened),
+        reasons,
+        details,
+    }
+}
+
+/// What the report says about the frames from `from` to `to` (ms) whose probe row showed an
+/// edge the row below it did not confirm (left out of the latency): how many, and the first
+/// one's two edges, so
+/// a run of them (something on screen, not the outline) can be told from the odd frame
+/// whose probe row lay on the outline's bottom line. `None` when there are none.
+fn unconfirmed_line(
+    frames: &[snip_e2e::recorder::Frame],
+    times: &[f64],
+    (from, to): (f64, f64),
+    strip_x: u32,
+    tol: u32,
+) -> Option<String> {
+    let at =
+        |r: Option<(u32, u32)>| r.map_or("none".to_owned(), |r| format!("{} px", strip_x + r.1));
+    let mut left_out = frames
+        .iter()
+        .zip(times)
+        .filter(|(_, t)| (from..=to).contains(*t))
+        .filter(|(f, _)| {
+            longest(&f.runs).is_some() && an::confirmed(&f.runs, &f.beside, tol).is_none()
+        });
+    let (first, t) = left_out.next()?;
+    let below = first.beside.first().and_then(|b| longest(b));
+    Some(format!(
+        "{} frames' edge not confirmed {BESIDE_DIP} DIPs below the probe row (left out of the \
+         latency); the first at {t:.1} ms: edge at {}, below it {}",
+        left_out.count() + 1,
+        at(longest(&first.runs)),
+        at(below)
+    ))
+}
+
+/// The most stretches of slow frames described per scenario.
+const SLOW_LINES: usize = 3;
+
+/// One line per stretch of frames whose latency is over `limit` (ms from the scenario's
+/// start): where its worst frame's edge was, and the pointer (`injected`) then.
+fn slow_lines(stretches: &[SlowStretch], injected: &[(f64, i32)], limit: f64) -> Vec<String> {
+    let frames: usize = stretches.iter().map(|s| s.frames).sum();
+    if frames == 0 {
+        return Vec::new();
+    }
+    let n = stretches.len();
+    let mut out = vec![format!(
+        "latency over {limit:.1} ms: {frames} frames in {n} {}",
+        if n == 1 { "stretch" } else { "stretches" }
+    )];
+    for s in stretches.iter().take(SLOW_LINES) {
+        let (t, edge) = s.worst_at;
+        let pointer = injected
+            .iter()
+            .rev()
+            .find(|(ti, _)| *ti <= t)
+            .map_or("-".to_owned(), |(_, x)| x.to_string());
+        out.push(format!(
+            "slow from {:.1} to {:.1} ms ({} frames): worst {:.1} ms at {t:.1} ms, edge at \
+             {edge} px, pointer then at {pointer} px",
+            s.from, s.to, s.frames, s.worst
+        ));
+    }
+    if stretches.len() > SLOW_LINES {
+        out.push(format!(
+            "... {} more slow stretches",
+            stretches.len() - SLOW_LINES
+        ));
+    }
+    out
+}
+
+/// Fails `row` when one of the overlays its scenario opened did not open as `expected`
+/// (`Focused`, or `Unfocused` with `--unfocused`), and notes when snip logged none.
+fn judge_activation(row: &mut Row, o: &Outcome, expected: &str) {
+    if let Some(problem) = an::activation_problem(&o.opened, expected) {
+        row.reasons.push(problem);
+        row.pass = false;
+    } else if o.opened.is_empty() && o.error.is_none() {
+        row.details
+            .push("Facet logged no overlay shown: how it opened is unknown".to_owned());
+    }
+}
+
+/// A scenario run without the recorder (`--no-recorder`): only snip's log says how its
+/// drag went, shown and not judged; it fails only on an error, or when snip logged no drag.
+fn analyse_log_only(o: &Outcome) -> Row {
+    let mut details = o.notes.clone();
+    let mut reasons: Vec<String> = o.error.iter().cloned().collect();
+    match &o.drag {
+        Some(d) => details.push(drag_detail(d)),
+        None => reasons.push("Facet logged no drag while measured".to_owned()),
+    }
+    Row {
+        name: o.scenario.name(),
+        frames: 0,
+        gaps: None,
+        pacing: Pacing::default(),
+        grid: Grid::default(),
+        bursts: 0,
+        latency: None,
+        drag: o.drag,
+        activation: an::activation_cell(&o.opened),
+        pass: reasons.is_empty(),
+        reasons,
+        details,
+    }
+}
+
+/// snip's own account of a drag, for the details.
+fn drag_detail(d: &DragLog) -> String {
+    let signal = d
+        .worst_gap_signal_ms
+        .map_or("unknown".to_owned(), |v| format!("{v:.1} ms"));
+    let mut t = format!(
+        "Facet: {} frames, longest gap {:.1} ms (signal to signal {signal})",
+        d.frames, d.longest_gap_ms
+    );
+    match d.dxgi {
+        Some(x) => {
+            let _ = write!(
+                t,
+                "; DXGI frame statistics: {} refreshes, {} with a new frame, {} missed, worst \
+                 gap {} refreshes ({} pauses left out, {} samples without statistics, {} resets)",
+                x.refreshes, x.new_frames, x.missed, x.worst_gap, x.pauses, x.unavailable, x.resets
+            );
+        }
+        None => t.push_str("; no DXGI frame statistics in its log"),
+    }
+    t
+}
+
+/// The table's DXGI cell: refreshes missed of those counted, and the worst gap.
+fn dxgi_cell(d: Option<&DragLog>) -> String {
+    match d.and_then(|d| d.dxgi) {
+        Some(x) => format!("{} of {} ({})", x.missed, x.refreshes, x.worst_gap),
+        None => "-".to_owned(),
+    }
+}
+
+/// The table's cell for snip's worst gap between two frame signals.
+fn signal_cell(d: Option<&DragLog>) -> String {
+    d.and_then(|d| d.worst_gap_signal_ms)
+        .map_or("-".to_owned(), |v| format!("{v:.1}"))
+}
+
+// ---------- The run ----------
+
+/// `harness smooth`.
+pub(crate) fn smooth(args: &Args) -> Result<bool, String> {
+    if let Some((exe, pid)) = sys::find_core() {
+        return Err(format!(
+            "a {exe} runs (process {pid}): quit it first; this run never touches it"
+        ));
+    }
+    let scenarios = chosen(&args.only, args.no_recorder);
+    if scenarios.is_empty() {
+        let names: Vec<String> = all_scenarios().iter().map(Scenario::name).collect();
+        return Err(format!(
+            "--only matches no scenario; they are: {}",
+            names.join(", ")
+        ));
+    }
+    let started = std::time::Instant::now();
+    let backup = sys::backup_clipboard();
+    let result = run_all(args, &scenarios);
+    let clipboard = match &backup {
+        Some(b) if sys::restore_clipboard(b) => {
+            if b.skipped > 0 {
+                format!(
+                    "clipboard put back ({} formats held as handles could not be kept)",
+                    b.skipped
+                )
+            } else {
+                "clipboard put back as it was".to_owned()
+            }
+        }
+        Some(_) => {
+            sys::empty_clipboard();
+            "the clipboard could not be put back: emptied".to_owned()
+        }
+        None => {
+            sys::empty_clipboard();
+            "the clipboard could not be read at the start: emptied".to_owned()
+        }
+    };
+    // SNIP_E2E_KEEP=1 keeps the folder (snip's log, its frame trace) to be read, as for the
+    // end-to-end cases; whoever sets it deletes the folder afterwards.
+    if std::env::var_os("SNIP_E2E_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&args.dir);
+    }
+    let (mut text, passed) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("harness: {clipboard}");
+            return Err(e);
+        }
+    };
+    let _ = writeln!(
+        text,
+        "\n{clipboard}; took {:.0} s.",
+        started.elapsed().as_secs_f64()
+    );
+    print!("{text}");
+    let out = args.out.clone().unwrap_or_else(|| {
+        let stamp: String = sys::utc_now_iso().chars().filter(|c| *c != ':').collect();
+        snip_e2e::results_dir().join(format!("smooth-{stamp}.md"))
+    });
+    write_report(&out, &text)?;
+    println!("written to {}", out.display());
+    Ok(passed)
+}
+
+fn write_report(out: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    std::fs::write(out, text).map_err(|e| format!("write {}: {e}", out.display()))
+}
+
+fn run_all(args: &Args, scenarios: &[Scenario]) -> Result<(String, bool), String> {
+    let header = sys::header();
+    let (class, pm, sm) = sys::own_priority();
+    if snip_e2e::is_provisional(class, pm, sm) {
+        eprintln!(
+            "harness: not at Normal priority on every core; the results are marked \
+             provisional. Run `cargo xtask smooth` from your own terminal for numbers that count."
+        );
+    }
+    let ctx = Ctx::new(args)?;
+    let mut mode = scenarios[0].kind.mode();
+    write_settings(&ctx, mode)?;
+    let pattern = ctx.start_pattern(&["--windows"])?;
+    // snip's own trace of each drag frame, for the cross-check of late frames. The folder
+    // is new for each run (`Ctx::new`), so the file holds this run's sessions alone.
+    let trace_file = args.dir.join("frame-trace.csv");
+    let snip = ctx.start_snip_traced(&trace_file)?;
+    let pid = snip.pid();
+    let geo = Geo::new(&ctx)?;
+    let rec = if args.no_recorder {
+        None
+    } else {
+        let rec = Recorder::start()?;
+        if rec.size != (geo.p.width(), geo.p.height()) {
+            return Err(format!(
+                "Desktop Duplication sees {:?}, the primary monitor is {}x{}",
+                rec.size,
+                geo.p.width(),
+                geo.p.height()
+            ));
+        }
+        Some(rec)
+    };
+    let dwm_refresh = sys::refresh_ms(&ctx.clock);
+    let run = Run {
+        ctx: &ctx,
+        pid,
+        geo: &geo,
+        rec: rec.as_ref(),
+    };
+
+    let mut outcomes = Vec::new();
+    let mut fatal = None;
+    for &sc in scenarios {
+        if sc.kind.mode() != mode {
+            mode = sc.kind.mode();
+            wait_idle(pid, false);
+            write_settings(&ctx, mode)?;
+        }
+        if sc.kind != Kind::SecondCapture {
+            wait_idle(pid, false);
+        }
+        let mut out = Outcome::new(sc);
+        out.span.0 = ctx.clock.now();
+        eprintln!("harness: {}", sc.name());
+        if let Err(e) = run.scenario(sc, &mut out) {
+            out.error = Some(e);
+        }
+        match close_overlay(pid, &geo) {
+            Ok(Some(how)) => out.notes.push(format!("closed with {how}")),
+            Ok(None) => {}
+            Err(e) => fatal = Some(e),
+        }
+        out.wall.1 = sys::wall_clock();
+        out.span.1 = ctx.clock.now();
+        // Ctx::pattern_shown's error: nothing more may be captured.
+        let gone = |e: &str| e.starts_with("the pattern window is gone");
+        let stop = fatal.is_some() || out.error.as_deref().is_some_and(gone);
+        outcomes.push(out);
+        if stop {
+            break;
+        }
+    }
+    drop(rec);
+    ctx.stop_snip(snip);
+    drop(pattern);
+    if let Some(e) = fatal {
+        return Err(e);
+    }
+    attach_logs(&ctx.data.join("logs"), &mut outcomes);
+    let traced = attach_trace(&trace_file, &ctx.clock, &mut outcomes);
+
+    // The refresh interval: the compositor's, or the frames' own cadence.
+    let cadence = {
+        let gaps: Vec<f64> = outcomes
+            .iter()
+            .flat_map(|o| {
+                let t: Vec<f64> = o
+                    .recording
+                    .frames
+                    .iter()
+                    .map(|f| ctx.clock.ms(o.origin, f.qpc))
+                    .collect();
+                t.windows(2).map(|w| w[1] - w[0]).collect::<Vec<f64>>()
+            })
+            .filter(|g| *g > 0.5)
+            .collect();
+        stats(&gaps).map(|s| s.p50)
+    };
+    let refresh = dwm_refresh.or(cadence).unwrap_or(1000.0 / 60.0);
+    let series: Vec<Series> = outcomes
+        .iter()
+        .map(|o| Series::new(o, &ctx.clock, refresh))
+        .collect();
+    let period = grid_period(&series, refresh);
+    let rows: Vec<Row> = outcomes
+        .iter()
+        .zip(&series)
+        .map(|(o, s)| {
+            let mut row = if args.no_recorder {
+                analyse_log_only(o)
+            } else {
+                analyse(o, s, &ctx.clock, refresh, period, &geo)
+            };
+            judge_activation(&mut row, o, ctx.activation());
+            row
+        })
+        .collect();
+    let passed = rows.iter().all(|r| r.pass);
+    let text = report(
+        &header,
+        &ctx,
+        &geo,
+        (refresh, period),
+        dwm_refresh,
+        cadence,
+        &rows,
+        &outcomes,
+        scenarios.len(),
+        !args.no_recorder,
+        &traced,
+    );
+    Ok((text, passed))
+}
+
+/// Gives each outcome the sessions of snip's frame trace (`file`) with a traced frame
+/// during it, and says in a line what was read. A session on another clock than `clock` (its
+/// `qpc_freq` differs) is left out: its times could not be compared with the recording's.
+fn attach_trace(file: &Path, clock: &Qpc, outcomes: &mut [Outcome]) -> String {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let all = an::frame_trace(&text);
+    let freq = clock.ticks(1000.0);
+    let (sessions, other_clock): (Vec<TraceSession>, Vec<TraceSession>) =
+        all.into_iter().partition(|s| s.qpc_freq == freq);
+    for o in outcomes.iter_mut() {
+        let (from, to) = o.span;
+        o.trace = sessions
+            .iter()
+            .filter(|s| {
+                s.rows
+                    .iter()
+                    .any(|r| r.paint_start_qpc >= from && r.paint_start_qpc <= to)
+            })
+            .cloned()
+            .collect();
+    }
+    let mut line = format!(
+        "Facet's frame trace (`SNIP_FRAME_TRACE`): {} in {} overlay sessions",
+        trace_counts(&sessions),
+        sessions.len()
+    );
+    if text.is_empty() {
+        line.push_str(" (no trace written: a Facet build without it, or no press)");
+    }
+    if !other_clock.is_empty() {
+        let _ = write!(
+            line,
+            "; {} sessions on another clock left out",
+            other_clock.len()
+        );
+    }
+    line
+}
+
+/// The frames of `sessions`, all and by kind: "120 frames (select 100, markup 20, other 0)".
+fn trace_counts(sessions: &[TraceSession]) -> String {
+    let rows = || sessions.iter().flat_map(|s| &s.rows);
+    let of = |k: TraceKind| rows().filter(|r| r.kind == k).count();
+    format!(
+        "{} frames (select {}, markup {}, other {})",
+        rows().count(),
+        of(TraceKind::Select),
+        of(TraceKind::Markup),
+        of(TraceKind::Other)
+    )
+}
+
+/// Gives each outcome the lines of snip's log written during it that report frames, or
+/// warn, what the last drag logged after its measurement began says, and how the overlays
+/// shown during it opened.
+fn attach_logs(dir: &Path, outcomes: &mut [Outcome]) {
+    let mut lines: Vec<(f64, String)> = Vec::new();
+    // Read from the whole line: the copies kept are cut short.
+    let mut drags: Vec<(f64, DragLog)> = Vec::new();
+    let mut shown: Vec<(f64, OverlayShown)> = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !sys::is_core_log(&name) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for l in text.lines() {
+            if let (Some(s), Some(t)) = (an::overlay_shown(l), an::log_time(l)) {
+                shown.push((t, s));
+            }
+            let wanted = l.contains("frames=") || l.contains(" WARN ") || l.contains(" ERROR ");
+            if let (true, Some(t)) = (wanted, an::log_time(l)) {
+                // A drag's line whole: its worst gap's parts are at the end.
+                let keep = if l.contains("overlay drag ") {
+                    4000
+                } else {
+                    300
+                };
+                lines.push((t, l.chars().take(keep).collect()));
+                if let Some(d) = an::drag_log(l) {
+                    drags.push((t, d));
+                }
+            }
+        }
+    }
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for o in outcomes.iter_mut() {
+        // Within the scenario only: the next one's overlay may open soon after it ends.
+        o.opened = shown
+            .iter()
+            .filter(|(t, _)| *t >= o.wall.0 && *t <= o.wall.1)
+            .map(|(_, s)| s.clone())
+            .collect();
+        o.logs = lines
+            .iter()
+            .filter(|(t, _)| *t >= o.wall.0 && *t <= o.wall.1 + 0.5)
+            .map(|(_, l)| l.clone())
+            .collect();
+        o.drag = o.measured.and_then(|from| {
+            drags
+                .iter()
+                .filter(|(t, _)| *t >= from && *t <= o.wall.1 + 0.5)
+                .map(|(_, d)| *d)
+                .next_back()
+        });
+    }
+}
+
+fn fmt_stats(s: Option<Stats>) -> String {
+    s.map_or("-".to_owned(), |s| {
+        format!("{:.1} / {:.1} / {:.1}", s.p50, s.p95, s.max)
+    })
+}
+
+#[allow(clippy::too_many_arguments, reason = "one report from the run's parts")]
+fn report(
+    header: &str,
+    ctx: &Ctx,
+    geo: &Geo,
+    (refresh, period): (f64, f64),
+    dwm: Option<f64>,
+    cadence: Option<f64>,
+    rows: &[Row],
+    outcomes: &[Outcome],
+    planned: usize,
+    recorder: bool,
+    traced: &str,
+) -> String {
+    let mut t = String::new();
+    let _ = writeln!(t, "# Facet smoothness, {}\n", sys::utc_now_iso());
+    let _ = writeln!(t, "`{header}`\n");
+    let opt = |v: Option<f64>| v.map_or("n/a".to_owned(), |v| format!("{v:.2} ms"));
+    let _ = writeln!(
+        t,
+        "- Primary monitor {}x{} at {} %, {} monitor(s); refresh interval {:.2} ms \
+         (compositor {}, frame cadence {})",
+        geo.p.width(),
+        geo.p.height(),
+        geo.scale,
+        ctx.layout.monitors().len(),
+        refresh,
+        opt(dwm),
+        opt(cadence)
+    );
+    let _ = writeln!(
+        t,
+        "- {}",
+        late_latch_note(std::env::var("SNIP_LATE_LATCH").ok())
+    );
+    let _ = writeln!(t, "- {}", activation_note(ctx.unfocused));
+    if !recorder {
+        return report_log_only(t, rows, outcomes, planned);
+    }
+    // The refreshes an office mouse's moves lie apart, as `input_refreshes` counts them.
+    let office_k = ((1000.0 / OFFICE_RATE / refresh).ceil() as u32).max(1);
+    let _ = writeln!(
+        t,
+        "- Pass mark: no late frame, at most 1 in the first two; latency p95 at most 2 \
+         intervals ({:.2} ms). A late frame after the first two counts only when Facet's own \
+         frames do not vouch against it: one the refresh grid shows as stamp jitter alone \
+         (every refresh around it filled) or closed by a frame that changed nothing is \
+         listed but not counted, and so is one where \
+         Facet's frame trace shows, from one interval before the gap to one after it, each of \
+         Facet's presents shown exactly as many refreshes after the one before as their \
+         present times lie apart (rounded, at least 1), none further apart than the input \
+         allows (k below), on every swap chain with a traced frame within 8 intervals of it \
+         (recorder only, Facet's frames on time); so is one in a stall of the PC itself (one          of the harness's SendInput calls took over 1 ms from an interval before the gap to          its end) where the trace shows Facet's presents across it no further apart than the          input allows plus half an interval. The trace covers the overlay's frames while \
+         a button is held on it (drags of the selection, markup strokes, presses on \
+         controls); where it has no frame near a gap, or its statistics there are not to be \
+         trusted (a refresh count that jumped, a present not traced or not known shown, its \
+         refresh interval over 10 % off), the late frame counts. Window \
+         sweeps: latency only, every highlight change shown before the next. A frame is late \
+         when the gap before it, while the picture changes, is longer \
+         than the input allows plus half an interval: 1.5 intervals ({:.2} ms) wherever the \
+         pointer moves at least once per refresh (1000 and 8000 moves per s) and for \
+         animations, as always; where it moves less often, k + 0.5 intervals, k the longest \
+         wait between two consecutive moves around the gap (from 3 intervals before it to its \
+         end; each move timed when its SendInput call returned) in intervals, rounded up: at \
+         {OFFICE_RATE} moves per s k = {office_k}, \
+         {:.2} ms. A refresh the input left without a new move is no late frame. A gap closed \
+         by a recorded frame that merged N presents (Windows showed N frames, the recorder \
+         fetched one) counts as N gaps of a Nth each.",
+        2.0 * refresh,
+        1.5 * refresh,
+        (f64::from(office_k) + 0.5) * refresh
+    );
+    let _ = writeln!(
+        t,
+        "- Missed (shown, not judged): refreshes no frame filled, on a grid of {period:.3} ms \
+         (the median counted gap) whose phase follows the last frames. Each frame takes the \
+         nearest slot, a frame that merged N presents N slots; two stamps in one slot are \
+         jitter, not a miss. An empty slot counts only if the frame after it changed the \
+         picture, and of a gap the input made k intervals long (as for late frames) only the \
+         empty slots beyond its k - 1: a missed refresh had a newer move to show. Each late or \
+         missed frame is listed under its scenario: the gaps before, closed by and after it \
+         (ms), the presents merged into and the change of the frames closing them, and where \
+         the scenario reads one, the edge of the frames around it."
+    );
+    let _ = writeln!(
+        t,
+        "- Speeds: slow {SLOW} px/s, fast {FAST} px/s, {MOUSE_RATE} moves per s (`8k`: \
+         {GAMING_RATE}, `125`: {OFFICE_RATE}). Latency: present time of a frame minus the time \
+         the pointer first reached the edge it shows. A rectangle's edge is read on the probe \
+         row and again {BESIDE_DIP} DIPs below it: a frame whose two rows disagree by more \
+         than {BESIDE_TOL_DIP} DIPs (the probe row on the outline's bottom line, as on the \
+         Text extractor's dashed line just outside the edge) is left out of the latency and \
+         counted under its scenario."
+    );
+    let _ = writeln!(t, "{DXGI_NOTE}");
+    let _ = writeln!(t, "- {traced}.");
+    if outcomes.len() < planned {
+        let _ = writeln!(
+            t,
+            "- **Stopped early**: {} of {planned} scenarios ran.",
+            outcomes.len()
+        );
+    }
+    let passed = rows.iter().filter(|r| r.pass).count();
+    let _ = writeln!(t, "- Result: {passed} of {} scenarios pass.\n", rows.len());
+    let _ = writeln!(
+        t,
+        "| scenario | opened | frames | gap ms p50 / p95 / max | late (first 2) | missed | \
+         bursts | latency ms p50 / p95 / max (n) | DXGI missed of refreshes (worst) | \
+         signal gap ms | result |"
+    );
+    let _ = writeln!(t, "|---|---|---|---|---|---|---|---|---|---|---|");
+    for r in rows {
+        let latency = match r.latency {
+            Some(l) => format!("{} ({})", fmt_stats(Some(l)), l.n),
+            None => "-".to_owned(),
+        };
+        let _ = writeln!(
+            t,
+            "| {} | {} | {} | {} | {} ({}) | {} | {} | {} | {} | {} | {} |",
+            r.name,
+            r.activation,
+            r.frames,
+            fmt_stats(r.gaps),
+            r.pacing.late(),
+            r.pacing.late_start,
+            r.grid.missed,
+            r.bursts,
+            latency,
+            dxgi_cell(r.drag.as_ref()),
+            signal_cell(r.drag.as_ref()),
+            if r.pass { "pass" } else { "FAIL" }
+        );
+    }
+    details(&mut t, rows, outcomes);
+    t
+}
+
+/// The report's line on snip's late latching, which follows `SNIP_LATE_LATCH` (`value`,
+/// `None` when unset) as snip inherits it from this run: on for `1`, `on` or `true`, as
+/// snip reads it.
+fn late_latch_note(value: Option<String>) -> String {
+    let on = value.as_deref().is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    });
+    if on {
+        "Late latching **on** (`SNIP_LATE_LATCH` set for this run)".to_owned()
+    } else {
+        "Late latching off (`SNIP_LATE_LATCH=1` in the environment turns it on)".to_owned()
+    }
+}
+
+/// The report's line on how the overlays open: focused unless `unfocused`.
+fn activation_note(unfocused: bool) -> &'static str {
+    if unfocused {
+        "Overlays open **without the focus** (`--unfocused`): the pattern's main window, over \
+         every monitor, holds the foreground, so Facet opens each as over a full-screen program. \
+         Opened: how each scenario's overlays opened (Facet's log); a scenario fails if one \
+         opened focused."
+    } else {
+        "Overlays open focused, as in real use: the pattern's small focus window holds the \
+         foreground, so Facet does not take the pattern for a full-screen program. Opened: how \
+         each scenario's overlays opened (Facet's log); a scenario fails if one opened without \
+         the focus."
+    }
+}
+
+/// What the report says about snip's own numbers.
+const DXGI_NOTE: &str = "- DXGI (shown, not judged until seen beside an on-screen run): \
+    Facet's own count of the measured drag's refreshes, from its swap chains' frame \
+    statistics after each frame (`IDXGISwapChain::GetFrameStatistics`, every monitor added \
+    up): refreshes that showed no new frame, of those counted, and in brackets the most \
+    refreshes one frame stayed on screen (1: none missed). Stretches of more than 8 \
+    refreshes without a new frame (the pointer held still) are left out. Signal gap: Facet's \
+    longest gap between two frames, measured between their frame signals \
+    (`worst_gap_signal_ms`).";
+
+/// The report of a run without the recorder: snip's own numbers per drag scenario.
+fn report_log_only(mut t: String, rows: &[Row], outcomes: &[Outcome], planned: usize) -> String {
+    let _ = writeln!(
+        t,
+        "- **Recorder off** (`--no-recorder`): the drag scenarios only, with no Desktop \
+         Duplication recorder running, so nothing judges frames or latency; a scenario fails \
+         only on an error, or when Facet logged no drag. Compare with a run with the \
+         recorder on: what changes is the recorder's load, what stays is Facet's or the \
+         compositor's."
+    );
+    let _ = writeln!(t, "{DXGI_NOTE}");
+    if outcomes.len() < planned {
+        let _ = writeln!(
+            t,
+            "- **Stopped early**: {} of {planned} scenarios ran.",
+            outcomes.len()
+        );
+    }
+    let passed = rows.iter().filter(|r| r.pass).count();
+    let _ = writeln!(t, "- Result: {passed} of {} scenarios ran.\n", rows.len());
+    let _ = writeln!(
+        t,
+        "| scenario | opened | Facet frames | longest gap ms | signal gap ms | DXGI missed of \
+         refreshes (worst) | result |"
+    );
+    let _ = writeln!(t, "|---|---|---|---|---|---|---|");
+    for r in rows {
+        let (frames, longest) = r
+            .drag
+            .as_ref()
+            .map_or(("-".to_owned(), "-".to_owned()), |d| {
+                (d.frames.to_string(), format!("{:.1}", d.longest_gap_ms))
+            });
+        let _ = writeln!(
+            t,
+            "| {} | {} | {frames} | {longest} | {} | {} | {} |",
+            r.name,
+            r.activation,
+            signal_cell(r.drag.as_ref()),
+            dxgi_cell(r.drag.as_ref()),
+            if r.pass { "shown" } else { "FAIL" }
+        );
+    }
+    details(&mut t, rows, outcomes);
+    t
+}
+
+/// Each scenario's reasons, details and snip's log lines.
+fn details(t: &mut String, rows: &[Row], outcomes: &[Outcome]) {
+    let _ = writeln!(t, "\n## Details\n");
+    for (r, o) in rows.iter().zip(outcomes) {
+        let _ = writeln!(t, "### {}\n", r.name);
+        for reason in &r.reasons {
+            let _ = writeln!(t, "- **{reason}**");
+        }
+        for d in &r.details {
+            let _ = writeln!(t, "- {d}");
+        }
+        if !o.logs.is_empty() {
+            let _ = writeln!(t, "- Facet's log:\n\n```text");
+            for l in o.logs.iter().take(12) {
+                let _ = writeln!(t, "{l}");
+            }
+            if o.logs.len() > 12 {
+                let _ = writeln!(t, "... {} more", o.logs.len() - 12);
+            }
+            let _ = writeln!(t, "```");
+        }
+        let _ = writeln!(t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scenario_names_are_unique_and_filterable() {
+        let all = all_scenarios();
+        let names: Vec<String> = all.iter().map(Scenario::name).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "{names:?}");
+        assert_eq!(all.len(), 41);
+        let blur = chosen(&["blur".to_owned()], false);
+        let names: Vec<String> = blur.iter().map(Scenario::name).collect();
+        assert_eq!(names, ["blur drag large slow", "blur drag large fast"]);
+        assert_eq!(chosen(&[], false).len(), all.len());
+        let resize = chosen(&["resize".to_owned()], false);
+        assert_eq!(resize.len(), 5);
+        let large = chosen(&["new-rect-large-fast".to_owned()], false);
+        let names: Vec<String> = large.iter().map(Scenario::name).collect();
+        assert_eq!(names, ["new rect large fast", "new rect large fast 8k"]);
+        let gaming = chosen(&["8k".to_owned()], false);
+        let names: Vec<String> = gaming.iter().map(Scenario::name).collect();
+        assert_eq!(
+            names,
+            [
+                "new rect large fast 8k",
+                "resize corner fast 8k",
+                "pen stroke fast 8k"
+            ]
+        );
+        assert!(gaming.iter().all(|s| s.rate == GAMING_RATE));
+        let pen = chosen(&["pen-stroke".to_owned()], false);
+        assert_eq!(pen.len(), 3);
+        assert!(chosen(&["nothing".to_owned()], false).is_empty());
+        // Without the recorder: the drags only, which snip's log reports on.
+        let drags = chosen(&[], true);
+        assert_eq!(drags.len(), 32);
+        let extractor = chosen(&["extractor".to_owned()], false);
+        let names: Vec<String> = extractor.iter().map(Scenario::name).collect();
+        assert_eq!(
+            names,
+            [
+                "extractor drag slow",
+                "extractor drag fast",
+                "extractor drag after still slow",
+                "extractor drag during no-text card slow",
+                "extractor drag slow 125"
+            ]
+        );
+        let still = chosen(&["still".to_owned()], false);
+        let names: Vec<String> = still.iter().map(Scenario::name).collect();
+        assert_eq!(
+            names,
+            [
+                "region drag after still slow",
+                "extractor drag after still slow",
+                "region drag after still slow 125"
+            ]
+        );
+        let office = chosen(&["125".to_owned()], false);
+        assert_eq!(office.len(), 4);
+        assert!(office.iter().all(|s| s.rate == OFFICE_RATE));
+        assert_eq!(chosen(&["second-drag".to_owned()], false).len(), 2);
+        assert!(drags.iter().all(|s| s.kind.drags()));
+        assert!(chosen(&["entrance".to_owned()], true).is_empty());
+    }
+
+    #[test]
+    fn late_and_missed_frames_are_described() {
+        let r = 1000.0 / 240.0;
+        // Steady, then one stamp late (6.5 ms, then 1.9 ms), then a real skip.
+        let mut times: Vec<f64> = (0..10).map(|k| f64::from(k) * r).collect();
+        times.push(times[9] + 6.5);
+        times.push(times[10] + 1.9);
+        for k in 1..=5 {
+            times.push(times[11] + f64::from(k) * r);
+        }
+        times.push(times[16] + 2.0 * r);
+        times.push(times[17] + r);
+        let n = times.len();
+        let s = Series {
+            changed: vec![true; n],
+            merged: vec![1; n],
+            bursts: vec![(0.0, 1e9)],
+            windows: vec![(0.0, 1e9)],
+            moves: Vec::new(),
+            stalls: Vec::new(),
+            quiet: 50.0,
+            times,
+        };
+        let pacing = s.pacing(r);
+        let grid = s.grid(r);
+        assert_eq!((pacing.late(), grid.missed), (2, 1));
+        let edges: Vec<Option<i32>> = (0..n as i32).map(|k| Some(800 + 2 * k)).collect();
+        let lines = context_lines(&s, &pacing, &grid, Some(&edges));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "late at 44.0 ms: gaps 4.2 / 6.5 / 1.9, merged 1/1/1, changed y/y/y, \
+             edge 816→818→820→822; grid: stamp jitter, 0 missed (not counted)"
+        );
+        assert!(
+            lines[1].starts_with("late at 75.1 ms: gaps 4.2 / 8.3 / 4.2,")
+                && lines[1].ends_with("; grid: 1 missed"),
+            "{}",
+            lines[1]
+        );
+        // The pass mark counts the second only: the first was stamp jitter alone.
+        let mut judged = pacing.clone();
+        assert_eq!(judged.excuse_jitter(&grid), 1);
+        assert_eq!(judged.late(), 1);
+    }
+    #[test]
+    fn the_recording_s_first_frame_is_the_reference_not_a_change() {
+        let (a, b) = (vec![1u64, 2], vec![1u64, 3]);
+        let frames = [&a, &a, &b, &b];
+        assert_eq!(
+            changed_frames(frames.into_iter()),
+            [false, false, true, false]
+        );
+    }
+}

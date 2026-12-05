@@ -1,0 +1,4770 @@
+//! The overlay windows: one hidden, topmost window per monitor, each with its swap chain,
+//! made once and kept. A capture only paints the frozen picture into them
+//! and shows them.
+//!
+//! Everything here runs on the UI thread, which owns the renderer, its device context and
+//! the frozen textures. The windows reach their shared state through a pointer in
+//! `GWLP_USERDATA`; a message that arrives while the state is busy (sent by a Windows call
+//! made from inside a handler) gets Windows' default handling.
+
+use std::cell::{Cell, Ref, RefCell};
+use std::rc::Rc;
+use std::sync::{OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use snip_capture::{CleanPicture, Frozen, Readback};
+use snip_draw::{Document, Effect, Style, default_style};
+use snip_geometry::{Handle, Outcome, WindowInfo, add_part, dip_to_px};
+use snip_geometry::{Layout, Mode, Monitor, Point, Pointer, Rect, Region, Selection, Size};
+use snip_render::{
+    Backdrop, Backend, Bar, BarAnimations, BarResponse, Chip, ColorFormat, CompositorClock,
+    ControlId, ControlState, CopiedCheck, FlyoutLooks, Footprint, Image, Layers, LensMotion,
+    LensZoom, MarkupView, MenuKey, Motion, OverlayView, PictureLayer, Presence, Renderer,
+    START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, TIP, Target, Tooltip, capture_bar,
+    extractor_bar, prepare_flyout, prepare_overlay, warm_up,
+};
+use snip_settings::{MagnifierMode, PickerCopyFormat};
+use snip_text::QR_TEXT_COPIED;
+use snip_win::{MovePoint, OverlayKey, PriorityBoost, WinError};
+
+use tracing::{info, warn};
+use windows::Win32::Foundation::{E_INVALIDARG, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_CONTROL;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
+    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW,
+    RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WindowFromPoint,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+use crate::frame_pacing::{DragFrames, FramePacing, HighlightTiming};
+use crate::frame_trace::{self, FrameTrace, GuardLook};
+use crate::late_latch::{self, LatchTimer, Margin, Plan};
+use crate::markup::{InkTrail, Markup, PointerKind, Route, StripStep, strip_step, text_tools_for};
+use crate::picker::Picker;
+use crate::pointer_watch::{Look, PointerWatch};
+use crate::scan_state::ScanState;
+use crate::text_actions::{TextActions, TextSink, TextState, remove_all_redactions};
+use crate::tool_memory::ToolMemory;
+use crate::vblank_guard::{self, VblankClock};
+use crate::win_input::{
+    MK_LBUTTON, client_point, copy_text_now, ctrl_held, key_down, open_address_now,
+};
+
+mod extractor;
+mod fade;
+mod keyboard;
+mod logging;
+mod loupe;
+mod misclick;
+mod narrator;
+mod nudge;
+mod paint;
+use paint::frame_drawn;
+mod picker;
+mod record;
+mod scan;
+mod shell;
+mod slow_pointer;
+use shell::{
+    DismissMethod, DismissStep, DismissView, Handover, ShellCheck, ShellDismiss, dismiss_step,
+};
+mod access_keys;
+mod toolbar_keys;
+mod tooltips;
+use access_keys::{AccessKeys, is_alt};
+
+use logging::log_drag;
+use misclick::{
+    bar_away, has_work, holds_back, locks_move, over_capture_bar, press_starts_selection,
+};
+use scan::{chip_at, chip_look, shown_chips};
+
+use extractor::Extraction;
+pub use extractor::ExtractorOptions;
+
+/// How the overlay ended.
+#[derive(Clone)]
+pub enum OverlayResult {
+    /// Copy this region: released with Quick markup off, or Enter, Ctrl+C or Copy; with
+    /// the drawing made on it, if any (virtual-desktop pixels, cut to the region when
+    /// flattened).
+    Copy(Region, Option<Document>),
+    /// Save this region as a file: Ctrl+S or Save as; with its drawing, as for `Copy`.
+    SaveAs(Region, Option<Document>),
+    /// The colour picker's value was clicked: copy `text` (as the bar showed it) to the
+    /// clipboard and say "Colour copied" on the monitor of `at`, the picker's bar.
+    ColorCopied {
+        /// The value, such as `#FF3B30` or `rgb(255, 59, 48)`.
+        text: String,
+        /// The picker's bar, in virtual-desktop pixels.
+        at: Rect,
+    },
+    /// The Text extractor found the area's text with "Automatically copy
+    /// text" on: copy `text` to the clipboard and say "Text copied" on the monitor of
+    /// `at`, the extractor's bar. The picture itself is never copied.
+    TextCopied {
+        /// All the area's text, one line with "Remove line breaks" on. Never logged.
+        text: String,
+        /// The extractor's bar, in virtual-desktop pixels.
+        at: Rect,
+    },
+    /// Start (or Enter) on the Record side: record this. The overlay's
+    /// windows are already left out of captures.
+    Record(crate::record_flow::RecordSelection),
+    /// Esc, Close, Discard, or something other than the user closed it ([`CloseReason`]).
+    Cancelled,
+}
+
+impl std::fmt::Debug for OverlayResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverlayResult::Copy(r, d) => f.debug_tuple("Copy").field(r).field(d).finish(),
+            OverlayResult::SaveAs(r, d) => f.debug_tuple("SaveAs").field(r).field(d).finish(),
+            OverlayResult::ColorCopied { text, at } => f
+                .debug_struct("ColorCopied")
+                .field("text", text)
+                .field("at", at)
+                .finish(),
+            // The recognised text is never logged: its length only.
+            OverlayResult::TextCopied { text, at } => f
+                .debug_struct("TextCopied")
+                .field("chars", &text.chars().count())
+                .field("at", at)
+                .finish(),
+            OverlayResult::Record(r) => f.debug_tuple("Record").field(r).finish(),
+            OverlayResult::Cancelled => f.write_str("Cancelled"),
+        }
+    }
+}
+
+/// Why the overlay closed as cancelled when the user did not close it (an overlay must
+/// never stay open unseen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The session locked (`WTS_SESSION_LOCK`).
+    SessionLocked,
+    /// The session was disconnected (`WTS_CONSOLE_DISCONNECT`, `WTS_REMOTE_DISCONNECT`).
+    SessionDisconnected,
+    /// The PC is going to sleep (`PBT_APMSUSPEND`).
+    Suspending,
+    /// The display mode or the monitors changed (`WM_DISPLAYCHANGE`).
+    DisplayChanged,
+    /// The display turned off (`GUID_SESSION_DISPLAY_STATUS`).
+    DisplayOff,
+    /// The input desktop is no longer the user's: the lock screen, Ctrl+Alt+Del or a UAC
+    /// prompt.
+    DesktopSwitched,
+    /// The overlay opened over a program without the focus, and another window is in front
+    /// now: the overlay may be hidden, and its keys would be taken from that window.
+    ForegroundChanged,
+}
+
+impl CloseReason {
+    /// For the log.
+    pub fn describe(self) -> &'static str {
+        match self {
+            CloseReason::SessionLocked => "the session locked",
+            CloseReason::SessionDisconnected => "the session was disconnected",
+            CloseReason::Suspending => "the PC is going to sleep",
+            CloseReason::DisplayChanged => "the display changed",
+            CloseReason::DisplayOff => "the display turned off",
+            CloseReason::DesktopSwitched => "the input desktop is not the user's",
+            CloseReason::ForegroundChanged => "another window came in front",
+        }
+    }
+}
+
+/// Whether the overlay takes the keyboard focus when it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// It becomes the foreground window, as Snipping Tool's does: the keys reach it as
+    /// window messages.
+    Focused,
+    /// It opens over a full-screen program without taking the focus or changing the
+    /// foreground window, so the program is not minimised. Clicks and drags work without
+    /// activating it; its keys come from the keyboard hook ([`Overlay::on_hook_key`]).
+    Unfocused,
+}
+
+/// The environment variable that brings back the picture layer's swap chain
+/// ([`PictureLayer::SwapChain`]) in place of its surface: `1`, `on` or `true`. For one
+/// release, to compare the two on screen.
+pub(crate) const PICTURE_SWAPCHAIN_VAR: &str = "SNIP_PICTURE_SWAPCHAIN";
+
+/// What the windows' picture layer is made of ([`PICTURE_SWAPCHAIN_VAR`]); read once.
+fn picture_layer() -> PictureLayer {
+    static KIND: OnceLock<PictureLayer> = OnceLock::new();
+    *KIND.get_or_init(|| {
+        let kind = picture_layer_from(std::env::var(PICTURE_SWAPCHAIN_VAR).ok().as_deref());
+        if kind == PictureLayer::SwapChain {
+            warn!("overlay: the picture layer is a swap chain ({PICTURE_SWAPCHAIN_VAR})");
+        }
+        kind
+    })
+}
+
+/// A surface unless the variable's value (`None` when unset) says `1`, `on` or `true`.
+fn picture_layer_from(value: Option<&str>) -> PictureLayer {
+    let swap_chain = value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    });
+    if swap_chain {
+        PictureLayer::SwapChain
+    } else {
+        PictureLayer::Surface
+    }
+}
+
+/// The environment variable that says how [`Overlay::warm_up`] shows the windows
+/// ([`WarmShow::from_env`]).
+pub const WARM_SHOW_VAR: &str = "SNIP_WARM_OVERLAY";
+
+/// How [`Overlay::warm_up`] shows the windows once, so that the desktop compositor has
+/// seen them before the first capture.
+///
+/// Off by default: a window shown and hidden this way (never activated)
+/// left other programs' pop-ups unable to open until snip ended (Windows
+/// Terminal's new-tab menu and right-click paste, File Explorer's address bar). Reproduced
+/// with Windows Terminal's new-tab menu after either show below, not with `Off` nor after
+/// a real capture; the first capture opens as fast without it (13.6 ms shown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmShow {
+    /// Not shown: only the queries a show makes are warmed. The default.
+    Off,
+    /// Shown cloaked (`DWMWA_CLOAK`): the compositor draws none of it.
+    Cloaked,
+    /// Shown uncloaked, with nothing presented and the dim and marks at 0, so there is
+    /// nothing to draw either; for an on-screen comparison with [`WarmShow::Cloaked`]. Once
+    /// the windows have shown a capture, its last frames may still be in their swap
+    /// chains: they are then shown cloaked.
+    Clear,
+}
+
+impl WarmShow {
+    /// From [`WARM_SHOW_VAR`], for tests on screen: `cloaked` for [`WarmShow::Cloaked`],
+    /// `clear` for [`WarmShow::Clear`], anything else (or nothing) for [`WarmShow::Off`].
+    pub fn from_env() -> WarmShow {
+        WarmShow::parse(std::env::var(WARM_SHOW_VAR).ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> WarmShow {
+        match value.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("cloaked") => WarmShow::Cloaked,
+            Some(v) if v.eq_ignore_ascii_case("clear") => WarmShow::Clear,
+            _ => WarmShow::Off,
+        }
+    }
+}
+
+/// What [`Overlay::warm_up`] did, for the log.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WarmedUp {
+    /// How the windows were shown ([`WarmShow::Clear`] may have become cloaked).
+    pub how: WarmShow,
+    /// Why the windows were not shown, when they were not.
+    pub skipped: Option<&'static str>,
+    /// How many windows were shown and hidden again.
+    pub shown: usize,
+    /// The foreground window was the same before and after.
+    pub foreground_kept: bool,
+    /// The queries a show makes (theme, accent, transparency, priorities), ms.
+    pub queries_ms: f64,
+    /// Showing and hiding the windows, ms (with one wait for the compositor's frame).
+    pub windows_ms: f64,
+}
+
+/// Where one show of the overlay spent its time, from [`State::show`]'s start to its end,
+/// in ms: for the log line "overlay: shown, step by step".
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ShowSteps {
+    /// The pictures, the session and the first frame painted while hidden.
+    pub(crate) setup_ms: f64,
+    /// Showing the windows (`SetWindowPos`).
+    pub(crate) show_windows_ms: f64,
+    /// Taking the foreground and the focus ([`snip_win::take_foreground`]).
+    pub(crate) take_foreground_ms: f64,
+    /// Painting the first visible frame (with the selection placed at the pointer), its
+    /// presents left out.
+    pub(crate) paint_ms: f64,
+    /// The first visible frame's presents.
+    pub(crate) present_ms: f64,
+    /// Of `present_ms`, the wait for the graphics card before the marks come
+    /// ([`Window::veiled`]).
+    pub(crate) unveil_wait_ms: f64,
+    /// That wait ran out (or failed): the marks are still held back, and wait for the
+    /// frame on the next turns ("overlay: the marks came late").
+    pub(crate) unveil_pending: bool,
+    /// After it: the pointer's shape set, and the bars made ahead ([`State::prepare_bars`]).
+    pub(crate) bars_ms: f64,
+    /// The whole show.
+    pub(crate) total_ms: f64,
+}
+
+/// The modifiers held with a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mods {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+}
+
+const CLASS: PCWSTR = w!("snip-overlay");
+// The dim and its timings are Snipping Tool's, measured at 240 Hz on 2026-11-22.
+/// The dim of the area outside the selection once the animation is over.
+const DIM: f32 = 0.6;
+/// How long the dim takes to rise ([`snipping_dim`]).
+const DIM_TIME: Duration = Duration::from_millis(341);
+/// How long the dim takes to fade out when the overlay closes ([`snipping_dim`]).
+const EXIT_TIME: Duration = Duration::from_millis(350);
+/// The timer that ends the compositor's fades ([`State::on_fade_timer`]).
+const FADE_TIMER: usize = 0x534E_4644;
+/// The mouse messages' flag for Shift held (`MK_SHIFT`): straight strokes, squares and
+/// circles, read from the message, which needs no keyboard focus (over a full-screen game).
+const MK_SHIFT: usize = 0x0004;
+/// The timer that shows the tooltip of the control under the pointer once it has rested
+/// there for Windows' hover time ([`snip_win::mouse_hover_time`]).
+const TOOLTIP_TIMER: usize = 0x534E_5454;
+/// The timer that takes the "Right-click to start over" hint away.
+const HINT_TIMER: usize = 0x534E_4854;
+/// The timer of the Text extractor's next step: what its scan found shows, or a message's
+/// toast leaves ([`State::on_extract_timer`]).
+const EXTRACT_TIMER: usize = 0x534E_5845;
+/// The timer that shows the magnifier while selecting once the pointer rests
+/// ([`State::on_loupe_timer`]).
+const LOUPE_TIMER: usize = 0x534E_4C50;
+/// How long that hint shows.
+const HINT_SHOWS: Duration = Duration::from_secs(2);
+/// Scan text's toast once text is copied: the QR chip's words for every text copy, so it tells from a capture's.
+const TEXT_COPIED: &str = QR_TEXT_COPIED;
+/// How far from a selection edge a handle can be grabbed, in DIPs.
+const HANDLE_REACH_DIP: f32 = 8.0;
+/// The GPU priority the overlay's device asks for while it is open: the top of
+/// `IDXGIDevice::SetGPUThreadPriority`'s relative range (-7 to 7), which needs no
+/// administrator rights (2026-11-22). Lower ones are tried if Windows refuses it.
+const GPU_PRIORITY: i32 = 7;
+/// The timer that checks, while the overlay is open, that it can still be seen and used
+/// ([`watch_step`]).
+const WATCH_TIMER: usize = 0x534E_5754;
+/// How often that check runs.
+const WATCH_EVERY_MS: u32 = 250;
+/// The timer of the dismissal of a shell surface the overlay opened under
+/// ([`State::on_shell_timer`]).
+const SHELL_TIMER: usize = 0x534E_5348;
+/// Posted to the first window by the capture worker: a monitor's pointer-free picture came
+/// in ([`Frozen::notify_clean`]).
+const WM_OVERLAY_CLEAN: u32 = WM_APP + 0x43;
+/// Posted to the first window by the scan for windows that hide themselves from screenshots
+/// ([`State::scan_hidden`]): its result is in.
+const WM_OVERLAY_HIDDEN: u32 = WM_APP + 0x44;
+
+/// The overlay: hidden windows kept ready, shown over a frozen screen.
+///
+/// Use it on one thread, the one that runs its message loop. After each dispatched message,
+/// [`Overlay::take_result`] tells whether the overlay closed.
+///
+/// While something moves, the loop also waits on [`Overlay::frame_waits`] and calls
+/// [`Overlay::on_frame`] when one signals: each animation frame is painted when the window's
+/// display can show it, and input is handled in between, never queued behind frames.
+pub struct Overlay {
+    state: Rc<RefCell<State>>,
+}
+
+/// A window's marks layer: its swap chain, and what it last presented.
+struct Layer {
+    target: Target,
+    /// What the frame its swap chain last presented shows, so the next frame paints and
+    /// presents only what changed; `None` when unknown (the next frame is painted whole).
+    presented: Option<Footprint>,
+    /// The [`frame_key`] of what that frame shows, to tell cheaply, before anything is
+    /// made or a frame signal is taken, that nothing changed.
+    shown_key: Option<u64>,
+}
+
+struct Window {
+    hwnd: HWND,
+    monitor: Monitor,
+    /// The bottom layer: the frozen picture, undimmed, painted when the overlay shows and
+    /// when the pointer-free picture replaces it.
+    picture: Target,
+    /// The picture's last frame shows the image of this session.
+    picture_shown: bool,
+    /// How many times the picture layer was painted, for tests.
+    picture_paints: u32,
+    /// The top layer ([`paint_marks`]): the selection's marks, the labels and the bars,
+    /// repainted where they change.
+    marks: Layer,
+    /// How the layers are composed, with the dim between them: four bands the compositor
+    /// draws around the selection's hole ([`dim_bands`]), whose opacity it fades in and out
+    /// by itself (at opacity `k` the screen shows the dim `DIM·k`).
+    stack: Layers,
+    /// The frozen picture of this monitor while the overlay is open.
+    image: Option<Image>,
+    /// The bars' blurred backdrops and shadows over `image`, kept between frames.
+    backdrop: Backdrop,
+    /// What this window shows is not final: something was moving when it was last painted,
+    /// or the overlay changed since. It gets animation frames until it is final.
+    stale: bool,
+    /// When the compositor's fade of the dim (the entrance's, or the exit's) started on this
+    /// window; `None` while none runs.
+    fade: Option<Instant>,
+    /// The marks are held at 0 until a frame is presented while the window is shown: its
+    /// layer may still hold an earlier capture's last frame, and a frame presented while
+    /// the window is hidden is never shown (flip model).
+    veiled: bool,
+    /// While `veiled`: the waits for the graphics card to finish the frame that brings the
+    /// marks made so far, which ran out ([`paint::UNVEIL_TRIES`]), and how long they took.
+    unveil_tries: u32,
+    unveil_waited: Duration,
+    /// The loop's wait took this window's frame signal and no frame was presented since:
+    /// the display can take a frame now, though the signal is gone.
+    signal_taken: bool,
+    /// During a drag, the late-latched frame this window waits to paint ([`late_latch`]):
+    /// its frame signal was taken, and moves only mark it stale until the latch timer fires.
+    latch: Option<Latch>,
+    /// The refresh rate of this window's monitor (`None` inside when Windows cannot say),
+    /// looked up at the first late latch of each drag; `None` until then.
+    refresh_hz: Option<Option<f64>>,
+    /// What took this window's frame signal since the marks layer last presented, and
+    /// when; `None` when nothing did. For the log of highlight changes that wait.
+    took: Option<(Taker, Instant)>,
+    /// When the marks layer last presented.
+    presented_at: Option<Instant>,
+    /// A highlight change waits for this window's next frame signal.
+    deferred: Option<Deferral>,
+    /// When the loop's wait last returned this window's frame signal (the wait's return,
+    /// before the messages of that turn), for the breakdown of a drag's late frames.
+    signal_seen: Option<Instant>,
+    /// The pixels Quick markup's drawing changed since the marks layer last presented
+    /// (virtual-desktop coordinates): the next frame repaints them.
+    drawing_dirty: Vec<Rect>,
+    /// The display's refreshes, from the marks layer's statistics after each frame of a
+    /// drag ([`vblank_guard`]).
+    vblank: VblankClock,
+    /// While the frame trace is on ([`frame_trace`]): `signal_seen` in
+    /// `QueryPerformanceCounter` ticks, and what the vblank guard did with that signal.
+    signal_qpc: Option<i64>,
+    guard_look: Option<GuardLook>,
+}
+
+/// A late-latched frame of a drag, waiting for its time.
+#[derive(Debug, Clone, Copy)]
+struct Latch {
+    /// When it is painted: its margin before the compositor's next frame.
+    at: Instant,
+    /// Its time came (the latch timer fired): the window's next frame is this one.
+    due: bool,
+}
+
+/// Late latching of drags ([`late_latch`]): the timer late-latched frames wait for (`None`
+/// when late latching is off) and the margin they keep before the compositor's frame.
+struct LateLatch {
+    timer: Option<LatchTimer>,
+    margin: Margin,
+}
+
+impl LateLatch {
+    /// Off unless [`late_latch::SWITCH_VAR`] turns it on, and Windows has a high resolution
+    /// timer.
+    fn new() -> LateLatch {
+        LateLatch {
+            timer: late_latch::enabled().then(LatchTimer::new).flatten(),
+            margin: Margin::default(),
+        }
+    }
+}
+
+impl Window {
+    /// The target whose frame signal paces this window: the marks layer, which every
+    /// change of what the window shows presents a frame of (the picture is painted only
+    /// when the overlay shows, without waiting).
+    fn pacer(&self) -> &Target {
+        &self.marks.target
+    }
+
+    /// What the layers show is unknown (the window was hidden, or the picture
+    /// changed): the next frame paints both whole.
+    fn forget_frames(&mut self) {
+        self.picture_shown = false;
+        self.forget_marks();
+    }
+
+    /// What the marks layer shows is unknown: its next frame paints it whole.
+    fn forget_marks(&mut self) {
+        self.marks.presented = None;
+        self.marks.shown_key = None;
+        self.drawing_dirty.clear();
+    }
+}
+
+/// Whether a window presents a frame now ([`State::paint_windows`]), and why: for the log
+/// of highlight changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Go {
+    /// It waits for its next frame signal.
+    Wait,
+    /// The caller paints every window (the first frames).
+    Always,
+    /// It has shown no frame since it appeared.
+    First,
+    /// It is not paced.
+    Unpaced,
+    /// Its frame signal was taken with no frame since.
+    Taken,
+    /// Its frame signal was there.
+    Ready,
+    /// The signal was not there, but the display has shown the last frame presented.
+    Shown,
+}
+
+impl Go {
+    fn presents(self) -> bool {
+        self != Go::Wait
+    }
+
+    /// For the log.
+    fn name(self) -> &'static str {
+        match self {
+            Go::Wait => "wait",
+            Go::Always => "always",
+            Go::First => "first",
+            Go::Unpaced => "unpaced",
+            Go::Taken => "taken",
+            Go::Ready => "ready",
+            Go::Shown => "shown",
+        }
+    }
+}
+
+/// Which path took a window's frame signal: the loop's wait ([`State::on_frame`]), or a
+/// zero-timeout look ([`Target::frame_ready`]) by input ([`State::redraw`]), an animation
+/// frame or the exit's first frame. For the log of highlight changes that wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taker {
+    LoopWait,
+    Input,
+    Frame,
+    Exit,
+}
+
+impl Taker {
+    /// For the log.
+    fn name(self) -> &'static str {
+        match self {
+            Taker::LoopWait => "loop_wait",
+            Taker::Input => "input",
+            Taker::Frame => "frame",
+            Taker::Exit => "exit",
+        }
+    }
+}
+
+/// How a highlight change that waited for its window's frame signal is counted in the
+/// log: by what had taken the signal since the window's last frame (`None`: nothing did,
+/// the signal never came).
+fn deferred_name(took: Option<Taker>) -> &'static str {
+    match took {
+        None => "deferred_signal_never_came",
+        Some(Taker::LoopWait) => "deferred_taken_by_loop_wait",
+        Some(Taker::Input) => "deferred_taken_by_input",
+        Some(Taker::Frame) => "deferred_taken_by_frame",
+        Some(Taker::Exit) => "deferred_taken_by_exit",
+    }
+}
+
+/// A highlight change waiting for a window's next frame signal ([`Window::deferred`]).
+#[derive(Debug, Clone, Copy)]
+struct Deferral {
+    /// When the move that made it was handled.
+    moved: Instant,
+    /// What had taken the window's signal since its last frame, then.
+    took: Option<Taker>,
+    /// The move was caught by reading the pointer on the compositor's clock, not by a
+    /// move message ([`State::hover_watch`]).
+    by_clock: bool,
+}
+
+/// The late latch of a drag's frame on `w`, whose frame signal was just taken
+/// ([`late_latch`]): painted `margin` before the compositor's next frame (`clock`, from the
+/// window's DirectComposition device). `None`, and the frame is painted now as without late
+/// latching, when the compositor cannot say when its next frame comes, when the window's
+/// monitor does not refresh at the compositor's rate (another monitor sets the compositor's
+/// pace, and this one takes its frames at other times), or when [`late_latch::plan`] says
+/// so: a margin too wide for the refresh, or too little time left.
+fn latch_window(w: &mut Window, clock: Option<CompositorClock>, margin: Duration) -> Option<Latch> {
+    let clock = clock?;
+    let hwnd = w.hwnd;
+    let hz = *w
+        .refresh_hz
+        .get_or_insert_with(|| late_latch::monitor_hz(hwnd));
+    if !hz.is_some_and(|hz| late_latch::rate_matches(hz, clock.period)) {
+        return None;
+    }
+    let now = Instant::now();
+    let target = late_latch::upcoming(clock.next, clock.period, now)?;
+    match late_latch::plan(now, target, clock.period, margin) {
+        Plan::Latch { at } => Some(Latch { at, due: false }),
+        Plan::Now => None,
+    }
+}
+
+/// Where the main button went down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    /// On the capture bar or its menu: they act on release.
+    Controls,
+    /// Quick markup's: the drawing tool, the toolbar or a flyout ([`Markup::route_pointer`]
+    /// routes the rest of the drag).
+    Markup,
+    /// On the screen: the selection gets the drag.
+    Selection,
+    /// A press that only closed the menu.
+    Swallowed,
+    /// On a QR chip's button: it acts on release over the same button.
+    Chip(ControlId),
+}
+
+/// Which bar a tooltip belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TipBar {
+    Capture,
+    Markup,
+    /// A QR chip's.
+    Chip,
+}
+
+/// Scan text on a session's selection. The words themselves are the
+/// overlay's [`TextActions`]', which outlive the session.
+#[derive(Default)]
+struct Scan {
+    /// The selection the words are read from: any change of it drops them.
+    region: Option<Region>,
+    /// The selection's pixels on their way back from the graphics card, for the recogniser.
+    reading: Option<Readback>,
+    /// What the editor's scan keeps too: the picture's origin (the region's top-left), the
+    /// words selected, the chip hovered, a Quick redact waiting.
+    shared: ScanState,
+    /// The chips of the QR codes found, one per code in the order found, on the screen,
+    /// in a row by the toolbar ([`place_chips`]).
+    chips: Vec<Chip>,
+    /// Each chip's code, on the screen.
+    codes: Vec<Rect>,
+    /// The chip under the pointer, by its place in `chips`: its code is outlined.
+    chip_over: Option<usize>,
+    /// The scan found words: a press outside the selection is held back, as after drawing.
+    words: bool,
+}
+
+/// What a right-click started over from, while Ctrl+Z can still bring it back.
+struct StartedOver {
+    selection: Selection,
+    markup: Markup,
+    /// The words the selection's scan had found, and the scan: they come back with it.
+    words: Option<(TextState, Scan)>,
+}
+
+impl Scan {
+    /// A new scan's: nothing read or found yet; the highlights repaint.
+    fn cleared(&self) -> Scan {
+        Scan {
+            shared: self.shared.cleared(),
+            ..Scan::default()
+        }
+    }
+}
+
+/// The tooltip of the control under the pointer: which it is, and whether it shows.
+#[derive(Debug, Clone, Default)]
+struct Tip {
+    /// The control the pointer rests on, whose tooltip shows after the hover time.
+    over: Option<(TipBar, ControlId)>,
+    /// The tooltip shown.
+    shown: Option<Tooltip>,
+    /// A press or a key hid it: it shows again only once the pointer has left the control.
+    blocked: bool,
+    /// The bar (or chip) a tooltip showed on, while the pointer stays over it: another
+    /// control's there shows at once, without the hover time, as WinUI's do.
+    warm: Option<Rect>,
+}
+
+struct Session {
+    /// The frozen screen, until it goes to the caller with the result.
+    frozen: Option<Frozen>,
+    selection: Selection,
+    bar: Bar,
+    /// Quick markup: the drawing, its tools, the toolbar and its flyout.
+    markup: Markup,
+    /// The colour picker, while it replaces the capture bar.
+    picker: Option<Picker>,
+    /// The tooltip of the control under the pointer.
+    tip: Tip,
+    /// The access keys' tips, while Alt shows them.
+    access: AccessKeys,
+    /// The lens while selecting: it grows out of its pixel and back, and zooms
+    /// ([`snip_render::LensMotion`]).
+    lens: LensMotion,
+    /// Whether the pointer is slow enough for it ([`loupe::Pace`]), and when it rests.
+    loupe_pace: loupe::Pace,
+    /// Ctrl, as the lens reads it.
+    ctrl: loupe::CtrlHold,
+    /// Until when an arrow key's nudge keeps the lens ([`loupe::NUDGE_LINGER`]).
+    nudged_until: Option<Instant>,
+    /// The pointer's last position, where the lens shows before the press.
+    lens_pointer: Option<Point>,
+    /// The corner keyboard selection's last arrow moved, where the lens shows.
+    keyboard_corner: loupe::KeyCorner,
+    /// When [`LOUPE_TIMER`] is set for, while it is.
+    lens_timer: Option<Instant>,
+    /// Parts of a wheel notch turned with Ctrl, not yet a zoom step.
+    wheel_part: i32,
+    /// The hint about Ctrl showed in this capture ([`loupe::CTRL_HINT`]).
+    ctrl_hint_shown: bool,
+    /// The size label shows: it fades aside where the lens would cover it ([`TIP`]).
+    label_shown: Presence,
+    /// "Right-click to start over" beside the pointer, until it goes.
+    hint: Option<(Tooltip, Instant)>,
+    /// A hint whose time is up, while it fades out ([`Motion::hint_fade`]).
+    hint_leaving: Option<Tooltip>,
+    /// The hint shown asks for a right-click to start over: the
+    /// next right-click does, while it shows; it goes with the hint.
+    armed: bool,
+    /// Since when a held-back press's hint waits for its first frame, for the log.
+    feedback_at: Option<Instant>,
+    /// The selection and markup a right-click started over from, while Ctrl+Z can still
+    /// bring them back: until anything else is done.
+    start_over: Option<StartedOver>,
+    /// Scan text on this selection.
+    scan: Scan,
+    /// The Text extractor's switches, when this session is the Text extractor's:
+    /// a rectangle only, no Quick markup, and the selection's text is recognised
+    /// when its drag ends.
+    extractor: Option<ExtractorOptions>,
+    /// The Text extractor's glow, what its scan found, its words shown.
+    extraction: Extraction,
+    /// A message's toast beside its bar, while it shows.
+    toast: Option<extractor::ShownToast>,
+    /// The copy button confirming a copy in place (the picker's value, a QR chip's Copy):
+    /// its check instead of a toast.
+    copied: CopiedCheck,
+    /// The lasting message under the capture bar, while it shows.
+    notice: Option<extractor::Notice>,
+    /// Another program's window over a monitor hides itself from screenshots, as the scan
+    /// at the open found ([`State::take_hidden`]): the notice says so while the overlay
+    /// shows.
+    hidden: Option<extractor::NoticeSays>,
+    /// That scan's result, until it comes in ([`WM_OVERLAY_HIDDEN`]).
+    hidden_scan: Option<mpsc::Receiver<Option<snip_win::HiddenWindow>>>,
+    /// A menu or a flyout was open at the last frame ([`State::messages_give_way`]).
+    popup_open: bool,
+    /// Windows' hover time when the overlay opened: tooltips show after it.
+    hover_time: Duration,
+    /// The capture bar's or the Quick markup toolbar's button with the keyboard focus (Tab;
+    /// their ids differ).
+    focus: Option<ControlId>,
+    /// The open flyout's item with the keyboard focus ([`toolbar_keys`]).
+    flyout_focus: Option<ControlId>,
+    quick_markup: bool,
+    /// On the capture bar's Record side: the Start bar instead of Quick
+    /// markup's toolbar, and a selection that is recorded, not copied.
+    video: bool,
+    press: Option<Press>,
+    /// During a markup drag ([`Markup::drags`]): where its last move went, so a frame's
+    /// catch-up adds nothing when the pointer has not moved since.
+    markup_at: Option<Point>,
+    /// While the pen or the highlighter draws: the pointer's path taken so far.
+    ink: Option<InkTrail>,
+    /// The window on the bar's monitor, whose frames `pacing` counts.
+    bar_window: usize,
+    /// The frames painted during the entrance's fade, then the exit's (only those input or
+    /// the bars' own animations ask for: the compositor fades the dim by itself); `None`
+    /// once logged.
+    pacing: Option<FramePacing>,
+    /// The frames of the drag of the selection under way, logged when it ends.
+    drag: Option<DragFrames>,
+    /// The frame trace of this session's presses, while it is on ([`frame_trace`]).
+    trace: Option<FrameTrace>,
+    /// Window mode: the frames that showed a new highlight (the window under the pointer
+    /// changed, no button held), with what each cost; logged when the overlay closes.
+    highlight: DragFrames,
+    /// The same frames: whether each presented while its move was handled, and how long
+    /// after the move.
+    highlight_timing: HighlightTiming,
+    /// How many of those were painted whole (the change covered most of the monitor).
+    highlight_whole: u32,
+    /// The window whose highlight the last frame showed; `None` before the first frame.
+    highlight_shown: Option<Option<u64>>,
+    stage: Stage,
+    /// Windows' "Animation effects" when the overlay opened.
+    animations: bool,
+    /// The bar's, its menu's and the buttons' animations.
+    motion: BarAnimations,
+    /// The selection's marks in motion: the line over a window flying after its hole, the
+    /// handles growing, what goes fading. Hit-testing and the capture never read them.
+    marks_motion: SelectionAnimations,
+    /// The open flyout's rows, swatches and switch knobs blending into their looks.
+    flyout_looks: FlyoutLooks,
+    dark: bool,
+    accent: [u8; 4],
+    /// Windows' "Transparency effects": the bars are acrylic when on.
+    transparency: bool,
+    /// How the overlay takes its keys; a focused one that never got the focus, or lost it
+    /// to a full-screen program, changes to [`Activation::Unfocused`] ([`watch_step`]).
+    activation: Activation,
+    /// Without the focus: the foreground window the overlay is open over.
+    shown_over: isize,
+    /// One of the overlay's windows has been the foreground window.
+    had_focus: bool,
+    /// The process's and the UI thread's priorities, raised while the overlay is open.
+    _priority: PriorityBoost,
+    /// The device's GPU priority before the overlay raised it, put back on close.
+    gpu_priority_before: Option<i32>,
+    /// The dismissal of a shell surface (Start, Search...) the overlay opened under
+    /// ([`State::on_shell_timer`]).
+    shell: ShellCheck,
+    /// After that dismissal brought the overlay in front, while the shell hands the
+    /// foreground back; ended by [`shell::HANDOVER_GRACE`] or the user's first press or key.
+    handover: Option<Handover>,
+}
+
+/// Where the dim of an open overlay is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    /// The windows are about to show, the dim to rise: it shows at opacity 0.
+    Before,
+    /// The compositor fades the dim in, from `since` over [`DIM_TIME`].
+    Entering { since: Instant },
+    /// The dim has risen (or rose at once, with Windows' "Animation effects" off): it shows
+    /// at full opacity.
+    Settled,
+}
+
+/// The overlay fading out after it closed: the session's frozen picture under a dim that
+/// fades, nothing else, until the windows hide. Input during it is not handled.
+struct Exit {
+    session: Session,
+    /// The dim's opacity when the overlay closed, which the fade starts from.
+    from: f32,
+    /// The Text extractor's glow is held until then, without the bars, before the fade
+    /// starts ([`State::finish_held`]).
+    held: Option<Instant>,
+    /// While held: its bar, and when it began to fade out ([`snip_render::QUICK_LEAVE`])
+    /// as the "Text copied" toast comes in. `None` with Windows' "Animation effects" off:
+    /// it goes at once.
+    leaving: Option<(std::sync::Arc<Bar>, Instant)>,
+}
+
+impl Exit {
+    /// The Text extractor's bar as it fades out at `now` while the glow holds the windows,
+    /// and its opacity; `None` once gone, without a hold, or without animations.
+    fn leaving_at(&self, now: Instant) -> Option<(std::sync::Arc<Bar>, f32)> {
+        self.held?;
+        let (bar, since) = self.leaving.as_ref()?;
+        let opacity = snip_render::quick_leave(now.saturating_duration_since(*since), true)?;
+        Some((std::sync::Arc::clone(bar), opacity))
+    }
+}
+
+/// How the overlay closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    /// The user closed it: Esc, Close, Discard, Alt+F4, a confirmed capture.
+    User,
+    /// Something else closed it ([`CloseReason`]).
+    Forced(CloseReason),
+    /// Painting failed, or the windows are made again.
+    Broken,
+}
+
+/// What closed the overlay without a capture, when nothing outside it did (those are
+/// [`CloseReason`]s): logged as `overlay closed without a capture` ([`State::cancel_by`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cancel {
+    /// Esc; `hook`: from the keyboard hook (the overlay without the focus), not from the
+    /// overlay's window.
+    Escape { hook: bool },
+    /// `WM_CLOSE`: Alt+F4, or another program closed the window.
+    WmClose,
+    /// The capture bar's Close button.
+    CloseButton,
+    /// The capture bar's Discard button.
+    DiscardButton,
+    /// The selection's outcome was a cancel.
+    Selection,
+    /// The overlay had the focus and another program took it.
+    FocusLeft,
+    /// A QR code's link opened in the browser.
+    LinkOpened,
+    /// Something broke: what.
+    Broken(&'static str),
+}
+
+impl Cancel {
+    /// For the log.
+    fn describe(self) -> &'static str {
+        match self {
+            Cancel::Escape { hook: true } => "Esc from the keyboard hook",
+            Cancel::Escape { hook: false } => "Esc in the overlay's window",
+            Cancel::WmClose => "WM_CLOSE",
+            Cancel::CloseButton => "the Close button",
+            Cancel::DiscardButton => "the Discard button",
+            Cancel::Selection => "the selection cancelled",
+            Cancel::FocusLeft => "the focus went to another program",
+            Cancel::LinkOpened => "a QR code's link opened",
+            Cancel::Broken(what) => what,
+        }
+    }
+}
+
+struct State {
+    /// Narrator: the overlay windows' UI Automation provider, idle until a client asks.
+    uia: crate::uia::Uia,
+    /// Core's renderer, shared with the editors: one device for all of snip's windows.
+    renderer: Rc<Renderer>,
+    /// The renderer's [`Renderer::generation`] the windows were made at: another one
+    /// means their layers are on a lost device ([`Overlay::device`] makes them again).
+    built_on: u64,
+    /// The widths of hints' texts, measured once per text and scale ([`State::hint_width`]).
+    hint_widths: Vec<(String, u32, f32)>,
+    layout: Layout,
+    windows: Vec<Window>,
+    session: Option<Session>,
+    /// The fade after the session closed, while it runs.
+    exit: Option<Exit>,
+    result: Option<(OverlayResult, Frozen)>,
+    last_choices: Option<(Mode, bool)>,
+    desktop_check: fn() -> bool,
+    /// The foreground window, 0 for none ([`foreground_window`]; tests replace it).
+    foreground: fn() -> isize,
+    /// Whether a window belongs to snip's process ([`window_of_this_process`]; tests
+    /// replace it): the focus going to one does not cancel the overlay.
+    owns_window: fn(isize) -> bool,
+    /// Whether a full-screen program is in front ([`full_screen_now`]; tests replace it).
+    full_screen_check: fn() -> bool,
+    /// How [`State::warm_up`] shows and hides a window ([`place_window`]; tests replace it,
+    /// so that nothing shows).
+    place: fn(HWND, Rect, SET_WINDOW_POS_FLAGS) -> bool,
+    /// Whether a window is shown ([`window_shown`]; tests replace it, their windows never
+    /// show): a frame it presents while hidden is never seen.
+    shown_check: fn(HWND) -> bool,
+    /// Whether the windows have shown a capture since they were made: their layers may
+    /// still hold its last frames ([`WarmShow::Clear`] then shows them cloaked).
+    has_shown: bool,
+    /// The time spent in presents since [`State::show`] last reset it, for
+    /// [`ShowSteps::present_ms`].
+    presenting: Duration,
+    /// Of `presenting`, the waits for the graphics card before the marks came, for
+    /// [`ShowSteps::unveil_wait_ms`].
+    unveil_wait: Duration,
+    /// Waits for the graphics card to finish the frame that brings the marks, for at most
+    /// [`paint::UNVEIL_WAIT`]: true when it has ([`frame_drawn`]; tests replace it).
+    frame_drawn: fn(&mut Target) -> bool,
+    /// Where the last show's time went ([`ShowSteps`]).
+    show_steps: Option<ShowSteps>,
+    /// The pointer shape the overlay last set, so a redraw that leaves it as it is skips
+    /// asking Windows what is under the pointer.
+    cursor_set: Cell<Option<Shape>>,
+    /// When the compositor's fades under way are over: [`FADE_TIMER`] ends them then.
+    fade_end: Option<Instant>,
+    /// How many layers have been painted: for tests, which count the frames a fade costs.
+    paints: u64,
+    /// Tests: the windows are never shown.
+    test_mode: bool,
+    /// Tests: Windows' "Animation effects" count as this.
+    animations_override: Option<bool>,
+    /// Where the pointer is now (GetCursorPos; tests replace it): a drag's frame follows
+    /// it, which may be newer than the last move message.
+    pointer_now: fn() -> Option<Point>,
+    /// Moves the real pointer (SetCursorPos, an arrow key's nudge; tests replace it).
+    move_cursor: fn(Point),
+    /// The pointer's positions up to one, newest first ([`snip_win::move_history`]; tests
+    /// replace it): ink takes every one, not only the move messages'.
+    move_history: fn(MovePoint) -> Vec<MovePoint>,
+    /// The time of the message being handled ([`snip_win::message_time`]; tests replace it).
+    message_time: fn() -> u32,
+    /// A window was left out of captures (`WDA_EXCLUDEFROMCAPTURE`) because a pointer-free
+    /// picture of the screen under it was still being captured ([`State::await_clean`]).
+    /// Never set back to `WDA_NONE`: such windows are retired once hidden
+    /// and made again when Core is idle ([`Overlay::retired`]).
+    capture_excluded: bool,
+    /// The demo switch (`snip_win::demo_show_chrome`): the windows are never left out of
+    /// captures, as where Windows refuses it, so a demo recording shows the overlay.
+    /// Tests set it as they need.
+    show_chrome: bool,
+    /// [`State::hide`] retired the windows: Core has yet to hear it
+    /// ([`Overlay::take_retired`]).
+    retire_noted: bool,
+    /// Late latching of drags.
+    latch: LateLatch,
+    /// While a pointer move is handled: when its handling began ([`State::on_move`]).
+    move_at: Option<Instant>,
+    /// While a pointer move is handled: the compositor's clock caught it, not a message.
+    move_by_clock: bool,
+    /// Window mode with no button held: the pointer is read at each compositor frame while
+    /// it moves ([`crate::pointer_watch`]); `None` while it rests.
+    hover_watch: Option<PointerWatch>,
+    /// During [`Overlay::on_frame_timed`]: how the loop's turn came, for the breakdown of
+    /// a drag's late frames.
+    turn: Option<FrameTurn>,
+    /// Quick markup's colours and widths as last used: the next overlay of this session
+    /// starts with them.
+    markup_style: Style,
+    /// The tool last chosen, shared with the editors: each capture starts with the tool it
+    /// gives. Core sets its own; until then, the overlay's.
+    tools: ToolMemory,
+    /// The colour picker's format as last chosen: the next picker of this session starts
+    /// with it. TODO: observe whether Snipping Tool remembers it.
+    picker_format: ColorFormat,
+    /// The picker's "Copy on click" (the `picker_copy_on_click` setting, or the toggle).
+    picker_copy_on_click: bool,
+    /// The format "Copy on click" copies in (`picker_copy_format`).
+    picker_copy_format: PickerCopyFormat,
+    /// When the magnifier while selecting shows (`[screenshots] selection_magnifier`).
+    selection_magnifier: MagnifierMode,
+    /// The lens's zoom as last chosen with Ctrl+wheel: kept while Facet runs, not written.
+    lens_zoom: LensZoom,
+    /// How many times the hint about Ctrl has shown (`[screenshots]
+    /// magnifier_hint_shown`).
+    magnifier_hint_shown: u8,
+    /// That count changed since Core last asked: its new value, for Core to write.
+    magnifier_hint_changed: Option<u8>,
+    /// Whether Ctrl is held now (`GetAsyncKeyState`: right with or without the focus;
+    /// tests replace it).
+    ctrl_now: fn() -> bool,
+    /// Ctrl's lens slows the pointer (`[screenshots] magnifier_slow_pointer`).
+    magnifier_slow_pointer: bool,
+    /// The slow pointer: on or off, its position, the pointer's measured gain.
+    slow: slow_pointer::SlowPointer,
+    /// The clip the slow pointer set, released on every way out and on drop.
+    clip: slow_pointer::Clip,
+    /// Raw mouse input, read while a capture shows with the slow pointer allowed.
+    raw_input: slow_pointer::RawInput,
+    /// The capture bar has the Snip and Record switch (`[recording] enabled`).
+    video_available: bool,
+    /// The next session opens on the Record side.
+    video_next: bool,
+    /// A Start on the Record side fades the overlay out: the recording counts down
+    /// (`[recording] countdown`), so its first frame comes long after the fade. Without a
+    /// countdown the overlay hides at once, so no frame of the recording holds its dim
+    /// ([`fade::fades_out`]).
+    record_fades: bool,
+    /// The key being handled came from the keyboard hook ([`Overlay::on_hook_key`]).
+    key_from_hook: bool,
+    /// What last closed the overlay without a capture, also when something outside did
+    /// ([`State::cancel_by`], [`State::cancel`]); for the tests.
+    cancelled_by: Option<&'static str>,
+    /// The last session was on the Record side ([`record::REMEMBER_RECORD_SIDE`]).
+    video_last: bool,
+    /// The format of the value last copied by hand from the picker's bar, HEX until then:
+    /// `last` copies in it. Kept while snip runs.
+    picker_last_copied: ColorFormat,
+    /// The toggle changed on the picker's bar since Core last asked: its new state, for
+    /// Core to write to the settings.
+    copy_on_click_changed: Option<bool>,
+    /// A Text extractor switch changed on its bar since Core last asked: both as they are
+    /// now, for Core to write to the settings.
+    extractor_changed: Option<ExtractorOptions>,
+    /// The Start bar's sound switches: the system sound, the microphone
+    /// (`[recording] system_sound`, `microphone`).
+    record_sound: (bool, bool),
+    /// A sound switch changed on the Start bar since Core last asked: both as they are now,
+    /// for Core to write to the settings.
+    record_sound_changed: Option<(bool, bool)>,
+    /// Puts text on the clipboard ("Copy on click"); `false` when it could not. Tests
+    /// replace it: they never touch the clipboard.
+    copy_text: fn(&str) -> bool,
+    /// Hands a QR code's address to Windows (Open link, Send email, Call phone number);
+    /// `false` when it could not. Tests replace it: nothing ever opens.
+    open_address: fn(&str) -> bool,
+    /// Shift was held with the last mouse message (`MK_SHIFT`).
+    mouse_shift: bool,
+    /// Text recognition: off until Core turns it on from `[text] enabled`. One
+    /// for the overlay's life, so a late result of an earlier capture never passes for a
+    /// later one's.
+    text: TextActions,
+    /// Where recognition results go: Core's mailbox, from [`Overlay::set_text`].
+    text_sink: Option<TextSink>,
+    /// Tests: the pixels the last frame of a marks layer painted and presented.
+    marks_px: u64,
+}
+
+/// How a turn of the app's loop that paints a frame came: when its wait returned, and the
+/// messages it handled before the frame (none when the frame goes first,
+/// [`Overlay::paints_first`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameTurn {
+    pub woke: Instant,
+    /// `woke` in `QueryPerformanceCounter` ticks, while the frame trace is on
+    /// ([`crate::frame_trace`]).
+    pub woke_qpc: Option<i64>,
+    pub messages: u32,
+    pub handling: Duration,
+}
+
+/// Writes the frame trace's lines of the press that just ended ([`frame_trace`]).
+fn flush_trace(trace: &mut Option<FrameTrace>) {
+    if let Some(t) = trace {
+        t.flush();
+    }
+}
+
+fn failed(context: &'static str) -> WinError {
+    WinError::new(context, E_INVALIDARG.0)
+}
+
+fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
+    move |e| WinError::new(context, e.code().0)
+}
+
+impl Overlay {
+    /// Makes a renderer of its own (on the graphics card that drives the primary monitor)
+    /// and one hidden window per monitor of `layout`. Call `snip_win::set_dpi_awareness`
+    /// first.
+    pub fn prepare(layout: &Layout) -> Result<Overlay, WinError> {
+        Overlay::prepare_on(layout, Rc::new(Renderer::new(Backend::Hardware)?))
+    }
+
+    /// [`Overlay::prepare`] on `renderer`, which other windows share (Core's).
+    pub fn prepare_on(layout: &Layout, renderer: Rc<Renderer>) -> Result<Overlay, WinError> {
+        register_class();
+        let state = Rc::new(RefCell::new(State {
+            uia: Default::default(),
+            built_on: renderer.generation(),
+            renderer,
+            hint_widths: Vec::new(),
+            layout: layout.clone(),
+            windows: Vec::new(),
+            session: None,
+            exit: None,
+            cursor_set: Cell::new(None),
+            fade_end: None,
+            paints: 0,
+            test_mode: false,
+            animations_override: None,
+            result: None,
+            last_choices: None,
+            desktop_check: snip_win::desktop_is_interactive,
+            foreground: foreground_window,
+            owns_window: window_of_this_process,
+            full_screen_check: full_screen_now,
+            place: place_window,
+            shown_check: window_shown,
+            has_shown: false,
+            presenting: Duration::ZERO,
+            unveil_wait: Duration::ZERO,
+            frame_drawn,
+            show_steps: None,
+            pointer_now: cursor_pos,
+            move_cursor: nudge::move_cursor,
+            move_history: snip_win::move_history,
+            message_time: snip_win::message_time,
+            capture_excluded: false,
+            show_chrome: snip_win::demo_show_chrome(),
+            retire_noted: false,
+            latch: LateLatch::new(),
+            move_at: None,
+            move_by_clock: false,
+            hover_watch: None,
+            turn: None,
+            markup_style: default_style(),
+            tools: ToolMemory::default(),
+            picker_format: ColorFormat::Hex,
+            picker_copy_on_click: false,
+            selection_magnifier: MagnifierMode::Ctrl,
+            lens_zoom: LensZoom::X6,
+            magnifier_hint_shown: 0,
+            magnifier_hint_changed: None,
+            ctrl_now: ctrl_held,
+            magnifier_slow_pointer: true,
+            slow: slow_pointer::SlowPointer::default(),
+            clip: slow_pointer::Clip::default(),
+            raw_input: slow_pointer::RawInput::default(),
+            video_available: false,
+            video_next: false,
+            record_fades: true,
+            key_from_hook: false,
+            cancelled_by: None,
+            video_last: false,
+            picker_copy_format: PickerCopyFormat::Last,
+            picker_last_copied: ColorFormat::Hex,
+            copy_on_click_changed: None,
+            extractor_changed: None,
+            record_sound: (true, false),
+            record_sound_changed: None,
+            copy_text: |t| copy_text_now("overlay", t),
+            open_address: |a| open_address_now("overlay", a),
+            mouse_shift: false,
+            text: TextActions::new(false),
+            text_sink: None,
+            marks_px: 0,
+        }));
+        let overlay = Overlay { state };
+        overlay
+            .state
+            .borrow_mut()
+            .make_windows(overlay.state_ptr())?;
+        Ok(overlay)
+    }
+
+    fn state_ptr(&self) -> isize {
+        Rc::as_ptr(&self.state) as isize
+    }
+
+    /// Shows the overlay over `frozen`, in `mode`, with Quick markup on or off.
+    ///
+    /// Does nothing when the overlay is already open or when the input
+    /// desktop is not the user's (the lock screen). Rebuilds the windows first
+    /// when `frozen` has another layout. `windows` are the windows Window mode can pick,
+    /// front to back. It takes the keyboard focus ([`Activation::Focused`]).
+    pub fn show(
+        &mut self,
+        frozen: Frozen,
+        windows: Vec<WindowInfo>,
+        mode: Mode,
+        quick_markup: bool,
+    ) -> Result<(), WinError> {
+        self.show_with(frozen, windows, mode, quick_markup, Activation::Focused)
+    }
+
+    /// Like [`Overlay::show`], taking the focus or not as `activation` says.
+    pub fn show_with(
+        &mut self,
+        frozen: Frozen,
+        windows: Vec<WindowInfo>,
+        mode: Mode,
+        quick_markup: bool,
+        activation: Activation,
+    ) -> Result<(), WinError> {
+        let ptr = self.state_ptr();
+        let mut state = self.state.borrow_mut();
+        if !(state.desktop_check)() || state.session.is_some() {
+            return Ok(());
+        }
+        state.end_exit(false);
+        // Another layout, or windows on a device lost since (an editor made the new one).
+        if state.needs_windows(frozen.layout()) {
+            state.rebuild(frozen.layout().clone(), ptr)?;
+        }
+        let shown = state.show(frozen, windows, mode, quick_markup, activation, None);
+        if shown.is_err() {
+            state.close();
+        }
+        shown
+    }
+
+    /// Shows the overlay over `frozen` as the Text extractor: a rectangle
+    /// only, no Quick markup, its own capture bar with `options`' switches. The text of the
+    /// rectangle dragged is recognised when the drag ends; [`Overlay::take_result`] then
+    /// gives [`OverlayResult::TextCopied`] with "Automatically copy text" on. Otherwise as
+    /// [`Overlay::show_with`]. Text recognition must be on ([`Overlay::set_text`]).
+    pub fn show_extractor(
+        &mut self,
+        frozen: Frozen,
+        options: ExtractorOptions,
+        activation: Activation,
+    ) -> Result<(), WinError> {
+        let ptr = self.state_ptr();
+        let mut state = self.state.borrow_mut();
+        if !(state.desktop_check)() || state.session.is_some() {
+            return Ok(());
+        }
+        state.end_exit(false);
+        if state.needs_windows(frozen.layout()) {
+            state.rebuild(frozen.layout().clone(), ptr)?;
+        }
+        let shown = state.show(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            activation,
+            Some(options),
+        );
+        if shown.is_err() {
+            state.close();
+        }
+        shown
+    }
+
+    /// The Text extractor's switches when one changed on its bar since the last call, for
+    /// Core to write to the settings (`[text] extractor_auto_copy`,
+    /// `extractor_remove_line_breaks`).
+    pub fn take_extractor_change(&mut self) -> Option<ExtractorOptions> {
+        self.state.borrow_mut().extractor_changed.take()
+    }
+
+    /// The Start bar's sound switches when one changed since the last call, for Core to
+    /// write to the settings (`[recording] system_sound`, `microphone`) before it makes the
+    /// recording's job.
+    pub fn take_record_sound_change(&mut self) -> Option<(bool, bool)> {
+        self.state.borrow_mut().record_sound_changed.take()
+    }
+
+    /// Whether the overlay is open on its Record side. False while its state is in use.
+    pub fn on_record_side(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.session.as_ref().is_some_and(|s| s.video))
+    }
+
+    /// Whether the overlay is open. Not while it fades out after closing: a new capture can
+    /// start then (call [`Overlay::end_exit`] before its freeze).
+    pub fn is_open(&self) -> bool {
+        self.state.borrow().session.is_some()
+    }
+
+    /// Whether the overlay fades out after closing (see [`Overlay::end_exit`]).
+    pub fn is_fading(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|s| s.exit.is_some())
+    }
+
+    /// Whether the fade after the overlay closed still has a frame of its own to present:
+    /// the one without the bars and marks, on a window whose display could not take it
+    /// when the overlay closed. After it, the compositor runs the fade with no more frames,
+    /// and the UI thread is free for other windows.
+    ///
+    /// While the Text extractor's glow is held after it closed ([`State::finish_held`]), the
+    /// frames that turn it are the overlay's own: only the first one, its bar starting to
+    /// fade out, is needed, so the toast comes in over the bar as it goes (a cross-fade) as
+    /// soon as the text is on the clipboard.
+    pub fn exit_needs_frames(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|s| match &s.exit {
+            None => false,
+            Some(e) if e.held.is_some() => s.windows.iter().any(|w| {
+                w.image.is_some()
+                    && !w
+                        .marks
+                        .presented
+                        .as_ref()
+                        .is_some_and(Footprint::shows_exit)
+            }),
+            Some(_) => s.animating(),
+        })
+    }
+
+    /// Ends the fade after the overlay closed, if one runs: the windows hide now, and this
+    /// waits until the screen no longer shows them. Call it before a freeze, which would
+    /// get them in the picture, and before a modal dialog, during which the fade's frames
+    /// would stop.
+    pub fn end_exit(&mut self) {
+        let ended = self
+            .state
+            .try_borrow_mut()
+            .is_ok_and(|mut state| state.end_exit(false));
+        if ended {
+            // SAFETY: plain call. On failure the next composition comes on its own anyway.
+            let _ = unsafe { DwmFlush() };
+        }
+    }
+
+    /// How the open overlay was shown; `None` when it is closed.
+    pub fn activation(&self) -> Option<Activation> {
+        self.state.borrow().session.as_ref().map(|s| s.activation)
+    }
+
+    /// Whether the open overlay's arrows move a rectangle: its keyboard selection runs, or
+    /// a rectangle stands selected with no button held. The keyboard hook then routes
+    /// Ctrl+arrows to it too (their 10 px step), for an overlay without the focus.
+    pub fn keyboard_selecting(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|state| {
+            state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.selection.arrow_rect().is_some() && s.press.is_none())
+        })
+    }
+
+    /// A key press from the keyboard hook, for an overlay shown [`Activation::Unfocused`],
+    /// which gets no key messages. Ignored when the overlay is closed or has the focus.
+    /// Afterwards [`Overlay::take_result`] tells whether it closed.
+    pub fn on_hook_key(&mut self, key: OverlayKey) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return;
+        };
+        if state.session.as_ref().map(|s| s.activation) != Some(Activation::Unfocused) {
+            return;
+        }
+        let mods = Mods {
+            ctrl: key.ctrl,
+            shift: key.shift,
+            alt: key.alt,
+        };
+        // Ctrl itself never comes from the hook (it passes to the program in front): as
+        // the key's modifiers say it is.
+        state.on_ctrl(key.ctrl);
+        state.key_from_hook = true;
+        state.on_key(key.vk, mods);
+        state.key_from_hook = false;
+        // The hook sees no key's end: each key says the size it left.
+        state.sync_uia(true);
+    }
+
+    /// Closes the overlay as cancelled, as Esc does, when it is open: the session locked,
+    /// the PC sleeps, the display changed... (see [`CloseReason`]). Logs `reason` once.
+    /// Afterwards [`Overlay::take_result`] gives [`OverlayResult::Cancelled`].
+    pub fn cancel(&mut self, reason: CloseReason) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.cancel(reason);
+        }
+    }
+
+    /// How the overlay ended, with the frozen screen to read the region from, once; `None`
+    /// while it is open or after the result was taken.
+    pub fn take_result(&mut self) -> Option<(OverlayResult, Frozen)> {
+        self.state.borrow_mut().result.take()
+    }
+
+    /// The colour picker's "Copy on click" and its format, from the settings: the next
+    /// picker starts with them.
+    pub fn set_picker_options(&mut self, copy_on_click: bool, format: PickerCopyFormat) {
+        let mut s = self.state.borrow_mut();
+        s.picker_copy_on_click = copy_on_click;
+        s.picker_copy_format = format;
+    }
+
+    /// The capture bar's Snip and Record switch for the next capture: shown with
+    /// `available` (`[recording] enabled`), and the overlay opening on its Record side with
+    /// `record` (Win+Shift+R, Record, `facet.exe record`).
+    pub fn set_video(&mut self, available: bool, record: bool) {
+        let mut s = self.state.borrow_mut();
+        s.video_available = available;
+        s.video_next = available && record;
+    }
+
+    /// The Start bar's sound switches for the next capture, from the settings
+    /// (`[recording] system_sound`, `microphone`).
+    pub fn set_record_sound(&mut self, system_sound: bool, microphone: bool) {
+        self.state.borrow_mut().record_sound = (system_sound, microphone);
+    }
+
+    /// Whether the next recording counts down (`[recording] countdown`): the overlay then
+    /// fades out after Start, else it hides at once ([`State::start_recording`]).
+    pub fn set_record_countdown(&mut self, countdown: bool) {
+        self.state.borrow_mut().record_fades = countdown;
+    }
+
+    /// The magnifier while selecting, from the settings (`[screenshots]
+    /// selection_magnifier`), for the next capture: off, while Ctrl is held, or when the
+    /// pointer slows down.
+    pub fn set_selection_magnifier(&mut self, mode: MagnifierMode) {
+        self.state.borrow_mut().selection_magnifier = mode;
+    }
+
+    /// Whether Ctrl's lens slows the pointer to a quarter, from the settings
+    /// (`[screenshots] magnifier_slow_pointer`), for the next capture.
+    pub fn set_magnifier_slow_pointer(&mut self, on: bool) {
+        self.state.borrow_mut().magnifier_slow_pointer = on;
+    }
+
+    /// How many times the hint about Ctrl has shown, from the settings (`[screenshots]
+    /// magnifier_hint_shown`).
+    pub fn set_magnifier_hint_shown(&mut self, times: u8) {
+        self.state.borrow_mut().magnifier_hint_shown = times;
+    }
+
+    /// The hint's count, when it changed since the last call (it showed, or Ctrl showed the
+    /// lens): for Core to write to the settings.
+    pub fn take_magnifier_hint_change(&mut self) -> Option<u8> {
+        self.state.borrow_mut().magnifier_hint_changed.take()
+    }
+
+    /// Text recognition, from the settings (`[text] enabled`): with `enabled` the next
+    /// capture's toolbar has "Scan text"; without it the text tools are hidden and no scan
+    /// starts. Recognition results go to `sink`, for Core to hand to
+    /// [`Overlay::text_done`].
+    pub fn set_text(&mut self, enabled: bool, sink: TextSink) {
+        let mut s = self.state.borrow_mut();
+        s.text.set_enabled(enabled);
+        s.text_sink = Some(sink);
+    }
+
+    /// A recognition's result, delivered through the sink of [`Overlay::set_text`]: kept
+    /// only when it belongs to the scan still running.
+    pub fn text_done(&mut self, done: snip_ocr::Done) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.text_done(done);
+        }
+    }
+
+    /// Takes the pixels of a scan being read back once the graphics card has copied them,
+    /// without waiting, and hands them to the recogniser.
+    pub(crate) fn poll_text(&mut self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.poll_scan();
+        }
+    }
+
+    /// Whether a scan's pixels are on their way back ([`Overlay::poll_text`] takes them).
+    pub(crate) fn text_reading(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.session.as_ref().is_some_and(|s| s.scan.reading.is_some()))
+    }
+
+    /// The tool memory Core shares with the editors: the next capture starts with the tool
+    /// it gives, and tools chosen on the toolbar are remembered in it.
+    pub fn set_tool_memory(&mut self, memory: &ToolMemory) {
+        self.state.borrow_mut().tools = memory.clone();
+    }
+
+    /// The "Copy on click" toggle's new state when it changed on the picker's bar since the
+    /// last call, for Core to write to the settings.
+    pub fn take_copy_on_click_change(&mut self) -> Option<bool> {
+        self.state.borrow_mut().copy_on_click_changed.take()
+    }
+
+    /// The mode and the Quick markup state when the overlay last closed, for Core to
+    /// remember.
+    pub fn last_choices(&self) -> Option<(Mode, bool)> {
+        self.state.borrow().last_choices
+    }
+
+    /// Makes the windows again for `layout`. Closes the overlay first, as
+    /// cancelled, if it is open.
+    pub fn rebuild(&mut self, layout: &Layout) -> Result<(), WinError> {
+        let ptr = self.state_ptr();
+        self.state.borrow_mut().rebuild(layout.clone(), ptr)
+    }
+
+    /// The monitors the windows are made for.
+    pub fn layout(&self) -> Layout {
+        self.state.borrow().layout.clone()
+    }
+
+    /// Does once, ahead of the first capture, what that capture's show would otherwise do
+    /// cold (the first overlay after Core starts showed in 18 to
+    /// 62 ms, later ones in 7 to 12, measured 2026-11-26): the queries a show makes, and, as `how` says, each
+    /// window shown once and hidden again so that the desktop compositor has seen it. Shown,
+    /// a window is cloaked (or has nothing to draw, [`WarmShow::Clear`]), left out of
+    /// captures, and not activated; it is a tool window, in neither the taskbar nor Alt+Tab.
+    /// Nothing happens to the windows while the overlay is open or fading out.
+    pub fn warm_up(&mut self, how: WarmShow) -> WarmedUp {
+        self.state.borrow_mut().warm_up(how)
+    }
+
+    /// Whether the windows are retired: closed and hidden, but left out of captures for a
+    /// pointer-free picture that was still pending. They are never set back to `WDA_NONE`
+    /// (after that, other programs' pop-ups stopped opening): Core makes them
+    /// again with [`Overlay::rebuild`] when idle. Until then a capture still opens on them,
+    /// out of other programs' screen recordings.
+    pub fn retired(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.capture_excluded && s.session.is_none() && s.exit.is_none())
+    }
+
+    /// True once after the windows were retired ([`Overlay::retired`]), for Core to
+    /// schedule their replacement.
+    pub fn take_retired(&mut self) -> bool {
+        std::mem::take(&mut self.state.borrow_mut().retire_noted)
+    }
+
+    /// Where the last show spent its time.
+    #[cfg(test)]
+    pub(crate) fn show_steps(&self) -> Option<ShowSteps> {
+        self.state.borrow().show_steps
+    }
+
+    /// The Direct3D device to freeze the screen with. After a graphics reset, the shared
+    /// renderer's device (unless an editor made it already) and the windows are made again
+    /// first, so the device changes: ask before every freeze.
+    pub fn device(&mut self) -> Result<ID3D11Device, WinError> {
+        let ptr = self.state_ptr();
+        let mut state = self.state.borrow_mut();
+        state.renderer.recover_if_lost()?;
+        if state.built_on != state.renderer.generation() {
+            let layout = state.layout.clone();
+            state.rebuild(layout, ptr)?;
+        }
+        Ok(state.renderer.device())
+    }
+
+    /// The renderer, to make other windows' targets with, such as the corner preview's.
+    /// Call [`Overlay::device`] first after a possible graphics reset.
+    pub fn renderer(&self) -> Ref<'_, Renderer> {
+        Ref::map(self.state.borrow(), |s| s.renderer.as_ref())
+    }
+
+    /// Replaces the check of the input desktop (`snip_win::desktop_is_interactive`): for
+    /// tests of the lock-screen case.
+    pub fn set_desktop_check(&mut self, check: fn() -> bool) {
+        self.state.borrow_mut().desktop_check = check;
+    }
+
+    /// The window handles, one per monitor in layout order.
+    pub fn window_handles(&self) -> Vec<isize> {
+        let state = self.state.borrow();
+        state.windows.iter().map(|w| w.hwnd.0 as isize).collect()
+    }
+
+    /// The size of window `index`'s swap chain.
+    pub fn window_size(&self, index: usize) -> Option<Size> {
+        self.state
+            .borrow()
+            .windows
+            .get(index)
+            .map(|w| w.pacer().size())
+    }
+
+    /// While an animation runs, the handles to wait on for the next frame, one per window
+    /// that still needs frames; `None` when nothing moves. Wait on them together with the
+    /// message queue, then call [`Overlay::on_frame`]. Valid until the next message is
+    /// handled.
+    ///
+    /// The dim's fades take no frames: the compositor runs them, and a window timer ends
+    /// them (the windows hide after the exit's).
+    ///
+    /// Each window waits for its swap chain's signal, during a drag too: input never takes
+    /// it then ([`present_decision`]), and input presents at once on a window whose signal was
+    /// taken with no frame since. Such a window, when an animation still needs a frame,
+    /// waits for the compositor's next frame (the signal would not come).
+    ///
+    /// During a drag, a window whose late-latched frame waits for its time is woken by the
+    /// latch timer instead ([`late_latch`]).
+    ///
+    /// While a drag whose frames read the pointer is held ([`State::catches_up`]), every
+    /// window waits for its next frame (its signal, or the compositor's clock once that is
+    /// taken) even when no move message came: the frame reads the pointer then and shows it
+    /// if it moved, so under load the frames no longer wait for late messages. An unmoved pointer presents nothing.
+    pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+        let state = self.state.borrow();
+        let frame_driven = state.frame_driven();
+        let watching = state.watching();
+        let polling = state.catches_up();
+        if !state.animating() && !watching && !polling {
+            return None;
+        }
+        let mut waits: Vec<HANDLE> = Vec::new();
+        let mut latched = false;
+        for w in &state.windows {
+            let held = frame_driven && w.latch.is_some();
+            latched |= held;
+            let needs = !held && (w.stale || polling);
+            if !needs {
+                continue;
+            }
+            // A signal taken with no frame since will not come again until one is presented:
+            // such a window (an animation whose last turn had nothing new for it) waits for
+            // the compositor's next frame instead of the loop's time limit.
+            let found = if w.signal_taken {
+                snip_render::window::transient::request_frame()
+            } else {
+                w.pacer().frame_waitable().into_iter().collect()
+            };
+            for h in found {
+                // A wait may not list a handle twice.
+                if !waits.contains(&h) {
+                    waits.push(h);
+                }
+            }
+        }
+        if latched && let Some(timer) = &state.latch.timer {
+            waits.push(timer.handle());
+        }
+        // The pointer moves in Window mode: it is read again at the compositor's next frame.
+        if watching {
+            for h in snip_render::window::transient::request_frame() {
+                if !waits.contains(&h) {
+                    waits.push(h);
+                }
+            }
+        }
+        Some(waits)
+    }
+
+    /// Paints the next animation frame of each window that can show one: the window whose
+    /// handle from [`Overlay::frame_waits`] signalled (the wait took that signal), and any
+    /// other already ready. With `None` (the wait timed out), still only those that can take
+    /// a frame without blocking. The fade out ends by a window timer once its time is over,
+    /// even if a display never took its frame.
+    pub fn on_frame(&mut self, signalled: Option<HANDLE>) {
+        self.state.borrow_mut().on_frame(signalled);
+    }
+
+    /// [`Overlay::on_frame`], told how the loop's turn came (`turn`): for the breakdown of
+    /// a drag's late frames in its log.
+    pub(crate) fn on_frame_timed(&mut self, signalled: Option<HANDLE>, turn: FrameTurn) {
+        let mut state = self.state.borrow_mut();
+        state.turn = Some(turn);
+        state.on_frame(signalled);
+        state.turn = None;
+    }
+
+    /// Whether the overlay's frames follow a drag that catches the pointer up at its frame
+    /// ([`State::catches_up`]): a turn of the loop woken by a frame signal then paints them
+    /// before it handles the messages ([`paints_first`]).
+    pub(crate) fn catches_up(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|s| s.catches_up())
+    }
+}
+
+/// Whether a turn of the loop paints its frame before the messages waiting: when a handle
+/// signalled (`signalled`; not on a timeout or for messages alone) while the overlay's
+/// frames follow a drag (`dragging`). A drag's frame reads the pointer where it is then, so
+/// the moves waiting add nothing to it; handled first, they only made it late (a long slow
+/// drag's present gaps reached 6.4 to 6.8 ms at 240 Hz, measured 2026-11-23). The messages are
+/// handled right after the frame: input waits behind one frame at most.
+pub(crate) fn paints_first(signalled: bool, dragging: bool) -> bool {
+    signalled && dragging
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.close();
+        state.destroy_windows();
+    }
+}
+
+/// The style of the overlay's windows: [`snip_win::COVER_STYLE`], a hidden caption, so a
+/// focused overlay is never taken for a full-screen game and a variable-refresh display keeps
+/// its rate; [`window_proc`] answers `WM_NCCALCSIZE` with
+/// [`snip_win::hidden_caption`]. The test pattern's full-screen video window shares it.
+const OVERLAY_STYLE: WINDOW_STYLE = snip_win::COVER_STYLE;
+
+fn register_class() {
+    // SAFETY: plain calls; the class's window procedure is a valid `extern "system"` function
+    // and the strings are static. A second registration fails harmlessly.
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return;
+        };
+        // The arrow, as Snipping Tool's overlay shows. Without a class cursor, every
+        // WM_SETCURSOR left to DefWindowProc (no session, or the state busy) kept the previous
+        // program's shape, which may be none at all.
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance.into(),
+            hCursor: cursor,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: GWLP_USERDATA is 0 or the pointer `Overlay` stored: its `RefCell<State>`, which
+    // outlives the window (the pointer is cleared and the window destroyed before the state
+    // is freed). All of this runs on the thread that owns the window and the state.
+    unsafe {
+        // The client area is the whole window (the caption and the frame of
+        // [`OVERLAY_STYLE`] taken away). Answered before anything else: the first one comes
+        // while the window is being made.
+        if let Some(r) = snip_win::hidden_caption(msg) {
+            return r;
+        }
+        // Shown without the focus (WS_EX_NOACTIVATE, set by `show`): a click must not
+        // activate the window, also while the state is busy.
+        if msg == WM_MOUSEACTIVATE
+            && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize != 0
+        {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
+        if let Some(cell) = ptr.as_ref()
+            && let Ok(mut state) = cell.try_borrow_mut()
+            && let Some(result) = state.handle(hwnd, msg, wp, lp)
+        {
+            return result;
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+fn cursor_pos() -> Option<Point> {
+    let mut p = POINT::default();
+    // SAFETY: `p` is a live local.
+    unsafe { GetCursorPos(&mut p) }.ok()?;
+    Some(Point { x: p.x, y: p.y })
+}
+
+/// Gives `hwnd` the `WS_EX_NOACTIVATE` style, or takes it away: a window with it is not
+/// activated by a click (with `WM_MOUSEACTIVATE` answered `MA_NOACTIVATE`).
+fn set_no_activate(hwnd: HWND, on: bool) {
+    // SAFETY: our own window, on its thread; plain values.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_NOACTIVATE.0 as isize;
+        let wanted = if on { style | flag } else { style & !flag };
+        if wanted != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+        }
+    }
+}
+
+/// How [`State::warm_up`] shows a window: topmost over `at`, as a capture shows it, but
+/// without activating it.
+const WARM_SHOW_FLAGS: SET_WINDOW_POS_FLAGS =
+    SET_WINDOW_POS_FLAGS(SWP_SHOWWINDOW.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0);
+/// How [`State::warm_up`] hides it again: nothing else changes.
+const WARM_HIDE_FLAGS: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(
+    SWP_HIDEWINDOW.0
+        | SWP_NOACTIVATE.0
+        | SWP_NOMOVE.0
+        | SWP_NOSIZE.0
+        | SWP_NOZORDER.0
+        | SWP_NOOWNERZORDER.0,
+);
+
+/// `SetWindowPos` on `hwnd`, topmost over `at` with `flags`. True when it worked.
+fn place_window(hwnd: HWND, at: Rect, flags: SET_WINDOW_POS_FLAGS) -> bool {
+    // SAFETY: our own window, on its thread; plain values.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            at.left,
+            at.top,
+            at.right - at.left,
+            at.bottom - at.top,
+            flags,
+        )
+    }
+    .is_ok()
+}
+
+/// Whether `hwnd` is shown (`IsWindowVisible`).
+fn window_shown(hwnd: HWND) -> bool {
+    // SAFETY: a plain query on our own window.
+    unsafe { IsWindowVisible(hwnd) }.as_bool()
+}
+
+/// Cloaks `hwnd` (`DWMWA_CLOAK`: shown, it is still not drawn), or uncloaks it. True when
+/// it worked.
+fn set_cloak(hwnd: HWND, on: bool) -> bool {
+    let value = BOOL::from(on);
+    // SAFETY: our own window; the attribute takes a BOOL, passed with its size.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const value).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+fn region_bounds(region: &Region) -> Rect {
+    match region {
+        Region::Rect(r) => *r,
+        Region::Path(path) => path.bounds(),
+    }
+}
+
+impl State {
+    fn make_windows(&mut self, ptr: isize) -> Result<(), WinError> {
+        // SAFETY: plain call.
+        let instance = unsafe { GetModuleHandleW(None) }.map_err(win("GetModuleHandleW"))?;
+        for monitor in self.layout.monitors().to_vec() {
+            let b = monitor.bounds;
+            // SAFETY: the class is registered with this module's instance; the strings are
+            // static. The window is destroyed in `destroy_windows`.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    // No redirection bitmap: the content is a DirectComposition visual.
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                    CLASS,
+                    // What Narrator reads: Snipping Tool's name for its overlay pane.
+                    w!("Snip capture window"),
+                    OVERLAY_STYLE,
+                    b.left,
+                    b.top,
+                    b.right - b.left,
+                    b.bottom - b.top,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+            }
+            .map_err(win("CreateWindowExW"))?;
+            // DirectComposition layers with premultiplied alpha (the picture's painted fully
+            // opaque: it covers every pixel), so the desktop compositor keeps composing the
+            // monitor. An opaque swap chain covering a whole monitor gets independent flip
+            // instead, where the compositor sleeps: on some systems the pointer then stops
+            // being drawn where it is while input goes on. The picture is a surface (one
+            // buffer) unless the switch brings back its swap chain (two).
+            let kind = picture_layer();
+            let made = self.renderer.for_layered_window(hwnd.0 as isize, DIM, kind);
+            let (picture, marks, stack) = match made {
+                Ok(t) => t,
+                Err(e) => {
+                    // SAFETY: the window was made above and has no state pointer yet.
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return Err(e);
+                }
+            };
+            info!(multiply = stack.multiplies(), picture = ?kind, "overlay layers");
+            // SAFETY: `ptr` points to the state that owns this window (see `window_proc`).
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+            self.windows.push(Window {
+                hwnd,
+                monitor,
+                picture,
+                picture_shown: false,
+                picture_paints: 0,
+                marks: Layer {
+                    target: marks,
+                    presented: None,
+                    shown_key: None,
+                },
+                stack,
+                image: None,
+                backdrop: Backdrop::new(DIM),
+                stale: false,
+                fade: None,
+                veiled: false,
+                unveil_tries: 0,
+                unveil_waited: Duration::ZERO,
+                signal_taken: false,
+                latch: None,
+                refresh_hz: None,
+                took: None,
+                presented_at: None,
+                deferred: None,
+                signal_seen: None,
+                drawing_dirty: Vec::new(),
+                vblank: VblankClock::default(),
+                signal_qpc: None,
+                guard_look: None,
+            });
+        }
+        self.built_on = self.renderer.generation();
+        // The bars' acrylic: Direct2D prepares its effects on first use, once per blur size,
+        // which would delay the first overlay on each monitor scale; and each window's
+        // backdrop keeps the bars' shadows it makes. A failure here only loses that head
+        // start; painting reports its own errors.
+        let dark = snip_win::is_dark_mode();
+        for w in &self.windows {
+            let scale = w.monitor.scale_percent;
+            if let Err(e) = warm_up(&self.renderer, scale, dark, &w.backdrop) {
+                info!("overlay: acrylic warm-up at {scale} % failed: {e}");
+            }
+        }
+        let mut scales: Vec<u32> = self
+            .layout
+            .monitors()
+            .iter()
+            .map(|m| m.scale_percent)
+            .collect();
+        scales.sort_unstable();
+        scales.dedup();
+        for scale in scales {
+            for text in [START_OVER_HINT, START_OVER_AGAIN_HINT] {
+                self.hint_width(text, scale);
+            }
+        }
+        Ok(())
+    }
+
+    fn destroy_windows(&mut self) {
+        self.end_slow_pointer();
+        for w in self.windows.drain(..) {
+            let Window {
+                hwnd,
+                picture,
+                marks,
+                stack,
+                ..
+            } = w;
+            drop(stack);
+            drop(marks);
+            drop(picture);
+            self.uia.forget(hwnd);
+            // SAFETY: our own window, on its own thread; the state pointer is cleared first so
+            // no message reaches the state while it is destroyed.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        self.capture_excluded = false;
+        self.has_shown = false;
+    }
+
+    /// Whether a show over `layout` must make the windows first, cold: another layout,
+    /// windows on a device lost since (an editor made the new one), or windows missing
+    /// (a renewal that failed half-way). Retired windows ([`Overlay::retired`]) not made
+    /// again yet are used as they are: a capture never waits for windows to be made.
+    fn needs_windows(&self, layout: &Layout) -> bool {
+        let stale = layout != &self.layout || self.built_on != self.renderer.generation();
+        let missing = self.windows.len() != self.layout.monitors().len();
+        if missing && !stale {
+            info!(
+                windows = self.windows.len(),
+                monitors = self.layout.monitors().len(),
+                "overlay: windows missing; made now, cold"
+            );
+        }
+        if self.capture_excluded && !stale && !missing {
+            info!(
+                "overlay: the retired windows are not made again yet; this capture opens on \
+                 them, left out of other programs' screen recordings"
+            );
+        }
+        stale || missing
+    }
+
+    fn rebuild(&mut self, layout: Layout, ptr: isize) -> Result<(), WinError> {
+        self.cancel_by(Cancel::Broken("the windows are made again"));
+        self.end_exit(false);
+        self.destroy_windows();
+        self.layout = layout;
+        self.make_windows(ptr)
+    }
+
+    /// [`Overlay::warm_up`].
+    fn warm_up(&mut self, how: WarmShow) -> WarmedUp {
+        let started = Instant::now();
+        // What a show asks Windows: the first UISettings costs 2.4 to 3.1 ms, the next ones
+        // 1 µs (review A); MMCSS and the priorities are joined and left at once.
+        let dark = snip_win::is_dark_mode();
+        let _ = snip_win::accent_color_for_theme(dark);
+        let _ = snip_win::acrylic_allowed();
+        let _ = snip_win::animations_enabled();
+        let _ = snip_win::mouse_hover_time();
+        drop(snip_win::raise_priority());
+        if let Some(p) = self.renderer.gpu_priority() {
+            let _ = self.renderer.set_gpu_priority(p);
+        }
+        let queries_ms = snip_capture::ms(started.elapsed());
+        let shown_at = Instant::now();
+        let how = if how == WarmShow::Clear && self.has_shown {
+            WarmShow::Cloaked
+        } else {
+            how
+        };
+        let foreground = (self.foreground)();
+        let (skipped, shown) = match self.warm_windows(how) {
+            Ok(shown) => (None, shown),
+            Err(why) => (Some(why), 0),
+        };
+        WarmedUp {
+            how,
+            skipped,
+            shown,
+            foreground_kept: (self.foreground)() == foreground,
+            queries_ms,
+            windows_ms: snip_capture::ms(shown_at.elapsed()),
+        }
+    }
+
+    /// Shows each window once as `how` says, without activating it, waits for the
+    /// compositor's next frame, and hides it again; then everything is as before. The
+    /// display affinity is left alone: set to `WDA_EXCLUDEFROMCAPTURE` around
+    /// the show and back to `WDA_NONE` after it, it left other programs' pop-ups unable to
+    /// open; a cloaked window, or one with nothing to draw, shows nothing to a capture
+    /// anyway. The number of windows shown, or why none was.
+    fn warm_windows(&mut self, how: WarmShow) -> Result<usize, &'static str> {
+        if how == WarmShow::Off {
+            return Err("off");
+        }
+        if self.session.is_some() || self.exit.is_some() {
+            return Err("the overlay is in use");
+        }
+        // Nothing to draw: no dim, no marks (a show sets both again).
+        for w in &self.windows {
+            w.stack
+                .set_dim(0.0)
+                .and_then(|()| w.stack.set_marks(0.0))
+                .and_then(|()| w.stack.commit())
+                .map_err(|_| "the layers cannot be cleared")?;
+        }
+        let mut placed = Vec::with_capacity(self.windows.len());
+        for w in &self.windows {
+            let cloaked = how == WarmShow::Cloaked && set_cloak(w.hwnd, true);
+            if how == WarmShow::Cloaked && !cloaked {
+                continue;
+            }
+            // SAFETY: our own window, on its thread.
+            let style = unsafe { GetWindowLongPtrW(w.hwnd, GWL_EXSTYLE) };
+            // Not activated by a click either, should one come while it is shown.
+            set_no_activate(w.hwnd, true);
+            if (self.place)(w.hwnd, w.monitor.bounds, WARM_SHOW_FLAGS) {
+                placed.push((w.hwnd, style, cloaked));
+            } else {
+                set_no_activate(w.hwnd, style & WS_EX_NOACTIVATE.0 as isize != 0);
+                if cloaked {
+                    set_cloak(w.hwnd, false);
+                }
+            }
+        }
+        if !placed.is_empty() {
+            // SAFETY: plain call. On failure the windows are only shown for less time.
+            let _ = unsafe { DwmFlush() };
+        }
+        for &(hwnd, style, cloaked) in &placed {
+            if !(self.place)(hwnd, Rect::default(), WARM_HIDE_FLAGS) {
+                // SAFETY: our own window, on its thread.
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            set_no_activate(hwnd, style & WS_EX_NOACTIVATE.0 as isize != 0);
+            if cloaked {
+                set_cloak(hwnd, false);
+            }
+        }
+        if placed.is_empty() {
+            return Err("no window could be shown cloaked");
+        }
+        Ok(placed.len())
+    }
+
+    fn show(
+        &mut self,
+        mut frozen: Frozen,
+        windows: Vec<WindowInfo>,
+        mode: Mode,
+        quick_markup: bool,
+        activation: Activation,
+        extractor: Option<ExtractorOptions>,
+    ) -> Result<(), WinError> {
+        let started = Instant::now();
+        self.show_steps = None;
+        self.await_clean(&mut frozen);
+        for w in &mut self.windows {
+            w.forget_frames();
+            w.fade = None;
+            let texture = frozen
+                .texture(w.monitor.id)
+                .ok_or(failed("overlay: no frozen picture for a monitor"))?;
+            w.image = Some(self.renderer.texture_image(texture)?);
+            w.backdrop.clear();
+        }
+        // Whether a frozen picture may hold the pointer: the method and what Desktop
+        // Duplication said about the pointer, per monitor.
+        for (index, note) in frozen.notes().iter().enumerate() {
+            let pointer = note.duplication_pointer;
+            info!(
+                monitor = index,
+                method = ?note.method,
+                dda_pointer_updated = pointer.map(|p| p.updated),
+                dda_pointer_separate = pointer.map(|p| p.separate),
+                dda_pointer_at = ?pointer.map(|p| (p.x, p.y)),
+                pointer_drawn_here = pointer.map(|p| p.drawn_here),
+                pointer_in_picture = note.pointer_in_picture(),
+                pointer_avoided = note.pointer_avoided(),
+                clean_pending = note.clean() == CleanPicture::Pending,
+                "overlay freeze"
+            );
+        }
+        // GetCursorPos, which tests replace: a test never depends on where the real pointer is.
+        let cursor = (self.pointer_now)();
+        let monitor = cursor
+            .and_then(|p| self.layout.monitor_at(p))
+            .or_else(|| self.layout.monitors().first())
+            .cloned()
+            .ok_or(failed("overlay: empty layout"))?;
+        // The bar is on the monitor under the pointer.
+        let video = extractor.is_none()
+            && self.video_available
+            && (self.video_next || (record::REMEMBER_RECORD_SIDE && self.video_last));
+        let mode = if video {
+            record::record_mode(mode)
+        } else {
+            mode
+        };
+        let bar = match extractor {
+            Some(o) => extractor_bar(&monitor, o.auto_copy, o.remove_line_breaks, false),
+            None => capture_bar(&monitor, mode, quick_markup, self.video_available, video),
+        };
+        let reach = dip_to_px(HANDLE_REACH_DIP, monitor.scale_percent);
+        let animating = self
+            .animations_override
+            .unwrap_or_else(snip_win::animations_enabled);
+        let dark = snip_win::is_dark_mode();
+        let now = Instant::now();
+        let bar_window = self
+            .windows
+            .iter()
+            .position(|w| w.monitor.id == monitor.id)
+            .unwrap_or(0);
+        // The overlay's frames should not wait behind a busy game: the UI thread, the
+        // process and the device's GPU work go up while it is open.
+        let priority = snip_win::raise_priority();
+        let gpu_priority_before = self.renderer.gpu_priority();
+        let gpu_priority = gpu_priority_before.and_then(|_| {
+            (1..=GPU_PRIORITY)
+                .rev()
+                .find(|p| self.renderer.set_gpu_priority(*p))
+        });
+        let (process_raised, thread_raised) = priority.raised();
+        // MMCSS: `true` with the thread's priority within the task raised, `false` without;
+        // the error when the thread could not join the task.
+        let mmcss = priority.mmcss();
+        info!(
+            ?activation,
+            gpu_priority,
+            process_raised,
+            thread_raised,
+            mmcss_task = snip_win::MMCSS_TASK,
+            mmcss_high = mmcss.as_ref().ok().copied(),
+            mmcss_error = mmcss.as_ref().err().map(|e| e.to_string()),
+            "overlay priority"
+        );
+        // Another program may have set the pointer's shape since the last session.
+        self.cursor_set.set(None);
+        let mut markup = Markup::new(self.layout.virtual_bounds(), self.markup_style);
+        // The Text extractor has no tools: a press inside its area never draws.
+        if extractor.is_none() {
+            markup.start_from(&self.tools);
+        }
+        markup.set_text_tools(text_tools_for(self.text.enabled()));
+        markup.set_video(video);
+        markup.set_record_sound(self.record_sound.0, self.record_sound.1);
+        self.video_last = video;
+        self.session = Some(Session {
+            selection: Selection::new(mode, self.layout.clone(), windows, reach),
+            frozen: Some(frozen),
+            bar,
+            markup,
+            picker: None,
+            tip: Tip::default(),
+            access: AccessKeys::default(),
+            lens: LensMotion::new(self.lens_zoom, animating),
+            loupe_pace: loupe::Pace::default(),
+            ctrl: loupe::CtrlHold::opened((self.ctrl_now)(), Instant::now()),
+            nudged_until: None,
+            lens_pointer: None,
+            keyboard_corner: loupe::KeyCorner::default(),
+            lens_timer: None,
+            wheel_part: 0,
+            ctrl_hint_shown: false,
+            label_shown: Presence::shown_at_once(TIP, animating),
+            hint: None,
+            hint_leaving: None,
+            armed: false,
+            feedback_at: None,
+            start_over: None,
+            scan: Scan::default(),
+            extractor,
+            extraction: Extraction::default(),
+            toast: None,
+            copied: CopiedCheck::default(),
+            notice: None,
+            hidden: None,
+            hidden_scan: None,
+            popup_open: false,
+            hover_time: snip_win::mouse_hover_time(),
+            focus: None,
+            flyout_focus: None,
+            quick_markup,
+            video,
+            press: None,
+            markup_at: None,
+            ink: None,
+            bar_window,
+            pacing: Some(FramePacing::default()),
+            drag: None,
+            trace: FrameTrace::for_session(vblank_guard::qpc_freq()),
+            highlight: DragFrames::default(),
+            highlight_timing: HighlightTiming::default(),
+            highlight_whole: 0,
+            highlight_shown: None,
+            stage: if animating {
+                Stage::Before
+            } else {
+                Stage::Settled
+            },
+            animations: animating,
+            motion: BarAnimations::new(animating),
+            marks_motion: SelectionAnimations::new(animating),
+            flyout_looks: FlyoutLooks::new(animating),
+            dark,
+            accent: snip_win::accent_color_for_theme(dark),
+            transparency: snip_win::acrylic_allowed(),
+            activation,
+            shown_over: 0,
+            had_focus: false,
+            _priority: priority,
+            gpu_priority_before,
+            shell: ShellCheck::Idle,
+            handover: None,
+        });
+        // The dim waits to rise, or is there at once when it does not. The marks (the
+        // capture bar) are there at once, as Snipping Tool's bar: they do not
+        // ride the dim's entrance, only its exit. Until a frame of this capture's is
+        // presented on the shown window they are held at 0: the layer still holds the last
+        // capture's frame, its selection and bars, which the window would show as it
+        // appears ([`Window::veiled`]).
+        for w in &mut self.windows {
+            w.stack.set_dim(if animating { 0.0 } else { 1.0 })?;
+            w.stack.set_marks(0.0)?;
+            w.stack.commit()?;
+            w.veiled = true;
+            w.unveil_tries = 0;
+            w.unveil_waited = Duration::ZERO;
+        }
+        // The first frame is painted before the windows appear, and again once they are
+        // visible (a flip-model swap chain shows nothing presented while hidden).
+        self.paint()?;
+        if let Some(s) = &mut self.session {
+            s.pacing = animating.then(FramePacing::default);
+        }
+        let mut focus_window = self.windows.first().map(|w| w.hwnd);
+        let unfocused = activation == Activation::Unfocused;
+        let showing = Instant::now();
+        let show_flags = if unfocused {
+            SWP_SHOWWINDOW | SWP_NOACTIVATE
+        } else {
+            SWP_SHOWWINDOW
+        };
+        for w in &mut self.windows {
+            set_no_activate(w.hwnd, unfocused);
+            let b = w.monitor.bounds;
+            if !self.test_mode {
+                // SAFETY: our own window.
+                unsafe {
+                    SetWindowPos(
+                        w.hwnd,
+                        Some(HWND_TOPMOST),
+                        b.left,
+                        b.top,
+                        b.right - b.left,
+                        b.bottom - b.top,
+                        show_flags,
+                    )
+                }
+                .map_err(win("SetWindowPos"))?;
+            }
+            if w.monitor.id == monitor.id {
+                focus_window = Some(w.hwnd);
+            }
+            // A flip-model swap chain shows nothing presented while its window was hidden:
+            // the next frame is presented whole. A surface keeps what was painted into it,
+            // this capture's picture, painted above: only the marks layer paints again, with
+            // no 4K picture queued on the graphics card before it.
+            if w.picture.is_surface() {
+                w.forget_marks();
+            } else {
+                w.forget_frames();
+            }
+        }
+        // Now the dim rises: the next frames paint both layers, and the compositor fades the
+        // dim in as each window has presented them ([`State::paint_windows`]).
+        if let Some(s) = self.session.as_mut()
+            && s.stage == Stage::Before
+        {
+            s.stage = Stage::Entering { since: now };
+        }
+        let foreground_at = Instant::now();
+        // Over a full-screen program the focus stays with it: taking it would minimise it.
+        let had_focus = focus_window
+            .filter(|_| !unfocused && !self.test_mode)
+            .is_some_and(|hwnd| snip_win::take_foreground(hwnd.0 as isize));
+        if let Some(s) = self.session.as_mut() {
+            s.had_focus = had_focus;
+            s.shown_over = (self.foreground)();
+            // Refused the foreground it asked for: a shell surface (Start...) may be up,
+            // above the overlay. The timer's first tick looks, off the first frame's path.
+            if !had_focus
+                && !unfocused
+                && !self.test_mode
+                && let Some(target) = focus_window
+            {
+                s.shell = ShellCheck::Pending {
+                    target: target.0 as isize,
+                };
+                // SAFETY: our own window; no callback, so WM_TIMER is posted to it. If it
+                // fails, the overlay stays as before, its keys from the hook.
+                unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) };
+            }
+        }
+        let foreground_done = Instant::now();
+        // The first visible frame: painted as the selection learns where the pointer is
+        // (`apply`), or by the paint after it.
+        self.presenting = Duration::ZERO;
+        self.unveil_wait = Duration::ZERO;
+        if let Some(first) = self.windows.first() {
+            // SAFETY: our own window; no callback, so WM_TIMER is posted to it. If it fails,
+            // only the watch is missing; the system events still close the overlay.
+            unsafe { SetTimer(Some(first.hwnd), WATCH_TIMER, WATCH_EVERY_MS, None) };
+        }
+        // The selection learns where the pointer is: Window mode lights up the window under
+        // it, Full screen mode selects its monitor at once.
+        let mut outcome = Outcome::Redraw;
+        if let (Some(p), Some(s)) = (cursor, self.session.as_mut()) {
+            outcome = s.selection.on_pointer(Pointer::Move(p));
+            if mode == Mode::FullScreen {
+                outcome = s.selection.set_mode(Mode::FullScreen);
+            }
+        }
+        self.apply(outcome);
+        self.has_shown = true;
+        if self.session.is_some() {
+            self.paint()?;
+            let present = self.presenting;
+            let painted = foreground_done.elapsed();
+            let bars_at = Instant::now();
+            // SetCursor only changes what is seen once Windows has given the pointer to these
+            // windows, on the next mouse move it handles (a real one, or the one it makes after
+            // windows appear under a still pointer); until then the previous program's shape
+            // stays, which may be none. Set ours now in case it already has.
+            let shape = self.set_cursor();
+            self.log_pointer(shape, "shown");
+            // Now the windows show: made ahead, the menu's first frame and the toolbar's do
+            // not wait for their backdrops. A failure only loses that head start.
+            if let Err(e) = self.prepare_bars() {
+                info!("overlay: preparing the bars failed: {e}");
+            }
+            let ms =
+                |from: Instant, to: Instant| snip_capture::ms(to.saturating_duration_since(from));
+            let steps = ShowSteps {
+                setup_ms: ms(started, showing),
+                show_windows_ms: ms(showing, foreground_at),
+                take_foreground_ms: ms(foreground_at, foreground_done),
+                paint_ms: snip_capture::ms(painted.saturating_sub(present)),
+                present_ms: snip_capture::ms(present),
+                unveil_wait_ms: snip_capture::ms(self.unveil_wait),
+                unveil_pending: self.windows.iter().any(|w| w.veiled && w.unveil_tries > 0),
+                bars_ms: snip_capture::ms(bars_at.elapsed()),
+                total_ms: snip_capture::ms(started.elapsed()),
+            };
+            // Where the key-to-overlay time goes once the freeze is in (review C): the
+            // windows shown, the foreground taken, then the first visible frame.
+            info!(
+                setup_ms = steps.setup_ms,
+                show_windows_ms = steps.show_windows_ms,
+                take_foreground_ms = steps.take_foreground_ms,
+                paint_ms = steps.paint_ms,
+                present_ms = steps.present_ms,
+                unveil_wait_ms = steps.unveil_wait_ms,
+                unveil_pending = steps.unveil_pending,
+                bars_ms = steps.bars_ms,
+                total_ms = steps.total_ms,
+                ?activation,
+                "overlay: shown, step by step"
+            );
+            self.show_steps = Some(steps);
+            // Raw input for the slow pointer, once the first frame is up.
+            self.start_slow_pointer();
+            self.scan_hidden();
+        }
+        Ok(())
+    }
+
+    /// Once the first frame is up, off this thread: whether another program's window over
+    /// a monitor hides itself from screenshots, so the frozen picture shows what is behind
+    /// it (or black) there ([`snip_win::hidden_window_over_any`], a few ms). The result
+    /// comes back to the first window ([`WM_OVERLAY_HIDDEN`], [`State::take_hidden`]). Not
+    /// for the Text extractor, nor in tests.
+    fn scan_hidden(&mut self) {
+        let Some(first) = self.windows.first() else {
+            return;
+        };
+        let Some(s) = &mut self.session else { return };
+        if self.test_mode || s.extractor.is_some() {
+            return;
+        }
+        let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
+        let hwnd = first.hwnd.0 as isize;
+        let (tx, rx) = mpsc::channel();
+        s.hidden_scan = Some(rx);
+        let spawned = std::thread::Builder::new()
+            .name("hidden-window scan".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let found = snip_win::hidden_window_over_any(&monitors);
+                info!(
+                    ms = snip_capture::ms(started.elapsed()),
+                    found = found.is_some(),
+                    "overlay: scanned for windows that hide themselves"
+                );
+                // A closed overlay dropped the receiver: nothing to tell.
+                if tx.send(found).is_ok() {
+                    // SAFETY: posting to a window of this process is allowed from any
+                    // thread; to a window destroyed since, the call fails harmlessly.
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(HWND(hwnd as *mut core::ffi::c_void)),
+                            WM_OVERLAY_HIDDEN,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
+            });
+        if let Err(e) = spawned {
+            warn!("overlay: cannot scan for windows that hide themselves: {e}");
+            s.hidden_scan = None;
+        }
+    }
+
+    /// The scan for windows that hide themselves is in ([`WM_OVERLAY_HIDDEN`]): the notice
+    /// names the one found. A message for an overlay closed since finds no result.
+    fn take_hidden(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(Ok(found)) = s.hidden_scan.as_ref().map(mpsc::Receiver::try_recv) else {
+            return;
+        };
+        s.hidden_scan = None;
+        self.hidden_found(found);
+    }
+
+    /// What the scan for windows that hide themselves `found`: the notice under the capture
+    /// bar names it from the next frame, coming in as a toast does.
+    pub(super) fn hidden_found(&mut self, found: Option<snip_win::HiddenWindow>) {
+        let Some(found) = found else { return };
+        let Some(s) = &mut self.session else { return };
+        let black = found.hides == snip_win::Hides::Black;
+        warn!(
+            window = found.name.as_str(),
+            pid = found.pid,
+            black,
+            "overlay: a window over the screen hides itself from screenshots"
+        );
+        s.hidden = Some(extractor::NoticeSays::hidden(
+            snip_render::hides_itself_line(&found.name, black),
+        ));
+        self.redraw();
+    }
+
+    /// Before `frozen` shows, when a monitor's pointer-free picture is still being captured
+    /// from the live screen ([`Frozen::clean_pending`]): the windows are left out of
+    /// captures, so that capture does not hold them, and the worker tells the first window
+    /// when the picture is in ([`State::take_clean`]). Where they cannot be left out, the
+    /// picture is waited for before anything shows, as when the freeze waited for it.
+    /// Once left out, the windows stay so until they are retired ([`State::hide`]).
+    fn await_clean(&mut self, frozen: &mut Frozen) {
+        if !frozen.clean_pending() {
+            return;
+        }
+        if !self.exclude_from_capture() {
+            let started = Instant::now();
+            frozen.settle();
+            info!(
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                "overlay: the windows cannot be left out of captures; waited for the \
+                 pointer-free picture"
+            );
+            return;
+        }
+        if let Some(first) = self.windows.first() {
+            let hwnd = first.hwnd.0 as isize;
+            frozen.notify_clean(move || {
+                // SAFETY: posting to a window of this process is allowed from any thread;
+                // to a window destroyed since, the call fails harmlessly.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd as *mut core::ffi::c_void)),
+                        WM_OVERLAY_CLEAN,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            });
+        }
+    }
+
+    /// Leaves every window out of captures (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 and
+    /// later, so Windows 11 has it), for the rest of its life: it is never set back
+    /// to `WDA_NONE` (after that, other programs' XAML pop-ups stopped opening
+    /// until Facet ended), but retired once hidden ([`State::hide`]). False when a window
+    /// refused; those that took it are retired all the same. False, touching nothing, with
+    /// the demo switch on ([`State::show_chrome`]).
+    fn exclude_from_capture(&mut self) -> bool {
+        if self.show_chrome {
+            return false;
+        }
+        let mut all = true;
+        for w in &self.windows {
+            let ok = snip_win::leave_out_of_captures_unless(w.hwnd, false);
+            self.capture_excluded |= ok;
+            all &= ok;
+        }
+        all
+    }
+
+    /// A pointer-free picture came in ([`WM_OVERLAY_CLEAN`]): it replaces its monitor's
+    /// first picture, and what was made from that picture is made again (the image, the
+    /// bars' blurred backdrops and shadows), the monitor repainted whole once. The windows
+    /// stay out of captures until they are retired ([`State::hide`]).
+    fn take_clean(&mut self) {
+        let Some(frozen) = self.session.as_mut().and_then(|s| s.frozen.as_mut()) else {
+            return;
+        };
+        let settled = frozen.take_clean();
+        let mut replaced = false;
+        for (index, note) in frozen.notes().iter().enumerate() {
+            if !settled.contains(&note.monitor) {
+                continue;
+            }
+            let clean = note.clean();
+            let swapped = matches!(clean, CleanPicture::Replaced(_));
+            info!(
+                monitor = index,
+                method = ?note.method,
+                clean_ms = clean.ms(),
+                replaced = swapped,
+                pointer_in_picture = note.pointer_in_picture(),
+                "overlay clean picture"
+            );
+            let (Some(texture), Some(w)) = (
+                frozen.texture(note.monitor).filter(|_| swapped),
+                self.windows
+                    .iter_mut()
+                    .find(|w| w.monitor.id == note.monitor),
+            ) else {
+                continue;
+            };
+            match self.renderer.texture_image(texture) {
+                Ok(image) => {
+                    w.image = Some(image);
+                    w.backdrop.clear();
+                    w.forget_frames();
+                    replaced = true;
+                }
+                // The first picture stays on screen; the capture reads the new one.
+                Err(e) => info!("overlay: cannot show the pointer-free picture: {e}"),
+            }
+        }
+        if replaced
+            && let Some(s) = self.session.as_mut()
+            && let (Some(picker), Some(frozen)) = (s.picker.as_mut(), s.frozen.as_ref())
+        {
+            picker.reread(frozen, &self.layout);
+        }
+        if replaced {
+            self.redraw();
+            let pressed = self.session.as_ref().is_some_and(|s| s.press.is_some());
+            if !pressed && let Err(e) = self.prepare_bars() {
+                info!("overlay: preparing the bars failed: {e}");
+            }
+        }
+    }
+
+    /// Makes ahead, on the bar's monitor, what the menu's and the toolbar's first frames
+    /// need ([`prepare_overlay`]). Paints nothing.
+    /// A tool flyout is about to open (it shows, its opening has not started): what its
+    /// frames need is made now, on each window it shows on, so the first frame of its
+    /// opening comes without a hitch and the opening's clock starts after it.
+    fn prepare_flyout(&mut self) {
+        let Some(s) = &self.session else { return };
+        if s.picker.is_some() || s.motion.flyout_open() {
+            return;
+        }
+        let Some(f) = s.markup.flyout.as_ref() else {
+            return;
+        };
+        for w in &mut self.windows {
+            if w.monitor.bounds.intersect(&f.rect).is_none() {
+                continue;
+            }
+            let Some(image) = &w.image else { continue };
+            let view = OverlayView {
+                selection: &s.selection,
+                bar: &s.bar,
+                strip: None,
+                focus: None,
+                monitor: w.monitor.bounds,
+                dim: DIM,
+                size_label: None,
+                dark: s.dark,
+                accent: s.accent,
+                motion: Motion::SETTLED,
+                backdrop: &w.backdrop,
+                transparency: s.transparency,
+                exiting: false,
+                markup: MarkupView {
+                    flyout: Some(f),
+                    ..MarkupView::default()
+                },
+            };
+            let origin = w.monitor.bounds;
+            let prepared = w.marks.target.begin().and_then(|mut p| {
+                p.translate(-origin.left as f32, -origin.top as f32, |p| {
+                    prepare_flyout(p, image, &view);
+                });
+                p.finish()
+            });
+            if let Err(e) = prepared {
+                warn!("overlay: cannot prepare the flyout: {e}");
+            }
+        }
+    }
+
+    fn prepare_bars(&mut self) -> Result<(), WinError> {
+        let Some(s) = &self.session else {
+            return Ok(());
+        };
+        let Some(w) = self.windows.get_mut(s.bar_window) else {
+            return Ok(());
+        };
+        let Some(image) = &w.image else {
+            return Ok(());
+        };
+        let view = OverlayView {
+            selection: &s.selection,
+            bar: &s.bar,
+            strip: None,
+            focus: None,
+            monitor: w.monitor.bounds,
+            dim: DIM,
+            size_label: None,
+            dark: s.dark,
+            accent: s.accent,
+            motion: Motion::SETTLED,
+            backdrop: &w.backdrop,
+            transparency: s.transparency,
+            exiting: false,
+            // The extractor's: its "no text" card's panel is made too.
+            markup: MarkupView {
+                extractor: s.extractor.map(|_| snip_render::ExtractorView::default()),
+                ..MarkupView::default()
+            },
+        };
+        let origin = w.monitor.bounds;
+        let started = Instant::now();
+        let mut p = w.marks.target.begin()?;
+        p.translate(-origin.left as f32, -origin.top as f32, |p| {
+            prepare_overlay(p, image, &view);
+        });
+        p.finish()?;
+        info!(
+            ms = started.elapsed().as_secs_f64() * 1000.0,
+            "overlay bars prepared"
+        );
+        Ok(())
+    }
+
+    /// Closes the overlay as cancelled for `reason`, if it is open, and logs why. The
+    /// windows hide at once, also when they are fading out.
+    fn cancel(&mut self, reason: CloseReason) {
+        if self.session.is_some() {
+            info!(
+                reason = reason.describe(),
+                "overlay closed without a capture"
+            );
+            self.cancelled_by = Some(reason.describe());
+            self.close_as(OverlayResult::Cancelled, Closing::Forced(reason));
+        }
+        self.end_exit(false);
+    }
+
+    /// Closes the overlay as cancelled by `why`, if it is open, and logs it: as the user
+    /// closed it ([`State::finish`]), or at once when something broke.
+    fn cancel_by(&mut self, why: Cancel) {
+        if self.session.is_some() {
+            info!(reason = why.describe(), "overlay closed without a capture");
+            self.cancelled_by = Some(why.describe());
+        }
+        match why {
+            Cancel::Broken(_) => self.close_as(OverlayResult::Cancelled, Closing::Broken),
+            _ => self.finish(OverlayResult::Cancelled),
+        }
+    }
+
+    /// The timer's check that the open overlay can still be seen and used: see
+    /// [`watch_step`]. The input desktop is checked too, in case the session notices are
+    /// missing.
+    fn watch(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        if !(self.desktop_check)() {
+            self.cancel(CloseReason::DesktopSwitched);
+            return;
+        }
+        self.focus_moved((self.foreground)(), true);
+    }
+
+    /// The foreground window is `foreground` now (0 for none): [`watch_step`] says what the
+    /// open overlay does. From the watch timer (`timer`) all of it; from a message saying
+    /// the overlay lost the activation, only a cancel for the focus gone to another program
+    /// ([`WatchStep::FocusLeft`]): the timer sees the rest, the overlay's entrance among it.
+    fn focus_moved(&mut self, foreground: isize, timer: bool) {
+        let Some((activation, had_focus, shown_over, shell)) = self
+            .session
+            .as_ref()
+            .map(|s| (s.activation, s.had_focus, s.shown_over, s.shell))
+        else {
+            return;
+        };
+        // A shell surface is being dismissed: the foreground is that dismissal's until it
+        // ends ([`State::on_shell_timer`]), the surface going away among it.
+        if shell != ShellCheck::Idle {
+            return;
+        }
+        // Then the shell hands the foreground back, for a while ([`shell::HANDOVER_GRACE`]).
+        let handover = self.session.as_mut().and_then(|s| {
+            s.handover = s.handover.filter(|h| h.on(Instant::now()));
+            s.handover
+        });
+        let ours = self.windows.iter().any(|w| w.hwnd.0 as isize == foreground);
+        let app = ours || (foreground != 0 && (self.owns_window)(foreground));
+        let step = watch_step(
+            activation,
+            had_focus,
+            shown_over,
+            foreground,
+            ours,
+            app,
+            handover.is_some(),
+            self.full_screen_check,
+        );
+        if !timer && !matches!(step, WatchStep::FocusLeft | WatchStep::Retake) {
+            return;
+        }
+        match step {
+            WatchStep::Stay => {
+                if ours && let Some(s) = self.session.as_mut() {
+                    s.had_focus = true;
+                }
+            }
+            WatchStep::KeysFromHook => {
+                info!(
+                    had_focus,
+                    "overlay: not in front; its keys come from the keyboard hook"
+                );
+                if let Some(s) = self.session.as_mut() {
+                    s.activation = Activation::Unfocused;
+                    s.shown_over = foreground;
+                }
+            }
+            WatchStep::Close(reason) => self.cancel(reason),
+            WatchStep::FocusLeft => {
+                self.cancel_by(Cancel::FocusLeft);
+            }
+            WatchStep::Retake => {
+                // As the dismissal takes it; never in tests, which must not take the
+                // foreground from the user's desktop.
+                let tried = handover
+                    .filter(|_| !self.test_mode)
+                    .map(|h| snip_win::try_foreground(h.target));
+                let retaken = tried.is_some_and(|t| t.ours);
+                if let Some(s) = self.session.as_mut() {
+                    if retaken {
+                        s.activation = Activation::Focused;
+                        s.had_focus = true;
+                    } else {
+                        // Still drawn on top: its keys come from the hook over that window.
+                        s.activation = Activation::Unfocused;
+                        s.shown_over = foreground;
+                    }
+                }
+                info!(
+                    foreground,
+                    retaken,
+                    keys_from_hook = !retaken,
+                    attach_tried = tried.map(|t| t.attach_tried),
+                    attached = tried.map(|t| t.attached),
+                    set_foreground = tried.map(|t| t.set),
+                    since_in_front_ms = handover.map(|h| snip_capture::ms(
+                        Instant::now().saturating_duration_since(h.since)
+                    )),
+                    "overlay: focus left during the shell handover; kept"
+                );
+            }
+        }
+    }
+
+    /// A tick of the shell surface's dismissal (see the `shell` module). The first one
+    /// looks whether the overlay, refused the foreground, opened under a shell surface;
+    /// if so, the overlay takes its keys from the hook meanwhile, and each tick does what
+    /// [`dismiss_step`] says until the overlay is in front or the time is up.
+    fn on_shell_timer(&mut self, hwnd: HWND) {
+        let stop = || {
+            // SAFETY: our own window's timer.
+            let _ = unsafe { KillTimer(Some(hwnd), SHELL_TIMER) };
+        };
+        let foreground = (self.foreground)();
+        let ours = self.windows.iter().any(|w| w.hwnd.0 as isize == foreground);
+        let Some(s) = self.session.as_mut() else {
+            stop();
+            return;
+        };
+        let now = Instant::now();
+        let mut d = match s.shell {
+            ShellCheck::Idle => {
+                stop();
+                return;
+            }
+            ShellCheck::Pending { target } => {
+                let surface = (!ours)
+                    .then(|| snip_win::shell_surface_of(foreground))
+                    .flatten();
+                let method = DismissMethod::from_env();
+                let Some(surface) = surface.filter(|_| method != DismissMethod::Off) else {
+                    if let Some(surface) = surface {
+                        info!(
+                            surface = surface.name(),
+                            "overlay: over a shell surface; dismissal off"
+                        );
+                    }
+                    s.shell = ShellCheck::Idle;
+                    stop();
+                    return;
+                };
+                info!(
+                    surface = surface.name(),
+                    ?method,
+                    "overlay: opened under a shell surface; dismissing it"
+                );
+                // Its keys come from the hook until it is in front ([`watch_step`]'s
+                // KeysFromHook, at once).
+                s.activation = Activation::Unfocused;
+                s.shown_over = foreground;
+                ShellDismiss {
+                    surface,
+                    method,
+                    target,
+                    started: now,
+                    escapes: 0,
+                    last_escape: None,
+                    focus_tries: 0,
+                    last_try: None,
+                    gone: None,
+                }
+            }
+            ShellCheck::Running(d) => d,
+        };
+        let shell = !ours && foreground != 0 && snip_win::shell_surface_of(foreground).is_some();
+        if !shell && d.gone.is_none() {
+            d.gone = Some(now);
+        }
+        let view = DismissView {
+            method: d.method,
+            elapsed: now.saturating_duration_since(d.started),
+            since_escape: d.last_escape.map(|t| now.saturating_duration_since(t)),
+            escapes: d.escapes,
+            focus_tries: d.focus_tries,
+            ours,
+            shell,
+            none: foreground == 0,
+            modifiers: snip_win::shortcut_modifiers_held(),
+        };
+        let mut step = dismiss_step(view);
+        match step {
+            DismissStep::Wait | DismissStep::Done | DismissStep::GiveUp => {}
+            DismissStep::TakeForeground => {
+                let t = snip_win::try_foreground(d.target);
+                d.focus_tries += 1;
+                d.last_try = Some(t);
+                if t.ours {
+                    step = DismissStep::Done;
+                }
+            }
+            DismissStep::SendEscape => {
+                let after = snip_win::send_escape_to_shell(foreground);
+                let sent = after.is_some();
+                if sent {
+                    d.escapes += 1;
+                }
+                if let Some(after) = after.filter(|&a| a != foreground) {
+                    // The foreground changed as the key went: it may have reached that
+                    // window instead of the shell surface.
+                    warn!(
+                        shell = foreground,
+                        foreground_after = after,
+                        "overlay: the foreground changed as the Esc for the shell surface was sent"
+                    );
+                }
+                d.last_escape = Some(now);
+                info!(
+                    sent,
+                    escapes = d.escapes,
+                    at_ms = snip_capture::ms(now.saturating_duration_since(d.started)),
+                    "overlay: Esc sent to the shell surface"
+                );
+            }
+        }
+        let ms = |t: Option<Instant>| {
+            t.map(|t| snip_capture::ms(t.saturating_duration_since(d.started)))
+        };
+        let last = d.last_try;
+        match step {
+            DismissStep::Done => {
+                s.activation = Activation::Focused;
+                s.had_focus = true;
+                s.shell = ShellCheck::Idle;
+                s.handover = Some(Handover {
+                    target: d.target,
+                    since: now,
+                });
+                stop();
+                info!(
+                    surface = d.surface.name(),
+                    method = ?d.method,
+                    escapes = d.escapes,
+                    focus_tries = d.focus_tries,
+                    gone_ms = ms(d.gone),
+                    in_front_ms = ms(Some(now)),
+                    "overlay: the shell surface went; the overlay is in front with its keys"
+                );
+            }
+            DismissStep::GiveUp => {
+                // Stays over whatever is in front now, its keys from the hook, as before.
+                if foreground != 0 {
+                    s.shown_over = foreground;
+                }
+                s.shell = ShellCheck::Idle;
+                stop();
+                info!(
+                    surface = d.surface.name(),
+                    method = ?d.method,
+                    still_shell = shell,
+                    escapes = d.escapes,
+                    focus_tries = d.focus_tries,
+                    attach_tried = last.map(|t| t.attach_tried),
+                    attached = last.map(|t| t.attached),
+                    set_foreground = last.map(|t| t.set),
+                    gone_ms = ms(d.gone),
+                    "overlay: the shell surface was not dismissed; its keys stay with the hook"
+                );
+            }
+            DismissStep::Wait | DismissStep::TakeForeground | DismissStep::SendEscape => {
+                if d.focus_tries == 1
+                    && step == DismissStep::TakeForeground
+                    && let Some(t) = last
+                {
+                    info!(
+                        attach_tried = t.attach_tried,
+                        attached = t.attached,
+                        set_foreground = t.set,
+                        shell,
+                        "overlay: taking the foreground under the shell surface failed"
+                    );
+                }
+                s.shell = ShellCheck::Running(d);
+            }
+        }
+    }
+
+    /// Whether the pointer drives the picture: the selection is being dragged (made,
+    /// moved, resized or drawn). Its frames then come on the frame signal only, at most
+    /// one per refresh, with the pointer where it is then; moves never take the signal
+    /// ([`present_decision`]). After a pause (the signal taken by a frame with nothing to
+    /// paint) the next move presents at once.
+    ///
+    /// A press in Window or Full screen mode only picks what is under it and drags nothing
+    /// ([`Selection::follows_pointer`]): it is never frame driven, and what it changes
+    /// shows at once.
+    ///
+    /// A markup drag ([`Markup::drags`]: a stroke, a shape or blur drawn, moved, resized or
+    /// turned, the eraser, a flyout's slider) is frame driven the same way: the pointer
+    /// drives the picture just as much.
+    fn frame_driven(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| match s.press {
+            Some(Press::Selection) => s.selection.follows_pointer(),
+            Some(Press::Markup) => s.markup.drags(),
+            _ => false,
+        })
+    }
+
+    /// Whether a drag's frames are late latched ([`late_latch`]): only the selection's,
+    /// whose paint times the latch's margin learns from.
+    fn latches(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.press == Some(Press::Selection) && s.selection.follows_pointer())
+    }
+
+    /// Whether a drag's frame catches the pointer up when it is painted
+    /// ([`State::catch_up_pointer`]), so the loop paints it before the messages waiting
+    /// ([`paints_first`]). Not for ink: a point read now, added before the moves still
+    /// queued, would put the stroke's points out of order.
+    fn catches_up(&self) -> bool {
+        self.frame_driven()
+            && !self.session.as_ref().is_some_and(|s| {
+                s.press == Some(Press::Markup)
+                    && s.markup.inking()
+                    && !s.ink.as_ref().is_some_and(|i| i.reads)
+            })
+    }
+
+    /// After a press ends: a frame the drag left for its next frame signal is shown now,
+    /// with the input as it is (a release that selected nothing changes the picture too).
+    /// The release itself never waits for a frame.
+    fn show_deferred(&mut self) {
+        if self.session.is_some() && self.windows.iter().any(|w| w.stale) {
+            self.redraw();
+        }
+    }
+
+    /// Before a drag's frame: moves the selection to where the pointer is now, when it got
+    /// there after the last move message (those waiting were handled just before).
+    ///
+    /// The same in Window mode with no button held, before the frame of a highlight change
+    /// that waited for its window's frame signal ([`Window::deferred`]): the window under
+    /// the pointer is looked up again where the pointer is now, so the frame shows the
+    /// highlight for there (not over the bars, which take the pointer from the selection).
+    fn catch_up_pointer(&mut self) {
+        let hover_waits = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.press.is_none() && s.selection.mode() == Mode::Window)
+            && self.windows.iter().any(|w| w.deferred.is_some());
+        if !self.catches_up() && !hover_waits {
+            return;
+        }
+        let Some(p) = (self.pointer_now)() else {
+            return;
+        };
+        let Some(s) = &mut self.session else { return };
+        if s.press == Some(Press::Markup) {
+            // A markup drag: the move goes where its moves go; ink takes the path up to
+            // where the pointer is, which the moves still queued then add nothing to.
+            if s.markup.inking() {
+                self.add_ink(MovePoint { at: p, time: 0 }, true);
+            } else if s.markup_at != Some(p) {
+                self.handle_move(p, true);
+            }
+            return;
+        }
+        if s.selection.pointer() == Some(p) || (hover_waits && over_controls(s, p)) {
+            // Still: for the drag's log, to tell a pointer held still from a stall.
+            if let Some(drag) = &mut s.drag
+                && s.press == Some(Press::Selection)
+            {
+                drag.pointer_still(Instant::now());
+            }
+            return;
+        }
+        let outcome = s.selection.on_pointer(Pointer::Move(p));
+        self.apply(outcome);
+    }
+
+    /// A message to one of the windows; then the slow pointer starts or ends as the
+    /// overlay now is.
+    fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let result = self.handle_message(hwnd, msg, wp, lp);
+        self.update_slow_pointer();
+        // Narrator, once a client asked: a release or a key's end says the size held back.
+        if self.uia.served() && msg != WM_GETOBJECT {
+            self.sync_uia(matches!(msg, WM_LBUTTONUP | WM_KEYUP | WM_SYSKEYUP));
+        }
+        result
+    }
+
+    fn handle_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_GETOBJECT => return self.uia_object(hwnd, wp, lp),
+            crate::uia::WM_UIA_ACT => {
+                if let Some(act) = crate::uia::Act::of(wp.0) {
+                    self.uia_act(act, lp.0 as i32);
+                }
+                return Some(LRESULT(0));
+            }
+            // First: while slow, the pointer moves only as this is handled. Windows answers
+            // it too (it cleans up after the input).
+            WM_INPUT => {
+                self.on_raw_input(lp);
+                return None;
+            }
+            // The slow pointer lets go for good in this Ctrl hold: the focus went, a mode
+            // was cancelled (a dialog, a system menu), or the monitors' scale changed.
+            WM_KILLFOCUS | WM_CANCELMODE | WM_DPICHANGED => {
+                self.suspend_slow();
+                self.hide_key_tips();
+                return None;
+            }
+            WM_CLOSE => {
+                self.cancel_by(Cancel::WmClose);
+                return Some(LRESULT(0));
+            }
+            WM_PAINT => {
+                // SAFETY: our own window.
+                unsafe {
+                    let _ = ValidateRect(Some(hwnd), None);
+                }
+                self.redraw();
+                return Some(LRESULT(0));
+            }
+            WM_DISPLAYCHANGE => {
+                self.suspend_slow();
+                // A new rate, perhaps: the drags' refreshes are measured against it afresh.
+                for w in &mut self.windows {
+                    w.vblank.forget_rate();
+                }
+                self.cancel(CloseReason::DisplayChanged);
+                return None;
+            }
+            // The overlay lost the activation (WA_INACTIVE), or the focus went to another
+            // thread's window: gone to another program, the overlay cancels at once
+            // Windows answers the rest.
+            WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => {
+                self.suspend_slow();
+                self.focus_moved((self.foreground)(), false);
+                return None;
+            }
+            WM_ACTIVATEAPP if wp.0 == 0 => {
+                self.suspend_slow();
+                self.focus_moved((self.foreground)(), false);
+                return None;
+            }
+            // Activated: Ctrl may have been let go while the overlay had no key messages.
+            WM_ACTIVATE => {
+                self.sync_ctrl();
+                return None;
+            }
+            WM_TIMER if wp.0 == WATCH_TIMER => {
+                self.watch();
+                return Some(LRESULT(0));
+            }
+            WM_TIMER if wp.0 == SHELL_TIMER => {
+                self.on_shell_timer(hwnd);
+                return Some(LRESULT(0));
+            }
+            WM_TIMER if wp.0 == FADE_TIMER => {
+                self.on_fade_timer();
+                return Some(LRESULT(0));
+            }
+            WM_TIMER if wp.0 == TOOLTIP_TIMER => {
+                self.show_tip();
+                return Some(LRESULT(0));
+            }
+            WM_TIMER if wp.0 == HINT_TIMER => {
+                self.expire_hint(Instant::now());
+                return Some(LRESULT(0));
+            }
+            WM_TIMER if wp.0 == LOUPE_TIMER => {
+                self.on_loupe_timer(Instant::now());
+                return Some(LRESULT(0));
+            }
+            WM_TIMER if wp.0 == EXTRACT_TIMER => {
+                self.on_extract_timer();
+                return Some(LRESULT(0));
+            }
+            WM_OVERLAY_CLEAN => {
+                self.take_clean();
+                return Some(LRESULT(0));
+            }
+            WM_OVERLAY_HIDDEN => {
+                self.take_hidden();
+                return Some(LRESULT(0));
+            }
+            _ => {}
+        }
+        self.session.as_ref()?;
+        let origin = self.windows.iter().find(|w| w.hwnd == hwnd)?.monitor.bounds;
+        let at = |lp: LPARAM| {
+            let c = client_point(lp);
+            Point {
+                x: c.x + origin.left,
+                y: c.y + origin.top,
+            }
+        };
+        if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
+            self.mouse_shift = wp.0 & MK_SHIFT != 0;
+        }
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+        ) && self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.activation == Activation::Unfocused)
+        {
+            log_unfocused_button(hwnd, msg, at(lp));
+        }
+        // The user acts in the overlay: a focus loss from now on is theirs.
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+            && let Some(s) = self.session.as_mut()
+        {
+            s.handover = None;
+        }
+        match msg {
+            WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+                self.set_cursor();
+                Some(LRESULT(1))
+            }
+            WM_MOUSEMOVE => {
+                self.on_move(at(lp), wp.0 & MK_LBUTTON != 0);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                // SAFETY: our own window, on its thread.
+                unsafe { SetCapture(hwnd) };
+                self.on_down(at(lp));
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                // The press ends before the capture: ReleaseCapture sends WM_CAPTURECHANGED.
+                self.on_up(at(lp));
+                // SAFETY: plain call; releasing a capture we do not hold does nothing.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONDOWN => {
+                self.on_right_down(at(lp));
+                Some(LRESULT(0))
+            }
+            WM_MBUTTONDOWN => {
+                self.on_middle_down(at(lp));
+                Some(LRESULT(0))
+            }
+            // Swallowed: left to DefWindowProc, it would send WM_CONTEXTMENU.
+            WM_RBUTTONUP => Some(LRESULT(0)),
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wp.0 as u16;
+                if is_ctrl(vk) {
+                    self.on_ctrl(true);
+                }
+                if is_alt(vk) {
+                    // Bit 30: the key was already down (an auto-repeat).
+                    self.on_alt_down(lp.0 & (1 << 30) != 0);
+                }
+                let mods = Mods {
+                    ctrl: key_down(VK_CONTROL.0),
+                    shift: key_down(VK_SHIFT.0),
+                    alt: msg == WM_SYSKEYDOWN,
+                };
+                self.on_key(vk, mods).then_some(LRESULT(0))
+            }
+            // Only Ctrl's release matters (the lens while selecting); Windows answers it.
+            // And Alt's: alone, it shows or hides the access keys' tips; answered then, so
+            // Windows enters no menu mode.
+            WM_KEYUP | WM_SYSKEYUP => {
+                if is_ctrl(wp.0 as u16) {
+                    self.on_ctrl(false);
+                }
+                (is_alt(wp.0 as u16) && self.on_alt_up()).then_some(LRESULT(0))
+            }
+            // Alt+letter's character: the overlay has no menu to look it up in, so Windows
+            // would only beep.
+            WM_SYSCHAR => Some(LRESULT(0)),
+            // Ctrl+wheel zooms the lens while it shows; the overlay has no other wheel use.
+            WM_MOUSEWHEEL => {
+                let ctrl = wp.0 & MK_CONTROL.0 as usize != 0;
+                let delta = i32::from((wp.0 >> 16) as u16 as i16);
+                (ctrl && self.lens_wheel(delta)).then_some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets the pointer's shape for where it is (see [`pointer_shape`]) and returns it; `None`
+    /// when the overlay is closed or the shape could not be loaded.
+    fn set_cursor(&self) -> Option<Shape> {
+        let shape = self.shape_here()?;
+        let cursor = system_cursor(shape)?;
+        // SAFETY: a shared system cursor; plain call.
+        unsafe {
+            SetCursor(Some(cursor));
+        }
+        self.cursor_set.set(Some(shape));
+        Some(shape)
+    }
+
+    /// The pointer's shape for where it is now, `None` when the overlay is closed.
+    fn shape_here(&self) -> Option<Shape> {
+        self.shape_at(cursor_pos())
+    }
+
+    /// The pointer's shape at `p` (`None`: unknown), `None` when the overlay is closed.
+    fn shape_at(&self, p: Option<Point>) -> Option<Shape> {
+        let s = self.session.as_ref()?;
+        let on_controls = p.is_some_and(|p| over_controls(s, p));
+        let handle = if on_controls || s.picker.is_some() {
+            None
+        } else {
+            p.and_then(|p| s.selection.handle_at(p))
+        };
+        // With a drawing tool the inside of the selection draws: the arrow shows where ink
+        // lands (its tip). With something drawn the inside does not move: the arrow too.
+        let locked = p.is_some_and(|p| locks_move(s, p));
+        let selects_text = s.markup.scan_text_on();
+        let handle = handle.filter(|h| {
+            !(*h == Handle::Body && (s.markup.drawing_tool() || selects_text || locked))
+        });
+        let starts = p.is_some_and(|p| !on_controls && press_starts_selection(s, p));
+        Some(pointer_shape(on_controls, handle, starts))
+    }
+
+    /// Sets the shape again after something changed under a pointer that may not move (the
+    /// toolbar appears, the selection or the menu changes), when the pointer is on one of these
+    /// windows and no button is held: WM_SETCURSOR only comes with the next mouse move. While
+    /// a button is held, the shape stays as it was at the press, as with capture. When the
+    /// shape for where the pointer is has not changed, nothing is asked of Windows: most
+    /// redraws (a hover, an animation) leave it.
+    fn refresh_cursor(&self) {
+        let Some(s) = &self.session else { return };
+        if s.press.is_some() {
+            return;
+        }
+        if self
+            .shape_here()
+            .is_some_and(|shape| self.cursor_set.get() == Some(shape))
+        {
+            return;
+        }
+        let Some(p) = cursor_pos() else { return };
+        // SAFETY: a plain query.
+        let under = unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) };
+        if self.windows.iter().any(|w| w.hwnd == under) {
+            self.set_cursor();
+        }
+    }
+
+    /// The pointer moved to `p`; `button_down` is whether the main button is held (MK_LBUTTON).
+    /// When its handling began is kept meanwhile ([`State::move_at`]), for the log of the
+    /// frames it presents.
+    ///
+    /// In Window mode with no button held, the move is taken where the pointer is now (the
+    /// message's position may be older than what the compositor's clock last read, and
+    /// would bring back the highlight before it), and the pointer is watched on the
+    /// compositor's clock from here while it keeps moving ([`State::watch_pointer`]).
+    fn on_move(&mut self, p: Point, button_down: bool) {
+        // A release of Ctrl the overlay never saw (a focus loss, or no focus at all) hides
+        // the lens with the next move; a Ctrl held then shows it at once.
+        self.sync_ctrl();
+        let now = Instant::now();
+        self.move_at = Some(now);
+        let read = (!button_down && self.hovering())
+            .then(|| (self.pointer_now)())
+            .flatten();
+        let p = read.unwrap_or(p);
+        self.handle_move(p, button_down);
+        self.move_at = None;
+        let watch = read.is_some() && self.hovering();
+        match (&mut self.hover_watch, watch) {
+            (_, false) => self.hover_watch = None,
+            (Some(watch), true) => watch.message(p, now),
+            (None, true) => self.hover_watch = Some(PointerWatch::new(p, now)),
+        }
+    }
+
+    /// Window mode, or the colour picker, with no button held: the highlight (or the
+    /// picker's magnifier) follows the pointer. (The lens while selecting follows it by
+    /// itself, [`State::lens_at`].)
+    fn hovering(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            s.press.is_none() && (s.selection.mode() == Mode::Window || s.picker.is_some())
+        })
+    }
+
+    /// Whether the pointer is read at the compositor's next frame ([`State::watch_pointer`]).
+    fn watching(&self) -> bool {
+        self.hover_watch.is_some() && self.hovering()
+    }
+
+    /// At a compositor frame while the pointer moves in Window mode: reads where it is and,
+    /// when it moved since the last look or message, handles the move as a message would
+    /// (a highlight change presents at once on a window that can take a frame; a move that
+    /// changes nothing paints nothing). The watch ends once the pointer has stood still for
+    /// [`crate::pointer_watch::STILL_FOR`].
+    fn watch_pointer(&mut self) {
+        if !self.hovering() {
+            self.hover_watch = None;
+            return;
+        }
+        let pointer = (self.pointer_now)();
+        let now = Instant::now();
+        let Some(watch) = &mut self.hover_watch else {
+            return;
+        };
+        match watch.look(pointer, now) {
+            Look::Moved(p) => {
+                self.move_at = Some(now);
+                self.move_by_clock = true;
+                self.handle_move(p, false);
+                self.move_at = None;
+                self.move_by_clock = false;
+            }
+            Look::Still => {}
+            Look::Done => self.hover_watch = None,
+        }
+    }
+
+    fn handle_move(&mut self, p: Point, button_down: bool) {
+        let mods = snip_draw::Mods {
+            shift: self.mouse_shift,
+        };
+        let lens_before = self.lens_at();
+        let Some(s) = &mut self.session else { return };
+        if s.press.is_some() && !button_down {
+            // The release went elsewhere (the capture was lost, or the button came up over
+            // another window): without this, the drag would follow the pointer with no button
+            // held until the next click.
+            self.on_lost_release(p);
+            return;
+        }
+        if s.picker.is_some() {
+            self.picker_move(p);
+            return;
+        }
+        if s.press == Some(Press::Markup) {
+            s.markup_at = Some(p);
+            if s.markup.inking() && s.ink.is_some() {
+                let time = (self.message_time)();
+                self.add_ink(MovePoint { at: p, time }, false);
+                return;
+            }
+            // A stroke, the slider or a press on a button: no hover meanwhile.
+            match s
+                .markup
+                .route_pointer(&s.selection, p, PointerKind::Move, mods)
+            {
+                Route::ToTool(effect) => self.drawn(effect, false),
+                Route::ToFlyout(ControlId::Thickness | ControlId::BlurStrength) => {
+                    // The intensity restyles a selected blur: its pixels repaint.
+                    let effect = s.markup.slide(p.x, &self.layout);
+                    self.drawn(effect, true);
+                }
+                Route::ToText => self.select_words(p, false),
+                _ => {}
+            }
+            return;
+        }
+        // A bar that is away takes no hover.
+        let away = bar_away(s);
+        let mut hover_changed = s.bar.hover((!away).then_some(p));
+        hover_changed |= s.markup.hover(Some(p));
+        // A QR chip's button looks hovered, unless a bar or the flyout lies over it.
+        let chip_hover =
+            (s.press.is_none() && !over_capture_bar(s, p) && !s.markup.over_controls(p))
+                .then(|| chip_at(s, p).and_then(|(_, b)| b))
+                .flatten();
+        if chip_hover != s.scan.shared.chip_hover {
+            s.scan.shared.chip_hover = chip_hover;
+            hover_changed = true;
+        }
+        // The chip under the pointer outlines its code.
+        let chip_over =
+            (s.press.is_none() && !over_capture_bar(s, p) && !s.markup.over_controls(p))
+                .then(|| shown_chips(s).iter().rposition(|c| c.rect.contains(p)))
+                .flatten();
+        if chip_over != s.scan.chip_over {
+            s.scan.chip_over = chip_over;
+            hover_changed = true;
+        }
+        let to_selection = match s.press {
+            Some(Press::Selection) => true,
+            Some(Press::Controls | Press::Swallowed | Press::Markup | Press::Chip(_)) => false,
+            None => !over_controls(s, p),
+        };
+        let outcome = if to_selection {
+            s.selection.on_pointer(Pointer::Move(p))
+        } else {
+            Outcome::None
+        };
+        let pressed = s.press.is_some();
+        if !pressed {
+            hover_changed |= self.track_tip(Some(p));
+        }
+        // The lens while selecting follows the pointer, the drag at its pace: where it is,
+        // where it was.
+        self.pace_loupe(p);
+        hover_changed |= self.lens_at() != lens_before;
+        match outcome {
+            Outcome::None if hover_changed => self.redraw(),
+            other => self.apply(other),
+        }
+    }
+
+    /// Adds to the stroke the pointer's positions up to `m` ([`InkTrail::take`]) and marks
+    /// what they changed for the next frame.
+    fn add_ink(&mut self, m: MovePoint, ahead: bool) {
+        let mods = snip_draw::Mods {
+            shift: self.mouse_shift,
+        };
+        let history = self.move_history;
+        let Some(s) = &mut self.session else { return };
+        let Some(ink) = &mut s.ink else { return };
+        let mut effect = Effect::None;
+        for q in ink.take(m, ahead, history) {
+            if let Route::ToTool(e) =
+                s.markup
+                    .route_pointer(&s.selection, q, PointerKind::Move, mods)
+                && e != Effect::None
+            {
+                effect = e;
+            }
+        }
+        self.drawn(effect, false);
+    }
+
+    fn on_down(&mut self, p: Point) {
+        self.hide_tip();
+        self.hide_hint();
+        self.hide_key_tips();
+        self.drop_toolbar_focus();
+        let mods = snip_draw::Mods {
+            shift: self.mouse_shift,
+        };
+        let Some(s) = &mut self.session else { return };
+        // Anything done after a start-over keeps it: Ctrl+Z no longer brings it back.
+        s.start_over = None;
+        if s.bar.menu_open() && !over_capture_bar(s, p) {
+            s.bar.click(p);
+            s.press = Some(Press::Swallowed);
+            self.redraw();
+            return;
+        }
+        if over_capture_bar(s, p) {
+            s.press = Some(Press::Controls);
+            if let Some(id) = s.bar.hit(p) {
+                press_look(&mut s.bar, id);
+            }
+            self.redraw();
+            return;
+        }
+        // The colour picker: a click on the screen fixes the colour under it.
+        if s.picker.is_some() {
+            s.press = Some(Press::Swallowed);
+            self.pick_at(p);
+            return;
+        }
+        // A QR chip, under the toolbar and its flyout: its buttons act on release.
+        if !s.markup.over_controls(p)
+            && let Some((_, button)) = chip_at(s, p)
+        {
+            s.markup.close_flyout();
+            s.press = Some(match button {
+                Some(id) => {
+                    chip_look(s, id, ControlState::Pressed);
+                    Press::Chip(id)
+                }
+                None => Press::Swallowed,
+            });
+            self.redraw();
+            return;
+        }
+        // With something drawn, a press that would start a new selection or move this one is
+        // held back, and shows it.
+        if holds_back(s, p) || locks_move(s, p) {
+            let what = if holds_back(s, p) {
+                "outside"
+            } else {
+                "inside"
+            };
+            s.press = Some(Press::Swallowed);
+            s.markup.close_flyout();
+            self.held_back(p, what);
+            return;
+        }
+        // Quick markup first: its toolbar and flyout, then a drawing tool inside the
+        // selection; a handle, the outside and, without a tool, the inside go on to the
+        // selection.
+        let route = s
+            .markup
+            .route_pointer(&s.selection, p, PointerKind::Down, mods);
+        if route != Route::ToSelection {
+            s.press = Some(Press::Markup);
+            s.markup_at = Some(p);
+            s.ink = s.markup.inking().then(|| {
+                InkTrail::new(MovePoint {
+                    at: p,
+                    time: (self.message_time)(),
+                })
+            });
+            match route {
+                Route::ToTool(effect) => self.drawn(effect, false),
+                Route::ToToolbar(id) => {
+                    if let Some(bar) = s.markup.shown_toolbar_mut() {
+                        press_look(bar, id);
+                    }
+                    self.redraw();
+                }
+                Route::ToFlyout(id) => {
+                    let mut effect = Effect::None;
+                    if matches!(id, ControlId::Thickness | ControlId::BlurStrength) {
+                        effect = s.markup.slide(p.x, &self.layout);
+                    }
+                    self.drawn(effect, true);
+                }
+                Route::ToText => self.select_words(p, true),
+                Route::Swallowed | Route::ToSelection => self.redraw(),
+            }
+            return;
+        }
+        s.press = Some(Press::Selection);
+        s.drag = Some(DragFrames::starting());
+        let outcome = s.selection.on_pointer(Pointer::Down(p));
+        self.start_loupe_pace(p);
+        self.reset_latches();
+        self.latch.margin.begin_drag();
+        self.apply(outcome);
+    }
+
+    fn on_up(&mut self, p: Point) {
+        let mods = snip_draw::Mods {
+            shift: self.mouse_shift,
+        };
+        // A stroke first takes the path up to where it ends.
+        let inking = self.session.as_ref().is_some_and(|s| {
+            s.press == Some(Press::Markup) && s.markup.inking() && s.ink.is_some()
+        });
+        if inking {
+            let time = (self.message_time)();
+            self.add_ink(MovePoint { at: p, time }, false);
+        }
+        let Some(s) = &mut self.session else { return };
+        s.ink = None;
+        let press = s.press.take();
+        if press.is_some() {
+            flush_trace(&mut s.trace);
+        }
+        match press {
+            Some(Press::Controls) => {
+                release_looks(&mut s.bar);
+                let response = s.bar.click(p);
+                self.respond(response);
+            }
+            Some(Press::Markup) => {
+                let route = s
+                    .markup
+                    .route_pointer(&s.selection, p, PointerKind::Up, mods);
+                if let Some(bar) = s.markup.shown_toolbar_mut() {
+                    release_looks(bar);
+                }
+                match route {
+                    Route::ToTool(effect) => self.drawn(effect, true),
+                    Route::ToToolbar(id) => match s.markup.click_toolbar(id, &self.layout) {
+                        Some(effect) => {
+                            // Made again for the new tool: the pointer is still on it.
+                            s.markup.hover(Some(p));
+                            self.drawn(effect, true);
+                        }
+                        // Copy, Save as, Discard.
+                        None => self.activate(id),
+                    },
+                    Route::ToFlyout(ControlId::Thickness | ControlId::BlurStrength) => {
+                        self.redraw();
+                    }
+                    Route::ToFlyout(ControlId::TextMenu(item)) => {
+                        s.markup.close_flyout();
+                        self.text_menu_item(item);
+                    }
+                    Route::ToFlyout(ControlId::RemoveAllRedactions) => {
+                        s.markup.close_flyout();
+                        self.edit_redactions(|_, doc, _| remove_all_redactions(doc).into());
+                    }
+                    Route::ToFlyout(id) => {
+                        let effect = s.markup.click_flyout(id, p, &self.layout);
+                        s.markup.hover(Some(p));
+                        self.drawn(effect, true);
+                    }
+                    // The moves selected the words.
+                    Route::ToText => {}
+                    Route::Swallowed | Route::ToSelection => self.redraw(),
+                }
+            }
+            Some(Press::Selection) => {
+                // A nudge's lens ends with the drag: on the selection that stands, the lens
+                // shows only for the arrows' own moves of it.
+                s.nudged_until = None;
+                s.markup
+                    .route_pointer(&s.selection, p, PointerKind::Up, mods);
+                log_drag(s.drag.take(), &self.latch);
+                let outcome = s.selection.on_pointer(Pointer::Up(p));
+                self.reset_latches();
+                self.drag_ended();
+                self.apply(outcome);
+                self.show_deferred();
+            }
+            Some(Press::Chip(id)) => {
+                chip_look(s, id, ControlState::Normal);
+                if chip_at(s, p).and_then(|(_, b)| b) == Some(id) {
+                    self.click_chip(id);
+                } else {
+                    self.redraw();
+                }
+            }
+            Some(Press::Swallowed) | None => {}
+        }
+    }
+
+    /// The drawing may have changed (`effect`, from Quick markup): what it changed is
+    /// marked on every window for its next frame, Undo and Redo follow the history, and the
+    /// windows repaint when anything shows differently (always with `repaint`: the toolbar
+    /// or a flyout changed too).
+    fn drawn(&mut self, effect: Effect, repaint: bool) {
+        let Some(s) = &mut self.session else { return };
+        if effect == Effect::Changed {
+            s.markup.refresh_toolbar();
+        }
+        let dirty = s.markup.take_dirty_parts();
+        for w in &mut self.windows {
+            for &d in &dirty {
+                add_part(&mut w.drawing_dirty, d, snip_draw::CHANGED_PARTS);
+            }
+        }
+        if repaint || effect != Effect::None || !dirty.is_empty() {
+            self.redraw();
+        }
+    }
+
+    /// The right button went down at `p`: in Rectangle and Freeform modes the selection, the
+    /// toolbar and any drag of the selection under way go, as when the overlay opened; the
+    /// overlay stays open ([`Selection::clear`]). The left button's release then does
+    /// nothing. With something drawn, that takes a second right-click while the first one's
+    /// hint shows ([`State::feedback`]), or one while a held-back press's hint does. During
+    /// a stroke it drops the stroke. On the bar or the toolbar, while the menu is open, and
+    /// during a press on them, it does nothing: they take only the main button.
+    fn on_right_down(&mut self, p: Point) {
+        self.hide_key_tips();
+        let Some(s) = &mut self.session else { return };
+        // The selection waits unseen while the colour picker is open.
+        if s.picker.is_some() {
+            return;
+        }
+        match s.press {
+            Some(Press::Selection) => {}
+            Some(Press::Markup) => {
+                if s.markup.holds_tool() {
+                    let effect = s.markup.cancel();
+                    self.drawn(effect, false);
+                }
+                return;
+            }
+            None if !s.bar.menu_open() && !over_controls(s, p) => {}
+            Some(Press::Controls | Press::Swallowed | Press::Chip(_)) | None => return,
+        }
+        // In Scan text mode, on a redaction or a word it opens the text menu;
+        // elsewhere it starts over as below.
+        if s.press.is_none() && self.open_text_menu(p) {
+            return;
+        }
+        let Some(s) = &mut self.session else { return };
+        // With something drawn or words found, the first right-click only asks for a second
+        // one, so a lone right-click can't lose the work.
+        // TODO: observe whether Snipping Tool does the same.
+        let starts_over = matches!(s.selection.mode(), Mode::Rectangle | Mode::Freeform)
+            && s.selection.region().is_some();
+        if starts_over && s.quick_markup && has_work(s) && !s.armed {
+            s.start_over = None;
+            self.feedback(p, START_OVER_AGAIN_HINT, "right-click");
+            return;
+        }
+        self.hide_hint();
+        let Some(s) = &mut self.session else { return };
+        let earlier =
+            (s.press.is_none() && s.selection.region().is_some()).then(|| s.selection.clone());
+        let outcome = s.selection.clear();
+        if outcome == Outcome::None {
+            return;
+        }
+        // Starting over starts the drawing over too. Right
+        // after it, Ctrl+Z brings back the selection with its drawing and the drawing's
+        // whole history; anything else done first lets them go. A right-click that cancels
+        // a drag under way clears the drawing as one undo step instead.
+        // TODO: observe whether Snipping Tool keeps the drawing.
+        let cleared = match earlier {
+            Some(selection) => {
+                // Words found go with the selection, kept for Ctrl+Z.
+                let words = if s.scan.words {
+                    Some((self.text.take(), std::mem::take(&mut s.scan)))
+                } else {
+                    self.text.cancel();
+                    s.scan = Scan::default();
+                    None
+                };
+                let markup = s.markup.start_over();
+                s.start_over = Some(StartedOver {
+                    selection,
+                    markup,
+                    words,
+                });
+                Effect::Changed
+            }
+            None => s.markup.clear_drawing(),
+        };
+        if s.press.take().is_some() {
+            s.markup.lost_release(p);
+            log_drag(s.drag.take(), &self.latch);
+            flush_trace(&mut s.trace);
+            self.reset_latches();
+        }
+        self.drawn(cleared, false);
+        self.apply(outcome);
+        self.show_deferred();
+    }
+
+    /// The middle button went down at `p`: it starts nothing on the overlay; with something
+    /// drawn, outside the selection it shows the press was held back, as the main button's.
+    fn on_middle_down(&mut self, p: Point) {
+        self.hide_tip();
+        self.hide_hint();
+        self.hide_key_tips();
+        let Some(s) = &mut self.session else { return };
+        if s.press.is_none() && holds_back(s, p) {
+            s.start_over = None;
+            self.held_back(p, "middle");
+        }
+    }
+
+    /// Ends a press whose release never came, with the pointer at `p`: a drag of the selection
+    /// ends there, as if released, and so does a stroke; a press on a control clicks nothing.
+    fn on_lost_release(&mut self, p: Point) {
+        let Some(s) = &mut self.session else { return };
+        let press = s.press.take();
+        if press.is_some() {
+            flush_trace(&mut s.trace);
+        }
+        match press {
+            Some(Press::Controls) => {
+                release_looks(&mut s.bar);
+                self.redraw();
+            }
+            Some(Press::Chip(id)) => {
+                chip_look(s, id, ControlState::Normal);
+                self.redraw();
+            }
+            Some(Press::Markup) => {
+                if let Some(bar) = s.markup.shown_toolbar_mut() {
+                    release_looks(bar);
+                }
+                let effect = s.markup.lost_release(p);
+                self.drawn(effect, true);
+            }
+            Some(Press::Selection) => {
+                s.markup.lost_release(p);
+                log_drag(s.drag.take(), &self.latch);
+                let outcome = s.selection.on_pointer(Pointer::Up(p));
+                self.reset_latches();
+                self.drag_ended();
+                self.apply(outcome);
+                self.show_deferred();
+            }
+            Some(Press::Swallowed) | None => {}
+        }
+        // SAFETY: plain call; releasing a capture we do not hold does nothing.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+
+    /// A key press with the modifiers `mods`; true when the overlay used it.
+    fn on_key(&mut self, vk: u16, mods: Mods) -> bool {
+        self.hide_tip();
+        self.hide_hint();
+        // A shortcut with Ctrl (not an arrow: those nudge with it) shows no lens for that
+        // hold of Ctrl.
+        if mods.ctrl && !is_modifier(vk) && !is_arrow(vk) {
+            self.ctrl_chord();
+        }
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        // Right after a start-over, Ctrl+Z brings back what it cleared; any other key (not
+        // a modifier on its own) lets it go.
+        if !is_modifier(vk) {
+            // The user acts in the overlay: a focus loss from now on is theirs.
+            s.handover = None;
+            let start_over = s.start_over.take();
+            if let Some(StartedOver {
+                selection,
+                markup,
+                words,
+            }) = start_over
+                && mods.ctrl
+                && vk == u16::from(b'Z')
+                && s.press.is_none()
+                && s.picker.is_none()
+            {
+                s.selection.restore(selection);
+                s.markup.restore(markup);
+                match words {
+                    // The words come back with Scan text mode as it was; their highlights
+                    // repaint.
+                    Some((state, mut scan)) => {
+                        scan.shared.revision = scan.shared.revision.max(s.scan.shared.revision) + 1;
+                        s.scan = scan;
+                        self.text.restore(state);
+                    }
+                    // No words went with the start-over: Scan text starts again from a click.
+                    None => s.markup.set_scan_text(false),
+                }
+                self.drawn(Effect::Changed, true);
+                self.apply(Outcome::Redraw);
+                return true;
+            }
+        }
+        // Access keys come first: with the tips shown a letter is theirs, and Esc hides them.
+        if self.access_key(vk, mods) {
+            return true;
+        }
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let menu_open = s.bar.menu_open();
+        let Mods { ctrl, shift, alt } = mods;
+        if s.picker.is_some() {
+            return self.picker_key(vk, mods);
+        }
+        // The Quick markup toolbar's focus and its flyout's, where they are.
+        if self.toolbar_key(vk, mods) {
+            return true;
+        }
+        // With a shape selected the arrows (not Alt+Down: the mode menu) are the shape's,
+        // before keyboard selection, the pointer's nudge and the mode menu.
+        if self.shape_arrow(vk, mods) {
+            return true;
+        }
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let region = s.selection.region().cloned();
+        // While the capture bar is away its buttons take no keys: no focus on one of them,
+        // Tab and Alt+Down do not reach it.
+        let away = bar_away(s);
+        if away
+            && s.focus
+                .is_some_and(|f| s.bar.controls.iter().any(|c| c.id == f))
+        {
+            s.focus = None;
+        }
+        match vk {
+            v if (v == VK_TAB.0 || (v == VK_DOWN.0 && alt)) && away => return false,
+            v if v == VK_ESCAPE.0 => {
+                if menu_open {
+                    s.bar.key(s.focus, MenuKey::Escape);
+                    self.redraw();
+                } else if s.press == Some(Press::Markup) && s.markup.holds_tool() {
+                    // A stroke or a shape under way goes; the overlay stays.
+                    let effect = s.markup.cancel();
+                    self.drawn(effect, true);
+                } else if s.markup.close_flyout() {
+                    self.redraw();
+                } else if !self.end_keyboard_selection(false) {
+                    // Keyboard selection takes the first Esc; the next closes. On a standing
+                    // selection, moved by the arrows or not, the first closes.
+                    let hook = self.key_from_hook;
+                    self.cancel_by(Cancel::Escape { hook });
+                }
+            }
+            v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
+                let key = if v == VK_RETURN.0 {
+                    MenuKey::Enter
+                } else {
+                    MenuKey::Space
+                };
+                if menu_open || s.focus.is_some_and(|f| s.bar.is_dropdown(f)) {
+                    let response = s.bar.key(s.focus, key);
+                    self.respond(response);
+                } else if let Some(id) = s.focus {
+                    self.activate(id);
+                } else if key == MenuKey::Enter && s.selection.keyboard_rect().is_some() {
+                    // Enter selects keyboard selection's rectangle, as a release would.
+                    self.end_keyboard_selection(true);
+                } else if key == MenuKey::Enter && region.is_none() {
+                    // With nothing selected, Enter starts keyboard selection (Rectangle).
+                    self.start_keyboard_selection();
+                } else if key == MenuKey::Enter && region.is_some() && s.video {
+                    self.start_recording();
+                } else if let (MenuKey::Enter, Some(region), None) = (key, region, s.extractor) {
+                    let drawing = capture_drawing(s);
+                    self.finish(OverlayResult::Copy(region, drawing));
+                }
+            }
+            v if v == VK_DOWN.0 && alt => {
+                let response = s.bar.key(s.focus, MenuKey::AltDown);
+                self.respond(response);
+            }
+            v if (v == VK_UP.0 || v == VK_DOWN.0) && menu_open => {
+                let key = if v == VK_UP.0 {
+                    MenuKey::Up
+                } else {
+                    MenuKey::Down
+                };
+                s.bar.key(s.focus, key);
+                self.redraw();
+            }
+            v if v == VK_TAB.0 => {
+                s.focus = Some(s.bar.next_focus(s.focus, shift));
+                self.redraw();
+            }
+            // With words selected, Ctrl+C copies them and the overlay stays.
+            v if ctrl
+                && v == u16::from(b'C')
+                && s.markup.scan_text_on()
+                && s.scan.shared.selected.is_some() =>
+            {
+                self.copy_selected_text();
+            }
+            // The Text extractor never copies or saves the picture: Ctrl+C with
+            // no word selected copies all the text, Ctrl+S and Ctrl+E do nothing.
+            v if ctrl && v == u16::from(b'C') && s.extractor.is_some() => self.copy_all_text(),
+            v if ctrl
+                && (v == u16::from(b'S') || v == u16::from(b'E'))
+                && s.extractor.is_some() => {}
+            v if ctrl && v == u16::from(b'A') => {
+                if !s.markup.scan_text_on() {
+                    return false;
+                }
+                self.select_all_words();
+            }
+            // The Record side copies, saves and draws nothing.
+            v if ctrl
+                && s.video
+                && (v == u16::from(b'C') || v == u16::from(b'S') || v == u16::from(b'E')) => {}
+            v if ctrl && v == u16::from(b'C') => {
+                if let Some(region) = region {
+                    let drawing = capture_drawing(s);
+                    self.finish(OverlayResult::Copy(region, drawing));
+                }
+            }
+            v if ctrl && v == u16::from(b'S') => {
+                if let Some(region) = region {
+                    let drawing = capture_drawing(s);
+                    self.finish(OverlayResult::SaveAs(region, drawing));
+                }
+            }
+            v if ctrl && v == u16::from(b'E') => self.toggle_quick_markup(),
+            // Ctrl+U chooses Blur ("Blur (Ctrl+U)"), with the toolbar shown.
+            v if ctrl && v == u16::from(b'U') => match s.markup.choose_blur(&self.layout) {
+                Some(effect) => self.drawn(effect, true),
+                None => return false,
+            },
+            // Ctrl+W chooses Select ("Select (Ctrl + W)"), with the toolbar shown.
+            v if ctrl && v == u16::from(b'W') => match s.markup.choose_select(&self.layout) {
+                Some(effect) => self.drawn(effect, true),
+                None => return false,
+            },
+            // Undo cancels a stroke under way first: the rest of its drag
+            // draws nothing.
+            v if ctrl && v == u16::from(b'Z') => {
+                let effect = s.markup.undo();
+                self.drawn(effect, false);
+            }
+            v if ctrl && v == u16::from(b'Y') => {
+                let effect = s.markup.redo();
+                self.drawn(effect, false);
+            }
+            v if v == VK_DELETE.0 => {
+                if s.markup.delete_selected() {
+                    self.drawn(Effect::Changed, true);
+                }
+            }
+            // During keyboard selection, and on a standing rectangle, the arrows move and
+            // resize it, Ctrl+arrows by ten.
+            v if !alt && self.keyboard_selection_has_arrows() => {
+                return self.keyboard_selection_arrow(v, ctrl, shift);
+            }
+            // On a standing freeform shape they do nothing: the pointer stays still too.
+            v if !alt && is_arrow(v) && self.freeform_stands() => {}
+            // Before the press and during a drag, the arrows nudge the pointer in Rectangle
+            // and Freeform modes, with Ctrl held too ([`State::nudge`]).
+            v if !alt => return self.nudge(v, shift),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A turn of the loop's wait for frames: `signalled` is the handle that woke it, `None`
+    /// when it timed out.
+    ///
+    /// During a drag with late latching on ([`late_latch`]), a window whose frame signal
+    /// comes with a frame to paint does not paint it now: it waits for the latch timer, set
+    /// for the compositor's next frame less the margin ([`latch_window`]); moves
+    /// meanwhile only mark it stale. When the timer fires, the pointer is sampled and the
+    /// frame painted. The swap chain's frame statistics after each frame tell whether the
+    /// frames make their refreshes, which widens or narrows the margin, or gives up late
+    /// latching for the rest of the drag ([`Margin::observe`]).
+    fn on_frame(&mut self, signalled: Option<HANDLE>) {
+        // The Text extractor's next step, at the first frame it is due.
+        self.extractor_due(Instant::now());
+        let frame_driven = self.frame_driven();
+        let latching = self.latches() && self.latch.timer.is_some() && !self.latch.margin.gave_up();
+        if let Some(timer) = &mut self.latch.timer
+            && signalled == Some(timer.handle())
+        {
+            timer.fired();
+        }
+        let mut held_now = false;
+        let woke = self.turn.map(|t| t.woke);
+        let woke_qpc = self.turn.and_then(|t| t.woke_qpc);
+        let trace_on = frame_trace::on();
+        for w in &mut self.windows {
+            // The wait took this signal: the display can take a frame, whether or not this
+            // window paints one now (the next input may paint it at once).
+            if signalled.is_none() || w.pacer().frame_waitable() != signalled {
+                continue;
+            }
+            w.signal_taken = true;
+            let seen = Instant::now();
+            w.took = Some((Taker::LoopWait, seen));
+            w.signal_seen = Some(woke.unwrap_or(seen));
+            if trace_on {
+                w.signal_qpc = Some(woke_qpc.unwrap_or_else(vblank_guard::qpc_now));
+                w.guard_look = None;
+            }
+            if latching && w.stale && w.latch.is_none() {
+                let clock = w.stack.compositor_clock();
+                w.latch = latch_window(w, clock, self.latch.margin.get());
+                held_now |= w.latch.is_some();
+            }
+        }
+        // Late-latched frames whose time has come: the timer fired (or the wait timed out).
+        let now = Instant::now();
+        let mut due = false;
+        for w in &mut self.windows {
+            if !frame_driven {
+                // The drag ended while a frame waited: it shows as other frames do.
+                w.latch = None;
+            } else if let Some(l) = &mut w.latch
+                && !l.due
+                && l.at <= now + late_latch::DUE_SLACK
+            {
+                l.due = true;
+                due = true;
+            }
+        }
+        // Window mode: a highlight change since the last frame shows now, if its window can
+        // take a frame.
+        self.watch_pointer();
+        // The frame of a window that paints now shows the pointer where it is now; not
+        // needed when the window signalled waits for its time.
+        if due || (signalled.is_some() && !held_now) {
+            self.catch_up_pointer();
+        }
+        // A drag's frame whose signal came just before the display's next refresh waits
+        // until just past it, then shows the pointer where it is then ([`vblank_guard`]).
+        if frame_driven && !latching && !held_now && self.wait_past_vblank(signalled) {
+            self.catch_up_pointer();
+        }
+        if self.animating() {
+            // When the wait timed out, only windows whose display can take a frame paint one
+            // (or that showed none yet): presenting to one that cannot would block the
+            // thread until it can.
+            let painted = self.paint_windows(
+                Taker::Frame,
+                |w| w.stale,
+                |t, shown, taken| {
+                    if taken {
+                        Go::Taken
+                    } else if t.frame_ready() {
+                        Go::Ready
+                    } else if signalled.is_none() && !shown {
+                        Go::First
+                    } else {
+                        Go::Wait
+                    }
+                },
+            );
+            if painted.is_err() {
+                self.cancel_by(Cancel::Broken("a frame failed to paint"));
+                self.end_exit(false);
+            }
+        }
+        // A due frame with nothing to paint (the pointer back where it was) is done with.
+        for w in &mut self.windows {
+            if w.latch.is_some_and(|l| l.due) {
+                w.latch = None;
+            }
+        }
+        self.arm_latch_timer();
+    }
+
+    /// During a drag, before the frame of the window whose frame signal the loop's wait
+    /// just took (`signalled`): when that window will paint and the display's next refresh
+    /// is less than [`vblank_guard::GUARD_US`] away, waits until just past it
+    /// ([`vblank_guard`]). Whether it waited.
+    fn wait_past_vblank(&mut self, signalled: Option<HANDLE>) -> bool {
+        if signalled.is_none() {
+            return false;
+        }
+        let freq = vblank_guard::qpc_freq();
+        let now = vblank_guard::qpc_now();
+        let trace_on = frame_trace::on();
+        let mut until = None;
+        for w in &mut self.windows {
+            if !w.stale || w.pacer().frame_waitable() != signalled {
+                continue;
+            }
+            until = w.vblank.wait_until(now, freq);
+            if trace_on {
+                w.guard_look = Some(GuardLook { at: now, until });
+            }
+            if until.is_some() {
+                break;
+            }
+        }
+        let Some(until) = until else {
+            return false;
+        };
+        vblank_guard::spin_until(until);
+        if let Some(drag) = self.session.as_mut().and_then(|s| s.drag.as_mut()) {
+            drag.waited_for_vblank();
+        }
+        true
+    }
+
+    /// Arms the latch timer for the earliest late-latched frame that waits, or disarms it
+    /// when none does.
+    fn arm_latch_timer(&mut self) {
+        let frame_driven = self.frame_driven();
+        let next = self
+            .windows
+            .iter()
+            .filter_map(|w| w.latch.filter(|l| frame_driven && !l.due).map(|l| l.at))
+            .min();
+        if let Some(timer) = &mut self.latch.timer {
+            match next {
+                Some(at) => timer.arm(at),
+                None => timer.disarm(),
+            }
+        }
+    }
+
+    /// A drag starts or ends: no frame waits for its late latch.
+    fn reset_latches(&mut self) {
+        for w in &mut self.windows {
+            w.latch = None;
+            w.refresh_hz = None;
+        }
+        if let Some(timer) = &mut self.latch.timer {
+            timer.disarm();
+        }
+    }
+
+    fn respond(&mut self, response: BarResponse) {
+        match response {
+            BarResponse::Activated(id) => self.activate(id),
+            BarResponse::Handled | BarResponse::Ignored => self.redraw(),
+        }
+    }
+
+    fn activate(&mut self, id: ControlId) {
+        let Some(s) = &mut self.session else { return };
+        let region = s.selection.region().cloned();
+        if let Some(mode) = id.mode() {
+            // The menu already made `mode` the bar's.
+            s.markup.toolbar = None;
+            s.markup.close_flyout();
+            let outcome = s.selection.set_mode(mode);
+            self.apply(outcome);
+            return;
+        }
+        if self.activate_video(id) {
+            return;
+        }
+        let Some(s) = &mut self.session else { return };
+        match id {
+            ControlId::QuickMarkup => self.toggle_quick_markup(),
+            ControlId::ToolColorPicker => self.open_picker(),
+            ControlId::Back => self.close_picker(),
+            ControlId::FormatHex | ControlId::FormatRgb => {
+                if let (Some(p), Some(format)) = (s.picker.as_mut(), ColorFormat::of(id)) {
+                    p.format = format;
+                    self.picker_format = format;
+                }
+                self.picker_bar();
+                self.redraw();
+            }
+            ControlId::HexValue | ControlId::RgbValue => {
+                if let Some(p) = s.picker.as_ref()
+                    && let Some(text) = p.value()
+                {
+                    // Copied by hand: `last` copies in this format from now on.
+                    self.picker_last_copied = p.format;
+                    let at = s.bar.rect;
+                    self.finish(OverlayResult::ColorCopied { text, at });
+                }
+            }
+            ControlId::CopyOnClick => {
+                self.picker_copy_on_click = !self.picker_copy_on_click;
+                self.copy_on_click_changed = Some(self.picker_copy_on_click);
+                self.picker_bar();
+                self.redraw();
+            }
+            ControlId::Close => self.cancel_by(Cancel::CloseButton),
+            ControlId::Discard => self.cancel_by(Cancel::DiscardButton),
+            // A toggle: a second click ends Scan text mode.
+            ControlId::ScanText if s.markup.scan_text_on() => self.leave_scan_text(),
+            ControlId::ScanText => self.start_scan(),
+            ControlId::CopyAllText => self.copy_all_text(),
+            ControlId::CopySelectedText => self.copy_selected_text(),
+            ControlId::QuickRedact => self.quick_redact(),
+            ControlId::ExtractorAutoCopy | ControlId::ExtractorRemoveLineBreaks => {
+                self.toggle_extractor(id);
+            }
+            ControlId::Copy => {
+                if let Some(region) = region {
+                    let drawing = capture_drawing(s);
+                    self.finish(OverlayResult::Copy(region, drawing));
+                }
+            }
+            ControlId::Save => {
+                if let Some(region) = region {
+                    let drawing = capture_drawing(s);
+                    self.finish(OverlayResult::SaveAs(region, drawing));
+                }
+            }
+            // The drop-down opens on its own.
+            _ => self.redraw(),
+        }
+    }
+
+    fn toggle_quick_markup(&mut self) {
+        self.cancel_scan();
+        let Some(s) = &mut self.session else { return };
+        s.markup.set_scan_text(false);
+        s.quick_markup = !s.quick_markup;
+        if let Some(c) = s
+            .bar
+            .controls
+            .iter_mut()
+            .find(|c| c.id == ControlId::QuickMarkup && c.state != ControlState::Disabled)
+        {
+            c.state = if s.quick_markup {
+                ControlState::Checked
+            } else {
+                ControlState::Normal
+            };
+        }
+        self.redraw();
+    }
+
+    fn apply(&mut self, outcome: Outcome) {
+        // Any change of the selection (a move, a resize, a new one) drops its words and a
+        // scan under way, and ends Scan text mode.
+        if let Some(s) = &self.session
+            && let Some(scanned) = &s.scan.region
+            && s.selection.region() != Some(scanned)
+        {
+            self.cancel_scan();
+            if let Some(s) = &mut self.session {
+                s.markup.set_scan_text(false);
+                // The Text extractor's glow and words go with them.
+                s.extraction = s.extraction.cleared();
+            }
+        }
+        let Some(s) = &mut self.session else { return };
+        // A menu opened by keys before a drag sent the capture bar away closes with it, so
+        // the next click is the screen's, not swallowed by a menu no one sees.
+        if s.bar.menu_open() && bar_away(s) {
+            s.bar.close_menu();
+        }
+        match outcome {
+            Outcome::None => {}
+            Outcome::Redraw => {
+                // No region (a new selection drawn in place of it, or cleared): no toolbar.
+                // The release places a new one for the new selection.
+                if s.selection.region().is_none() {
+                    s.markup.toolbar = None;
+                    s.markup.close_flyout();
+                }
+                // A move or resize of the selection: the toolbar follows it.
+                let bounds = s.selection.region().map(region_bounds);
+                let dragging = s.press == Some(Press::Selection);
+                let step = s
+                    .markup
+                    .toolbar
+                    .as_ref()
+                    .map(|strip| strip_step(strip, bounds, dragging));
+                match step {
+                    None | Some(StripStep::Keep) => {}
+                    Some(StripStep::Hide) => {
+                        if let Some(strip) = &mut s.markup.toolbar {
+                            strip.hidden = true;
+                        }
+                        s.markup.close_flyout();
+                    }
+                    Some(StripStep::Show) => {
+                        if let Some(strip) = &mut s.markup.toolbar {
+                            strip.hidden = false;
+                            strip.bar.hover(cursor_pos());
+                        }
+                    }
+                    Some(StripStep::Place(bounds)) => {
+                        s.markup.close_flyout();
+                        s.markup.place_toolbar(&self.layout, bounds);
+                        s.markup.hover(cursor_pos());
+                    }
+                }
+                self.redraw();
+            }
+            Outcome::Cancelled => self.cancel_by(Cancel::Selection),
+            Outcome::Selected(region) => {
+                // The Text extractor reads the rectangle's text instead.
+                if s.extractor.is_some() {
+                    self.extract();
+                    return;
+                }
+                // The Record side: the Start bar comes where Quick markup's toolbar goes.
+                if s.video {
+                    s.markup.place_toolbar(&self.layout, region_bounds(&region));
+                    self.redraw();
+                    return;
+                }
+                if !s.quick_markup {
+                    let drawing = capture_drawing(s);
+                    self.finish(OverlayResult::Copy(region, drawing));
+                    return;
+                }
+                let bounds = region_bounds(&region);
+                s.markup.place_toolbar(&self.layout, bounds);
+                self.redraw();
+            }
+        }
+    }
+}
+
+/// A mouse button pressed or let go on an overlay shown [`Activation::Unfocused`], whose
+/// `SetCapture` may not take while another program is in front: one line per press and
+/// release, with whether the window holds the mouse capture as the message comes.
+fn log_unfocused_button(hwnd: HWND, msg: u32, at: Point) {
+    let (button, down) = match msg {
+        WM_LBUTTONDOWN => ("left", true),
+        WM_LBUTTONUP => ("left", false),
+        WM_RBUTTONDOWN => ("right", true),
+        WM_RBUTTONUP => ("right", false),
+        _ => ("middle", true),
+    };
+    // SAFETY: plain call.
+    let captured = unsafe { GetCapture() } == hwnd;
+    info!(
+        button,
+        down,
+        x = at.x,
+        y = at.y,
+        captured,
+        "overlay: a mouse button without the focus"
+    );
+}
+
+/// The drawing a capture of session `s` carries: Quick markup's, only while it is on. With
+/// it off a capture goes out on release, and strokes drawn before it went off were never
+/// seen with this selection. TODO: observe whether Snipping
+/// Tool keeps them. A tool's drag under way is finished first, where it last went, so the
+/// capture holds it.
+fn capture_drawing(s: &mut Session) -> Option<Document> {
+    if s.press == Some(Press::Markup) && s.markup.holds_tool() {
+        s.ink = None;
+        let _ = s.markup.finish_drag();
+    }
+    if s.quick_markup {
+        s.markup.result()
+    } else {
+        None
+    }
+}
+
+/// What the watch timer does with the open overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchStep {
+    Stay,
+    /// The overlay is not in front: its keys come from the keyboard hook from now on, as
+    /// for an overlay opened without the focus.
+    KeysFromHook,
+    Close(CloseReason),
+    /// The focus went to another program: the overlay cancels as Esc does.
+    FocusLeft,
+    /// The focus went elsewhere while the shell hands the foreground back after a shell
+    /// surface's dismissal ([`shell::Handover`]): the overlay takes the foreground back, or,
+    /// refused it, takes its keys from the hook over what is in front.
+    Retake,
+}
+
+/// What the watch timer does, from the foreground window now (`foreground`, 0 for none;
+/// `ours` when it is one of the overlay's windows, `app` when it is any of snip's). No
+/// foreground window (a switch under way) or one of the overlay's changes nothing.
+///
+/// - Opened without the focus over `shown_over`: when another window is in front, the
+///   overlay closes. The user switched away (Alt+Tab, the Win key, a click on the taskbar);
+///   the overlay may now be hidden, and the hook would keep its keys from that window.
+/// - During the shell's handover after a shell surface's dismissal (`handover`, see
+///   [`shell::HANDOVER_GRACE`]), a focus loss that would close or cancel it takes the
+///   foreground back instead ([`WatchStep::Retake`]).
+/// - Focused, but never had the focus (`had_focus` false: Windows refused it, or the
+///   program took it back), or lost it to a full-screen program (`full_screen`, only asked
+///   then): its key messages go to that program, so the keys come from the hook instead.
+///   Lost to another of snip's windows (a flyout, the toast, the corner card, an editor) it
+///   stays; lost to any other program (Alt+Tab, the Win key, the taskbar) it cancels as Esc
+///   does, as Snipping Tool's.
+#[allow(clippy::too_many_arguments, reason = "everything the watch looks at")]
+fn watch_step(
+    activation: Activation,
+    had_focus: bool,
+    shown_over: isize,
+    foreground: isize,
+    ours: bool,
+    app: bool,
+    handover: bool,
+    full_screen: impl FnOnce() -> bool,
+) -> WatchStep {
+    if foreground == 0 || ours {
+        return WatchStep::Stay;
+    }
+    let step = match activation {
+        Activation::Unfocused if foreground == shown_over => WatchStep::Stay,
+        Activation::Unfocused => WatchStep::Close(CloseReason::ForegroundChanged),
+        Activation::Focused if !had_focus => WatchStep::KeysFromHook,
+        Activation::Focused if app => WatchStep::Stay,
+        Activation::Focused if full_screen() => WatchStep::KeysFromHook,
+        Activation::Focused => WatchStep::FocusLeft,
+    };
+    // Brought in front past a shell surface, the overlay loses the foreground as the shell
+    // hands it back to the program that had it before: not the user switching away.
+    match step {
+        WatchStep::FocusLeft | WatchStep::Close(CloseReason::ForegroundChanged) if handover => {
+            WatchStep::Retake
+        }
+        step => step,
+    }
+}
+
+/// The pointer's shapes on the overlay: Windows' own, as Snipping Tool's overlay shows
+/// (its cross, the arrow, resize and move pointers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Arrow,
+    /// Windows' precision-select cross (`IDC_CROSS`), where a press starts a selection.
+    Cross,
+    SizeNs,
+    SizeWe,
+    SizeNesw,
+    SizeNwse,
+    SizeAll,
+}
+
+impl Shape {
+    /// For the log.
+    fn name(self) -> &'static str {
+        match self {
+            Shape::Arrow => "arrow",
+            Shape::Cross => "cross",
+            Shape::SizeNs => "size-ns",
+            Shape::SizeWe => "size-we",
+            Shape::SizeNesw => "size-nesw",
+            Shape::SizeNwse => "size-nwse",
+            Shape::SizeAll => "size-all",
+        }
+    }
+}
+
+/// The shape for a pointer over the bar, the toolbar or the open menu (`on_controls`), or else
+/// over the selected rectangle's `handle`, or where a press would start a selection
+/// (`starts`, [`press_starts_selection`]): the arrow on the controls, a resize pointer on an
+/// edge or corner, the move pointer inside the selection, the cross where a press starts a
+/// selection, and the arrow anywhere else (outside a selection with a drawing on it: the
+/// press there is held back).
+fn pointer_shape(on_controls: bool, handle: Option<Handle>, starts: bool) -> Shape {
+    if on_controls {
+        return Shape::Arrow;
+    }
+    match handle {
+        None if starts => Shape::Cross,
+        None => Shape::Arrow,
+        Some(Handle::N | Handle::S) => Shape::SizeNs,
+        Some(Handle::E | Handle::W) => Shape::SizeWe,
+        Some(Handle::NE | Handle::SW) => Shape::SizeNesw,
+        Some(Handle::NW | Handle::SE) => Shape::SizeNwse,
+        Some(Handle::Body) => Shape::SizeAll,
+    }
+}
+
+/// Windows' cursor for `shape` (shared, never destroyed), or `None` if it cannot be loaded.
+fn system_cursor(shape: Shape) -> Option<HCURSOR> {
+    let id = match shape {
+        Shape::Arrow => IDC_ARROW,
+        Shape::Cross => IDC_CROSS,
+        Shape::SizeNs => IDC_SIZENS,
+        Shape::SizeWe => IDC_SIZEWE,
+        Shape::SizeNesw => IDC_SIZENESW,
+        Shape::SizeNwse => IDC_SIZENWSE,
+        Shape::SizeAll => IDC_SIZEALL,
+    };
+    // SAFETY: a system cursor; a plain call.
+    unsafe { LoadCursorW(None, id) }.ok()
+}
+
+/// The foreground window, 0 for none.
+fn foreground_window() -> isize {
+    // SAFETY: plain call.
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// Whether the window `hwnd` belongs to this process: one of snip's.
+fn window_of_this_process(hwnd: isize) -> bool {
+    let mut pid = 0;
+    // SAFETY: plain calls; an invalid window handle leaves `pid` 0.
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
+/// Whether a full-screen program is in front.
+fn full_screen_now() -> bool {
+    snip_win::full_screen_game_monitor().is_full_screen_app()
+}
+
+/// The arrow keys.
+fn is_arrow(vk: u16) -> bool {
+    [VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN]
+        .iter()
+        .any(|k| k.0 == vk)
+}
+
+/// Ctrl, either one or neither said.
+fn is_ctrl(vk: u16) -> bool {
+    [VK_CONTROL, VK_LCONTROL, VK_RCONTROL]
+        .iter()
+        .any(|k| k.0 == vk)
+}
+
+/// Keys that only modify others: they leave a start-over to Ctrl+Z.
+fn is_modifier(vk: u16) -> bool {
+    [
+        VK_CONTROL,
+        VK_SHIFT,
+        VK_MENU,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+    ]
+    .iter()
+    .any(|k| k.0 == vk)
+}
+
+/// Whether `p` is on the capture bar, its open menu, the toolbar, its flyout or a QR chip
+/// (only the first two while the colour picker hides the rest).
+fn over_controls(s: &Session, p: Point) -> bool {
+    over_capture_bar(s, p)
+        || (s.picker.is_none() && (s.markup.over_controls(p) || chip_at(s, p).is_some()))
+}
+
+/// Shows `bar`'s button `id` pressed (a checked one keeps its look).
+fn press_look(bar: &mut Bar, id: ControlId) {
+    if let Some(c) = bar.controls.iter_mut().find(|c| c.id == id)
+        && c.state != ControlState::Checked
+    {
+        c.state = ControlState::Pressed;
+    }
+}
+
+/// The press on `bar` is over: no button looks pressed.
+fn release_looks(bar: &mut Bar) {
+    for c in &mut bar.controls {
+        if c.state == ControlState::Pressed {
+            c.state = ControlState::Normal;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

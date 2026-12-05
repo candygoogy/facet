@@ -1,0 +1,397 @@
+//! Quick markup on the overlay.
+
+use super::*;
+
+#[test]
+fn with_quick_markup_off_a_capture_carries_no_drawing() {
+    // Strokes drawn before Quick markup went off are not shown
+    // with the next selection's copy, which goes out on release.
+    // TODO(F7 observe): whether Snipping Tool keeps them.
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    draw_a_line(&mut overlay);
+    overlay.state.borrow_mut().activate(ControlId::QuickMarkup);
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .quick_markup
+    );
+    overlay.state.borrow_mut().on_down(at(900, 100));
+    overlay.state.borrow_mut().on_move(at(1100, 300), true);
+    overlay.state.borrow_mut().on_up(at(1100, 300));
+    let result = overlay.take_result().map(|(r, _)| r);
+    assert!(
+        matches!(&result, Some(OverlayResult::Copy(_, None))),
+        "{result:?}"
+    );
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn the_toolbar_eases_in_and_takes_clicks_from_its_first_frame() {
+    // It fades and slides in when the selection is made, and
+    // a click on it works while it does.
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    let entering = {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        s.motion.motion(Instant::now()).toolbar_entrance
+    };
+    assert!(entering.is_some(), "the toolbar is easing in");
+    let pen = toolbar_button(&overlay, ControlId::Pen);
+    overlay.state.borrow_mut().on_down(pen);
+    overlay.state.borrow_mut().on_up(pen);
+    let tool = {
+        let state = overlay.state.borrow();
+        state.session.as_ref().unwrap().markup.tools.tool()
+    };
+    assert_eq!(tool, snip_draw::Tool::Pen);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn ctrl_u_blurs_and_the_blur_goes_out_with_the_capture() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(500, 300), true);
+    overlay.state.borrow_mut().on_up(at(500, 300));
+    settle_frames(&mut overlay);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'U'), CTRL));
+    let tool = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .markup
+        .tools
+        .tool();
+    assert_eq!(tool, snip_draw::Tool::Blur);
+    overlay.state.borrow_mut().on_down(at(280, 250));
+    for x in (300..=420).step_by(20) {
+        overlay.state.borrow_mut().on_move(at(x, 350), true);
+        turn(&mut overlay);
+    }
+    overlay.state.borrow_mut().on_up(at(420, 350));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 2);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    let result = overlay.take_result().map(|(r, _)| r);
+    assert!(
+        matches!(
+            &result,
+            Some(OverlayResult::Copy(_, Some(d)))
+                if matches!(d.objects().last(), Some((_, snip_draw::Object::Blur(_))))
+        ),
+        "{result:?}"
+    );
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn ctrl_w_selects_and_a_turned_rectangle_goes_out_turned() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    // A rectangle from 300,300 to 500,400 (centre 400,350).
+    let shapes = toolbar_button(&overlay, ControlId::Shapes);
+    overlay.state.borrow_mut().on_down(shapes);
+    overlay.state.borrow_mut().on_up(shapes);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(500, 400), true);
+    overlay.state.borrow_mut().on_up(at(500, 400));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 1);
+    // Ctrl+W: the Select tool, its button checked.
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'W'), CTRL));
+    assert_eq!(tool_of(&overlay), snip_draw::Tool::Select);
+    // Its rotation handle, 20 DIPs above the 4-px outline at 100 %: turned 45 deg.
+    overlay.state.borrow_mut().on_down(at(400, 278));
+    for step in 1..=9 {
+        let a = (step as f32 * 5.0).to_radians();
+        let p = at(
+            (400.0 + 100.0 * a.sin()).round() as i32,
+            (350.0 - 100.0 * a.cos()).round() as i32,
+        );
+        overlay.state.borrow_mut().on_move(p, true);
+        turn(&mut overlay);
+    }
+    overlay.state.borrow_mut().on_up(at(471, 279));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 1);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    let result = overlay.take_result().map(|(r, _)| r);
+    let angle = match &result {
+        Some(OverlayResult::Copy(_, Some(d))) => match d.objects().last() {
+            Some((_, snip_draw::Object::Shape(s))) => s.angle,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        (angle.to_degrees() - 45.0).abs() < 1.0,
+        "{}",
+        angle.to_degrees()
+    );
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_pen_line_repaints_only_around_it_and_goes_out_with_the_capture() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    turn(&mut overlay);
+    let mut presented = 0;
+    for x in (305..=500).step_by(5) {
+        overlay.state.borrow_mut().marks_px = 0;
+        overlay.state.borrow_mut().on_move(at(x, 300 + x % 7), true);
+        turn(&mut overlay);
+        let px = overlay.state.borrow().marks_px;
+        if px > 0 {
+            presented += 1;
+        }
+        // Each frame repaints the stroke's new end, not the selection or the screen.
+        assert!(px < 40 * 40, "{px} pixels at x {x}");
+    }
+    assert!(presented > 0, "the stroke never presented a frame");
+    overlay.state.borrow_mut().on_up(at(500, 300));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 1);
+    // Ctrl+Z and Ctrl+Y, as the keyboard hook forwards them too.
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL));
+    assert_eq!(objects(&overlay), 0);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Y'), CTRL));
+    assert_eq!(objects(&overlay), 1);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    let result = overlay.take_result().map(|(r, _)| r);
+    assert!(
+        matches!(
+            &result,
+            Some(OverlayResult::Copy(Region::Rect(r), Some(d)))
+                if *r == rect(200, 200, 801, 601) && d.objects().count() == 1
+        ),
+        "{result:?}"
+    );
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn during_a_stroke_moves_never_take_the_frame_signal() {
+    // A markup drag is frame driven as a selection drag is.
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    settle_frames(&mut overlay);
+    assert!(overlay.state.borrow().frame_driven());
+    still_showing_its_last_frame(&overlay);
+    let pressed = paints(&overlay);
+    // The display has shown the last frame: the moves still present nothing and leave
+    // the signal for the loop's wait.
+    overlay.state.borrow_mut().on_move(at(340, 300), true);
+    overlay.state.borrow_mut().on_move(at(380, 305), true);
+    assert_eq!(paints(&overlay), pressed);
+    assert!(!overlay.state.borrow().windows[0].signal_taken);
+    assert_eq!(overlay.frame_waits(), Some(vec![pacer_signal(&overlay)]));
+    turn(&mut overlay);
+    assert_eq!(paints(&overlay), pressed + 1);
+    overlay.state.borrow_mut().on_up(at(380, 305));
+    settle_frames(&mut overlay);
+    assert!(!overlay.state.borrow().frame_driven());
+    assert_eq!(objects(&overlay), 1);
+}
+
+thread_local! {
+    /// The pointer's true path for [`fake_history`], oldest first.
+    static PATH: std::cell::RefCell<Vec<MovePoint>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NOW: std::cell::Cell<Option<Point>> = const { std::cell::Cell::new(None) };
+}
+
+/// The system's move history as `GetMouseMovePointsEx` gives it: up to 64 positions
+/// ending at `m` (time 0: its latest), newest first.
+fn fake_history(m: MovePoint) -> Vec<MovePoint> {
+    PATH.with_borrow(|path| {
+        let Some(end) = path
+            .iter()
+            .rposition(|q| q.at == m.at && (m.time == 0 || q.time == m.time))
+        else {
+            return Vec::new();
+        };
+        let start = end.saturating_sub(snip_win::MOVE_HISTORY - 1);
+        path[start..=end].iter().rev().copied().collect()
+    })
+}
+
+fn stroke_points(overlay: &Overlay) -> Vec<snip_geometry::PointF> {
+    let state = overlay.state.borrow();
+    let m = &state.session.as_ref().unwrap().markup;
+    let o = m
+        .tools
+        .in_progress()
+        .or_else(|| m.doc.objects().last().map(|(_, o)| o));
+    match o {
+        Some(snip_draw::Object::Stroke(s)) => s.points.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_fast_stroke_gets_every_position_the_pointer_went_through_in_order() {
+    // Positions Windows folded into one move message come
+    // from its history; a frame reads ahead of the queue, and the older moves still
+    // queued then add nothing.
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    let path: Vec<MovePoint> = (0..=30)
+        .map(|i| MovePoint {
+            at: at(300 + 6 * i, 300 + if i % 2 == 0 { 0 } else { 9 }),
+            time: 1000 + i as u32,
+        })
+        .collect();
+    PATH.with_borrow_mut(|p| *p = path.clone());
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.move_history = fake_history;
+        state.pointer_now = || NOW.get();
+        state.message_time = || 1000;
+    }
+    overlay.state.borrow_mut().on_down(path[0].at);
+    settle_frames(&mut overlay);
+    // One message for the first 12 positions.
+    overlay.state.borrow_mut().message_time = || 1012;
+    overlay.state.borrow_mut().on_move(path[12].at, true);
+    // The frame reads where the pointer is now, ahead of the queue.
+    NOW.set(Some(path[25].at));
+    assert!(overlay.catches_up());
+    turn(&mut overlay);
+    assert_eq!(stroke_points(&overlay).len(), 26);
+    // A move still queued from before: already in the stroke.
+    overlay.state.borrow_mut().message_time = || 1018;
+    overlay.state.borrow_mut().on_move(path[18].at, true);
+    overlay.state.borrow_mut().message_time = || 1030;
+    overlay.state.borrow_mut().on_up(path[30].at);
+    settle_frames(&mut overlay);
+    let centre = |p: Point| snip_geometry::PointF {
+        x: p.x as f32 + 0.5,
+        y: p.y as f32 + 0.5,
+    };
+    let want: Vec<_> = path.iter().map(|m| centre(m.at)).collect();
+    assert_eq!(stroke_points(&overlay), want);
+    NOW.set(None);
+}
+
+#[test]
+fn without_a_drawing_the_capture_carries_none() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    let result = overlay.take_result().map(|(r, _)| r);
+    assert!(
+        matches!(&result, Some(OverlayResult::Copy(_, None))),
+        "{result:?}"
+    );
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn esc_during_a_stroke_drops_it_and_the_overlay_stays() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(350, 320), true);
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(overlay.is_open());
+    overlay.state.borrow_mut().on_move(at(400, 340), true);
+    overlay.state.borrow_mut().on_up(at(400, 340));
+    assert_eq!(objects(&overlay), 0);
+    // Undo during a stroke cancels it too.
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(350, 320), true);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL));
+    overlay.state.borrow_mut().on_up(at(400, 340));
+    assert_eq!(objects(&overlay), 0);
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(!overlay.is_open());
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn the_style_last_used_is_kept_for_the_next_capture() {
+    let (mut overlay, layout) = overlay_with_the_pen();
+    let mut style = default_style();
+    style.pen = (snip_draw::PALETTE[2].color, 9.0);
+    overlay
+        .state
+        .borrow_mut()
+        .session
+        .as_mut()
+        .unwrap()
+        .markup
+        .tools
+        .set_style(style);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    {
+        let state = overlay.state.borrow();
+        let markup = &state.session.as_ref().unwrap().markup;
+        assert_eq!(*markup.tools.style(), style);
+        // The drawing is the new capture's own (its tool, the one last chosen).
+        assert_eq!(markup.doc.objects().count(), 0);
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn the_tool_last_chosen_starts_the_next_capture_and_the_next_editor() {
+    // One memory, which Core shares with every editor.
+    let (mut overlay, layout) = overlay_with_the_pen();
+    let memory = overlay.state.borrow().tools.clone();
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    assert_eq!(tool_of(&overlay), snip_draw::Tool::Pen);
+    // With nothing drawn yet, a press makes the selection and a drag inside it draws, as
+    // after choosing the pen by hand (no selection lock, no right-click arming yet).
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let bar = state.session.as_ref().unwrap().markup.shown_toolbar();
+        let pen = bar.and_then(|b| b.controls.iter().find(|c| c.id == ControlId::Pen));
+        assert_eq!(pen.map(|c| c.state), Some(ControlState::Checked));
+    }
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(400, 350), true);
+    overlay.state.borrow_mut().on_up(at(400, 350));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 1);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+    snip_win::set_dpi_awareness().unwrap();
+    let editor = crate::Editor::open_with(
+        std::sync::Arc::new(snip_geometry::Bitmap::new(Size { w: 200, h: 100 })),
+        None,
+        crate::EditorOptions {
+            show: false,
+            auto_copy: false,
+            tools: Some(memory),
+            ..crate::EditorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(editor.tool(), snip_draw::Tool::Pen);
+}

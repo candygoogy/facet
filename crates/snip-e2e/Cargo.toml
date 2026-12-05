@@ -1,0 +1,60 @@
+[package]
+name = "snip-e2e"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+snip-draw = { path = "../snip-draw" }
+snip-geometry = { path = "../snip-geometry" }
+snip-ipc = { path = "../snip-ipc" }
+snip-media = { path = "../snip-media" }
+snip-output = { path = "../snip-output" }
+snip-render = { path = "../snip-render" }
+snip-text = { path = "../snip-text" }
+# The clip window's layout, for the demo's clicks on it.
+snip-video = { path = "../snip-video" }
+snip-win = { path = "../snip-win" }
+png.workspace = true
+# MIT, no dependencies: the QR code of `pattern.exe --text`.
+qrcodegen = "1.8"
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+# The demo's tests read the GIFs they make, and parse the demo's settings as Facet does.
+gif = "0.14"
+snip-settings = { path = "../snip-settings" }
+toml.workspace = true
+
+[lints]
+workspace = true

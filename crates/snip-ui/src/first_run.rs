@@ -1,0 +1,480 @@
+//! The first-run page: shown once, on a fresh install, while
+//! Core takes no key. It offers the switches that take each key over from Windows,
+//! "Start at sign-in" and, once, whether Win+Shift+S should open snip over administrator
+//! windows too (a switch, on at first, its Default apps hint folding out under it). Nothing is written until "Done": then the choices and
+//! `[general] first_run_done = true` go into the settings file in one write through the
+//! shared writer, Core is told, and the window closes. Core then takes its keys; with the
+//! offer at Yes it registers the link and opens Default apps. Closing the window without
+//! "Done" writes nothing, and the page shows again at Core's next start.
+//!
+//! Layout: the settings window's restrained
+//! page light behind a 104-DIP header (the icon, the title, the line under it), the choices
+//! as the settings window's rows with "On" / "Off" in two groups, Keys and Everywhere, and a
+//! footer with Done; the whole page fits the window without scrolling.
+//!
+//! Entrance: from its first frame, the header and then each group's rows rise into place one
+//! after the other, as Settings' rows do when it drills in ([`drill::stagger`]). The footer
+//! stays put, and input is never held back. With Windows' "Animation effects" off the page
+//! shows at once.
+
+use std::time::Instant;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Context, ElementId, FocusHandle, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Window, div, px,
+};
+use snip_settings::{Edit, Settings};
+use tracing::warn;
+
+use crate::client::SettingsStore;
+use crate::settings::{
+    PRINT_SCREEN_DESCRIPTION, PRINT_SCREEN_TITLE, START_AT_SIGN_IN, START_AT_SIGN_IN_DESCRIPTION,
+    Which, spaced, switch,
+};
+use crate::theme::{Palette, TypeRamp as _, palette};
+use crate::widgets::card::{CARD_GAP, CardGroup, SettingsCard, section_header};
+use crate::widgets::controls::{ButtonKind, PushButton};
+use crate::widgets::drill::{self, staggered};
+use crate::widgets::icon::{AppIcon, glyph};
+use crate::widgets::info_bar::{InfoBar, Severity};
+use crate::widgets::keycaps::{Keycaps, keys_of};
+use crate::widgets::motion::{Fold, kept};
+use crate::widgets::scene::glow;
+use crate::widgets::smooth_scroll::SmoothScroll;
+
+/// The page's title.
+pub const TITLE: &str = "Welcome to Facet";
+/// The line under it.
+pub const INTRO: &str = "Choose which keys Facet takes over. You can change them any time.";
+/// The first group's header.
+pub const KEYS: &str = "Keys";
+/// The second group's header.
+pub const EVERYWHERE: &str = "Everywhere";
+/// The Print screen key's row.
+pub const PRINT_SCREEN: &str = "Print screen key";
+/// The one-time offer (`[shortcuts] always_win_shift_s`), a switch.
+pub const OFFER: &str = "Also over administrator windows";
+/// The line under it.
+pub const OFFER_DESCRIPTION: &str = "Windows asks you to confirm Facet once, in Default apps";
+/// The sentence beside "Done".
+pub const UNDONE: &str =
+    "Snipping Tool stays installed. Turning a switch off later undoes what Facet changed.";
+/// The button that writes the choices.
+pub const DONE: &str = "Done";
+
+/// Test lookups (`VisualTestContext::debug_bounds`); recorded only in test builds.
+pub const DONE_SELECTOR: &str = "first-run-done";
+/// See [`DONE_SELECTOR`]: the page's scrolling body, and what it holds.
+pub const BODY_SELECTOR: &str = "first-run-body";
+/// See [`BODY_SELECTOR`].
+pub const CONTENT_SELECTOR: &str = "first-run-content";
+/// The hint under the offer while it is on: the step Windows leaves to the user, worded as
+/// the settings window words it.
+pub const HINT: &str = snip_win::screenclip::CHOOSE_SNIP;
+/// The part of [`HINT`] in semibold.
+const HINT_STRONG: &str = "MS-SCREENCLIP";
+/// See [`DONE_SELECTOR`]: the line that says the choices could not be written.
+pub const PROBLEM_SELECTOR: &str = "first-run-problem";
+
+/// The window's height with three key rows: the header (104), the content (Keys 26, three
+/// rows 212, Everywhere 46, two rows and the hint 180, the gaps between them 12, 16 below),
+/// the footer (65) and the page's top edge (1). A sum of the parts alone leaves out the
+/// 4-DIP gaps around the section headers and the edges. Each further key row (Record, while
+/// recording is on) adds its 68 and a gap, so the page still fits.
+const BASE_HEIGHT: f32 = 662.0;
+/// The header's height: 28 above, the title (36) and its line (20), 20 below.
+const HEADER_H: f32 = 104.0;
+
+/// The window's height for `s`: the page fits it without scrolling.
+pub fn window_height(s: &Settings) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let extra = key_rows(s).count().saturating_sub(2) as f32;
+    BASE_HEIGHT + extra * (68.0 + CARD_GAP)
+}
+/// The page's sides.
+const PAD_X: f32 = 36.0;
+
+/// The key rows, in the Shortcuts page's order; Record only while recording is on.
+fn key_rows(s: &Settings) -> impl Iterator<Item = Which> + use<> {
+    let recording = s.recording_offered();
+    [Which::Screenshot, Which::Record, Which::TextExtractor]
+        .into_iter()
+        .filter(move |w| *w != Which::Record || recording)
+}
+
+/// A key row's glyph.
+fn key_icon(which: Which) -> &'static str {
+    match which {
+        Which::TextExtractor => glyph::FONT,
+        Which::Record => glyph::VIDEO,
+        _ => glyph::CAMERA,
+    }
+}
+
+/// A key row's line: what the key does (the Shortcuts page adds what Off means; here every
+/// switch is plainly a take-over).
+fn key_description(which: Which, s: &Settings) -> &'static str {
+    match which {
+        Which::Record => "Starts a screen recording",
+        Which::TextExtractor if !s.text.enabled => "Left to Windows while text recognition is off",
+        Which::TextExtractor => "Copies the text in an area",
+        _ => "Opens the screenshot overlay",
+    }
+}
+
+/// The first-run page's content.
+pub struct FirstRunPage {
+    store: SettingsStore,
+    /// The choices so far, on a copy of the settings: nothing is written before "Done".
+    choices: Settings,
+    done_focus: FocusHandle,
+    /// Scroll state of the body, for smooth wheel scrolling when a small screen clips it.
+    body_scroll: ScrollHandle,
+    /// Why "Done" could not write the choices.
+    problem: Option<SharedString>,
+    /// When the entrance began: `None` before the first frame, `Some(None)` when there is
+    /// none (Animation effects off).
+    entered: Option<Option<Instant>>,
+}
+
+impl FirstRunPage {
+    /// The page, with the switches as `store` holds them (the defaults on a fresh install)
+    /// and the offer at Yes. "Done" has the focus, so Enter takes the choices as they are.
+    pub fn new(store: SettingsStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut choices = store.get().clone();
+        choices.shortcuts.always_win_shift_s = true;
+        let done_focus = cx.focus_handle().tab_stop(true);
+        done_focus.focus(window, cx);
+        FirstRunPage {
+            store,
+            choices,
+            done_focus,
+            body_scroll: ScrollHandle::new(),
+            problem: None,
+            entered: None,
+        }
+    }
+
+    /// The edits "Done" writes: every choice on the page, as shown, and first run done.
+    fn edits(&self) -> Vec<Edit> {
+        let flag = |section, key, on: bool| Edit::Set {
+            section,
+            key,
+            value: if on { "true" } else { "false" }.to_owned(),
+        };
+        let s = &self.choices;
+        let mut edits: Vec<Edit> = key_rows(s)
+            .filter_map(Which::switch)
+            .filter_map(|(lookup, get, _)| {
+                let (section, key) = lookup.split_once('.')?;
+                Some(flag(section, key, get(s)))
+            })
+            .collect();
+        edits.extend([
+            flag(
+                "shortcuts",
+                "take_print_screen",
+                s.shortcuts.take_print_screen,
+            ),
+            flag("general", "start_at_sign_in", s.general.start_at_sign_in),
+            flag(
+                "shortcuts",
+                "always_win_shift_s",
+                s.shortcuts.always_win_shift_s,
+            ),
+            flag("general", "first_run_done", true),
+        ]);
+        edits
+    }
+
+    /// "Done": writes the choices and closes the window; if they cannot be written, says
+    /// so and stays.
+    fn done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let edits = self.edits();
+        match self.store.write(&edits, |s| s.general.first_run_done) {
+            Ok(()) => window.remove_window(),
+            Err(e) => {
+                warn!("first run: choices not written: {e}");
+                self.problem = Some(format!("Couldn\u{2019}t save your choices: {e}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// A switch bound to one choice.
+    fn choice_switch(
+        &self,
+        key: &'static str,
+        title: &'static str,
+        get: fn(&Settings) -> bool,
+        set: fn(&mut Settings, bool),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let page = cx.entity();
+        switch(key, title, get(&self.choices), false, move |on, cx| {
+            page.update(cx, |p, cx| {
+                set(&mut p.choices, on);
+                cx.notify();
+            });
+        })
+    }
+
+    /// The offer: the settings window's row with its switch, and the step Windows leaves to
+    /// the user joined under it while the switch is on (it folds away when off).
+    fn offer(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let yes = self.choices.shortcuts.always_win_shift_s;
+        let card = SettingsCard::new("shortcuts.always_win_shift_s.card", OFFER)
+            .icon(glyph::SHIELD)
+            .description(OFFER_DESCRIPTION)
+            .child(self.choice_switch(
+                "shortcuts.always_win_shift_s",
+                OFFER,
+                |s| s.shortcuts.always_win_shift_s,
+                |s, v| s.shortcuts.always_win_shift_s = v,
+                cx,
+            ));
+        let strong = HINT.find(HINT_STRONG).unwrap_or(0);
+        let hint = StyledText::new(HINT).with_highlights([(
+            strong..strong + HINT_STRONG.len(),
+            HighlightStyle {
+                font_weight: Some(FontWeight::SEMIBOLD),
+                color: Some(p.text),
+                ..Default::default()
+            },
+        )]);
+        let hint = SettingsCard::new("first-run-hint", HINT)
+            .dependent()
+            .compact()
+            .title_element(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .type_caption()
+                    .text_color(p.text_secondary)
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(1.0))
+                            .child(glyph(glyph::INFO, 14.0).text_color(p.accent_text)),
+                    )
+                    // One line, in a 40-DIP row (about 440 of 498 DIPs).
+                    .child(div().flex_1().min_w_0().whitespace_nowrap().child(hint)),
+            );
+        CardGroup::new()
+            .row(card)
+            .row_if(hint, yes)
+            .into_any_element()
+    }
+
+    /// Done: the one accent button (every accent button's design), with the focus when the
+    /// page opens.
+    fn done_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        PushButton::new("done")
+            .label(DONE)
+            .kind(ButtonKind::Accent)
+            .focus(&self.done_focus)
+            .min_width(96.0)
+            .test_selector(DONE_SELECTOR)
+            .on_click(cx.listener(|p, _, window, cx| p.done(window, cx)))
+            .into_any_element()
+    }
+}
+
+/// A shortcut's keycaps, read by screen readers as "Win + Shift + S".
+fn caps(id: &'static str, shortcut: &str) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("keys-{id}")))
+        .role(Role::Label)
+        .aria_label(spaced(shortcut))
+        .mr(px(8.0))
+        .child(Keycaps::new(keys_of(shortcut)).id(SharedString::from(format!("caps-{id}"))))
+        .into_any_element()
+}
+
+impl Render for FirstRunPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        // The entrance's time, while it runs.
+        let now = cx.background_executor().now();
+        let reduced = cx.reduce_motion();
+        let since = self
+            .entered
+            .get_or_insert_with(|| (!reduced).then_some(now))
+            .map(|at| now.saturating_duration_since(at))
+            .filter(|since| *since < drill::stagger_end());
+        if since.is_some() {
+            window.request_animation_frame();
+        }
+
+        let mut keys: Vec<AnyElement> = vec![section_header(KEYS, true, cx)];
+        for which in key_rows(&self.choices) {
+            let Some((lookup, get, set)) = which.switch() else {
+                continue;
+            };
+            let shortcut = which
+                .get(&self.choices)
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            keys.push(
+                SettingsCard::new(lookup, which.title())
+                    .icon(key_icon(which))
+                    .description(key_description(which, &self.choices))
+                    .child(caps(lookup, &shortcut))
+                    .child(self.choice_switch(lookup, which.title(), get, set, cx))
+                    .into_any_element(),
+            );
+        }
+        keys.push(
+            SettingsCard::new("shortcuts.take_print_screen", PRINT_SCREEN)
+                .icon(glyph::MONITOR)
+                .description(PRINT_SCREEN_DESCRIPTION)
+                .child(caps("print-screen", "PrtScn"))
+                .child(self.choice_switch(
+                    "shortcuts.take_print_screen",
+                    // The settings window's name for it, the clearer one when heard.
+                    PRINT_SCREEN_TITLE,
+                    |s| s.shortcuts.take_print_screen,
+                    |s, v| s.shortcuts.take_print_screen = v,
+                    cx,
+                ))
+                .into_any_element(),
+        );
+        let everywhere: Vec<AnyElement> = vec![
+            section_header(EVERYWHERE, false, cx),
+            SettingsCard::new("general.start_at_sign_in", START_AT_SIGN_IN)
+                .icon(glyph::POWER)
+                .description(START_AT_SIGN_IN_DESCRIPTION)
+                .child(self.choice_switch(
+                    "general.start_at_sign_in",
+                    START_AT_SIGN_IN,
+                    |s| s.general.start_at_sign_in,
+                    |s, v| s.general.start_at_sign_in = v,
+                    cx,
+                ))
+                .into_any_element(),
+            self.offer(&p, cx),
+        ];
+
+        let done = self.done_button(cx);
+        let showing = self.problem.is_some();
+        // The bar keeps its words while it folds away.
+        let problem = kept(
+            &ElementId::from("first-run-problem"),
+            self.problem.clone(),
+            window,
+            cx,
+        );
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_hidden()
+            .text_color(p.text)
+            .bg(p.layer)
+            .border_t_1()
+            .border_color(p.layer_stroke)
+            // The settings window's page light, top right.
+            .child(glow(
+                500.0,
+                -25.0,
+                400.0,
+                Hsla::from(gpui::rgb(0x6b8cff)).opacity(if p.dark { 0.13 } else { 0.16 }),
+            ))
+            .child(staggered(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(16.0))
+                    .h(px(HEADER_H))
+                    .px(px(PAD_X))
+                    .pt(px(28.0))
+                    .pb(px(20.0))
+                    .child(AppIcon::new(48.0).lifted())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().type_title().text_color(p.text).child(TITLE))
+                            .child(div().type_body().text_color(p.text_secondary).child(INTRO)),
+                    ),
+                0,
+                since,
+            ))
+            .child(SmoothScroll::new(
+                "first-run-scroll",
+                &self.body_scroll,
+                div()
+                    .id("first-run-body")
+                    .debug_selector(|| BODY_SELECTOR.into())
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .track_scroll(&self.body_scroll)
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .debug_selector(|| CONTENT_SELECTOR.into())
+                            .flex()
+                            .flex_col()
+                            .gap(px(CARD_GAP))
+                            .px(px(PAD_X))
+                            .pb(px(16.0))
+                            .children(
+                                keys.into_iter()
+                                    .chain(everywhere)
+                                    .enumerate()
+                                    .map(|(ix, row)| staggered(row, ix + 1, since)),
+                            ),
+                    ),
+            ))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(12.0))
+                    .px(px(PAD_X))
+                    .py(px(16.0))
+                    .border_t_1()
+                    .border_color(p.divider)
+                    .child(
+                        Fold::new(
+                            "first-run-problem",
+                            showing,
+                            problem.map(|problem| {
+                                div()
+                                    .when(showing, |this| {
+                                        this.debug_selector(|| PROBLEM_SELECTOR.into())
+                                    })
+                                    .child(InfoBar::new(Severity::Critical, problem))
+                                    .into_any_element()
+                            }),
+                        )
+                        .gap(12.0),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .type_caption()
+                                    .text_color(p.text_secondary)
+                                    .child(UNDONE),
+                            )
+                            .child(done),
+                    ),
+            )
+    }
+}

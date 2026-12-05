@@ -1,0 +1,272 @@
+//! `harness rec-test` records the animated test
+//! pattern and reads each clip back with `snip_media::inspect`.
+//!
+//! Four recordings, each over a pattern of its own (`pattern.exe --video`, the still pattern
+//! on every monitor under it): the primary monitor full screen at 60 frames a second; the
+//! same at 30 (the pattern's stripe two frames long); a 1920 by 1080 zone at 60 (the animated
+//! window's client area); and a kill test, where the helper is ended at second 20 of a 30 s
+//! recording. Each of the first three prints the clip's report, the dropped frames (read from
+//! the pattern's counter, `snip_e2e::rec_check`), the helper's remux time, and PASS or FAIL
+//! against the recording targets: under 1 % dropped full screen, under 0.1 % for the zone, sound and
+//! picture at most 40 ms apart, and the picture the monitor's size (the zone's 1920 by 1080).
+//! The kill test passes when the fragmented clip opens and holds at least 18 s, and Core
+//! still opens the overlay on Win+Shift+S. The dropped-frame count needs the pattern at 60
+//! frames a second: on a primary monitor where it runs otherwise (144 Hz, say), the run is
+//! refused.
+//!
+//! System sound is on for the first three, whose sound and picture are checked against the
+//! pattern's tone, and off for the kill test; the microphone is always off.
+//!
+//! The results go to `stage-5-rec-<yyyymmdd-hhmm>.txt` in [`snip_e2e::results_dir`] (or
+//! `--out`), headed by the benchmark's priority line: `provisional` unless the run has
+//! Normal priority on every core, that is, unless the user started it from their own
+//! terminal. The lines gathered so far are written even when the run stops on an error or a
+//! panic. The clips are deleted after each recording and the scratch folder at the end, a
+//! panic included.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use snip_e2e::rec_check::{
+    RecCase, counter_step, describe, dropped_frames, expected_size, field_u64, judge, judge_kill,
+    pattern_rate_refusal, result_line, result_name, verdict,
+};
+use snip_e2e::rec_guard::{run_then_clean, run_until_halted};
+use snip_e2e::sys;
+use snip_e2e::video_pattern::{
+    default_interval, frames_per_second, measured_refresh, primary_refresh_hz,
+};
+use snip_geometry::Size;
+
+use super::record::{self, Asked, Zone};
+use super::{Args, Ctx};
+
+/// Seconds each recording lasts without `--seconds`.
+pub(super) const DEFAULT_SECONDS: u32 = 120;
+/// When the kill test ends the helper.
+const KILL_AT: Duration = Duration::from_secs(20);
+/// How long the kill test's clip must hold.
+const KILL_MIN_SECONDS: f64 = 18.0;
+/// The zone of the zone case.
+const ZONE_SIZE: &str = "1920x1080";
+
+/// Runs the recordings; whatever happens, a panic included, the scratch folder with every
+/// clip in it is deleted (unless `SNIP_E2E_KEEP` is set, as for `e2e`) and the lines
+/// gathered so far are written.
+pub(super) fn rec_test(args: &Args) -> Result<bool, String> {
+    if let Some((exe, _)) = sys::find_core() {
+        return Err(format!(
+            "{exe} runs: its hook would take the keys. Quit it first."
+        ));
+    }
+    let out = args.out.clone().unwrap_or_else(|| {
+        let (y, mo, d, h, mi) = sys::local_minute();
+        snip_e2e::results_dir().join(result_name(y, mo, d, h, mi))
+    });
+    let mut lines = Vec::new();
+    let result = run_then_clean(
+        &mut lines,
+        |lines| {
+            let r = runs(args, lines);
+            if let Err(e) = &r {
+                lines.push(format!("ERROR {e}"));
+            }
+            r
+        },
+        || super::remove_scratch(&args.dir),
+    );
+    let mut text = lines.join("\n");
+    text.push('\n');
+    let written = write_results(&out, &text);
+    if written.is_ok() {
+        println!("written to {}", out.display());
+    }
+    let passed = result?;
+    written.map(|()| passed)
+}
+
+fn write_results(out: &PathBuf, text: &str) -> Result<(), String> {
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let mut f = std::fs::File::create(out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("write {}: {e}", out.display()))
+}
+
+/// Adds `line` to the results and prints it.
+fn say(lines: &mut Vec<String>, line: String) {
+    println!("{line}");
+    lines.push(line);
+}
+
+/// The recordings, their lines added to `lines` as they come: whether every one passed.
+fn runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> {
+    let (class, pm, sm) = sys::own_priority();
+    if snip_e2e::is_provisional(class, pm, sm) {
+        eprintln!(
+            "harness: not at Normal priority on every core; the results are marked provisional. \
+             Run `cargo xtask rec-test` from your own terminal for numbers that count."
+        );
+    }
+    say(lines, sys::header());
+    let refresh = primary_refresh_hz();
+    let per_frame = default_interval(refresh);
+    let pattern_fps = frames_per_second(refresh, per_frame);
+    say(
+        lines,
+        format!(
+            "seconds={} refresh_hz={refresh} pattern_fps={pattern_fps} microphone=off \
+             record_key=Win+Shift+R",
+            args.seconds,
+        ),
+    );
+    if let Some(why) = pattern_rate_refusal(refresh, pattern_fps) {
+        return Err(why);
+    }
+    let ctx = Ctx::new(args)?;
+    say(lines, format!("monitors={}", ctx.layout.monitors().len()));
+    ctx.write_settings("rectangle", false)?;
+    let snip = ctx.start_snip()?;
+    let mut all_passed = true;
+    let length = Duration::from_secs(u64::from(args.seconds));
+    let pid = snip.pid();
+    // The three recordings, then the kill test (`None`). A pattern kept on the screen ends
+    // the run at once: no more cases, no key presses.
+    let cases = RecCase::ALL.map(Some).into_iter().chain([None]);
+    let ran = run_until_halted(
+        &ctx.halt,
+        cases,
+        |case| {
+            let (case_lines, passed) = match case {
+                Some(case) => one_case(&ctx, pid, case, length, pattern_fps, per_frame)
+                    .unwrap_or_else(|e| (vec![format!("FAIL {}: {e}", case.name())], false)),
+                None => kill_case(&ctx, pid)
+                    .unwrap_or_else(|e| (vec![format!("FAIL {}: {e}", kill_name())], false)),
+            };
+            record::delete_clips(&ctx);
+            all_passed &= passed;
+            for l in case_lines {
+                say(lines, l);
+            }
+        },
+        || record::close_left_overlay(pid),
+    );
+    if let Err((_, why)) = ran {
+        return Err(why);
+    }
+    ctx.stop_snip(snip);
+    Ok(all_passed)
+}
+
+/// One recording of `case`, `length` long, judged against the recording targets. The dropped frames are
+/// counted at the rate the pattern really ran (its log's measured refresh over `per_frame`
+/// refreshes a frame): with variable refresh the full-screen pattern runs the 240 Hz display
+/// at about 211 Hz, so about 53 frames a second, not its nominal `pattern_fps`.
+fn one_case(
+    ctx: &Ctx,
+    pid: u32,
+    case: RecCase,
+    length: Duration,
+    pattern_fps: u32,
+    per_frame: u32,
+) -> Result<(Vec<String>, bool), String> {
+    let log = ctx.data.join("pattern-video.log");
+    let _ = std::fs::remove_file(&log);
+    let log_arg = log.to_string_lossy().into_owned();
+    let mut extra: Vec<&str> = match case {
+        RecCase::Full60 => vec![],
+        RecCase::Full30 => vec!["--stripe-frames", "2"],
+        RecCase::Zone60 => vec!["--size", ZONE_SIZE],
+    };
+    extra.extend(["--log", log_arg.as_str()]);
+    let pattern = record::start_video_pattern(ctx, &extra)?;
+    let zone = match case {
+        RecCase::Zone60 => Zone::Rect(record::video_window(ctx)?),
+        RecCase::Full60 | RecCase::Full30 => Zone::FullScreen,
+    };
+    // No countdown: the run's seconds go to recording. System sound on: sound and picture
+    // are checked against the pattern's tone.
+    let asked = Asked {
+        fps: case.fps(),
+        countdown: false,
+        system_sound: true,
+    };
+    record::settings(ctx, zone, asked)?;
+    let made = record::record(ctx, pid, zone, length, pattern)?;
+    let r = snip_media::inspect(&made.clip).map_err(|e| format!("inspect: {e}"))?;
+    let measured = std::fs::read_to_string(&log)
+        .ok()
+        .and_then(|text| measured_refresh(&text));
+    let ran_fps = measured.map_or(f64::from(pattern_fps), |hz| hz / f64::from(per_frame));
+    let step = counter_step(ran_fps, u32::from(case.fps()));
+    let p = ctx.primary().bounds;
+    let primary = Size {
+        w: p.right.abs_diff(p.left),
+        h: p.bottom.abs_diff(p.top),
+    };
+    let why = judge(case, &r, step, expected_size(case, primary));
+    let helper = |key| field_u64(&made.saved_line, key).map_or("?".to_owned(), |n| n.to_string());
+    let lines = vec![
+        result_line(
+            case.name(),
+            &why,
+            dropped_frames(&r, step),
+            field_u64(&made.saved_line, "remux_ms"),
+        ),
+        format!("  clip: {}", describe(&r)),
+        match measured {
+            Some(hz) => format!(
+                "  pattern: {ran_fps:.1} frames a second (the display measured at {hz:.1} Hz)"
+            ),
+            None => format!(
+                "  pattern: no measured rate in its log; {pattern_fps} frames a second assumed"
+            ),
+        },
+        format!(
+            "  helper: frames written {}, dropped while the encoder was busy {}",
+            helper("frames"),
+            helper("dropped")
+        ),
+    ];
+    Ok((lines, why.is_empty()))
+}
+
+fn kill_name() -> String {
+    format!(
+        "kill test (helper ended at second {} of 30)",
+        KILL_AT.as_secs()
+    )
+}
+
+/// The helper ended at second 20 of a full-screen recording: the fragmented clip opens and
+/// holds at least 18 s, and Core still opens the overlay. Nothing reads its sound: system
+/// sound is off.
+fn kill_case(ctx: &Ctx, pid: u32) -> Result<(Vec<String>, bool), String> {
+    let pattern = record::start_video_pattern(ctx, &[])?;
+    let zone = Zone::FullScreen;
+    let asked = Asked {
+        fps: 60,
+        countdown: false,
+        system_sound: false,
+    };
+    record::settings(ctx, zone, asked)?;
+    let recording = record::guard(ctx, pid, pattern);
+    record::begin(ctx, pid, zone, &recording)?;
+    // The recording's length before the crash, the pattern watched throughout.
+    record::hold(ctx, KILL_AT)?;
+    let core = record::crash(ctx, pid, recording);
+    let report = record::one_clip(&record::recordings(ctx))
+        .and_then(|c| snip_media::inspect(&c).map_err(|e| e.to_string()));
+    let why = judge_kill(
+        report.as_ref().map_err(String::as_str),
+        KILL_MIN_SECONDS,
+        core.as_ref().map(|_| ()).map_err(String::as_str),
+    );
+    let mut lines = vec![format!("{} {}", verdict(&why), kill_name())];
+    if let Ok(r) = &report {
+        lines.push(format!("  clip: {}", describe(r)));
+    }
+    Ok((lines, why.is_empty()))
+}

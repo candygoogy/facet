@@ -1,0 +1,309 @@
+//! The overlay's colour picker reached from the capture bar's
+//! More tools menu, it replaces the capture bar with its own bar and shows a magnifier
+//! beside the pointer, with the value under it. A click fixes the colour on the bar;
+//! clicking its value there copies it. The bar shows only fixed colours, so a move repaints
+//! the magnifier and nothing else.
+//!
+//! The magnifier needs the frozen screen's pixels at every move. Reading 11 × 11 pixels
+//! back from the graphics card at each move would wait for the card each time, so the
+//! whole desktop is read back once when the picker opens ([`start_read`], without
+//! waiting), and each move then copies its pixels from memory.
+//!
+//! The editor shows the same bar for its colour picker; the functions at the end run it in
+//! both windows.
+
+use snip_capture::{Frozen, Readback, start_read};
+use snip_geometry::{Bitmap, Layout, Point, Rect, Region, Selection};
+use snip_render::{
+    Bar, BarResponse, Cells, ColorFormat, ControlId, ControlState, Magnifier, MagnifierView,
+    MenuKey, Readout, cells_around, magnifier,
+};
+use snip_settings::PickerCopyFormat;
+use tracing::{info, warn};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+};
+
+/// The desktop's pixels.
+enum Pixels {
+    /// On their way back from the graphics card.
+    Reading(Readback),
+    /// In memory: the virtual desktop's, its top-left at the picker's `origin`.
+    Ready(Bitmap),
+    /// They could not be read: the picker shows no magnifier and picks no colour.
+    Failed,
+}
+
+/// The colour picker while it is open.
+pub(crate) struct Picker {
+    /// The capture bar it replaced, shown again by Back.
+    pub(crate) capture_bar: Bar,
+    /// An empty selection, shown instead of the session's while picking: the selection,
+    /// its marks, Quick markup's toolbar and drawing stay as they are, unseen.
+    pub(crate) blank: Selection,
+    /// How the value is written.
+    pub(crate) format: ColorFormat,
+    /// The colour on the bar (`[b, g, r, a]`; alpha 0: none yet), fixed by a click (or
+    /// Enter).
+    pub(crate) color: [u8; 4],
+    /// The magnifier and the pixels it shows, while the pointer is on the screen (not on
+    /// the bar).
+    shown: Option<(Magnifier, Bitmap)>,
+    /// Where the desktop's pixels start: the virtual desktop's top-left.
+    origin: Point,
+    pixels: Pixels,
+}
+
+impl Picker {
+    /// Opens the picker over `frozen` (the screen of `layout`), in place of `capture_bar`,
+    /// and starts reading the desktop's pixels back.
+    pub(crate) fn new(
+        frozen: &Frozen,
+        layout: &Layout,
+        capture_bar: Bar,
+        blank: Selection,
+        format: ColorFormat,
+    ) -> Picker {
+        let bounds = layout.virtual_bounds();
+        Picker {
+            capture_bar,
+            blank,
+            format,
+            color: [0; 4],
+            shown: None,
+            origin: Point {
+                x: bounds.left,
+                y: bounds.top,
+            },
+            pixels: read(frozen, bounds),
+        }
+    }
+
+    /// The frozen screen changed (the pointer-free picture came in): its pixels are read
+    /// again.
+    pub(crate) fn reread(&mut self, frozen: &Frozen, layout: &Layout) {
+        self.pixels = read(frozen, layout.virtual_bounds());
+        self.shown = None;
+    }
+
+    /// The desktop's pixels, waiting for the graphics card the first time if it has not
+    /// copied them yet.
+    fn pixels(&mut self) -> Option<&Bitmap> {
+        if let Pixels::Reading(r) = &mut self.pixels {
+            self.pixels = match r.wait() {
+                Ok(picture) => {
+                    info!(
+                        w = picture.bitmap.size.w,
+                        h = picture.bitmap.size.h,
+                        "colour picker: the screen's pixels are in"
+                    );
+                    Pixels::Ready(picture.bitmap)
+                }
+                Err(e) => {
+                    warn!("colour picker: cannot read the screen back: {e}");
+                    Pixels::Failed
+                }
+            };
+        }
+        match &self.pixels {
+            Pixels::Ready(b) => Some(b),
+            Pixels::Reading(_) | Pixels::Failed => None,
+        }
+    }
+
+    /// The pixels around `at`, the pixel under it in the middle; `None` without pixels.
+    fn cells(&mut self, at: Point) -> Option<Bitmap> {
+        let origin = self.origin;
+        let source = self.pixels()?;
+        Some(cells_around(source, origin, at))
+    }
+
+    /// The pointer is at `at` on the screen (`None`: on the bar, or gone): the magnifier
+    /// follows it. True when the magnifier moved, appeared, went or shows other pixels.
+    pub(crate) fn follow(&mut self, at: Option<Point>, layout: &Layout) -> bool {
+        let next = at.and_then(|at| {
+            let cells = self.cells(at)?;
+            let m = layout.nearest(at);
+            Some((magnifier(at, m.bounds, m.scale_percent), cells))
+        });
+        let changed = next != self.shown;
+        self.shown = next;
+        changed
+    }
+
+    /// A click (or Enter) with the pointer at `at`: the colour there is fixed. True when
+    /// the colour on the bar changed.
+    pub(crate) fn fix(&mut self, at: Point) -> bool {
+        let Some(cells) = self.cells(at) else {
+            return false;
+        };
+        let c = centre(&cells);
+        if c[3] == 0 {
+            return false;
+        }
+        let changed = c != self.color;
+        self.color = c;
+        changed
+    }
+
+    /// The magnifier as the overlay paints it, while it shows.
+    pub(crate) fn view(&self) -> Option<MagnifierView<'_>> {
+        self.shown.as_ref().map(|(m, cells)| MagnifierView {
+            magnifier: *m,
+            cells: Cells::Pixels(cells),
+            readout: Readout::Colour,
+            opacity: 1.0,
+        })
+    }
+
+    /// The colour's value as the bar shows it, or `None` without a colour.
+    pub(crate) fn value(&self) -> Option<String> {
+        (self.color[3] > 0).then(|| self.format.text(self.color))
+    }
+}
+
+/// The pixel in the middle of `cells`.
+fn centre(cells: &Bitmap) -> [u8; 4] {
+    cells
+        .pixel(cells.size.w / 2, cells.size.h / 2)
+        .unwrap_or_default()
+}
+
+fn read(frozen: &Frozen, bounds: Rect) -> Pixels {
+    match start_read(frozen, &Region::Rect(bounds)) {
+        Ok(r) => Pixels::Reading(r),
+        Err(e) => {
+            warn!("colour picker: cannot read the screen back: {e}");
+            Pixels::Failed
+        }
+    }
+}
+
+// ---------- The picker's bar, the overlay's and the editor's ----------
+//
+// Both windows show the same bar ([`snip_render::color_picker_bar`]; the editor's placed by
+// [`snip_render::editor_picker_bar`]) and these functions run it in both, so it looks and
+// answers the same in each.
+
+/// The picker's bar `fresh`, made again for `color`, `format` and "Copy on click" (`on`),
+/// with the buttons' looks of `old`, the bar it replaces: a value that changed format, or
+/// that can now be clicked, starts at rest; the toggle shows `on`. A bar of other buttons
+/// keeps none.
+pub(crate) fn bar_again(
+    old: &Bar,
+    fresh: Bar,
+    color: [u8; 4],
+    format: ColorFormat,
+    on: bool,
+) -> Bar {
+    if old.controls.len() != fresh.controls.len() {
+        return fresh;
+    }
+    let mut b = fresh.with_states_of(old);
+    let value = format.value_id();
+    if let Some(c) = b.controls.iter_mut().find(|c| c.id == value) {
+        if color[3] == 0 {
+            c.state = ControlState::Disabled;
+        } else if c.state == ControlState::Disabled {
+            c.state = ControlState::Normal;
+        }
+    }
+    if let Some(c) = b
+        .controls
+        .iter_mut()
+        .find(|c| c.id == ControlId::CopyOnClick)
+    {
+        if on {
+            c.state = ControlState::Checked;
+        } else if c.state == ControlState::Checked {
+            c.state = ControlState::Normal;
+        }
+    }
+    b
+}
+
+/// The format "Copy on click" copies in: the setting's, or with `last` the format of the
+/// value last copied by hand from the bar (`last_copied`).
+pub(crate) fn copy_format(setting: PickerCopyFormat, last_copied: ColorFormat) -> ColorFormat {
+    match setting {
+        PickerCopyFormat::Last => last_copied,
+        PickerCopyFormat::Hex => ColorFormat::Hex,
+        PickerCopyFormat::Rgb => ColorFormat::Rgb,
+    }
+}
+
+/// What a key did on the picker's bar ([`bar_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarKey {
+    /// Not one of the bar's keys.
+    NotMine,
+    /// The bar used it (its menu or its focus changed): paint it again.
+    Used,
+    /// A button or a menu item acts.
+    Activate(ControlId),
+    /// Enter with no button focused: the colour under the pointer is picked ("Press
+    /// "Enter" to select a colour").
+    Pick,
+    /// Esc with the menu closed: Back.
+    Back,
+}
+
+/// Virtual-key `vk` (`shift` and `alt` held or not) on the picker's `bar`, keyboard focus
+/// on `focus`: Esc closes its menu, else goes Back; Enter picks the colour under the
+/// pointer unless a button has the focus (Space or Enter then acts on it, a drop-down's
+/// opening its menu); Alt+Down opens or closes the focused drop-down's menu; the arrows
+/// move in the open menu; Tab and Shift+Tab move the focus. Other keys are not the bar's.
+pub(crate) fn bar_key(
+    bar: &mut Bar,
+    focus: &mut Option<ControlId>,
+    vk: u16,
+    shift: bool,
+    alt: bool,
+) -> BarKey {
+    let response = |r: BarResponse| match r {
+        BarResponse::Activated(id) => BarKey::Activate(id),
+        BarResponse::Handled | BarResponse::Ignored => BarKey::Used,
+    };
+    let menu_open = bar.menu_open();
+    match vk {
+        v if v == VK_ESCAPE.0 => {
+            if menu_open {
+                bar.key(*focus, MenuKey::Escape);
+                BarKey::Used
+            } else {
+                BarKey::Back
+            }
+        }
+        v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
+            let key = if v == VK_RETURN.0 {
+                MenuKey::Enter
+            } else {
+                MenuKey::Space
+            };
+            if menu_open || focus.is_some_and(|f| bar.is_dropdown(f)) {
+                response(bar.key(*focus, key))
+            } else if let Some(id) = *focus {
+                BarKey::Activate(id)
+            } else if key == MenuKey::Enter {
+                BarKey::Pick
+            } else {
+                BarKey::Used
+            }
+        }
+        v if v == VK_DOWN.0 && alt => response(bar.key(*focus, MenuKey::AltDown)),
+        v if (v == VK_UP.0 || v == VK_DOWN.0) && menu_open => {
+            let key = if v == VK_UP.0 {
+                MenuKey::Up
+            } else {
+                MenuKey::Down
+            };
+            bar.key(*focus, key);
+            BarKey::Used
+        }
+        v if v == VK_TAB.0 => {
+            *focus = Some(bar.next_focus(*focus, shift));
+            BarKey::Used
+        }
+        _ => BarKey::NotMine,
+    }
+}

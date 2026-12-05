@@ -1,0 +1,181 @@
+//! Picking words with the pointer, and the text and rectangles of a picked range.
+
+use crate::join::join_lines;
+use crate::model::{Recognised, Word, contains, distance_sq, union_all};
+use snip_geometry::{PointF, RectF};
+
+/// Where a word sits: its line and its place in that line. Orders in reading order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WordIndex {
+    /// The line, from the top.
+    pub line: usize,
+    /// The word in that line, from the start.
+    pub word: usize,
+}
+
+/// Every word with its index, in reading order.
+fn indexed(r: &Recognised) -> impl Iterator<Item = (WordIndex, &Word)> {
+    r.lines.iter().enumerate().flat_map(|(line, l)| {
+        l.words
+            .iter()
+            .enumerate()
+            .map(move |(word, w)| (WordIndex { line, word }, w))
+    })
+}
+
+/// The word whose rectangle holds `p`, if any; the first in reading order if several do.
+pub fn word_at(r: &Recognised, p: PointF) -> Option<WordIndex> {
+    indexed(r)
+        .find(|(_, w)| contains(&w.rect, p))
+        .map(|(i, _)| i)
+}
+
+/// The word nearest `p` (distance 0 inside a word); the first in reading order on a tie.
+fn nearest(r: &Recognised, p: PointF) -> Option<WordIndex> {
+    indexed(r)
+        .map(|(i, w)| (i, distance_sq(&w.rect, p)))
+        .reduce(|best, cur| if cur.1 < best.1 { cur } else { best })
+        .map(|(i, _)| i)
+}
+
+/// The words from the one nearest `from` to the one nearest `to`, inclusive, the first in
+/// reading order first, whichever way the pointer moved. `None` when there are no words.
+pub fn select_range(r: &Recognised, from: PointF, to: PointF) -> Option<(WordIndex, WordIndex)> {
+    let a = nearest(r, from)?;
+    let b = nearest(r, to)?;
+    Some((a.min(b), a.max(b)))
+}
+
+/// The first and the last word. `None` when there are no words.
+pub fn select_all(r: &Recognised) -> Option<(WordIndex, WordIndex)> {
+    let first = indexed(r).next()?.0;
+    let last = indexed(r).last()?.0;
+    Some((first, last))
+}
+
+/// The words of each line inside `range`, line by line. Indices past the end are skipped.
+fn range_lines(r: &Recognised, range: (WordIndex, WordIndex)) -> impl Iterator<Item = &[Word]> {
+    let (from, to) = (range.0.min(range.1), range.0.max(range.1));
+    r.lines
+        .iter()
+        .enumerate()
+        .skip(from.line)
+        .take_while(move |(i, _)| *i <= to.line)
+        .map(move |(i, l)| {
+            let start = if i == from.line { from.word } else { 0 };
+            let end = if i == to.line {
+                to.word.saturating_add(1)
+            } else {
+                l.words.len()
+            };
+            let end = end.min(l.words.len());
+            l.words.get(start.min(end)..end).unwrap_or_default()
+        })
+}
+
+/// The text of the words in `range`, by the same rules as [`crate::all_text`].
+pub fn text_of(r: &Recognised, range: (WordIndex, WordIndex), redacted: &[RectF]) -> String {
+    join_lines(range_lines(r, range), redacted)
+}
+
+/// One rectangle per line of `range`: the union of the line's words inside the range.
+pub fn line_rects(r: &Recognised, range: (WordIndex, WordIndex)) -> Vec<RectF> {
+    range_lines(r, range)
+        .filter_map(|words| union_all(words.iter().map(|w| &w.rect)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{line, line_at};
+
+    fn two_lines() -> Recognised {
+        Recognised {
+            lines: vec![
+                line(&["The", "end"]),
+                line_at(&["Start", "again", "here"], 20.0),
+            ],
+        }
+    }
+
+    fn at(line: usize, word: usize) -> WordIndex {
+        WordIndex { line, word }
+    }
+
+    fn p(x: f32, y: f32) -> PointF {
+        PointF { x, y }
+    }
+
+    #[test]
+    fn word_at_finds_the_word_under_the_point() {
+        let r = two_lines();
+        assert_eq!(word_at(&r, p(15.0, 5.0)), Some(at(0, 1)));
+        assert_eq!(word_at(&r, p(27.0, 25.0)), Some(at(1, 2)));
+        assert_eq!(word_at(&r, p(11.0, 5.0)), None, "in the gap");
+        assert_eq!(word_at(&r, p(5.0, 15.0)), None, "between lines");
+        assert_eq!(word_at(&Recognised::default(), p(5.0, 5.0)), None);
+    }
+
+    #[test]
+    fn range_runs_in_reading_order_even_when_dragged_backwards() {
+        let r = two_lines();
+        let forward = select_range(&r, p(15.0, 5.0), p(15.0, 25.0));
+        assert_eq!(forward, Some((at(0, 1), at(1, 1))));
+        assert_eq!(select_range(&r, p(15.0, 25.0), p(15.0, 5.0)), forward);
+        // Off the words, the nearest word counts.
+        assert_eq!(
+            select_range(&r, p(-50.0, -50.0), p(500.0, 500.0)),
+            Some((at(0, 0), at(1, 2)))
+        );
+        assert_eq!(
+            select_range(&Recognised::default(), p(0.0, 0.0), p(1.0, 1.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn select_all_spans_every_word() {
+        assert_eq!(select_all(&two_lines()), Some((at(0, 0), at(1, 2))));
+        assert_eq!(select_all(&Recognised::default()), None);
+    }
+
+    #[test]
+    fn text_of_range_spans_lines() {
+        let r = two_lines();
+        assert_eq!(text_of(&r, (at(0, 1), at(1, 0)), &[]), "end\r\nStart");
+        assert_eq!(text_of(&r, (at(1, 0), at(1, 1)), &[]), "Start again");
+        let over_again = RectF {
+            left: 12.0,
+            top: 20.0,
+            right: 22.0,
+            bottom: 30.0,
+        };
+        assert_eq!(
+            text_of(&r, (at(1, 0), at(1, 2)), &[over_again]),
+            "Start [REDACTED] here"
+        );
+    }
+
+    #[test]
+    fn line_rects_one_per_line() {
+        let rects = line_rects(&two_lines(), (at(0, 1), at(1, 1)));
+        assert_eq!(
+            rects,
+            vec![
+                RectF {
+                    left: 12.0,
+                    top: 0.0,
+                    right: 22.0,
+                    bottom: 10.0
+                },
+                RectF {
+                    left: 0.0,
+                    top: 20.0,
+                    right: 22.0,
+                    bottom: 30.0
+                },
+            ]
+        );
+    }
+}

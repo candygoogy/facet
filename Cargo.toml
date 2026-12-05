@@ -1,0 +1,76 @@
+[workspace]
+resolver = "3"
+members = ["xtask", "crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Shared versions; crates opt in with `name.workspace = true`
+# and add their own features.
+[workspace.dependencies]
+windows = "0.62"
+# The `windows` crate's core, named directly only for its `#[implement]` macro, whose
+# expansion refers to `::windows_core` (snip-win's notification activator).
+windows-core = "0.62"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+thiserror = "2"
+png = "0.18"
+tracing = "0.1"
+tracing-appender = "0.2"
+# The subscriber that writes `tracing` events through `tracing-appender`'s file writer.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+proptest = "1"
+regex-lite = "0.1.9"
+# Build scripts: compiles the .rc that puts snip's app icon in snip.exe and snip-ui.exe.
+embed-resource = "3"
+
+# Whole-program optimisation for the shipped exe: smaller and usually a little faster, at
+# the cost of slower release builds. Panics stay `unwind`: snip-ocr's QR reader guards rqrr
+# with `catch_unwind`.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# Smaller programs to download and load: no symbol tables in the shipped exes.
+strip = true
+
+# The PNG encoder optimised in debug builds too: a debug snip's PNG of a whole 4K screen
+# otherwise takes 2.7 s instead of 0.4 s (0.05 s in a release build), the clipboard held
+# open meanwhile by whichever program asked for it first. Since 2026-11-26 `cargo xtask e2e`
+# runs a release snip; `cargo xtask e2e --debug` and debug runs by hand still need this.
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+# QR reading likewise: unoptimised, rqrr takes ~0.9 s instead of ~0.1 s on a 4K picture,
+# which a debug snip (`cargo xtask e2e --debug`) would wait for after each Scan text.
+[profile.dev.package.rqrr]
+opt-level = 3
+
+# GIF export likewise: unoptimised, the palette search (NeuQuant) and LZW make a debug
+# facet-video and the GIF tests many times slower.
+[profile.dev.package.color_quant]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3

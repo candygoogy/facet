@@ -1,0 +1,249 @@
+//! Fetching a monitor's pointer-free picture off the UI thread.
+//!
+//! When Desktop Duplication's picture may hold the pointer, [`crate::freeze_quick`] keeps it
+//! to show at once and hands the next methods (Graphics Capture, then the screen copy) to a
+//! worker thread, which puts what they deliver in a [`Slot`]. The worker uses the caller's
+//! device: the renderer makes it with its immediate context protected for use from more than
+//! one thread (`ID3D11Multithread::SetMultithreadProtected`), so the worker's copies and the
+//! UI thread's drawing are serialised by Direct3D. Its textures are the caller's like any
+//! other frozen texture.
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::time::Instant;
+
+use snip_geometry::Rect;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+use crate::freeze::{Gpu, Screen, Shot, WgcCache, clean_shot};
+use crate::{CaptureError, Method};
+
+/// Called on the worker thread when a slot is filled.
+pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// A value one thread puts once and another takes, waiting for it or not.
+pub(crate) struct Slot<T> {
+    state: Mutex<SlotState<T>>,
+    filled: Condvar,
+}
+
+struct SlotState<T> {
+    value: Option<T>,
+    /// The value was put (it may have been taken since).
+    put: bool,
+    notify: Option<Notify>,
+}
+
+impl<T> Slot<T> {
+    pub(crate) fn new() -> Arc<Slot<T>> {
+        Arc::new(Slot {
+            state: Mutex::new(SlotState {
+                value: None,
+                put: false,
+                notify: None,
+            }),
+            filled: Condvar::new(),
+        })
+    }
+
+    /// Puts `value`, wakes a waiting [`Slot::wait_take`] and calls the notifier, if one is set.
+    pub(crate) fn put(&self, value: T) {
+        let notify = {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.value = Some(value);
+            s.put = true;
+            s.notify.clone()
+        };
+        self.filled.notify_all();
+        if let Some(n) = notify {
+            n();
+        }
+    }
+
+    /// The value, if it has been put and not taken yet. Never waits.
+    pub(crate) fn take(&self) -> Option<T> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .value
+            .take()
+    }
+
+    /// The value, waiting for it until `until`; `None` if it was not put by then.
+    pub(crate) fn wait_take(&self, until: Instant) -> Option<T> {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(v) = s.value.take() {
+                return Some(v);
+            }
+            let now = Instant::now();
+            if now >= until {
+                return None;
+            }
+            s = self
+                .filled
+                .wait_timeout(s, until - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Has `notify` called once the value is put: now, if it already was.
+    pub(crate) fn on_put(&self, notify: Notify) {
+        let already = {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !s.put {
+                s.notify = Some(notify.clone());
+            }
+            s.put
+        };
+        if already {
+            notify();
+        }
+    }
+}
+
+/// Where the worker puts one monitor's pointer-free picture, or why there is none.
+pub(crate) type CleanSlot = Slot<Result<(Method, Shot), CaptureError>>;
+
+/// One monitor to capture again, with the methods left to try in order.
+pub(crate) struct Job {
+    pub(crate) device: ID3D11Device,
+    pub(crate) context: ID3D11DeviceContext,
+    /// The monitor's `HMONITOR`, as a number so the job can cross threads.
+    pub(crate) monitor: isize,
+    pub(crate) monitor_name: [u16; 32],
+    pub(crate) bounds: Rect,
+    pub(crate) hdr: bool,
+    /// Windows drew a pointer on this monitor when it was frozen.
+    pub(crate) drawn_here: bool,
+    pub(crate) methods: Vec<Method>,
+    /// Dropped by the frozen screen when nobody wants the picture any more: the job is
+    /// skipped if it has not started.
+    pub(crate) slot: Weak<CleanSlot>,
+}
+
+enum Work {
+    Clean(Job),
+    /// The monitors changed: the capture items kept for them go.
+    Forget,
+}
+
+fn worker() -> Option<&'static Sender<Work>> {
+    static WORKER: OnceLock<Option<Sender<Work>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("snip-clean-capture".into())
+                .spawn(move || run(rx))
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// Queues `job`; false when the worker cannot take it (its thread could not start).
+pub(crate) fn queue(job: Job) -> bool {
+    worker().is_some_and(|w| w.send(Work::Clean(job)).is_ok())
+}
+
+/// Forgets what the worker keeps per monitor. Call it when the display layout changes.
+pub fn forget_monitors() {
+    if let Some(w) = worker() {
+        let _ = w.send(Work::Forget);
+    }
+}
+
+fn run(rx: Receiver<Work>) {
+    // SAFETY: plain call on this new thread. Graphics Capture's free-threaded frame pool works
+    // in the multithreaded apartment; if this fails, windows-rs falls back to the implicit one.
+    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    let mut cache = WgcCache::default();
+    for work in rx {
+        match work {
+            Work::Forget => cache = WgcCache::default(),
+            Work::Clean(job) => {
+                let Some(slot) = job.slot.upgrade() else {
+                    continue;
+                };
+                let gpu = Gpu {
+                    device: &job.device,
+                    context: &job.context,
+                };
+                let screen = Screen {
+                    handle: HMONITOR(job.monitor as *mut core::ffi::c_void),
+                    device: job.monitor_name,
+                };
+                let shot = clean_shot(
+                    &gpu,
+                    &screen,
+                    job.bounds,
+                    job.hdr,
+                    job.drawn_here,
+                    &job.methods,
+                    &mut cache,
+                );
+                slot.put(shot);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn a_value_put_later_is_waited_for_and_taken_once() {
+        let slot = Slot::<u32>::new();
+        let other = Arc::clone(&slot);
+        let putter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            other.put(7);
+        });
+        assert_eq!(slot.take(), None);
+        let got = slot.wait_take(Instant::now() + Duration::from_secs(5));
+        assert_eq!(got, Some(7));
+        assert_eq!(slot.take(), None);
+        let _ = putter.join();
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_deadline_without_a_value() {
+        let slot = Slot::<u32>::new();
+        let started = Instant::now();
+        assert_eq!(slot.wait_take(started + Duration::from_millis(30)), None);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn the_notifier_runs_once_whether_set_before_or_after_the_put() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let count = |calls: &Arc<AtomicU32>| -> Notify {
+            let c = Arc::clone(calls);
+            Arc::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let before = Slot::<u32>::new();
+        before.on_put(count(&calls));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        before.put(1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let after = Slot::<u32>::new();
+        after.put(2);
+        after.on_put(count(&calls));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Taken values still count as put.
+        assert_eq!(after.take(), Some(2));
+        after.on_put(count(&calls));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+}

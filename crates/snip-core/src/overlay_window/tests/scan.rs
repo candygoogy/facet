@@ -1,0 +1,428 @@
+//! Scan text on the overlay.
+
+use super::*;
+
+fn text_state(overlay: &Overlay) -> crate::text_actions::TextState {
+    overlay.state.borrow().text.state().clone()
+}
+
+fn button_state(overlay: &Overlay, id: ControlId) -> Option<ControlState> {
+    let state = overlay.state.borrow();
+    let bar = state.session.as_ref()?.markup.shown_toolbar()?;
+    bar.controls.iter().find(|c| c.id == id).map(|c| c.state)
+}
+
+#[test]
+fn ctrl_c_with_words_selected_copies_their_text_and_the_overlay_stays() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    assert!(scan_text_on(&overlay));
+    // The selection's pixels, top-left at 200,200.
+    assert_eq!(job.picture.size, Size { w: 601, h: 401 });
+    answer(&mut overlay, &job, hello_world());
+    settle_frames(&mut overlay);
+    // A press and release on "Hello" selects it.
+    overlay.state.borrow_mut().on_down(at(215, 220));
+    overlay.state.borrow_mut().on_up(at(220, 220));
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    assert!(overlay.is_open());
+    assert!(overlay.take_result().is_none());
+    // The tests' clipboard ([`record_copy`]): the real one is never touched.
+    assert_eq!(copied_on_click(), vec!["Hello".to_owned()]);
+    assert_eq!(toast_says(&overlay), Some(as_toast("Text copied")));
+    // A drag from "Hello" to "world" selects both.
+    overlay.state.borrow_mut().on_down(at(215, 220));
+    overlay.state.borrow_mut().on_move(at(290, 222), true);
+    overlay.state.borrow_mut().on_up(at(290, 222));
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    assert_eq!(copied_on_click(), vec!["Hello world".to_owned()]);
+    // Ctrl+A selects them all; Copy selected text does as Ctrl+C.
+    overlay.state.borrow_mut().on_down(at(215, 220));
+    overlay.state.borrow_mut().on_up(at(215, 220));
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), CTRL));
+    click_button(&mut overlay, ControlId::CopySelectedText);
+    assert_eq!(copied_on_click(), vec!["Hello world".to_owned()]);
+    click_button(&mut overlay, ControlId::CopyAllText);
+    assert_eq!(copied_on_click(), vec!["Hello world".to_owned()]);
+    assert!(overlay.is_open());
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn ctrl_c_without_words_selected_still_copies_the_capture() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(rect(200, 200, 801, 601)))
+    );
+    assert!(copied_on_click().is_empty());
+    // Closing drops the words.
+    assert_eq!(text_state(&overlay), crate::text_actions::TextState::Off);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn once_a_drawing_tool_is_picked_ctrl_c_copies_the_capture_despite_selected_words() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), CTRL));
+    click_button(&mut overlay, ControlId::Pen);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    assert!(copied(&mut overlay).is_some());
+    assert!(copied_on_click().is_empty());
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_resize_of_the_selection_cancels_a_running_scan_and_its_late_result_is_dropped() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    assert_eq!(
+        text_state(&overlay),
+        crate::text_actions::TextState::Running { token: job.token }
+    );
+    assert_eq!(
+        button_state(&overlay, ControlId::ScanText),
+        Some(ControlState::Pressed)
+    );
+    // The bottom-right corner drags the selection bigger.
+    overlay.state.borrow_mut().on_down(at(800, 600));
+    overlay.state.borrow_mut().on_move(at(900, 650), true);
+    overlay.state.borrow_mut().on_up(at(900, 650));
+    assert_eq!(text_state(&overlay), crate::text_actions::TextState::Off);
+    // Scan text mode ends with the words it was for.
+    assert!(!scan_text_on(&overlay));
+    assert_eq!(
+        button_state(&overlay, ControlId::ScanText),
+        Some(ControlState::Normal)
+    );
+    answer(&mut overlay, &job, hello_world());
+    assert_eq!(text_state(&overlay), crate::text_actions::TextState::Off);
+    // A new scan reads the selection as it is now; the old result still counts for
+    // nothing.
+    let again = scan(&mut overlay);
+    assert_ne!(again.token, job.token);
+    assert_eq!(again.picture.size, Size { w: 701, h: 451 });
+    answer(&mut overlay, &job, hello_world());
+    assert_eq!(
+        text_state(&overlay),
+        crate::text_actions::TextState::Running { token: again.token }
+    );
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_freeform_scan_reads_white_outside_the_shape_and_drops_words_outside_it() {
+    let shape = [at(100, 100), at(400, 90), at(450, 350), at(120, 380)];
+    let mut overlay = overlay_with_text(Mode::Freeform, &shape);
+    let job = scan(&mut overlay);
+    // The shape's bounds, from 100,90: outside the shape white, inside the picture.
+    let bounds = {
+        let state = overlay.state.borrow();
+        region_bounds(state.session.as_ref().unwrap().selection.region().unwrap())
+    };
+    assert_eq!((bounds.left, bounds.top), (100, 90));
+    assert_eq!(job.picture.size, bounds.size());
+    assert_eq!(job.picture.pixel(0, 0), Some([0xff; 4]));
+    assert_eq!(job.picture.pixel(150, 150), Some([0x80, 0x80, 0x80, 0xff]));
+    // "inside" centres at 275,250; "outside" at 105,370, left of the shape's edge.
+    let words = words_at(&[("inside", 150.0, 150.0), ("outside", -20.0, 270.0)]);
+    answer(&mut overlay, &job, words);
+    let all = overlay.state.borrow().text.copy_all(&[]);
+    assert_eq!(all.as_deref(), Some("inside"));
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_drawing_tool_picked_in_scan_text_mode_ends_it_and_keeps_the_words() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    assert_eq!(
+        button_state(&overlay, ControlId::Pen),
+        Some(ControlState::Normal)
+    );
+    click_button(&mut overlay, ControlId::Pen);
+    assert!(!scan_text_on(&overlay));
+    assert_eq!(tool_of(&overlay), snip_draw::Tool::Pen);
+    assert_eq!(button_state(&overlay, ControlId::CopyAllText), None);
+    let all = overlay.state.borrow().text.copy_all(&[]);
+    assert_eq!(all.as_deref(), Some("Hello world"));
+    // Back in Scan text mode the words are there at once: no new scan.
+    click_button(&mut overlay, ControlId::ScanText);
+    assert!(scan_text_on(&overlay));
+    for _ in 0..5 {
+        overlay.poll_text();
+        turn(&mut overlay);
+    }
+    assert!(take_jobs().is_empty());
+    click_button(&mut overlay, ControlId::CopyAllText);
+    assert_eq!(copied_on_click(), vec!["Hello world".to_owned()]);
+    settle_frames(&mut overlay);
+}
+
+// Ctrl+C and Scan text.
+
+/// Ctrl+C on the overlay: what it copied as a capture, and as text.
+fn ctrl_c(overlay: &mut Overlay) -> (Option<Region>, Vec<String>) {
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    (copied(overlay), copied_on_click())
+}
+
+#[test]
+fn ctrl_c_after_redact_text_copies_the_capture() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    // A right-click on "world" selects it; Redact text covers it.
+    overlay.state.borrow_mut().on_right_down(at(285, 220));
+    click_menu(&mut overlay, snip_render::TextMenuItem::RedactText);
+    assert_eq!(redactions_of(&overlay).len(), 1);
+    let (capture, text) = ctrl_c(&mut overlay);
+    assert_eq!(capture, Some(Region::Rect(rect(200, 200, 801, 601))));
+    assert!(text.is_empty(), "{text:?}");
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn ctrl_c_after_quick_redact_copies_the_capture() {
+    // At once, with every word selected; and when the scan it waited for lands.
+    for waits in [false, true] {
+        let mut overlay = overlay_with_a_rectangle();
+        let job = scan(&mut overlay);
+        if waits {
+            click_button(&mut overlay, ControlId::QuickRedact);
+            answer(&mut overlay, &job, mail_words());
+        } else {
+            answer(&mut overlay, &job, mail_words());
+            assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), CTRL));
+            click_button(&mut overlay, ControlId::QuickRedact);
+        }
+        assert_eq!(redactions_of(&overlay).len(), 1, "waits {waits}");
+        let (capture, text) = ctrl_c(&mut overlay);
+        assert!(capture.is_some(), "waits {waits}");
+        assert!(text.is_empty(), "waits {waits}: {text:?}");
+        settle_frames(&mut overlay);
+    }
+}
+
+#[test]
+fn every_text_copy_says_text_copied() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    let says = |overlay: &mut Overlay, what: &str| {
+        assert_eq!(copied_on_click().len(), 1, "{what}");
+        assert_eq!(toast_says(overlay), Some(as_toast("Text copied")), "{what}");
+        overlay.state.borrow_mut().session.as_mut().unwrap().toast = None;
+    };
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), CTRL));
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    says(&mut overlay, "Ctrl+C");
+    click_button(&mut overlay, ControlId::CopySelectedText);
+    says(&mut overlay, "Copy selected text");
+    click_button(&mut overlay, ControlId::CopyAllText);
+    says(&mut overlay, "Copy all text");
+    overlay.state.borrow_mut().on_right_down(at(285, 220));
+    click_menu(&mut overlay, snip_render::TextMenuItem::CopyText);
+    says(&mut overlay, "Copy text");
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_scan_with_words_says_how_to_select_them_but_not_one_quick_redact_started() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    assert_eq!(toast_says(&overlay), Some(as_toast(DRAG_TO_SELECT)));
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+    // Quick redact with no scan yet (Scan text mode with none run): its own message.
+    let mut overlay = overlay_with_a_rectangle();
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.session.as_mut().unwrap().markup.set_scan_text(true);
+    }
+    click_button(&mut overlay, ControlId::QuickRedact);
+    let job = wait_for_job(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    assert_eq!(toast_says(&overlay), Some(as_toast(NOTHING_TO_REDACT)));
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn scan_text_clicked_again_turns_the_mode_off_and_a_third_click_shows_the_words_again() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), CTRL));
+    click_button(&mut overlay, ControlId::ScanText);
+    assert!(!scan_text_on(&overlay));
+    assert_eq!(
+        button_state(&overlay, ControlId::ScanText),
+        Some(ControlState::Normal)
+    );
+    assert_eq!(button_state(&overlay, ControlId::CopyAllText), None);
+    // The words are kept, unselected: Ctrl+C now would copy the capture.
+    assert!(matches!(
+        text_state(&overlay),
+        crate::text_actions::TextState::Ready { .. }
+    ));
+    click_button(&mut overlay, ControlId::ScanText);
+    assert!(scan_text_on(&overlay));
+    for _ in 0..5 {
+        overlay.poll_text();
+        turn(&mut overlay);
+    }
+    // One scan in all: the stand-in recogniser got no second job.
+    assert!(take_jobs().is_empty());
+    click_button(&mut overlay, ControlId::CopyAllText);
+    assert_eq!(copied_on_click(), vec!["Hello world".to_owned()]);
+    let (capture, text) = ctrl_c(&mut overlay);
+    assert!(capture.is_some());
+    assert!(text.is_empty(), "{text:?}");
+    settle_frames(&mut overlay);
+}
+
+fn words_kept(overlay: &Overlay) -> bool {
+    matches!(
+        text_state(overlay),
+        crate::text_actions::TextState::Ready { text, .. } if !text.is_empty()
+    )
+}
+
+#[test]
+fn after_a_scan_with_words_a_press_outside_is_held_back_and_the_words_stay() {
+    // The scan counts as work, as a drawing does.
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().hide_hint();
+    let region = drawing_state(&overlay).0;
+    // A drag that would have started a new selection.
+    overlay.state.borrow_mut().on_down(at(1000, 650));
+    overlay.state.borrow_mut().on_move(at(1200, 700), true);
+    overlay.state.borrow_mut().on_up(at(1200, 700));
+    assert!(flashing(&overlay));
+    assert_eq!(
+        hint_text(&overlay).as_deref(),
+        Some("Right-click to start over")
+    );
+    assert_eq!(drawing_state(&overlay).0, region);
+    assert!(words_kept(&overlay));
+    assert!(scan_text_on(&overlay));
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn after_a_scan_with_words_it_takes_two_right_clicks_to_start_over_and_ctrl_z_undoes_it() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().hide_hint();
+    let region = drawing_state(&overlay).0;
+    overlay.state.borrow_mut().on_right_down(at(1000, 650));
+    assert_eq!(
+        hint_text(&overlay).as_deref(),
+        Some("Right-click again to start over")
+    );
+    assert_eq!(drawing_state(&overlay).0, region);
+    assert!(words_kept(&overlay));
+    // The second one starts over: the words go with the selection.
+    overlay.state.borrow_mut().on_right_down(at(1000, 650));
+    assert_eq!(drawing_state(&overlay).0, None);
+    assert_eq!(text_state(&overlay), crate::text_actions::TextState::Off);
+    // Ctrl+Z right after brings back the selection, its words and Scan text mode.
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL));
+    assert_eq!(drawing_state(&overlay).0, region);
+    assert!(words_kept(&overlay));
+    assert!(scan_text_on(&overlay));
+    // The words still select and copy.
+    overlay.state.borrow_mut().on_down(at(215, 220));
+    overlay.state.borrow_mut().on_up(at(220, 220));
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    assert_eq!(copied_on_click(), vec!["Hello".to_owned()]);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_scan_that_found_no_words_holds_nothing_back() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, words_at(&[]));
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().hide_hint();
+    overlay.state.borrow_mut().on_right_down(at(1000, 650));
+    assert_eq!(drawing_state(&overlay).0, None);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_scan_that_finds_nothing_shows_the_shared_toast_beyond_the_toolbar_away_from_the_selection() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, snip_text::Recognised::default());
+    // The toast, a note, not a hint beside the pointer.
+    assert_eq!(
+        toast_says(&overlay),
+        Some(as_toast(snip_text::NO_TEXT_OR_QR))
+    );
+    assert_eq!(toast_kind(&overlay), Some(snip_render::ToastKind::Note));
+    assert_eq!(hint_text(&overlay), None);
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref().unwrap();
+    let now = Instant::now();
+    let toast = super::super::extractor::session_toast(s, &state.layout, now).unwrap();
+    let toolbar = s.markup.shown_toolbar().unwrap().rect;
+    assert_eq!(toast.anchor.bar, toolbar);
+    let selection = super::super::region_bounds(s.selection.region().unwrap());
+    let away = if toolbar.top >= selection.bottom {
+        snip_render::ToastSide::Below
+    } else {
+        snip_render::ToastSide::Above
+    };
+    assert_eq!(toast.anchor.side, away);
+}
+
+#[test]
+fn a_new_message_replaces_the_toast_showing_and_never_stacks() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, snip_text::Recognised::default());
+    let first = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .toast
+        .clone()
+        .unwrap();
+    assert_eq!(first.kind, snip_render::ToastKind::Note);
+    // Quick redact with no words: the next message takes its place, its own kind and time.
+    overlay.state.borrow_mut().quick_redact();
+    let state = overlay.state.borrow();
+    let now = state.session.as_ref().unwrap().toast.clone().unwrap();
+    assert_eq!(now.text, as_toast(snip_text::NOTHING_TO_REDACT));
+    assert_eq!(now.kind, snip_render::ToastKind::Note);
+    assert!(now.since >= first.since);
+    drop(state);
+    overlay
+        .state
+        .borrow_mut()
+        .show_note(snip_render::ToastKind::Done, "Text copied".into());
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref().unwrap();
+    let t = s.toast.as_ref().unwrap();
+    assert_eq!(
+        (t.kind, &*t.text),
+        (snip_render::ToastKind::Done, "Text copied")
+    );
+    assert!(t.since > first.since);
+}

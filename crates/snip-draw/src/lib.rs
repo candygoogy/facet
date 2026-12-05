@@ -1,0 +1,30 @@
+//! Drawings on a capture: the objects, the document that holds them with its undo history,
+//! and the tools that turn pointer input into objects. Pure: no Windows calls; `snip-render`
+//! paints what this crate describes.
+
+#![forbid(unsafe_code)]
+
+mod arrow;
+mod document;
+mod history;
+mod hit;
+mod object;
+mod palette;
+mod rotate;
+mod tools;
+
+pub use arrow::{arrow_head, constrain, head_half_width, head_length};
+pub use document::Document;
+pub use hit::{bounds, covered_reach, distance_to_segment, hit_test};
+pub use object::{
+    BLUR_DEFAULT_STRENGTH, BLUR_STRENGTHS, Blur, BlurLook, Color, INK_CHUNK, Object, ObjectId,
+    Redaction, Shape, ShapeKind, Stroke, blur_feather, blur_reach, blur_sigma, pixel_block,
+};
+pub use palette::{HIGHLIGHTER_ALPHA, NamedColor, PALETTE, TRANSPARENT, default_style};
+pub use rotate::{
+    ROTATION_HANDLE_DIP, ROTATION_HANDLE_REACH_DIP, ROTATION_SNAP, rotate_about, rotation_handle,
+};
+pub use tools::{
+    BlurStyle, BlurToolLook, CHANGED_PARTS, Effect, HIT_TOLERANCE, Input, KeyEdit,
+    MIN_POINT_DISTANCE, MIN_SHAPE_DRAG, Mods, Style, Tool, ToolState,
+};

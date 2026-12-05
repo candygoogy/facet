@@ -1,0 +1,472 @@
+//! Work of the clip windows that owns a temporary file beside a clip or a chosen file: a
+//! trim, a GIF export, the remux of a fragmented clip as it opens, a Save as copy. The
+//! helper waits for it before it ends, so none is killed with its temporary left behind.
+//!
+//! - Trims, GIF exports and remuxes ([`temp_work_running`]): their window's close cancels
+//!   them; the helper waits up to 5 s, then cuts what still runs ([`cut_temp_work`]).
+//! - A Save as copy ([`SaveGuard`], [`saves_holding`]) is what the user asked for: it goes
+//!   on to the end after its window closes, and the helper stays for it. It is cut only when
+//!   it has written nothing for [`SAVE_STALL`] with its window closed. One that fails then
+//!   says so in a Windows notification ([`say_not_saved`]), or in the log when none can be
+//!   shown.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use snip_win::notification::{ToastText, Toasts, toast_xml};
+use tracing::{info, warn};
+
+/// Workers that own a temporary file, running now (Save as copies apart).
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// The helper is ending and has waited long enough: what still runs stops.
+static CUT: AtomicBool = AtomicBool::new(false);
+/// Notifications of windows that have gone, being handed to Windows now.
+static NOTICES: AtomicUsize = AtomicUsize::new(0);
+
+/// How many workers that own a temporary file run now (Save as copies apart).
+pub fn temp_work_running() -> usize {
+    RUNNING.load(Ordering::SeqCst)
+}
+
+/// The helper has waited long enough: every such worker stops at its next check and
+/// removes its temporary (`cut` true), or work may run again (`cut` false: the helper is
+/// not ending after all). Save as copies are not cut by this.
+pub fn cut_temp_work(cut: bool) {
+    CUT.store(cut, Ordering::SeqCst);
+}
+
+/// Whether the helper has cut the work still running.
+pub fn temp_work_cut() -> bool {
+    CUT.load(Ordering::SeqCst)
+}
+
+/// How many notices of closed windows are being handed to Windows: the helper stays.
+pub fn notices_open() -> usize {
+    NOTICES.load(Ordering::SeqCst)
+}
+
+/// Counts a worker in [`temp_work_running`] while it lives.
+pub(crate) struct TempWorker(());
+
+impl TempWorker {
+    pub(crate) fn new() -> TempWorker {
+        RUNNING.fetch_add(1, Ordering::SeqCst);
+        TempWorker(())
+    }
+}
+
+impl Drop for TempWorker {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A Save as copy whose window has closed and that has written nothing for this long is
+/// cut.
+pub const SAVE_STALL: Duration = Duration::from_secs(5);
+/// A cut copy still blocked (in a call to a disk that hangs) after this long no longer
+/// holds the helper.
+const SAVE_CUT_WAIT: Duration = Duration::from_secs(1);
+
+/// What the helper does about one Save as copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveStep {
+    /// It goes on; the helper stays for it.
+    Wait,
+    /// Cut it: its window has closed and it has written nothing for [`SAVE_STALL`].
+    Cut,
+    /// Cut [`SAVE_CUT_WAIT`] ago and still blocked: the helper no longer waits for it.
+    Release,
+}
+
+/// The step for a copy whose window has closed or not (`closed`), that last wrote a block
+/// `idle` ago, and was cut `cut_for` ago (if it was). However long it takes, a copy that
+/// moves on is never cut, nor one whose window is still open.
+pub(crate) fn save_step(closed: bool, idle: Duration, cut_for: Option<Duration>) -> SaveStep {
+    match cut_for {
+        Some(d) if d >= SAVE_CUT_WAIT => SaveStep::Release,
+        Some(_) => SaveStep::Wait,
+        None if closed && idle >= SAVE_STALL => SaveStep::Cut,
+        None => SaveStep::Wait,
+    }
+}
+
+/// One Save as copy, as the helper sees it.
+struct SaveWatch {
+    /// Its window has closed.
+    closing: Arc<AtomicBool>,
+    /// When it last wrote a block (or started).
+    last: Mutex<Instant>,
+    /// When the helper cut it.
+    cut_at: Mutex<Option<Instant>>,
+}
+
+/// The Save as copies running.
+static SAVES: Mutex<Vec<Arc<SaveWatch>>> = Mutex::new(Vec::new());
+
+/// A Save as copy, counted in [`saves_holding`] while it lives.
+pub(crate) struct SaveGuard(Arc<SaveWatch>);
+
+impl SaveGuard {
+    /// A copy of the window whose close sets `closing`.
+    pub(crate) fn new(closing: Arc<AtomicBool>) -> SaveGuard {
+        let watch = Arc::new(SaveWatch {
+            closing,
+            last: Mutex::new(Instant::now()),
+            cut_at: Mutex::new(None),
+        });
+        SAVES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&watch));
+        SaveGuard(watch)
+    }
+
+    /// It wrote a block (or starts now).
+    pub(crate) fn progressed(&self) {
+        *self.0.last.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// The helper has cut it.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.0
+            .cut_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+impl Drop for SaveGuard {
+    fn drop(&mut self) {
+        SAVES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|w| !Arc::ptr_eq(w, &self.0));
+    }
+}
+
+/// Looks at every Save as copy at `now` ([`save_step`]): cuts those to cut, and returns
+/// how many still hold the helper.
+pub fn saves_holding(now: Instant) -> usize {
+    let saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut holding = 0;
+    for w in saves.iter() {
+        let idle =
+            now.saturating_duration_since(*w.last.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut cut_at = w.cut_at.lock().unwrap_or_else(PoisonError::into_inner);
+        let cut_for = cut_at.map(|t| now.saturating_duration_since(t));
+        match save_step(w.closing.load(Ordering::SeqCst), idle, cut_for) {
+            SaveStep::Wait => holding += 1,
+            SaveStep::Cut => {
+                warn!(
+                    idle_ms = idle.as_millis() as u64,
+                    "a Save as copy has stalled; it is cut"
+                );
+                *cut_at = Some(now);
+                holding += 1;
+            }
+            SaveStep::Release => {}
+        }
+    }
+    holding
+}
+
+/// Whether an error may be shown as a notification, from the text of Core's settings file
+/// (`[screenshots] preview_errors`, as Core's own error notifications follow it). A file
+/// that cannot be read or parsed says yes: the safe side.
+pub(crate) fn errors_notify(settings_text: Option<&str>) -> bool {
+    match settings_text.map(snip_settings::parse) {
+        Some(Ok(s)) => s.screenshots.preview_errors,
+        _ => true,
+    }
+}
+
+/// The Save as of a window that has closed did not write `to`: a Windows notification
+/// says so, as Facet's other messages do; when it cannot be shown, the log does. On a
+/// thread of its own, counted in [`notices_open`] from this call, so a caller still holding
+/// its [`SaveGuard`] never lets the helper end in between.
+pub(crate) fn say_not_saved(to: &Path) {
+    let text = crate::link::settings_path().and_then(|p| std::fs::read_to_string(p).ok());
+    if !errors_notify(text.as_deref()) {
+        warn!(
+            "clip: {} ({}); preview_errors is off, so no notification",
+            super::SAVE_FAILED,
+            to.display()
+        );
+        return;
+    }
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NOTICES.fetch_add(1, Ordering::SeqCst);
+    let message = to.display().to_string();
+    let tag = format!(
+        "video-save-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let spawned = std::thread::Builder::new()
+        .name("facet-clip-not-saved".into())
+        .spawn(move || {
+            let xml = toast_xml(&ToastText {
+                launch: "",
+                title: super::SAVE_FAILED,
+                message: &message,
+                image: None,
+                buttons: &[],
+            });
+            match Toasts::start().and_then(|t| t.show(&xml, &tag)) {
+                Ok(()) => info!("clip: told by a notification that a Save as failed"),
+                Err(e) => warn!(
+                    "clip: {} ({message}); no notification could say so: {e}",
+                    super::SAVE_FAILED
+                ),
+            }
+            NOTICES.fetch_sub(1, Ordering::SeqCst);
+        });
+    if let Err(e) = spawned {
+        warn!(
+            "clip: {} ({}); no thread to say so: {e}",
+            super::SAVE_FAILED,
+            to.display()
+        );
+        NOTICES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The size of one block of a Save as copy: between two, the copy tells its progress and
+/// asks whether to stop.
+const COPY_BLOCK: usize = 256 * 1024;
+
+/// Save as from `src` to `to` through a temporary file in `to`'s folder, so a failed or
+/// cut copy leaves nothing half-written: in blocks, each told to `progressed`, stopping when
+/// `cut` says so; then synced and moved over `to` (the dialog asked before replacing a
+/// file). True once `to` is written.
+pub(crate) fn copy_through_temp(
+    src: &mut dyn Read,
+    to: &Path,
+    cut: &dyn Fn() -> bool,
+    progressed: &dyn Fn(),
+) -> bool {
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = to.with_file_name(format!("~{name}.{}.facet-tmp", std::process::id()));
+    let done = write_blocks(src, &temp, cut, progressed).and_then(|()| std::fs::rename(&temp, to));
+    if let Err(e) = &done {
+        warn!("clip: cannot save as {}: {e}", to.display());
+        let _ = std::fs::remove_file(&temp);
+    }
+    done.is_ok()
+}
+
+fn write_blocks(
+    src: &mut dyn Read,
+    temp: &Path,
+    cut: &dyn Fn() -> bool,
+    progressed: &dyn Fn(),
+) -> std::io::Result<()> {
+    let mut out = std::fs::File::create(temp)?;
+    let mut buf = vec![0u8; COPY_BLOCK];
+    loop {
+        if cut() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cut short: it stalled after its window closed",
+            ));
+        }
+        let n = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        out.write_all(buf.get(..n).unwrap_or_default())?;
+        progressed();
+    }
+    out.sync_all()
+}
+
+/// The process whose temporary `file_name` is, when it is one of Facet's:
+/// `~<name>.<pid>-<n>.facet-tmp` (a remux, a GIF export, a save), `~<name>.<pid>.facet-tmp`
+/// (a Save as copy), `~<name>.<pid>-<n>.facet-trim` (a trim).
+pub(crate) fn temp_owner(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix('~')?;
+    let stem = rest
+        .strip_suffix(".facet-tmp")
+        .or_else(|| rest.strip_suffix(".facet-trim"))?;
+    let (_, tail) = stem.rsplit_once('.')?;
+    let pid = tail.split_once('-').map_or(tail, |(pid, _)| pid);
+    pid.parse().ok()
+}
+
+/// Removes from `folder` the temporaries left by a process of Facet's known to have ended
+/// (`ended` tells; killed or crashed during a remux, a trim or an export). Returns how many
+/// went.
+pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(pid) = temp_owner(&name.to_string_lossy()) else {
+            continue;
+        };
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if is_file && ended(pid) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_save_failure_notifies_by_preview_errors_and_when_unreadable() {
+        assert!(errors_notify(Some(
+            "[screenshots]
+preview_errors = true
+"
+        )));
+        assert!(!errors_notify(Some(
+            "[screenshots]
+preview_errors = false
+"
+        )));
+        assert!(errors_notify(None));
+        assert!(errors_notify(Some(
+            "[screenshots
+not toml = = ="
+        )));
+    }
+
+    /// A source that gives `left` bytes, 64 KiB at a time, as a slow disk would; `cut` is
+    /// set after its first read (the window closed and the helper's wait ran out).
+    struct Slow<'a> {
+        left: usize,
+        cut: Option<&'a AtomicBool>,
+    }
+
+    impl Read for Slow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.left).min(64 * 1024);
+            buf.iter_mut().take(n).for_each(|b| *b = 7);
+            self.left -= n;
+            if let Some(c) = self.cut {
+                c.store(true, Ordering::SeqCst);
+            }
+            Ok(n)
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Only Facet's temporaries of processes that no longer run go.
+    #[test]
+    fn leftovers_of_ended_processes_are_swept() {
+        assert_eq!(
+            temp_owner("~Screen Recording 1.mp4.4242-0.facet-tmp"),
+            Some(4242)
+        );
+        assert_eq!(temp_owner("~Recording.mp4.17.facet-tmp"), Some(17));
+        assert_eq!(temp_owner("~a (trimmed).mp4.99-3.facet-trim"), Some(99));
+        assert_eq!(temp_owner("Screen Recording 1.mp4"), None);
+        assert_eq!(temp_owner("~notes.facet-tmp"), None);
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ))
+        .join(format!("sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        for name in [
+            "clip.mp4",
+            "~clip.mp4.11-0.facet-tmp",
+            "~clip (trimmed).mp4.11-1.facet-trim",
+            "~clip.mp4.22-0.facet-tmp",
+        ] {
+            assert!(std::fs::write(dir.join(name), b"x").is_ok());
+        }
+        // Process 22 still runs (or cannot be told).
+        assert_eq!(sweep_leftovers(&dir, &|pid| pid != 22), 2);
+        let mut left = files(&dir);
+        left.sort();
+        assert_eq!(left, ["clip.mp4", "~clip.mp4.22-0.facet-tmp"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ruling on a Save as whose window closes: it goes on however long it takes while
+    /// it moves; only one that has written nothing for 5 s with its window closed is cut; a
+    /// cut one still blocked a second later no longer holds the helper.
+    #[test]
+    fn a_save_as_is_cut_only_when_it_stalls_after_its_window_closed() {
+        let s = Duration::from_secs;
+        // Its window open: never cut, even stalled.
+        assert_eq!(save_step(false, s(60), None), SaveStep::Wait);
+        // Closed and moving (a slow USB stick), long after the close: goes on.
+        assert_eq!(
+            save_step(true, Duration::from_millis(900), None),
+            SaveStep::Wait
+        );
+        assert_eq!(
+            save_step(true, SAVE_STALL - Duration::from_millis(1), None),
+            SaveStep::Wait
+        );
+        // Closed and stalled: cut.
+        assert_eq!(save_step(true, SAVE_STALL, None), SaveStep::Cut);
+        // Cut: waited for a moment to remove its temporary, then let go.
+        assert_eq!(save_step(true, s(9), Some(Duration::ZERO)), SaveStep::Wait);
+        assert_eq!(
+            save_step(true, s(9), Some(SAVE_CUT_WAIT)),
+            SaveStep::Release
+        );
+    }
+
+    /// A Save as copy cut short leaves neither its temporary nor a part
+    /// of the file; one not cut writes the file whole, and nothing else.
+    #[test]
+    fn a_save_as_cut_short_leaves_no_temporary() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ))
+        .join(format!("save-as-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let to = dir.join("Recording.mp4");
+        let cut = AtomicBool::new(false);
+        let mut slow = Slow {
+            left: 4 << 20,
+            cut: Some(&cut),
+        };
+        let saved = copy_through_temp(&mut slow, &to, &|| cut.load(Ordering::SeqCst), &|| {});
+        assert!(!saved);
+        assert_eq!(files(&dir), Vec::<String>::new());
+        let mut whole = Slow {
+            left: 100_000,
+            cut: None,
+        };
+        let blocks = std::cell::Cell::new(0);
+        let progressed = || blocks.set(blocks.get() + 1);
+        assert!(copy_through_temp(&mut whole, &to, &|| false, &progressed));
+        assert!(blocks.get() >= 2, "each block is told");
+        assert_eq!(files(&dir), ["Recording.mp4"]);
+        assert_eq!(std::fs::metadata(&to).map(|m| m.len()).ok(), Some(100_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,173 @@
+//! The things a drawing is made of.
+
+use snip_geometry::{PointF, RectF};
+
+/// A colour with straight (not premultiplied) alpha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Color {
+    /// Red.
+    pub r: u8,
+    /// Green.
+    pub g: u8,
+    /// Blue.
+    pub b: u8,
+    /// Opacity, 255 opaque.
+    pub a: u8,
+}
+
+/// The kinds of shape the Shapes tool draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ShapeKind {
+    /// A rectangle from corner `a` to corner `b`.
+    #[default]
+    Rectangle,
+    /// The oval inside the rectangle from `a` to `b`.
+    Oval,
+    /// A straight line from `a` to `b`.
+    Line,
+    /// A line from `a` to `b` with a head at `b`.
+    Arrow,
+}
+
+/// How many segments of a stroke the painter tessellates together (`snip-render`'s ink
+/// chunks): chunk `k` holds points `k * INK_CHUNK ..= (k + 1) * INK_CHUNK`. Once the stroke
+/// has its last point, no chunk but the last changes; the tools repaint a chunk in whole
+/// once, when it is complete ([`crate::ToolState`]).
+pub const INK_CHUNK: usize = 256;
+
+/// A pen or highlighter stroke, in picture pixels.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Stroke {
+    /// The points in drawing order; a dot is two equal points.
+    pub points: Vec<PointF>,
+    /// Ink colour.
+    pub color: Color,
+    /// Line width in picture pixels.
+    pub width: f32,
+    /// Drawn with the highlighter: see-through, flat ends.
+    pub highlighter: bool,
+}
+
+/// A rectangle, oval, line or arrow.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Shape {
+    /// Which shape.
+    pub kind: ShapeKind,
+    /// Where the drag started.
+    pub a: PointF,
+    /// Where the drag ended; the arrow's tip.
+    pub b: PointF,
+    /// Outline colour.
+    pub outline: Color,
+    /// Outline width in picture pixels.
+    pub width: f32,
+    /// Fill colour; `None` is no fill.
+    pub fill: Option<Color>,
+    /// How far a rectangle or oval is turned, in radians, clockwise on screen, about the
+    /// middle of `a`-`b` (which stay the corners of the shape before it is turned). Always
+    /// 0 for lines and arrows: turning one moves its ends ([`Shape::turned`]).
+    pub angle: f32,
+}
+
+/// A solid black box over sensitive text (Quick redact).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Redaction {
+    /// The covered area, in picture pixels.
+    pub rect: RectF,
+}
+
+/// How a [`Blur`] hides what is under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BlurLook {
+    /// A Gaussian blur.
+    #[default]
+    Blur,
+    /// Blocks of one colour each.
+    Pixelate,
+}
+
+/// The weakest and strongest blur ("Blur intensity").
+pub const BLUR_STRENGTHS: std::ops::RangeInclusive<u8> = 1..=10;
+
+/// The strength a blur starts with (a bit more
+/// than 4): at sigma 9.6, text cannot be read while shapes behind it still show.
+/// TODO(F8 observe): Snipping Tool's intensity scale and default.
+pub const BLUR_DEFAULT_STRENGTH: u8 = 6;
+
+/// A rectangle that hides the picture and the objects before it (Snipping Tool's Blur).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Blur {
+    /// The covered area, in picture pixels; painted rounded outwards to whole pixels.
+    pub rect: RectF,
+    /// Blurred or pixelated.
+    pub look: BlurLook,
+    /// 1 (weakest) to 10 (strongest).
+    pub strength: u8,
+}
+
+/// The side of a pixelation block, in picture pixels: `6 + 3 * strength` (9 to 36).
+/// Strengths outside 1 to 10 count as the nearest end.
+pub fn pixel_block(strength: u8) -> u32 {
+    6 + 3 * u32::from(clamp_strength(strength))
+}
+
+/// The standard deviation of the blur, in picture pixels: `1.6 * strength` (1.6 to 16).
+/// Strengths outside 1 to 10 count as the nearest end.
+pub fn blur_sigma(strength: u8) -> f32 {
+    1.6 * f32::from(clamp_strength(strength))
+}
+
+/// The width of the band outside a blur's box where the blurred picture fades into the
+/// sharp one, in whole picture pixels: the standard deviation, at least 4, rounded up.
+pub fn blur_feather(strength: u8) -> f32 {
+    blur_sigma(strength).max(4.0).ceil()
+}
+
+/// How far past its box a blur reads the picture, in whole picture pixels: three standard
+/// deviations, rounded up, so a colour at the edge does not smear across it.
+pub fn blur_reach(strength: u8) -> f32 {
+    (3.0 * blur_sigma(strength)).ceil()
+}
+
+fn clamp_strength(s: u8) -> u8 {
+    s.clamp(*BLUR_STRENGTHS.start(), *BLUR_STRENGTHS.end())
+}
+
+/// One object of a drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Object {
+    /// A pen or highlighter stroke.
+    Stroke(Stroke),
+    /// A shape.
+    Shape(Shape),
+    /// A black box.
+    Redaction(Redaction),
+    /// A blurred or pixelated rectangle.
+    Blur(Blur),
+}
+
+/// An object's identity in its document. Never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(pub u64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strength_maps() {
+        assert_eq!(pixel_block(1), 9);
+        assert_eq!(pixel_block(10), 36);
+        assert_eq!(blur_sigma(1), 1.6);
+        assert_eq!(blur_sigma(4), 6.4);
+        assert_eq!(blur_sigma(10), 16.0);
+        // The feather band: sigma, at least 4, whole pixels; the reach three sigma.
+        assert_eq!(blur_feather(1), 4.0);
+        assert_eq!(blur_feather(4), 7.0);
+        assert_eq!(blur_feather(10), 16.0);
+        assert_eq!(blur_reach(4), 20.0);
+        // Out of range counts as the nearest end.
+        assert_eq!(pixel_block(0), 9);
+        assert_eq!(blur_sigma(200), 16.0);
+    }
+}

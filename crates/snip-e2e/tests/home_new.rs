@@ -1,0 +1,268 @@
+//! Home's New sends its request with no 200 ms wait (cloak +
+//! DwmFlush), and Home is still not in the picture it starts. A test copy of Core (its own
+//! data folder, `full-screen` mode, auto-save on) over the full-screen pattern; `facet.exe
+//! home`; a real click on New; the saved file's pixels where Home was compared with the
+//! pattern. Desktop only. Home is raised above the (topmost) pattern first, so it is both
+//! clickable and in the picture unless New takes it out.
+//!
+//! `FACET_EXE`: the `facet.exe` to run (`facet-ui.exe` beside it). `HOME_NEW_AT` (optional):
+//! a point on New, "x,y" in DIPs from Home's client area's top-left; by default 45,20, on
+//! New's label (the bar's 16-DIP inset, 4-DIP top, 32-DIP-high button), left of its chevron.
+//! The test runs per-monitor DPI aware, as Facet does, so rectangles, the click and the
+//! picture are all in physical pixels; the DIPs scale by Home's own DPI.
+
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use snip_e2e::{PATTERN_READY_TITLE, pattern_launch, pattern_pixel, sys};
+
+const UI_CLASS: &str = "Zed::Window";
+
+struct Ended(Child);
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Ends what a run leaves behind, even when it fails: the windows helper (its Home would
+/// stay open and later start a Core of the test's folder, which then holds that folder's
+/// single instance against the next run's Core) and the folder's Core.
+struct Leftovers<'a> {
+    facet: &'a Path,
+    data: &'a Path,
+    ui: u32,
+}
+impl Drop for Leftovers<'_> {
+    fn drop(&mut self) {
+        if self.ui != 0 && sys::process_running(self.ui) {
+            sys::end_process_and_wait(self.ui, 1, Duration::from_secs(3));
+        }
+        let _ = Command::new(self.facet)
+            .env("SNIP_DATA_DIR", self.data)
+            .env("SNIP_NO_SYSTEM_CHANGES", "1")
+            .arg("quit")
+            .status();
+    }
+}
+
+#[allow(
+    clippy::unwrap_used,
+    reason = "a desktop test's helper: a bad file fails the test"
+)]
+fn decode(path: &Path) -> (u32, u32, Vec<u8>) {
+    let file = std::fs::File::open(path).unwrap();
+    let mut decoder =
+        png::Decoder::new_with_limits(BufReader::new(file), png::Limits { bytes: 1 << 30 });
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    let samples = info.color_type.samples();
+    let mut rgb = Vec::with_capacity(info.width as usize * info.height as usize * 3);
+    for px in buf[..info.buffer_size()].chunks(samples) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    (info.width, info.height, rgb)
+}
+
+#[test]
+#[ignore = "desktop: Home's New over the pattern; run with --ignored when the user is away"]
+fn homes_new_leaves_home_out_of_the_picture() {
+    // Physical pixels everywhere, as Facet's windows and its picture use them.
+    snip_win::set_dpi_awareness().unwrap();
+    let facet = PathBuf::from(std::env::var("FACET_EXE").expect("FACET_EXE"));
+    let at = std::env::var("HOME_NEW_AT").unwrap_or_else(|_| "45,20".to_owned());
+    let (nx, ny) = at.split_once(',').expect("x,y");
+    let (nx, ny): (f64, f64) = (nx.trim().parse().unwrap(), ny.trim().parse().unwrap());
+    let root = PathBuf::from(concat!(env!("CARGO_TARGET_TMPDIR"), "/home-new"));
+    let _ = std::fs::remove_dir_all(&root);
+    let (data, shots) = (root.join("data"), root.join("shots"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&shots).unwrap();
+    std::fs::write(
+        data.join("settings.toml"),
+        format!(
+            "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n\
+             [shortcuts]\ntake_print_screen = false\nprint_screen_full_screen = false\n\
+             take_record_key = false\n\
+             [screenshots]\nmode = \"full-screen\"\nquick_markup = false\nauto_save = true\n\
+             folder = '{}'\npreview_seconds = 1\nsound = false\n",
+            shots.display()
+        ),
+    )
+    .unwrap();
+    let clip = sys::backup_clipboard();
+    let command = |c: &mut Command| {
+        c.env("SNIP_DATA_DIR", &data)
+            .env("SNIP_NO_SYSTEM_CHANGES", "1");
+    };
+
+    let launch = pattern_launch(&[], false);
+    let pattern = Ended({
+        use std::os::windows::process::CommandExt;
+        Command::new(env!("CARGO_BIN_EXE_pattern"))
+            .args(&launch.args)
+            .creation_flags(launch.creation_flags)
+            .spawn()
+            .unwrap()
+    });
+    assert!(sys::wait_for(Duration::from_secs(15), || {
+        sys::windows_of(pattern.0.id(), "snip-e2e-pattern")
+            .into_iter()
+            .any(|h| sys::title(h) == PATTERN_READY_TITLE)
+    }));
+    let mut c = Command::new(&facet);
+    command(&mut c);
+    let core = Ended(c.spawn().unwrap());
+    let mut leftovers = Leftovers {
+        facet: &facet,
+        data: &data,
+        ui: 0,
+    };
+    assert!(
+        sys::wait_for(Duration::from_secs(15), || {
+            sys::windows_of(core.0.id(), "snip-core")
+                .into_iter()
+                .any(|h| sys::title(h) == "snip ready")
+        }),
+        "Core (pid {}) did not get ready",
+        core.0.id()
+    );
+    let mut c = Command::new(&facet);
+    command(&mut c);
+    let mut launcher = c.arg("home").spawn().unwrap();
+    let launcher_pid = launcher.id();
+    let mut ui = 0;
+    sys::wait_for(Duration::from_secs(5), || {
+        ui = sys::find_child_process(launcher_pid, "facet-ui.exe").unwrap_or(0);
+        ui != 0
+    });
+    let _ = launcher.wait();
+    leftovers.ui = ui;
+    assert_ne!(ui, 0, "no facet-ui.exe");
+    let mut home = 0;
+    assert!(sys::wait_for(Duration::from_secs(10), || {
+        home = sys::windows_of(ui, UI_CLASS)
+            .into_iter()
+            .find(|&h| sys::is_visible(h) && sys::title(h) == "Facet")
+            .unwrap_or(0);
+        home != 0
+    }));
+    std::thread::sleep(Duration::from_millis(1500));
+    let [l, t, r, b] = sys::window_rect(home).unwrap();
+    let [cl, ct, ..] = sys::client_rect(home).unwrap();
+    let scale = f64::from(sys::dpi_of(home)) / 96.0;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a point on the screen, a few thousand pixels"
+    )]
+    let (px, py) = (
+        cl + (nx * scale).round() as i32,
+        ct + (ny * scale).round() as i32,
+    );
+    println!("Home {l},{t} to {r},{b}, client from {cl},{ct}, scale {scale}; New at {px},{py}");
+
+    // The pattern is topmost over every monitor, so Home opens under it, where it is neither
+    // clickable nor in any picture: raised among the topmost windows above it, without
+    // activating it (the click does that, as for the user), as the harness raises the editor.
+    if sys::window_at(px, py) != home {
+        assert!(sys::make_topmost(home), "Home could not be raised");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(
+        sys::window_at(px, py),
+        home,
+        "Home is not the window under New"
+    );
+
+    let layout = snip_win::monitors().unwrap();
+    let vb = layout.virtual_bounds();
+    sys::mouse_move_to(px, py);
+    std::thread::sleep(Duration::from_millis(300));
+    let clicked = Instant::now();
+    sys::left_button(true);
+    std::thread::sleep(Duration::from_millis(40));
+    sys::left_button(false);
+    let mut saved = None;
+    sys::wait_for(Duration::from_secs(10), || {
+        saved = std::fs::read_dir(&shots).ok().and_then(|d| {
+            d.filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == "png"))
+        });
+        saved.is_some()
+    });
+    println!(
+        "saved after {:.0} ms",
+        clicked.elapsed().as_secs_f64() * 1000.0
+    );
+    // The file may still be written: give it a moment.
+    std::thread::sleep(Duration::from_millis(700));
+    let saved = saved.unwrap_or_else(|| {
+        panic!(
+            "no saved file; Home shown: {}, facet-ui running: {}",
+            sys::is_visible(home),
+            sys::process_running(ui)
+        )
+    });
+    let (w, h, rgb) = decode(&saved);
+    // The picture's origin: the virtual desktop when it is that big, else the monitor of
+    // Home whose size it has.
+    let (ox, oy) = if (w, h) == (vb.width() as u32, vb.height() as u32) {
+        (vb.left, vb.top)
+    } else {
+        let m = layout
+            .monitors()
+            .iter()
+            .find(|m| (m.bounds.width(), m.bounds.height()) == (w, h))
+            .expect("a picture the size of a monitor");
+        (m.bounds.left, m.bounds.top)
+    };
+    println!("picture {w}x{h} from {ox},{oy}; virtual {:?}", vb);
+    let count = |x0: i32, y0: i32, x1: i32, y1: i32| {
+        let (mut all, mut off) = (0u64, 0u64);
+        for y in y0.max(oy)..y1.min(oy + h as i32) {
+            for x in x0.max(ox)..x1.min(ox + w as i32) {
+                let i = (((y - oy) as usize) * w as usize + (x - ox) as usize) * 3;
+                let e = pattern_pixel((x - vb.left) as u32, (y - vb.top) as u32);
+                all += 1;
+                if rgb[i] != e[2] || rgb[i + 1] != e[1] || rgb[i + 2] != e[0] {
+                    off += 1;
+                }
+            }
+        }
+        (all, off)
+    };
+    let (all, off) = count(l, t, r, b);
+    let (call, coff) = count(l, b + 20, r, b + 220);
+    println!(
+        "where Home was: {off} of {all} pixels differ from the pattern; below it: {coff} of {call}"
+    );
+
+    let _ = sys::windows_of(ui, UI_CLASS)
+        .into_iter()
+        .map(sys::close_window)
+        .count();
+    let mut c = Command::new(&facet);
+    command(&mut c);
+    let _ = c.arg("quit").status();
+    sys::wait_for(Duration::from_secs(5), || {
+        !sys::process_running(core.0.id())
+    });
+    if sys::process_running(ui) {
+        sys::end_process_and_wait(ui, 1, Duration::from_secs(3));
+    }
+    drop(leftovers);
+    drop(core);
+    drop(pattern);
+    if let Some(c) = clip {
+        sys::restore_clipboard(&c);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(all > 0, "Home is not in the picture's bounds");
+    assert_eq!(off, 0, "Home (or something) shows in the frozen picture");
+}

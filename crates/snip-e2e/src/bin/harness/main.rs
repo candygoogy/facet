@@ -1,0 +1,2312 @@
+//! The end-to-end harness, the benchmark, the smoothness measurement
+//! (`smooth.rs`) and the recording test (`rec_test.rs`). `cargo xtask e2e`,
+//! `cargo xtask bench`, `cargo xtask smooth` and `cargo xtask rec-test` build the programs
+//! and run this one.
+//!
+//! ```text
+//! harness e2e    --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
+//!                [--unfocused]
+//! harness bench  --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder> --out <file>
+//!                [--runs 100] [--idle-minutes 60] [--tool snip|snipping-tool] [--unfocused]
+//! harness smooth --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
+//!                [--out <file>] [--only <name,...>] [--no-recorder] [--unfocused]
+//! harness rec-test --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
+//!                [--out <file>] [--seconds 120]
+//! harness demo   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
+//!                --out <folder> [--only <take,...>]
+//! harness soak   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
+//!                --out <file.csv> --active|--passive --hours N [--interval-minutes 10]
+//!                [--with-recording] [--with-ui] [--with-editor]
+//! ```
+//!
+//! `soak` (`soak.rs`) takes over the screen only with `--active`. `demo` (`demo.rs`) films
+//! the README's takes over the demo backdrop (`cargo xtask demo`).
+//!
+//! All four take over the screen, the keyboard and the clipboard: run them only when nobody
+//! uses the PC. The pattern covers every monitor before any key is pressed, so only the pattern
+//! is ever captured. Every capture is deleted afterwards, and the scratch folder with it.
+//!
+//! snip's overlay opens focused, as in real use: the pattern's small focus window holds the
+//! foreground, not its main window, which covers every monitor and would count as a
+//! full-screen program (over which snip opens the overlay without the focus). Before each
+//! key the harness checks that no window over a whole monitor has the foreground
+//! ([`Ctx::ready_to_trigger`]), and every overlay must open as expected: the e2e cases fail
+//! otherwise, and the smoothness report shows each scenario's activation. `--unfocused`
+//! gives the pattern's main window the foreground instead, so every overlay opens as over a
+//! full-screen program, without the focus.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test program: failing loudly is how it reports"
+)]
+
+mod demo;
+mod rec_test;
+mod record;
+mod smooth;
+mod soak;
+mod text;
+mod wait;
+
+use std::io::{BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode};
+use std::time::{Duration, Instant};
+
+use snip_e2e::dda::Duplication;
+use snip_e2e::sys::{self, Qpc};
+use snip_e2e::{
+    PATTERN_FOCUS_CLASS, PATTERN_READY_TITLE, is_provisional, is_screenshot_name, median_p95,
+    pattern_pixel, pattern_position,
+};
+use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
+
+const USAGE: &str = "usage: harness e2e|bench|smooth|rec-test|soak|demo --snip <exe> --pattern <exe> \
+                     --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
+                     [--tool snip|snipping-tool] [--only <name,...>] [--no-recorder] \
+                     [--unfocused] [--seconds N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
+
+/// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
+const PROBE_TOLERANCE: i16 = 8;
+
+/// The overlay's window class.
+const OVERLAY: &str = "snip-overlay";
+
+/// The line snip logs once it has taken in a changed settings file.
+/// Whether Core shows the capture bar's Snip and Record switch: it does with `[recording]
+/// enabled`, which is on by default and which the harness's settings never turn off.
+const RECORD_SWITCH: bool = true;
+
+/// The capture bar as Core lays it out in Rectangle mode with Quick markup on, on `m`: the
+/// harness's one model of it (the colour picker case and the smoothness runs click by it).
+pub(crate) fn capture_bar_model(m: &snip_geometry::Monitor) -> snip_render::Bar {
+    snip_render::capture_bar(
+        m,
+        snip_geometry::Mode::Rectangle,
+        true,
+        RECORD_SWITCH,
+        false,
+    )
+}
+
+const SETTINGS_APPLIED: &[&str] = &["settings: changes applied"];
+
+/// The line snip logs once the overlay's first frame is painted and its bars prepared.
+const OVERLAY_SHOWN: &[&str] = &["overlay: shown, step by step"];
+
+/// The line snip logs once the corner card's entrance has ended (with animations on).
+const CARD_AT_REST: &[&str] = &["transient animation", "what=\"card\""];
+
+/// The line an editor logs once its Save has written the file.
+const EDITOR_SAVED: &[&str] = &["editor: saved"];
+
+struct Args {
+    command: String,
+    snip: PathBuf,
+    pattern: PathBuf,
+    dir: PathBuf,
+    out: Option<PathBuf>,
+    runs: u32,
+    idle_minutes: u32,
+    snipping_tool: bool,
+    /// `smooth`: only the scenarios whose names contain one of these.
+    only: Vec<String>,
+    /// `smooth`: the drag scenarios only, without the Desktop Duplication recorder.
+    no_recorder: bool,
+    /// The pattern's main window, over every monitor, holds the foreground: every overlay
+    /// opens as over a full-screen program, without the focus.
+    unfocused: bool,
+    /// `rec-test`: how long each recording lasts.
+    seconds: u32,
+    /// `soak`'s options.
+    soak: soak::SoakArgs,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let command = it.next().ok_or(USAGE)?;
+    let mut args = Args {
+        command,
+        snip: PathBuf::new(),
+        pattern: PathBuf::new(),
+        dir: PathBuf::new(),
+        out: None,
+        runs: 100,
+        idle_minutes: 60,
+        snipping_tool: false,
+        only: Vec::new(),
+        no_recorder: false,
+        unfocused: false,
+        seconds: rec_test::DEFAULT_SECONDS,
+        soak: soak::SoakArgs {
+            interval_minutes: 10,
+            ..Default::default()
+        },
+    };
+    while let Some(flag) = it.next() {
+        if flag == "--no-recorder" {
+            args.no_recorder = true;
+            continue;
+        }
+        if flag == "--unfocused" {
+            args.unfocused = true;
+            continue;
+        }
+        let switch = match flag.as_str() {
+            "--active" => Some(&mut args.soak.active),
+            "--passive" => Some(&mut args.soak.passive),
+            "--with-recording" => Some(&mut args.soak.with_recording),
+            "--with-ui" => Some(&mut args.soak.with_ui),
+            "--with-editor" => Some(&mut args.soak.with_editor),
+            _ => None,
+        };
+        if let Some(on) = switch {
+            *on = true;
+            continue;
+        }
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--snip" => args.snip = value.into(),
+            "--pattern" => args.pattern = value.into(),
+            "--dir" => args.dir = value.into(),
+            "--out" => args.out = Some(value.into()),
+            "--runs" => args.runs = value.parse().map_err(|_| "--runs takes a number")?,
+            "--seconds" => {
+                args.seconds = value
+                    .parse()
+                    .ok()
+                    .filter(|&s| s >= 1)
+                    .ok_or("--seconds takes a whole number from 1")?;
+            }
+            "--hours" => {
+                args.soak.hours = value
+                    .parse()
+                    .ok()
+                    .filter(|h: &f64| *h > 0.0)
+                    .ok_or("--hours takes a number above 0")?;
+            }
+            "--interval-minutes" => {
+                args.soak.interval_minutes = value
+                    .parse()
+                    .ok()
+                    .filter(|&m| m >= 1)
+                    .ok_or("--interval-minutes takes a whole number from 1")?;
+            }
+            "--idle-minutes" => {
+                args.idle_minutes = value.parse().map_err(|_| "--idle-minutes takes a number")?;
+            }
+            "--tool" => match value.as_str() {
+                "snip" => args.snipping_tool = false,
+                "snipping-tool" => args.snipping_tool = true,
+                _ => return Err("--tool takes snip or snipping-tool".to_owned()),
+            },
+            "--only" => {
+                args.only = value
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
+        }
+    }
+    if args.pattern.as_os_str().is_empty() || args.dir.as_os_str().is_empty() {
+        return Err(USAGE.to_owned());
+    }
+    Ok(args)
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    snip_win::set_dpi_awareness().unwrap();
+    let result = match args.command.as_str() {
+        "e2e" => e2e(&args),
+        "bench" => bench(&args),
+        "smooth" => smooth::smooth(&args),
+        "rec-test" => rec_test::rec_test(&args),
+        "soak" => soak::soak(&args),
+        "demo" => demo::demo(&args),
+        _ => Err(USAGE.to_owned()),
+    };
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("harness: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ---------- Programs ----------
+
+/// A child process, ended when dropped.
+struct Proc(Child);
+
+impl Proc {
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for Proc {
+    /// A test copy of Core ended this way would leave its recording helper running, maybe
+    /// recording: the helper it started (its child, never the user's) is ended first.
+    fn drop(&mut self) {
+        if !record::end_test_helper(self.pid()) {
+            eprintln!("harness: the test's facet-video.exe could not be ended");
+        }
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+        record::forget_pid(self.pid());
+    }
+}
+
+struct Ctx {
+    snip: PathBuf,
+    pattern: PathBuf,
+    data: PathBuf,
+    shots: PathBuf,
+    layout: Layout,
+    clock: Qpc,
+    /// The running pattern's process, checked before every key press.
+    pattern_pid: std::cell::Cell<u32>,
+    /// `--unfocused`: the pattern's main window holds the foreground.
+    unfocused: bool,
+    /// snip's process while it runs, otherwise 0: settings written then are waited for.
+    snip_pid: std::cell::Cell<u32>,
+    /// The settings file as last written.
+    settings: std::cell::RefCell<String>,
+    log: wait::Log,
+    /// The recording helper's log.
+    helper_log: wait::Log,
+    /// Set once a pattern had to be kept on the screen: the run ends, pressing no key.
+    halt: snip_e2e::rec_guard::Halt,
+}
+
+impl Ctx {
+    fn new(args: &Args) -> Result<Ctx, String> {
+        // A run stopped hard (before the console handler existed, or killed) may have left a
+        // helper recording into its folder: that one must be gone before this run starts.
+        let leftover = args.dir.join("Recordings");
+        if leftover.exists() {
+            std::fs::remove_dir_all(&leftover).map_err(|e| {
+                format!(
+                    "a previous run left {} and it cannot be deleted ({e}): a facet-video.exe \
+                     of that run may still be recording. End it in Task Manager first",
+                    leftover.display()
+                )
+            })?;
+        }
+        let _ = std::fs::remove_dir_all(&args.dir);
+        let data = args.dir.join("data");
+        let shots = args.dir.join("Screenshots");
+        for d in [&data, &shots] {
+            std::fs::create_dir_all(d).map_err(|e| format!("create {}: {e}", d.display()))?;
+        }
+        Ok(Ctx {
+            snip: args.snip.clone(),
+            pattern: args.pattern.clone(),
+            layout: snip_win::monitors().map_err(|e| e.to_string())?,
+            clock: Qpc::new(),
+            pattern_pid: std::cell::Cell::new(0),
+            unfocused: args.unfocused,
+            snip_pid: std::cell::Cell::new(0),
+            settings: std::cell::RefCell::new(String::new()),
+            log: wait::Log::new(&data),
+            helper_log: wait::Log::helper(&data),
+            halt: snip_e2e::rec_guard::Halt::default(),
+            data,
+            shots,
+        })
+        .inspect(record::on_console_break)
+    }
+
+    fn virtual_bounds(&self) -> Rect {
+        self.layout.virtual_bounds()
+    }
+
+    /// The primary monitor: the one at 0,0.
+    fn primary(&self) -> &snip_geometry::Monitor {
+        self.layout.nearest(snip_geometry::Point { x: 0, y: 0 })
+    }
+
+    /// The pattern's pixel at `x`, `y` of the virtual desktop.
+    fn expected(&self, x: i32, y: i32) -> [u8; 4] {
+        let vb = self.virtual_bounds();
+        pattern_pixel((x - vb.left) as u32, (y - vb.top) as u32)
+    }
+
+    fn write_settings(&self, mode: &str, quick_markup: bool) -> Result<(), String> {
+        self.write_settings_with(mode, quick_markup, true, false)
+    }
+
+    /// The settings file, with auto-save and the PrtScn takeover as given. Every capture and
+    /// editor starts with Select (`start_tool`), as the cases expect: by default the tool
+    /// one case chose would carry into the next, and a click on it opens its flyout instead
+    /// of choosing it. While snip runs,
+    /// returns once snip has taken the change in (its log line [`SETTINGS_APPLIED`]); a
+    /// file as it already was changes nothing, so nothing is waited for.
+    fn write_settings_with(
+        &self,
+        mode: &str,
+        quick_markup: bool,
+        auto_save: bool,
+        print_screen: bool,
+    ) -> Result<(), String> {
+        self.write_settings_full(mode, quick_markup, auto_save, print_screen, None)
+    }
+
+    /// The settings of a recording case: [`Ctx::write_settings`]'s with `[recording]` as
+    /// `recording` says (microphone always off, D3), Win+Shift+R taken (the cases open and
+    /// stop recordings with it), and every notice on the corner card, never in Windows'
+    /// notification centre.
+    fn write_record_settings(&self, recording: &record::RecordSettings) -> Result<(), String> {
+        self.write_settings_full(recording.mode, false, true, false, Some(recording))
+    }
+
+    fn write_settings_full(
+        &self,
+        mode: &str,
+        quick_markup: bool,
+        auto_save: bool,
+        print_screen: bool,
+        recording: Option<&record::RecordSettings>,
+    ) -> Result<(), String> {
+        // Only a recording case takes Win+Shift+R; the others leave it to Windows.
+        let record_key = recording.is_some();
+        let mut text = format!(
+            "[general]\nstart_at_sign_in = false\n\
+             [shortcuts]\ntake_print_screen = {print_screen}\n\
+             print_screen_full_screen = {print_screen}\ntake_record_key = {record_key}\n\
+             [screenshots]\nmode = \"{mode}\"\nquick_markup = {quick_markup}\n\
+             auto_save = {auto_save}\n\
+             folder = '{}'\npreview_seconds = 1\nsound = false\n\
+             start_tool = \"select\"\n",
+            self.shots.display()
+        );
+        if let Some(r) = recording {
+            text.push_str(&r.toml());
+        }
+        text.push_str("[text]\nenabled = true\n");
+        let changed = *self.settings.borrow() != text;
+        let before = self.log.count(SETTINGS_APPLIED);
+        let path = self.data.join("settings.toml");
+        std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        *self.settings.borrow_mut() = text;
+        if changed && self.snip_pid.get() != 0 {
+            self.log
+                .wait_for_more(SETTINGS_APPLIED, before, wait::LIMIT)
+                .map_err(|e| format!("Facet did not take the new settings in: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// How every overlay must open: snip's `Activation`, as its log writes it.
+    fn activation(&self) -> &'static str {
+        if self.unfocused {
+            "Unfocused"
+        } else {
+            "Focused"
+        }
+    }
+
+    fn start_pattern(&self, extra: &[&str]) -> Result<Proc, String> {
+        use std::os::windows::process::CommandExt;
+        let launch = snip_e2e::pattern_launch(extra, self.unfocused);
+        let child = Command::new(&self.pattern)
+            .args(&launch.args)
+            .creation_flags(launch.creation_flags)
+            // No console to write to (DETACHED_PROCESS): nothing inherited.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("start {}: {e}", self.pattern.display()))?;
+        let p = Proc(child);
+        record::note_pattern(p.pid());
+        // The title changes once the pattern is painted and the compositor shows it.
+        let ready = wait::until(Duration::from_secs(10), "the pattern on the screen", || {
+            sys::windows_of(p.pid(), "snip-e2e-pattern")
+                .into_iter()
+                .any(|h| sys::is_visible(h) && sys::title(h) == PATTERN_READY_TITLE)
+        });
+        if ready.is_err() {
+            return Err("the pattern window did not appear".to_owned());
+        }
+        let vb = self.virtual_bounds();
+        let covers = sys::windows_of(p.pid(), "snip-e2e-pattern")
+            .into_iter()
+            .filter_map(sys::window_rect)
+            .any(|r| r == [vb.left, vb.top, vb.right, vb.bottom]);
+        if !covers {
+            return Err("the pattern window does not cover every monitor".to_owned());
+        }
+        self.pattern_pid.set(p.pid());
+        Ok(p)
+    }
+
+    /// Before every trigger: unless `--unfocused`, makes sure no window over a whole monitor
+    /// has the foreground ([`Ctx::hold_foreground`]); lifts a pointer suppressed by earlier
+    /// touch or pen input, which snip would otherwise read as a game's hidden pointer; then
+    /// checks the pattern ([`Ctx::pattern_shown`]). The moves are over and the pointer back
+    /// in place before the key goes: they never reach the overlay.
+    fn ready_to_trigger(&self) -> Result<(), String> {
+        if self.halt.is_set() {
+            return Err(snip_e2e::rec_guard::HALTED.to_owned());
+        }
+        if !self.unfocused {
+            self.hold_foreground()?;
+        }
+        if !sys::nudge_mouse() {
+            eprintln!("harness: the mouse nudge was not seen; the pointer may stay suppressed");
+        }
+        self.pattern_shown()
+    }
+
+    /// When the window in the foreground covers a whole monitor (the pattern's main window,
+    /// say, or a full-screen program under it), snip would open its overlay without the
+    /// focus: a click on the pattern's focus window gives it the foreground instead, and
+    /// the pointer goes back. Errs if it does not take it.
+    fn hold_foreground(&self) -> Result<(), String> {
+        let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
+        let full_screen = |h: isize| {
+            sys::window_rect(h).is_some_and(|r| snip_e2e::covers_a_monitor(r, &monitors))
+        };
+        let front = sys::foreground_window();
+        if front == 0 || !full_screen(front) {
+            return Ok(());
+        }
+        let focus = sys::windows_of(self.pattern_pid.get(), PATTERN_FOCUS_CLASS)
+            .into_iter()
+            .find(|&h| sys::is_visible(h))
+            .ok_or("the pattern's focus window is missing")?;
+        let [left, top, right, bottom] =
+            sys::window_rect(focus).ok_or("the pattern's focus window has no place")?;
+        let back = sys::cursor_pos();
+        sys::move_to((left + right) / 2, (top + bottom) / 2);
+        std::thread::sleep(Duration::from_millis(20));
+        sys::left_button(true);
+        std::thread::sleep(Duration::from_millis(20));
+        sys::left_button(false);
+        let taken = wait::until(Duration::from_secs(1), "the focus window in front", || {
+            sys::foreground_window() == focus
+        });
+        if let Some((x, y)) = back {
+            sys::move_to(x, y);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        taken.map_err(|e| format!("a window over a whole monitor has the foreground: {e}"))
+    }
+
+    /// Whether a window of the running pattern still shows over the whole virtual desktop:
+    /// what a recording needs throughout.
+    fn pattern_covers(&self) -> bool {
+        let vb = self.virtual_bounds();
+        sys::windows_of(self.pattern_pid.get(), "snip-e2e-pattern")
+            .into_iter()
+            .any(|h| {
+                sys::is_visible(h)
+                    && sys::window_rect(h) == Some([vb.left, vb.top, vb.right, vb.bottom])
+            })
+    }
+
+    /// Fails unless the pattern still covers the screen: nothing else may be captured.
+    fn pattern_shown(&self) -> Result<(), String> {
+        if sys::any_visible(self.pattern_pid.get(), "snip-e2e-pattern") {
+            Ok(())
+        } else {
+            Err("the pattern window is gone; stopping before anything else is captured".to_owned())
+        }
+    }
+
+    fn snip_command(&self) -> Command {
+        let mut c = Command::new(&self.snip);
+        c.env("SNIP_DATA_DIR", &self.data)
+            .env("SNIP_NO_SYSTEM_CHANGES", "1");
+        c
+    }
+
+    fn start_snip(&self) -> Result<Proc, String> {
+        self.start_snip_with(self.snip_command())
+    }
+
+    /// [`Ctx::start_snip`] with snip's frame trace on, appended to `trace`
+    /// (`SNIP_FRAME_TRACE`, snip-core's `frame_trace`).
+    fn start_snip_traced(&self, trace: &Path) -> Result<Proc, String> {
+        let mut c = self.snip_command();
+        c.env("SNIP_FRAME_TRACE", trace);
+        self.start_snip_with(c)
+    }
+
+    fn start_snip_with(&self, mut command: Command) -> Result<Proc, String> {
+        let child = command
+            .spawn()
+            .map_err(|e| format!("start {}: {e}", self.snip.display()))?;
+        let p = Proc(child);
+        let ready = sys::wait_for(Duration::from_secs(15), || {
+            sys::windows_of(p.pid(), "snip-core")
+                .into_iter()
+                .any(|h| sys::title(h) == "snip ready")
+        });
+        record::note_core(p.pid());
+        if !ready {
+            return Err("Facet did not get ready".to_owned());
+        }
+        self.snip_pid.set(p.pid());
+        Ok(p)
+    }
+
+    fn stop_snip(&self, mut snip: Proc) {
+        self.snip_pid.set(0);
+        let _ = self.snip_command().arg("quit").status();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if matches!(snip.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("harness: Facet did not quit; ending it");
+        drop(snip);
+    }
+}
+
+// ---------- Input ----------
+
+/// One frame at 60 Hz.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// The time between two moves of a drag: 250 moves a second, twice an office mouse.
+const DRAG_STEP: Duration = Duration::from_millis(4);
+
+/// A press at the first of `points`, moves through the rest, and the release, on one of
+/// snip's windows that takes the mouse capture while pressed (the overlay, an editor).
+/// Returns once that window has handled the release, so whatever the next step sends
+/// (a key too, which may reach the overlay by the keyboard hook) comes after it.
+fn drag(points: &[(i32, i32)]) -> Result<(), String> {
+    let Some(&(x, y)) = points.first() else {
+        return Ok(());
+    };
+    sys::move_to(x, y);
+    // Kept: nothing outside the window shows that it has seen the pointer arrive (its
+    // hover look, Window mode's highlight); one frame lets it, as a user's pointer would.
+    std::thread::sleep(FRAME);
+    let target = sys::window_at(x, y);
+    sys::left_button(true);
+    if let Err(e) = wait::press_taken(target) {
+        sys::left_button(false);
+        return Err(e);
+    }
+    for &(x, y) in &points[1..] {
+        // Kept: the drag's pace, not a wait.
+        std::thread::sleep(DRAG_STEP);
+        sys::move_to(x, y);
+    }
+    sys::left_button(false);
+    wait::release_taken(target)
+}
+
+/// A click on a window that takes no mouse capture (the corner card): returns once Windows
+/// has handed on the press and the release; what the click does is waited for by the case.
+fn click_uncaptured(x: i32, y: i32) -> Result<(), String> {
+    sys::move_to(x, y);
+    // Kept, as in [`drag`]: the card's hover look follows a move it handles.
+    std::thread::sleep(FRAME);
+    sys::left_button(true);
+    let pressed = wait::button_seen(true);
+    sys::left_button(false);
+    pressed?;
+    wait::button_seen(false)
+}
+
+/// A straight line from `a` to `b` in steps of about 20 pixels.
+fn line(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
+    let steps = ((b.0 - a.0).abs().max((b.1 - a.1).abs()) / 20).max(1);
+    (0..=steps)
+        .map(|i| (a.0 + (b.0 - a.0) * i / steps, a.1 + (b.1 - a.1) * i / steps))
+        .collect()
+}
+
+fn click(x: i32, y: i32) -> Result<(), String> {
+    drag(&[(x, y)])
+}
+
+// ---------- Checks ----------
+
+/// How long a capture may take to be readable on the clipboard. The e2e run uses a release
+/// build of snip, whose PNG of a whole 4K screen takes about 0.05 s to encode; the limit
+/// leaves room for `cargo xtask e2e --debug`, where it takes about 0.4 s (2.7 s before the
+/// PNG crates were optimised in debug builds too). The first program to ask for it (this
+/// harness, or another program watching the clipboard) holds the clipboard open meanwhile.
+const CLIPBOARD_LIMIT: Duration = Duration::from_secs(10);
+
+/// The picture on the clipboard, once a bitmap is there and can be read; otherwise why not.
+fn clipboard_picture(limit: Duration) -> Result<Bitmap, String> {
+    let end = Instant::now() + limit;
+    let mut seen = false;
+    loop {
+        if sys::clipboard_has_bitmap() {
+            seen = true;
+            if let Some(b) = snip_output::read_image() {
+                return Ok(b);
+            }
+        }
+        if Instant::now() >= end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(if !seen {
+        "no picture on the clipboard".to_owned()
+    } else if !sys::clipboard_can_open() {
+        format!(
+            "a picture is on the clipboard, but another program kept the clipboard open for              {} s",
+            limit.as_secs()
+        )
+    } else {
+        "the picture on the clipboard cannot be read (its PNG and bitmap differ?)".to_owned()
+    })
+}
+
+/// After a failed case: whatever it saved goes (once its save is written), so the next
+/// case counts only its own file.
+fn drop_saved_files(ctx: &Ctx) {
+    sys::wait_for(Duration::from_secs(5), || {
+        !list_files(&ctx.shots).is_empty()
+    });
+    clean_screenshots(&ctx.shots);
+}
+
+/// Compares `actual` with the pattern over `r`.
+fn check_rect(ctx: &Ctx, actual: &Bitmap, r: Rect) -> Result<(), String> {
+    if actual.size != r.size() {
+        return Err(format!("size {:?}, expected {:?}", actual.size, r.size()));
+    }
+    let mut wrong = 0u64;
+    let mut first = None;
+    for y in 0..r.height() {
+        for x in 0..r.width() {
+            let want = ctx.expected(r.left + x as i32, r.top + y as i32);
+            if actual.pixel(x, y) != Some(want) {
+                wrong += 1;
+                first.get_or_insert((x, y));
+            }
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(p) => Err(format!(
+            "{wrong} pixels differ, the first at {p:?} of the picture"
+        )),
+    }
+}
+
+/// A freeform result: its opaque pixels are the pattern at one consistent place near
+/// `bounds`, the rest is transparent, and the shape fills about π/4 of a circle's box.
+fn check_freeform(ctx: &Ctx, actual: &Bitmap, bounds: Rect) -> Result<(), String> {
+    let (w, h) = (actual.size.w, actual.size.h);
+    let centre = actual
+        .pixel(w / 2, h / 2)
+        .filter(|p| p[3] == 255)
+        .ok_or("the centre is not opaque")?;
+    let vb = ctx.virtual_bounds();
+    let (cx, cy) = pattern_position(centre);
+    let origin = (
+        vb.left + cx as i32 - (w / 2) as i32,
+        vb.top + cy as i32 - (h / 2) as i32,
+    );
+    if (origin.0 - bounds.left).abs() > 12 || (origin.1 - bounds.top).abs() > 12 {
+        return Err(format!(
+            "the picture starts at {origin:?}, expected near {bounds:?}"
+        ));
+    }
+    let mut opaque = 0u64;
+    for y in 0..h {
+        for x in 0..w {
+            let p = actual.pixel(x, y).unwrap_or_default();
+            match p[3] {
+                255 => {
+                    opaque += 1;
+                    if p != ctx.expected(origin.0 + x as i32, origin.1 + y as i32) {
+                        return Err(format!("pixel {x},{y} is not the pattern"));
+                    }
+                }
+                0 => {}
+                a => return Err(format!("pixel {x},{y} has alpha {a}")),
+            }
+        }
+    }
+    let fill = opaque as f64 / (f64::from(w) * f64::from(h));
+    if !(0.65..=0.9).contains(&fill) {
+        return Err(format!("the shape fills {fill:.2} of its box"));
+    }
+    for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+        if actual.pixel(x, y).is_some_and(|p| p[3] != 0) {
+            return Err(format!("corner {x},{y} is not transparent"));
+        }
+    }
+    Ok(())
+}
+
+/// The screenshot file that appears in the Screenshots folder; checks its name, decodes it,
+/// and deletes it.
+fn take_saved_file(ctx: &Ctx) -> Result<Bitmap, String> {
+    let mut found = None;
+    sys::wait_for(Duration::from_secs(5), || {
+        found = std::fs::read_dir(&ctx.shots).ok().and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == "png"))
+        });
+        found.is_some()
+    });
+    let path = found.ok_or("no file was saved")?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let decoded = decode_png(&path);
+    let _ = std::fs::remove_file(&path);
+    let leftover = std::fs::read_dir(&ctx.shots)
+        .map(|d| d.count())
+        .unwrap_or(0);
+    if !is_screenshot_name(&name, "png") {
+        return Err(format!("the file name {name:?} is not Snipping Tool's"));
+    }
+    if leftover != 0 {
+        return Err(format!("{leftover} more files in the Screenshots folder"));
+    }
+    decoded
+}
+
+/// A PNG as a premultiplied bitmap (only opaque and fully transparent pixels occur here).
+fn decode_png(path: &Path) -> Result<Bitmap, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("open the saved file: {e}"))?;
+    let limits = png::Limits { bytes: 1 << 30 };
+    let mut decoder = png::Decoder::new_with_limits(BufReader::new(file), limits);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|e| format!("png: {e}"))?;
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("png: too big")?];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("png: {e}"))?;
+    let samples = info.color_type.samples();
+    let mut bgra = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+    for y in 0..info.height as usize {
+        let row = &buf[y * info.line_size..][..info.width as usize * samples];
+        for s in row.chunks_exact(samples) {
+            let px = match *s {
+                [r, g, b] => [b, g, r, 255],
+                [_, _, _, 0] => [0, 0, 0, 0],
+                [r, g, b, a] => [b, g, r, a],
+                _ => return Err("png: unexpected colour type".to_owned()),
+            };
+            bgra.extend_from_slice(&px);
+        }
+    }
+    Ok(Bitmap {
+        size: snip_geometry::Size {
+            w: info.width,
+            h: info.height,
+        },
+        bgra,
+    })
+}
+
+// ---------- End to end ----------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Case {
+    Rectangle,
+    Window,
+    FullScreen,
+    Freeform,
+}
+
+impl Case {
+    fn setting(self) -> &'static str {
+        match self {
+            Case::Rectangle => "rectangle",
+            Case::Window => "window",
+            Case::FullScreen => "full-screen",
+            Case::Freeform => "freeform",
+        }
+    }
+}
+
+/// Runs the cases; whatever happens, a panic included, the clipboard is emptied and the
+/// scratch folder, with every capture in it, deleted.
+fn e2e(args: &Args) -> Result<bool, String> {
+    snip_e2e::rec_guard::run_then_clean(
+        &mut Vec::new(),
+        |_| e2e_cases(args),
+        || {
+            sys::empty_clipboard();
+            remove_scratch(&args.dir);
+        },
+    )
+}
+
+/// Deletes the scratch folder. SNIP_E2E_KEEP=1 keeps it (snip's logs, captures of the
+/// pattern only) for a failure to be read; whoever sets it deletes the folder afterwards.
+fn remove_scratch(dir: &Path) {
+    if std::env::var_os("SNIP_E2E_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn e2e_cases(args: &Args) -> Result<bool, String> {
+    let ctx = Ctx::new(args)?;
+    ctx.write_settings("rectangle", false)?;
+    let pattern = ctx.start_pattern(&[])?;
+    let snip = ctx.start_snip()?;
+    let mut all_passed = true;
+    let mut report = |name: String, result: Result<(), String>| match result {
+        Ok(()) => println!("PASS {name}"),
+        Err(e) => {
+            all_passed = false;
+            println!("FAIL {name}: {e}");
+        }
+    };
+    for case in [
+        Case::Rectangle,
+        Case::Window,
+        Case::FullScreen,
+        Case::Freeform,
+    ] {
+        for quick_markup in [false, true] {
+            let name = format!(
+                "{case:?}, quick markup {}",
+                if quick_markup { "on" } else { "off" }
+            );
+            report(name, run_case(&ctx, snip.pid(), case, quick_markup));
+        }
+    }
+    for case in [
+        MarkupCase::Line,
+        MarkupCase::Undone,
+        MarkupCase::FreeformEdge,
+    ] {
+        report(
+            format!("quick markup, {case:?}"),
+            run_markup_case(&ctx, snip.pid(), case),
+        );
+    }
+    // Blur before Pixelate: the look chosen stays for the rest of the session.
+    for look in [snip_draw::BlurLook::Blur, snip_draw::BlurLook::Pixelate] {
+        report(
+            format!("quick markup, {look:?} over half"),
+            run_blur_case(&ctx, snip.pid(), look),
+        );
+    }
+    report(
+        "colour picker, HEX copied".to_owned(),
+        run_colour_picker_case(&ctx, snip.pid()),
+    );
+    // Saving rules and the corner card.
+    for auto_save in [true, false] {
+        let on = if auto_save { "on" } else { "off" };
+        report(
+            format!("auto-save {on}, quick markup on, Esc: no file, clipboard untouched"),
+            run_escape_case(&ctx, snip.pid(), auto_save),
+        );
+        report(
+            format!("auto-save {on}, quick markup off, then the editor from the card"),
+            run_card_editor_case(&ctx, snip.pid(), auto_save),
+        );
+    }
+    report(
+        "auto-save off, quick markup on, line copied: no file".to_owned(),
+        run_copied_line_no_file_case(&ctx, snip.pid()),
+    );
+    report(
+        "PrtScn, then the editor from the card".to_owned(),
+        run_print_screen_case(&ctx, snip.pid()),
+    );
+    // The recordings, each over a pattern of its own.
+    drop(pattern);
+    let (results, halted) = record::e2e_cases(&ctx, snip.pid());
+    for (name, result) in results {
+        report(name, result);
+    }
+    if let Some(why) = halted {
+        // A pattern is kept on the screen: no more cases, no key presses.
+        return Err(why);
+    }
+    // An open menu stays in the shot.
+    let menu_pattern = ctx.start_pattern(&["--menu"])?;
+    report("open menu".to_owned(), run_menu_case(&ctx, snip.pid()));
+    drop(menu_pattern);
+    // The text tools, on the pattern's patch of text.
+    match text::patch(&ctx) {
+        Ok(patch) => {
+            let text_pattern = ctx.start_pattern(&["--text"])?;
+            for case in text::TextCase::ALL {
+                report(
+                    case.name().to_owned(),
+                    text::run_text_case(&ctx, snip.pid(), &patch, case),
+                );
+            }
+            ctx.stop_snip(snip);
+            drop(text_pattern);
+        }
+        Err(why) => {
+            for case in text::TextCase::ALL {
+                println!("SKIP {}: {why}", case.name());
+            }
+            ctx.stop_snip(snip);
+        }
+    }
+    Ok(all_passed)
+}
+
+/// Full screen with Quick markup off copies at once: the overlay may never be seen, and
+/// never logs its first frame.
+fn opens_at_once(mode: &str, quick_markup: bool) -> bool {
+    mode == "full-screen" && !quick_markup
+}
+
+/// Waits for the previous capture's overlay and preview to be gone.
+fn wait_idle(pid: u32) {
+    sys::wait_for(Duration::from_secs(6), || {
+        !sys::any_visible(pid, "snip-overlay") && !sys::any_visible(pid, "snip.preview")
+    });
+}
+
+/// Win+Shift+S with the pointer at 100,100 of the primary monitor. With `expect_visible`,
+/// returns once the overlay shows and has logged its first frame ([`OVERLAY_SHOWN`]); errs
+/// when it opened otherwise than the run expects (focused, or without the focus with
+/// `--unfocused`).
+fn trigger_and_wait_for_overlay(ctx: &Ctx, pid: u32, expect_visible: bool) -> Result<(), String> {
+    sys::empty_clipboard();
+    let p = ctx.primary().bounds;
+    // The pointer is there when this returns; the nudge waits for its own move.
+    sys::move_to(p.left + 100, p.top + 100);
+    ctx.ready_to_trigger()?;
+    let shown_before = ctx.log.count(OVERLAY_SHOWN);
+    sys::press_win_shift_s(&ctx.clock).ok_or("the key press was refused")?;
+    if expect_visible {
+        if wait::overlay(pid, Duration::from_secs(2)).is_err() {
+            return Err("the overlay did not appear".to_owned());
+        }
+        let line = ctx
+            .log
+            .wait_for_more(OVERLAY_SHOWN, shown_before, wait::LIMIT)
+            .map_err(|e| format!("the overlay shows but did not paint: {e}"))?;
+        let opened = snip_e2e::smooth::activation(&line).unwrap_or("?");
+        if opened != ctx.activation() {
+            sys::press_key(0x1B);
+            return Err(format!(
+                "the overlay opened {opened}, not {}",
+                ctx.activation()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_case(ctx: &Ctx, pid: u32, case: Case, quick_markup: bool) -> Result<(), String> {
+    ctx.write_settings(case.setting(), quick_markup)?;
+    wait_idle(pid);
+    let p = ctx.primary().bounds;
+    let instant = opens_at_once(case.setting(), quick_markup);
+    trigger_and_wait_for_overlay(ctx, pid, !instant)?;
+    let at = |x: i32, y: i32| (p.left + x, p.top + y);
+    let expected = match case {
+        Case::Rectangle => {
+            drag(&line(at(100, 100), at(499, 399)))?;
+            Rect {
+                left: p.left + 100,
+                top: p.top + 100,
+                right: p.left + 500,
+                bottom: p.top + 400,
+            }
+        }
+        Case::Window => {
+            let (x, y) = at(100, 100);
+            click(x, y)?;
+            ctx.virtual_bounds()
+        }
+        Case::FullScreen => p,
+        Case::Freeform => {
+            let (cx, cy) = at(300, 250);
+            let r = 120.0f64;
+            let points: Vec<(i32, i32)> = (0..=60)
+                .map(|i| {
+                    let a = f64::from(i) * std::f64::consts::TAU / 60.0;
+                    (
+                        cx + (r * a.cos()).round() as i32,
+                        cy + (r * a.sin()).round() as i32,
+                    )
+                })
+                .collect();
+            drag(&points)?;
+            Rect {
+                left: cx - 120,
+                top: cy - 120,
+                right: cx + 121,
+                bottom: cy + 121,
+            }
+        }
+    };
+    if quick_markup {
+        // The overlay has handled the release: the toolbar is up.
+        sys::press_enter();
+    }
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        sys::press_key(0x1B);
+        return Err("the overlay did not close".to_owned());
+    }
+    let check = |b: &Bitmap| match case {
+        Case::Freeform => check_freeform(ctx, b, expected),
+        _ => check_rect(ctx, b, expected),
+    };
+    let clip = match clipboard_picture(CLIPBOARD_LIMIT) {
+        Ok(clip) => clip,
+        Err(e) => {
+            drop_saved_files(ctx);
+            return Err(e);
+        }
+    };
+    if let Err(e) = check(&clip) {
+        drop_saved_files(ctx);
+        return Err(format!("clipboard: {e}"));
+    }
+    let saved = take_saved_file(ctx)?;
+    check(&saved).map_err(|e| format!("saved file: {e}"))
+}
+
+fn run_menu_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
+    ctx.write_settings("rectangle", false)?;
+    wait_idle(pid);
+    // The menu is at (200,200) of the screen; the selection holds it.
+    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    drag(&line((150, 150), (649, 549)))?;
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        sys::press_key(0x1B);
+        return Err("the overlay did not close".to_owned());
+    }
+    let clip = clipboard_picture(CLIPBOARD_LIMIT);
+    let _ = take_saved_file(ctx);
+    let clip = clip?;
+    if clip.size.w != 500 || clip.size.h != 400 {
+        return Err(format!("size {:?}", clip.size));
+    }
+    // The menu's top-left part: (205,205) to (300,230) of the screen.
+    let (mut differ, mut total) = (0u32, 0u32);
+    for y in 205..230 {
+        for x in 205..300 {
+            total += 1;
+            let got = clip.pixel((x - 150) as u32, (y - 150) as u32);
+            if got != Some(ctx.expected(x, y)) {
+                differ += 1;
+            }
+        }
+    }
+    if differ * 2 < total {
+        return Err(format!("only {differ} of {total} pixels show the menu"));
+    }
+    // Outside the menu the pattern is untouched.
+    let corner = clip.pixel(0, 0);
+    if corner != Some(ctx.expected(150, 150)) {
+        return Err("the pattern outside the menu is changed".to_owned());
+    }
+    Ok(())
+}
+
+// ---------- Quick markup ----------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MarkupCase {
+    /// A pen line across a rectangle, copied with it.
+    Line,
+    /// The same line, undone before the copy: the plain pattern.
+    Undone,
+    /// A freeform shape with a line across its edge: outside the shape, transparent.
+    FreeformEdge,
+}
+
+/// Where the centre of the Quick markup toolbar's `id` button is for a selection of
+/// `bounds` on `monitor`, as the overlay places it (no tool chosen yet).
+fn toolbar_button(
+    monitor: &snip_geometry::Monitor,
+    bounds: Rect,
+    id: snip_render::ControlId,
+) -> Option<(i32, i32)> {
+    let r = toolbar_rect(monitor, bounds, id)?;
+    Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+}
+
+/// The rectangle of that button.
+fn toolbar_rect(
+    monitor: &snip_geometry::Monitor,
+    bounds: Rect,
+    id: snip_render::ControlId,
+) -> Option<Rect> {
+    overlay_toolbar(monitor, bounds, snip_render::TextTools::Off)
+        .controls
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.rect)
+}
+
+/// The Quick markup toolbar the overlay shows for a selection of `bounds` on `monitor`, no
+/// tool chosen yet, with `text` tools. The settings turn text on, so it is placed with
+/// Scan text at rest ([`snip_render::TextTools::Off`]); Scan text mode's wider bar keeps
+/// that top-left beside the selection, and is placed again at its own width inside it
+/// (snip-core's `Markup::refresh_toolbar`).
+fn overlay_toolbar(
+    monitor: &snip_geometry::Monitor,
+    bounds: Rect,
+    text: snip_render::TextTools,
+) -> snip_render::Bar {
+    let scale = monitor.scale_percent;
+    let bar = |text| {
+        snip_render::markup_toolbar(
+            snip_render::ToolbarKind::Overlay,
+            scale,
+            snip_draw::Tool::Select,
+            &snip_draw::default_style(),
+            false,
+            false,
+            text,
+        )
+    };
+    let place = |size| {
+        snip_render::place_toolbar(
+            bounds,
+            size,
+            monitor.bounds,
+            dip_to_px(snip_render::TOOLBAR_GAP_DIP, scale),
+        )
+    };
+    let at_rest = bar(snip_render::TextTools::Off);
+    let at = place(at_rest.rect.size());
+    let placed = at_rest.translate(at.x, at.y).rect;
+    // Neither wholly below nor wholly above the selection: inside it.
+    let inside = placed.top < bounds.bottom && placed.bottom > bounds.top;
+    let shown = bar(text);
+    let at = if inside { place(shown.rect.size()) } else { at };
+    shown.translate(at.x, at.y)
+}
+
+/// The pen's default ink, as the clipboard holds it (`[b, g, r, a]`).
+fn pen_ink() -> [u8; 4] {
+    let c = snip_draw::default_style().pen.0;
+    [c.b, c.g, c.r, 0xff]
+}
+
+fn run_markup_case(ctx: &Ctx, pid: u32, case: MarkupCase) -> Result<(), String> {
+    let freeform = case == MarkupCase::FreeformEdge;
+    ctx.write_settings(if freeform { "freeform" } else { "rectangle" }, true)?;
+    wait_idle(pid);
+    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    let m = ctx.primary().clone();
+    let p = m.bounds;
+    let at = |x: i32, y: i32| (p.left + x, p.top + y);
+    let bounds = if freeform {
+        let (cx, cy) = at(300, 250);
+        let points: Vec<(i32, i32)> = (0..=60)
+            .map(|i| {
+                let a = f64::from(i) * std::f64::consts::TAU / 60.0;
+                (
+                    cx + (120.0 * a.cos()).round() as i32,
+                    cy + (120.0 * a.sin()).round() as i32,
+                )
+            })
+            .collect();
+        drag(&points)?;
+        Rect {
+            left: cx - 120,
+            top: cy - 120,
+            right: cx + 121,
+            bottom: cy + 121,
+        }
+    } else {
+        drag(&line(at(100, 100), at(499, 399)))?;
+        Rect {
+            left: p.left + 100,
+            top: p.top + 100,
+            right: p.left + 500,
+            bottom: p.top + 400,
+        }
+    };
+    // Each drag and click returns once the overlay has handled its release: the toolbar is
+    // up, then the pen chosen, then the line drawn.
+    let (px, py) = toolbar_button(&m, bounds, snip_render::ControlId::Pen)
+        .ok_or("no pen button on the toolbar")?;
+    click(px, py)?;
+    // The line: across the rectangle; from the circle's centre out past its edge, towards
+    // a corner of its box.
+    let (from, to) = if freeform {
+        (at(300, 250), at(450, 400))
+    } else {
+        (at(150, 200), at(450, 200))
+    };
+    drag(&line(from, to))?;
+    // Keys reach the overlay in the order they are sent.
+    if case == MarkupCase::Undone {
+        sys::press_ctrl(u16::from(b'Z'));
+    }
+    sys::press_ctrl(u16::from(b'C'));
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        sys::press_key(0x1B);
+        return Err("the overlay did not close".to_owned());
+    }
+    let clip = clipboard_picture(CLIPBOARD_LIMIT);
+    let saved = take_saved_file(ctx);
+    let clip = clip?;
+    let check = |b: &Bitmap| -> Result<(), String> {
+        match case {
+            MarkupCase::Undone => check_rect(ctx, b, bounds),
+            MarkupCase::Line => {
+                if b.size != bounds.size() {
+                    return Err(format!("size {:?}", b.size));
+                }
+                let y = (from.1 - bounds.top) as u32;
+                // Along the middle of the line: the ink, opaque.
+                for x in (from.0 - bounds.left + 4) as u32..(to.0 - bounds.left - 4) as u32 {
+                    if b.pixel(x, y) != Some(pen_ink()) {
+                        return Err(format!("pixel {x},{y} is not the pen's ink"));
+                    }
+                }
+                // Away from it: the pattern, untouched.
+                for (x, y) in [(10, 10), (200, y + 40), (390, 290)] {
+                    let want = ctx.expected(bounds.left + x as i32, bounds.top + y as i32);
+                    if b.pixel(x, y) != Some(want) {
+                        return Err(format!("pixel {x},{y} is not the pattern"));
+                    }
+                }
+                Ok(())
+            }
+            MarkupCase::FreeformEdge => {
+                let (w, h) = (b.size.w, b.size.h);
+                let (cx, cy) = (w / 2, h / 2);
+                // On the line inside the circle: the ink.
+                let inside = b.pixel(cx + 40, cy + 40);
+                if inside != Some(pen_ink()) {
+                    return Err(format!("inside the shape the line is {inside:?}"));
+                }
+                // On the line past the circle's edge, still inside its box: cut off with
+                // the shape.
+                let outside = b.pixel(w - 8, h - 8);
+                if outside.is_some_and(|p| p[3] != 0) {
+                    return Err(format!("outside the shape the line is {outside:?}"));
+                }
+                for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                    if b.pixel(x, y).is_some_and(|p| p[3] != 0) {
+                        return Err(format!("corner {x},{y} is not transparent"));
+                    }
+                }
+                Ok(())
+            }
+        }
+    };
+    check(&clip).map_err(|e| format!("clipboard: {e}"))?;
+    check(&saved?).map_err(|e| format!("saved file: {e}"))
+}
+
+// ---------- Blur and pixelate ----------
+
+/// Win+Shift+S, a 400 x 300 selection of the pattern, Ctrl+U (and for `Pixelate`, the Blur
+/// button again and Pixelate in its flyout), a blur dragged over the left half, Ctrl+C.
+/// Outside the blur the copy is the pattern, bit for bit. Inside: with `Blur`, the seam
+/// where the pattern's blue wraps from 255 to 0 (x = 256 on the primary monitor) is
+/// smoothed away, so no pixel beside it keeps its value (a blur leaves the pattern's even
+/// gradient as it is, so the plan's "no pixel at its original value" cannot hold there);
+/// with `Pixelate`, every pixel is the mean of its block of 24 (strength 6, aligned to
+/// the blur's top left, cut by its edges), within 1.
+fn run_blur_case(ctx: &Ctx, pid: u32, look: snip_draw::BlurLook) -> Result<(), String> {
+    use snip_render::ControlId;
+    ctx.write_settings("rectangle", true)?;
+    wait_idle(pid);
+    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    let m = ctx.primary().clone();
+    let p = m.bounds;
+    let at = |x: i32, y: i32| (p.left + x, p.top + y);
+    drag(&line(at(100, 100), at(499, 399)))?;
+    let bounds = Rect {
+        left: p.left + 100,
+        top: p.top + 100,
+        right: p.left + 500,
+        bottom: p.top + 400,
+    };
+    // The overlay has handled the selection's release (and each click's below before the
+    // next input): the toolbar is up, then Blur chosen, then its flyout open.
+    sys::press_ctrl(u16::from(b'U'));
+    if look == snip_draw::BlurLook::Pixelate {
+        let (bx, by) =
+            toolbar_button(&m, bounds, ControlId::Blur).ok_or("no Blur button on the toolbar")?;
+        click(bx, by)?;
+        let anchor = toolbar_rect(&m, bounds, ControlId::Blur).ok_or("no Blur button")?;
+        let f = snip_render::flyout(
+            snip_render::FlyoutKind::Blur,
+            anchor,
+            m.bounds,
+            m.scale_percent,
+            &snip_draw::default_style(),
+        );
+        let r = f
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::BlurLookPixelate)
+            .ok_or("no Pixelate in the Blur flyout")?
+            .rect;
+        click((r.left + r.right) / 2, (r.top + r.bottom) / 2)?;
+        // A press inside the selection closes the flyout and does nothing else.
+        let (cx, cy) = at(400, 300);
+        click(cx, cy)?;
+    }
+    // From pixel 130,130 to 299,389: the blur covers 130..300 by 130..390. The press is
+    // 30 px inside the selection's corner, beyond its handle's reach (8 DIPs, 12 px at
+    // 150 %): a press within it resizes the selection whatever the tool.
+    drag(&line(at(130, 130), at(299, 389)))?;
+    let blur = Rect {
+        left: p.left + 130,
+        top: p.top + 130,
+        right: p.left + 300,
+        bottom: p.top + 390,
+    };
+    sys::press_ctrl(u16::from(b'C'));
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        sys::press_key(0x1B);
+        return Err("the overlay did not close".to_owned());
+    }
+    let clip = clipboard_picture(CLIPBOARD_LIMIT);
+    let saved = take_saved_file(ctx);
+    let check = |b: &Bitmap| check_blur(ctx, b, bounds, blur, look);
+    check(&clip?).map_err(|e| format!("clipboard: {e}"))?;
+    check(&saved?).map_err(|e| format!("saved file: {e}"))
+}
+
+fn check_blur(
+    ctx: &Ctx,
+    b: &Bitmap,
+    bounds: Rect,
+    blur: Rect,
+    look: snip_draw::BlurLook,
+) -> Result<(), String> {
+    if b.size != bounds.size() {
+        return Err(format!("size {:?}", b.size));
+    }
+    let px = |x: i32, y: i32| b.pixel((x - bounds.left) as u32, (y - bounds.top) as u32);
+    // The Blur look fades out over a band outside its box; Pixelate has none.
+    let band = match look {
+        snip_draw::BlurLook::Blur => {
+            snip_draw::blur_feather(snip_draw::default_style().blur.blur_strength).ceil() as i32 + 1
+        }
+        snip_draw::BlurLook::Pixelate => 0,
+    };
+    for y in bounds.top..bounds.bottom {
+        for x in bounds.left..bounds.right {
+            let inside = x >= blur.left - band
+                && x < blur.right + band
+                && y >= blur.top - band
+                && y < blur.bottom + band;
+            if !inside && px(x, y) != Some(ctx.expected(x, y)) {
+                return Err(format!("pixel {x},{y} outside the blur is not the pattern"));
+            }
+        }
+    }
+    match look {
+        snip_draw::BlurLook::Blur => {
+            let vb = ctx.virtual_bounds();
+            let seam = vb.left + 256;
+            if seam - 4 < blur.left || seam + 4 > blur.right {
+                return Err(format!("the seam at x {seam} is not inside the blur"));
+            }
+            for y in [
+                blur.top + 40,
+                (blur.top + blur.bottom) / 2,
+                blur.bottom - 40,
+            ] {
+                for x in seam - 3..seam + 3 {
+                    if px(x, y) == Some(ctx.expected(x, y)) {
+                        return Err(format!("pixel {x},{y} by the seam kept its value"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        snip_draw::BlurLook::Pixelate => {
+            let n = snip_draw::pixel_block(snip_draw::default_style().blur.pixel_strength) as i32;
+            for y in blur.top..blur.bottom {
+                for x in blur.left..blur.right {
+                    let x0 = blur.left + (x - blur.left) / n * n;
+                    let y0 = blur.top + (y - blur.top) / n * n;
+                    let (x1, y1) = ((x0 + n).min(blur.right), (y0 + n).min(blur.bottom));
+                    let mut sum = [0i64; 3];
+                    for yy in y0..y1 {
+                        for xx in x0..x1 {
+                            let e = ctx.expected(xx, yy);
+                            for c in 0..3 {
+                                sum[c] += i64::from(e[c]);
+                            }
+                        }
+                    }
+                    let count = i64::from((x1 - x0) * (y1 - y0));
+                    let got = px(x, y).ok_or("outside the picture")?;
+                    for c in 0..3 {
+                        let mean = (sum[c] + count / 2) / count;
+                        if (i64::from(got[c]) - mean).abs() > 1 {
+                            return Err(format!(
+                                "pixel {x},{y} is {got:?}, its block's mean channel {c} {mean}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+// ---------- Colour picker ----------
+
+/// Win+Shift+S, More tools, Colour picker; a click on the pattern's pixel 300, 200 of the
+/// primary monitor fixes its colour; a click on the value copies it: the clipboard's text
+/// is that pixel as HEX, and the overlay is closed.
+fn run_colour_picker_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
+    use snip_render::ControlId;
+    ctx.write_settings("rectangle", true)?;
+    wait_idle(pid);
+    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    let m = ctx.primary().clone();
+    let centre = |r: Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let mut bar = capture_bar_model(&m);
+    let more = bar
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::MoreTools)
+        .ok_or("no More tools button")?
+        .rect;
+    // Each click returns once the overlay has handled its release: the menu open, then the
+    // picker on, then the colour fixed where the press was.
+    click(centre(more).0, centre(more).1)?;
+    let (mx, my) = centre(more);
+    bar.click(snip_geometry::Point { x: mx, y: my });
+    let item = bar
+        .menu
+        .items
+        .iter()
+        .find(|c| c.id == ControlId::ToolColorPicker)
+        .ok_or("no Colour picker item")?
+        .rect;
+    click(centre(item).0, centre(item).1)?;
+    let (px, py) = (m.bounds.left + 300, m.bounds.top + 200);
+    click(px, py)?;
+    let want_color = ctx.expected(px, py);
+    let picker =
+        snip_render::color_picker_bar(&m, want_color, snip_render::ColorFormat::Hex, false);
+    let value = picker
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::HexValue)
+        .ok_or("no value on the picker's bar")?
+        .rect;
+    let before = sys::clipboard_sequence();
+    click(centre(value).0, centre(value).1)?;
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        sys::press_key(0x1B);
+        sys::press_key(0x1B);
+        return Err("the overlay did not close".to_owned());
+    }
+    let want = snip_render::format_hex(want_color);
+    wait::clipboard_change(before, Duration::from_secs(2))
+        .map_err(|e| format!("no HEX copied: {e}"))?;
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        let text = snip_output::read_text();
+        if text.as_deref() == Some(want.as_str()) {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(format!("clipboard text {text:?}, wanted {want}"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---------- Benchmark ----------
+
+// ---------- Saving rules and the corner card ----------
+//
+// Read with "clipboard first". "Auto-save on, Quick markup on, a line drawn,
+// Ctrl+C: exactly one new file holding the line" is `quick markup, Line` above (it checks
+// the clipboard and the one saved file); these cases add the rest of the saving rules.
+
+/// How long a file may take to appear, and how long to watch for one that must not.
+const FILE_LIMIT: Duration = Duration::from_secs(5);
+const NO_FILE_WATCH: Duration = Duration::from_millis(1500);
+
+fn centre_of(r: Rect) -> (i32, i32) {
+    ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+}
+
+fn rect_of(r: [i32; 4]) -> Rect {
+    Rect {
+        left: r[0],
+        top: r[1],
+        right: r[2],
+        bottom: r[3],
+    }
+}
+
+/// Win+Shift+S and a 400 x 300 rectangle at 100,100 of the primary monitor.
+fn select_rectangle(ctx: &Ctx, pid: u32) -> Result<Rect, String> {
+    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    let p = ctx.primary().bounds;
+    drag(&line(
+        (p.left + 100, p.top + 100),
+        (p.left + 499, p.top + 399),
+    ))?;
+    Ok(Rect {
+        left: p.left + 100,
+        top: p.top + 100,
+        right: p.left + 500,
+        bottom: p.top + 400,
+    })
+}
+
+/// With Quick markup on and `bounds` selected: the Pen, and a line across the middle.
+fn draw_overlay_line(ctx: &Ctx, bounds: Rect) -> Result<(), String> {
+    let m = ctx.primary().clone();
+    // The selection's release, then the pen's click, are handled before the next input.
+    let (px, py) = toolbar_button(&m, bounds, snip_render::ControlId::Pen)
+        .ok_or("no pen button on the toolbar")?;
+    click(px, py)?;
+    let y = bounds.top + 100;
+    drag(&line((bounds.left + 50, y), (bounds.left + 350, y)))
+}
+
+/// Whether `b` holds the pen's ink along a horizontal line from `x0` to `x1`, on some row
+/// of `rows`.
+fn has_line(b: &Bitmap, rows: std::ops::Range<u32>, x0: u32, x1: u32) -> bool {
+    rows.into_iter()
+        .any(|y| (x0..x1).all(|x| b.pixel(x, y) == Some(pen_ink())))
+}
+
+/// Fails if a file turns up in the Screenshots folder within [`NO_FILE_WATCH`].
+fn no_file_appears(ctx: &Ctx) -> Result<(), String> {
+    let appeared = sys::wait_for(NO_FILE_WATCH, || !list_files(&ctx.shots).is_empty());
+    if appeared {
+        let names: Vec<_> = list_files(&ctx.shots)
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        clean_screenshots(&ctx.shots);
+        return Err(format!("a file was written: {names:?}"));
+    }
+    Ok(())
+}
+
+/// Auto-save on or off, Quick markup on: a selection, a line, Esc. No file, and the
+/// clipboard is not touched.
+fn run_escape_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), String> {
+    ctx.write_settings_with("rectangle", true, auto_save, false)?;
+    wait_idle(pid);
+    let bounds = select_rectangle(ctx, pid)?;
+    draw_overlay_line(ctx, bounds)?;
+    let before = sys::clipboard_sequence();
+    sys::press_key(0x1B);
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        sys::press_key(0x1B);
+        return Err("the overlay did not close on Esc".to_owned());
+    }
+    no_file_appears(ctx)?;
+    if sys::clipboard_sequence() != before || sys::clipboard_has_bitmap() {
+        return Err("the clipboard changed".to_owned());
+    }
+    Ok(())
+}
+
+/// Auto-save off, Quick markup on: a line, Ctrl+C. The line is on the clipboard; no file.
+fn run_copied_line_no_file_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
+    ctx.write_settings_with("rectangle", true, false, false)?;
+    wait_idle(pid);
+    let bounds = select_rectangle(ctx, pid)?;
+    draw_overlay_line(ctx, bounds)?;
+    sys::press_ctrl(u16::from(b'C'));
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        sys::press_key(0x1B);
+        return Err("the overlay did not close".to_owned());
+    }
+    let clip = clipboard_picture(CLIPBOARD_LIMIT)?;
+    if clip.size != bounds.size() {
+        return Err(format!("clipboard: size {:?}", clip.size));
+    }
+    if !has_line(&clip, 96..105, 60, 340) {
+        return Err("clipboard: no pen line".to_owned());
+    }
+    no_file_appears(ctx)
+}
+
+/// Waits for the corner card and puts the pointer over it, which keeps it past
+/// `preview_seconds` (1 s, less than some checks take before the click); the card's window.
+fn hover_card(pid: u32) -> Result<isize, String> {
+    let card = || {
+        sys::windows_of(pid, "snip.preview")
+            .into_iter()
+            .find(|&h| sys::is_visible(h))
+    };
+    if wait::until(CLIPBOARD_LIMIT, "the corner card", || card().is_some()).is_err() {
+        return Err("the corner card did not appear".to_owned());
+    }
+    let h = card().ok_or("the corner card went")?;
+    let first = sys::window_rect(h).ok_or("the card has no rectangle")?;
+    let (x, y) = centre_of(rect_of(first));
+    sys::move_to(x, y);
+    Ok(h)
+}
+
+/// Clicks "Mark-up and share" (`on_button`) or the picture (a click outside its
+/// buttons opens the editor too) of card `h` ([`hover_card`]), once its entrance has ended:
+/// it rises into place, logging [`CARD_AT_REST`] (`cards_before` such lines were there
+/// before the capture). Returns when the click was released.
+fn click_card(
+    ctx: &Ctx,
+    h: isize,
+    on_button: bool,
+    cards_before: usize,
+) -> Result<Instant, String> {
+    if snip_win::animations_enabled() {
+        ctx.log
+            .wait_for_more(CARD_AT_REST, cards_before, wait::LIMIT)
+            .map_err(|e| format!("the corner card's entrance did not end: {e}"))?;
+    }
+    let r = rect_of(sys::window_rect(h).ok_or("the card has no rectangle")?);
+    let scale = ctx.primary().scale_percent;
+    let layout = snip_render::preview_layout(r, scale, &snip_render::PreviewNote::None);
+    let (x, y) = if on_button {
+        let b = layout
+            .buttons
+            .iter()
+            .find(|b| b.action == snip_render::PreviewAction::Open)
+            .ok_or("no Mark-up and share on the card")?;
+        centre_of(b.rect)
+    } else {
+        centre_of(layout.media)
+    };
+    click_uncaptured(x, y)?;
+    Ok(Instant::now())
+}
+
+/// The editor window of `pid` that shows with the title `title`, waited for; and how long
+/// it took from `since`.
+fn wait_for_editor(pid: u32, title: &str, since: Instant) -> Result<(isize, f64), String> {
+    let mut found = None;
+    sys::wait_for(Duration::from_secs(3), || {
+        found = sys::windows_of(pid, "snip editor")
+            .into_iter()
+            .find(|&h| sys::is_visible(h) && sys::title(h) == title);
+        found.is_some()
+    });
+    let ms = since.elapsed().as_secs_f64() * 1000.0;
+    match found {
+        Some(h) => Ok((h, ms)),
+        None => {
+            let titles: Vec<String> = sys::windows_of(pid, "snip editor")
+                .into_iter()
+                .filter(|&h| sys::is_visible(h))
+                .map(sys::title)
+                .collect();
+            Err(format!("no editor titled {title:?} (editors: {titles:?})"))
+        }
+    }
+}
+
+/// Makes editor `h` reachable by the harness's clicks. The pattern window is topmost over
+/// every monitor, so an ordinary window such as the editor opens under it, and clicks
+/// there reach the pattern; the editor is put among the topmost windows above it, without
+/// activating it (a click does that, as for the user). Fails if its client area is still
+/// not the window under the pointer there.
+fn reach_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
+    let client = rect_of(sys::client_rect(h).ok_or("the editor has no client area")?);
+    let (x, y) = centre_of(client);
+    let under = |w: isize| {
+        if w == h {
+            "the editor"
+        } else if sys::windows_of(ctx.pattern_pid.get(), "snip-e2e-pattern").contains(&w) {
+            "the pattern window"
+        } else {
+            "another window"
+        }
+    };
+    let before = sys::window_at(x, y);
+    if before != h {
+        println!(
+            "     the editor opened under {}; raised among the topmost windows",
+            under(before)
+        );
+        if !sys::make_topmost(h) {
+            return Err("the editor could not be raised".to_owned());
+        }
+    }
+    let after = sys::window_at(x, y);
+    if after != h {
+        return Err(format!("{} covers the editor", under(after)));
+    }
+    Ok(())
+}
+
+/// Closes editor `h` with WM_CLOSE; fails if it stays (it asked to save: a change was not
+/// saved).
+fn close_editor(pid: u32, h: isize) -> Result<(), String> {
+    sys::close_window(h);
+    let closed = sys::wait_for(Duration::from_secs(2), || {
+        !sys::windows_of(pid, "snip editor").contains(&h) || !sys::is_visible(h)
+    });
+    if closed {
+        Ok(())
+    } else {
+        Err("the editor did not close: it asks to save, so a change was not saved".to_owned())
+    }
+}
+
+/// The editor's client area on the screen, its scale and its command row (in screen
+/// pixels), laid out as the editor lays it out with no tool chosen.
+fn editor_row(ctx: &Ctx, h: isize) -> Result<(Rect, u32, snip_render::Bar), String> {
+    let client = rect_of(sys::client_rect(h).ok_or("the editor has no client area")?);
+    let (cx, cy) = centre_of(client);
+    let scale = ctx
+        .layout
+        .nearest(snip_geometry::Point { x: cx, y: cy })
+        .scale_percent;
+    let bar = snip_render::markup_toolbar(
+        snip_render::ToolbarKind::Editor,
+        scale,
+        snip_draw::Tool::Select,
+        &snip_draw::default_style(),
+        false,
+        false,
+        // The settings turn text on: Scan text, at rest, is on the row and moves the tools.
+        snip_render::TextTools::Off,
+    );
+    let row =
+        snip_render::command_row(&bar, client.width() as i32).translate(client.left, client.top);
+    Ok((client, scale, row))
+}
+
+fn row_button(row: &snip_render::Bar, id: snip_render::ControlId) -> Result<Rect, String> {
+    row.controls
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.rect)
+        .ok_or_else(|| format!("no {id:?} on the editor's row"))
+}
+
+/// The middle of the editor's canvas: the picture's middle at fit zoom.
+fn canvas_middle(client: Rect, scale: u32) -> (i32, i32) {
+    let row = dip_to_px(snip_render::COMMAND_ROW_DIP, scale);
+    (
+        (client.left + client.right) / 2,
+        (client.top + row + client.bottom) / 2,
+    )
+}
+
+/// In editor `h` on a 400 x 300 picture: the Pen, a line across the middle, then More ->
+/// Save (over the file).
+fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
+    use snip_render::ControlId;
+    reach_editor(ctx, h)?;
+    let (client, scale, row) = editor_row(ctx, h)?;
+    // Each click and drag returns once the editor has handled its release: the pen
+    // chosen, the line drawn, then More open.
+    let (px, py) = centre_of(row_button(&row, ControlId::Pen)?);
+    click(px, py)?;
+    let (mx, my) = canvas_middle(client, scale);
+    drag(&line((mx - 150, my), (mx + 150, my)))?;
+    let more = row_button(&row, ControlId::More)?;
+    let (x, y) = centre_of(more);
+    click(x, y)?;
+    let local = Rect {
+        left: 0,
+        top: 0,
+        right: client.width() as i32,
+        bottom: client.height() as i32,
+    };
+    let menu = snip_render::flyout(
+        snip_render::FlyoutKind::More { save: true },
+        more.translate(-client.left, -client.top),
+        local,
+        scale,
+        &snip_draw::default_style(),
+    );
+    let save = menu
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::MoreSave)
+        .ok_or("no Save in More")?
+        .rect
+        .translate(client.left, client.top);
+    let (x, y) = centre_of(save);
+    click(x, y)
+}
+
+/// Auto-save on or off, Quick markup off: a 400 x 300 rectangle, then the corner card.
+/// With auto-save on, the file is there right after the release and is the plain pattern;
+/// "Mark-up and share" opens an editor titled after it (within 100 ms, provisional); a
+/// line drawn there and More -> Save write it into the same file, with no second file.
+/// With auto-save off: no file, and a click on the card's picture opens "Untitled - Facet".
+fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), String> {
+    ctx.write_settings_with("rectangle", false, auto_save, false)?;
+    wait_idle(pid);
+    let cards = ctx.log.count(CARD_AT_REST);
+    let bounds = select_rectangle(ctx, pid)?;
+    let released = Instant::now();
+    let name = if auto_save {
+        let mut found = None;
+        sys::wait_for(FILE_LIMIT, || {
+            found = list_files(&ctx.shots)
+                .into_iter()
+                .find(|p| p.extension().is_some_and(|x| x == "png"));
+            found.is_some()
+        });
+        let path = found.ok_or("no file was saved at capture time")?;
+        println!(
+            "     the file was there {:.0} ms after the release",
+            released.elapsed().as_secs_f64() * 1000.0
+        );
+        Some(path)
+    } else {
+        None
+    };
+    let card = hover_card(pid)?;
+    match &name {
+        // Written whole under a temporary name, then renamed: whole once it has its name.
+        Some(path) => {
+            let saved = decode_png(path)?;
+            check_rect(ctx, &saved, bounds).map_err(|e| format!("saved at capture: {e}"))?;
+        }
+        None => no_file_appears(ctx)?,
+    }
+    let clicked = click_card(ctx, card, auto_save, cards)?;
+    let title = match &name {
+        Some(p) => format!(
+            "{} - Facet",
+            p.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ),
+        None => "Untitled - Facet".to_owned(),
+    };
+    let (h, ms) = wait_for_editor(pid, &title, clicked)?;
+    println!("     the editor showed {ms:.0} ms after the click (provisional; plan: 100 ms)");
+    let Some(path) = name else {
+        return close_editor(pid, h);
+    };
+    let saves = ctx.log.count(EDITOR_SAVED);
+    draw_and_save_in_editor(ctx, h)?;
+    if let Err(e) = ctx.log.wait_for_more(EDITOR_SAVED, saves, wait::LIMIT) {
+        clean_screenshots(&ctx.shots);
+        let _ = close_editor(pid, h);
+        return Err(format!("More -> Save wrote nothing: {e}"));
+    }
+    let files = list_files(&ctx.shots);
+    if files != [path.clone()] {
+        clean_screenshots(&ctx.shots);
+        let _ = close_editor(pid, h);
+        return Err(format!(
+            "after Save the folder holds {files:?}, not only {path:?}"
+        ));
+    }
+    let saved = decode_png(&path);
+    let closed = close_editor(pid, h);
+    clean_screenshots(&ctx.shots);
+    let saved = saved?;
+    if saved.size != bounds.size() {
+        return Err(format!("saved from the editor: size {:?}", saved.size));
+    }
+    if !has_line(&saved, 140..161, 70, 330) {
+        return Err("the file saved from the editor has no pen line".to_owned());
+    }
+    if saved.pixel(10, 10) != Some(ctx.expected(bounds.left + 10, bounds.top + 10)) {
+        return Err("the file saved from the editor lost the pattern".to_owned());
+    }
+    closed
+}
+
+/// Plain PrtScn with `print_screen_full_screen` on (auto-save off): the whole screen at once, then "Mark-up and share" opens
+/// an untitled editor on it, whose Ctrl+C gives the whole screen's pattern back.
+fn run_print_screen_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
+    ctx.write_settings_with("rectangle", true, false, true)?;
+    wait_idle(pid);
+    sys::empty_clipboard();
+    let p = ctx.primary().bounds;
+    sys::move_to(p.left + 100, p.top + 100);
+    ctx.ready_to_trigger()?;
+    let cards = ctx.log.count(CARD_AT_REST);
+    if !sys::press_print_screen() {
+        return Err("the key press was refused".to_owned());
+    }
+    // No overlay: the capture is on the clipboard at once, and the card follows; the
+    // pointer keeps it while the whole screen is compared.
+    let card = hover_card(pid)?;
+    let whole = ctx.virtual_bounds();
+    let clip = clipboard_picture(CLIPBOARD_LIMIT)?;
+    check_rect(ctx, &clip, whole).map_err(|e| format!("clipboard after PrtScn: {e}"))?;
+    let clicked = click_card(ctx, card, true, cards)?;
+    let (h, ms) = wait_for_editor(pid, "Untitled - Facet", clicked)?;
+    println!("     the editor showed {ms:.0} ms after the click (provisional)");
+    // A click on the canvas beside the picture gives the editor the keyboard; no tool is
+    // chosen, so it draws nothing.
+    if let Err(e) = reach_editor(ctx, h) {
+        let _ = close_editor(pid, h);
+        return Err(e);
+    }
+    let client = rect_of(sys::client_rect(h).ok_or("the editor has no client area")?);
+    let in_front = click(client.left + 4, client.bottom - 4).and_then(|()| {
+        wait::until(wait::LIMIT, "the editor in front", || {
+            sys::foreground_window() == h
+        })
+    });
+    if let Err(e) = in_front {
+        let _ = close_editor(pid, h);
+        return Err(e);
+    }
+    sys::empty_clipboard();
+    sys::press_ctrl(u16::from(b'C'));
+    let copied = clipboard_picture(CLIPBOARD_LIMIT);
+    let closed = close_editor(pid, h);
+    check_rect(ctx, &copied?, whole).map_err(|e| format!("the editor's copy: {e}"))?;
+    no_file_appears(ctx)?;
+    closed
+}
+
+fn differs(a: [u8; 4], b: [u8; 4]) -> bool {
+    (0..3).any(|i| (i16::from(a[i]) - i16::from(b[i])).abs() > PROBE_TOLERANCE)
+}
+
+/// Runs the benchmark; whatever happens, the clipboard is emptied, the scratch folder
+/// deleted, and the pattern captures Snipping Tool saved in the Screenshots folder removed.
+fn bench(args: &Args) -> Result<bool, String> {
+    let real_shots = snip_win::screenshots_folder().ok();
+    let shots_before = real_shots.as_deref().map(list_files).unwrap_or_default();
+    let mut notes = Vec::new();
+    let result = bench_runs(args);
+    sys::empty_clipboard();
+    let _ = std::fs::remove_dir_all(&args.dir);
+    if let Some(folder) = &real_shots {
+        let (deleted, left) = delete_new_screenshots(folder, &shots_before);
+        if deleted > 0 {
+            notes.push(format!(
+                "deleted {deleted} pattern captures from the Screenshots folder"
+            ));
+        }
+        if left > 0 {
+            notes.push(format!(
+                "{left} other new files are in the Screenshots folder: delete them by hand"
+            ));
+        }
+    }
+    let (mut text, passed) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            for n in &notes {
+                eprintln!("harness: {n}");
+            }
+            return Err(e);
+        }
+    };
+    for n in &notes {
+        text.push_str(n);
+        text.push('\n');
+    }
+    print!("{text}");
+    let out = args.out.clone().ok_or("bench needs --out")?;
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let mut f =
+        std::fs::File::create(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("write {}: {e}", out.display()))?;
+    println!("written to {}", out.display());
+    Ok(passed)
+}
+
+/// The runs and the idle sampling: the result text and whether no key press was missed.
+fn bench_runs(args: &Args) -> Result<(String, bool), String> {
+    let header = sys::header();
+    let (class, pm, sm) = sys::own_priority();
+    if is_provisional(class, pm, sm) {
+        eprintln!(
+            "harness: not at Normal priority on every core; the results are marked provisional. \
+             Run `cargo xtask bench` from your own terminal for numbers that count."
+        );
+    }
+    args.out.as_ref().ok_or("bench needs --out")?;
+    let tool = if args.snipping_tool {
+        "snipping-tool"
+    } else {
+        "snip"
+    };
+    if let Some((exe, _)) = sys::find_core() {
+        return Err(format!(
+            "{exe} runs: its hook would take the key. Quit it first."
+        ));
+    }
+    let ctx = Ctx::new(args)?;
+    ctx.write_settings("rectangle", false)?;
+    let pattern = ctx.start_pattern(&[])?;
+    let snip = if args.snipping_tool {
+        None
+    } else {
+        Some(ctx.start_snip()?)
+    };
+
+    let primary = ctx.primary().clone();
+    let probe = (
+        primary.bounds.width() / 2,
+        dip_to_px(40.0, primary.scale_percent).max(0) as u32,
+    );
+    let probe_expected = ctx.expected(
+        primary.bounds.left + probe.0 as i32,
+        primary.bounds.top + probe.1 as i32,
+    );
+    let mut dda = Duplication::primary()?;
+    let (mut overlay_ms, mut clipboard_ms, mut missed) = (Vec::new(), Vec::new(), 0u32);
+    let p = primary.bounds;
+    for run in 1..=args.runs {
+        match &snip {
+            Some(s) => {
+                sys::wait_for(Duration::from_secs(3), || {
+                    !sys::any_visible(s.pid(), "snip-overlay")
+                });
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            None => std::thread::sleep(Duration::from_millis(1500)),
+        }
+        sys::empty_clipboard();
+        let seq0 = sys::clipboard_sequence();
+        sys::move_to(p.left + 100, p.top + 100);
+        std::thread::sleep(Duration::from_millis(50));
+        dda.drain();
+        ctx.ready_to_trigger()?;
+        let Some(t0) = sys::press_win_shift_s(&ctx.clock) else {
+            return Err("the key press was refused".to_owned());
+        };
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut shown = None;
+        while Instant::now() < end && shown.is_none() {
+            if let Some((t, px)) = dda.next(50, probe.0, probe.1)?
+                && differs(px, probe_expected)
+            {
+                shown = Some(t);
+            }
+        }
+        let Some(shown) = shown else {
+            missed += 1;
+            println!("run={run} overlay=timeout");
+            sys::press_key(0x1B);
+            continue;
+        };
+        let o = ctx.clock.ms(t0, shown);
+        std::thread::sleep(Duration::from_millis(150));
+        let points = line((p.left + 100, p.top + 100), (p.left + 499, p.top + 399));
+        sys::move_to(points[0].0, points[0].1);
+        std::thread::sleep(Duration::from_millis(20));
+        sys::left_button(true);
+        for &(x, y) in &points[1..] {
+            std::thread::sleep(Duration::from_millis(4));
+            sys::move_to(x, y);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let t1 = ctx.clock.now();
+        sys::left_button(false);
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut ready = None;
+        while Instant::now() < end {
+            if sys::clipboard_sequence() != seq0 && sys::clipboard_has_bitmap() {
+                ready = Some(ctx.clock.now());
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let c = ready.map(|t2| ctx.clock.ms(t1, t2));
+        println!(
+            "run={run} overlay_ms={o:.2} clipboard_ms={}",
+            c.map_or("timeout".to_owned(), |c| format!("{c:.2}"))
+        );
+        overlay_ms.push(o);
+        if let Some(c) = c {
+            clipboard_ms.push(c);
+        } else {
+            // No capture came (a tool not yet taking input on its first opening, say): its
+            // overlay is still up over the whole monitor. Esc closes it so the next run starts
+            // from the desktop, as every other run does.
+            sys::press_key(0x1B);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        clean_screenshots(&ctx.shots);
+    }
+
+    let mut lines = vec![
+        header,
+        format!(
+            "tool={tool} runs={} monitors={}",
+            args.runs,
+            ctx.layout.monitors().len()
+        ),
+    ];
+    let stat = |name: &str, v: &[f64]| match median_p95(v) {
+        Some((m, p95)) => format!("{name} median={m:.2} p95={p95:.2} n={}", v.len()),
+        None => format!("{name} no values"),
+    };
+    lines.push(format!(
+        "{} missed={missed}",
+        stat("key_to_overlay_ms", &overlay_ms)
+    ));
+    lines.push(stat("confirm_to_clipboard_ms", &clipboard_ms));
+
+    // The idle hour needs no pattern; a still picture that long would mark an OLED.
+    drop(pattern);
+    let target = match &snip {
+        Some(s) => Some(s.pid()),
+        None => sys::find_process("SnippingTool.exe"),
+    };
+    match target {
+        Some(pid) => lines.extend(idle(pid, args.idle_minutes)),
+        None => lines.push("idle: the tool's process is not running".to_owned()),
+    }
+
+    if let Some(s) = snip {
+        ctx.stop_snip(s);
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    Ok((text, missed == 0))
+}
+
+/// Private bytes and CPU time of `pid` once a minute for `minutes`.
+fn idle(pid: u32, minutes: u32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some((_, cpu_start)) = sys::process_figures(pid) else {
+        return vec!["idle: the process cannot be read".to_owned()];
+    };
+    let mut last_cpu = cpu_start;
+    let mut private = Vec::new();
+    for minute in 1..=minutes {
+        std::thread::sleep(Duration::from_secs(60));
+        let Some((bytes, cpu)) = sys::process_figures(pid) else {
+            lines.push(format!("idle minute={minute} the process is gone"));
+            break;
+        };
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        private.push(mb);
+        lines.push(format!(
+            "idle minute={minute} private_mb={mb:.1} cpu_ms={:.1}",
+            (cpu - last_cpu) as f64 / 10_000.0
+        ));
+        last_cpu = cpu;
+    }
+    if let (Some(first), Some(last)) = (private.first(), private.last()) {
+        lines.push(format!(
+            "idle_private_mb first={first:.1} last={last:.1} idle_cpu_ms_total={:.1} minutes={minutes}",
+            (last_cpu - cpu_start) as f64 / 10_000.0
+        ));
+    }
+    lines
+}
+
+fn list_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|d| d.filter_map(Result::ok).map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+/// Deletes the captures snip saved during a run (all of them are of the pattern).
+fn clean_screenshots(dir: &Path) {
+    for f in list_files(dir) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// Deletes the screenshot files that appeared in `folder` since `before`: Snipping Tool's
+/// saved captures of the pattern. Returns how many were deleted, and how many other new
+/// files were left alone.
+fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
+    let (mut deleted, mut left) = (0, 0);
+    for f in list_files(folder)
+        .into_iter()
+        .filter(|f| !before.contains(f))
+    {
+        let named = f
+            .file_name()
+            .is_some_and(|n| is_screenshot_name(&n.to_string_lossy(), "png"));
+        if named && std::fs::remove_file(&f).is_ok() {
+            deleted += 1;
+        } else {
+            left += 1;
+        }
+    }
+    (deleted, left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Core's bar has the Snip and Record switch, which moves More tools;
+    /// the harness's model lacked it and clicked beside it.
+    /// The kill case: after the helper was ended during a full-screen recording,
+    /// Win+Shift+S opened the overlay in Full screen mode with Quick markup off, which copies
+    /// at once and never logs a first frame; the check waited for that line in vain.
+    #[test]
+    fn the_overlay_after_a_crash_is_checked_in_a_mode_that_shows_it() {
+        let (mode, quick_markup) = record::after_crash_overlay();
+        assert!(
+            !opens_at_once(mode, quick_markup),
+            "checked with {mode}, quick markup {quick_markup}: it copies at once"
+        );
+        // What the kill case recorded with, and what made the check wait in vain.
+        assert!(opens_at_once(record::Zone::FullScreen.mode(), false));
+    }
+
+    #[test]
+    fn the_bar_model_has_core_s_snip_and_record_switch() {
+        let m = snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            },
+            scale_percent: 150,
+            hdr: false,
+        };
+        let bar = capture_bar_model(&m);
+        let has = |id| bar.controls.iter().any(|c| c.id == id);
+        assert!(
+            has(snip_render::ControlId::Photo) && has(snip_render::ControlId::Video),
+            "the harness's bar has no Snip and Record switch"
+        );
+    }
+}

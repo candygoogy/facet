@@ -1,0 +1,152 @@
+//! The colour picker on the overlay.
+
+use std::time::Instant;
+
+use snip_geometry::{Mode, Point, Selection, dip_to_px};
+use snip_render::color_picker_bar;
+
+use super::misclick::over_capture_bar;
+use super::{HANDLE_REACH_DIP, Mods, State, Tip, cursor_pos, release_looks};
+use crate::picker::{BarKey, Picker, bar_again, bar_key, copy_format};
+
+impl State {
+    /// Opens the colour picker: its bar replaces the capture bar (kept for Back),
+    /// the dim goes so the colours are true, the selection, its toolbar and the drawing
+    /// wait unseen, and the desktop's pixels are read back for the magnifier.
+    pub(super) fn open_picker(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(frozen) = s.frozen.as_ref() else {
+            return;
+        };
+        s.markup.close_flyout();
+        let mut capture_bar = s.bar.clone();
+        release_looks(&mut capture_bar);
+        capture_bar.hover(None);
+        let reach = dip_to_px(HANDLE_REACH_DIP, s.bar.scale_percent);
+        let blank = Selection::new(Mode::Rectangle, self.layout.clone(), Vec::new(), reach);
+        s.picker = Some(Picker::new(
+            frozen,
+            &self.layout,
+            capture_bar,
+            blank,
+            self.picker_format,
+        ));
+        s.focus = None;
+        s.tip = Tip::default();
+        self.arm_tip(None);
+        self.picker_bar();
+        // The pointer may rest where the menu item was: the magnifier shows at once.
+        if let Some(p) = (self.pointer_now)() {
+            self.picker_move(p);
+        }
+        self.redraw();
+    }
+
+    /// Back, or Esc: the capture bar returns as it was, with the selection, its toolbar
+    /// and the drawing.
+    pub(super) fn close_picker(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(picker) = s.picker.take() else {
+            return;
+        };
+        self.picker_format = picker.format;
+        s.bar = picker.capture_bar;
+        s.copied.clear();
+        s.focus = None;
+        s.tip = Tip::default();
+        self.arm_tip(None);
+        let pointer = (self.pointer_now)();
+        if let Some(s) = &mut self.session {
+            s.bar.hover(pointer);
+            s.markup.hover(pointer);
+        }
+        self.redraw();
+    }
+
+    /// Makes the picker's bar again for its colour and format, where the capture bar is,
+    /// keeping its buttons' looks.
+    pub(super) fn picker_bar(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(p) = &s.picker else { return };
+        let centre = Point {
+            x: (p.capture_bar.rect.left + p.capture_bar.rect.right) / 2,
+            y: (p.capture_bar.rect.top + p.capture_bar.rect.bottom) / 2,
+        };
+        let monitor = self.layout.nearest(centre).clone();
+        let on = self.picker_copy_on_click;
+        let fresh = color_picker_bar(&monitor, p.color, p.format, on);
+        s.bar = bar_again(&s.bar, fresh, p.color, p.format, on);
+    }
+
+    /// The pointer moved to `p` while the colour picker is open: the bar's hover and
+    /// tooltip follow it, and on the screen the magnifier. Repaints only when something
+    /// shows differently: a move on the screen repaints the magnifier where it was and
+    /// where it is, nothing else.
+    pub(super) fn picker_move(&mut self, p: Point) {
+        let Some(s) = &mut self.session else { return };
+        let mut changed = s.bar.hover(Some(p));
+        let pressed = s.press.is_some();
+        let on_bar = over_capture_bar(s, p);
+        changed |= match &mut s.picker {
+            Some(picker) => picker.follow((!on_bar).then_some(p), &self.layout),
+            None => return,
+        };
+        if !pressed {
+            changed |= self.track_tip(Some(p));
+        }
+        if changed {
+            self.redraw();
+        }
+    }
+
+    /// A click (or Enter) at `p` while the colour picker is open: the colour there is
+    /// fixed on the bar. With "Copy on click" it also goes to the clipboard at once
+    /// and the bar confirms it in place: the value's copy button shows the check for
+    /// 1.5 s ([`snip_render::CopiedCheck`]); the picker stays open. A new colour not copied
+    /// ends a check showing: the bar no longer shows what was copied.
+    pub(super) fn pick_at(&mut self, p: Point) {
+        let now = Instant::now();
+        let Some(s) = &mut self.session else { return };
+        let Some(picker) = &mut s.picker else { return };
+        let changed = picker.fix(p);
+        let colour = picker.color;
+        let value = picker.format.value_id();
+        let copy = (self.picker_copy_on_click && colour[3] > 0)
+            .then(|| copy_format(self.picker_copy_format, self.picker_last_copied).text(colour));
+        let copied = copy.is_some_and(|text| (self.copy_text)(&text));
+        if copied {
+            s.copied.copied(value, now);
+        } else if changed {
+            s.copied.clear();
+        }
+        if changed {
+            self.picker_bar();
+        }
+        if copied {
+            self.arm_extract_timer(now);
+        }
+        self.redraw();
+    }
+
+    /// A key while the colour picker is open, as its bar takes it in every window
+    /// ([`bar_key`]): Esc closes its menu, else goes Back; Enter picks the colour under the
+    /// pointer unless a button has the focus; the arrows move in the open menu; Tab moves
+    /// the focus. Other keys are not the picker's.
+    pub(super) fn picker_key(&mut self, vk: u16, mods: Mods) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        match bar_key(&mut s.bar, &mut s.focus, vk, mods.shift, mods.alt) {
+            BarKey::NotMine => return false,
+            BarKey::Used => self.redraw(),
+            BarKey::Activate(id) => self.activate(id),
+            BarKey::Back => self.close_picker(),
+            BarKey::Pick => {
+                if let Some(p) = (self.pointer_now)().or_else(cursor_pos) {
+                    self.pick_at(p);
+                }
+            }
+        }
+        true
+    }
+}

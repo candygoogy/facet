@@ -1,0 +1,201 @@
+# Facet
+
+A free, open-source replacement for Windows 11's Snipping Tool, written in Rust. It takes screenshots and screen recordings with the keys you already use, with quick markup and text recognition on the selection. It stays loaded in the background with its capture windows already made, so a key press only has to show them.
+
+<p align="center">
+  <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart with Quick markup, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
+</p>
+
+**Status:** version 0.1.0, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
+
+## Why Facet
+
+<!-- TODO(author): this paragraph speaks for you. Check that it is in your own words. -->
+What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool, with the same keys and the same quick editing, that doesn't make me wait. Where Snipping Tool falls short, I tried to do a little better.
+
+- Facet runs in the background with its renderer loaded and a hidden capture window for each monitor already made, so a key press only has to paint the frozen screen into them and show them. While you hold Win+Shift, it gets the screen copy ready for the S that usually follows.
+- On the PC below, Facet's capture screen is up 13.8 ms after Win+Shift+S, less than one frame at 60 Hz. Snipping Tool's takes 121 ms.
+- The screen is frozen at the key press, so open menus and tooltips stay in the shot, and you can select inside the Start menu, Search and the notification centre.
+- Facet never goes online. It has no update check, telemetry or account, and the code is here to read ([Privacy](#privacy)).
+- Every Windows setting Facet changes is recorded with its old value and put back when you switch the feature off or uninstall. Snipping Tool stays installed and untouched.
+
+| Win+Shift+S until the capture screen shows | Median | 95% of presses under |
+|---|---|---|
+| **Facet 0.1.0** | **13.8 ms** | 15.1 ms |
+| Snipping Tool 11.2610.22.0 | 121 ms | 140 ms |
+
+40 presses each, measured with `cargo xtask bench`: the key is pressed by `SendInput`, and the time runs until Desktop Duplication delivers the first frame that shows the tool's dimmed screen. AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300. Facet's run was made at normal priority on an idle PC. Snipping Tool's run had the measuring program at below-normal priority, but Snipping Tool itself ran at normal priority. After a selection, Facet's capture reaches the clipboard in 3.2 ms (median).
+
+Some things are left out on purpose, so look elsewhere if you need one of them: cloud upload and sharing, scrolling capture, pinning a capture to the screen, AI features, automatic updates, and languages other than English.
+
+## Install
+
+Facet needs Windows 11 22H2 or later on an x64 PC.
+
+1. Download `facet-setup-<version>.exe` from [Releases](https://github.com/candygoogy/facet/releases).
+2. Run it. It installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and asks for no administrator rights.
+3. The installer is not code-signed, so Windows SmartScreen shows "Windows protected your PC". Click **More info**, then **Run anyway**. To be sure the file is the one that was published, [verify your download](#verify-your-download) first.
+
+Facet starts when Setup finishes and shows a Welcome page, where you choose which keys it takes over and whether it starts at sign-in. Until you click Done there, it takes no key and changes no Windows setting. Later, open Facet from the Start menu for its Home window (start a capture, with a delay if you like) and its Settings.
+
+To remove it, use Windows' Installed apps. The uninstaller puts back every Windows setting Facet changed and asks whether to delete your Facet settings too.
+
+## Shortcuts
+
+| Key | What it does |
+|---|---|
+| Win+Shift+S | Opens the capture screen: the frozen screen with a bar at the top, where you choose what to capture |
+| PrtScn | The same. A setting makes it take the whole screen at once instead |
+| Win+Shift+R | Opens the capture screen ready to record. Pressed during a recording, it stops it |
+| Win+Shift+T | Text extractor: drag over some text and the text is on the clipboard |
+| Alt+PrtScn | Windows copies the active window, as it always did; Facet adds a short message to confirm it |
+
+On the capture screen, Enter or Ctrl+C copies the selection, Ctrl+S saves it under a name you choose, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
+
+Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" hands every key back to Windows until you resume.
+
+Keys pressed over a window that runs as administrator never reach Facet, which does not run as administrator itself. To have Win+Shift+S open Facet there too, switch on "Always use this tool for Win+Shift+S" on the same page and pick Facet in Windows' Default apps.
+
+Scripts and launchers can call `facet.exe` from its install folder. In PowerShell:
+
+```
+cd $env:LOCALAPPDATA\Programs\Facet
+.\facet capture window --delay 3
+.\facet record
+.\facet pause
+```
+
+`capture` takes `rectangle`, `window`, `full-screen` or `freeform`, and `record` the first three. `resume`, `quit`, `home` and `settings` exist too.
+
+## Features
+
+The animations were filmed by `cargo xtask demo` over a made-up desktop it draws itself. The two stills of the capture screen were drawn off-screen by the renderer's picture tests (`crates/snip-render/tests/pictures`), which is why they show test patterns.
+
+### Screenshots
+
+Capture a rectangle, a window, a whole screen or a freeform shape. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing. The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/selection-dark.png">
+    <img src="docs/images/selection-light.png" width="600" alt="A rectangle selected over a test pattern. A label gives its size, 301 x 201; it has handles on every corner and side; the capture bar sits above it and the copy, save and discard buttons below.">
+  </picture>
+</p>
+
+### Quick markup
+
+With Quick markup on, a toolbar appears on the selection, before anything is copied: pen, highlighter, eraser, shapes (rectangle, oval, line and arrow, which you can move, resize and rotate afterwards), and blur, pixelate or a black box to hide what should stay private. Undo and redo cover every step. With Quick markup off, the capture is taken when you release the mouse.
+
+Clicking the notification opens the capture in an editor window, which adds crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/markup-toolbar-dark.png">
+    <img src="docs/images/markup-toolbar-light.png" width="600" alt="The Quick markup toolbar: select, pen, highlighter, eraser, shapes, blur, text, undo, redo, copy, save and discard. A ring marks the highlighter, which has the keyboard focus.">
+  </picture>
+</p>
+
+<p align="center">
+  <img src="docs/images/editor.gif" width="720" alt="The editor window with a captured document: an arrow is chosen from the Shapes menu and drawn, a line of text is highlighted in yellow, then the picture is cropped.">
+</p>
+
+### Text
+
+Text recognition uses the recogniser built into Windows, in the languages installed there. On a capture you can select words and copy them, cover every email address or every phone number with a switch, and open or copy what a QR code holds. The Text extractor needs no capture: it puts the text of the rectangle you drag straight on the clipboard, with or without its line breaks.
+
+<p align="center">
+  <img src="docs/images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Windows reads it, and a 'Text copied' notice appears.">
+</p>
+
+### Screen recording
+
+Record a rectangle, a window or a whole screen as MP4 (H.264 video, AAC sound) at 60 or 30 frames per second, with system sound and, if you want it, the microphone. Both can be switched on or off while recording. A 3-2-1 countdown comes first unless you turn it off, and the record bar has pause, discard and stop. A window that moves during the recording is followed. Recordings are saved to your Screen Recordings folder; switch off "Automatically save screen recordings" and each one is only copied to the clipboard instead, from a temporary copy Facet deletes after a day.
+
+Encoding uses the graphics card's H.264 encoder, or Windows' software encoder when there is none. The file is written in fragments while recording, so a recording cut short by a crash still plays.
+
+<p align="center">
+  <img src="docs/images/record.gif" width="520" alt="Win+Shift+R: a rectangle is dragged over a picture and a chart, the bar below it shows the size, the sound and microphone switches and Start; after Start it turns into the record bar with the time and Stop, and after Stop the clip window opens.">
+</p>
+
+After Stop, the recording opens in a clip window. There you can play it, trim it to an exact frame (the trimmed clip is a new file beside the original), copy the file, save it elsewhere, open its folder, delete it (it goes to the Recycle Bin; when the Recycle Bin is off, Facet asks first), or make a GIF at 12 or 24 frames per second, 480, 640 or 800 pixels wide and up to 30 seconds long.
+
+<p align="center">
+  <img src="docs/images/clip.gif" width="520" alt="The clip window trimming a recording: the start and end handles are dragged along a strip of frames, with the exact time and frame number above each, and the length kept shown beside Cancel and Apply.">
+</p>
+
+### Windows integration
+
+Home, Settings and the editor use Windows 11's Mica backdrop. Everything follows dark and light mode and your accent colour as they change, and respects Windows' "Animation effects" setting. Captures are sharp on monitors with different scaling, and captures of HDR screens are converted to standard (SDR) colours. The capture screen's bars work from the keyboard and are announced by Narrator. A tray icon is available and off by default.
+
+<p align="center">
+  <img src="docs/images/settings.gif" width="720" alt="Facet's Home window with the capture modes and a delay menu; its More menu opens Settings, which slides in on the General page, and the back arrow returns to Home.">
+</p>
+
+## Privacy
+
+Facet's own code never opens a network connection. It does not check for updates, send telemetry or upload crash reports, and it uses no online service. A QR code's link opens in your browser only when you click it.
+
+The build shows the same. `facet.exe` and `facet-video.exe` contain no networking library. `facet-ui.exe` (Home and Settings) is built with [GPUI](https://www.gpui.rs), which brings an HTTP client interface with it; Facet leaves that on GPUI's default, which fails every request, and no HTTP or TLS implementation is compiled in. `cargo tree --target x86_64-pc-windows-msvc -e normal` lists everything that is.
+
+What Facet keeps on your PC:
+
+| Where | What |
+|---|---|
+| `%APPDATA%\Facet\settings.toml` | Your settings |
+| `%LOCALAPPDATA%\Facet\journal.toml` | The old value of each Windows setting Facet changed, so it can be put back |
+| `%LOCALAPPDATA%\Facet\logs` | Daily log files, seven kept, and a crash log. They can contain file paths. Window titles, recognised text and clipboard contents are not logged |
+| `%LOCALAPPDATA%\Facet\notifications` | The picture a Windows notification shows, deleted when Facet exits |
+| `%LOCALAPPDATA%\Facet\gif` | The last three GIFs you copied from a clip window, because the clipboard holds them as files |
+| Your Screenshots folder, and `Videos\Screen Recordings` | Screenshots (if auto-save is on) and recordings. Both folders can be changed in Settings |
+
+Facet keeps no history of your captures. The Windows settings it can change are all per-user: the switch that gives PrtScn to Snipping Tool, a start-up entry, the handler for its own notifications and, only if you ask for it, the handler for Windows' `ms-screenclip:` links (the "Always use this tool" switch above).
+
+## Verify your download
+
+Each release lists the SHA256 hash of its files in `SHA256SUMS.txt`, signed with [minisign](https://jedisct1.github.io/minisign/). Facet never goes online, so nothing checks this for you. To check it yourself, download `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig` from the release into the installer's folder, then in PowerShell:
+
+```
+Get-FileHash facet-setup-<version>.exe
+Get-Content SHA256SUMS.txt
+```
+
+The hash must equal the one on the installer's line in `SHA256SUMS.txt` (upper or lower case does not matter). Then check that `SHA256SUMS.txt` is the one the author signed, with minisign and the public key `packaging/keys/release.pub` from this repository:
+
+```
+minisign -Vm SHA256SUMS.txt -p release.pub
+```
+
+It prints `Signature and comment signature verified` and `Trusted comment: facet v<version>`, with the version you downloaded. If the release notes say a release was signed with the backup key, use `packaging/keys/release-backup.pub` instead.
+
+## Build from source
+
+You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools (Visual Studio Build Tools with the "Desktop development with C++" workload). `rust-toolchain.toml` pins Rust 1.100.0; rustup installs it on the first build.
+
+```
+git clone https://github.com/candygoogy/facet
+cd facet
+cargo build --release
+```
+
+The programs land in `target\release`: `facet.exe` (the part that always runs: keys, capture screen, editor), `facet-ui.exe` (Home and Settings) and `facet-video.exe` (recording and the clip window). Run `facet.exe` to start. In the code, crates and environment variables keep the working name, `snip-*` and `SNIP_*`.
+
+Before sending a change, run the formatter, lints, tests and licence check:
+
+```
+cargo xtask check
+```
+
+The installer is built with `installer\build.ps1` and [Inno Setup](https://jrsoftware.org/isinfo.php) 6. [CONTRIBUTING.md](CONTRIBUTING.md) has the code rules, a map of the crates, and the tests and benchmarks that take over the screen. Bug reports are welcome under [Issues](https://github.com/candygoogy/facet/issues).
+
+## Licence
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+Facet is not affiliated with Microsoft. Snipping Tool and Windows are trademarks of Microsoft Corporation.

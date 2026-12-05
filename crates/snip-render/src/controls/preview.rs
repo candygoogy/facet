@@ -1,0 +1,1932 @@
+//! The corner card shown after a capture: placement, picture, layout, hit
+//! testing and painting. Everything but [`paint_preview`] is pure.
+//!
+//! The look is a picture card:
+//! the capture on top, below it a status icon (built like a WinUI InfoBar's), two lines of
+//! text and a close button, then "Mark-up and share" (and "Save elsewhere" first when the
+//! save failed). Sizes are DIPs.
+//!
+//! A saved screen recording has the same card in a recording layout: its
+//! thumbnail, "Screen recording saved", and Open, Copy and "Open screen recordings folder".
+//! A recording that ended with a message shows only the status, its title and its line. Colours are WinUI 3 (Fluent)
+//! theme resources, named beside each, as `[b, g, r, a]` with straight alpha.
+//!
+//! The card's material is Windows' own (see [`Surface`]); the window code puts it behind.
+//!
+//! Its buttons blend into hover and press over 83 ms on decelerate, both ways
+//! ([`PreviewLooks`]); a newer card that takes its place cross-fades the content over the
+//! same 83 ms ([`paint_preview_replacing`]).
+
+use std::time::{Duration, Instant};
+
+use snip_geometry::{Bitmap, Point, Rect, RectF, Size, dip_to_px};
+
+use super::ControlState;
+use super::motion::Blend;
+use super::paint::acrylic_layers;
+use crate::easing::{decelerate, decelerate_inverse};
+use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
+use crate::renderer::{Image, Renderer};
+use snip_win::{SaveFailure, WinError};
+
+/// What the card tells besides showing the picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewNote {
+    /// All went well.
+    None,
+    /// The picture is not on the clipboard.
+    CopyFailed,
+    /// Auto-save failed; the card offers "Save elsewhere".
+    SaveFailed {
+        /// What went wrong, in words. Logged; the card says Snipping Tool's sentences for
+        /// `kind`.
+        reason: String,
+        /// Why, as the card tells it.
+        kind: SaveFailure,
+    },
+    /// The picture is all black: probably protected content.
+    MaybeProtected,
+    /// Another program's window over the captured area hides itself from captures (its
+    /// display affinity): the picture shows what is behind it, or black where it is.
+    /// Made by [`PreviewNote::hides_itself`].
+    HidesItself {
+        /// The card's first line, naming the window.
+        title: String,
+        /// It shows black (`WDA_MONITOR`) rather than what is behind it.
+        black: bool,
+    },
+    /// A screen recording was saved: the card shows its thumbnail and offers
+    /// Open, Copy and "Open screen recordings folder". With a warning (the recording
+    /// stopped early, or has no sound) the card says it, with the caution mark, instead of
+    /// "Screen recording saved"; the picture and the buttons stay, as the file exists.
+    ClipSaved {
+        /// What went wrong while it recorded, if anything.
+        warning: Option<ClipWarning>,
+    },
+    /// A recording ended with a message: its title and line, with no picture
+    /// and no button.
+    ClipMessage(ClipWarning),
+}
+
+impl PreviewNote {
+    /// The note for the window `name` that hides itself from captures, showing black
+    /// (`black`) or what is behind it.
+    pub fn hides_itself(name: &str, black: bool) -> PreviewNote {
+        PreviewNote::HidesItself {
+            title: format!("{name} hides itself from screenshots"),
+            black,
+        }
+    }
+}
+
+/// A recording's message, or what went wrong while a saved recording recorded: the card's
+/// two lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipWarning {
+    /// The first line.
+    pub title: &'static str,
+    /// The second, wrapped.
+    pub line: &'static str,
+    /// How many lines `line` takes on the card (1 to 4): [`message_lines`]'s estimate
+    /// until [`fit_clip_lines`] measures it at the card's scale.
+    pub lines: u8,
+}
+
+impl ClipWarning {
+    /// `title` and `line`, its lines estimated ([`message_lines`]).
+    pub fn new(title: &'static str, line: &'static str) -> ClipWarning {
+        ClipWarning {
+            title,
+            line,
+            lines: message_lines(line),
+        }
+    }
+}
+
+/// What became of a card. Each card ends with exactly one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewAction {
+    /// "Mark-up and share", or a click on the card outside its buttons (as Snipping
+    /// Tool's notification): open the picture in the editor.
+    Open,
+    /// The "Save elsewhere" button.
+    SaveElsewhere,
+    /// A recording's "Open screen recordings folder": the clip selected in Explorer.
+    Folder,
+    /// A recording's "Copy": the clip's file on the clipboard.
+    Copy,
+    /// Closed with its close button, or timed out.
+    Dismissed,
+}
+
+/// What the card's surface is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// Windows draws the material behind the window (DWM's transient-window backdrop,
+    /// Desktop Acrylic), with the rounded corners, border and shadow. The card paints the
+    /// capture bar's acrylic layers over it (luminosity and tint, Fluent's in-app acrylic),
+    /// so it is as opaque as the bar and the backdrop gives only its blur.
+    System,
+    /// The same window with "Transparency effects" off: Windows draws its own solid colour
+    /// instead of the material, and the card paints nothing under its content.
+    SystemFlat,
+    /// The card paints an opaque surface with rounded corners and a border itself, in
+    /// Fluent's fallback colours: for Windows without the system backdrop, and pictures.
+    Solid,
+}
+
+/// Card width, in DIPs.
+const CARD_WIDTH_DIP: f32 = 360.0;
+/// Distance from the right and bottom of the work area, in DIPs.
+const EDGE_DIP: f32 = 12.0;
+/// The picture: inset from the card's top, left and right edges, and height, in DIPs.
+const MEDIA_INSET_DIP: f32 = 8.0;
+const MEDIA_HEIGHT_DIP: f32 = 192.0;
+/// The text row: space above it, padding left and right, gap between its parts, in DIPs.
+const ROW_GAP_ABOVE_DIP: f32 = 12.0;
+const ROW_LEFT_DIP: f32 = 16.0;
+const ROW_RIGHT_DIP: f32 = 8.0;
+const ROW_GAP_DIP: f32 = 12.0;
+/// The status icon: size, and drop from the row's top, in DIPs.
+const ICON_DIP: f32 = 16.0;
+const ICON_DROP_DIP: f32 = 2.0;
+/// One line of text (Body: 14 px on 20 px lines), in DIPs.
+const LINE_DIP: f32 = 20.0;
+const TEXT_SIZE_DIP: f32 = 14.0;
+/// The close button: size, and how far it rises above the row's top, in DIPs.
+const CLOSE_DIP: f32 = 32.0;
+const CLOSE_RISE_DIP: f32 = 6.0;
+/// The buttons: padding around them, height, gap between two, in DIPs.
+const ACTIONS_PAD_DIP: f32 = 16.0;
+const BUTTON_HEIGHT_DIP: f32 = 32.0;
+const BUTTON_GAP_DIP: f32 = 8.0;
+/// Corner radii, in DIPs: the card (OverlayCornerRadius), controls and the picture
+/// (ControlCornerRadius).
+const CARD_RADIUS_DIP: f32 = 8.0;
+const CONTROL_RADIUS_DIP: f32 = 4.0;
+/// Glyph sizes in DIPs: status icon and button glyph, close glyph; the space after a
+/// button's glyph.
+const GLYPH_DIP: f32 = 16.0;
+const CLOSE_GLYPH_DIP: f32 = 12.0;
+const GLYPH_GAP_DIP: f32 = 8.0;
+
+/// Icon font glyphs: the InfoBar's filled circle and the marks drawn on it, Cancel, Edit.
+const STATUS_CIRCLE: &str = "\u{F136}";
+const STATUS_CHECK: &str = "\u{F13E}";
+const STATUS_EXCLAMATION: &str = "\u{F13C}";
+const CLOSE_GLYPH: &str = "\u{E711}";
+const PEN_GLYPH: &str = "\u{E70F}";
+
+/// Snipping Tool's `MarkupAndShareToast`.
+pub const MARKUP_AND_SHARE: &str = "Mark-up and share";
+/// Not in Snipping Tool.
+pub const SAVE_ELSEWHERE: &str = "Save elsewhere";
+/// A saved recording's title (Snipping Tool's `ScreenRecordingSaved`), on the card and in
+/// the Windows notification.
+pub const CLIP_SAVED_TITLE: &str = "Screen recording saved";
+/// Its line.
+pub const CLIP_SAVED_LINE: &str =
+    "Screen recordings are automatically saved to your Screen Recordings folder";
+/// A recording's title when auto-save is off and the clip was copied to the clipboard
+/// instead: Snipping Tool's screenshot wording (`ToastFirstLine`) for a recording.
+pub const CLIP_COPIED_TITLE: &str = "Screen recording copied to clipboard";
+/// Its line: Snipping Tool's `ToastSecondLine`, and when the temporary copy goes.
+pub const CLIP_COPIED_LINE: &str =
+    "Automatic save is turned off. This copy is deleted after a day.";
+
+/// A clip's title and line with no warning: saved (auto-save on), or copied.
+pub fn clip_saved_lines(auto_save: bool) -> (&'static str, &'static str) {
+    if auto_save {
+        (CLIP_SAVED_TITLE, CLIP_SAVED_LINE)
+    } else {
+        (CLIP_COPIED_TITLE, CLIP_COPIED_LINE)
+    }
+}
+
+/// A saved recording's buttons, on the card and in the Windows notification: Open...
+pub const CLIP_OPEN: &str = "Open";
+/// ...the folder with the clip selected...
+pub const CLIP_FOLDER: &str = "Open screen recordings folder";
+/// ...and the file on the clipboard.
+pub const CLIP_COPY: &str = "Copy";
+/// The most lines a recording's message takes.
+const MAX_MESSAGE_LINES: u8 = 4;
+/// Characters a line of the message holds at least (Segoe UI at 14 DIPs in the text's 264
+/// DIPs holds 40 to 42, as the pictures of all of Core's messages showed).
+const MESSAGE_LINE_CHARS: usize = 40;
+/// Snipping Tool's `ToastImageDescription`: what the notification's picture is.
+pub const PICTURE_DESCRIPTION: &str = "Snipped screen area";
+/// The close button's name for Narrator: Snipping Tool's close button
+/// (`CloseScreenshotOverlayToolbarAutomationName`).
+pub const CLOSE_NAME: &str = "Close";
+
+/// The status icon's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// A check on SystemFillColorSuccess.
+    Success,
+    /// An exclamation mark on SystemFillColorCaution.
+    Caution,
+}
+
+/// The card's words.
+struct Content<'a> {
+    status: Status,
+    title: &'a str,
+    message: &'a str,
+    /// How many lines the message takes (its room; longer text ends with "…").
+    message_lines: u8,
+}
+
+/// The second line after a capture that went well, by whether auto-save was on.
+fn saved_line(auto_save: bool) -> &'static str {
+    if auto_save {
+        // Snipping Tool's `AutoSaveToastSecondLine`.
+        "Automatically saved to screenshots folder."
+    } else {
+        // Snipping Tool's `ToastSecondLine`.
+        "Automatic save is turned off."
+    }
+}
+
+/// A failed auto-save's title, message and the message's lines, by why it failed:
+/// Snipping Tool's screenshot texts. Only the texts differ; the card is the same.
+fn save_failed_lines(kind: SaveFailure) -> (&'static str, &'static str, u8) {
+    match kind {
+        // `AutoSaveErrorPictureFolderNotFoundTitle`, `...Message`.
+        SaveFailure::FolderMissing => (
+            "Can\u{2019}t find your screenshots folder",
+            "Your screenshot wasn\u{2019}t saved, check your automatic save folder preferences in \
+             app settings.",
+            3,
+        ),
+        // `AutoSaveScreenShotErrorAccessDeniedTitle`, `AutoSaveErrorAccessDeniedMessage`.
+        SaveFailure::NoPermission => (
+            "Can\u{2019}t save to screenshots folder",
+            "You don\u{2019}t have permission to save to this folder. For help, contact your \
+             admin or support person.",
+            3,
+        ),
+        // `AutoSaveScreenshotErrorDiskSpaceTitle`, `AutoSaveErrorDiskSpaceMessage`.
+        SaveFailure::DiskFull => (
+            "Couldn\u{2019}t automatically save screenshot",
+            "Free up some disk space, then try again.",
+            1,
+        ),
+        // `AutoSaveScreenshotErrorGeneralTitle`, `AutoSaveErrorGeneralMessage`.
+        SaveFailure::Other => (
+            "Couldn\u{2019}t automatically save screenshot",
+            "Wait a bit, then try again.",
+            2,
+        ),
+    }
+}
+
+fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
+    match note {
+        // Snipping Tool's `ToastFirstLine`.
+        PreviewNote::None => Content {
+            status: Status::Success,
+            title: "Screenshot copied to clipboard",
+            message: saved_line(auto_save),
+            message_lines: 1,
+        },
+        // Snipping Tool's `ErrorCopyToClipboard`.
+        PreviewNote::CopyFailed => Content {
+            status: Status::Caution,
+            title: "Couldn\u{2019}t copy that image.",
+            message: saved_line(auto_save),
+            message_lines: 1,
+        },
+        PreviewNote::SaveFailed { kind, .. } => {
+            let (title, message, message_lines) = save_failed_lines(*kind);
+            Content {
+                status: Status::Caution,
+                title,
+                message,
+                message_lines,
+            }
+        }
+        // The sheet's `CaptureBlockedToast*` lines are for a capture Snipping Tool
+        // refuses; here the capture was made and came out black.
+        PreviewNote::MaybeProtected => Content {
+            status: Status::Caution,
+            title: "Screenshot copied to clipboard",
+            message: "This area may be protected and came out black.",
+            message_lines: 2,
+        },
+        PreviewNote::HidesItself { title, black } => Content {
+            status: Status::Caution,
+            title,
+            message: if *black {
+                "It shows black."
+            } else {
+                "What was behind it was captured instead."
+            },
+            message_lines: 2,
+        },
+        PreviewNote::ClipSaved { warning: None } => {
+            let (title, message) = clip_saved_lines(auto_save);
+            Content {
+                status: Status::Success,
+                title,
+                message,
+                message_lines: 2,
+            }
+        }
+        PreviewNote::ClipSaved { warning: Some(w) } | PreviewNote::ClipMessage(w) => Content {
+            status: Status::Caution,
+            title: w.title,
+            message: w.line,
+            message_lines: w.lines.clamp(1, MAX_MESSAGE_LINES),
+        },
+    }
+}
+
+/// An estimate of how many lines a recording's message `line` takes on the card, at most
+/// [`MAX_MESSAGE_LINES`] (longer text ends with "…"): what a card shows with when it cannot
+/// be measured ([`fit_clip_lines`]).
+pub fn message_lines(line: &str) -> u8 {
+    let lines = line.chars().count().div_ceil(MESSAGE_LINE_CHARS);
+    u8::try_from(lines.clamp(1, usize::from(MAX_MESSAGE_LINES))).unwrap_or(MAX_MESSAGE_LINES)
+}
+
+/// Whether the card for `note` has a picture.
+fn has_media(note: &PreviewNote) -> bool {
+    !matches!(note, PreviewNote::ClipMessage { .. })
+}
+
+/// How many rows of buttons the card for `note` has.
+fn button_rows(note: &PreviewNote) -> u8 {
+    match note {
+        PreviewNote::ClipMessage { .. } => 0,
+        // "Open screen recordings folder" does not fit a third of the card: it has its own row.
+        PreviewNote::ClipSaved { .. } => 2,
+        _ => 1,
+    }
+}
+
+/// The card's two lines for `note`, by whether auto-save was on: the Windows notification
+/// says the same.
+pub fn preview_lines(note: &PreviewNote, auto_save: bool) -> (&str, &str) {
+    let c = content(note, auto_save);
+    (c.title, c.message)
+}
+
+/// What Narrator says when the card for `note` appears, by whether auto-save was on: its
+/// two lines as one text, a full stop between them unless the first ends with one.
+pub fn preview_announcement(note: &PreviewNote, auto_save: bool) -> String {
+    let (title, message) = preview_lines(note, auto_save);
+    if title.ends_with(['.', '!', '?']) {
+        format!("{title} {message}")
+    } else {
+        format!("{title}. {message}")
+    }
+}
+
+/// The card's height in DIPs: picture, text row, buttons.
+fn card_height_dip(note: &PreviewNote) -> f32 {
+    height_dip(
+        has_media(note),
+        content(note, true).message_lines,
+        button_rows(note),
+    )
+}
+
+/// The height of a card with or without a picture, `lines` lines under its title and
+/// `rows` rows of buttons, in DIPs.
+fn height_dip(media: bool, lines: u8, rows: u8) -> f32 {
+    let (lines, rows) = (f32::from(lines), f32::from(rows));
+    let actions = if rows > 0.0 {
+        ACTIONS_PAD_DIP * 2.0 + BUTTON_HEIGHT_DIP * rows + BUTTON_GAP_DIP * (rows - 1.0)
+    } else {
+        ACTIONS_PAD_DIP
+    };
+    text_top_dip(media) + LINE_DIP * (1.0 + lines) + actions
+}
+
+/// Where the tallest card goes ([`preview_rect`] of a saved recording with a warning of
+/// [`MAX_MESSAGE_LINES`] lines), so a window made for it needs no larger buffers later.
+pub fn tallest_preview_rect(work_area: Rect, scale_percent: u32) -> Rect {
+    card_rect(
+        work_area,
+        scale_percent,
+        height_dip(true, MAX_MESSAGE_LINES, 2),
+    )
+}
+
+/// The top of the text row, from the card's top, in DIPs: under the picture, or at the
+/// buttons' padding from the top when there is none.
+fn text_top_dip(media: bool) -> f32 {
+    if media {
+        MEDIA_INSET_DIP + MEDIA_HEIGHT_DIP + ROW_GAP_ABOVE_DIP
+    } else {
+        ACTIONS_PAD_DIP
+    }
+}
+
+/// Where the card for `note` goes: 360 DIPs wide, 12 DIPs from the right and bottom of
+/// `work_area`, in physical pixels at `scale_percent`.
+pub fn preview_rect(work_area: Rect, scale_percent: u32, note: &PreviewNote) -> Rect {
+    card_rect(work_area, scale_percent, card_height_dip(note))
+}
+
+/// A card `height_dip` DIPs tall where [`preview_rect`] puts cards.
+fn card_rect(work_area: Rect, scale_percent: u32, height_dip: f32) -> Rect {
+    let px = |dip| dip_to_px(dip, scale_percent);
+    let right = work_area.right - px(EDGE_DIP);
+    let bottom = work_area.bottom - px(EDGE_DIP);
+    Rect {
+        left: right - px(CARD_WIDTH_DIP),
+        top: bottom - px(height_dip),
+        right,
+        bottom,
+    }
+}
+
+/// Gives a recording's message or warning in `note` the lines its line takes at
+/// `scale_percent` with `renderer`'s fonts (at most [`MAX_MESSAGE_LINES`]), before the card
+/// is placed: the font's size is rounded to whole pixels, so a line that fits two lines at
+/// one scale may need three at another. Other notes are left alone, with no work.
+pub fn fit_clip_lines(
+    renderer: &Renderer,
+    note: &mut PreviewNote,
+    scale_percent: u32,
+) -> Result<(), WinError> {
+    let (PreviewNote::ClipMessage(w) | PreviewNote::ClipSaved { warning: Some(w) }) = note else {
+        return Ok(());
+    };
+    // The room is the same with a picture and without.
+    let card = Rect {
+        left: 0,
+        top: 0,
+        right: dip_to_px(CARD_WIDTH_DIP, scale_percent),
+        bottom: 0,
+    };
+    let width = preview_layout(card, scale_percent, &PreviewNote::None)
+        .message
+        .width() as f32;
+    let mut target = renderer.offscreen(Size { w: 1, h: 1 })?;
+    let mut p = target.begin()?;
+    w.lines = p.wrapped_lines(
+        w.line,
+        &text_style(scale_percent, 400),
+        width,
+        MAX_MESSAGE_LINES,
+    );
+    p.finish()
+}
+
+/// The card's text at `scale_percent` in `weight`: Body, 14 DIPs.
+fn text_style(scale_percent: u32, weight: u16) -> TextStyle {
+    TextStyle {
+        family: UI_FONT,
+        size: dip_to_px(TEXT_SIZE_DIP, scale_percent) as f32,
+        weight,
+        align: TextAlign::Start,
+    }
+}
+
+/// Whether the card's text for `note` fits its room at `scale_percent`, as `p` measures
+/// it: the title on one line and the second line on the lines it has, so neither ends
+/// with "…".
+pub fn preview_text_fits(p: &mut Painter<'_>, note: &PreviewNote, scale_percent: u32) -> bool {
+    let px = |dip: f32| dip_to_px(dip, scale_percent);
+    let card = Rect {
+        left: 0,
+        top: 0,
+        right: px(CARD_WIDTH_DIP),
+        bottom: px(card_height_dip(note)),
+    };
+    let l = preview_layout(card, scale_percent, note);
+    let c = content(note, true);
+    let style = |weight: u16| text_style(scale_percent, weight);
+    // More lines than any card has: the count is the text's own.
+    const ANY: u8 = 8;
+    let title = p.wrapped_lines(c.title, &style(600), l.title.width() as f32, ANY);
+    let message = p.wrapped_lines(c.message, &style(400), l.message.width() as f32, ANY);
+    title <= 1 && message <= c.message_lines
+}
+
+/// `src` scaled down to fit in `max`, keeping its aspect ratio; never enlarged. Each new
+/// pixel is the average of the pixels it covers. An empty `src` or `max` gives an empty
+/// bitmap.
+pub fn thumbnail(src: &Bitmap, max: Size) -> Bitmap {
+    let all = Rect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(src.size.w).unwrap_or(0),
+        bottom: i32::try_from(src.size.h).unwrap_or(0),
+    };
+    thumbnail_of(src, all, max)
+}
+
+/// [`thumbnail`] of the part `part` of `src` (inside it), read in place: a 4K capture is
+/// not copied first.
+fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
+    let empty = || Bitmap::new(Size { w: 0, h: 0 });
+    let (Ok(px0), Ok(py0)) = (usize::try_from(part.left), usize::try_from(part.top)) else {
+        return empty();
+    };
+    let (sw, sh) = (u64::from(part.width()), u64::from(part.height()));
+    let (mw, mh) = (u64::from(max.w), u64::from(max.h));
+    let fits = px0 as u64 + sw <= u64::from(src.size.w) && py0 as u64 + sh <= u64::from(src.size.h);
+    if sw == 0 || sh == 0 || mw == 0 || mh == 0 || !fits {
+        return empty();
+    }
+    // The tighter of the two limits decides; the other side is rounded.
+    let (dw, dh) = if mw * sh <= mh * sw {
+        (mw, (sh * mw + sw / 2) / sw)
+    } else {
+        ((sw * mh + sh / 2) / sh, mh)
+    };
+    if dw >= sw || dh >= sh {
+        return src.crop(part).unwrap_or_else(empty);
+    }
+    let (dw, dh) = (dw.max(1), dh.max(1));
+    let size = Size {
+        w: u32::try_from(dw).unwrap_or(1),
+        h: u32::try_from(dh).unwrap_or(1),
+    };
+    let mut out = Bitmap::new(size);
+    let stride = src.size.w as usize * 4;
+    let row_len = sw as usize * 4;
+    // The source span `[a, b)` covered by destination index `i` of `n`, over `len` pixels.
+    let span = |i: u64, n: u64, len: u64| {
+        let a = i * len / n;
+        let b = ((i + 1) * len / n).max(a + 1);
+        (a as usize, b as usize)
+    };
+    // Per output row: the sums of each source column over the rows it covers, then of each
+    // output pixel's columns. Exact integer sums, so the result is the plain average.
+    let mut columns = vec![0u32; row_len];
+    for (y, out_row) in out.bgra.chunks_exact_mut(size.w as usize * 4).enumerate() {
+        let (y0, y1) = span(y as u64, dh, sh);
+        columns.fill(0);
+        for row in y0..y1 {
+            let start = (py0 + row) * stride + px0 * 4;
+            let Some(line) = src.bgra.get(start..start + row_len) else {
+                continue;
+            };
+            for (c, &v) in columns.iter_mut().zip(line) {
+                *c += u32::from(v);
+            }
+        }
+        for (x, dst) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x0, x1) = span(x as u64, dw, sw);
+            let mut sum = [0u64; 4];
+            for px in columns
+                .get(x0 * 4..x1 * 4)
+                .unwrap_or_default()
+                .as_chunks::<4>()
+                .0
+            {
+                for (s, &c) in sum.iter_mut().zip(px) {
+                    *s += u64::from(c);
+                }
+            }
+            let count = ((x1 - x0) * (y1 - y0)) as u64;
+            for (d, s) in dst.iter_mut().zip(sum) {
+                *d = u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
+            }
+        }
+    }
+    out
+}
+
+/// The picture for a room of `room`, as CSS's `object-fit: cover`: the largest centred
+/// part of `src` with the room's aspect ratio, scaled down to the room (never enlarged;
+/// [`paint_preview`] stretches a smaller one to fill). An empty `src` or `room` gives an
+/// empty bitmap. It reads every pixel of that part (a few milliseconds for a 4K capture):
+/// the card's window makes it on a worker thread.
+pub fn cover(src: &Bitmap, room: Size) -> Bitmap {
+    let (sw, sh) = (u64::from(src.size.w), u64::from(src.size.h));
+    let (rw, rh) = (u64::from(room.w), u64::from(room.h));
+    if sw == 0 || sh == 0 || rw == 0 || rh == 0 {
+        return Bitmap::new(Size { w: 0, h: 0 });
+    }
+    let (cw, ch) = if sw * rh > sh * rw {
+        // Wider than the room: the sides are cut.
+        (((sh * rw + rh / 2) / rh).clamp(1, sw), sh)
+    } else {
+        (sw, ((sw * rh + rw / 2) / rw).clamp(1, sh))
+    };
+    let (left, top) = ((sw - cw) / 2, (sh - ch) / 2);
+    let part = Rect {
+        left: i32::try_from(left).unwrap_or(0),
+        top: i32::try_from(top).unwrap_or(0),
+        right: i32::try_from(left + cw).unwrap_or(i32::MAX),
+        bottom: i32::try_from(top + ch).unwrap_or(i32::MAX),
+    };
+    thumbnail_of(src, part, room)
+}
+
+/// A button on the card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewButton {
+    /// What a click gives.
+    pub action: PreviewAction,
+    /// Where it is.
+    pub rect: Rect,
+    /// An accent button (AccentButtonStyle); otherwise a standard one.
+    pub accent: bool,
+    /// Its label.
+    pub label: &'static str,
+    /// The icon font glyph before the label, if any.
+    pub glyph: Option<&'static str>,
+}
+
+/// Where everything on the card is, in physical pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewLayout {
+    /// The card.
+    pub card: Rect,
+    /// The picture. [`cover`] the capture to its size. Empty on a card without one.
+    pub media: Rect,
+    /// The status icon.
+    pub icon: Rect,
+    /// The first line.
+    pub title: Rect,
+    /// The second line, one or two lines high.
+    pub message: Rect,
+    /// The close button.
+    pub close: Rect,
+    /// The buttons at the bottom, row by row, left to right.
+    pub buttons: Vec<PreviewButton>,
+    /// What a click on the rest of the card gives.
+    pub body: PreviewAction,
+    /// The scale, in percent (100 = 96 DPI).
+    pub scale_percent: u32,
+}
+
+impl PreviewLayout {
+    /// What a click at `p` does: the close button dismisses, each button gives its action,
+    /// the rest of the card gives [`PreviewLayout::body`]: it opens the editor or the clip
+    /// (as Snipping Tool's notification; with auto-save off, the default, there is no
+    /// file to show), or dismisses a message. `None` outside the card.
+    pub fn hit(&self, p: Point) -> Option<PreviewAction> {
+        if self.close.contains(p) {
+            return Some(PreviewAction::Dismissed);
+        }
+        if let Some(b) = self.buttons.iter().find(|b| b.rect.contains(p)) {
+            return Some(b.action);
+        }
+        self.card.contains(p).then_some(self.body)
+    }
+
+    /// The name Narrator gives what is at `p`: the close button ([`CLOSE_NAME`]) or a
+    /// button's label; `None` on the rest of the card (the card itself) or outside it.
+    pub fn name_at(&self, p: Point) -> Option<&'static str> {
+        if self.close.contains(p) {
+            return Some(CLOSE_NAME);
+        }
+        self.buttons
+            .iter()
+            .find(|b| b.rect.contains(p))
+            .map(|b| b.label)
+    }
+}
+
+/// Lays out the card `card` (from [`preview_rect`], or moved) for `note`.
+pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> PreviewLayout {
+    // Each edge is rounded from its distance to the card's corner, so nothing drifts.
+    let x = |dip: f32| card.left + dip_to_px(dip, scale_percent);
+    let y = |dip: f32| card.top + dip_to_px(dip, scale_percent);
+    let at = |left: f32, top: f32, right: f32, bottom: f32| Rect {
+        left: x(left),
+        top: y(top),
+        right: x(right),
+        bottom: y(bottom),
+    };
+    let width = CARD_WIDTH_DIP;
+    let text_top = text_top_dip(has_media(note));
+    let close_left = width - ROW_RIGHT_DIP - CLOSE_DIP;
+    let text_left = ROW_LEFT_DIP + ICON_DIP + ROW_GAP_DIP;
+    let text_right = close_left - ROW_GAP_DIP;
+    let lines = f32::from(content(note, true).message_lines);
+    let message_bottom = text_top + LINE_DIP * (1.0 + lines);
+    let actions_top = message_bottom + ACTIONS_PAD_DIP;
+    let (left, right) = (ACTIONS_PAD_DIP, width - ACTIONS_PAD_DIP);
+    let middle = (left + right) / 2.0;
+    let row_top = |row: f32| actions_top + (BUTTON_HEIGHT_DIP + BUTTON_GAP_DIP) * row;
+    let button_in = |row, action, left, right, accent, label, glyph| PreviewButton {
+        action,
+        rect: at(left, row_top(row), right, row_top(row) + BUTTON_HEIGHT_DIP),
+        accent,
+        label,
+        glyph,
+    };
+    let button = |action, left, right, accent, label, glyph| {
+        button_in(0.0, action, left, right, accent, label, glyph)
+    };
+    let buttons = if matches!(note, PreviewNote::ClipMessage { .. }) {
+        Vec::new()
+    } else if matches!(note, PreviewNote::ClipSaved { .. }) {
+        vec![
+            button(
+                PreviewAction::Open,
+                left,
+                middle - BUTTON_GAP_DIP / 2.0,
+                true,
+                CLIP_OPEN,
+                None,
+            ),
+            button(
+                PreviewAction::Copy,
+                middle + BUTTON_GAP_DIP / 2.0,
+                right,
+                false,
+                CLIP_COPY,
+                None,
+            ),
+            button_in(
+                1.0,
+                PreviewAction::Folder,
+                left,
+                right,
+                false,
+                CLIP_FOLDER,
+                None,
+            ),
+        ]
+    } else if matches!(note, PreviewNote::SaveFailed { .. }) {
+        vec![
+            button(
+                PreviewAction::SaveElsewhere,
+                left,
+                middle - BUTTON_GAP_DIP / 2.0,
+                true,
+                SAVE_ELSEWHERE,
+                None,
+            ),
+            button(
+                PreviewAction::Open,
+                middle + BUTTON_GAP_DIP / 2.0,
+                right,
+                false,
+                MARKUP_AND_SHARE,
+                None,
+            ),
+        ]
+    } else {
+        vec![button(
+            PreviewAction::Open,
+            left,
+            right,
+            true,
+            MARKUP_AND_SHARE,
+            Some(PEN_GLYPH),
+        )]
+    };
+    let media = if has_media(note) {
+        at(
+            MEDIA_INSET_DIP,
+            MEDIA_INSET_DIP,
+            width - MEDIA_INSET_DIP,
+            MEDIA_INSET_DIP + MEDIA_HEIGHT_DIP,
+        )
+    } else {
+        at(0.0, 0.0, 0.0, 0.0)
+    };
+    let body = if matches!(note, PreviewNote::ClipMessage { .. }) {
+        PreviewAction::Dismissed
+    } else {
+        PreviewAction::Open
+    };
+    PreviewLayout {
+        card,
+        media,
+        icon: at(
+            ROW_LEFT_DIP,
+            text_top + ICON_DROP_DIP,
+            ROW_LEFT_DIP + ICON_DIP,
+            text_top + ICON_DROP_DIP + ICON_DIP,
+        ),
+        title: at(text_left, text_top, text_right, text_top + LINE_DIP),
+        message: at(text_left, text_top + LINE_DIP, text_right, message_bottom),
+        close: at(
+            close_left,
+            text_top - CLOSE_RISE_DIP,
+            close_left + CLOSE_DIP,
+            text_top - CLOSE_RISE_DIP + CLOSE_DIP,
+        ),
+        buttons,
+        body,
+        scale_percent,
+    }
+}
+
+/// What [`paint_preview`] paints.
+pub struct PreviewView<'a> {
+    /// Where things are.
+    pub layout: &'a PreviewLayout,
+    /// What the card says.
+    pub note: &'a PreviewNote,
+    /// Auto-save was on for this capture: it decides the second line of a good capture.
+    pub auto_save: bool,
+    /// The picture, from [`cover`]. `None` leaves its room empty.
+    pub thumb: Option<&'a Image>,
+    /// Windows' dark mode.
+    pub dark: bool,
+    /// AccentFillColorDefault for the theme, `[b, g, r, a]`
+    /// ([`snip_win::accent_color_for_theme`]).
+    pub accent: [u8; 4],
+    /// What is under the content.
+    pub surface: Surface,
+    /// What the pointer is over, as the action a click there would give.
+    pub hover: Option<PreviewAction>,
+    /// What the left button went down on and is still held over.
+    pub pressed: Option<PreviewAction>,
+    /// The controls still blending into their current look ([`PreviewLooks::blends_at`]);
+    /// empty: each shows its current look.
+    pub blends: &'a [PreviewBlend],
+}
+
+/// How long the card's buttons take to blend into hover or press, and back, and a newer
+/// card's content to cross-fade over the old one's: the table's 83 ms, on decelerate.
+pub const PREVIEW_BLEND: Duration = Duration::from_millis(snip_geometry::design::motion::FASTER_MS);
+
+/// One of the card's controls blending from an old look into its current one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewBlend {
+    /// The control, by the action a click on it gives.
+    pub action: PreviewAction,
+    /// The look it blends from.
+    pub from: ControlState,
+    /// How far the blend is, 0.0 to 1.0 (eased).
+    pub t: f32,
+}
+
+/// One control's look and the blend into it.
+#[derive(Debug, Clone, Copy)]
+struct Track {
+    action: PreviewAction,
+    from: ControlState,
+    to: ControlState,
+    since: Instant,
+}
+
+/// The looks of the card's controls over time: each blends into hover or press, and back,
+/// over [`PREVIEW_BLEND`] on decelerate; one turned back halfway goes back from where it
+/// got to. A small tracker of the card's own, kept easy to swap for the shared look-tracker
+/// (`controls::looks`) once that exists.
+#[derive(Debug, Clone, Default)]
+pub struct PreviewLooks {
+    tracks: Vec<Track>,
+}
+
+impl PreviewLooks {
+    /// Sets each control of `layout` to its look for `hover` and `pressed` at `now`; a
+    /// change starts a blend (none with `animate` false). True if any look changed.
+    pub fn set(
+        &mut self,
+        layout: &PreviewLayout,
+        hover: Option<PreviewAction>,
+        pressed: Option<PreviewAction>,
+        now: Instant,
+        animate: bool,
+    ) -> bool {
+        let actions = std::iter::once(PreviewAction::Dismissed)
+            .chain(layout.buttons.iter().map(|b| b.action))
+            .collect::<Vec<_>>();
+        // Controls that are no longer on the card.
+        self.tracks.retain(|t| actions.contains(&t.action));
+        let mut changed = false;
+        for action in actions {
+            let to = state_of(look_of(hover, pressed, action));
+            let i = match self.tracks.iter().position(|t| t.action == action) {
+                Some(i) => i,
+                None if to == ControlState::Normal => continue,
+                None => {
+                    self.tracks.push(Track {
+                        action,
+                        from: ControlState::Normal,
+                        to: ControlState::Normal,
+                        since: now,
+                    });
+                    self.tracks.len() - 1
+                }
+            };
+            let t = &mut self.tracks[i];
+            if t.to == to {
+                continue;
+            }
+            changed = true;
+            // Turned back before the blend ended: from where it got to.
+            let elapsed = now.saturating_duration_since(t.since);
+            let since = if animate && to == t.from && elapsed < PREVIEW_BLEND {
+                let reached = decelerate(elapsed.as_secs_f32() / PREVIEW_BLEND.as_secs_f32());
+                let back = PREVIEW_BLEND.mul_f32(decelerate_inverse(1.0 - reached));
+                now.checked_sub(back).unwrap_or(now)
+            } else if animate {
+                now
+            } else {
+                now.checked_sub(PREVIEW_BLEND).unwrap_or(now)
+            };
+            t.from = t.to;
+            t.to = to;
+            t.since = since;
+        }
+        changed
+    }
+
+    /// The blends still running at `now`; none with `animate` false.
+    pub fn blends_at(&self, now: Instant, animate: bool) -> Vec<PreviewBlend> {
+        if !animate {
+            return Vec::new();
+        }
+        self.tracks
+            .iter()
+            .filter(|t| t.from != t.to)
+            .filter_map(|t| {
+                let elapsed = now.saturating_duration_since(t.since);
+                (elapsed < PREVIEW_BLEND).then(|| PreviewBlend {
+                    action: t.action,
+                    from: t.from,
+                    t: decelerate(elapsed.as_secs_f32() / PREVIEW_BLEND.as_secs_f32()),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a blend still runs at `now`.
+    pub fn running(&self, now: Instant, animate: bool) -> bool {
+        !self.blends_at(now, animate).is_empty()
+    }
+}
+
+/// How far a newer card's content has cross-faded over the old one's, `since` it began,
+/// at `now`: 0.0 to 1.0, on decelerate over [`PREVIEW_BLEND`].
+pub fn replace_progress(since: Instant, now: Instant) -> f32 {
+    let elapsed = now.saturating_duration_since(since);
+    decelerate(elapsed.as_secs_f32() / PREVIEW_BLEND.as_secs_f32())
+}
+
+/// The colours of one theme.
+struct Theme {
+    /// AcrylicBackgroundFillColorDefault's tint, as the opaque fallback.
+    solid: [u8; 4],
+    /// SurfaceStrokeColorFlyout.
+    surface_stroke: [u8; 4],
+    /// TextFillColorPrimary.
+    text: [u8; 4],
+    /// TextFillColorSecondary.
+    text_secondary: [u8; 4],
+    /// SystemFillColorSuccess.
+    success: [u8; 4],
+    /// SystemFillColorCaution.
+    caution: [u8; 4],
+    /// The mark on a status circle (TextFillColorInverse).
+    on_status: [u8; 4],
+    /// TextOnAccentFillColorPrimary.
+    on_accent: [u8; 4],
+    /// SubtleFillColorSecondary and SubtleFillColorTertiary: the close button hovered and
+    /// pressed.
+    subtle_hover: [u8; 4],
+    subtle_pressed: [u8; 4],
+    /// ControlFillColorDefault, Secondary and Tertiary: a standard button at rest,
+    /// hovered and pressed.
+    control: [u8; 4],
+    control_hover: [u8; 4],
+    control_pressed: [u8; 4],
+    /// ControlElevationBorder: the ring and the stronger bottom edge of a standard button.
+    control_stroke: [u8; 4],
+    control_stroke_bottom: [u8; 4],
+    /// AccentControlElevationBorder: the same for an accent button.
+    accent_stroke: [u8; 4],
+    accent_stroke_bottom: [u8; 4],
+    /// The hairline around the picture.
+    media_stroke: [u8; 4],
+    /// ControlFillColorDisabled, AccentFillColorDisabled, TextFillColorDisabled and
+    /// TextOnAccentFillColorDisabled: a disabled standard or accent button.
+    control_disabled: [u8; 4],
+    accent_disabled: [u8; 4],
+    text_disabled: [u8; 4],
+    on_accent_disabled: [u8; 4],
+}
+
+const DARK: Theme = Theme {
+    solid: [0x2c, 0x2c, 0x2c, 0xff],
+    surface_stroke: [0x75, 0x75, 0x75, 0x66],
+    text: [0xff, 0xff, 0xff, 0xff],
+    text_secondary: [0xff, 0xff, 0xff, 0xc8],
+    success: [0x5f, 0xcb, 0x6c, 0xff],
+    caution: [0x00, 0xe1, 0xfc, 0xff],
+    on_status: [0x00, 0x00, 0x00, 0xff],
+    on_accent: [0x00, 0x00, 0x00, 0xff],
+    subtle_hover: [0xff, 0xff, 0xff, 0x0f],
+    subtle_pressed: [0xff, 0xff, 0xff, 0x0b],
+    control: [0xff, 0xff, 0xff, 0x0f],
+    control_hover: [0xff, 0xff, 0xff, 0x15],
+    control_pressed: [0xff, 0xff, 0xff, 0x08],
+    control_stroke: [0xff, 0xff, 0xff, 0x18],
+    control_stroke_bottom: [0xff, 0xff, 0xff, 0x18],
+    accent_stroke: [0xff, 0xff, 0xff, 0x14],
+    accent_stroke_bottom: [0x00, 0x00, 0x00, 0x24],
+    media_stroke: [0xff, 0xff, 0xff, 0x1a],
+    control_disabled: [0xff, 0xff, 0xff, 0x0b],
+    accent_disabled: [0xff, 0xff, 0xff, 0x28],
+    text_disabled: [0xff, 0xff, 0xff, 0x5d],
+    on_accent_disabled: [0xff, 0xff, 0xff, 0x87],
+};
+
+const LIGHT: Theme = Theme {
+    solid: [0xfc, 0xfc, 0xfc, 0xff],
+    surface_stroke: [0x00, 0x00, 0x00, 0x1a],
+    text: [0x00, 0x00, 0x00, 0xe4],
+    text_secondary: [0x00, 0x00, 0x00, 0x9b],
+    success: [0x0f, 0x7b, 0x0f, 0xff],
+    caution: [0x00, 0x5d, 0x9d, 0xff],
+    on_status: [0xff, 0xff, 0xff, 0xff],
+    on_accent: [0xff, 0xff, 0xff, 0xff],
+    subtle_hover: [0x00, 0x00, 0x00, 0x0a],
+    subtle_pressed: [0x00, 0x00, 0x00, 0x06],
+    control: [0xff, 0xff, 0xff, 0xb3],
+    control_hover: [0xf9, 0xf9, 0xf9, 0x80],
+    control_pressed: [0xf9, 0xf9, 0xf9, 0x4d],
+    control_stroke: [0x00, 0x00, 0x00, 0x0f],
+    control_stroke_bottom: [0x00, 0x00, 0x00, 0x29],
+    accent_stroke: [0xff, 0xff, 0xff, 0x14],
+    accent_stroke_bottom: [0x00, 0x00, 0x00, 0x66],
+    media_stroke: [0x00, 0x00, 0x00, 0x1a],
+    control_disabled: [0xf9, 0xf9, 0xf9, 0x4d],
+    accent_disabled: [0x00, 0x00, 0x00, 0x37],
+    text_disabled: [0x00, 0x00, 0x00, 0x5c],
+    on_accent_disabled: [0xff, 0xff, 0xff, 0xff],
+};
+
+/// `bgra` with its alpha scaled by `factor` (0 to 255).
+fn fade(bgra: [u8; 4], factor: u8) -> [u8; 4] {
+    let [b, g, r, a] = bgra;
+    let a = (u16::from(a) * u16::from(factor) + 127) / 255;
+    [b, g, r, u8::try_from(a).unwrap_or(u8::MAX)]
+}
+
+/// A control's look: at rest, under the pointer, or held down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Rest,
+    Hover,
+    Pressed,
+}
+
+fn look(view: &PreviewView<'_>, action: PreviewAction) -> Look {
+    look_of(view.hover, view.pressed, action)
+}
+
+fn look_of(
+    hover: Option<PreviewAction>,
+    pressed: Option<PreviewAction>,
+    action: PreviewAction,
+) -> Look {
+    match (hover == Some(action), pressed == Some(action)) {
+        (true, true) => Look::Pressed,
+        (true, false) => Look::Hover,
+        _ => Look::Rest,
+    }
+}
+
+fn state_of(look: Look) -> ControlState {
+    match look {
+        Look::Rest => ControlState::Normal,
+        Look::Hover => ControlState::Hovered,
+        Look::Pressed => ControlState::Pressed,
+    }
+}
+
+/// The blend of `action`'s control in `view`, if one runs: the look it comes from and how
+/// far it is.
+fn blend_of(view: &PreviewView<'_>, action: PreviewAction) -> Option<(ControlState, f32)> {
+    view.blends
+        .iter()
+        .find(|b| b.action == action)
+        .map(|b| (b.from, b.t))
+}
+
+/// The close button's fill and glyph colour in `state` (a subtle button).
+fn close_colors(t: &Theme, state: ControlState) -> ([u8; 4], [u8; 4]) {
+    match state {
+        ControlState::Hovered => (t.subtle_hover, t.text),
+        ControlState::Pressed => (t.subtle_pressed, t.text_secondary),
+        _ => ([0, 0, 0, 0], t.text_secondary),
+    }
+}
+
+/// A Fluent control's elevation border: a 1-pixel ring, over a 1-pixel bottom edge.
+fn elevation_border(p: &mut Painter<'_>, r: RectF, radius: f32, ring: [u8; 4], bottom: [u8; 4]) {
+    p.clip_round_rect(r, radius, |p| {
+        p.fill_rect(
+            RectF {
+                top: r.bottom - 1.0,
+                ..r
+            },
+            bottom,
+        );
+    });
+    p.stroke_round_rect(r.grow(-0.5), radius - 0.5, 1.0, ring);
+}
+
+/// Paints the card of `view`: surface (acrylic layers for [`Surface::System`], all of it
+/// for [`Surface::Solid`]), picture, status, texts, close button and buttons. The window
+/// fades it as a whole.
+pub fn paint_preview(p: &mut Painter<'_>, view: &PreviewView<'_>) {
+    paint_surface(p, view);
+    paint_content(p, view);
+}
+
+/// Paints the card of `to` taking the place of the card of `from` in the same window, `t`
+/// of the way (0.0 to 1.0, from [`replace_progress`]): `to`'s surface once, `from`'s
+/// content fading out, moved down by `from_dy` pixels (where it was before the window took
+/// `to`'s height), and `to`'s fading in.
+pub fn paint_preview_replacing(
+    p: &mut Painter<'_>,
+    from: &PreviewView<'_>,
+    from_dy: f32,
+    to: &PreviewView<'_>,
+    t: f32,
+) {
+    paint_surface(p, to);
+    if t < 1.0 {
+        p.opacity(1.0 - t, |p| {
+            p.translate(0.0, from_dy, |p| paint_content(p, from));
+        });
+    }
+    if t > 0.0 {
+        p.opacity(t, |p| paint_content(p, to));
+    }
+}
+
+/// The card's surface under its content.
+fn paint_surface(p: &mut Painter<'_>, view: &PreviewView<'_>) {
+    let t = if view.dark { &DARK } else { &LIGHT };
+    let l = view.layout;
+    let card = RectF::from(l.card);
+    let radius = dip_to_px(CARD_RADIUS_DIP, l.scale_percent) as f32;
+    match view.surface {
+        Surface::System => acrylic_layers(p, card, radius, view.dark),
+        Surface::SystemFlat => {}
+        Surface::Solid => {
+            p.fill_round_rect(card, radius, t.solid);
+            p.stroke_round_rect(card.grow(-0.5), radius - 0.5, 1.0, t.surface_stroke);
+        }
+    }
+}
+
+/// The card's content: picture, status, texts, close button and buttons.
+fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
+    let t = if view.dark { &DARK } else { &LIGHT };
+    let l = view.layout;
+    let px = |dip: f32| dip_to_px(dip, l.scale_percent) as f32;
+    let control_radius = px(CONTROL_RADIUS_DIP);
+
+    // The picture fills its room, with rounded corners and a hairline over its edge.
+    let media = RectF::from(l.media);
+    if let Some(image) = view.thumb {
+        let size = image.size();
+        let src = Rect {
+            left: 0,
+            top: 0,
+            right: i32::try_from(size.w).unwrap_or(0),
+            bottom: i32::try_from(size.h).unwrap_or(0),
+        };
+        p.clip_round_rect(media, control_radius, |p| p.bitmap(image, src, media));
+    }
+    if l.media.width() > 0 {
+        p.stroke_round_rect(media.grow(-0.5), control_radius - 0.5, 1.0, t.media_stroke);
+    }
+
+    let c = content(view.note, view.auto_save);
+    let glyph = |size: f32| TextStyle {
+        family: ICON_FONT,
+        size: px(size),
+        weight: 400,
+        align: TextAlign::Center,
+    };
+    let text = |weight: u16| TextStyle {
+        family: UI_FONT,
+        size: px(TEXT_SIZE_DIP),
+        weight,
+        align: TextAlign::Start,
+    };
+
+    // The status icon: a coloured circle with a mark on it.
+    let icon = RectF::from(l.icon);
+    let (circle, mark) = match c.status {
+        Status::Success => (t.success, STATUS_CHECK),
+        Status::Caution => (t.caution, STATUS_EXCLAMATION),
+    };
+    p.text(STATUS_CIRCLE, icon, &glyph(GLYPH_DIP), circle);
+    p.text(mark, icon, &glyph(GLYPH_DIP), t.on_status);
+
+    // Text that does not fit ends with "…".
+    p.text_lines(c.title, RectF::from(l.title), &text(600), t.text, 1);
+    p.text_lines(
+        c.message,
+        RectF::from(l.message),
+        &text(400),
+        t.text_secondary,
+        c.message_lines,
+    );
+
+    // The close button (a subtle button).
+    let close = RectF::from(l.close);
+    let (mut fill, mut close_color) =
+        close_colors(t, state_of(look(view, PreviewAction::Dismissed)));
+    if let Some((from, k)) = blend_of(view, PreviewAction::Dismissed) {
+        let (from_fill, from_color) = close_colors(t, from);
+        fill = mix_color(from_fill, fill, k);
+        close_color = mix_color(from_color, close_color, k);
+    }
+    if fill[3] > 0 {
+        p.fill_round_rect(close, control_radius, fill);
+    }
+    p.text(CLOSE_GLYPH, close, &glyph(CLOSE_GLYPH_DIP), close_color);
+
+    for b in &l.buttons {
+        let state = state_of(look(view, b.action));
+        let accent = b.accent.then_some(view.accent);
+        paint_push_button_mixed(
+            p,
+            RectF::from(b.rect),
+            b.label,
+            b.glyph,
+            accent,
+            state,
+            blend_of(view, b.action),
+            view.dark,
+            l.scale_percent,
+        );
+    }
+}
+
+/// AccentFillColorDisabled and TextOnAccentFillColorDisabled in theme `dark`: a
+/// disabled accent control and what is on it.
+pub(crate) fn accent_disabled(dark: bool) -> ([u8; 4], [u8; 4]) {
+    let t = if dark { &DARK } else { &LIGHT };
+    (t.accent_disabled, t.on_accent_disabled)
+}
+
+/// `a` turning into `b` at `t` (0.0 to 1.0), mixed with premultiplied alpha so a colour
+/// fades in from transparent without a tint. Exactly `b` from 1.0.
+pub(crate) fn mix_color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    if t >= 1.0 {
+        return b;
+    }
+    if t <= 0.0 {
+        return a;
+    }
+    let (fa, fb) = (a.map(f32::from), b.map(f32::from));
+    let alpha = fa[3] + (fb[3] - fa[3]) * t;
+    if alpha <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let channel = |i: usize| {
+        let c = (fa[i] * fa[3] + (fb[i] * fb[3] - fa[i] * fa[3]) * t) / alpha;
+        c.round().clamp(0.0, 255.0) as u8
+    };
+    [
+        channel(0),
+        channel(1),
+        channel(2),
+        alpha.round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// The colours of a WinUI push button in one state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PushButtonColors {
+    fill: [u8; 4],
+    ring: [u8; 4],
+    bottom: [u8; 4],
+    fg: [u8; 4],
+}
+
+impl PushButtonColors {
+    fn mix(self, to: PushButtonColors, t: f32) -> PushButtonColors {
+        PushButtonColors {
+            fill: mix_color(self.fill, to.fill, t),
+            ring: mix_color(self.ring, to.ring, t),
+            bottom: mix_color(self.bottom, to.bottom, t),
+            fg: mix_color(self.fg, to.fg, t),
+        }
+    }
+}
+
+fn push_button_colors(
+    state: ControlState,
+    accent: Option<[u8; 4]>,
+    dark: bool,
+) -> PushButtonColors {
+    let t = if dark { &DARK } else { &LIGHT };
+    if let Some(accent) = accent {
+        // AccentFillColorDefault, Secondary (90 %) and Tertiary (80 %).
+        let fill = match state {
+            ControlState::Hovered => fade(accent, 0xe6),
+            ControlState::Pressed => fade(accent, 0xcc),
+            ControlState::Disabled => t.accent_disabled,
+            ControlState::Normal | ControlState::Checked => accent,
+        };
+        if state == ControlState::Disabled {
+            PushButtonColors {
+                fill,
+                ring: [0, 0, 0, 0],
+                bottom: [0, 0, 0, 0],
+                fg: t.on_accent_disabled,
+            }
+        } else {
+            PushButtonColors {
+                fill,
+                ring: t.accent_stroke,
+                bottom: t.accent_stroke_bottom,
+                fg: t.on_accent,
+            }
+        }
+    } else {
+        let fill = match state {
+            ControlState::Hovered => t.control_hover,
+            ControlState::Pressed => t.control_pressed,
+            ControlState::Disabled => t.control_disabled,
+            ControlState::Normal | ControlState::Checked => t.control,
+        };
+        let fg = match state {
+            ControlState::Pressed => t.text_secondary,
+            ControlState::Disabled => t.text_disabled,
+            _ => t.text,
+        };
+        PushButtonColors {
+            fill,
+            ring: t.control_stroke,
+            bottom: t.control_stroke_bottom,
+            fg,
+        }
+    }
+}
+
+/// A WinUI button (standard, or accent with `accent`'s colour) in `r` in `state`: its fill
+/// and elevation border, and `glyph` (if any) and `label` centred together; the corner
+/// card's buttons, and the clip window's text buttons.
+/// Fill, border and label blend from `blend` into `state`.
+#[allow(clippy::too_many_arguments, reason = "one button's full description")]
+pub(crate) fn paint_push_button_blended(
+    p: &mut Painter<'_>,
+    r: RectF,
+    label: &str,
+    glyph: Option<&str>,
+    accent: Option<[u8; 4]>,
+    state: ControlState,
+    blend: Option<&Blend>,
+    dark: bool,
+    scale: u32,
+) {
+    let blend = blend.map(|b| (b.from, b.t));
+    paint_push_button_mixed(p, r, label, glyph, accent, state, blend, dark, scale);
+}
+
+/// [`paint_push_button_blended`], blending fill, border and label from the look `blend` gives
+/// into `state`, `blend`'s share of the way.
+#[allow(clippy::too_many_arguments, reason = "one button's full description")]
+fn paint_push_button_mixed(
+    p: &mut Painter<'_>,
+    r: RectF,
+    label: &str,
+    glyph: Option<&str>,
+    accent: Option<[u8; 4]>,
+    state: ControlState,
+    blend: Option<(ControlState, f32)>,
+    dark: bool,
+    scale: u32,
+) {
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let control_radius = px(CONTROL_RADIUS_DIP);
+    let mut colors = push_button_colors(state, accent, dark);
+    if let Some((from, k)) = blend {
+        colors = push_button_colors(from, accent, dark).mix(colors, k);
+    }
+    p.fill_round_rect(r, control_radius, colors.fill);
+    if colors.ring[3] > 0 || colors.bottom[3] > 0 {
+        elevation_border(p, r, control_radius, colors.ring, colors.bottom);
+    }
+    let fg = colors.fg;
+    let glyph_style = TextStyle {
+        family: ICON_FONT,
+        size: px(GLYPH_DIP),
+        weight: 400,
+        align: TextAlign::Center,
+    };
+    let label_style = TextStyle {
+        family: UI_FONT,
+        size: px(TEXT_SIZE_DIP),
+        weight: 400,
+        align: TextAlign::Start,
+    };
+    // The glyph and label, centred together.
+    let label_width = p.text_width(label, &label_style);
+    let glyph_width = if glyph.is_some() {
+        px(GLYPH_DIP) + px(GLYPH_GAP_DIP)
+    } else {
+        0.0
+    };
+    let left = (r.left + (r.right - r.left - glyph_width - label_width) / 2.0).round();
+    if let Some(g) = glyph {
+        let at = RectF {
+            left,
+            right: left + px(GLYPH_DIP),
+            ..r
+        };
+        p.text(g, at, &glyph_style, fg);
+    }
+    let at = RectF {
+        left: left + glyph_width,
+        ..r
+    };
+    p.text(label, at, &label_style, fg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_save_says_why_in_the_sheets_words() {
+        let note = |kind| PreviewNote::SaveFailed {
+            reason: String::new(),
+            kind,
+        };
+        assert_eq!(
+            preview_lines(&note(SaveFailure::FolderMissing), true),
+            (
+                "Can\u{2019}t find your screenshots folder",
+                "Your screenshot wasn\u{2019}t saved, check your automatic save folder preferences \
+                 in app settings."
+            )
+        );
+        assert_eq!(
+            preview_lines(&note(SaveFailure::NoPermission), true),
+            (
+                "Can\u{2019}t save to screenshots folder",
+                "You don\u{2019}t have permission to save to this folder. For help, contact \
+                 your admin or support person."
+            )
+        );
+        assert_eq!(
+            preview_lines(&note(SaveFailure::DiskFull), true),
+            (
+                "Couldn\u{2019}t automatically save screenshot",
+                "Free up some disk space, then try again."
+            )
+        );
+        assert_eq!(
+            preview_lines(&note(SaveFailure::Other), true),
+            (
+                "Couldn\u{2019}t automatically save screenshot",
+                "Wait a bit, then try again."
+            )
+        );
+    }
+
+    /// The card's buttons blend into hover and back over 83 ms on decelerate: halfway is neither
+    /// look, a turn back goes on from where it got to, and with "Animation effects" off nothing
+    /// blends.
+    #[test]
+    fn the_card_s_buttons_blend_both_ways_without_a_jump() {
+        let l = preview_layout(rect(0, 0, 360, 316), 100, &PreviewNote::None);
+        let open = PreviewAction::Open;
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut looks = PreviewLooks::default();
+        assert!(looks.set(&l, Some(open), None, t0, true));
+        let at = |looks: &PreviewLooks, now| {
+            looks
+                .blends_at(now, true)
+                .into_iter()
+                .find(|b| b.action == open)
+        };
+        let half = at(&looks, ms(20)).unwrap();
+        assert_eq!(half.from, ControlState::Normal);
+        assert!(half.t > 0.3 && half.t < 0.9, "{}", half.t);
+        // The pointer leaves at 20 ms: back from the same mix, not from the hover look.
+        assert!(looks.set(&l, None, None, ms(20), true));
+        let back = at(&looks, ms(20)).unwrap();
+        assert_eq!(back.from, ControlState::Hovered);
+        assert!(
+            (back.t - (1.0 - half.t)).abs() < 0.02,
+            "{} {}",
+            back.t,
+            half.t
+        );
+        assert!(at(&looks, ms(20) + PREVIEW_BLEND).is_none());
+        // Off: the look changes at once.
+        let mut off = PreviewLooks::default();
+        assert!(off.set(&l, Some(open), None, t0, false));
+        assert!(off.blends_at(t0, false).is_empty());
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn card_heights_follow_the_mockup() {
+        assert_eq!(card_height_dip(&PreviewNote::None), 316.0);
+        let failed = PreviewNote::SaveFailed {
+            reason: String::new(),
+            kind: SaveFailure::Other,
+        };
+        assert_eq!(card_height_dip(&failed), 336.0);
+    }
+
+    #[test]
+    fn layout_at_100_percent_matches_the_mockup() {
+        let card = rect(0, 0, 360, 316);
+        let l = preview_layout(card, 100, &PreviewNote::None);
+        assert_eq!(l.media, rect(8, 8, 352, 200));
+        assert_eq!(l.icon, rect(16, 214, 32, 230));
+        assert_eq!(l.title, rect(44, 212, 308, 232));
+        assert_eq!(l.message, rect(44, 232, 308, 252));
+        assert_eq!(l.close, rect(320, 206, 352, 238));
+        assert_eq!(l.buttons.len(), 1);
+        assert_eq!(l.buttons[0].rect, rect(16, 268, 344, 300));
+        assert_eq!(l.buttons[0].action, PreviewAction::Open);
+    }
+
+    #[test]
+    fn save_failed_has_two_buttons_side_by_side() {
+        let note = PreviewNote::SaveFailed {
+            reason: String::new(),
+            kind: SaveFailure::Other,
+        };
+        let l = preview_layout(rect(0, 0, 360, 336), 100, &note);
+        let got: Vec<_> = l
+            .buttons
+            .iter()
+            .map(|b| (b.action, b.rect, b.accent))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (PreviewAction::SaveElsewhere, rect(16, 288, 176, 320), true),
+                (PreviewAction::Open, rect(184, 288, 344, 320), false),
+            ]
+        );
+    }
+
+    /// A saved recording's card has its picture, Open (accent) and Copy side by
+    /// side, and "Open screen recordings folder" under them; a click elsewhere opens the clip.
+    #[test]
+    fn a_saved_recording_has_three_buttons() {
+        let saved = PreviewNote::ClipSaved { warning: None };
+        assert_eq!(card_height_dip(&saved), 376.0);
+        let l = preview_layout(rect(0, 0, 360, 376), 100, &saved);
+        assert_eq!(l.media, rect(8, 8, 352, 200));
+        let got: Vec<_> = l
+            .buttons
+            .iter()
+            .map(|b| (b.action, b.rect, b.accent, b.label))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    PreviewAction::Open,
+                    rect(16, 288, 176, 320),
+                    true,
+                    CLIP_OPEN
+                ),
+                (
+                    PreviewAction::Copy,
+                    rect(184, 288, 344, 320),
+                    false,
+                    CLIP_COPY
+                ),
+                (
+                    PreviewAction::Folder,
+                    rect(16, 328, 344, 360),
+                    false,
+                    CLIP_FOLDER
+                ),
+            ]
+        );
+        assert_eq!(l.hit(Point { x: 100, y: 100 }), Some(PreviewAction::Open));
+        assert_eq!(l.hit(Point { x: 100, y: 340 }), Some(PreviewAction::Folder));
+        // No card is taller: the window made for it never grows.
+        let tallest = tallest_preview_rect(rect(0, 0, 1000, 1000), 100);
+        let notes = [
+            saved.clone(),
+            PreviewNote::ClipSaved {
+                warning: Some(ClipWarning::new("", LONG)),
+            },
+            PreviewNote::None,
+            PreviewNote::CopyFailed,
+            // The longest of the four failed-save texts.
+            PreviewNote::SaveFailed {
+                reason: String::new(),
+                kind: SaveFailure::NoPermission,
+            },
+            PreviewNote::MaybeProtected,
+            PreviewNote::ClipMessage(ClipWarning::new("", LONG)),
+        ];
+        for n in &notes {
+            let r = preview_rect(rect(0, 0, 1000, 1000), 100, n);
+            assert!(r.top >= tallest.top, "{n:?}");
+        }
+    }
+
+    /// Longer than any card's room.
+    const LONG: &str = "word word word word word word word word word word word word word word \
+                        word word word word word word word word word word word word word word \
+                        word word word word word word word word word word word word word word";
+
+    /// The review of 7a-card: a clip saved after a problem keeps its picture and its three
+    /// buttons, and says the problem with the caution mark.
+    #[test]
+    fn a_saved_recording_with_a_warning_keeps_its_buttons() {
+        let note = PreviewNote::ClipSaved {
+            warning: Some(ClipWarning::new(
+                "Your video was saved without sound",
+                "Make sure your audio device is on, isn\u{2019}t being used by another app, and \
+                 Facet can use it.",
+            )),
+        };
+        // Three lines of warning: 20 DIPs more than the plain card.
+        assert_eq!(card_height_dip(&note), 396.0);
+        let l = preview_layout(rect(0, 0, 360, 396), 100, &note);
+        assert_eq!(l.media, rect(8, 8, 352, 200));
+        let actions: Vec<_> = l.buttons.iter().map(|b| b.action).collect();
+        assert_eq!(
+            actions,
+            [
+                PreviewAction::Open,
+                PreviewAction::Copy,
+                PreviewAction::Folder
+            ]
+        );
+        assert_eq!(content(&note, true).status, Status::Caution);
+        assert_eq!(
+            preview_lines(&note, true),
+            (
+                "Your video was saved without sound",
+                "Make sure your audio device is on, isn\u{2019}t being used by another app, and \
+                 Facet can use it."
+            )
+        );
+    }
+
+    /// A recording's message: no picture and no button, its lines wrapped; a click on it
+    /// only dismisses.
+    #[test]
+    fn a_recording_message_has_text_only() {
+        let note = PreviewNote::ClipMessage(ClipWarning::new(
+            "Recording stopped",
+            "A display has been disconnected. Check the connection, then try again.",
+        ));
+        assert_eq!(message_lines("Free up some disk space, then try again."), 1);
+        assert_eq!(card_height_dip(&note), 92.0);
+        let l = preview_layout(rect(0, 0, 360, 92), 100, &note);
+        assert_eq!(l.media.width(), 0);
+        assert!(l.buttons.is_empty());
+        assert_eq!(l.title, rect(44, 16, 308, 36));
+        assert_eq!(l.message, rect(44, 36, 308, 76));
+        assert_eq!(l.close, rect(320, 10, 352, 42));
+        assert_eq!(
+            l.hit(Point { x: 100, y: 50 }),
+            Some(PreviewAction::Dismissed)
+        );
+        assert_eq!(message_lines(&"word ".repeat(80)), 4);
+    }
+
+    /// A window that hides itself from captures is named on a caution card: what was behind
+    /// it was captured, or it shows black.
+    #[test]
+    fn a_window_hiding_from_captures_is_named() {
+        let behind = PreviewNote::hides_itself("Battlefield\u{2122} 6", false);
+        assert_eq!(content(&behind, true).status, Status::Caution);
+        assert_eq!(
+            preview_lines(&behind, true),
+            (
+                "Battlefield\u{2122} 6 hides itself from screenshots",
+                "What was behind it was captured instead."
+            )
+        );
+        let black = PreviewNote::hides_itself("Player", true);
+        assert_eq!(preview_lines(&black, false).1, "It shows black.");
+    }
+
+    /// Narrator: the card's two lines as one text in Snipping Tool's words,
+    /// and the buttons by their labels, the close button "Close"; the rest of the card is
+    /// the card itself.
+    #[test]
+    fn narrator_hears_the_cards_lines_and_its_buttons_names() {
+        assert_eq!(
+            preview_announcement(&PreviewNote::None, false),
+            "Screenshot copied to clipboard. Automatic save is turned off."
+        );
+        assert_eq!(
+            preview_announcement(&PreviewNote::CopyFailed, true),
+            "Couldn\u{2019}t copy that image. Automatically saved to screenshots folder."
+        );
+        assert_eq!(
+            preview_announcement(&PreviewNote::ClipSaved { warning: None }, true),
+            "Screen recording saved. Screen recordings are automatically saved to your Screen \
+             Recordings folder"
+        );
+        // Auto-save off: the clip was copied, not saved.
+        assert_eq!(
+            preview_announcement(&PreviewNote::ClipSaved { warning: None }, false),
+            "Screen recording copied to clipboard. Automatic save is turned off. This copy is \
+             deleted after a day."
+        );
+        let l = preview_layout(rect(0, 0, 360, 316), 100, &PreviewNote::None);
+        let at = |x, y| l.name_at(Point { x, y });
+        assert_eq!(at(330, 220), Some("Close"));
+        assert_eq!(at(100, 280), Some(MARKUP_AND_SHARE));
+        assert_eq!(at(100, 100), None);
+        let failed = PreviewNote::SaveFailed {
+            reason: String::new(),
+            kind: SaveFailure::Other,
+        };
+        let l = preview_layout(rect(0, 0, 360, 336), 100, &failed);
+        assert_eq!(l.name_at(Point { x: 100, y: 300 }), Some(SAVE_ELSEWHERE));
+    }
+
+    /// A click on the card outside its buttons opens the editor, as Snipping Tool's
+    /// notification does (with auto-save off there is no file to show), on the picture, the
+    /// text and the padding alike, and on the card of a failed save too.
+    #[test]
+    fn a_click_on_the_card_outside_its_buttons_opens_the_editor() {
+        let l = preview_layout(rect(0, 0, 360, 316), 100, &PreviewNote::None);
+        for (x, y) in [
+            (100, 100),
+            (100, 240),
+            (4, 4),
+            (355, 310),
+            (16, 264),
+            (100, 280),
+        ] {
+            assert_eq!(
+                l.hit(Point { x, y }),
+                Some(PreviewAction::Open),
+                "at {x},{y}"
+            );
+        }
+        // The close button dismisses; off the card, nothing.
+        assert_eq!(
+            l.hit(Point { x: 330, y: 220 }),
+            Some(PreviewAction::Dismissed)
+        );
+        assert_eq!(l.hit(Point { x: 400, y: 100 }), None);
+        let failed = PreviewNote::SaveFailed {
+            reason: String::new(),
+            kind: SaveFailure::Other,
+        };
+        let l = preview_layout(rect(0, 0, 360, 336), 100, &failed);
+        let at = |x, y| l.hit(Point { x, y });
+        assert_eq!(at(100, 100), Some(PreviewAction::Open));
+        assert_eq!(at(100, 300), Some(PreviewAction::SaveElsewhere));
+        assert_eq!(at(300, 300), Some(PreviewAction::Open));
+        assert_eq!(at(180, 300), Some(PreviewAction::Open));
+    }
+
+    #[test]
+    fn cover_cuts_the_long_side_and_fills_the_room() {
+        let wide = Bitmap::new(Size { w: 1920, h: 540 });
+        assert_eq!(
+            cover(&wide, Size { w: 344, h: 192 }).size,
+            Size { w: 344, h: 192 }
+        );
+        let tall = Bitmap::new(Size { w: 400, h: 1200 });
+        assert_eq!(
+            cover(&tall, Size { w: 344, h: 192 }).size,
+            Size { w: 344, h: 192 }
+        );
+        // Smaller than the room: the cut is kept at its own size.
+        let small = Bitmap::new(Size { w: 100, h: 100 });
+        assert_eq!(
+            cover(&small, Size { w: 344, h: 192 }).size,
+            Size { w: 100, h: 56 }
+        );
+        assert_eq!(cover(&small, Size { w: 0, h: 0 }).size, Size { w: 0, h: 0 });
+    }
+
+    /// A bitmap of `size` whose bytes are a fixed pseudo-random sequence.
+    fn noise(size: Size) -> Bitmap {
+        let mut b = Bitmap::new(size);
+        let mut x = 0x2545_f491_u32;
+        for v in &mut b.bgra {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *v = (x >> 24) as u8;
+        }
+        b
+    }
+
+    /// The box filter as it was first written: every output pixel sums its source pixels
+    /// directly, from a copy of the part.
+    fn reference_thumbnail(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
+        let part = src
+            .crop(part)
+            .unwrap_or_else(|| Bitmap::new(Size { w: 0, h: 0 }));
+        let (sw, sh) = (u64::from(part.size.w), u64::from(part.size.h));
+        let (mw, mh) = (u64::from(max.w), u64::from(max.h));
+        let (dw, dh) = if mw * sh <= mh * sw {
+            (mw, (sh * mw + sw / 2) / sw)
+        } else {
+            ((sw * mh + sh / 2) / sh, mh)
+        };
+        if dw >= sw || dh >= sh {
+            return part;
+        }
+        let size = Size {
+            w: dw.max(1) as u32,
+            h: dh.max(1) as u32,
+        };
+        let mut out = Bitmap::new(size);
+        let span = |i: u64, n: u64, len: u64| {
+            let a = i * len / n;
+            ((a) as usize, (((i + 1) * len / n).max(a + 1)) as usize)
+        };
+        for y in 0..u64::from(size.h) {
+            let (y0, y1) = span(y, u64::from(size.h), sh);
+            for x in 0..u64::from(size.w) {
+                let (x0, x1) = span(x, u64::from(size.w), sw);
+                let mut sum = [0u64; 4];
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        let at = (yy * part.size.w as usize + xx) * 4;
+                        for (c, s) in sum.iter_mut().enumerate() {
+                            *s += u64::from(part.bgra[at + c]);
+                        }
+                    }
+                }
+                let count = ((x1 - x0) * (y1 - y0)) as u64;
+                let at = (y as usize * size.w as usize + x as usize) * 4;
+                for (c, s) in sum.iter().enumerate() {
+                    out.bgra[at + c] = ((s + count / 2) / count) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn thumbnail_of_a_part_reads_it_in_place_with_the_same_pixels() {
+        let src = noise(Size { w: 517, h: 233 });
+        let max = Size { w: 61, h: 40 };
+        for part in [
+            rect(0, 0, 517, 233),
+            rect(37, 11, 400, 230),
+            rect(100, 0, 333, 233),
+            rect(5, 5, 9, 200),
+        ] {
+            assert_eq!(
+                thumbnail_of(&src, part, max),
+                reference_thumbnail(&src, part, max),
+                "{part:?}"
+            );
+        }
+        // A part outside the source gives nothing.
+        assert_eq!(
+            thumbnail_of(&src, rect(500, 0, 600, 10), max).size,
+            Size { w: 0, h: 0 }
+        );
+    }
+
+    #[test]
+    fn cover_takes_the_middle() {
+        // Left third black, middle white, right third black: the square cut is white.
+        let mut b = Bitmap::new(Size { w: 3, h: 1 });
+        b.bgra
+            .copy_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
+        let c = cover(&b, Size { w: 1, h: 1 });
+        assert_eq!(c.bgra, vec![255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn push_button_blends_between_states() {
+        let accent = [0xff, 0xc2, 0x4c, 0xff];
+        let rest = push_button_colors(ControlState::Normal, Some(accent), true);
+        let disabled = push_button_colors(ControlState::Disabled, Some(accent), true);
+        assert_eq!(rest.mix(disabled, 0.0), rest);
+        assert_eq!(rest.mix(disabled, 1.0), disabled);
+        // Halfway into disabled: border fades from opaque-ish to clear without jumping.
+        let mid = rest.mix(disabled, 0.5);
+        assert!(mid.ring[3] > 0 && mid.ring[3] < rest.ring[3], "{mid:?}");
+        assert!(
+            mid.bottom[3] > 0 && mid.bottom[3] < rest.bottom[3],
+            "{mid:?}"
+        );
+        // Standard button: hover and press interpolate fill alpha smoothly.
+        let std_rest = push_button_colors(ControlState::Normal, None, true);
+        let std_hover = push_button_colors(ControlState::Hovered, None, true);
+        let std_mid = std_rest.mix(std_hover, 0.5);
+        assert!(
+            std_mid.fill[3] > std_rest.fill[3] && std_mid.fill[3] < std_hover.fill[3],
+            "{std_mid:?}"
+        );
+    }
+}

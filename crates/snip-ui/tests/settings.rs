@@ -1,0 +1,1057 @@
+//! The settings window, headless: GPUI's test platform draws no window on
+//! the screen. The settings file is a test's own under cargo's target folder, never the
+//! user's; Core is a fake pipe server on a pipe name of the test's own.
+
+// A test program: unwrapping is how it reports failure.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_component::Root;
+use snip_ipc::{Always, IpcError, Reply, Request, Server};
+use snip_settings::{AfterStop, ModeName, Notification, Settings};
+use snip_ui::Page;
+use snip_ui::client::{CoreClient, CoreLink, SettingsStore};
+use snip_ui::settings::{
+    KeySource, Listening, SettingsWindow, always_selector, failed_selector, nav_selector,
+    page_selector, setting_selector,
+};
+use snip_ui::widgets::shortcut_recorder::RecorderEvent;
+
+/// A pipe name nobody else uses: this process, the time and a counter.
+fn random_name() -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        r"\\.\pipe\snip-ui-settings-test-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A fake Core: answers `Status` (not paused, with the "always" state and failed shortcuts
+/// it was given) and everything else with `Ok`, and keeps every request but `Status`.
+struct FakeCore {
+    _server: Server,
+    seen: Arc<Mutex<Vec<Request>>>,
+    pipe: String,
+}
+
+impl FakeCore {
+    fn start() -> FakeCore {
+        FakeCore::with_status(Always::Off, vec![])
+    }
+
+    fn with_status(always: Always, failed_shortcuts: Vec<String>) -> FakeCore {
+        let pipe = random_name();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let server = Server::listen(&pipe, move |r| match r {
+            Request::Status => Reply::Status {
+                paused: false,
+                recording: false,
+                hook_alive: true,
+                version: "test".into(),
+                always: always.clone(),
+                failed_shortcuts: failed_shortcuts.clone(),
+            },
+            other => {
+                log.lock().unwrap().push(other);
+                Reply::Ok
+            }
+        })
+        .unwrap();
+        FakeCore {
+            _server: server,
+            seen,
+            pipe,
+        }
+    }
+
+    fn seen(&self) -> Vec<Request> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn link(&self) -> Arc<dyn CoreLink> {
+        Arc::new(TestLink(CoreClient::on_pipe(self.pipe.clone())))
+    }
+
+    /// The settings file at `path`, Core told of each change over the fake's pipe.
+    fn store(&self, path: &Path) -> SettingsStore {
+        SettingsStore::open(
+            Some(path.to_owned()),
+            Box::new(CoreClient::on_pipe(self.pipe.clone())),
+        )
+    }
+
+    /// Waits until Core has been told the settings changed; the telling runs on a thread of
+    /// its own. 5 s is only an upper bound for a slow machine.
+    fn wait_for_settings_changed(&self) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if self
+                .seen
+                .lock()
+                .unwrap()
+                .contains(&Request::SettingsChanged)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Core was not told the settings changed");
+    }
+}
+
+/// snip-ui's client on the fake's pipe; "starting" Core only asks whether it answers, so a
+/// test never starts a real facet.exe.
+struct TestLink(CoreClient);
+
+impl CoreLink for TestLink {
+    fn send(&self, request: Request) -> Result<Reply, IpcError> {
+        self.0.send(request)
+    }
+
+    fn start_if_needed(&self) -> bool {
+        self.0.status().is_some()
+    }
+}
+
+/// A fresh folder of this test's own beside the test program, under cargo's target folder
+/// (never C:'s temp, never the real settings folder), with `settings.toml` holding `text`
+/// (no file for `None`).
+fn scratch(tag: &str, text: Option<&str>) -> (PathBuf, PathBuf) {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe
+        .parent()
+        .unwrap()
+        .join(format!("snip-ui-settings-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    if let Some(text) = text {
+        std::fs::write(&path, text).unwrap();
+    }
+    (dir, path)
+}
+
+fn read(path: &Path) -> Settings {
+    snip_settings::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Opens the settings window on GPUI's test platform at the settings window's size and
+/// draws its first frame.
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    core: &FakeCore,
+    path: &Path,
+    page: Option<Page>,
+) -> (Entity<SettingsWindow>, &'a mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    let link = core.link();
+    let store = core.store(path);
+    let mut view = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let settings = cx.new(|cx| SettingsWindow::new(link, store, page, window, cx));
+        view = Some(settings.clone());
+        Root::new(settings, window, cx)
+    });
+    cx.simulate_resize(size(px(1000.0), px(700.0)));
+    draw(cx);
+    (view.unwrap(), cx)
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+}
+
+/// `debug_bounds` takes a `'static` name.
+fn leak(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+fn click(cx: &mut VisualTestContext, selector: &str) {
+    let bounds = cx
+        .debug_bounds(leak(selector.to_owned()))
+        .unwrap_or_else(|| panic!("no {selector} on the page"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    draw(cx);
+}
+
+fn shown(cx: &mut VisualTestContext, page: Page) -> bool {
+    cx.debug_bounds(Box::leak(page_selector(page).into_boxed_str()))
+        .is_some()
+}
+
+#[gpui::test]
+fn show_tray_icon_writes_the_file_and_tells_core(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("tray", None);
+    let (_, cx) = open(cx, &core, &path, None);
+    assert!(shown(cx, Page::General), "General is the first page");
+
+    click(cx, &setting_selector("general.tray_icon"));
+
+    // The click shows at once; the write runs off the UI thread, done once `draw` returns.
+    assert!(read(&path).general.tray_icon);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        text, "[general]\ntray_icon = true\n",
+        "only the changed key"
+    );
+    core.wait_for_settings_changed();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The page reads the file again before it writes, so a key Core wrote while
+/// the window was open stays as Core wrote it.
+#[gpui::test]
+fn a_write_keeps_a_key_core_wrote_meanwhile(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("d2", Some("[screenshots]\nmode = \"rectangle\"\n"));
+    let (_, cx) = open(cx, &core, &path, None);
+
+    // Core remembers the last mode used.
+    std::fs::write(&path, "[screenshots]\nmode = \"window\"\n").unwrap();
+    click(cx, &setting_selector("general.tray_icon"));
+
+    let s = read(&path);
+    assert!(s.general.tray_icon);
+    assert_eq!(s.screenshots.mode, ModeName::Window);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `settings <page>` opens that page, and asks an open window to show it.
+#[gpui::test]
+fn the_page_asked_for_is_shown(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("pages", None);
+    let (view, cx) = open(cx, &core, &path, Some(Page::About));
+    assert!(shown(cx, Page::About));
+    assert!(!shown(cx, Page::General));
+
+    for page in [
+        Page::Text,
+        Page::Shortcuts,
+        Page::Screenshots,
+        Page::Recording,
+    ] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.show_page(page, cx)));
+        draw(cx);
+        assert!(shown(cx, page), "{page:?} is shown");
+        assert!(!shown(cx, Page::About));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opens the settings window at `page`, tall enough that every row shows without scrolling.
+fn open_tall<'a>(
+    cx: &'a mut TestAppContext,
+    core: &FakeCore,
+    path: &Path,
+    page: Page,
+) -> &'a mut VisualTestContext {
+    let (_, cx) = open(cx, core, path, Some(page));
+    cx.simulate_resize(size(px(1000.0), px(1400.0)));
+    draw(cx);
+    assert!(shown(cx, page));
+    cx
+}
+
+/// The Recording page: the folder card first, then the switches and the frame rate, in
+/// order.
+#[gpui::test]
+fn the_recording_page_lists_its_rows_in_order(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("recording-rows", None);
+    let cx = open_tall(cx, &core, &path, Page::Recording);
+    assert!(
+        cx.debug_bounds(leak(setting_selector("recording.folder_more")))
+            .is_some(),
+        "the folder's More menu"
+    );
+
+    let rows = [
+        "recording.folder",
+        "recording.auto_save",
+        "recording.enabled",
+        "recording.system_sound",
+        "recording.microphone",
+        "recording.fps",
+        "recording.pointer",
+        "recording.countdown",
+        "recording.after_stop",
+    ];
+    let mids: Vec<f32> = rows
+        .iter()
+        .map(|key| {
+            let b = cx
+                .debug_bounds(leak(setting_selector(key)))
+                .unwrap_or_else(|| panic!("no {key} on the page"));
+            f32::from(b.center().y)
+        })
+        .collect();
+    for (i, pair) in mids.windows(2).enumerate() {
+        assert!(
+            pair[0] < pair[1],
+            "{} comes before {}: {mids:?}",
+            rows[i],
+            rows[i + 1]
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each switch of the Recording page writes its own key, Frame rate writes `fps` and After
+/// a recording writes `after_stop`.
+#[gpui::test]
+fn the_recording_switches_and_frame_rate_write_their_keys(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("recording-keys", None);
+    let cx = open_tall(cx, &core, &path, Page::Recording);
+
+    click(cx, &setting_selector("recording.system_sound"));
+    assert!(!read(&path).recording.system_sound);
+    click(cx, &setting_selector("recording.microphone"));
+    assert!(read(&path).recording.microphone);
+    click(cx, &setting_selector("recording.pointer"));
+    assert!(!read(&path).recording.pointer);
+    click(cx, &setting_selector("recording.countdown"));
+    assert!(!read(&path).recording.countdown);
+    // "Automatically save screen recordings", on by default.
+    assert!(read(&path).recording.auto_save);
+    click(cx, &setting_selector("recording.auto_save"));
+    assert!(!read(&path).recording.auto_save);
+
+    // Open the list, move from 60 down to 30, choose it.
+    click(cx, &setting_selector("recording.fps"));
+    cx.simulate_keystrokes("down enter");
+    draw(cx);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("fps = 30\n")
+    );
+    // From "Open it for review" (the default) down to "Show a notification".
+    assert_eq!(read(&path).recording.after_stop, AfterStop::Review);
+    click(cx, &setting_selector("recording.after_stop"));
+    cx.simulate_keystrokes("down enter");
+    draw(cx);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("after_stop = \"notify\"\n")
+    );
+
+    click(cx, &setting_selector("recording.enabled"));
+    let s = read(&path);
+    assert!(!s.recording.enabled);
+    assert!(s.recording.microphone && !s.recording.pointer && s.recording.fps == 30);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Shortcuts page shows the Record rows while recording is on (its default).
+#[gpui::test]
+fn the_record_rows_show_while_recording_is_on(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("record-rows-on", None);
+    let cx = open_tall(cx, &core, &path, Page::Shortcuts);
+    for key in ["shortcuts.record.keys", "shortcuts.extra_record.keys"] {
+        assert!(
+            cx.debug_bounds(leak(setting_selector(key))).is_some(),
+            "{key}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `recording.enabled = false` the Shortcuts page has no Record rows.
+#[gpui::test]
+fn no_record_rows_while_recording_is_off(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("record-rows-off", Some("[recording]\nenabled = false\n"));
+    let cx = open_tall(cx, &core, &path, Page::Shortcuts);
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.screenshot.keys")))
+            .is_some()
+    );
+    for key in ["shortcuts.record.keys", "shortcuts.extra_record.keys"] {
+        assert!(
+            cx.debug_bounds(leak(setting_selector(key))).is_none(),
+            "{key}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What hangs under "Show a preview after a capture or recording"
+/// (General, Notifications) folds with it. The error switch sits right under it; the
+/// preview's style, Do Not Disturb and time hang under both, so with the preview off they
+/// stay for error notices, and fold only once the error switch is off too.
+#[gpui::test]
+fn the_preview_rows_fold_when_both_preview_switches_are_off(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch(
+        "preview-fold",
+        Some("[screenshots]\npreview = false\npreview_errors = true\nnotification = \"card\"\n"),
+    );
+    let cx = open_tall(cx, &core, &path, Page::General);
+    let shared = [
+        "screenshots.notification",
+        "screenshots.notification_priority",
+        "screenshots.preview_seconds",
+    ];
+    let rows: Vec<&str> = ["screenshots.preview", "screenshots.preview_errors"]
+        .into_iter()
+        .chain(shared)
+        .collect();
+    let mids: Vec<f32> = rows
+        .iter()
+        .map(|key| {
+            let b = cx
+                .debug_bounds(leak(setting_selector(key)))
+                .unwrap_or_else(|| panic!("no {key} with the error previews on"));
+            f32::from(b.center().y)
+        })
+        .collect();
+    for (i, pair) in mids.windows(2).enumerate() {
+        assert!(
+            pair[0] < pair[1],
+            "{} comes before {}: {mids:?}",
+            rows[i],
+            rows[i + 1]
+        );
+    }
+
+    click(cx, &setting_selector("screenshots.preview_errors"));
+    assert!(!read(&path).screenshots.preview_errors);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    draw(cx);
+    assert!(
+        cx.debug_bounds(leak(setting_selector("screenshots.preview_errors")))
+            .is_some()
+    );
+    for key in shared {
+        assert!(
+            cx.debug_bounds(leak(setting_selector(key))).is_none(),
+            "{key} folds with both switches off"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The preview serves recordings too, so its rows are General's Notifications section, not
+/// the Screenshots page's; they still write their `[screenshots]` keys.
+#[gpui::test]
+fn the_general_page_holds_the_notifications(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("general-notifications", None);
+    let (view, cx) = open(cx, &core, &path, None);
+    cx.simulate_resize(size(px(1000.0), px(1400.0)));
+    draw(cx);
+    assert!(shown(cx, Page::General));
+    let pause = cx
+        .debug_bounds(leak(setting_selector("general.pause")))
+        .expect("the pause switch");
+    let preview = cx
+        .debug_bounds(leak(setting_selector("screenshots.preview")))
+        .expect("the preview switch on General");
+    assert!(
+        pause.center().y < preview.center().y,
+        "after the pause switch"
+    );
+
+    click(cx, &setting_selector("screenshots.preview"));
+    assert!(!read(&path).screenshots.preview);
+    click(cx, &setting_selector("screenshots.notification"));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    draw(cx);
+    cx.simulate_keystrokes("down enter");
+    draw(cx);
+    let s = read(&path);
+    assert_eq!(s.screenshots.notification, Notification::Card);
+    assert!(!s.screenshots.preview, "the preview switch kept");
+
+    cx.update(|_, cx| view.update(cx, |v, cx| v.show_page(Page::Screenshots, cx)));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    draw(cx);
+    assert!(shown(cx, Page::Screenshots));
+    for key in ["screenshots.preview", "screenshots.notification"] {
+        assert!(
+            cx.debug_bounds(leak(setting_selector(key))).is_none(),
+            "{key} is not on the Screenshots page"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// About's Copy version puts the program's name and version on the clipboard.
+#[gpui::test]
+fn copy_version_puts_name_and_version_on_the_clipboard(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("copy-version", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::About));
+
+    click(cx, &setting_selector("about.copy_version"));
+
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some(concat!("Facet ", env!("CARGO_PKG_VERSION")))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Core could not register a shortcut: the Shortcuts page names it.
+#[gpui::test]
+fn a_shortcut_core_could_not_register_has_its_line(cx: &mut TestAppContext) {
+    let core = FakeCore::with_status(Always::Off, vec!["Ctrl+Alt+F10".into()]);
+    let (dir, path) = scratch("failed", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    assert!(shown(cx, Page::Shortcuts));
+
+    assert!(
+        cx.debug_bounds(leak(failed_selector("Ctrl+Alt+F10")))
+            .is_some(),
+        "a line for the shortcut that failed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Always use this tool for Win+Shift+S" waiting for the user's choice in Default apps:
+/// the page says so and offers the button.
+#[gpui::test]
+fn needs_one_step_offers_default_apps(cx: &mut TestAppContext) {
+    let step = Always::NeedsUserStep {
+        step: snip_win::screenclip::CHOOSE_SNIP.into(),
+    };
+    let core = FakeCore::with_status(step, vec![]);
+    let (dir, path) = scratch(
+        "always",
+        Some(
+            "[shortcuts]
+always_win_shift_s = true
+",
+        ),
+    );
+    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+
+    assert!(
+        cx.debug_bounds(leak(always_selector("needs-step")))
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.default_apps")))
+            .is_some()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The test's keyboard: the recorder's keys come from the test, never from the user's.
+#[derive(Clone, Default)]
+struct FakeKeys {
+    keys: Rc<RefCell<Option<futures::channel::mpsc::UnboundedSender<RecorderEvent>>>>,
+    started: Rc<Cell<u32>>,
+    ended: Rc<Cell<u32>>,
+}
+
+struct FakeListening(Rc<Cell<u32>>);
+
+impl Listening for FakeListening {
+    fn end(self: Box<Self>) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+impl FakeKeys {
+    fn source(&self) -> KeySource {
+        let me = self.clone();
+        Rc::new(move |keys| {
+            me.started.set(me.started.get() + 1);
+            *me.keys.borrow_mut() = Some(keys);
+            Ok(Box::new(FakeListening(Rc::clone(&me.ended))) as Box<dyn Listening>)
+        })
+    }
+
+    fn press(&self, cx: &mut VisualTestContext, events: &[RecorderEvent]) {
+        for e in events {
+            self.keys
+                .borrow()
+                .as_ref()
+                .expect("listening")
+                .unbounded_send(*e)
+                .unwrap();
+        }
+        draw(cx);
+    }
+}
+
+/// Clicking a shortcut and pressing new keys writes them; the keys come through snip-ui's
+/// own capture, so Core is neither paused nor resumed meanwhile.
+#[gpui::test]
+fn a_recorded_shortcut_is_written_without_pausing_core(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("record", None);
+    let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    let keys = FakeKeys::default();
+    let source = keys.source();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+
+    click(cx, &setting_selector("shortcuts.screenshot.keys"));
+    assert_eq!(keys.started.get(), 1, "listening");
+    // Left Ctrl, left Alt, F10.
+    keys.press(
+        cx,
+        &[
+            RecorderEvent::KeyDown(0xA2),
+            RecorderEvent::KeyDown(0xA4),
+            RecorderEvent::KeyDown(0x79),
+        ],
+    );
+
+    assert_eq!(read(&path).shortcuts.screenshot.to_string(), "Ctrl+Alt+F10");
+    assert_eq!(keys.ended.get(), 1, "listening ended with the shortcut");
+    assert!(
+        !core
+            .seen()
+            .iter()
+            .any(|r| matches!(r, Request::Pause | Request::Resume)),
+        "Core's pause state is left alone"
+    );
+
+    // Backspace on the extra key removes it; Esc on a main key keeps it.
+    std::fs::write(
+        &path,
+        "[shortcuts]
+screenshot = \"Ctrl+Alt+F10\"
+extra_screenshot = \"F9\"
+",
+    )
+    .unwrap();
+    click(cx, &setting_selector("shortcuts.extra_screenshot.keys"));
+    keys.press(cx, &[RecorderEvent::Backspace]);
+    assert_eq!(read(&path).shortcuts.extra_screenshot, None);
+    click(cx, &setting_selector("shortcuts.screenshot.keys"));
+    keys.press(cx, &[RecorderEvent::KeyDown(0xA0), RecorderEvent::Escape]);
+    assert_eq!(read(&path).shortcuts.screenshot.to_string(), "Ctrl+Alt+F10");
+    assert_eq!(keys.ended.get(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key still on its way from the last recording (its key-up swallowed when that one
+/// ended) never lands in the next: F10 pressed alone records F10, not Ctrl+F10.
+#[gpui::test]
+fn a_key_from_the_last_recording_stays_out_of_the_next(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("stale-key", None);
+    let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    let keys = FakeKeys::default();
+    let source = keys.source();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+    let caps = setting_selector("shortcuts.screenshot.keys");
+
+    click(cx, &caps);
+    let last = keys.keys.borrow().clone().expect("listening");
+    click(cx, &caps);
+    assert_eq!(keys.ended.get(), 1, "a second click stops listening");
+    click(cx, &caps);
+    assert_eq!(keys.started.get(), 2, "listening again");
+
+    // Left Ctrl from the last recording, then F10 in this one.
+    last.unbounded_send(RecorderEvent::KeyDown(0xA2)).unwrap();
+    keys.press(cx, &[RecorderEvent::KeyDown(0x79)]);
+
+    assert_eq!(read(&path).shortcuts.screenshot.to_string(), "F10");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Esc only cancels: it writes nothing, so a key Core wrote while the recorder listened
+/// stays as Core wrote it.
+#[gpui::test]
+fn esc_in_the_recorder_writes_nothing(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch(
+        "esc",
+        Some(
+            "[shortcuts]
+screenshot = \"Ctrl+Alt+F10\"
+",
+        ),
+    );
+    let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    let keys = FakeKeys::default();
+    let source = keys.source();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+
+    click(cx, &setting_selector("shortcuts.screenshot.keys"));
+    let meanwhile = "[shortcuts]
+screenshot = \"Ctrl+Alt+F11\"
+";
+    std::fs::write(&path, meanwhile).unwrap();
+    keys.press(cx, &[RecorderEvent::Escape]);
+
+    assert_eq!(keys.ended.get(), 1, "Esc stops listening");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), meanwhile);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A shortcut that differs from its default has a Reset beside it, and only then; Reset
+/// writes the default through the path a recorded shortcut takes, and goes.
+#[gpui::test]
+fn reset_shows_only_for_a_changed_shortcut_and_writes_its_default(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch(
+        "reset",
+        Some(
+            "[shortcuts]
+extra_screenshot = \"F9\"
+",
+        ),
+    );
+    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    let reset = |which: &str| leak(setting_selector(&format!("shortcuts.{which}.reset")));
+
+    assert!(cx.debug_bounds(reset("extra_screenshot")).is_some());
+    assert!(
+        cx.debug_bounds(reset("screenshot")).is_none(),
+        "a default key has none"
+    );
+
+    click(cx, reset("extra_screenshot"));
+
+    assert_eq!(read(&path).shortcuts.extra_screenshot, None);
+    assert!(cx.debug_bounds(reset("extra_screenshot")).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The navigation is 220 DIPs wide (it was 252), so the page gains 32.
+#[gpui::test]
+fn the_navigation_is_220_wide(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("nav-width", None);
+    let (_, cx) = open(cx, &core, &path, None);
+    let item = cx
+        .debug_bounds(leak(nav_selector(Page::General)))
+        .expect("a General item");
+    let right = f32::from(item.right());
+    assert!(right <= 220.0 && right > 180.0, "the item ends at {right}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A summary card's text starts at 72, after its 40-DIP tile at 16, as every row's text
+/// lines up on its own edge.
+#[gpui::test]
+fn the_summary_text_starts_at_72(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("summary-72", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Screenshots));
+    let card = cx
+        .debug_bounds(leak(setting_selector("screenshots.folder.summary")))
+        .expect("the summary card");
+    let title = cx
+        .debug_bounds(leak(
+            setting_selector("screenshots.folder.summary") + "-title",
+        ))
+        .expect("its title");
+    assert_eq!(f32::from(title.left() - card.left()), 72.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The screenshot key shows once, on the summary card; its row offers "Set shortcut",
+/// and the other keys keep their caps on their rows.
+#[gpui::test]
+fn the_screenshot_keys_show_once(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("keys-once", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.screenshot.caps")))
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.text_extractor.caps")))
+            .is_some()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scrolled content stops at a clean line under the page
+/// title rather than being cut bare; at the top of the page there is no line.
+#[gpui::test]
+fn a_scrolled_page_shows_a_line_under_its_title(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point};
+    use snip_ui::settings::PAGE_EDGE_SELECTOR;
+    let core = FakeCore::start();
+    let (dir, path) = scratch("page-edge", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    assert!(cx.debug_bounds(PAGE_EDGE_SELECTOR).is_none(), "at the top");
+    // The wheel goes to what is under the pointer.
+    cx.simulate_mouse_move(point(px(600.0), px(400.0)), None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position: point(px(600.0), px(400.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    assert!(cx.debug_bounds(PAGE_EDGE_SELECTOR).is_some(), "scrolled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Captures r3, N1: a wheel over a page too short to scroll (About) draws no line.
+#[gpui::test]
+fn a_page_that_cannot_scroll_shows_no_line(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point};
+    use snip_ui::settings::PAGE_EDGE_SELECTOR;
+    let core = FakeCore::start();
+    let (dir, path) = scratch("page-edge-short", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::About));
+    cx.simulate_mouse_move(point(px(600.0), px(300.0)), None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position: point(px(600.0), px(300.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    assert!(cx.debug_bounds(PAGE_EDGE_SELECTOR).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mouse-wheel notch on the Settings page eases over time instead of jumping at once,
+/// settles at the target offset, and stops requesting frames once idle.
+#[gpui::test]
+fn wheel_scroll_eases_and_settles_on_settings_page(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point};
+    let core = FakeCore::start();
+    let (dir, path) = scratch("wheel-smooth", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+
+    let row = leak(setting_selector("shortcuts.text_extractor.caps"));
+    let y_start = f32::from(cx.debug_bounds(row).expect("row visible").origin.y);
+    let line_h = f32::from(cx.update(|window, _| window.line_height()));
+    let lines = -6.0_f32;
+    let expected_travel = (lines * line_h).abs();
+
+    cx.simulate_mouse_move(point(px(600.0), px(400.0)), None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position: point(px(600.0), px(400.0)),
+        delta: ScrollDelta::Lines(point(0.0, lines)),
+        ..Default::default()
+    });
+
+    // First frame (~16 ms) has already moved partway, not jumped straight to the target.
+    cx.executor().advance_clock(Duration::from_millis(16));
+    draw(cx);
+    let y_16 = f32::from(cx.debug_bounds(row).expect("row at 16 ms").origin.y);
+    let moved_16 = y_start - y_16;
+    assert!(
+        moved_16 > 1.0 && moved_16 < expected_travel - 1.0,
+        "16 ms should be partway ({moved_16} of {expected_travel})"
+    );
+    assert!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)) > 0,
+        "frames requested while animating"
+    );
+
+    // Mid-flight (~60 ms total) has progressed further toward the target.
+    cx.executor().advance_clock(Duration::from_millis(44));
+    draw(cx);
+    let y_60 = f32::from(cx.debug_bounds(row).expect("row at 60 ms").origin.y);
+    let moved_60 = y_start - y_60;
+    assert!(
+        moved_60 > moved_16 && moved_60 < expected_travel,
+        "60 ms should advance ({moved_60} > {moved_16})"
+    );
+
+    // After the motion completes, the page rests at the target and requests no more frames.
+    cx.executor().advance_clock(Duration::from_millis(400));
+    draw(cx);
+    let y_done = f32::from(cx.debug_bounds(row).expect("row settled").origin.y);
+    let moved_done = y_start - y_done;
+    assert!(
+        (moved_done - expected_travel).abs() < 1.0,
+        "settled at target ({moved_done} vs {expected_travel})"
+    );
+
+    // Flush pending animation callbacks (scroll settle, header hairline, scrollbar fade),
+    // draw once more at rest, and confirm no further animation frames are requested.
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.update(|window, cx| {
+        let _ = window.simulate_next_frame(cx);
+    });
+    draw(cx);
+    cx.update(|window, cx| {
+        let _ = window.simulate_next_frame(cx);
+    });
+    draw(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "no animation frames requested once idle"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The centre of the knob of `key`'s switch, across the window.
+fn knob_x(cx: &mut VisualTestContext, key: &str) -> f32 {
+    let knob = leak(format!("{}.knob", setting_selector(key)));
+    f32::from(cx.debug_bounds(knob).expect("a knob").center().x)
+}
+
+/// The first frame of the window adopts every state: nothing asks for another frame. Core
+/// stays silent here: its answer is a change of state, which may move what it changes (the
+/// pause switch, greyed until Core answers).
+#[gpui::test]
+fn the_first_frame_runs_no_animation(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("first-frame", None);
+    cx.update(gpui_component::init);
+    let silent: Arc<dyn CoreLink> = Arc::new(TestLink(CoreClient::on_pipe(random_name())));
+    let (link, store) = (silent, core.store(&path));
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let settings = cx.new(|cx| SettingsWindow::new(link, store, None, window, cx));
+        Root::new(settings, window, cx)
+    });
+    assert!(shown(cx, Page::General), "the first frame is drawn");
+    assert_eq!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "no animation on the window's first frame"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Core's first answer shows the pause switch in its state at once: the frame after it has
+/// no fade running (the switch is no longer greyed, at full strength), as on a first frame.
+#[gpui::test]
+fn the_pause_switch_takes_cores_first_answer_without_a_fade(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("pause-first-answer", None);
+    cx.update(gpui_component::init);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (link, store) = (core.link(), core.store(&path));
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let settings = cx.new(|cx| SettingsWindow::new(link, store, None, window, cx));
+        Root::new(settings, window, cx)
+    });
+    // The first frame is drawn before Core answers; the answer comes in here.
+    draw(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "nothing fades on Core's first answer"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A switch's knob crosses on the renderer's curve (decelerate over 167 ms, as the tray
+/// menu's switch): well under way after 20 ms, at rest at 167 ms.
+#[gpui::test]
+fn a_switch_knob_crosses_on_the_renderers_curve(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("knob", None);
+    let (_, cx) = open(cx, &core, &path, None);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+    let key = "general.tray_icon";
+    let off = knob_x(cx, key);
+
+    click(cx, &setting_selector(key));
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(cx);
+    let early = knob_x(cx, key);
+    cx.executor().advance_clock(Duration::from_millis(147));
+    draw(cx);
+    let at_167 = knob_x(cx, key);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    draw(cx);
+    let on = knob_x(cx, key);
+
+    assert!(on - off > 10.0, "the knob crosses ({off} to {on})");
+    let travel = (early - off) / (on - off);
+    assert!(travel > 0.35, "past 35 % after 20 ms: {travel}");
+    assert!(
+        (at_167 - on).abs() < 0.01,
+        "at rest at 167 ms: {at_167} vs {on}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A switch turned back while its knob crosses: the knob turns from where it got to, with no
+/// jump.
+#[gpui::test]
+fn a_knob_turned_back_midway_continues_from_where_it_got_to(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("knob-back", None);
+    let (_, cx) = open(cx, &core, &path, None);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+    let key = "general.tray_icon";
+    let off = knob_x(cx, key);
+
+    click(cx, &setting_selector(key));
+    cx.executor().advance_clock(Duration::from_millis(40));
+    draw(cx);
+    let midway = knob_x(cx, key);
+    assert!(midway > off + 1.0, "under way: {off} to {midway}");
+
+    click(cx, &setting_selector(key));
+    assert!(!read(&path).general.tray_icon, "turned back off");
+    let turned = knob_x(cx, key);
+    assert!(
+        (turned - midway).abs() < 0.5,
+        "continues from {midway}, not from {turned}"
+    );
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(cx);
+    let back = knob_x(cx, key);
+    assert!(
+        back < turned && back > off,
+        "on its way back: {turned} to {back}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row picked in a list: the list fades out (167 ms, evenly) rather than vanishing, and is
+/// gone once the fade is over.
+#[gpui::test]
+fn a_picked_list_fades_out(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("picked-list", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Screenshots));
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+    let list = leak(format!("{}-list", setting_selector("screenshots.mode")));
+
+    click(cx, &setting_selector("screenshots.mode"));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    draw(cx);
+    assert!(cx.debug_bounds(list).is_some(), "the list is open");
+
+    cx.simulate_keystrokes("down enter");
+    draw(cx);
+    assert_eq!(read(&path).screenshots.mode, ModeName::Window);
+    cx.executor().advance_clock(Duration::from_millis(4));
+    draw(cx);
+    assert!(cx.debug_bounds(list).is_some(), "still drawn a frame later");
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds(list).is_none(), "gone once it has faded");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,55 @@
+[package]
+name = "snip-ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "facet-ui"
+path = "src/main.rs"
+
+[dependencies]
+# The channel that hands a second launch's words and Windows' colour changes to GPUI's thread.
+futures = { version = "0.3", default-features = false, features = ["std"] }
+# Pinned to 0.3.15
+# for Zed PR #66001 (no forced font-cache refresh at start). A newer one only after checking it.
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15" }
+gpui-component = "=0.12.0"
+# gpui-component's own base (already in the tree through it): the springs that move snip's
+# switch knobs and the navigation's pill.
+gpui-base = "=0.12.0"
+# gpui-component's icons (already in the tree through it), registered as the windows' assets
+# so its controls draw them (a drop-down's chevron).
+gpui-kit-assets = "=0.12.0"
+# A GPUI window's own handle (HWND), to bring it forward.
+raw-window-handle = "0.6"
+snip-geometry = { path = "../snip-geometry" }
+snip-ipc = { path = "../snip-ipc" }
+# The installed text recognition languages, for the settings window's list.
+snip-ocr = { path = "../snip-ocr" }
+snip-settings = { path = "../snip-settings" }
+snip-win = { path = "../snip-win" }
+tracing.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[dev-dependencies]
+# GPUI's headless test platform (`TestAppContext`): `tests/home.rs` puts no window on the
+# screen. Test builds only; the program is built without it.
+gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
+proptest.workspace = true
+
+[dev-dependencies.windows]
+workspace = true
+# `tests/start.rs` finds the helper's windows and closes them.
+features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[lints]
+workspace = true

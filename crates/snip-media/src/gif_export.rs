@@ -1,0 +1,990 @@
+//! GIF export: up to the first `max_seconds` of a clip (or of a trim range), at 24 or 12
+//! frames a second, scaled to 480, 640 or 800 pixels wide, looping forever (D2).
+//!
+//! The clip is decoded on the graphics card (Media Foundation's source reader on
+//! `GraphicsDevice`'s device manager); only the frames the GIF shows are scaled and turned
+//! into BGRA by the D3D11 video processor and read back. Each GIF frame gets its own palette
+//! (`gif::Frame::from_rgba_speed`: exact when the frame has at most 256 colours, as screen
+//! content often has, else NeuQuant), and quantising and LZW run on several threads while
+//! this one decodes; a writer thread puts the frames in order.
+//!
+//! GIF frame k shows source frame `gif_frames(..)[k]` (counted from the range's first
+//! frame): the last decoded picture that starts at or before that frame's time, so clips
+//! with frames left out (a still screen) work too.
+
+#![allow(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+
+use snip_geometry::Size;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMF2DBuffer2, IMFDXGIBuffer, IMFSample, IMFSourceReader, MF_MT_FRAME_RATE, MF_MT_MAJOR_TYPE,
+    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Video, MFVideoFormat_NV12,
+};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Variant::VT_I8;
+use windows::core::{GUID, HSTRING, Interface};
+
+use crate::device::{GraphicsDevice, MediaError, dev_err};
+use crate::encoder::{MfRuntime, attributes, mf};
+use crate::remux::temporary_path;
+use crate::timeline::{
+    FALLBACK_FPS, GIF_DEFAULT_QUALITY, GIF_DEFAULT_WIDTH, GIF_MAX_SECONDS, GifQuality, Ticks,
+    TrimRange, fps_from_ratio, frame_count, frame_duration, gif_delays, gif_frames, gif_size,
+    nearest_frame, time_of,
+};
+use crate::verify::picture_layout;
+
+/// How a GIF is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GifOptions {
+    /// High: 24 frames a second; Low: 12.
+    pub quality: GifQuality,
+    /// Wanted width in pixels (480, 640 or 800); a narrower clip keeps its own size.
+    pub width: u32,
+    /// The longest GIF, in seconds (`GIF_MAX_SECONDS`).
+    pub max_seconds: u32,
+}
+
+impl Default for GifOptions {
+    fn default() -> GifOptions {
+        GifOptions {
+            quality: GIF_DEFAULT_QUALITY,
+            width: GIF_DEFAULT_WIDTH,
+            max_seconds: GIF_MAX_SECONDS,
+        }
+    }
+}
+
+/// NeuQuant's sampling step (1 best and slowest, 30 fastest); 10 is the crate's own advice.
+const QUANT_SPEED: i32 = 10;
+/// The estimate encodes one GIF frame in this many.
+const ESTIMATE_EVERY: usize = 10;
+/// Most quantising threads (the decoding stays the slower side).
+const MOST_WORKERS: usize = 8;
+/// Input views kept for the decoder's surfaces.
+const VIEW_CACHE: usize = 32;
+/// Staging textures in turn: a picture is read back while later ones are still being
+/// scaled and copied, so the read rarely waits for the graphics card.
+const RING: usize = 3;
+
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+/// Writes the GIF of `src` (within `range`, if given) to `dst`, through a temporary file
+/// beside it that replaces `dst` at the end. `progress` gets 0 to 1 as the work goes and
+/// returns `false` to cancel. A cancelled or failed export leaves no file. Run it on a
+/// worker thread (it sets up multithreaded COM on the thread).
+pub fn export_gif(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: GifOptions,
+    dst: &Path,
+    progress: impl Fn(f32) -> bool,
+) -> Result<(), MediaError> {
+    let temp = temporary_path(dst);
+    let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
+    let result = (|| {
+        let file = std::fs::File::create(&temp).map_err(disk)?;
+        let done = encode(src, range, opts, 1, BufWriter::new(file), &progress)?;
+        let file = done.sink.into_inner().map_err(|e| disk(e.into_error()))?;
+        file.sync_all().map_err(disk)?;
+        drop(file);
+        if !progress(1.0) {
+            return Err(MediaError::Cancelled);
+        }
+        std::fs::rename(&temp, dst).map_err(disk)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// About how many bytes `export_gif` would write: every tenth GIF frame is made, and their
+/// size is scaled up to all the frames. `cancel` returning `true` stops it
+/// (`Err(Cancelled)`). Run it on a worker thread.
+pub fn estimate_gif_bytes(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: GifOptions,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, MediaError> {
+    let done = encode(src, range, opts, ESTIMATE_EVERY, Vec::new(), &|_| !cancel())?;
+    Ok(extrapolate(&done, done.frames as u64))
+}
+
+/// The bytes of a GIF of `frames` frames, from the frames `done` made (one in
+/// `ESTIMATE_EVERY`): its header, the frames' mean size times `frames`, the trailer.
+fn extrapolate(done: &Done<Vec<u8>>, frames: u64) -> u64 {
+    let total = done.sink.len() as u64;
+    // The trailer is one byte; the frames are what lies between it and the header.
+    let body = total.saturating_sub(done.header + 1);
+    let made = (done.made as u64).max(1);
+    done.header + body * frames / made + 1
+}
+
+/// About how many bytes `export_gif` would write at `width`, at High and at Low.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GifSizes {
+    /// At High (24 frames a second).
+    pub high: u64,
+    /// At Low (12 frames a second).
+    pub low: u64,
+}
+
+/// [`estimate_gif_bytes`] for both qualities at `width` from one decoding: Low's frame k is
+/// High's frame 2k (`gif_frames`), so Low's frames are half of High's, and each costs
+/// about what a High frame costs (every frame has its own palette; only the delay, of a
+/// fixed size, differs). Run it on a worker thread.
+pub fn estimate_gif_sizes(
+    src: &Path,
+    range: Option<TrimRange>,
+    width: u32,
+    max_seconds: u32,
+    cancel: impl Fn() -> bool,
+) -> Result<GifSizes, MediaError> {
+    let opts = GifOptions {
+        quality: GifQuality::High,
+        width,
+        max_seconds,
+    };
+    let done = encode(src, range, opts, ESTIMATE_EVERY, Vec::new(), &|_| !cancel())?;
+    let frames = done.frames as u64;
+    Ok(GifSizes {
+        high: extrapolate(&done, frames),
+        low: extrapolate(&done, frames.div_ceil(2)),
+    })
+}
+
+/// What `encode` made.
+struct Done<W> {
+    sink: W,
+    /// Bytes before the first frame (header, screen descriptor, loop extension).
+    header: u64,
+    /// GIF frames in the whole GIF.
+    frames: usize,
+    /// GIF frames actually written to `sink` (all, or one in `every`).
+    made: usize,
+}
+
+/// A frame for the quantisers: order, BGRA pixels, delay.
+type Job = (usize, Vec<u8>, u16);
+/// A frame for the writer: order, the finished frame (`None`: the frame before it again, for a
+/// source picture shown by several GIF frames), delay.
+type Made = (usize, Option<gif::Frame<'static>>, u16);
+
+/// Makes the GIF into `sink`, writing GIF frames 0, `every`, 2 `every`, ….
+fn encode<W: Write + Send>(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: GifOptions,
+    every: usize,
+    sink: W,
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<Done<W>, MediaError> {
+    if let Some(r) = range
+        && r.first > r.last
+    {
+        return Err(MediaError::Unsupported("empty GIF range"));
+    }
+    let _mf = MfRuntime::start()?;
+    let device = GraphicsDevice::new()?;
+    let mut video = Video::open(src, &device)?;
+    let size = gif_size(video.shown, opts.width);
+    let w16 = u16::try_from(size.w).map_err(|_| MediaError::Unsupported("GIF too wide"))?;
+    let h16 = u16::try_from(size.h).map_err(|_| MediaError::Unsupported("GIF too tall"))?;
+    let mut scaler = Scaler::new(device.device(), size)?;
+
+    let gif_fps = opts.quality.fps();
+    let fps = video.fps;
+    let first = range.map_or(0, |r| r.first);
+    // Frames in the range, bounded by the container's length (plus slack: the end of the
+    // decoded frames is what finally counts).
+    let in_clip = video
+        .duration
+        .map_or(u64::MAX, |d| {
+            frame_count(d, fps).saturating_add(u64::from(fps))
+        })
+        .saturating_sub(first);
+    let count = range
+        .map_or(u64::MAX, |r| r.last - r.first + 1)
+        .min(in_clip);
+    let picks: Vec<u64> = gif_frames(count, fps, gif_fps, opts.max_seconds)
+        .into_iter()
+        .map(|f| first + f)
+        .collect();
+    let delays = gif_delays(picks.len(), gif_fps);
+    if first > 0 {
+        video.seek(time_of(first, fps));
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .saturating_sub(1)
+        .clamp(1, MOST_WORKERS);
+    let stop = AtomicBool::new(false);
+    let stop = &stop;
+    let (job_tx, job_rx) = sync_channel::<Job>(workers * 2);
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let (done_tx, done_rx) = sync_channel::<Made>(workers * 2);
+
+    std::thread::scope(|s| {
+        let pool: Vec<_> = (0..workers)
+            .map(|_| {
+                let (rx, tx) = (Arc::clone(&job_rx), done_tx.clone());
+                s.spawn(move || quantise(&rx, &tx, w16, h16, stop))
+            })
+            .collect();
+        // Only the threads (and the decoder, until it ends) hold the channels' other ends:
+        // when they all stop, the side feeding them sees it instead of waiting forever.
+        drop(job_rx);
+        let writer = s.spawn(move || write_frames(sink, w16, h16, done_rx, stop));
+
+        let decoded = decode(
+            &mut video,
+            &mut scaler,
+            &picks,
+            &delays,
+            every,
+            (&job_tx, &done_tx),
+            progress,
+        );
+        drop((job_tx, done_tx));
+        if decoded.is_err() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let mut panicked = false;
+        for h in pool {
+            panicked |= h.join().is_err();
+        }
+        let written = writer
+            .join()
+            .map_err(|_| MediaError::Encoder("the GIF writer stopped".into()))?;
+        match (decoded, written) {
+            (Ok((frames, made)), Ok((sink, header, n))) => {
+                if panicked || n != made {
+                    Err(MediaError::Encoder("GIF frames went missing".into()))
+                } else if made == 0 {
+                    Err(MediaError::Unsupported("no frames to make a GIF of"))
+                } else {
+                    Ok(Done {
+                        sink,
+                        header,
+                        frames,
+                        made,
+                    })
+                }
+            }
+            (Err(MediaError::Cancelled), _) => Err(MediaError::Cancelled),
+            // A writer failure (a full disk) explains a decoder that found the queue closed;
+            // a writer told to stop says nothing about why.
+            (_, Err(e)) if !matches!(e, MediaError::Cancelled) => Err(e),
+            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+        }
+    })
+}
+
+/// Decodes the clip and sends the picked pictures to the quantisers (a picture shown again
+/// straight to the writer, as a repeat). Returns the GIF's frame count and how many were sent.
+fn decode(
+    video: &mut Video,
+    scaler: &mut Scaler,
+    picks: &[u64],
+    delays: &[u16],
+    every: usize,
+    (jobs, made): (&SyncSender<Job>, &SyncSender<Made>),
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<(usize, usize), MediaError> {
+    let stopped = || MediaError::Encoder("the GIF encoder stopped".into());
+    let fps = video.fps;
+    let mut pending = video.read()?;
+    let mut shown: Option<Decoded> = None;
+    let mut end: Ticks = pending.as_ref().map_or(0, |p| p.end);
+    // The time of the picture last sent: the same picture again is a repeat.
+    let mut last: Option<Ticks> = None;
+    // Pictures scaled and being copied back: staging slot, order, delay.
+    let mut in_flight = std::collections::VecDeque::with_capacity(RING);
+    let mut submitted = 0usize;
+    let mut sent = 0usize;
+    let mut frames = 0usize;
+    for (k, (&pick, &delay)) in picks.iter().zip(delays).enumerate() {
+        if !progress(k as f32 / picks.len() as f32) {
+            return Err(MediaError::Cancelled);
+        }
+        // The frame shown at `pick`: the last stored with a number at most `pick`.
+        while let Some(p) = pending.take_if(|p| nearest_frame(p.time, fps) <= pick) {
+            shown = Some(p);
+            pending = video.read()?;
+            if let Some(p) = &pending {
+                end = end.max(p.end);
+            }
+        }
+        // Past the last decoded picture's end: the clip is over.
+        if pending.is_none() && pick >= frame_count(end, fps) {
+            break;
+        }
+        let Some(picture) = shown.as_ref().or(pending.as_ref()) else {
+            break;
+        };
+        frames = k + 1;
+        if k % every != 0 {
+            continue;
+        }
+        if last == Some(picture.time) {
+            made.send((sent, None, delay)).map_err(|_| stopped())?;
+        } else {
+            let slot = submitted % RING;
+            scaler.submit(&picture.sample, video, slot)?;
+            submitted += 1;
+            last = Some(picture.time);
+            in_flight.push_back((slot, sent, delay));
+            // At most RING - 1 left in flight, so the next slot is free.
+            while in_flight.len() >= RING {
+                if let Some((slot, seq, delay)) = in_flight.pop_front() {
+                    let px = scaler.collect(slot)?;
+                    jobs.send((seq, px, delay)).map_err(|_| stopped())?;
+                }
+            }
+        }
+        sent += 1;
+    }
+    while let Some((slot, seq, delay)) = in_flight.pop_front() {
+        let px = scaler.collect(slot)?;
+        jobs.send((seq, px, delay)).map_err(|_| stopped())?;
+    }
+    Ok((frames, sent))
+}
+
+/// A quantising thread: BGRA to a palette frame, LZW-compressed.
+fn quantise(
+    jobs: &Mutex<Receiver<Job>>,
+    done: &SyncSender<Made>,
+    w: u16,
+    h: u16,
+    stop: &AtomicBool,
+) {
+    loop {
+        let job = match jobs.lock() {
+            Ok(rx) => rx.recv(),
+            Err(_) => return,
+        };
+        let Ok((seq, mut px, delay)) = job else {
+            return;
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        for p in px.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        // `px` holds exactly w * h pixels (the scaler's output) and the speed is in 1..=30,
+        // the two conditions `from_rgba_speed` checks.
+        let mut frame = gif::Frame::from_rgba_speed(w, h, &mut px, QUANT_SPEED);
+        frame.make_lzw_pre_encoded();
+        if done.send((seq, Some(frame), delay)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Counts the bytes written through it.
+struct Counting<W> {
+    inner: W,
+    n: u64,
+}
+
+impl<W: Write> Write for Counting<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn gif_err(e: gif::EncodingError) -> MediaError {
+    match e {
+        gif::EncodingError::Io(e) => MediaError::Disk(e.to_string()),
+        e => MediaError::Encoder(format!("GIF: {e}")),
+    }
+}
+
+/// The writing thread: the GIF header, then the frames in order. Returns the sink, the
+/// header's length and the frames written.
+fn write_frames<W: Write>(
+    sink: W,
+    w: u16,
+    h: u16,
+    frames: Receiver<Made>,
+    stop: &AtomicBool,
+) -> Result<(W, u64, usize), MediaError> {
+    let fail = |e| {
+        stop.store(true, Ordering::Relaxed);
+        gif_err(e)
+    };
+    let mut enc = gif::Encoder::new(Counting { inner: sink, n: 0 }, w, h, &[]).map_err(fail)?;
+    enc.set_repeat(gif::Repeat::Infinite).map_err(fail)?;
+    let header = enc.get_ref().n;
+    let (mut next, mut held) = (0usize, BTreeMap::new());
+    let mut previous: Option<gif::Frame<'static>> = None;
+    for (seq, f, delay) in frames {
+        if stop.load(Ordering::Relaxed) {
+            return Err(MediaError::Cancelled);
+        }
+        held.insert(seq, (f, delay));
+        while let Some((f, delay)) = held.remove(&next) {
+            let mut f = match f.or_else(|| previous.clone()) {
+                Some(f) => f,
+                None => return Err(MediaError::Encoder("a GIF repeat came first".into())),
+            };
+            f.delay = delay;
+            enc.write_lzw_pre_encoded_frame(&f).map_err(fail)?;
+            previous = Some(f);
+            next += 1;
+        }
+    }
+    let sink = enc.into_inner().map_err(fail)?;
+    Ok((sink.inner, header, next))
+}
+
+/// A decoded picture.
+struct Decoded {
+    sample: IMFSample,
+    time: Ticks,
+    end: Ticks,
+}
+
+/// The clip's video stream, decoded to NV12 (on the graphics card when it can).
+struct Video {
+    reader: IMFSourceReader,
+    fps: u8,
+    /// The picture's shown size (the decoder's buffer may be larger).
+    shown: Size,
+    /// The decoded buffer's size and row pitch, for pictures in system memory.
+    full: Size,
+    stride: Option<i32>,
+    duration: Option<Ticks>,
+}
+
+impl Video {
+    fn open(path: &Path, device: &GraphicsDevice) -> Result<Video, MediaError> {
+        let url = HSTRING::from(path.as_os_str());
+        let a = attributes(2)?;
+        // SAFETY: plain Media Foundation calls on objects this function owns; the device
+        // manager outlives the reader (the caller keeps `device` for the whole export).
+        unsafe {
+            a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, device.manager())
+                .map_err(mf("MF_SOURCE_READER_D3D_MANAGER"))?;
+            a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+                .map_err(mf("MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS"))?;
+            let reader = MFCreateSourceReaderFromURL(&url, &a)
+                .map_err(|e| MediaError::Disk(format!("{}: {e}", path.display())))?;
+            reader
+                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
+                .map_err(mf("SetStreamSelection"))?;
+            reader
+                .SetStreamSelection(VIDEO, true)
+                .map_err(mf("SetStreamSelection"))?;
+            let native = reader
+                .GetNativeMediaType(VIDEO, 0)
+                .map_err(mf("GetNativeMediaType"))?;
+            let (_, shown, _) = picture_layout(&native)?;
+            let fps = native
+                .GetUINT64(&MF_MT_FRAME_RATE)
+                .ok()
+                .and_then(|r| fps_from_ratio((r >> 32) as u32, r as u32))
+                .unwrap_or(FALLBACK_FPS);
+            let t = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(mf("type"))?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                .map_err(mf("type"))?;
+            reader
+                .SetCurrentMediaType(VIDEO, None, &t)
+                .map_err(mf("SetCurrentMediaType NV12"))?;
+            let current = reader
+                .GetCurrentMediaType(VIDEO)
+                .map_err(mf("GetCurrentMediaType"))?;
+            let (full, _, stride) = picture_layout(&current)?;
+            let duration = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .ok()
+                .and_then(|v| u64::try_from(&v).ok())
+                .and_then(|d| Ticks::try_from(d).ok())
+                .filter(|&d| d > 0);
+            if shown.w < 2 || shown.h < 2 {
+                return Err(MediaError::Unsupported("empty video"));
+            }
+            Ok(Video {
+                reader,
+                fps,
+                shown,
+                full,
+                stride,
+                duration,
+            })
+        }
+    }
+
+    /// Moves to the key frame at or before `t`. On failure decoding goes on from the start
+    /// (slower, same result).
+    fn seek(&mut self, t: Ticks) {
+        let mut at = PROPVARIANT::default();
+        // SAFETY: sets the tag and its matching member of a zeroed PROPVARIANT; the reader is
+        // live and the value outlives the call.
+        let r = unsafe {
+            let v = &mut *at.Anonymous.Anonymous;
+            v.vt = VT_I8;
+            v.Anonymous.hVal = t;
+            self.reader.SetCurrentPosition(&GUID::zeroed(), &at)
+        };
+        if let Err(e) = r {
+            tracing::warn!("GIF: seek failed ({e}); decoding from the start");
+        }
+    }
+
+    /// The next picture; `None` at the end.
+    fn read(&mut self) -> Result<Option<Decoded>, MediaError> {
+        loop {
+            let (mut flags, mut time) = (0u32, 0i64);
+            let mut sample = None;
+            // SAFETY: every out pointer is valid for the call.
+            unsafe {
+                self.reader.ReadSample(
+                    VIDEO,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut time),
+                    Some(&mut sample),
+                )
+            }
+            .map_err(mf("ReadSample"))?;
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err(MediaError::Encoder("the source reader failed".into()));
+            }
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                // SAFETY: plain getter on a live reader.
+                let t = unsafe { self.reader.GetCurrentMediaType(VIDEO) }
+                    .map_err(mf("GetCurrentMediaType"))?;
+                (self.full, _, self.stride) = picture_layout(&t)?;
+            }
+            if let Some(sample) = sample {
+                // SAFETY: plain getter on a live sample.
+                let d = unsafe { sample.GetSampleDuration() }
+                    .ok()
+                    .filter(|&d| d > 0)
+                    .unwrap_or(frame_duration(self.fps));
+                return Ok(Some(Decoded {
+                    sample,
+                    time,
+                    end: time + d,
+                }));
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// The D3D11 video processor: a decoded NV12 picture (BT.709 limited range) to BGRA at the
+/// GIF's size, read back.
+struct Scaler {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext1,
+    out: Size,
+    target: ID3D11Texture2D,
+    staging: Vec<ID3D11Texture2D>,
+    /// For the input size: enumerator, processor, the target's output view.
+    processor: Option<(
+        Size,
+        ID3D11VideoProcessorEnumerator,
+        ID3D11VideoProcessor,
+        ID3D11VideoProcessorOutputView,
+    )>,
+    views: Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorInputView)>,
+    /// An NV12 texture for pictures the decoder left in system memory.
+    upload: Option<(Size, ID3D11Texture2D)>,
+}
+
+fn texture(
+    device: &ID3D11Device,
+    size: Size,
+    format: DXGI_FORMAT,
+    usage: D3D11_USAGE,
+    bind: u32,
+    cpu: u32,
+) -> Result<ID3D11Texture2D, MediaError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.w,
+        Height: size.h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: usage,
+        BindFlags: bind,
+        CPUAccessFlags: cpu,
+        MiscFlags: 0,
+    };
+    let mut t = None;
+    // SAFETY: `desc` is valid; no initial data; the out pointer is valid.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
+        .map_err(|e| dev_err("CreateTexture2D", &e))?;
+    t.ok_or(MediaError::Unsupported("no texture"))
+}
+
+impl Scaler {
+    fn new(device: &ID3D11Device, out: Size) -> Result<Scaler, MediaError> {
+        let vdev: ID3D11VideoDevice = device
+            .cast()
+            .map_err(|e| dev_err("ID3D11VideoDevice", &e))?;
+        // SAFETY: plain getter on a live device.
+        let ctx = unsafe { device.GetImmediateContext() }.map_err(|e| dev_err("context", &e))?;
+        let vctx: ID3D11VideoContext1 =
+            ctx.cast().map_err(|e| dev_err("ID3D11VideoContext1", &e))?;
+        let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+        Ok(Scaler {
+            device: device.clone(),
+            target: texture(
+                device,
+                out,
+                bgra,
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+                0,
+            )?,
+            staging: (0..RING)
+                .map(|_| {
+                    texture(
+                        device,
+                        out,
+                        bgra,
+                        D3D11_USAGE_STAGING,
+                        0,
+                        D3D11_CPU_ACCESS_READ.0 as u32,
+                    )
+                })
+                .collect::<Result<_, _>>()?,
+            ctx,
+            vdev,
+            vctx,
+            out,
+            processor: None,
+            views: Vec::new(),
+            upload: None,
+        })
+    }
+
+    /// The processor for NV12 inputs of `size`, made again when the size changes.
+    fn processor(
+        &mut self,
+        size: Size,
+    ) -> Result<
+        (
+            ID3D11VideoProcessorEnumerator,
+            ID3D11VideoProcessor,
+            ID3D11VideoProcessorOutputView,
+        ),
+        MediaError,
+    > {
+        if let Some((s, e, p, o)) = &self.processor
+            && *s == size
+        {
+            return Ok((e.clone(), p.clone(), o.clone()));
+        }
+        self.views.clear();
+        let rate = DXGI_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: size.w,
+            InputHeight: size.h,
+            OutputFrameRate: rate,
+            OutputWidth: self.out.w,
+            OutputHeight: self.out.h,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+        };
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: self.out.w as i32,
+            bottom: self.out.h as i32,
+        };
+        let ov = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        // SAFETY: `desc`, `ov` and the rectangle outlive the calls; the out pointer is valid;
+        // the processor and target are live.
+        let (e, p, o) = unsafe {
+            let e = self
+                .vdev
+                .CreateVideoProcessorEnumerator(&desc)
+                .map_err(|e| dev_err("CreateVideoProcessorEnumerator", &e))?;
+            let p = self
+                .vdev
+                .CreateVideoProcessor(&e, 0)
+                .map_err(|e| dev_err("CreateVideoProcessor", &e))?;
+            let mut o = None;
+            self.vdev
+                .CreateVideoProcessorOutputView(&self.target, &e, &ov, Some(&mut o))
+                .map_err(|e| dev_err("CreateVideoProcessorOutputView", &e))?;
+            let o = o.ok_or(MediaError::Unsupported("no output view"))?;
+            let v = &self.vctx;
+            v.VideoProcessorSetStreamFrameFormat(&p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            v.VideoProcessorSetStreamAutoProcessingMode(&p, 0, false);
+            v.VideoProcessorSetStreamColorSpace1(
+                &p,
+                0,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+            v.VideoProcessorSetOutputColorSpace1(&p, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            v.VideoProcessorSetStreamDestRect(&p, 0, true, Some(&full));
+            v.VideoProcessorSetOutputTargetRect(&p, true, Some(&full));
+            (e, p, o)
+        };
+        self.processor = Some((size, e.clone(), p.clone(), o.clone()));
+        Ok((e, p, o))
+    }
+
+    /// Scales the decoded `sample` to the GIF's size and starts copying it into staging
+    /// texture `slot`; `collect(slot)` reads it.
+    fn submit(&mut self, sample: &IMFSample, video: &Video, slot: usize) -> Result<(), MediaError> {
+        let (input, slice) = match gpu_surface(sample) {
+            Some(s) => s,
+            None => (self.upload_nv12(sample, video)?, 0),
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the out pointer is valid.
+        unsafe { input.GetDesc(&mut desc) };
+        let (e, p, output) = self.processor(Size {
+            w: desc.Width,
+            h: desc.Height,
+        })?;
+        let view = match self
+            .views
+            .iter()
+            .find(|(t, s, _)| *t == input && *s == slice)
+        {
+            Some((_, _, v)) => v.clone(),
+            None => {
+                let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: slice,
+                        },
+                    },
+                };
+                let mut v = None;
+                // SAFETY: `vd` and the out pointer are valid; `e` made the processor.
+                unsafe {
+                    self.vdev
+                        .CreateVideoProcessorInputView(&input, &e, &vd, Some(&mut v))
+                }
+                .map_err(|e| dev_err("CreateVideoProcessorInputView", &e))?;
+                let v = v.ok_or(MediaError::Unsupported("no input view"))?;
+                if self.views.len() >= VIEW_CACHE {
+                    self.views.clear();
+                }
+                // The cache holds the texture too, so its address cannot be reused meanwhile.
+                self.views.push((input.clone(), slice, v.clone()));
+                v
+            }
+        };
+        let part = RECT {
+            left: 0,
+            top: 0,
+            right: video.shown.w.min(desc.Width) as i32,
+            bottom: video.shown.h.min(desc.Height) as i32,
+        };
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(view)),
+            ..Default::default()
+        };
+        // SAFETY: the processor, views, rectangle and stream are live for the calls.
+        let r = unsafe {
+            self.vctx
+                .VideoProcessorSetStreamSourceRect(&p, 0, true, Some(&part));
+            self.vctx
+                .VideoProcessorBlt(&p, &output, 0, std::slice::from_ref(&stream))
+        };
+        // SAFETY: `pInputSurface` was set above and is dropped once.
+        unsafe { std::mem::ManuallyDrop::drop(&mut stream.pInputSurface) };
+        r.map_err(|e| dev_err("VideoProcessorBlt", &e))?;
+        let staging = self
+            .staging
+            .get(slot)
+            .ok_or(MediaError::Unsupported("no staging slot"))?;
+        // SAFETY: both textures are live and alike (BGRA at `out`).
+        unsafe { self.ctx.CopyResource(staging, &self.target) };
+        Ok(())
+    }
+
+    /// The picture `submit` put in staging texture `slot`, as BGRA rows of `out.w * 4` bytes
+    /// (waits for the graphics card if the copy is not done yet).
+    fn collect(&mut self, slot: usize) -> Result<Vec<u8>, MediaError> {
+        let staging = self
+            .staging
+            .get(slot)
+            .ok_or(MediaError::Unsupported("no staging slot"))?;
+        let row = self.out.w as usize * 4;
+        let mut out = vec![0u8; row * self.out.h as usize];
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the staging texture is live, `out` sized; while mapped, each of the `out.h`
+        // rows read lies within the mapping (`RowPitch` apart, `row` bytes each, row <= pitch).
+        unsafe {
+            self.ctx
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                .map_err(|e| dev_err("Map", &e))?;
+            let pitch = m.RowPitch as usize;
+            if pitch >= row {
+                for (y, dst) in out.chunks_exact_mut(row).enumerate() {
+                    let src = m.pData.cast::<u8>().add(y * pitch);
+                    std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), row);
+                }
+            }
+            self.ctx.Unmap(staging, 0);
+            if pitch < row {
+                return Err(MediaError::Unsupported("staging rows too short"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A system-memory NV12 picture (software decoding) copied into an NV12 texture.
+    fn upload_nv12(
+        &mut self,
+        sample: &IMFSample,
+        video: &Video,
+    ) -> Result<ID3D11Texture2D, MediaError> {
+        let full = video.full;
+        let tex = match &self.upload {
+            Some((s, t)) if *s == full => t.clone(),
+            _ => {
+                let t = texture(
+                    &self.device,
+                    full,
+                    DXGI_FORMAT_NV12,
+                    D3D11_USAGE_DEFAULT,
+                    D3D11_BIND_RENDER_TARGET.0 as u32,
+                    0,
+                )?;
+                self.upload = Some((full, t.clone()));
+                t
+            }
+        };
+        let needed = |pitch: usize| pitch * full.h as usize * 3 / 2;
+        // SAFETY: the buffer stays locked while D3D copies from it; the copy reads the luma
+        // rows then the chroma rows (half as many), `pitch` apart, from `p`, which is what an
+        // NV12 buffer of `full` holds; `len` is the bytes the lock gave from `p` on, and a
+        // buffer shorter than the copy is refused before it.
+        unsafe {
+            let buf = sample
+                .ConvertToContiguousBuffer()
+                .map_err(mf("ConvertToContiguousBuffer"))?;
+            let two_d = buf.cast::<IMF2DBuffer2>().ok();
+            let (mut p, pitch, len);
+            match &two_d {
+                Some(b) => {
+                    let (mut first, mut start, mut total) =
+                        (std::ptr::null_mut::<u8>(), std::ptr::null_mut::<u8>(), 0u32);
+                    let mut row_pitch = 0i32;
+                    b.Lock2DSize(
+                        MF2DBuffer_LockFlags_Read,
+                        &mut first,
+                        &mut row_pitch,
+                        &mut start,
+                        &mut total,
+                    )
+                    .map_err(mf("Lock2DSize"))?;
+                    p = first;
+                    pitch = row_pitch;
+                    // Bytes from the first row to the buffer's end (0 if it lies outside).
+                    let before = (first as usize).wrapping_sub(start as usize);
+                    len = (total as usize).saturating_sub(before);
+                }
+                None => {
+                    let mut total = 0u32;
+                    p = std::ptr::null_mut::<u8>();
+                    buf.Lock(&mut p, None, Some(&mut total))
+                        .map_err(mf("Lock"))?;
+                    len = total as usize;
+                    pitch = video.stride.unwrap_or(full.w as i32);
+                }
+            }
+            let ok = pitch > 0 && len >= needed(pitch as usize);
+            if ok {
+                self.ctx
+                    .UpdateSubresource(&tex, 0, None, p.cast(), pitch as u32, 0);
+            }
+            match &two_d {
+                Some(b) => b.Unlock2D().map_err(mf("Unlock2D"))?,
+                None => buf.Unlock().map_err(mf("Unlock"))?,
+            }
+            if !ok {
+                return Err(MediaError::Unsupported("unexpected NV12 buffer"));
+            }
+        }
+        Ok(tex)
+    }
+}
+
+/// The texture and array slice behind a decoder's GPU sample; `None` for one in system
+/// memory.
+fn gpu_surface(s: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
+    // SAFETY: the IID and out pointer match; `from_raw` takes the reference it returned.
+    unsafe {
+        let b: IMFDXGIBuffer = s.GetBufferByIndex(0).ok()?.cast().ok()?;
+        let mut p = std::ptr::null_mut();
+        b.GetResource(&ID3D11Texture2D::IID, &mut p).ok()?;
+        let t = ID3D11Texture2D::from_raw(p);
+        Some((t, b.GetSubresourceIndex().ok()?))
+    }
+}

@@ -1,0 +1,166 @@
+//! HDR to normal colours. Pure.
+//!
+//! An HDR monitor's desktop arrives as scRGB in half floats: linear light with sRGB primaries,
+//! where 1.0 is 80 nits. Windows shows normal (SDR) content at the monitor's SDR white level,
+//! so that level is what becomes white here. Brighter values are clipped, each channel on its
+//! own, and values below 0 (colours outside sRGB) become 0.
+
+/// scRGB 1.0 in nits.
+const SCRGB_ONE_NITS: f32 = 80.0;
+
+/// Converts one scRGB pixel to 8-bit sRGB, keeping the channel order (`[r, g, b, a]` in gives
+/// `[r, g, b, a]` out). `sdr_white_nits` is the monitor's SDR white level; a value that is not
+/// a positive number counts as 80 nits. Never panics: NaN becomes 0 and infinity 255.
+pub fn scrgb_to_srgb8(rgba: [f32; 4], sdr_white_nits: f32) -> [u8; 4] {
+    let white = white_scale(sdr_white_nits);
+    [
+        encode(rgba[0] / white),
+        encode(rgba[1] / white),
+        encode(rgba[2] / white),
+        alpha8(rgba[3]),
+    ]
+}
+
+/// The scRGB value that is SDR white.
+fn white_scale(sdr_white_nits: f32) -> f32 {
+    if sdr_white_nits.is_finite() && sdr_white_nits > 0.0 {
+        sdr_white_nits / SCRGB_ONE_NITS
+    } else {
+        1.0
+    }
+}
+
+/// Linear light, 0 to 1, to an sRGB byte. Clips outside 0 to 1; NaN gives 0.
+fn encode(v: f32) -> u8 {
+    if v.is_nan() || v <= 0.0 {
+        return 0;
+    }
+    if v >= 1.0 {
+        return 255;
+    }
+    let srgb = if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Alpha, 0 to 1, to a byte. Clips; NaN gives 0.
+fn alpha8(a: f32) -> u8 {
+    if a.is_nan() || a <= 0.0 {
+        return 0;
+    }
+    (a.min(1.0) * 255.0).round() as u8
+}
+
+/// IEEE half float bits to `f32`, exactly.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let mantissa = f32::from(h & 0x3ff);
+    let magnitude = match exponent {
+        0 => mantissa * 2f32.powi(-24),
+        0x1f if mantissa == 0.0 => f32::INFINITY,
+        0x1f => f32::NAN,
+        e => (1.0 + mantissa / 1024.0) * 2f32.powi(e - 15),
+    };
+    sign * magnitude
+}
+
+/// [`scrgb_to_srgb8`] for every half-float value at once, for converting whole frames fast.
+pub(crate) struct HalfToSrgb8 {
+    colour: Vec<u8>,
+    alpha: Vec<u8>,
+}
+
+impl HalfToSrgb8 {
+    /// The tables for one SDR white level.
+    pub(crate) fn new(sdr_white_nits: f32) -> Self {
+        let white = white_scale(sdr_white_nits);
+        let colour = (0..=u16::MAX)
+            .map(|h| encode(half_to_f32(h) / white))
+            .collect();
+        let alpha = (0..=u16::MAX).map(|h| alpha8(half_to_f32(h))).collect();
+        HalfToSrgb8 { colour, alpha }
+    }
+
+    /// Converts one row: `src` holds `R16G16B16A16_FLOAT` pixels as little-endian bytes,
+    /// `dst` receives BGRA8 pixels. Stops at the shorter of the two.
+    pub(crate) fn convert_row(&self, src: &[u8], dst: &mut [u8]) {
+        let half = |px: &[u8; 8], i: usize| usize::from(u16::from_le_bytes([px[i], px[i + 1]]));
+        for (s, d) in src
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let at = |i: usize, table: &[u8]| table.get(half(s, i)).copied().unwrap_or(0);
+            *d = [
+                at(4, &self.colour),
+                at(2, &self.colour),
+                at(0, &self.colour),
+                at(6, &self.alpha),
+            ];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrgb_maps_to_srgb_bytes() {
+        for (rgba, sdr_white_nits, expected) in [
+            // SDR white: 200 nits = 2.5 in scRGB.
+            ([2.5, 2.5, 2.5, 1.0], 200.0, [255, 255, 255, 255]),
+            ([0.0, 0.0, 0.0, 1.0], 200.0, [0, 0, 0, 255]),
+            // Linear 0.214 is sRGB 127.5: the sRGB curve, not a straight line.
+            ([0.535, 0.535, 0.535, 1.0], 200.0, [127, 127, 127, 255]),
+            // Highlights clip without wrapping.
+            ([12.0, 6.0, 3.0, 1.0], 200.0, [255, 255, 255, 255]),
+            // Outside sRGB, NaN and infinity: no panic.
+            ([-1.0, f32::NAN, f32::INFINITY, 0.5], 80.0, [0, 0, 255, 128]),
+            // A white level that is not a positive number counts as 80 nits.
+            ([1.0, 1.0, 1.0, 1.0], f32::NAN, [255, 255, 255, 255]),
+        ] {
+            assert_eq!(scrgb_to_srgb8(rgba, sdr_white_nits), expected, "{rgba:?}");
+        }
+    }
+
+    #[test]
+    fn half_floats_decode_exactly() {
+        assert_eq!(half_to_f32(0x3c00), 1.0);
+        assert_eq!(half_to_f32(0x4100), 2.5);
+        assert_eq!(half_to_f32(0xbc00), -1.0);
+        assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(half_to_f32(0x7c00), f32::INFINITY);
+        assert!(half_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn table_row_matches_the_function_and_swaps_to_bgra() {
+        let table = HalfToSrgb8::new(200.0);
+        // Pixels: (r 2.5, g 0.5, b -1, a 1) and (r NaN, g inf, b 1, a 0.5).
+        let halves: [u16; 8] = [
+            0x4100, 0x3800, 0xbc00, 0x3c00, 0x7e00, 0x7c00, 0x3c00, 0x3800,
+        ];
+        let src: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let mut dst = [0u8; 8];
+        table.convert_row(&src, &mut dst);
+        for (i, px) in dst.as_chunks::<4>().0.iter().enumerate() {
+            let q = &halves[i * 4..i * 4 + 4];
+            let f = scrgb_to_srgb8(
+                [
+                    half_to_f32(q[0]),
+                    half_to_f32(q[1]),
+                    half_to_f32(q[2]),
+                    half_to_f32(q[3]),
+                ],
+                200.0,
+            );
+            assert_eq!(*px, [f[2], f[1], f[0], f[3]], "pixel {i}");
+        }
+    }
+}

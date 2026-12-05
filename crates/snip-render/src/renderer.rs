@@ -1,0 +1,2275 @@
+//! The device, the targets painted into, and images.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use snip_geometry::{Bitmap, Rect, RectF, Size};
+use snip_win::WinError;
+use windows::Win32::Foundation::{
+    CloseHandle, D2DERR_RECREATE_TARGET, HANDLE, HMODULE, HWND, POINT, RECT, WAIT_OBJECT_0,
+};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
+    D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_MULTI_THREADED,
+    D2D1_LINE_JOIN_ROUND, D2D1_MAP_OPTIONS_READ, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_STROKE_TRANSFORM_TYPE_NORMAL, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1DeviceContext1, ID2D1Factory1,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
+    DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCompositionCreateDevice, IDCompositionDevice,
+    IDCompositionEffect, IDCompositionEffectGroup, IDCompositionSurface, IDCompositionTarget,
+    IDCompositionVisual, IDCompositionVisual2,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_PIXEL_GEOMETRY_FLAT,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWriteCreateFactory, IDWriteFactory,
+    IDWriteRenderingParams,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_FRAME_PRESENTATION_MODE_COMPOSED,
+    DXGI_FRAME_PRESENTATION_MODE_NONE, DXGI_FRAME_PRESENTATION_MODE_OVERLAY, DXGI_FRAME_STATISTICS,
+    DXGI_FRAME_STATISTICS_MEDIA, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
+    IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
+    IDXGISwapChainMedia,
+};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::core::Interface;
+
+use crate::easing::CubicCurve;
+use crate::painter::{FormatCache, InkCache, Painter, Scratch};
+
+/// Maps a `windows` error to a [`WinError`] with `context`.
+pub(crate) fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
+    move |e| WinError::new(context, e.code().0)
+}
+
+/// The error of every call made on a lost device.
+fn lost() -> WinError {
+    WinError::new("render: graphics device lost", DXGI_ERROR_DEVICE_REMOVED.0)
+}
+
+/// Whether `code` says the device is gone and everything on it must be made again.
+pub(crate) fn is_loss(code: i32) -> bool {
+    [
+        D2DERR_RECREATE_TARGET,
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+    ]
+    .iter()
+    .any(|c| c.0 == code)
+}
+
+/// Which renderer draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// The graphics card that drives the primary monitor.
+    Hardware,
+    /// Windows' software renderer (WARP). Deterministic, so picture tests use it.
+    Software,
+}
+
+/// One Direct3D device with its Direct2D device. Shared by the renderer and everything
+/// made on it, so each can tell when the device is gone.
+pub(crate) struct DeviceState {
+    pub(crate) d3d: ID3D11Device,
+    d2d: ID2D1Device,
+    /// A device context used only to make images; Direct2D bitmaps work in every
+    /// device context of the same Direct2D device.
+    resources: ID2D1DeviceContext,
+    lost: Cell<bool>,
+    /// Pictures copied to the graphics card ([`Renderer::image`]) and read back from it
+    /// ([`Target::read_back`]), for tests that count them.
+    #[cfg(feature = "test-support")]
+    copies: Cell<(usize, usize)>,
+    /// Staging textures of [`ReadBack`]s alive on this device, for tests.
+    #[cfg(feature = "test-support")]
+    staging: Cell<usize>,
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// Devices made on this thread ([`Renderer::devices_made`]), for tests.
+    static DEVICES_MADE: Cell<usize> = const { Cell::new(0) };
+    /// The hardware device fails as on a PC without a working graphics card
+    /// ([`Renderer::fail_hardware`]), for tests.
+    static HARDWARE_FAILS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The hardware device of [`DeviceState::create`], failing when a test asks it to.
+fn hardware_or_test_failure(video: bool) -> Result<ID3D11Device, WinError> {
+    #[cfg(feature = "test-support")]
+    if HARDWARE_FAILS.with(Cell::get) {
+        return Err(lost());
+    }
+    hardware_device(video)
+}
+
+impl DeviceState {
+    fn create(
+        factory: &ID2D1Factory1,
+        backend: Backend,
+        video: bool,
+    ) -> Result<(DeviceState, Backend), WinError> {
+        #[cfg(feature = "test-support")]
+        DEVICES_MADE.with(|n| n.set(n.get() + 1));
+        let (d3d, used) = match backend {
+            Backend::Software => (
+                create_d3d(None, D3D_DRIVER_TYPE_WARP, video)?,
+                Backend::Software,
+            ),
+            Backend::Hardware => match hardware_or_test_failure(video) {
+                Ok(d) => (d, Backend::Hardware),
+                // Without a graphics card, Windows' software renderer is used.
+                Err(_) => (
+                    create_d3d(None, D3D_DRIVER_TYPE_WARP, video)?,
+                    Backend::Software,
+                ),
+            },
+        };
+        Ok((DeviceState::on(factory, d3d)?, used))
+    }
+
+    /// The Direct2D device and its resource context on the Direct3D device `d3d`.
+    fn on(factory: &ID2D1Factory1, d3d: ID3D11Device) -> Result<DeviceState, WinError> {
+        let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
+        // SAFETY: `dxgi` is a live device of this thread; the calls only read it.
+        let (d2d, resources) = unsafe {
+            let d2d = factory
+                .CreateDevice(&dxgi)
+                .map_err(win("render: ID2D1Factory1::CreateDevice"))?;
+            let resources = d2d
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(win("render: CreateDeviceContext"))?;
+            (d2d, resources)
+        };
+        Ok(DeviceState {
+            d3d,
+            d2d,
+            resources,
+            lost: Cell::new(false),
+            #[cfg(feature = "test-support")]
+            copies: Cell::new((0, 0)),
+            #[cfg(feature = "test-support")]
+            staging: Cell::new(0),
+        })
+    }
+
+    fn is_lost(&self) -> bool {
+        // SAFETY: a plain query on a live device.
+        self.lost.get() || unsafe { self.d3d.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// Counts a copy to the graphics card (`up`) or back from it.
+    #[cfg(feature = "test-support")]
+    fn count(&self, up: bool) {
+        let (to, from) = self.copies.get();
+        self.copies
+            .set(if up { (to + 1, from) } else { (to, from + 1) });
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    fn count(&self, _up: bool) {}
+
+    pub(crate) fn mark_lost(&self) {
+        self.lost.set(true);
+    }
+
+    fn check(&self) -> Result<(), WinError> {
+        if self.is_lost() { Err(lost()) } else { Ok(()) }
+    }
+}
+
+/// Creates a D3D11 device with BGRA support (needed by Direct2D), with the device's
+/// immediate context protected for use from more than one thread. With `video`, it asks for
+/// video support too (Media Foundation decodes and encodes on it), and goes without it when
+/// the driver refuses.
+fn create_d3d(
+    adapter: Option<&IDXGIAdapter>,
+    kind: D3D_DRIVER_TYPE,
+    video: bool,
+) -> Result<ID3D11Device, WinError> {
+    if video {
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        if let Ok(device) = create_d3d_with(adapter, kind, flags) {
+            return Ok(device);
+        }
+    }
+    create_d3d_with(adapter, kind, D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+}
+
+fn create_d3d_with(
+    adapter: Option<&IDXGIAdapter>,
+    kind: D3D_DRIVER_TYPE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<ID3D11Device, WinError> {
+    let levels = [
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    ];
+    let mut device = None;
+    // SAFETY: every pointer refers to a live local; `adapter` is a live adapter or none.
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            kind,
+            HMODULE::default(),
+            flags,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }
+    .map_err(win("render: D3D11CreateDevice"))?;
+    let device: ID3D11Device = device.ok_or(WinError::new("render: D3D11CreateDevice", 0))?;
+    protect(&device);
+    Ok(device)
+}
+
+/// Protects `device`'s immediate context for use from more than one thread: capture
+/// (snip-capture) uses the same device, possibly from its worker thread.
+fn protect(device: &ID3D11Device) {
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        // SAFETY: a flag on a live device; the old value it returns is not needed.
+        let _ = unsafe { mt.SetMultithreadProtected(true) };
+    }
+}
+
+/// The Direct2D and DirectWrite factories, and the fixed text settings.
+fn factories() -> Result<(ID2D1Factory1, IDWriteFactory, IDWriteRenderingParams), WinError> {
+    // SAFETY: factory creation with no options; nothing is borrowed.
+    let (factory, dwrite) = unsafe {
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)
+            .map_err(win("render: D2D1CreateFactory"))?;
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+            .map_err(win("render: DWriteCreateFactory"))?;
+        (factory, dwrite)
+    };
+    // Fixed text settings, so text looks the same whatever the user's ClearType settings,
+    // and picture tests do not depend on them: grayscale, natural symmetric.
+    // SAFETY: plain values into a live factory.
+    let text_params = unsafe {
+        dwrite.CreateCustomRenderingParams(
+            1.8,
+            0.5,
+            0.0,
+            DWRITE_PIXEL_GEOMETRY_FLAT,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+        )
+    }
+    .map_err(win("render: CreateCustomRenderingParams"))?;
+    Ok((factory, dwrite, text_params))
+}
+
+/// The device on the adapter that drives the primary monitor, or on the default adapter
+/// when no adapter reports that monitor (for example in a remote session).
+fn hardware_device(video: bool) -> Result<ID3D11Device, WinError> {
+    match primary_adapter() {
+        Some(adapter) => create_d3d(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, video)
+            .or_else(|_| create_d3d(None, D3D_DRIVER_TYPE_HARDWARE, video)),
+        None => create_d3d(None, D3D_DRIVER_TYPE_HARDWARE, video),
+    }
+}
+
+fn primary_adapter() -> Option<IDXGIAdapter> {
+    // SAFETY: plain queries; the loops stop at the first index the factory rejects.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut a = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(a) {
+            let mut o = 0;
+            while let Ok(output) = adapter.EnumOutputs(o) {
+                if output.GetDesc().is_ok_and(|d| d.Monitor == primary) {
+                    return adapter.cast().ok();
+                }
+                o += 1;
+            }
+            a += 1;
+        }
+        None
+    }
+}
+
+/// The device, Direct2D factory and text factory. Made at start-up and kept.
+///
+/// Not `Send`: it lives on the UI thread. Every window there can hold the same one (in an
+/// `Rc`), each with its own targets and images. When the graphics card resets, every call
+/// fails with a lost-device error ([`Renderer::device_lost`] turns true); whoever sees it
+/// first calls [`Renderer::recover_if_lost`], which makes one new device for all of them,
+/// and [`Renderer::generation`] changes: each holder then makes its targets and images
+/// again.
+pub struct Renderer {
+    requested: Backend,
+    /// Made on the video helper's device ([`Renderer::with_device`]): a device made after a
+    /// reset has video support too.
+    video: bool,
+    used: Cell<Backend>,
+    factory: ID2D1Factory1,
+    dwrite: IDWriteFactory,
+    text_params: IDWriteRenderingParams,
+    dev: RefCell<Rc<DeviceState>>,
+    /// How many devices were made after the first ([`Renderer::generation`]).
+    generation: Cell<u64>,
+}
+
+impl std::fmt::Debug for Renderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Renderer")
+            .field("backend", &self.used.get())
+            .field("generation", &self.generation.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Renderer {
+    /// Makes the device and factories.
+    ///
+    /// `Hardware` uses the adapter that drives the primary monitor and falls back to
+    /// Windows' software renderer when no graphics card works; see
+    /// [`Renderer::backend`].
+    pub fn new(backend: Backend) -> Result<Renderer, WinError> {
+        let (factory, dwrite, text_params) = factories()?;
+        let (dev, used) = DeviceState::create(&factory, backend, false)?;
+        Ok(Renderer {
+            requested: backend,
+            video: false,
+            used: Cell::new(used),
+            factory,
+            dwrite,
+            text_params,
+            dev: RefCell::new(Rc::new(dev)),
+            generation: Cell::new(0),
+        })
+    }
+
+    /// Makes the factories on `device`, made elsewhere with
+    /// `D3D11_CREATE_DEVICE_BGRA_SUPPORT` (Direct2D needs it), so what it paints is on that
+    /// device: the video helper's, made for Media Foundation too. Its immediate context is
+    /// made multithread-protected, as [`Renderer::new`]'s is. After a graphics reset,
+    /// [`Renderer::recover_if_lost`] makes a hardware device of its own, as for
+    /// [`Renderer::new`] but with video support when the driver gives it: the device's owner
+    /// then takes the new [`Renderer::device`].
+    pub fn with_device(device: &ID3D11Device) -> Result<Renderer, WinError> {
+        let (factory, dwrite, text_params) = factories()?;
+        protect(device);
+        let dev = DeviceState::on(&factory, device.clone())?;
+        Ok(Renderer {
+            requested: Backend::Hardware,
+            video: true,
+            used: Cell::new(Backend::Hardware),
+            factory,
+            dwrite,
+            text_params,
+            dev: RefCell::new(Rc::new(dev)),
+            generation: Cell::new(0),
+        })
+    }
+
+    /// The device now (it changes when [`Renderer::recover_if_lost`] makes a new one).
+    fn dev(&self) -> Rc<DeviceState> {
+        Rc::clone(&self.dev.borrow())
+    }
+
+    /// The backend in use: `Software` after a fallback from `Hardware`.
+    pub fn backend(&self) -> Backend {
+        self.used.get()
+    }
+
+    /// The Direct3D 11 device everything is painted with. Capture makes the frozen
+    /// screen's textures on it, so they can be drawn with [`Renderer::texture_image`].
+    ///
+    /// Its immediate context is multithread-protected. It changes after
+    /// [`Renderer::recover_if_lost`].
+    pub fn device(&self) -> ID3D11Device {
+        self.dev().d3d.clone()
+    }
+
+    /// Changes each time a new device is made ([`Renderer::recover_if_lost`]): targets
+    /// and images made at another generation are on a device that is gone.
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    /// How many devices were made on this thread so far (each [`Renderer::new`] and each
+    /// recovery), for tests that check none more is made.
+    #[cfg(feature = "test-support")]
+    pub fn devices_made() -> usize {
+        DEVICES_MADE.with(Cell::get)
+    }
+
+    /// How many pictures were copied to the graphics card ([`Renderer::image`]) and read
+    /// back from it ([`Target::read_back`]) on this device, for tests.
+    #[cfg(feature = "test-support")]
+    pub fn copies(&self) -> (usize, usize) {
+        self.dev().copies.get()
+    }
+
+    /// How many read-backs' staging textures ([`Target::start_read_back`]) are alive on
+    /// this device, for tests that check none is kept.
+    #[cfg(feature = "test-support")]
+    pub fn staging_textures(&self) -> usize {
+        self.dev().staging.get()
+    }
+
+    /// Whether the graphics device was lost (a graphics card reset or removal).
+    pub fn device_lost(&self) -> bool {
+        self.dev.borrow().is_lost()
+    }
+
+    /// Makes a new device after a graphics reset. Targets and images made before stay
+    /// unusable and must be made again.
+    pub fn recover(&mut self) -> Result<(), WinError> {
+        self.renew()
+    }
+
+    /// Makes a new device if the one in use was lost, for every holder of this renderer
+    /// at once: true when it did (the [`Renderer::generation`] changed). A holder that
+    /// comes later finds the new device and makes nothing. Targets and images made before
+    /// stay unusable and must be made again.
+    pub fn recover_if_lost(&self) -> Result<bool, WinError> {
+        if !self.device_lost() {
+            return Ok(false);
+        }
+        self.renew().map(|()| true)
+    }
+
+    fn renew(&self) -> Result<(), WinError> {
+        let (dev, used) = DeviceState::create(&self.factory, self.requested, self.video)?;
+        *self.dev.borrow_mut() = Rc::new(dev);
+        self.used.set(used);
+        self.generation.set(self.generation.get() + 1);
+        Ok(())
+    }
+
+    /// The GPU scheduling priority of the device's work, relative to other programs' (-7
+    /// to 7, 0 normal), or `None` when it cannot be read.
+    pub fn gpu_priority(&self) -> Option<i32> {
+        let dxgi: IDXGIDevice = self.dev().d3d.cast().ok()?;
+        // SAFETY: a plain query on a live device.
+        unsafe { dxgi.GetGPUThreadPriority() }.ok()
+    }
+
+    /// Sets the GPU scheduling priority of the device's work (`IDXGIDevice::
+    /// SetGPUThreadPriority`, relative mode: -7 to 7, 0 normal). False when Windows refuses
+    /// it.
+    pub fn set_gpu_priority(&self, priority: i32) -> bool {
+        let Ok(dxgi) = self.dev().d3d.cast::<IDXGIDevice>() else {
+            return false;
+        };
+        // SAFETY: a plain value on a live device.
+        unsafe { dxgi.SetGPUThreadPriority(priority) }.is_ok()
+    }
+
+    /// Makes every hardware device this thread asks for next fail (`true`) as on a PC
+    /// without a working graphics card, or work again (`false`), for tests of the
+    /// software fallback.
+    #[cfg(feature = "test-support")]
+    pub fn fail_hardware(fails: bool) {
+        HARDWARE_FAILS.with(|f| f.set(fails));
+    }
+
+    /// Marks the device as lost, as a graphics card reset would, without touching the
+    /// graphics card.
+    #[cfg(feature = "test-support")]
+    pub fn simulate_device_lost(&self) {
+        self.dev().mark_lost();
+    }
+
+    /// An off-screen target of `size` (at least 1×1), for picture tests and painting
+    /// that is read back.
+    pub fn offscreen(&self, size: Size) -> Result<Target, WinError> {
+        self.dev().check()?;
+        let size = at_least_one(size);
+        let ctx = self.context()?;
+        let bitmap = new_bitmap(
+            &ctx,
+            size,
+            D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1_ALPHA_MODE_PREMULTIPLIED,
+        )?;
+        // SAFETY: `bitmap` was made by `ctx` for drawing into.
+        unsafe { ctx.SetTarget(&bitmap) };
+        self.target(ctx, size, bitmap, None)
+    }
+
+    /// A target for the client area of the window `hwnd`, sized to it.
+    ///
+    /// With `transparent`, the swap chain is a DirectComposition visual with premultiplied
+    /// alpha, so transparent pixels show what is behind the window; the window should then
+    /// have `WS_EX_NOREDIRECTIONBITMAP`. Otherwise it is an opaque flip-model swap chain.
+    /// The swap chain queues at most one frame and tells when the display has taken it:
+    /// [`Target::frame_waitable`] signals when the next frame can be painted, once per
+    /// display refresh while frames keep coming.
+    pub fn for_paced_window(&self, hwnd: isize, transparent: bool) -> Result<Target, WinError> {
+        self.window_target(hwnd, transparent)
+    }
+
+    /// The layers of the window `hwnd` (its client area), stacked by DirectComposition,
+    /// bottom to top ([`Layers`]): `picture`, a transparent target that is not paced, for
+    /// what is painted once, made as `kind` says; the dim, which the compositor draws by
+    /// itself (four bands of a 1×1 surface of black at the alpha of `dim`, 0.0 to 1.0,
+    /// stretched over the parts of the window [`Layers::set_bands`] gives); and `marks`, a
+    /// paced transparent target, as [`Renderer::for_paced_window`] makes one: a composition
+    /// swap chain. Both layers have premultiplied alpha, so the desktop compositor keeps
+    /// composing them. At first the picture is transparent, no band shows, and nothing
+    /// fades.
+    ///
+    /// The window should have `WS_EX_NOREDIRECTIONBITMAP`, and no other target.
+    pub fn for_layered_window(
+        &self,
+        hwnd: isize,
+        dim: f32,
+        kind: PictureLayer,
+    ) -> Result<(Target, Target, Layers), WinError> {
+        self.dev().check()?;
+        let hwnd = HWND(hwnd as *mut c_void);
+        let size = client_size(hwnd)?;
+        let dev = self.dev();
+        let d3d = &dev.d3d;
+        let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
+        let paced = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        let plain = DXGI_SWAP_CHAIN_FLAG(0);
+        let picture_swap = match kind {
+            PictureLayer::Surface => None,
+            PictureLayer::SwapChain => Some(composition_swap_chain(d3d, &dxgi, size, plain)?),
+        };
+        let marks_swap = composition_swap_chain(d3d, &dxgi, size, paced)?;
+        // SAFETY: live devices and swap chains; `hwnd` was checked by GetClientRect.
+        let (layers, picture) = unsafe {
+            let device: IDCompositionDevice =
+                DCompositionCreateDevice(&dxgi).map_err(win("render: DCompositionCreateDevice"))?;
+            let target = device
+                .CreateTargetForHwnd(hwnd, true)
+                .map_err(win("render: CreateTargetForHwnd"))?;
+            let visual = || device.CreateVisual().map_err(win("render: CreateVisual"));
+            let effect = || {
+                device
+                    .CreateEffectGroup()
+                    .map_err(win("render: CreateEffectGroup"))
+            };
+            let (root, dim_group, marks) = (visual()?, visual()?, visual()?);
+            let bands = [visual()?, visual()?, visual()?, visual()?];
+            let (dim_effect, marks_effect) = (effect()?, effect()?);
+            let surface = self.dim_surface(&device, dim)?;
+            // A surface is painted transparent at once, which also has its memory
+            // allocated now rather than at the overlay's first frame.
+            let picture = match picture_swap {
+                Some(swap) => Picture::Swap(swap),
+                None => {
+                    let ctx = self.context()?;
+                    let clear = D2D1_COLOR_F::default();
+                    let what = "render: the picture's surface";
+                    let surface = filled_surface(&ctx, &device, size, clear, what)?;
+                    Picture::Surface(surface, ctx)
+                }
+            };
+            // Multiply: an opacity is applied to the pixels as they are composed, without
+            // the off-screen surface a group's opacity otherwise takes (Windows 8.1 and
+            // later; without it the result is the same, at a higher cost). Right for the
+            // dim's bands, which never overlap.
+            let multiply = [&dim_group, &marks].into_iter().all(|v| {
+                v.cast::<IDCompositionVisual2>()
+                    .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY))
+                    .is_ok()
+            });
+            // The bands stretch one pixel over whole pixels: nearest neighbour (the tree's
+            // default, set so it cannot change) and hard edges, so a band covers exactly
+            // its pixels, with no blend at its edges and none of the surface's neighbours
+            // in DirectComposition's atlas.
+            dim_group
+                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
+                .and_then(|()| dim_group.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD))
+                .map_err(win("render: dim setup"))?;
+            // A child goes in front of its parent's content; added with `insertAbove` false
+            // and no reference, in front of the siblings added before (`AddVisual`).
+            for band in &bands {
+                dim_group
+                    .AddVisual(band, false, None::<&IDCompositionVisual>)
+                    .map_err(win("render: AddVisual"))?;
+            }
+            match &picture {
+                Picture::Swap(swap) => root.SetContent(swap),
+                Picture::Surface(surface, _) => root.SetContent(surface),
+            }
+            .and_then(|()| marks.SetContent(&marks_swap))
+            .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
+            .and_then(|()| root.AddVisual(&marks, false, None::<&IDCompositionVisual>))
+            .and_then(|()| target.SetRoot(&root))
+            .and_then(|()| device.Commit())
+            .map_err(win("render: DirectComposition setup"))?;
+            let layers = Layers {
+                device,
+                _target: target,
+                _root: root,
+                dim: dim_group,
+                bands,
+                shown: Cell::new([None; 4]),
+                marks_set: Cell::new(MarksSet::Held(1.0)),
+                marks,
+                surface,
+                dim_effect,
+                marks_effect,
+                multiply,
+            };
+            (layers, picture)
+        };
+        let picture = match picture {
+            Picture::Swap(swap) => self.swap_chain_target(swap, size, true, plain, false, None)?,
+            Picture::Surface(surface, ctx) => {
+                // The context paints into the surface only between a painting's begin and
+                // end: the target's own bitmap is a stand-in, never shown.
+                let stand_in = new_bitmap(
+                    &ctx,
+                    Size { w: 1, h: 1 },
+                    D2D1_BITMAP_OPTIONS_TARGET,
+                    D2D1_ALPHA_MODE_PREMULTIPLIED,
+                )?;
+                let mut t = self.target(ctx, size, stand_in, None)?;
+                t.surface = Some(SurfaceLayer {
+                    device: layers.device.clone(),
+                    visual: layers._root.clone(),
+                    surface,
+                    drawing: None,
+                });
+                t
+            }
+        };
+        let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
+        Ok((picture, marks, layers))
+    }
+
+    /// A 1×1 DirectComposition surface of black at the alpha of `dim` (0.0 to 1.0, as
+    /// [`crate::dim_alpha`] rounds it), premultiplied: the dim's bands stretch it.
+    fn dim_surface(
+        &self,
+        device: &IDCompositionDevice,
+        dim: f32,
+    ) -> Result<IDCompositionSurface, WinError> {
+        let alpha = f32::from(crate::dim_alpha(dim)) / 255.0;
+        let black = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: alpha,
+        };
+        let one = Size { w: 1, h: 1 };
+        filled_surface(
+            &self.context()?,
+            device,
+            one,
+            black,
+            "render: the dim's surface",
+        )
+    }
+
+    /// [`Renderer::for_paced_window`]'s target.
+    fn window_target(&self, hwnd: isize, transparent: bool) -> Result<Target, WinError> {
+        self.dev().check()?;
+        let hwnd = HWND(hwnd as *mut c_void);
+        let size = client_size(hwnd)?;
+        let dev = self.dev();
+        let d3d = &dev.d3d;
+        let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
+        let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        if transparent {
+            let swap = composition_swap_chain(d3d, &dxgi, size, flags)?;
+            // SAFETY: live devices and swap chain; `hwnd` was checked by GetClientRect.
+            let composition = unsafe {
+                let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)
+                    .map_err(win("render: DCompositionCreateDevice"))?;
+                let target = comp
+                    .CreateTargetForHwnd(hwnd, true)
+                    .map_err(win("render: CreateTargetForHwnd"))?;
+                let visual = comp.CreateVisual().map_err(win("render: CreateVisual"))?;
+                visual
+                    .SetContent(&swap)
+                    .and_then(|()| target.SetRoot(&visual))
+                    .and_then(|()| comp.Commit())
+                    .map_err(win("render: DirectComposition setup"))?;
+                Composition {
+                    _device: comp,
+                    _target: target,
+                    _visual: visual,
+                }
+            };
+            return self.swap_chain_target(swap, size, true, flags, true, Some(composition));
+        }
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: size.w,
+            Height: size.h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: flags.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: `desc` and the devices are live; `hwnd` was checked by GetClientRect.
+        let swap = unsafe {
+            let factory: IDXGIFactory2 = dxgi
+                .GetAdapter()
+                .and_then(|a| a.GetParent())
+                .map_err(win("render: IDXGIFactory2"))?;
+            factory
+                .CreateSwapChainForHwnd(d3d, hwnd, &desc, None, None)
+                .map_err(win("render: CreateSwapChainForHwnd"))?
+        };
+        self.swap_chain_target(swap, size, false, flags, true, None)
+    }
+
+    /// A target painting into `swap`, made with `flags`: transparent (premultiplied,
+    /// flip-sequential) or opaque, paced (with a frame latency waitable object) or not.
+    fn swap_chain_target(
+        &self,
+        swap: IDXGISwapChain1,
+        size: Size,
+        transparent: bool,
+        flags: DXGI_SWAP_CHAIN_FLAG,
+        paced: bool,
+        composition: Option<Composition>,
+    ) -> Result<Target, WinError> {
+        let waitable = if paced {
+            // SAFETY: a live swap chain made with the waitable flag. The handle is closed
+            // when the target is dropped.
+            unsafe {
+                let swap2: IDXGISwapChain2 = swap.cast().map_err(win("render: IDXGISwapChain2"))?;
+                swap2
+                    .SetMaximumFrameLatency(1)
+                    .map_err(win("render: SetMaximumFrameLatency"))?;
+                Some(swap2.GetFrameLatencyWaitableObject()).filter(|h| !h.is_invalid())
+            }
+        } else {
+            None
+        };
+        let alpha = if transparent {
+            D2D1_ALPHA_MODE_PREMULTIPLIED
+        } else {
+            D2D1_ALPHA_MODE_IGNORE
+        };
+        let ctx = self.context()?;
+        let bitmap = bind_swap_chain(&ctx, &swap, alpha)?;
+        self.target(
+            ctx,
+            size,
+            bitmap,
+            Some(Window {
+                swap,
+                alpha,
+                flags,
+                waitable,
+                sequential: transparent,
+                _composition: composition,
+            }),
+        )
+    }
+
+    /// An image of a CPU bitmap, kept on the device.
+    pub fn image(&self, b: &Bitmap) -> Result<Image, WinError> {
+        let dev = self.dev();
+        dev.check()?;
+        let expected = (b.size.w as usize)
+            .saturating_mul(b.size.h as usize)
+            .saturating_mul(4);
+        if b.size.w == 0 || b.size.h == 0 || b.bgra.len() != expected {
+            return Err(WinError::new(
+                "render: image of a malformed bitmap",
+                E_INVALIDARG,
+            ));
+        }
+        let props = props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        // SAFETY: `b.bgra` holds `h` rows of `w * 4` bytes, checked above; it is copied.
+        let bitmap = unsafe {
+            dev.resources.CreateBitmap(
+                D2D_SIZE_U {
+                    width: b.size.w,
+                    height: b.size.h,
+                },
+                Some(b.bgra.as_ptr().cast()),
+                b.size.w * 4,
+                &props,
+            )
+        }
+        .map_err(win("render: CreateBitmap"))?;
+        dev.count(true);
+        Ok(Image {
+            bitmap,
+            size: b.size,
+            dev,
+        })
+    }
+
+    /// An image that shows `texture` without copying it: for the frozen screen.
+    ///
+    /// The texture must be on [`Renderer::device`], `DXGI_FORMAT_B8G8R8A8_UNORM`, one mip
+    /// level, with `D3D11_BIND_SHADER_RESOURCE`. Its alpha is ignored: it is drawn opaque.
+    pub fn texture_image(&self, texture: &ID3D11Texture2D) -> Result<Image, WinError> {
+        self.dev().check()?;
+        let surface: IDXGISurface = texture.cast().map_err(win("render: IDXGISurface"))?;
+        let props = props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_IGNORE);
+        // SAFETY: `surface` and `props` are live; Direct2D checks the surface's device.
+        let (bitmap, size) = unsafe {
+            let bitmap = self
+                .dev()
+                .resources
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+                .map_err(win("render: CreateBitmapFromDxgiSurface"))?;
+            let px = bitmap.GetPixelSize();
+            (
+                bitmap,
+                Size {
+                    w: px.width,
+                    h: px.height,
+                },
+            )
+        };
+        Ok(Image {
+            bitmap,
+            size,
+            dev: self.dev(),
+        })
+    }
+
+    /// A new device context set up for painting in physical pixels.
+    fn context(&self) -> Result<ID2D1DeviceContext, WinError> {
+        // SAFETY: plain calls on live objects.
+        unsafe {
+            let ctx = self
+                .dev()
+                .d2d
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(win("render: CreateDeviceContext"))?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            ctx.SetTextRenderingParams(&self.text_params);
+            Ok(ctx)
+        }
+    }
+
+    fn target(
+        &self,
+        ctx: ID2D1DeviceContext,
+        size: Size,
+        bitmap: ID2D1Bitmap1,
+        window: Option<Window>,
+    ) -> Result<Target, WinError> {
+        let round = D2D1_STROKE_STYLE_PROPERTIES1 {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: D2D1_CAP_STYLE_FLAT,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            dashStyle: D2D1_DASH_STYLE_SOLID,
+            dashOffset: 0.0,
+            transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+        };
+        // SAFETY: plain values into live objects.
+        let (brush, round, flat) = unsafe {
+            let brush = ctx
+                .CreateSolidColorBrush(&Default::default(), None)
+                .map_err(win("render: CreateSolidColorBrush"))?;
+            let round_style = self
+                .factory
+                .CreateStrokeStyle(&round, None)
+                .map_err(win("render: CreateStrokeStyle"))?;
+            let flat = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_FLAT,
+                endCap: D2D1_CAP_STYLE_FLAT,
+                ..round
+            };
+            let flat = self
+                .factory
+                .CreateStrokeStyle(&flat, None)
+                .map_err(win("render: CreateStrokeStyle (flat)"))?;
+            (brush, round_style.into(), flat.into())
+        };
+        Ok(Target {
+            dev: self.dev(),
+            res: TargetResources {
+                factory: self.factory.clone(),
+                brush,
+                round,
+                flat,
+                ctx1: ctx.cast().ok(),
+                ctx,
+                formats: FormatCache::new(self.dwrite.clone()),
+                ink: InkCache::default(),
+                scratch: Scratch::default(),
+            },
+            bitmap,
+            window,
+            surface: None,
+            signals_taken: 0,
+            drawn: None,
+            size,
+            pending: None,
+        })
+    }
+}
+
+const E_INVALIDARG: i32 = windows::Win32::Foundation::E_INVALIDARG.0;
+
+/// What the picture layer of [`Renderer::for_layered_window`] is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PictureLayer {
+    /// A DirectComposition surface: one buffer, shown from the commit after each painting,
+    /// which [`Target::present`] makes. The default.
+    #[default]
+    Surface,
+    /// A composition swap chain, as before: two buffers, about 33 MB more at 4K. Kept for
+    /// one release, to compare the two on screen.
+    SwapChain,
+}
+
+/// The picture layer while [`Renderer::for_layered_window`] makes it.
+enum Picture {
+    Swap(IDXGISwapChain1),
+    /// The surface, and the device context that painted it, which its target keeps.
+    Surface(IDCompositionSurface, ID2D1DeviceContext),
+}
+
+/// A DirectComposition surface of `size` (premultiplied BGRA) made on `device`, every pixel
+/// `colour` (straight alpha, premultiplied as it is written), drawn with `ctx`. `what`
+/// names a failure of the drawing.
+fn filled_surface(
+    ctx: &ID2D1DeviceContext,
+    device: &IDCompositionDevice,
+    size: Size,
+    colour: D2D1_COLOR_F,
+    what: &'static str,
+) -> Result<IDCompositionSurface, WinError> {
+    // SAFETY: plain calls on live objects; the surface is drawn between its BeginDraw
+    // and EndDraw, the device context between its own, and let go of before EndDraw.
+    unsafe {
+        let surface = device
+            .CreateSurface(
+                size.w,
+                size.h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )
+            .map_err(win("render: CreateSurface"))?;
+        let mut at = POINT::default();
+        let dxgi: IDXGISurface = surface
+            .BeginDraw(None, &mut at)
+            .map_err(win("render: IDCompositionSurface::BeginDraw"))?;
+        let drawn = (|| {
+            let props = props(
+                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                D2D1_ALPHA_MODE_PREMULTIPLIED,
+            );
+            let bitmap = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&props))?;
+            ctx.SetTarget(&bitmap);
+            ctx.BeginDraw();
+            // The surface may be a part of a larger one: only its pixels, from `at`.
+            let area = surface_area(at, size);
+            ctx.PushAxisAlignedClip(&d2d_rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
+            ctx.Clear(Some(&colour));
+            ctx.PopAxisAlignedClip();
+            let ended = ctx.EndDraw(None, None);
+            ctx.SetTarget(None);
+            ended
+        })();
+        let ended = surface.EndDraw();
+        drawn.and(ended).map_err(win(what))?;
+        Ok(surface)
+    }
+}
+
+/// The pixels of a surface of `size` in the DXGI surface its BeginDraw gave, from `at`.
+fn surface_area(at: POINT, size: Size) -> RectF {
+    let (x, y) = (at.x as f32, at.y as f32);
+    RectF {
+        left: x,
+        top: y,
+        right: x + size.w as f32,
+        bottom: y + size.h as f32,
+    }
+}
+
+fn d2d_rect(r: RectF) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+/// A target painted into a DirectComposition surface (the picture layer of
+/// [`Renderer::for_layered_window`]): one buffer, shown from the commit that follows each
+/// painting. A surface has no frame statistics and cannot be read back.
+struct SurfaceLayer {
+    /// The window's layers' device, whose commit shows the surface.
+    device: IDCompositionDevice,
+    /// The visual whose content the surface is.
+    visual: IDCompositionVisual,
+    surface: IDCompositionSurface,
+    /// While a painting is under way (from [`Target::begin`] to the painter's end), where
+    /// the surface's pixels are in the DXGI surface it paints into (DirectComposition may
+    /// keep several surfaces in one).
+    drawing: Option<RectF>,
+}
+
+impl SurfaceLayer {
+    /// Starts painting the whole surface with `ctx`, whose target it becomes.
+    fn begin_draw(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        dev: &DeviceState,
+        size: Size,
+    ) -> Result<(), WinError> {
+        let mut at = POINT::default();
+        // SAFETY: a live surface; no other surface of its device is being drawn (each is
+        // drawn only between a target's begin and its painter's end, on this thread).
+        let dxgi: IDXGISurface = match unsafe { self.surface.BeginDraw(None, &mut at) } {
+            Ok(s) => s,
+            Err(e) => {
+                if is_loss(e.code().0) {
+                    dev.mark_lost();
+                }
+                return Err(win("render: IDCompositionSurface::BeginDraw")(e));
+            }
+        };
+        let props = props(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1_ALPHA_MODE_PREMULTIPLIED,
+        );
+        // SAFETY: `dxgi` is the surface's DXGI surface while it is being drawn; the bitmap
+        // made of it is let go before EndDraw ([`SurfaceLayer::end_draw`]), or right here.
+        unsafe {
+            match ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&props)) {
+                Ok(bitmap) => ctx.SetTarget(&bitmap),
+                Err(e) => {
+                    let _ = self.surface.EndDraw();
+                    return Err(win("render: CreateBitmapFromDxgiSurface")(e));
+                }
+            }
+        }
+        self.drawing = Some(surface_area(at, size));
+        Ok(())
+    }
+
+    /// Ends the painting [`SurfaceLayer::begin_draw`] started, once `ctx`'s drawing has
+    /// ended. Nothing to do when none is under way.
+    fn end_draw(&mut self, ctx: &ID2D1DeviceContext, dev: &DeviceState) -> Result<(), WinError> {
+        if self.drawing.take().is_none() {
+            return Ok(());
+        }
+        // SAFETY: the context's drawing has ended; its target, the bitmap of the surface's
+        // DXGI surface, is let go before the EndDraw that matches `begin_draw`'s BeginDraw.
+        let ended = unsafe {
+            ctx.SetTarget(None);
+            self.surface.EndDraw()
+        };
+        if let Err(e) = &ended
+            && is_loss(e.code().0)
+        {
+            dev.mark_lost();
+        }
+        ended.map_err(win("render: IDCompositionSurface::EndDraw"))
+    }
+}
+
+/// The size of `hwnd`'s client area, at least 1×1.
+fn client_size(hwnd: HWND) -> Result<Size, WinError> {
+    let mut rc = RECT::default();
+    // SAFETY: `rc` is a live local; a bad handle makes the call fail, not misbehave.
+    unsafe { GetClientRect(hwnd, &mut rc) }.map_err(win("render: GetClientRect"))?;
+    Ok(at_least_one(Size {
+        w: u32::try_from(rc.right - rc.left).unwrap_or(0),
+        h: u32::try_from(rc.bottom - rc.top).unwrap_or(0),
+    }))
+}
+
+/// A swap chain for a DirectComposition visual: premultiplied alpha, flip-sequential (the
+/// back buffer keeps its pixels between frames, which presenting only a part,
+/// [`Target::present_parts`], needs), made with `flags`.
+fn composition_swap_chain(
+    d3d: &ID3D11Device,
+    dxgi: &IDXGIDevice,
+    size: Size,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+) -> Result<IDXGISwapChain1, WinError> {
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: size.w,
+        Height: size.h,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        Scaling: DXGI_SCALING_STRETCH,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        Flags: flags.0 as u32,
+        ..Default::default()
+    };
+    // SAFETY: `desc` and the devices are live.
+    unsafe {
+        let factory: IDXGIFactory2 = dxgi
+            .GetAdapter()
+            .and_then(|a| a.GetParent())
+            .map_err(win("render: IDXGIFactory2"))?;
+        factory
+            .CreateSwapChainForComposition(d3d, &desc, None)
+            .map_err(win("render: CreateSwapChainForComposition"))
+    }
+}
+
+/// How a window made by [`Renderer::for_layered_window`] is composed, bottom to top: its
+/// `picture` target; the dim, drawn by the desktop compositor over the bands
+/// [`Layers::set_bands`] gives, at an opacity it sets or animates by itself; its `marks`
+/// target, whose opacity can fade too. A band, an opacity or a fade costs no painting.
+///
+/// Changes take effect together at [`Layers::commit`]: all of one commit show in the same
+/// compositor frame. A swap chain's frames are not part of that: present a frame before the
+/// commit of the bands that go with it, at once, on the same thread, so both normally make
+/// the same compositor frame; DirectComposition does not promise it. A picture painted into
+/// a surface ([`PictureLayer::Surface`]) is part of it: its [`Target::present`] is a commit.
+pub struct Layers {
+    device: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    /// The root: its content is the picture (a surface or a swap chain), its children the
+    /// dim and the marks above it.
+    _root: IDCompositionVisual,
+    /// The dim's bands, under one visual whose opacity is the dim's.
+    dim: IDCompositionVisual,
+    bands: [IDCompositionVisual; 4],
+    /// What each band shows now (window pixels); `None` when it shows nothing.
+    shown: Cell<[Option<Rect>; 4]>,
+    marks: IDCompositionVisual,
+    /// 1×1, the dim's black: each band's content, stretched.
+    surface: IDCompositionSurface,
+    /// The opacity of `dim`, and of `marks`, while they are not fully opaque.
+    dim_effect: IDCompositionEffectGroup,
+    marks_effect: IDCompositionEffectGroup,
+    multiply: bool,
+    /// How the marks were last set ([`Layers::marks_set`]).
+    marks_set: Cell<MarksSet>,
+}
+
+/// How [`Layers`] last set the marks' opacity: held at a value, or following a curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MarksSet {
+    /// Held at this opacity ([`Layers::set_marks`]).
+    Held(f32),
+    /// Following a curve ([`Layers::fade_marks`]).
+    Fading,
+}
+
+impl Layers {
+    /// The dim covers `bands` (window pixels, at most four, which should not overlap): each
+    /// band shows the dim's surface stretched over it with whole-pixel edges; an empty band
+    /// shows nothing. `None`: no band shows, the dim is painted elsewhere. Takes effect at
+    /// the next [`Layers::commit`]; bands as they already are cost nothing.
+    pub fn set_bands(&self, bands: Option<&[Rect; 4]>) -> Result<(), WinError> {
+        let mut shown = self.shown.get();
+        for (i, band) in self.bands.iter().enumerate() {
+            let want = bands.map(|b| b[i]).filter(|r| !r.is_empty());
+            if shown[i] == want {
+                continue;
+            }
+            // SAFETY: plain calls on live objects of one device.
+            unsafe {
+                match want {
+                    None => band.SetContent(None::<&windows::core::IUnknown>),
+                    Some(r) => {
+                        // The surface is one pixel: scaled by the band's size, then moved to
+                        // its corner. The type `windows` takes is reached through a struct
+                        // that holds one (it does not re-export `windows_numerics`).
+                        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
+                        m.M11 = r.width() as f32;
+                        m.M22 = r.height() as f32;
+                        m.M31 = r.left as f32;
+                        m.M32 = r.top as f32;
+                        band.SetTransform2(&m)
+                            .and_then(|()| band.SetContent(&self.surface))
+                    }
+                }
+            }
+            .map_err(win("render: Layers::set_bands"))?;
+            shown[i] = want;
+            self.shown.set(shown);
+        }
+        Ok(())
+    }
+
+    /// What the bands show now (window pixels; `None` for a band that shows nothing), as
+    /// [`Layers::set_bands`] last set them.
+    pub fn bands(&self) -> [Option<Rect>; 4] {
+        self.shown.get()
+    }
+
+    /// The dim shows at `opacity` (0.0 to 1.0), held there, from the next commit.
+    pub fn set_dim(&self, opacity: f32) -> Result<(), WinError> {
+        set_opacity(&self.dim, &self.dim_effect, opacity).map_err(win("render: Layers::set_dim"))
+    }
+
+    /// The marks show at `opacity` (0.0 to 1.0), held there, from the next commit.
+    pub fn set_marks(&self, opacity: f32) -> Result<(), WinError> {
+        set_opacity(&self.marks, &self.marks_effect, opacity)
+            .map_err(win("render: Layers::set_marks"))?;
+        self.marks_set.set(MarksSet::Held(opacity));
+        Ok(())
+    }
+
+    /// How the marks' opacity was last set, held or fading.
+    pub fn marks_set(&self) -> MarksSet {
+        self.marks_set.get()
+    }
+
+    /// The dim's opacity follows `curve` from now (the compositor's current time: a frame
+    /// it shows later samples the curve that far in), then holds at its end. Nothing needs
+    /// painting meanwhile. From the next commit.
+    pub fn fade_dim(&self, curve: &CubicCurve) -> Result<(), WinError> {
+        self.fade(&self.dim, &self.dim_effect, curve, 0)
+            .map_err(win("render: Layers::fade_dim"))
+    }
+
+    /// As [`Layers::fade_dim`], the curve begun `frames_ago` compositor frames before now:
+    /// the compositor's first frame that takes the commit already shows the curve that far
+    /// in. The overlay's entrance uses it so the dim's first visible step comes with the
+    /// capture bar's first frame, as Snipping Tool's does, not a refresh or two after it
+    /// (the curve's first steps are too faint to change a pixel).
+    pub fn fade_dim_begun(&self, curve: &CubicCurve, frames_ago: u32) -> Result<(), WinError> {
+        self.fade(&self.dim, &self.dim_effect, curve, frames_ago)
+            .map_err(win("render: Layers::fade_dim_begun"))
+    }
+
+    /// The marks' opacity follows `curve`, as [`Layers::fade_dim`] the dim's.
+    pub fn fade_marks(&self, curve: &CubicCurve) -> Result<(), WinError> {
+        self.fade(&self.marks, &self.marks_effect, curve, 0)
+            .map_err(win("render: Layers::fade_marks"))?;
+        self.marks_set.set(MarksSet::Fading);
+        Ok(())
+    }
+
+    fn fade(
+        &self,
+        visual: &IDCompositionVisual,
+        effect: &IDCompositionEffectGroup,
+        curve: &CubicCurve,
+        frames_ago: u32,
+    ) -> windows::core::Result<()> {
+        // SAFETY: plain calls on live objects of one device; the animation is copied by
+        // SetOpacity, so it may go after.
+        unsafe {
+            let animation = self.device.CreateAnimation()?;
+            // Without a begin time, the curve would start at the first frame that takes the
+            // commit, a frame or so later than the caller's clock.
+            if let Ok(stats) = self.device.GetFrameStatistics() {
+                let rate = stats.currentCompositionRate;
+                let begin = begin_time(
+                    stats.currentTime,
+                    stats.timeFrequency,
+                    (rate.Numerator, rate.Denominator),
+                    frames_ago,
+                );
+                let _ = animation.SetAbsoluteBeginTime(begin);
+            }
+            for p in &curve.pieces {
+                animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
+            }
+            animation.End(curve.duration, curve.end)?;
+            effect.SetOpacity(&animation)?;
+            visual.SetEffect(effect)
+        }
+    }
+
+    /// Sends every change since the last commit to the compositor, to show together in one
+    /// of its frames.
+    pub fn commit(&self) -> Result<(), WinError> {
+        // SAFETY: a plain call on a live device.
+        unsafe { self.device.Commit() }.map_err(win("render: IDCompositionDevice::Commit"))
+    }
+
+    /// Whether the opacities are applied as they are composed (DirectComposition's multiply
+    /// mode), rather than through an off-screen surface. For the log.
+    pub fn multiplies(&self) -> bool {
+        self.multiply
+    }
+
+    /// When the desktop compositor's next frame is expected, and at what rate it makes
+    /// frames, from `IDCompositionDevice::GetFrameStatistics` (`nextEstimatedFrameTime`,
+    /// `currentCompositionRate`). The compositor makes one frame for every display per cycle;
+    /// a frame presented before that frame starts is in it. `None` when Windows cannot say,
+    /// or says something implausible (a rate outside 20 to 1000 frames per second, a next
+    /// frame further than a second from now).
+    pub fn compositor_clock(&self) -> Option<CompositorClock> {
+        // SAFETY: a live device; the call only fills in the statistics.
+        let stats = unsafe { self.device.GetFrameStatistics() }.ok()?;
+        let at = Instant::now();
+        let rate = stats.currentCompositionRate;
+        if rate.Numerator == 0 || rate.Denominator == 0 || stats.timeFrequency <= 0 {
+            return None;
+        }
+        let hz = f64::from(rate.Numerator) / f64::from(rate.Denominator);
+        if !(20.0..=1000.0).contains(&hz) {
+            return None;
+        }
+        let ahead = stats
+            .nextEstimatedFrameTime
+            .checked_sub(stats.currentTime)? as f64
+            / stats.timeFrequency as f64;
+        if ahead.abs() > 1.0 {
+            return None;
+        }
+        let offset = Duration::from_secs_f64(ahead.abs());
+        let next = if ahead >= 0.0 {
+            at.checked_add(offset)?
+        } else {
+            at.checked_sub(offset)?
+        };
+        Some(CompositorClock {
+            next,
+            period: Duration::from_secs_f64(1.0 / hz),
+        })
+    }
+}
+
+impl Layers {
+    /// When the desktop compositor expects its next frame, as it says it
+    /// (`IDCompositionDevice::GetFrameStatistics`, `nextEstimatedFrameTime`), in
+    /// `QueryPerformanceCounter` ticks: the statistics' `currentTime` is that counter and
+    /// `timeFrequency` its rate, which [`Layers::compositor_clock`] relies on too. `None`
+    /// when Windows cannot say, or when its rate is not `qpc_freq` (ticks a second).
+    pub fn compositor_next_frame_qpc(&self, qpc_freq: i64) -> Option<i64> {
+        // SAFETY: a live device; the call only fills in the statistics.
+        let stats = unsafe { self.device.GetFrameStatistics() }.ok()?;
+        (stats.timeFrequency == qpc_freq && stats.nextEstimatedFrameTime > 0)
+            .then_some(stats.nextEstimatedFrameTime)
+    }
+}
+
+/// `visual` at `opacity` through `effect`, or with no effect at all when fully opaque, which
+/// costs the compositor nothing.
+fn set_opacity(
+    visual: &IDCompositionVisual,
+    effect: &IDCompositionEffectGroup,
+    opacity: f32,
+) -> windows::core::Result<()> {
+    // SAFETY: plain calls on live objects of one device.
+    unsafe {
+        if opacity >= 1.0 {
+            visual.SetEffect(None::<&IDCompositionEffect>)
+        } else {
+            effect.SetOpacity2(opacity.max(0.0))?;
+            visual.SetEffect(effect)
+        }
+    }
+}
+
+/// What [`Layers::compositor_clock`] tells: the compositor's frames come every `period`,
+/// one of them (an estimate) at `next`, which may already be past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositorClock {
+    /// One of the compositor's frames: the next, by its estimate when asked.
+    pub next: Instant,
+    /// The time between two of its frames.
+    pub period: Duration,
+}
+
+/// What [`Target::swap_sample`] tells: by one of the display's refreshes, the last present
+/// it had shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapSample {
+    /// The last present shown, numbered as `GetLastPresentCount` numbers them.
+    pub present_count: u32,
+    /// The refresh that present was shown at, a running count as `sync_refresh_count`
+    /// (`DXGI_FRAME_STATISTICS::PresentRefreshCount`).
+    pub present_refresh_count: u32,
+    /// The refresh, a running count of the display's refreshes.
+    pub sync_refresh_count: u32,
+    /// When that refresh was, in `QueryPerformanceCounter` ticks.
+    pub sync_qpc: i64,
+}
+
+fn at_least_one(s: Size) -> Size {
+    Size {
+        w: s.w.max(1),
+        h: s.h.max(1),
+    }
+}
+
+fn props(options: D2D1_BITMAP_OPTIONS, alpha: D2D1_ALPHA_MODE) -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: alpha,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: options,
+        ..Default::default()
+    }
+}
+
+fn new_bitmap(
+    ctx: &ID2D1DeviceContext,
+    size: Size,
+    options: D2D1_BITMAP_OPTIONS,
+    alpha: D2D1_ALPHA_MODE,
+) -> Result<ID2D1Bitmap1, WinError> {
+    let props = props(options, alpha);
+    // SAFETY: no source data; `props` is a live local.
+    unsafe {
+        ctx.CreateBitmap(
+            D2D_SIZE_U {
+                width: size.w,
+                height: size.h,
+            },
+            None,
+            0,
+            &props,
+        )
+    }
+    .map_err(win("render: CreateBitmap"))
+}
+
+/// Makes the swap chain's back buffer the target of `ctx`.
+fn bind_swap_chain(
+    ctx: &ID2D1DeviceContext,
+    swap: &IDXGISwapChain1,
+    alpha: D2D1_ALPHA_MODE,
+) -> Result<ID2D1Bitmap1, WinError> {
+    let props = props(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        alpha,
+    );
+    // SAFETY: buffer 0 of a live flip-model swap chain is a DXGI surface.
+    unsafe {
+        let surface: IDXGISurface = swap.GetBuffer(0).map_err(win("render: GetBuffer"))?;
+        let bitmap = ctx
+            .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+            .map_err(win("render: CreateBitmapFromDxgiSurface"))?;
+        ctx.SetTarget(&bitmap);
+        Ok(bitmap)
+    }
+}
+
+/// A picture on the device, ready to draw with [`Painter::bitmap`].
+///
+/// Belongs to the device it was made on; after [`Renderer::recover`] make it again.
+pub struct Image {
+    pub(crate) bitmap: ID2D1Bitmap1,
+    size: Size,
+    pub(crate) dev: Rc<DeviceState>,
+}
+
+impl Image {
+    /// Width and height in pixels.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+}
+
+/// The DirectComposition objects of a transparent window, kept alive with it.
+struct Composition {
+    _device: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+}
+
+struct Window {
+    swap: IDXGISwapChain1,
+    alpha: D2D1_ALPHA_MODE,
+    /// The swap chain's flags, which `ResizeBuffers` must repeat.
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    /// The frame latency waitable object of a paced window.
+    waitable: Option<HANDLE>,
+    /// Flip-sequential, so parts of a frame can be presented.
+    sequential: bool,
+    _composition: Option<Composition>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if let Some(h) = self.waitable.take() {
+            // SAFETY: the handle came from GetFrameLatencyWaitableObject and is closed once.
+            let _ = unsafe { CloseHandle(h) };
+        }
+    }
+}
+
+/// What a [`Painter`] needs from its target.
+pub(crate) struct TargetResources {
+    pub(crate) factory: ID2D1Factory1,
+    pub(crate) ctx: ID2D1DeviceContext,
+    pub(crate) brush: ID2D1SolidColorBrush,
+    pub(crate) round: ID2D1StrokeStyle,
+    /// Flat ends and round joins: the highlighter's.
+    pub(crate) flat: ID2D1StrokeStyle,
+    /// The context as a Direct2D 1.2 one, for geometry realizations; `None` if it is not.
+    pub(crate) ctx1: Option<ID2D1DeviceContext1>,
+    pub(crate) formats: FormatCache,
+    /// Ink chunks tessellated so far ([`Painter::ink`]).
+    pub(crate) ink: InkCache,
+    /// Scratch bitmaps and effects for blurs.
+    pub(crate) scratch: Scratch,
+}
+
+/// Something to paint into: an off-screen bitmap or a window.
+pub struct Target {
+    pub(crate) dev: Rc<DeviceState>,
+    pub(crate) res: TargetResources,
+    bitmap: ID2D1Bitmap1,
+    window: Option<Window>,
+    /// The DirectComposition surface painted into instead of `bitmap` (a stand-in then),
+    /// for the picture layer of [`Renderer::for_layered_window`].
+    surface: Option<SurfaceLayer>,
+    size: Size,
+    /// The error of a [`Painter`] that was dropped without [`Painter::finish`].
+    pub(crate) pending: Option<WinError>,
+    /// How many frame signals [`Target::frame_ready`] has taken.
+    signals_taken: u64,
+    /// The mark [`Target::mark_drawn`] left after this painting's drawing, until
+    /// [`Target::wait_for_drawn`] takes it or the next painting begins.
+    drawn: Option<ID3D11Query>,
+}
+
+impl Target {
+    /// Drops what the target keeps between frames to paint faster: the blurs' free scratch
+    /// bitmaps and the tessellated ink. For a window that is hidden or closing; the next
+    /// frame makes again what it needs. The blur effects stay (they hold no pixels).
+    pub fn trim(&mut self) {
+        self.res.scratch.trim();
+        self.res.ink.clear();
+    }
+
+    /// The free blur scratch bitmaps and the ink tessellations kept, for tests of
+    /// [`Target::trim`].
+    #[cfg(feature = "test-support")]
+    pub fn kept(&self) -> (usize, usize) {
+        (self.res.scratch.free_count(), self.res.ink.len())
+    }
+
+    /// How many blur scratch bitmaps it has made, for tests.
+    #[cfg(feature = "test-support")]
+    pub fn scratch_made(&self) -> usize {
+        self.res.scratch.created()
+    }
+
+    /// How many blur results it has made, for tests that check they are kept.
+    #[cfg(feature = "test-support")]
+    pub fn blurs_made(&self) -> usize {
+        self.res.scratch.made()
+    }
+
+    /// How many summaries of the drawing's strokes it has worked out from their points,
+    /// for tests that check they are kept.
+    #[cfg(feature = "test-support")]
+    pub fn ink_summaries_made(&self) -> usize {
+        self.res.ink.summaries_made()
+    }
+
+    /// Starts painting. Fails when the device is lost.
+    ///
+    /// The painting ends with [`Painter::finish`], or when the painter is dropped; an error
+    /// then is returned by the next [`Target::present`] or [`Target::read_back`].
+    pub fn begin(&mut self) -> Result<Painter<'_>, WinError> {
+        self.dev.check()?;
+        self.pending = None;
+        self.drawn = None;
+        if let Some(s) = &mut self.surface {
+            s.begin_draw(&self.res.ctx, &self.dev, self.size)?;
+        }
+        Ok(Painter::new(self))
+    }
+
+    /// While a painting into a surface is under way, where its pixels are in what the
+    /// context paints into; `None` otherwise.
+    pub(crate) fn surface_area(&self) -> Option<RectF> {
+        self.surface.as_ref().and_then(|s| s.drawing)
+    }
+
+    /// Ends a painting into a surface, once the context's drawing has ended. Does nothing
+    /// for other targets.
+    pub(crate) fn end_surface(&mut self) -> Result<(), WinError> {
+        match &mut self.surface {
+            Some(s) => s.end_draw(&self.res.ctx, &self.dev),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether it paints into a DirectComposition surface ([`PictureLayer::Surface`]),
+    /// which keeps what was painted into it until it is painted again, shown or hidden.
+    pub fn is_surface(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    /// What this off-screen target holds, as a picture to draw from (the pixels it holds
+    /// now; painting into it again changes them). For a window's target it is its back
+    /// buffer: use it only for off-screen targets.
+    pub fn as_image(&self) -> Image {
+        Image {
+            bitmap: self.bitmap.clone(),
+            size: self.size,
+            dev: Rc::clone(&self.dev),
+        }
+    }
+
+    /// The size in pixels.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    /// Shows what was painted. Does nothing for an off-screen target. For a surface (the
+    /// picture layer of [`Renderer::for_layered_window`]) it is a commit of the window's
+    /// layers: changes made to the [`Layers`] before it show with it.
+    pub fn present(&mut self) -> Result<(), WinError> {
+        self.pending.map_or(Ok(()), Err)?;
+        self.dev.check()?;
+        if let Some(s) = &self.surface {
+            // SAFETY: a plain call on a live device; the painting has ended.
+            let hr = unsafe { s.device.Commit() };
+            if let Err(e) = &hr
+                && is_loss(e.code().0)
+            {
+                self.dev.mark_lost();
+            }
+            return hr.map_err(win("render: IDCompositionDevice::Commit"));
+        }
+        let Some(w) = &self.window else {
+            return Ok(());
+        };
+        // SAFETY: a live swap chain; painting has ended.
+        let hr = unsafe { w.swap.Present(1, DXGI_PRESENT(0)) };
+        if is_loss(hr.0) {
+            self.dev.mark_lost();
+        }
+        hr.ok().map_err(win("render: Present"))
+    }
+
+    /// Waits, for at most `limit`, until the graphics card has done the work submitted so
+    /// far on this target's device: its frame just presented is painted, so the compositor
+    /// can take it at its next frame. True when it has; false on time-out or a failure.
+    ///
+    /// Issued after a present, it also waits for whatever the present queued on the card:
+    /// where the frame was painted whole, [`Target::mark_drawn`] and
+    /// [`Target::wait_for_drawn`] wait for the drawing alone.
+    pub fn wait_for_gpu(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        self.end_event()
+            .is_some_and(|query| self.wait_event(&query, until))
+    }
+
+    /// Marks, on the graphics card, the end of the painting that has just finished
+    /// ([`Painter::finish`]), before its present: [`Target::wait_for_drawn`] then waits for
+    /// that drawing alone, not for what the present queues after it. For a frame painted
+    /// whole (`Present1` copies a frame of parts' other pixels from the frame before after
+    /// the mark). The next [`Target::begin`] drops a mark not waited for. False when the
+    /// mark could not be made.
+    pub fn mark_drawn(&mut self) -> bool {
+        self.drawn = self.end_event();
+        self.drawn.is_some()
+    }
+
+    /// Waits, for at most `limit`, until the graphics card has done the drawing
+    /// [`Target::mark_drawn`] marked. `None` when there is no mark; otherwise true when the
+    /// drawing is done (the mark is taken), false on time-out or a failure (the mark stays,
+    /// for another wait).
+    pub fn wait_for_drawn(&mut self, limit: Duration) -> Option<bool> {
+        let until = Instant::now() + limit;
+        let done = self.wait_event(self.drawn.as_ref()?, until);
+        if done {
+            self.drawn = None;
+        }
+        Some(done)
+    }
+
+    /// An event query ended on the device's immediate context: done once the card has done
+    /// all the work submitted before it. `None` when it could not be made.
+    fn end_event(&self) -> Option<ID3D11Query> {
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        // SAFETY: plain calls on a live device.
+        unsafe {
+            let ctx = self.dev.d3d.GetImmediateContext().ok()?;
+            let mut query = None;
+            self.dev.d3d.CreateQuery(&desc, Some(&mut query)).ok()?;
+            let query = query?;
+            ctx.End(&query);
+            Some(query)
+        }
+    }
+
+    /// Waits until `until` for the event query `query` ([`Target::end_event`]). True when
+    /// the work before it is done; false on time-out or a failure.
+    fn wait_event(&self, query: &ID3D11Query, until: Instant) -> bool {
+        // SAFETY: plain calls on a live device; `done` is a live local of the size given.
+        unsafe {
+            let Ok(ctx) = self.dev.d3d.GetImmediateContext() else {
+                return false;
+            };
+            // The work before the query reaches the card (a present has sent it already).
+            ctx.Flush();
+            let mut done = 0i32;
+            let size = std::mem::size_of::<i32>() as u32;
+            loop {
+                match ctx.GetData(query, Some((&raw mut done).cast()), size, 0) {
+                    Ok(()) if done != 0 => return true,
+                    Ok(()) => {}
+                    Err(_) => return false,
+                }
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Whether [`Target::present_parts`] works: a window whose swap chain is flip-sequential
+    /// (a transparent one).
+    pub fn can_present_parts(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.sequential)
+    }
+
+    /// Shows a frame in which only `parts` (target pixels) were painted; every other pixel
+    /// must be as in the frame presented before, which Windows copies over itself. Each part
+    /// must have been painted completely (`IDXGISwapChain1::Present1` with dirty
+    /// rectangles). Parts are clipped to the target; when none is left, nothing is
+    /// presented. Fails for a target where [`Target::can_present_parts`] is false; does
+    /// nothing for an off-screen one.
+    pub fn present_parts(&mut self, parts: &[Rect]) -> Result<(), WinError> {
+        self.pending.map_or(Ok(()), Err)?;
+        self.dev.check()?;
+        if self.surface.is_some() {
+            return Err(WinError::new(
+                "render: parts presented on a surface",
+                E_INVALIDARG,
+            ));
+        }
+        let Some(w) = &self.window else {
+            return Ok(());
+        };
+        if !w.sequential {
+            return Err(WinError::new(
+                "render: parts presented on a swap chain that discards",
+                E_INVALIDARG,
+            ));
+        }
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: i32::try_from(self.size.w).unwrap_or(i32::MAX),
+            bottom: i32::try_from(self.size.h).unwrap_or(i32::MAX),
+        };
+        let mut rects: Vec<RECT> = parts
+            .iter()
+            .filter_map(|r| r.intersect(&bounds))
+            .map(|r| RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+            .collect();
+        if rects.is_empty() {
+            return Ok(());
+        }
+        let params = DXGI_PRESENT_PARAMETERS {
+            DirtyRectsCount: u32::try_from(rects.len()).unwrap_or(u32::MAX),
+            pDirtyRects: rects.as_mut_ptr(),
+            pScrollRect: std::ptr::null_mut(),
+            pScrollOffset: std::ptr::null_mut(),
+        };
+        // SAFETY: a live swap chain; painting has ended; `params` points at `rects`, which
+        // outlives the call.
+        let hr = unsafe { w.swap.Present1(1, DXGI_PRESENT(0), &params) };
+        if is_loss(hr.0) {
+            self.dev.mark_lost();
+        }
+        hr.ok().map_err(win("render: Present1"))
+    }
+
+    /// How the last frames reached the screen, from `IDXGISwapChainMedia::
+    /// GetFrameStatisticsMedia`: "composed" (by the desktop compositor), "overlay" (scanned
+    /// out on its own: independent flip or a hardware overlay plane), "none" or "failure";
+    /// `None` for an off-screen target or when Windows cannot tell (before the first frame
+    /// was shown, for example). For the log.
+    pub fn presentation_mode(&self) -> Option<&'static str> {
+        let w = self.window.as_ref()?;
+        let media: IDXGISwapChainMedia = w.swap.cast().ok()?;
+        let mut stats = DXGI_FRAME_STATISTICS_MEDIA::default();
+        // SAFETY: `stats` is a live local the call fills in.
+        unsafe { media.GetFrameStatisticsMedia(&mut stats) }.ok()?;
+        Some(match stats.CompositionMode {
+            DXGI_FRAME_PRESENTATION_MODE_COMPOSED => "composed",
+            DXGI_FRAME_PRESENTATION_MODE_OVERLAY => "overlay",
+            DXGI_FRAME_PRESENTATION_MODE_NONE => "none",
+            _ => "failure",
+        })
+    }
+
+    /// The handle that signals when a paced window's swap chain can take the next frame
+    /// (see [`Renderer::for_paced_window`]); `None` for other targets. Waiting on it takes
+    /// the signal. Valid while the target lives.
+    pub fn frame_waitable(&self) -> Option<HANDLE> {
+        self.window.as_ref().and_then(|w| w.waitable)
+    }
+
+    /// Takes the signals of [`Target::frame_waitable`] that are already there, without
+    /// waiting, and tells whether there was one: the swap chain can take a frame now.
+    ///
+    /// Call it before painting a frame that was not waited for, so the signal of an earlier
+    /// frame does not count for a later one. Always `false` for a target that is not paced.
+    pub fn frame_ready(&mut self) -> bool {
+        let Some(h) = self.frame_waitable() else {
+            return false;
+        };
+        let mut ready = false;
+        // The object counts the frames the display took; a frame painted without waiting
+        // leaves one signal over. A few rounds clear them (bounded, should it stay set).
+        for _ in 0..8 {
+            // SAFETY: a live handle owned by this target; a zero timeout never blocks.
+            if unsafe { WaitForSingleObject(h, 0) } != WAIT_OBJECT_0 {
+                break;
+            }
+            ready = true;
+            self.signals_taken += 1;
+        }
+        ready
+    }
+
+    /// How many frame signals [`Target::frame_ready`] has taken since the target was made:
+    /// a caller that compares it before and after a call knows whether that call took one.
+    pub fn signals_taken(&self) -> u64 {
+        self.signals_taken
+    }
+
+    /// Whether the display has taken the last frame presented, from the swap chain's frame
+    /// statistics (`IDXGISwapChain::GetFrameStatistics`, for flip-model swap chains): the
+    /// last present the display showed is the last one made (`GetLastPresentCount`). Then a
+    /// frame presented now is queued behind none, whether or not the frame signal is there.
+    /// `None` for an off-screen target, or when Windows cannot say (no frame shown yet, or
+    /// the statistics are disjoint), with the two counts when it can, for the log.
+    pub fn last_frame_shown(&self) -> Option<(bool, u32, u32)> {
+        let w = self.window.as_ref()?;
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: a live swap chain; `stats` is a live local the call fills in.
+        unsafe { w.swap.GetFrameStatistics(&mut stats) }.ok()?;
+        // SAFETY: a live swap chain; plain query.
+        let last = unsafe { w.swap.GetLastPresentCount() }.ok()?;
+        Some((stats.PresentCount == last, stats.PresentCount, last))
+    }
+
+    /// Which refresh the display was at when Windows last updated the swap chain's frame
+    /// statistics, and the last present shown by then (`IDXGISwapChain::GetFrameStatistics`:
+    /// `PresentCount`, `SyncRefreshCount`, `SyncQPCTime`). One call that neither blocks nor
+    /// waits on the GPU, cheap enough for every frame of a drag. `None` for an off-screen
+    /// target, or when Windows cannot say (no frame shown yet, the statistics disjoint, or
+    /// all zeros).
+    pub fn swap_sample(&self) -> Option<SwapSample> {
+        let w = self.window.as_ref()?;
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: a live swap chain; `stats` is a live local the call fills in.
+        unsafe { w.swap.GetFrameStatistics(&mut stats) }.ok()?;
+        (stats.SyncRefreshCount != 0).then_some(SwapSample {
+            present_count: stats.PresentCount,
+            present_refresh_count: stats.PresentRefreshCount,
+            sync_refresh_count: stats.SyncRefreshCount,
+            sync_qpc: stats.SyncQPCTime,
+        })
+    }
+
+    /// The number of the last present made (`IDXGISwapChain::GetLastPresentCount`), as
+    /// [`SwapSample::present_count`] numbers the presents shown. `None` for an off-screen
+    /// target, or when Windows cannot say.
+    pub fn last_present_count(&self) -> Option<u32> {
+        let w = self.window.as_ref()?;
+        // SAFETY: a live swap chain; plain query.
+        unsafe { w.swap.GetLastPresentCount() }.ok()
+    }
+
+    /// The pixels last painted, as premultiplied BGRA. For a window, call it before
+    /// [`Target::present`]. Fails for a surface, whose pixels cannot be read.
+    pub fn read_back(&self) -> Result<Bitmap, WinError> {
+        self.pending.map_or(Ok(()), Err)?;
+        self.dev.check()?;
+        self.readable()?;
+        let ctx = &self.res.ctx;
+        let alpha = self
+            .window
+            .as_ref()
+            .map_or(D2D1_ALPHA_MODE_PREMULTIPLIED, |w| w.alpha);
+        let cpu = new_bitmap(
+            ctx,
+            self.size,
+            D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            alpha,
+        )?;
+        let mut out = Bitmap::new(self.size);
+        let row = self.size.w as usize * 4;
+        // SAFETY: `cpu` has the target's size; while mapped, `bits` points at `h` rows of
+        // `pitch >= w * 4` bytes, read only before `Unmap`.
+        unsafe {
+            cpu.CopyFromBitmap(None, &self.bitmap, None)
+                .map_err(win("render: CopyFromBitmap"))?;
+            let map = cpu
+                .Map(D2D1_MAP_OPTIONS_READ)
+                .map_err(win("render: ID2D1Bitmap1::Map"))?;
+            for (y, dst) in out.bgra.chunks_exact_mut(row).enumerate() {
+                let src = std::slice::from_raw_parts(map.bits.add(y * map.pitch as usize), row);
+                dst.copy_from_slice(src);
+            }
+            cpu.Unmap().map_err(win("render: ID2D1Bitmap1::Unmap"))?;
+        }
+        self.dev.count(false);
+        Ok(out)
+    }
+
+    /// Has the graphics card copy the pixels last painted (as [`Target::read_back`] gives
+    /// them) into a staging texture, and returns without waiting for it:
+    /// [`ReadBack::poll`] takes them on a later turn. `keep`, a read-back done with, lends
+    /// its staging texture when it fits (same device and size); a copy it had not given
+    /// yet is replaced and never comes. For a window, call it before [`Target::present`].
+    /// Fails for a surface, as [`Target::read_back`] does.
+    pub fn start_read_back(&self, keep: Option<ReadBack>) -> Result<ReadBack, WinError> {
+        self.pending.map_or(Ok(()), Err)?;
+        self.dev.check()?;
+        self.readable()?;
+        // SAFETY: plain queries on live objects; a target bitmap has a surface (the swap
+        // chain's buffer, or the texture Direct2D made for it).
+        let src: ID3D11Texture2D = unsafe { self.bitmap.GetSurface() }
+            .map_err(win("render: ID2D1Bitmap1::GetSurface"))?
+            .cast()
+            .map_err(win("render: ID3D11Texture2D"))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc` is a live local the call fills in.
+        unsafe { src.GetDesc(&mut desc) };
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || desc.SampleDesc.Count != 1
+            || desc.Width < self.size.w
+            || desc.Height < self.size.h
+        {
+            return Err(WinError::new("render: read-back source", E_INVALIDARG));
+        }
+        let mut rb = match keep.filter(|k| Rc::ptr_eq(&k.dev, &self.dev) && k.size == self.size) {
+            Some(k) => k,
+            None => ReadBack::new(&self.dev, self.size)?,
+        };
+        let area = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: self.size.w,
+            bottom: self.size.h,
+            back: 1,
+        };
+        // SAFETY: both textures are on this device, BGRA8 (checked above); `area` lies
+        // inside `src` (checked above) and is the staging texture's size. Painting has
+        // ended: Direct2D's EndDraw sent its work to this context first. Flush only sends
+        // the queued work to the graphics card.
+        unsafe {
+            rb.context
+                .CopySubresourceRegion(&rb.staging, 0, 0, 0, 0, &src, 0, Some(&area));
+            rb.context.Flush();
+        }
+        rb.pending = true;
+        self.dev.count(false);
+        Ok(rb)
+    }
+
+    /// Fails for a surface: DirectComposition gives its pixels only to paint them.
+    fn readable(&self) -> Result<(), WinError> {
+        match self.surface {
+            Some(_) => Err(WinError::new(
+                "render: a surface cannot be read back",
+                E_INVALIDARG,
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// What was last painted, as an image to draw in another target's painting (never in
+    /// this one's), without copying it.
+    pub(crate) fn image(&self) -> Image {
+        Image {
+            bitmap: self.bitmap.clone(),
+            size: self.size,
+            dev: Rc::clone(&self.dev),
+        }
+    }
+
+    /// Changes the size (at least 1×1). The content is undefined until painted again.
+    pub fn resize(&mut self, size: Size) -> Result<(), WinError> {
+        self.dev.check()?;
+        let size = at_least_one(size);
+        if size == self.size {
+            return Ok(());
+        }
+        let ctx = &self.res.ctx;
+        if let Some(s) = &mut self.surface {
+            if s.drawing.is_some() {
+                return Err(WinError::new(
+                    "render: a surface resized while painted",
+                    E_INVALIDARG,
+                ));
+            }
+            // A surface keeps its size: a new one, transparent until painted, takes its
+            // place from the next commit.
+            let clear = D2D1_COLOR_F::default();
+            let what = "render: the picture's surface";
+            let surface = filled_surface(ctx, &s.device, size, clear, what)?;
+            // SAFETY: a plain call on live objects of one device.
+            unsafe { s.visual.SetContent(&surface) }
+                .map_err(win("render: IDCompositionVisual::SetContent"))?;
+            s.surface = surface;
+            self.size = size;
+            return Ok(());
+        }
+        match &self.window {
+            None => {
+                let bitmap = new_bitmap(
+                    ctx,
+                    size,
+                    D2D1_BITMAP_OPTIONS_TARGET,
+                    D2D1_ALPHA_MODE_PREMULTIPLIED,
+                )?;
+                // SAFETY: `bitmap` was made by `ctx` for drawing into.
+                unsafe { ctx.SetTarget(&bitmap) };
+                self.bitmap = bitmap;
+            }
+            Some(w) => {
+                // ResizeBuffers needs every reference to the old buffers released: unset the
+                // target and swap our bitmap of buffer 0 for a 1x1 stand-in first.
+                // SAFETY: `ctx` and the swap chain are live; nothing refers to the buffers.
+                unsafe { ctx.SetTarget(None) };
+                self.bitmap = new_bitmap(
+                    ctx,
+                    Size { w: 1, h: 1 },
+                    D2D1_BITMAP_OPTIONS_TARGET,
+                    D2D1_ALPHA_MODE_PREMULTIPLIED,
+                )?;
+                // SAFETY: as above.
+                unsafe {
+                    w.swap
+                        .ResizeBuffers(0, size.w, size.h, DXGI_FORMAT_UNKNOWN, w.flags)
+                }
+                .map_err(win("render: ResizeBuffers"))?;
+                self.bitmap = bind_swap_chain(ctx, &w.swap, w.alpha)?;
+            }
+        }
+        self.size = size;
+        Ok(())
+    }
+}
+
+/// A target's pixels on their way back from the graphics card ([`Target::start_read_back`]).
+///
+/// [`ReadBack::poll`] takes them once the card has copied them, never waiting, so the
+/// thread that paints goes on meanwhile. It keeps its staging texture, which the next
+/// read-back of the same size may reuse. Use it on the thread that renders, like the
+/// target. Dropping it, with a copy under way or not, is safe; after a lost device,
+/// polling fails.
+pub struct ReadBack {
+    dev: Rc<DeviceState>,
+    context: ID3D11DeviceContext,
+    staging: ID3D11Texture2D,
+    size: Size,
+    /// A copy was started and its pixels were not taken yet.
+    pending: bool,
+}
+
+impl ReadBack {
+    fn new(dev: &Rc<DeviceState>, size: Size) -> Result<ReadBack, WinError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.w,
+            Height: size.h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        // SAFETY: `desc` is complete and `staging` a live local; plain calls on a live
+        // device.
+        let context = unsafe {
+            dev.d3d
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .map_err(win("render: CreateTexture2D (staging)"))?;
+            dev.d3d
+                .GetImmediateContext()
+                .map_err(win("render: GetImmediateContext"))?
+        };
+        let staging = staging.ok_or(WinError::new("render: CreateTexture2D (staging)", 0))?;
+        #[cfg(feature = "test-support")]
+        dev.staging.set(dev.staging.get() + 1);
+        Ok(ReadBack {
+            dev: Rc::clone(dev),
+            context,
+            staging,
+            size,
+            pending: false,
+        })
+    }
+
+    /// The pixels, as [`Target::read_back`] gives them, once the graphics card has copied
+    /// them, else `None` (ask again on a later turn). Never waits. Once it has given them,
+    /// `None` until the read-back is started again.
+    pub fn poll(&mut self) -> Result<Option<Bitmap>, WinError> {
+        self.take(false)
+    }
+
+    /// [`ReadBack::poll`], waiting for the graphics card when it is not done yet: `None`
+    /// only when no copy is under way.
+    pub fn wait(&mut self) -> Result<Option<Bitmap>, WinError> {
+        self.take(true)
+    }
+
+    fn take(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
+        if !self.pending {
+            return Ok(None);
+        }
+        if let Err(e) = self.dev.check() {
+            self.pending = false;
+            return Err(e);
+        }
+        let flags = if wait {
+            0
+        } else {
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: a staging texture with CPU read access on this context, not mapped (each
+        // map is undone below). Without DO_NOT_WAIT, Map waits for the copy.
+        let result = unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
+        };
+        match result {
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+            Err(e) => {
+                if is_loss(e.code().0) {
+                    self.dev.mark_lost();
+                }
+                self.pending = false;
+                return Err(win("render: ID3D11DeviceContext::Map")(e));
+            }
+            Ok(()) => {}
+        }
+        self.pending = false;
+        let row = self.size.w as usize * 4;
+        let pitch = mapped.RowPitch as usize;
+        let out = if mapped.pData.is_null() || pitch < row {
+            Err(WinError::new("render: read-back map", E_INVALIDARG))
+        } else {
+            let rows = self.size.h as usize;
+            // Filled by the copy, not zeroed first.
+            let mut bgra = Vec::with_capacity(row * rows);
+            let src = mapped.pData.cast::<u8>().cast_const();
+            if pitch == row {
+                // SAFETY: while mapped, `pData` holds `size.h` rows of `row` bytes with no
+                // gap between them (`RowPitch == row`); read before `Unmap`.
+                bgra.extend_from_slice(unsafe { std::slice::from_raw_parts(src, row * rows) });
+            } else {
+                for y in 0..rows {
+                    // SAFETY: while mapped, `pData` holds `size.h` rows `RowPitch` apart,
+                    // each at least `row` bytes long (checked above); read before `Unmap`.
+                    let line = unsafe { std::slice::from_raw_parts(src.add(y * pitch), row) };
+                    bgra.extend_from_slice(line);
+                }
+            }
+            Ok(Some(Bitmap {
+                size: self.size,
+                bgra,
+            }))
+        };
+        // SAFETY: the texture was mapped above; nothing refers to its bytes any more.
+        unsafe { self.context.Unmap(&self.staging, 0) };
+        out
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for ReadBack {
+    fn drop(&mut self) {
+        self.dev
+            .staging
+            .set(self.dev.staging.get().saturating_sub(1));
+    }
+}
+
+/// An animation's begin time, `frames_ago` compositor frames before `now` (both in the
+/// compositor's time, `freq` ticks a second) at the composition rate `rate` (numerator,
+/// denominator, frames a second); `now` when the rate is unknown.
+fn begin_time(now: i64, freq: i64, rate: (u32, u32), frames_ago: u32) -> i64 {
+    let (num, den) = rate;
+    if frames_ago == 0 || num == 0 || freq <= 0 {
+        return now;
+    }
+    now - freq * i64::from(frames_ago) * i64::from(den) / i64::from(num)
+}
+
+#[cfg(test)]
+mod begin_tests {
+    #[test]
+    fn an_animation_begun_a_frame_ago_starts_one_refresh_back() {
+        // 240 frames a second on a 10 MHz clock: one frame is 41 666 ticks.
+        assert_eq!(
+            super::begin_time(1_000_000, 10_000_000, (240, 1), 1),
+            958_334
+        );
+        assert_eq!(
+            super::begin_time(1_000_000, 10_000_000, (240, 1), 0),
+            1_000_000
+        );
+        // An unknown rate leaves the begin at now.
+        assert_eq!(
+            super::begin_time(1_000_000, 10_000_000, (0, 1), 1),
+            1_000_000
+        );
+    }
+}

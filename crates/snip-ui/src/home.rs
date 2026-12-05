@@ -1,0 +1,1200 @@
+//! The home window: a command bar
+//! on the Mica (a 48-DIP band: the split New button, the only accent; then quiet
+//! controls: the four selection modes as a segmented control, the delay hugging its label,
+//! and a "…" menu holding the switch that pauses snip's shortcuts and the way to the
+//! settings), then a stage that shows what snip does: the overlay as it really looks over a
+//! small desktop (its dashes march, the one animation on the page), the headline and the keys
+//! that start one: the global keys ("anywhere"), then, past a divider, Ctrl+N ("in this
+//! window"), which also works while the shortcuts are paused, so it never dims.
+//! Labels are Snipping Tool's.
+//!
+//! New's chevron opens "New snip options" (Snipping Tool's name for its flyout): the actions,
+//! New screenshot, New recording (while recording is on) and Text extractor (while text
+//! recognition is on), each with its keys, as the tray menu lists them. "…" holds the tray's
+//! Shortcuts switch and Settings. While snip's shortcuts are paused an InfoBar says so, with
+//! Resume. Each time the window becomes the active one it reads the settings file again and
+//! asks Core's state, so keys or a pause changed in the settings window meanwhile show here
+//! too.
+//!
+//! New (and each action of its options) takes the window out of the picture first (cloaked,
+//! one compositor pass later, or closed and [`HIDE_WAIT`] later when it can't be cloaked),
+//! sends the request to Core, closes the window and ends the program unless another of its
+//! windows is open (New closes the home window). The window starts
+//! Core when it does not answer; if that fails it says so and stays.
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, ElementId,
+    Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeystrokeEvent,
+    Modifiers, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window, div, px,
+};
+use gpui_base::{Transition, transition};
+use snip_geometry::design::keycap;
+use snip_geometry::design::menu;
+use snip_ipc::{Reply, Request};
+use snip_settings::{MenuKeys, ModeName};
+use tracing::warn;
+
+use crate::client::{CoreLink, SettingsStore};
+use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
+use crate::widgets::controls::{
+    ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_surface, accent_veil, focus_ring,
+    shows_focus,
+};
+use crate::widgets::dial::delay_fraction;
+use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
+use crate::widgets::icon::glyph;
+use crate::widgets::icon::glyph::{ADD, CHEVRON_DOWN, MORE};
+use crate::widgets::info_bar::{InfoBar, Severity};
+use crate::widgets::keycaps::{Keycaps, keys_of};
+use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
+use crate::widgets::motion::{hover_fade, set_hover};
+use crate::widgets::scene::{SCENE_H, SelectionScene};
+use crate::widgets::segmented::{Segment, Segmented};
+use crate::widgets::tooltip::{tip, tip_delay, tip_trail};
+
+/// How long the window has been gone before the request is sent, so that it is not in the
+/// picture: Windows animates a closing window. Only when the window can't be cloaked
+/// ([`Hide`]); cloaked, it is off the screen one compositor pass later (about 4 ms).
+pub const HIDE_WAIT: Duration = Duration::from_millis(200);
+
+/// How New takes the window out of the picture before its request goes to Core.
+pub trait Hide: Send + Sync {
+    /// Cloaks `window` at once: still open, no longer drawn. False when it can't; the
+    /// window is then closed and [`HIDE_WAIT`] waited out instead.
+    fn cloak(&self, window: &Window) -> bool;
+
+    /// Waits until the cloak is on the screen (one compositor pass); false when it can't
+    /// tell, and [`HIDE_WAIT`] is waited out instead. Blocks: off the UI thread.
+    fn settle(&self) -> bool;
+}
+
+/// DWM's cloak (`DWMWA_CLOAK`) and one composition pass (`DwmFlush`).
+struct Dwm;
+
+impl Hide for Dwm {
+    fn cloak(&self, window: &Window) -> bool {
+        crate::app::hwnd(window).is_some_and(snip_win::cloak_window)
+    }
+
+    fn settle(&self) -> bool {
+        snip_win::wait_for_composition()
+    }
+}
+
+/// How far the InfoBar slides as it comes and goes (a command menu's slide).
+const BAR_SLIDE: f32 = menu::SLIDE;
+
+/// The primary button: a new screenshot (`NewCaptureButtonTextBlock`).
+pub const NEW: &str = "New";
+/// The Settings card that pauses snip's shortcuts (snip's own; Snipping Tool has none).
+pub const PAUSE: &str = "Pause shortcuts";
+/// New's options: a new screenshot, as New.
+pub const NEW_SCREENSHOT: &str = "New screenshot";
+/// New's options: a new recording; offered while `recording.enabled` is on.
+pub const NEW_RECORDING: &str = "New recording";
+/// New's options: the Text extractor; offered while text recognition is on.
+pub const TEXT_EXTRACTOR: &str = "Text extractor";
+/// "…": the switch that pauses snip's shortcuts or resumes them, as the tray's.
+pub const SHORTCUTS: &str = "Shortcuts";
+/// The menu item that opens the settings window (`SettingsButton`).
+pub const SETTINGS: &str = "Settings";
+/// Shown when Core neither answers nor can be started.
+pub const NOT_RUNNING: &str = "Facet isn\u{2019}t running and couldn\u{2019}t be started";
+/// The paused InfoBar's title, message and action.
+pub const PAUSED_TITLE: &str = "Shortcuts paused";
+/// See [`PAUSED_TITLE`].
+pub const PAUSED_MESSAGE: &str = "Facet\u{2019}s keys do nothing until you resume them.";
+/// See [`PAUSED_TITLE`].
+pub const RESUME: &str = "Resume";
+/// The stage's headline.
+pub const HEADLINE: &str = "Capture anything on your screen";
+
+/// The selection modes, in Snipping Tool's order, with their labels
+/// (`snippingMode*DropDownOption`).
+pub(crate) const MODES: [(ModeName, &str); 4] = [
+    (ModeName::Rectangle, "Rectangle"),
+    (ModeName::Window, "Window"),
+    (ModeName::FullScreen, "Full screen"),
+    (ModeName::Freeform, "Freeform"),
+];
+
+/// The delays in seconds, with their labels (`SnipDelayNoDelay`, `DelayedSnip*Seconds`).
+const DELAYS: [(u8, &str); 4] = [
+    (0, "No delay"),
+    (3, "3-second delay"),
+    (5, "5-second delay"),
+    (10, "10-second delay"),
+];
+
+/// The modes' name for assistive technology (`snippingModeDropdown` tooltip).
+const MODE_NAME: &str = "Snipping area";
+/// The delay list's name for assistive technology (`SnipDelayButton` tooltip).
+const DELAY_NAME: &str = "Delay snip";
+/// New's name for assistive technology (`NewCaptureButton/AutomationProperties/Name/Snip`).
+const NEW_NAME: &str = "New screenshot";
+/// New's tooltip, with its key (`NewCaptureButton/ToolTipService/ToolTip/Snip`).
+const NEW_TIP: &str = "New screenshot (Ctrl + N)";
+/// New's key in this window, as the stage shows it.
+const NEW_KEY: &str = "Ctrl+N";
+/// The stage's labels for where its keys work.
+const KEYS_ANYWHERE: &str = "anywhere";
+/// See [`KEYS_ANYWHERE`].
+const KEYS_HERE: &str = "in this window";
+/// The chevron's menu (`SnipDelayButtonFlyout/AutomationProperties/Name`).
+const NEW_OPTIONS: &str = "New snip options";
+/// The "…" menu's name.
+const MORE_NAME: &str = "More options";
+
+/// How long a message takes to fade in or out.
+const FADE_IN: Duration = crate::widgets::motion::FAST;
+/// The command bar's band.
+const BAR_H: f32 = 48.0;
+/// The stage's height: the window's 450 less the bar's 48-DIP band.
+pub const STAGE_H: f32 = 450.0 - BAR_H;
+/// The stage's block: the scene, 20, the headline (28), 12, the keys (26: the global keys and
+/// Ctrl+N share one row, so the block still fits under an InfoBar), and the countdown line's
+/// 26 always reserved, so nothing jumps when it shows.
+pub const BLOCK_H: f32 = SCENE_H + 20.0 + 28.0 + 12.0 + 26.0 + 10.0 + 16.0;
+/// Where the block starts while an InfoBar shows: 12 below it (the bar is 48 high at 12).
+pub const BLOCK_TOP_UNDER_BAR: f32 = 12.0 + 48.0 + 12.0;
+
+/// Test lookups (`VisualTestContext::debug_bounds`); recorded only in test builds.
+pub const NEW_SELECTOR: &str = "home-new";
+/// See [`NEW_SELECTOR`]: New's chevron, which opens its options.
+pub const NEW_OPTIONS_SELECTOR: &str = "home-new-options";
+/// See [`NEW_SELECTOR`]: New's options' rows.
+pub const NEW_SCREENSHOT_SELECTOR: &str = "home-new-screenshot";
+/// See [`NEW_OPTIONS_SELECTOR`].
+pub const NEW_RECORDING_SELECTOR: &str = "home-new-recording";
+/// See [`NEW_OPTIONS_SELECTOR`].
+pub const TEXT_EXTRACTOR_SELECTOR: &str = "home-text-extractor";
+/// See [`NEW_SELECTOR`]: the Shortcuts switch in "…".
+pub const SHORTCUTS_SELECTOR: &str = "home-shortcuts";
+/// See [`NEW_SELECTOR`]: the modes' segmented control.
+pub const MODE_SELECTOR: &str = "home-mode";
+/// See [`NEW_SELECTOR`].
+pub const DELAY_SELECTOR: &str = "home-delay";
+/// See [`NEW_SELECTOR`].
+pub const PROBLEM_SELECTOR: &str = "home-problem";
+/// See [`NEW_SELECTOR`]: the More menu button.
+pub const MORE_SELECTOR: &str = "home-more";
+/// See [`NEW_SELECTOR`]: the stage's scene.
+pub const SCENE_SELECTOR: &str = "home-scene";
+/// See [`NEW_SELECTOR`]: the paused InfoBar.
+pub const PAUSED_SELECTOR: &str = "home-paused";
+/// See [`NEW_SELECTOR`]: the paused InfoBar's Resume.
+pub const RESUME_SELECTOR: &str = "home-resume";
+/// See [`NEW_SELECTOR`]: the stage's Ctrl+N hint, "in this window".
+pub const NEW_KEY_SELECTOR: &str = "home-keys-here";
+/// See [`NEW_SELECTOR`]: the InfoBar as it slides, coming or going.
+pub const INFO_BAR_SELECTOR: &str = "home-info-bar";
+
+/// Test lookup of the stage's keycaps for `shortcut` (`Win+Shift+S`, `PrtScn`).
+pub fn keys_selector(shortcut: &str) -> String {
+    format!("home-keys-{shortcut}")
+}
+
+/// The segment of each mode, as tests find it.
+pub fn mode_selector(mode: ModeName) -> &'static str {
+    match mode {
+        ModeName::Rectangle => "home-mode-rectangle",
+        ModeName::Window => "home-mode-window",
+        ModeName::FullScreen => "home-mode-full-screen",
+        ModeName::Freeform => "home-mode-freeform",
+    }
+}
+
+/// The modes' icons (one 1.3 stroke), and the delay's clock.
+const ICON_RECT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.6" fill="none" stroke="#fff" stroke-width="1.3" stroke-dasharray="2.3 1.6"/></svg>"##;
+const ICON_WINDOW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.6" fill="none" stroke="#fff" stroke-width="1.3"/><path d="M2.2 6h11.6" stroke="#fff" stroke-width="1.3"/></svg>"##;
+const ICON_FULL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1.8" y="2.8" width="12.4" height="8.6" rx="1.4" fill="none" stroke="#fff" stroke-width="1.3"/><path d="M6 13.6h4" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/></svg>"##;
+const ICON_FREE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3.2 9.5c-.8-3 1.6-6.2 5-6.2 3.3 0 5.3 2.3 4.5 4.7-.7 2.2-3 2-4 3.6-.8 1.3-.6 2.4-2.1 2.4-1.6 0-2.8-1.7-3.4-4.5z" fill="none" stroke="#fff" stroke-width="1.3" stroke-dasharray="2.3 1.6"/></svg>"##;
+
+pub(crate) fn mode_icon(mode: ModeName) -> &'static [u8] {
+    match mode {
+        ModeName::Rectangle => ICON_RECT,
+        ModeName::Window => ICON_WINDOW,
+        ModeName::FullScreen => ICON_FULL,
+        ModeName::Freeform => ICON_FREE,
+    }
+}
+
+/// What the Settings item does.
+type OpenSettings = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The InfoBar over the stage.
+#[derive(Debug, Clone, PartialEq)]
+enum Bar {
+    /// Something went wrong (Core can't be reached).
+    Problem(SharedString),
+    /// The shortcuts are paused.
+    Paused,
+}
+
+/// The home window's content.
+pub struct Home {
+    core: Arc<dyn CoreLink>,
+    /// The settings file, read again whenever the window becomes the active one.
+    store: SettingsStore,
+    open_settings: OpenSettings,
+    /// `recording.enabled`: New's options offer a recording.
+    recording: bool,
+    /// Text recognition is on: New's options offer the Text extractor.
+    text: bool,
+    /// The keys New's options show beside each action.
+    menu_keys: MenuKeys,
+    new_focus: FocusHandle,
+    /// The "…" button's focus, which the window gives back when Settings returns here.
+    more_focus: FocusHandle,
+    /// The window shows this view (Settings shares the window): Ctrl+N works only then.
+    shown: bool,
+    /// Chosen delay index into [`DELAYS`].
+    delay_ix: usize,
+    /// The mode remembered in the settings, shown until the user chooses one here.
+    remembered: ModeName,
+    /// The mode the user chose here; `None` lets Core use the remembered one.
+    mode: Option<ModeName>,
+    /// Core's shortcuts are paused, as Core last said; `None` until it answers.
+    paused: Option<bool>,
+    /// Core's state is being asked (starting Core if need be): a second ask waits for it.
+    asking: bool,
+    /// The bar another one replaced, fading out under it.
+    bar_leaving: Option<Bar>,
+    /// The bar shown last, drawn while it slides away once no bar is due.
+    bar_last: Option<Bar>,
+    /// Counts the bars replacing one another, so each cross-fade starts afresh.
+    bar_turns: u32,
+    /// What went wrong, shown on the stage.
+    problem: Option<SharedString>,
+    /// New or Record was pressed: the window is on its way out.
+    leaving: bool,
+    /// The screenshot key as the settings hold it, when snip takes it ("Win+Shift+S").
+    key: Option<SharedString>,
+    /// snip takes the Print screen key.
+    print_screen: bool,
+    scene: Entity<SelectionScene>,
+    /// How New takes the window out of the picture.
+    hide: Arc<dyn Hide>,
+    _activation: Subscription,
+    _ctrl_n: Subscription,
+}
+
+impl Home {
+    /// The window's content with the settings in `store`. It asks Core's state at once,
+    /// starting Core if it does not answer, and again (with the settings read again) each
+    /// time the window becomes the active one. `open_settings` opens the settings window.
+    pub fn new(
+        core: Arc<dyn CoreLink>,
+        store: SettingsStore,
+        open_settings: impl Fn(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Home {
+        // Enter starts a new screenshot, as in Snipping Tool.
+        let new_focus = cx.focus_handle().tab_stop(true);
+        new_focus.focus(window, cx);
+        let scene = cx.new(|cx| SelectionScene::new(window, cx));
+        let activation = cx.observe_window_activation(window, |home, window, cx| {
+            if window.is_window_active() {
+                home.refresh(cx);
+            }
+        });
+        // Ctrl+N runs New wherever the focus is, even where no element has it (a menu just
+        // closed), as in Snipping Tool: taken before any element sees it.
+        let this = window.window_handle();
+        let me = cx.entity().downgrade();
+        let ctrl_n = cx.intercept_keystrokes(move |e: &KeystrokeEvent, window, cx| {
+            if window.window_handle() == this
+                && e.keystroke.key == "n"
+                && e.keystroke.modifiers == Modifiers::control()
+            {
+                let _ = me.update(cx, |home, cx| {
+                    if home.shown {
+                        cx.stop_propagation();
+                        home.capture(window, cx);
+                    }
+                });
+            }
+        });
+        let mut home = Home {
+            core,
+            store,
+            open_settings: Rc::new(open_settings),
+            recording: false,
+            text: false,
+            menu_keys: MenuKeys::default(),
+            new_focus,
+            more_focus: cx.focus_handle().tab_stop(true),
+            shown: true,
+            delay_ix: 0,
+            remembered: ModeName::Rectangle,
+            mode: None,
+            paused: None,
+            asking: false,
+            bar_leaving: None,
+            bar_last: None,
+            bar_turns: 0,
+            problem: None,
+            leaving: false,
+            key: None,
+            print_screen: false,
+            scene,
+            hide: Arc::new(Dwm),
+            _activation: activation,
+            _ctrl_n: ctrl_n,
+        };
+        home.show_settings(cx);
+        home.ask_status(cx);
+        home
+    }
+
+    /// Takes the window out of the picture with `hide` instead of DWM's cloak (tests).
+    pub fn hide_with(mut self, hide: Arc<dyn Hide>) -> Home {
+        self.hide = hide;
+        self
+    }
+
+    /// Takes what the window shows from the settings.
+    fn show_settings(&mut self, cx: &mut Context<Self>) {
+        let s = self.store.get();
+        self.recording = s.recording_offered();
+        self.text = s.text.enabled;
+        self.menu_keys = s.shortcuts.menu_keys();
+        self.remembered = s.screenshots.mode;
+        let shown = self.shown_mode();
+        self.scene.update(cx, |sc, cx| sc.set_mode(shown, cx));
+        let k = &s.shortcuts;
+        self.key = k
+            .take_screenshot_key
+            .then(|| k.screenshot.to_string().into());
+        self.print_screen = k.take_print_screen;
+    }
+
+    /// Whether the window shows this view; while it shows Settings, Ctrl+N is Settings'.
+    pub(crate) fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
+    }
+
+    /// Puts the keyboard focus on the "…" button (coming back from Settings, opened there).
+    pub(crate) fn focus_more(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.more_focus, cx);
+    }
+
+    /// The window became the active one, or came back from Settings: the settings and
+    /// Core's state may have changed meanwhile (in Settings, from the tray).
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.store.reload() {
+            self.show_settings(cx);
+            cx.notify();
+        }
+        self.ask_status(cx);
+    }
+
+    /// Asks Core's state off the UI thread, starting Core if it does not answer; one ask at
+    /// a time (the opening's and the first activation's are one).
+    fn ask_status(&mut self, cx: &mut Context<Self>) {
+        if self.asking {
+            return;
+        }
+        self.asking = true;
+        let link = Arc::clone(&self.core);
+        cx.spawn(async move |home, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { reach(&*link) })
+                .await;
+            let _ = home.update(cx, |home, cx| {
+                home.asking = false;
+                home.show_status(status, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The bar shown now, if any.
+    fn current_bar(&self) -> Option<Bar> {
+        if let Some(problem) = &self.problem {
+            return Some(Bar::Problem(problem.clone()));
+        }
+        (self.paused == Some(true)).then_some(Bar::Paused)
+    }
+
+    /// Changes the state with `f`: a bar that comes slides in, one that goes slides away
+    /// ([`Home::bar`]), and one replaced by another fades out under it.
+    fn change(&mut self, f: impl FnOnce(&mut Home), cx: &mut Context<Self>) {
+        let before = self.current_bar();
+        f(self);
+        let after = self.current_bar();
+        if before != after {
+            self.bar_turns = self.bar_turns.wrapping_add(1);
+            let swapped = before.is_some() && after.is_some();
+            self.bar_last = after.clone().or(before.clone());
+            // Without animations the old bar is simply gone.
+            self.bar_leaving = if swapped && !cx.reduce_motion() {
+                before
+            } else {
+                None
+            };
+            if self.bar_leaving.is_some() {
+                let turn = self.bar_turns;
+                // Kept as long as it fades under the bar that replaces it.
+                let fade = crate::widgets::motion::HOVER_FADE;
+                cx.spawn(async move |home, cx| {
+                    cx.background_executor().timer(fade).await;
+                    let _ = home.update(cx, |home, cx| {
+                        if home.bar_turns == turn {
+                            home.bar_leaving = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    /// The mode shown as chosen.
+    fn shown_mode(&self) -> ModeName {
+        self.mode.unwrap_or(self.remembered)
+    }
+
+    /// A mode chosen here, in the bar or in New's options.
+    fn choose_mode(&mut self, mode: ModeName, cx: &mut Context<Self>) {
+        self.mode = Some(mode);
+        self.scene.update(cx, |sc, cx| sc.set_mode(mode, cx));
+        cx.notify();
+    }
+
+    /// A delay chosen here, in the delay list or in New's options.
+    fn choose_delay(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < DELAYS.len() {
+            self.delay_ix = ix;
+            cx.notify();
+        }
+    }
+
+    /// Chosen delay in seconds.
+    fn delay_seconds(&self) -> u8 {
+        DELAYS.get(self.delay_ix).map_or(0, |(s, _)| *s)
+    }
+
+    /// New: a screenshot with the chosen mode and delay.
+    fn capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = Request::Capture {
+            mode: self.mode,
+            delay_seconds: self.delay_seconds(),
+        };
+        self.leave(request, window, cx);
+    }
+
+    /// New recording: a recording in the chosen mode.
+    fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = Request::Record { mode: self.mode };
+        self.leave(request, window, cx);
+    }
+
+    /// Text extractor.
+    fn extract_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave(Request::TextExtractor, window, cx);
+    }
+
+    /// Makes sure Core runs, then closes the window and sends `request` once it is gone.
+    /// Without Core the window stays and says so.
+    fn leave(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving {
+            return;
+        }
+        self.leaving = true;
+        let core = Arc::clone(&self.core);
+        let hide = Arc::clone(&self.hide);
+        cx.spawn_in(window, async move |home, cx| {
+            let link = Arc::clone(&core);
+            let up = cx
+                .background_executor()
+                .spawn(async move { link.start_if_needed() })
+                .await;
+            if up {
+                let _ = cx.update(|window, cx| send_once_gone(core, request, hide, window, cx));
+            } else {
+                let _ = home.update(cx, |home, cx| {
+                    home.change(
+                        |home| {
+                            home.leaving = false;
+                            home.problem = Some(NOT_RUNNING.into());
+                        },
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Pauses or resumes the shortcuts: shows the new state at once, sends `Pause` or
+    /// `Resume`, then shows the state Core reports.
+    fn set_paused(&mut self, pause: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_paused(Some(pause), cx);
+        let core = Arc::clone(&self.core);
+        cx.spawn_in(window, async move |home, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { pause_shortcuts(&*core, pause) })
+                .await;
+            let _ = home.update(cx, |home, cx| home.show_status(status, cx));
+        })
+        .detach();
+    }
+
+    /// Shows `paused`; the bar fades out when the shortcuts come back.
+    fn show_paused(&mut self, paused: Option<bool>, cx: &mut Context<Self>) {
+        self.change(|home| home.paused = paused, cx);
+    }
+
+    /// Shows Core's state, or that Core can't be reached.
+    fn show_status(&mut self, status: Option<Reply>, cx: &mut Context<Self>) {
+        self.change(
+            |home| match status {
+                Some(Reply::Status { paused, .. }) => {
+                    home.problem = None;
+                    home.paused = Some(paused);
+                }
+                _ => {
+                    home.problem = Some(NOT_RUNNING.into());
+                    home.paused = None;
+                }
+            },
+            cx,
+        );
+    }
+
+    /// New, split: the accent button and the chevron that opens New's options.
+    fn new_button(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let ring = shows_focus(&self.new_focus, window);
+        let veil = accent_veil(&p);
+        let (hover, lit) = hover_fade(&ElementId::from("new"), window, cx);
+        let home = cx.entity().downgrade();
+        let offer = Offer {
+            recording: self.recording,
+            text: self.text,
+            keys: self.menu_keys.clone(),
+            paused: self.paused == Some(true),
+        };
+        // The accent's surface, as every accent button's; each half lights on its own.
+        accent_surface(div(), &p)
+            .relative()
+            .flex()
+            .flex_none()
+            .h(px(32.0))
+            .rounded(px(RADIUS_CONTROL))
+            .text_color(p.on_accent)
+            .child(
+                div()
+                    .id("new")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h_full()
+                    .pl(px(12.0))
+                    .pr(px(12.0))
+                    .rounded_l(px(RADIUS_CONTROL))
+                    .type_body()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(NEW_NAME)
+                    .debug_selector(|| NEW_SELECTOR.into())
+                    .tooltip(tip(NEW_TIP))
+                    .tooltip_show_delay(tip_delay())
+                    .track_focus(&self.new_focus)
+                    .on_hover(set_hover(hover))
+                    .when(lit > 0.0, |this| this.bg(veil.opacity(ACCENT_HOVER * lit)))
+                    .active(|s| {
+                        s.bg(veil.opacity(ACCENT_PRESS))
+                            .text_color(p.on_accent_pressed)
+                    })
+                    .on_click(cx.listener(|home, _, window, cx| home.capture(window, cx)))
+                    .child(glyph(ADD, 14.0))
+                    .child(NEW)
+                    .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(p.on_accent.opacity(if p.dark { 0.2 } else { 0.26 })),
+            )
+            .child(
+                MenuButton::new("new-options", CHEVRON_DOWN, NEW_OPTIONS)
+                    .kind(MenuButtonKind::SplitAccent)
+                    .debug_selector(|| NEW_OPTIONS_SELECTOR.into())
+                    .facet_menu(Anchor::TopLeft, menu::COMMAND_WIDTH, move |_| {
+                        new_options_entries(&home, &offer)
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The "…" menu: the tray's Shortcuts switch (pauses or resumes them; the menu stays
+    /// open as it turns), and Settings.
+    fn more_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let home = cx.entity().downgrade();
+        let paused = self.paused;
+        let open_settings = Rc::clone(&self.open_settings);
+        MenuButton::new("more", MORE, MORE_NAME)
+            .focus(&self.more_focus)
+            .debug_selector(|| MORE_SELECTOR.into())
+            .facet_menu(Anchor::TopRight, menu::MORE_WIDTH, move |cx| {
+                let toggle = home.clone();
+                let open = Rc::clone(&open_settings);
+                // The state shown now, which a turn of the switch changes at once.
+                let paused = home.upgrade().map_or(paused, |h| h.read(cx).paused);
+                vec![
+                    MenuEntry::Item(
+                        MenuItem::new(SHORTCUTS)
+                            .glyph(glyph::KEYBOARD)
+                            .switch(paused == Some(false))
+                            .disabled(paused.is_none())
+                            .test_selector(SHORTCUTS_SELECTOR)
+                            .on_select(move |window, cx| {
+                                let _ = toggle.update(cx, |h, cx| {
+                                    let pause = h.paused != Some(true);
+                                    h.set_paused(pause, window, cx);
+                                });
+                            }),
+                    ),
+                    MenuEntry::Separator,
+                    MenuEntry::Item(
+                        MenuItem::new(SETTINGS)
+                            .glyph(glyph::SETTINGS)
+                            .on_select(move |window, cx| open(window, cx)),
+                    ),
+                ]
+            })
+            .into_any_element()
+    }
+
+    /// The delay, as a Facet drop-down opening over its field with a sweeping dial and an
+    /// armed accent wash while a delay is set.
+    fn delay_combo(&self, cx: &mut Context<Self>) -> AnyElement {
+        let secs = self.delay_seconds();
+        let home = cx.entity().downgrade();
+        let items: Vec<MenuItem> = DELAYS
+            .iter()
+            .enumerate()
+            .map(|(ix, (s, label))| {
+                let home = home.clone();
+                MenuItem::new(*label)
+                    .dial(delay_fraction(*s))
+                    .on_select(move |_, cx| {
+                        let _ = home.update(cx, |h, cx| h.choose_delay(ix, cx));
+                    })
+            })
+            .collect();
+        FacetSelect::new("home-delay", DELAY_NAME)
+            .quiet()
+            .selected(Some(self.delay_ix))
+            .armed(secs > 0)
+            .dial(delay_fraction(secs))
+            .test_selector(DELAY_SELECTOR)
+            .items(items)
+            .into_any_element()
+    }
+
+    /// The stage: the scene, the headline and the keys, centred; while an InfoBar shows over
+    /// its top, the block moves to 12 below it (250 ms), so the bar never touches the scene.
+    fn stage(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let paused = self.paused == Some(true);
+        // The keys dim while paused as keycaps dim everywhere (167 ms, decelerate).
+        let keys_alpha = transition(
+            "home-keys-dim",
+            if paused { keycap::PAUSED } else { 1.0 },
+            Transition::new(FADE_IN).easing(crate::widgets::motion::decelerate()),
+            window,
+            cx,
+        );
+        // One row, two scopes: the global keys ("anywhere"), which dim while paused, then past
+        // a divider New's Ctrl+N ("in this window"), which still works then, so stays full.
+        let row = || div().flex().items_center().gap(px(10.0));
+        let mut global = row().opacity(keys_alpha);
+        let caps = |shortcut: &str| {
+            let selector = keys_selector(shortcut);
+            div()
+                .debug_selector(move || selector)
+                .child(Keycaps::new(keys_of(shortcut)))
+        };
+        if let Some(key) = &self.key {
+            global = global.child(caps(key));
+        }
+        if self.print_screen {
+            if self.key.is_some() {
+                global = global.child("or");
+            }
+            global = global.child(caps("PrtScn"));
+        }
+        let any_global = self.key.is_some() || self.print_screen;
+        let keys = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(14.0))
+            .mt(px(12.0))
+            .h(px(26.0))
+            .type_caption()
+            .text_color(p.text_secondary)
+            .when(any_global, |this| {
+                this.child(global.child(KEYS_ANYWHERE))
+                    .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(p.divider))
+            })
+            .child(
+                row()
+                    .debug_selector(|| NEW_KEY_SELECTOR.into())
+                    .child(Keycaps::new(keys_of(NEW_KEY)))
+                    .child(KEYS_HERE),
+            );
+        let secs = self.delay_seconds();
+        let bar = self.bar(window, cx);
+        // Centred in the stage as tall as the window makes it (the window can be resized);
+        // only the bar's coming and going moves the block, so a resize never lags.
+        let stage_h = (f32::from(window.viewport_size().height) - BAR_H).max(STAGE_H);
+        let centred = (stage_h - BLOCK_H) / 2.0;
+        let under: f32 = transition(
+            "home-block-under",
+            if self.current_bar().is_some() {
+                1.0_f32
+            } else {
+                0.0
+            },
+            Transition::new(crate::widgets::motion::NORMAL)
+                .easing(crate::widgets::motion::decelerate()),
+            window,
+            cx,
+        );
+        let top = centred + (BLOCK_TOP_UNDER_BAR - centred) * under;
+        let countdown = transition(
+            "home-countdown",
+            if secs > 0 { 1.0_f32 } else { 0.0 },
+            Transition::new(FADE_IN).easing(crate::widgets::motion::decelerate()),
+            window,
+            cx,
+        );
+        let shown_secs = crate::widgets::motion::kept(
+            &ElementId::from("home-countdown-secs"),
+            (secs > 0).then_some(secs),
+            window,
+            cx,
+        );
+        // Another delay's line cross-fades with the last (83 ms, decelerate).
+        let step = window.use_keyed_state("home-countdown-step", cx, |_, _| CountdownStep {
+            secs,
+            ..CountdownStep::default()
+        });
+        step.update(cx, |step, _| step.follow(secs));
+        let step = *step.read(cx);
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .pt(px(top))
+            .bg(p.layer)
+            .border_t_1()
+            .border_color(p.layer_stroke)
+            .child(
+                div()
+                    .debug_selector(|| SCENE_SELECTOR.into())
+                    .child(self.scene.clone()),
+            )
+            .child(
+                div()
+                    .mt(px(20.0))
+                    .type_subtitle()
+                    .text_color(p.text)
+                    .child(HEADLINE),
+            )
+            .child(keys)
+            .child(
+                div()
+                    .mt(px(10.0))
+                    .h(px(16.0))
+                    .type_caption()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.accent_text)
+                    .opacity(countdown)
+                    .when_some(shown_secs.filter(|_| countdown > 0.0), |this, secs| {
+                        this.child(countdown_line(secs, step))
+                    }),
+            )
+            .when_some(bar, |this, bar| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(12.0))
+                        .left(px(16.0))
+                        .right(px(16.0))
+                        .child(bar),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The InfoBar of the moment: Core can't be reached, or the shortcuts are paused (and
+    /// sliding away once resumed). One value from 0 to 1 says how far it is there: it comes
+    /// down 8 px into place as it fades in (167 ms, decelerate) and goes up 8 px as it fades
+    /// out (167 ms, linear), and called back on the way it turns from where it got to.
+    fn bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let current = self.current_bar();
+        let policy = if current.is_some() {
+            Transition::new(FADE_IN).easing(crate::widgets::motion::decelerate())
+        } else {
+            Transition::new(FADE_IN).ease(|t| t)
+        };
+        let shown = transition(
+            "home-info-bar",
+            if current.is_some() { 1.0_f32 } else { 0.0 },
+            policy,
+            window,
+            cx,
+        );
+        let content = match (current, self.bar_leaving.clone()) {
+            // One bar replaces another in place: the old fades out over the new as the new
+            // fades in (83 ms, decelerate).
+            (Some(now), Some(before)) => {
+                let ease = crate::widgets::motion::decelerate_at;
+                let turn = self.bar_turns as usize;
+                div()
+                    .relative()
+                    .child(self.bar_view(now, true, cx).with_animation(
+                        ("info-bar-in", turn),
+                        Animation::new(crate::widgets::motion::HOVER_FADE).with_easing(ease),
+                        |this, t| this.opacity(t),
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .child(self.bar_view(before, false, cx))
+                            .with_animation(
+                                ("info-bar-out", turn),
+                                Animation::new(crate::widgets::motion::HOVER_FADE)
+                                    .with_easing(ease),
+                                |this, t| this.opacity(1.0 - t),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            (Some(now), None) => self.bar_view(now, true, cx).into_any_element(),
+            // No bar is due: the last one slides away, taking no input.
+            (None, _) if shown > 0.0 => self
+                .bar_view(self.bar_last.clone()?, false, cx)
+                .into_any_element(),
+            (None, _) => return None,
+        };
+        Some(
+            div()
+                .debug_selector(|| INFO_BAR_SELECTOR.into())
+                .when(shown < 1.0, |this| {
+                    this.opacity(shown).top(px(-BAR_SLIDE * (1.0 - shown)))
+                })
+                .child(content)
+                .into_any_element(),
+        )
+    }
+
+    /// The InfoBar `bar`; `showing` while it is there (tests find it only then, not while it
+    /// fades away).
+    fn bar_view(&self, bar: Bar, showing: bool, cx: &mut Context<Self>) -> gpui::Div {
+        match bar {
+            Bar::Problem(problem) => div()
+                .when(showing, |this| {
+                    this.debug_selector(|| PROBLEM_SELECTOR.into())
+                })
+                .child(InfoBar::new(Severity::Critical, problem)),
+            Bar::Paused => {
+                let resume = PushButton::new("resume")
+                    .label(RESUME)
+                    .kind(ButtonKind::Standard)
+                    .on_click(
+                        cx.listener(|home, _, window, cx| home.set_paused(false, window, cx)),
+                    );
+                // The bar that fades away takes no input: it lies over the one that comes.
+                let resume = if showing {
+                    resume.test_selector(RESUME_SELECTOR)
+                } else {
+                    resume.inert()
+                };
+                div()
+                    .when(showing, |this| {
+                        this.debug_selector(|| PAUSED_SELECTOR.into())
+                    })
+                    .child(
+                        InfoBar::new(Severity::Caution, PAUSED_MESSAGE)
+                            .title(PAUSED_TITLE)
+                            .action(resume),
+                    )
+            }
+        }
+    }
+}
+
+/// The countdown line's last changes: the delay it shows, and the one before, for a
+/// cross-fade from one delay's line to another's.
+#[derive(Clone, Copy, Default)]
+struct CountdownStep {
+    secs: u8,
+    /// The delay shown before the last change between two delays.
+    before: u8,
+    /// How many such changes there have been.
+    turns: usize,
+}
+
+impl CountdownStep {
+    /// Notes the delay chosen now; a change from one delay to another is a turn.
+    fn follow(&mut self, secs: u8) {
+        if secs != self.secs {
+            if secs > 0 && self.secs > 0 {
+                self.before = self.secs;
+                self.turns = self.turns.wrapping_add(1);
+            }
+            self.secs = secs;
+        }
+    }
+}
+
+/// "Starts after a `secs`-second countdown"; after a change from another delay, the old
+/// line fades out over the new as the new fades in (83 ms, decelerate).
+fn countdown_line(secs: u8, step: CountdownStep) -> AnyElement {
+    let line = |secs: u8| SharedString::from(format!("Starts after a {secs}-second countdown"));
+    if step.turns == 0 || step.secs != secs {
+        return div().child(line(secs)).into_any_element();
+    }
+    let ease = crate::widgets::motion::decelerate_at;
+    div()
+        .relative()
+        .child(div().child(line(secs)).with_animation(
+            ("home-countdown-in", step.turns),
+            Animation::new(crate::widgets::motion::HOVER_FADE).with_easing(ease),
+            |this, t| this.opacity(t),
+        ))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .whitespace_nowrap()
+                .child(line(step.before))
+                .with_animation(
+                    ("home-countdown-out", step.turns),
+                    Animation::new(crate::widgets::motion::HOVER_FADE).with_easing(ease),
+                    |this, t| this.opacity(1.0 - t),
+                ),
+        )
+        .into_any_element()
+}
+
+/// What New's options offer: the actions that are on, their keys, and whether the keys are
+/// paused.
+#[derive(Clone)]
+struct Offer {
+    recording: bool,
+    text: bool,
+    keys: MenuKeys,
+    paused: bool,
+}
+
+/// What a row of New's options does.
+type Act = fn(&mut Home, &mut Window, &mut Context<Home>);
+/// A row of New's options: offered, its label, glyph and test selector, its keys, what it does.
+type ActionRow<'a> = (
+    bool,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'a [String],
+    Act,
+);
+
+/// New's options: New screenshot, New recording (while recording is on) and Text extractor
+/// (while text recognition is on), each with its keys, as the tray menu has them.
+fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry> {
+    let rows: [ActionRow<'_>; 3] = [
+        (
+            true,
+            NEW_SCREENSHOT,
+            glyph::CAMERA,
+            NEW_SCREENSHOT_SELECTOR,
+            &offer.keys.screenshot,
+            Home::capture,
+        ),
+        (
+            offer.recording,
+            NEW_RECORDING,
+            glyph::VIDEO,
+            NEW_RECORDING_SELECTOR,
+            &offer.keys.record,
+            Home::record,
+        ),
+        (
+            offer.text,
+            TEXT_EXTRACTOR,
+            glyph::FONT,
+            TEXT_EXTRACTOR_SELECTOR,
+            &offer.keys.text,
+            Home::extract_text,
+        ),
+    ];
+    rows.into_iter()
+        .filter(|row| row.0)
+        .map(|(_, label, code, selector, keys, act)| {
+            let home = home.clone();
+            let caps = keys.iter().map(|k| SharedString::from(k.clone())).collect();
+            MenuEntry::Item(
+                MenuItem::new(SharedString::from(label))
+                    .glyph(code)
+                    .keys(caps, offer.paused)
+                    // Each starts a capture: the menu goes at once, as the tray's do.
+                    .closes_at_once()
+                    .test_selector(selector)
+                    .on_select(move |window, cx| {
+                        let _ = home.update(cx, |h, cx| act(h, window, cx));
+                    }),
+            )
+        })
+        .collect()
+}
+
+impl Render for Home {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let shown = self.shown_mode();
+        let selected = MODES.iter().position(|(m, _)| *m == shown).unwrap_or(0);
+        let home = cx.entity().downgrade();
+        let modes = MODES.iter().fold(
+            Segmented::new("modes", MODE_NAME).selected(selected),
+            |seg, (m, label)| {
+                seg.segment(Segment {
+                    icon: mode_icon(*m),
+                    label,
+                    selector: mode_selector(*m),
+                })
+            },
+        );
+        let modes = modes.on_select(move |ix, _, cx| {
+            if let Some((m, _)) = MODES.get(ix) {
+                let _ = home.update(cx, |h, cx| h.choose_mode(*m, cx));
+            }
+        });
+        let new = self.new_button(window, cx);
+        let delay = self.delay_combo(cx);
+        let more = self.more_button(cx);
+        let stage = self.stage(window, cx);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .text_color(p.text)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .pt(px(4.0))
+                    .pb(px(12.0))
+                    .child(new)
+                    .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes))
+                    .child(delay)
+                    .child(div().flex_1())
+                    .child(more),
+            )
+            .child(stage)
+            .child(tip_trail())
+    }
+}
+
+/// Takes the home window out of the picture and sends `request`. Cloaked by `hide`, the
+/// window is off the screen one compositor pass later: the request goes then, and the
+/// window closes after it (still the foreground window as the request lets Core come
+/// forward). When it can't be cloaked it closes first and the request waits [`HIDE_WAIT`]
+/// for Windows' closing animation. The program outlives its last window (the application
+/// quits only when it has stayed idle), so the send is never cut short.
+fn send_once_gone(
+    core: Arc<dyn CoreLink>,
+    request: Request,
+    hide: Arc<dyn Hide>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cloaked = hide.cloak(window);
+    let handle = window.window_handle();
+    if !cloaked {
+        window.remove_window();
+    }
+    cx.spawn(async move |cx| {
+        let settled = cloaked
+            && cx
+                .background_executor()
+                .spawn(async move { hide.settle() })
+                .await;
+        if !settled {
+            cx.background_executor().timer(HIDE_WAIT).await;
+        }
+        let what = format!("{request:?}");
+        let sent = cx
+            .background_executor()
+            .spawn(async move { core.send(request) })
+            .await;
+        match sent {
+            Ok(Reply::Refused { reason }) => warn!("home: Core refused {what}: {reason}"),
+            Ok(_) => {}
+            Err(e) => warn!("home: {what} not sent: {e:?}"),
+        }
+        cx.update(|cx| {
+            if cloaked {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    })
+    .detach();
+}
+
+/// Pauses Core's shortcuts (`pause`) or resumes them, starting Core first if it does not
+/// answer, and returns Core's state after. Blocks: off the UI thread.
+pub(crate) fn pause_shortcuts(core: &dyn CoreLink, pause: bool) -> Option<Reply> {
+    if !core.start_if_needed() {
+        return None;
+    }
+    let request = if pause {
+        Request::Pause
+    } else {
+        Request::Resume
+    };
+    match core.send(request) {
+        Ok(Reply::Refused { reason }) => warn!("pause refused: {reason}"),
+        Ok(_) => {}
+        Err(e) => warn!("pause not sent: {e:?}"),
+    }
+    core.status()
+}
+
+/// Core's state, starting Core first if it does not answer. Blocks: off the UI thread.
+pub(crate) fn reach(core: &dyn CoreLink) -> Option<Reply> {
+    core.status()
+        .or_else(|| core.start_if_needed().then(|| core.status()).flatten())
+}

@@ -1,0 +1,3342 @@
+//! Painting the overlay: the frozen picture, the dim around the selection, the selection's
+//! outline, handles and size label, and the bars.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use snip_draw::{Blur, BlurLook, Document, Object, ObjectId, Tool, default_style};
+use snip_geometry::{
+    Bitmap, Layout, Mode, Monitor, MonitorId, Point, PointF, Rect, RectF, Region, Selection, Size,
+    dip_to_px,
+};
+use snip_text::{Recognised, WordIndex};
+use snip_win::WinError;
+
+use crate::controls::capture_bar;
+use crate::controls::toast::{BarToast, paint_bar_toast_in};
+use crate::controls::{
+    Bar, Chip, ControlId, ExtractorGlow, Flyout, KeyTips, LABEL_SHADOW_PX, LensView, MagnifierView,
+    MarksGhost, Motion, SelectionMotion, TEXT_LAYER_REACH_PX, TOOLBAR_SLIDE_DIP, TextTools,
+    ToolbarKind, Tooltip, WordLines, bar_appearing, glow_reach_px, label_rect, markup_toolbar,
+    paint_bar_moving, paint_chip_in, paint_extractor_glow, paint_flyout_in, paint_hint_with,
+    paint_key_tips, paint_main_bar, paint_passing_label, paint_text_highlights, paint_tooltip_with,
+    place_toolbar,
+};
+use crate::draw::{
+    Backing, ViewTransform, in_order, paint_document, paint_objects, paint_selection_frame,
+};
+use crate::painter::{Backdrop, DASHED_MITER_LIMIT, Dashes, Painter, Under};
+use crate::renderer::{Image, Renderer};
+
+/// What the overlay shows over the frozen picture. Coordinates are physical pixels on the
+/// virtual desktop.
+pub struct OverlayView<'a> {
+    /// The selection, being made or made.
+    pub selection: &'a Selection,
+    /// The capture bar.
+    pub bar: &'a Bar,
+    /// The Quick markup toolbar beside a finished selection (Quick markup on).
+    pub strip: Option<&'a Bar>,
+    /// The control with keyboard focus, in the bar or the strip.
+    pub focus: Option<ControlId>,
+    /// The part of the desktop the frozen picture covers: one monitor.
+    pub monitor: Rect,
+    /// How dark the area outside the selection is, 0.0 to 1.0.
+    pub dim: f32,
+    /// The size label, such as `"301 x 201"`, or none.
+    pub size_label: Option<String>,
+    /// Dark mode.
+    pub dark: bool,
+    /// Windows' accent colour, `[b, g, r, a]`.
+    pub accent: [u8; 4],
+    /// The bars' animations now ([`Motion::SETTLED`] when none runs): the menu revealed
+    /// while it opens, buttons of both bars blending.
+    pub motion: Motion,
+    /// Where the bars keep their blurred backdrops and shadows between frames: one per
+    /// frozen picture, made with the dim `dim` rises to.
+    pub backdrop: &'a Backdrop,
+    /// Windows' "Transparency effects": the bars are acrylic over the frozen picture when
+    /// on, their tint, opaque, when off.
+    pub transparency: bool,
+    /// The overlay is closing: only the frozen picture and the dim around the selection
+    /// are painted, without marks, labels or bars, while the dim fades out; but for the
+    /// Text extractor's glow and its bar fading out in place ([`Motion::bar_ghost`]).
+    pub exiting: bool,
+    /// Quick markup's drawing and open flyout, and a tooltip of either bar.
+    pub markup: MarkupView<'a>,
+}
+
+/// What Quick markup adds to the overlay: the drawing, the toolbar's open flyout and the
+/// tooltip shown (of the capture bar too); and the colour picker's magnifier. Nothing by
+/// default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MarkupView<'a> {
+    /// The drawing, shown inside the selection.
+    pub drawing: Option<DrawingView<'a>>,
+    /// The toolbar's open flyout, painted over everything but the tooltip.
+    pub flyout: Option<&'a Flyout>,
+    /// The tooltip shown, on top.
+    pub tooltip: Option<&'a Tooltip>,
+    /// The access keys' tips under the capture bar's buttons while Alt shows them
+    /// ([`crate::bar_key_tips`]), under the tooltip; they fade by [`Motion::key_tips_fade`].
+    pub key_tips: Option<&'a KeyTips>,
+    /// The colour picker's magnifier beside the pointer, under the tooltip.
+    pub magnifier: Option<MagnifierView<'a>>,
+    /// The lens while selecting, centred on its
+    /// pixel, over the bars and under the tooltip and the hint.
+    pub lens: Option<LensView>,
+    /// The size label's opacity while it steps aside for the lens (it fades out where the
+    /// lens would cover it, and back in once it does not, [`crate::TIP`]); `None`: opaque.
+    pub label_fade: Option<f32>,
+    /// A hint beside the pointer in WinUI's ToolTip look ([`crate::hint_beside`]), on top;
+    /// it fades by [`Motion::hint_fade`].
+    pub hint: Option<&'a Tooltip>,
+    /// Scan text's recognised words, highlighted inside the selection under the drawing.
+    pub text: Option<TextView<'a>>,
+    /// Scan text's QR chips, over the picture and the dim, under the bars.
+    pub chips: Option<ChipsView<'a>>,
+    /// The Text extractor's look, in its overlay only: its thin outline, its glow and its
+    /// lines.
+    pub extractor: Option<ExtractorView<'a>>,
+    /// Scan text's glow round a rectangle selection while a slow scan reads it: the Text
+    /// extractor's glow, without its other looks.
+    pub scan_glow: Option<ExtractorGlow>,
+    /// A message beside the bar it belongs to ([`crate::bar_toast`]): the Quick markup
+    /// toolbar's, the Text extractor's or the colour picker's bar; virtual-desktop pixels.
+    /// It paints under the bars, which cover it while it comes out of its bar.
+    pub toast: Option<BarToast<'a>>,
+    /// A lasting message in the toast's look, under the capture bar: "There are no windows
+    /// to select" in Window mode with none to pick ([`crate::NO_WINDOWS_TEXT`]), or that a
+    /// window hides itself from screenshots ([`crate::hides_itself_line`])
+    /// ([`crate::lasting_toast_clock`]). Painted as the toast is.
+    pub notice: Option<BarToast<'a>>,
+}
+
+/// The Text extractor's part of its overlay. With one, a rectangle's dashed
+/// outline is 1 pixel wide, just outside its edge.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExtractorView<'a> {
+    /// The glow round the selection, while it shows; painted at the exit too, so it fades
+    /// out with the dim.
+    pub glow: Option<ExtractorGlow>,
+    /// The selection's outline and handles show: not while it glows before its words show.
+    pub marks: bool,
+    /// The lines of the words found, once they show, and where the read picture's top-left
+    /// lies (virtual-desktop pixels): the selection's inside dims but for a box round each
+    /// line, and the words get no faint highlight of their own (a selection of them still
+    /// does). Painted at the exit too.
+    pub lines: Option<(&'a WordLines, Point)>,
+}
+
+/// How far a Text extractor line's undimmed box reaches past its words, in DIPs. TODO(F8
+/// observe): Snipping Tool's.
+const LINE_BOX_PAD_DIP: f32 = 2.0;
+
+/// The undimmed box round each line of `lines` (picture pixels, the picture's top-left at
+/// `origin`) at `scale`, in whole pixels inside the selection `r`.
+fn line_boxes(
+    lines: &WordLines,
+    origin: Point,
+    r: Rect,
+    scale: u32,
+) -> impl Iterator<Item = Rect> + '_ {
+    let pad = dip_to_px(LINE_BOX_PAD_DIP, scale) as f32;
+    lines.bounds().filter_map(move |b| {
+        let on_screen = RectF {
+            left: b.left + origin.x as f32,
+            top: b.top + origin.y as f32,
+            right: b.right + origin.x as f32,
+            bottom: b.bottom + origin.y as f32,
+        };
+        outer(on_screen.grow(pad)).intersect(&r)
+    })
+}
+
+/// The chips of the QR codes found ([`crate::qr_chip`]), in the acrylic look of the
+/// flyouts.
+#[derive(Debug, Clone, Copy, Hash)]
+pub struct ChipsView<'a> {
+    /// The chips, in virtual-desktop pixels, painted in order.
+    pub chips: &'a [Chip],
+    /// The chip button under the pointer, which looks hovered.
+    pub hovered: Option<ControlId>,
+    /// The code of the chip under the pointer, in virtual-desktop pixels: outlined in the
+    /// accent colour, 2 DIPs just outside it.
+    pub outline: Option<Rect>,
+}
+
+/// The width of a hovered chip's code outline, in DIPs.
+const CODE_OUTLINE_DIP: f32 = 2.0;
+
+/// Recognised words over the overlay's selection ([`crate::paint_text_layer`]): a faint
+/// highlight over each, a stronger one over those selected.
+#[derive(Debug, Clone, Copy)]
+pub struct TextView<'a> {
+    /// The words, in the read picture's pixels.
+    pub words: &'a Recognised,
+    /// Their lines ([`WordLines::of`] them): a change of the selection alone repaints only
+    /// the lines it changes.
+    pub lines: &'a Arc<WordLines>,
+    /// The selected words, first and last, inclusive.
+    pub selected: Option<(WordIndex, WordIndex)>,
+    /// Where the read picture's top-left lies, in virtual-desktop pixels.
+    pub origin: Point,
+    /// Changes whenever the words or their selection may have: compare two to tell
+    /// whether to repaint.
+    pub revision: u64,
+}
+
+/// A drawing on the overlay. Its coordinates are virtual-desktop pixels (the document's
+/// canvas is the whole desktop), and it shows only inside the selection's bounds: it stays
+/// where it is on the screen when the selection changes.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawingView<'a> {
+    /// The objects.
+    pub doc: &'a Document,
+    /// What is being drawn or moved, on top ([`snip_draw::ToolState::in_progress`]).
+    pub in_progress: Option<&'a Object>,
+    /// The object being moved, left out ([`snip_draw::ToolState::hidden`]).
+    pub hidden: Option<ObjectId>,
+    /// The selected shape as it shows now, which gets its frame and handles.
+    pub selected: Option<&'a Object>,
+    /// Picture pixels to a DIP, which places the rotation handle as the tools place it
+    /// ([`snip_draw::ToolState::handle_scale`]).
+    pub handle_scale: f32,
+    /// Changes whenever anything above may have: compare two to tell whether to repaint.
+    pub revision: u64,
+    /// The pixels the drawing changed since the frame the target shows was painted, in a
+    /// few rectangles (the caller keeps them per target, [`snip_geometry::add_part`]);
+    /// `None` when unknown: all of it is painted again.
+    pub dirty: Option<&'a [Rect]>,
+}
+
+/// How far a selected shape's frame and handles reach past its bounds, in pixels, with
+/// room ([`paint_selection_frame`]: a 3 px gap, handles 5 px round with a 2 px ring).
+pub const FRAME_REACH_PX: f32 = 12.0;
+
+// The selection's look follows Snipping Tool's "Selection look" row
+// (a photo of Snipping Tool): white in dark and light mode alike.
+/// Width of the selection's dashed white outline, in DIPs.
+const OUTLINE_DIP: f32 = 2.0;
+/// The outline's dashes and gaps, in units of its width: 6 and 4 DIPs.
+const OUTLINE_DASHES: Dashes = Dashes {
+    dash: 3.0,
+    gap: 2.0,
+    offset: 0.0,
+};
+/// Width of the faint dark edge around the white marks, so they show on white too, in DIPs.
+const HALO_DIP: f32 = 1.0;
+const HALO: [u8; 4] = [0, 0, 0, 0x59];
+/// The Text extractor's outline: 1 pixel wide, its dashes and gaps as long as the outline's
+/// (6 and 4 DIPs).
+const THIN_DASH_DIP: f32 = OUTLINE_DIP * 3.0;
+const THIN_GAP_DIP: f32 = OUTLINE_DIP * 2.0;
+/// Thickness of a corner bracket, in DIPs.
+const BRACKET_DIP: f32 = 4.0;
+/// Length of each arm of a corner bracket, from the corner to its rounded end, in DIPs.
+const BRACKET_ARM_DIP: f32 = 20.0;
+/// The outline pulse: a soft white
+/// glow just outside the selection's outline, at its peak a 1-DIP ring at 50 % white over
+/// 10- and 26-DIP blurs (CSS, standard deviations 5 and 13) spread by 2 and 6 DIPs at 42 %
+/// and 16 %. White in both themes: the dim under it is the same black in both. Each layer:
+/// spread, standard deviation and alpha, in DIPs.
+const GLOW_LAYERS: [(f32, f32, f32); 2] = [(2.0, 5.0, 0.42), (6.0, 13.0, 0.16)];
+const GLOW_RING_DIP: f32 = 1.0;
+const GLOW_RING_ALPHA: f32 = 0.5;
+/// How far the glow reaches past the selection's edge, in DIPs: the wider blur's spread and
+/// three standard deviations, where it has faded to nothing.
+const GLOW_REACH_DIP: f32 = 6.0 + 3.0 * 13.0;
+/// The distances from the edge, in DIPs, where the glow's gradient takes its value: close
+/// together where it changes fast. The ring ends at 1.
+const GLOW_SAMPLES_DIP: [f32; 17] = [
+    0.0, 0.99, 1.0, 2.0, 3.0, 4.5, 6.0, 8.0, 10.0, 12.5, 15.0, 18.0, 22.0, 26.0, 31.0, 37.0, 45.0,
+];
+/// How many strokes make the glow round a freeform shape (each costs a stroke of its whole
+/// outline per frame of the pulse).
+const GLOW_BANDS: usize = 6;
+/// Length of a side handle along its side, in DIPs.
+const PILL_LENGTH_DIP: f32 = 24.0;
+/// Thickness of a side handle, in DIPs.
+const PILL_DIP: f32 = 5.0;
+/// Least room between a side handle and the corner brackets; on shorter sides it is left
+/// out. In DIPs.
+const PILL_ROOM_DIP: f32 = 4.0;
+/// Space between the selection and its size label, in DIPs.
+const LABEL_GAP_DIP: f32 = 8.0;
+const WHITE: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
+
+/// What the selection looks like now.
+enum Shape<'a> {
+    None,
+    /// A rectangle being dragged, or selected (`true`: with handles).
+    Rect(Rect, bool),
+    /// A selected freeform shape, and its bounds.
+    Path(&'a [Point], Rect),
+    /// A freeform shape being drawn, and its bounds.
+    Drawing(&'a [Point], Rect),
+    /// The window under the pointer in Window mode.
+    Window(Rect),
+}
+
+impl<'a> Shape<'a> {
+    fn of(s: &'a Selection) -> Shape<'a> {
+        // Kept by the selection as the shape grows, so asking costs nothing.
+        let freeform = |points: &[Point]| s.freeform_bounds().or_else(|| bounds(points));
+        if let Some(region) = s.region() {
+            return match region {
+                Region::Rect(r) => Shape::Rect(*r, true),
+                Region::Path(path) => {
+                    let points = path.points();
+                    match freeform(points) {
+                        Some(b) => Shape::Path(points, b),
+                        None => Shape::None,
+                    }
+                }
+            };
+        }
+        if let Some(r) = s.dragging_rect() {
+            return Shape::Rect(r, false);
+        }
+        if let Some(points) = s.drawing_points() {
+            return match freeform(points) {
+                Some(b) => Shape::Drawing(points, b),
+                None => Shape::None,
+            };
+        }
+        match s.hover_window() {
+            Some(w) => Shape::Window(w.bounds),
+            None => Shape::None,
+        }
+    }
+
+    /// As it shows with the marks `moving`: over a window, the light where it flies
+    /// ([`SelectionMotion::light`]). Hit-testing and the capture keep the window's bounds.
+    fn lit(self, moving: &SelectionMotion) -> Shape<'a> {
+        match (self, moving.light) {
+            (Shape::Window(_), Some(light)) => Shape::Window(light),
+            (shape, _) => shape,
+        }
+    }
+
+    /// The undimmed area, as a polygon on pixel edges.
+    fn hole(&self) -> Hole {
+        match self {
+            Shape::Rect(r, _) | Shape::Window(r) => Hole::Corners(corners(*r)),
+            Shape::Path(points, _) => Hole::Points(points.iter().map(|p| centre(*p)).collect()),
+            Shape::None | Shape::Drawing(..) => Hole::Points(Vec::new()),
+        }
+    }
+
+    /// The rectangle the size label belongs to.
+    fn bounds(&self) -> Option<Rect> {
+        match self {
+            Shape::Rect(r, _) | Shape::Window(r) => Some(*r),
+            Shape::Path(_, b) | Shape::Drawing(_, b) => Some(*b),
+            Shape::None => None,
+        }
+    }
+}
+
+/// The undimmed area's polygon: a rectangle's corners without a copy on the heap, or a
+/// shape's points.
+enum Hole {
+    Corners([PointF; 4]),
+    Points(Vec<PointF>),
+}
+
+impl Hole {
+    fn points(&self) -> &[PointF] {
+        match self {
+            Hole::Corners(c) => c,
+            Hole::Points(p) => p,
+        }
+    }
+}
+
+fn corners(r: Rect) -> [PointF; 4] {
+    let f = RectF::from(r);
+    [
+        PointF {
+            x: f.left,
+            y: f.top,
+        },
+        PointF {
+            x: f.right,
+            y: f.top,
+        },
+        PointF {
+            x: f.right,
+            y: f.bottom,
+        },
+        PointF {
+            x: f.left,
+            y: f.bottom,
+        },
+    ]
+}
+
+/// The centre of pixel `p`.
+fn centre(p: Point) -> PointF {
+    PointF {
+        x: p.x as f32 + 0.5,
+        y: p.y as f32 + 0.5,
+    }
+}
+
+fn bounds(points: &[Point]) -> Option<Rect> {
+    let first = points.first()?;
+    let start = Rect {
+        left: first.x,
+        top: first.y,
+        right: first.x + 1,
+        bottom: first.y + 1,
+    };
+    Some(points.iter().fold(start, |r, p| Rect {
+        left: r.left.min(p.x),
+        top: r.top.min(p.y),
+        right: r.right.max(p.x + 1),
+        bottom: r.bottom.max(p.y + 1),
+    }))
+}
+
+/// Paints one monitor's part of the overlay, in virtual-desktop coordinates (move the
+/// painter with [`Painter::translate`] for a window at the monitor's position).
+///
+/// `frozen_part` is that monitor's frozen picture, drawn unchanged over `view.monitor`.
+/// Outside the selection (or the shape being drawn, or the window under the pointer) it is
+/// darkened by `view.dim`. A selection gets a dashed white outline; a selected rectangle
+/// also gets white corner brackets and side handles. The size label sits above the selection's top-left corner, or
+/// inside it when there is no room. In Window mode with no window to pick, a message sits
+/// under the capture bar. The bar and the strip are painted last, on top: acrylic over the
+/// frozen picture with `view.transparency`, opaque without. With `view.exiting`, only the
+/// frozen picture and the dim are painted.
+///
+/// This is the whole overlay as one picture. On screen it is composed of three layers
+/// ([`paint_picture`], the compositor's dim in [`dim_bands`], [`paint_marks`]), which come
+/// out as this.
+pub fn paint_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    paint_overlay_in(p, frozen_part, view, None, false);
+}
+
+/// The bottom layer of one monitor's overlay window: its frozen picture, undimmed, pixel
+/// for pixel over `monitor` (virtual-desktop coordinates, as in [`paint_overlay`]).
+pub fn paint_picture(p: &mut Painter<'_>, frozen_part: &Image, monitor: Rect) {
+    let size = frozen_part.size();
+    let whole = Rect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(size.w).unwrap_or(i32::MAX),
+        bottom: i32::try_from(size.h).unwrap_or(i32::MAX),
+    };
+    p.bitmap(
+        frozen_part,
+        whole,
+        RectF::from(whole.translate(monitor.left, monitor.top)),
+    );
+}
+
+/// Where the desktop compositor dims one monitor (`monitor`, virtual-desktop pixels) around
+/// the selection of `selection`: the bands above, below, left and right of its rectangular
+/// hole, which together cover every pixel outside it that [`paint_overlay`] dims, and
+/// nothing else. Empty bands show nothing. With no hole on this monitor (nothing selected,
+/// a freeform shape being drawn, a selection on another monitor), the first band is the
+/// whole monitor.
+///
+/// Over a window, the hole is the light where it flies with the marks `moving`
+/// ([`SelectionMotion::light`]), on whole pixels: the bands move with the line, with no
+/// pixel painted.
+///
+/// `None` for a selected freeform shape: its hole is no rectangle, so its dim is painted
+/// into the marks layer instead ([`paint_marks`]).
+pub fn dim_bands(
+    selection: &Selection,
+    moving: &SelectionMotion,
+    monitor: Rect,
+) -> Option<[Rect; 4]> {
+    match Shape::of(selection).lit(moving) {
+        Shape::Path(..) => None,
+        Shape::Rect(r, _) | Shape::Window(r) => Some(bands_around(monitor, Some(r))),
+        Shape::None | Shape::Drawing(..) => Some(bands_around(monitor, None)),
+    }
+}
+
+/// The parts of `monitor` outside `hole`, as [`Painter::fill_around`] fills them: above
+/// and below across the whole width, left and right between them.
+fn bands_around(monitor: Rect, hole: Option<Rect>) -> [Rect; 4] {
+    let m = monitor;
+    let none = Rect {
+        right: m.left,
+        bottom: m.top,
+        ..m
+    };
+    let Some(h) = hole.and_then(|h| h.intersect(&m)).filter(|h| !h.is_empty()) else {
+        return [m, none, none, none];
+    };
+    [
+        Rect { bottom: h.top, ..m },
+        Rect { top: h.bottom, ..m },
+        Rect {
+            left: m.left,
+            top: h.top,
+            right: h.left,
+            bottom: h.bottom,
+        },
+        Rect {
+            left: h.right,
+            top: h.top,
+            right: m.right,
+            bottom: h.bottom,
+        },
+    ]
+}
+
+/// The top layer of one monitor's overlay window, transparent but for what lies over the
+/// dim: the selection's marks, the size label, the Window-mode message and the bars (whose
+/// acrylic still shows the frozen picture dimmed by `view.dim` around the hole). The dim of
+/// a selected freeform shape is painted here too, at `view.dim` ([`dim_bands`]). Composed
+/// over [`paint_picture`] and the dim of [`dim_bands`], it shows what [`paint_overlay`]
+/// paints. With `view.exiting`, only that freeform dim.
+pub fn paint_marks(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    paint_overlay_in(p, frozen_part, view, None, true);
+}
+
+/// [`paint_overlay`], for the pixels of `only` (all of them when `None`): what lies wholly
+/// outside it is not drawn at all, so a part costs what it shows, not the whole frame.
+/// Paints the same pixels inside `only` as [`paint_overlay`]; outside it, some of them.
+/// With `marks_only`, [`paint_marks`] instead: the part is cleared, and the picture and the
+/// compositor's dim left out.
+fn paint_overlay_in(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    only: Option<Rect>,
+    marks_only: bool,
+) {
+    let touches = |r: Rect| only.is_none_or(|a| a.intersect(&r).is_some());
+    let monitor = RectF::from(view.monitor);
+    let size = frozen_part.size();
+    let whole = Rect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(size.w).unwrap_or(i32::MAX),
+        bottom: i32::try_from(size.h).unwrap_or(i32::MAX),
+    };
+    // The picture is drawn pixel for pixel, so a part of it can be copied on its own.
+    let at = Point {
+        x: view.monitor.left,
+        y: view.monitor.top,
+    };
+    let src = match only {
+        Some(a) => a.translate(-at.x, -at.y).intersect(&whole),
+        None => Some(whole),
+    };
+    if marks_only {
+        // Within the part's clip, when painting by parts.
+        p.clear([0, 0, 0, 0]);
+    } else if let Some(src) = src {
+        p.bitmap(frozen_part, src, RectF::from(src.translate(at.x, at.y)));
+    }
+
+    let scale = view.bar.scale_percent;
+    let extractor = view.markup.extractor.as_ref();
+    // The selection's marks while they move; the Text extractor's thin outline stands.
+    let moving = if extractor.is_some() {
+        SelectionMotion::SETTLED
+    } else {
+        view.motion.marks
+    };
+    let shape = Shape::of(view.selection).lit(&moving);
+    let hole = shape.hole();
+    // The Text extractor's words shown: the inside dims but for a box round each line, the
+    // picture as it is there (cleared on the marks layer, over the compositor's hole).
+    let lines = extractor.and_then(|e| e.lines);
+    if let (Some((lines, origin)), Shape::Rect(r, _)) = (lines, &shape)
+        && touches(*r)
+    {
+        let alpha = dim_alpha(view.dim);
+        if alpha > 0 {
+            p.fill_rect(RectF::from(*r), [0, 0, 0, alpha]);
+            for b in line_boxes(lines, origin, *r, scale).filter(|b| touches(*b)) {
+                p.clip(RectF::from(b), |p| {
+                    if marks_only {
+                        p.clear([0, 0, 0, 0]);
+                    } else if let Some(src) = b.translate(-at.x, -at.y).intersect(&whole) {
+                        p.bitmap(frozen_part, src, RectF::from(src.translate(at.x, at.y)));
+                    }
+                });
+            }
+        }
+    }
+    // Scan text's highlights lie on the picture: under the drawing, the dim and the bars.
+    // They fade in and out ([`crate::TIP`]); those that went fade out under the ones shown.
+    if !view.exiting
+        && let Some(clip) = drawing_clip(&shape)
+        && let Some(area) = only.map_or(Some(clip), |a| a.intersect(&clip))
+    {
+        let place = |origin: Point| ViewTransform {
+            scale: 1.0,
+            offset: PointF {
+                x: origin.x as f32,
+                y: origin.y as f32,
+            },
+        };
+        let faint = lines.is_none();
+        p.clip(RectF::from(area), |p| {
+            if let Some((g, opacity)) = &view.motion.words_ghost {
+                let at = place(g.origin);
+                let (words, accent) = (&*g.words, view.accent);
+                paint_text_highlights(p, words, &g.lines, g.selected, at, accent, faint, *opacity);
+            }
+            if let Some(t) = &view.markup.text {
+                let opacity = view.motion.words_fade.unwrap_or(1.0);
+                let at = place(t.origin);
+                let accent = view.accent;
+                paint_text_highlights(p, t.words, t.lines, t.selected, at, accent, faint, opacity);
+            }
+        });
+    }
+    // The drawing goes under the dim: a selected freeform shape's painted dim covers what
+    // lies outside the shape, as on the picture; a rectangle's hole is the clip itself.
+    if !view.exiting
+        && let (Some(d), Some(clip)) = (&view.markup.drawing, drawing_clip(&shape))
+        && let Some(area) = only.map_or(Some(clip), |a| a.intersect(&clip))
+    {
+        let backing = Backing {
+            image: frozen_part,
+            origin: at,
+        };
+        p.clip(RectF::from(area), |p| {
+            paint_drawing(p, d, &backing, area, view.accent);
+        });
+    }
+    let alpha = dim_alpha(view.dim);
+    if alpha > 0 && (!marks_only || dim_painted(&shape)) {
+        let dim = [0, 0, 0, alpha];
+        match &shape {
+            Shape::Rect(r, _) | Shape::Window(r) => p.fill_around(monitor, RectF::from(*r), dim),
+            _ => {
+                p.fill_with_hole(monitor, hole.points(), dim);
+                // A freeform shape just closed: its inside lights up.
+                if let (Shape::Path(..), Some((_, lit))) = (&shape, moving.closing) {
+                    let still = (f32::from(alpha) * (1.0 - lit)).round() as u8;
+                    if still > 0 {
+                        p.fill_polygon(hole.points(), [0, 0, 0, still]);
+                    }
+                }
+            }
+        }
+    }
+    // The Text extractor's glow, over the dim just outside the selection.
+    let glow = |p: &mut Painter<'_>| {
+        let g = extractor.and_then(|e| e.glow.as_ref());
+        if let (Some(g), Shape::Rect(r, _)) = (g.or(view.markup.scan_glow.as_ref()), &shape)
+            && touches(grow_px(*r, glow_reach_px(scale)))
+        {
+            paint_extractor_glow(p, *r, g, scale);
+        }
+    };
+    let under = Under {
+        image: frozen_part,
+        origin: Point {
+            x: view.monitor.left,
+            y: view.monitor.top,
+        },
+        backdrop: view.backdrop,
+        dim: view.dim,
+        hole: hole.points(),
+    };
+    let under = view.transparency.then_some(&under);
+    if view.exiting {
+        glow(p);
+        // The Text extractor's bar fading out while its "Text copied" toast comes in
+        // ([`crate::QUICK_LEAVE`]), in place.
+        if let Some((ghost, e)) = &view.motion.bar_ghost
+            && touches(grow_px(
+                ghost.rect,
+                dip_to_px(BAR_REACH_DIP, ghost.scale_percent),
+            ))
+        {
+            bar_appearing(p, ghost.scale_percent, Some(*e), |p| {
+                let settled = Motion::SETTLED;
+                let (dark, accent) = (view.dark, view.accent);
+                paint_bar_moving(p, ghost, dark, accent, None, &settled, view.backdrop, under);
+            });
+        }
+        return;
+    }
+
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let accent = view.accent;
+    let thin = extractor.is_some();
+    let marks = if thin {
+        Marks {
+            width: 1.0,
+            // A pixel's dark edge either side, as thin as the line.
+            halo: 1.0,
+            dashes: Dashes {
+                dash: px(THIN_DASH_DIP).max(1.0),
+                gap: px(THIN_GAP_DIP).max(1.0),
+                offset: 0.0,
+            },
+        }
+    } else {
+        Marks {
+            width: px(OUTLINE_DIP).max(1.0),
+            halo: px(HALO_DIP).max(1.0),
+            dashes: OUTLINE_DASHES,
+        }
+    };
+    let marks_hidden = extractor.is_some_and(|e| !e.marks);
+    // Where the marks are: the line over a window flies with its light.
+    let marks_at = match &shape {
+        Shape::Window(r) => Some(moving.line.map_or(*r, outer)),
+        _ => shape.bounds(),
+    };
+    let marks_touch = match (marks_at, only) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(r), Some(a)) => {
+            let reach = marks_reach(scale);
+            let deep_inside = matches!(shape, Shape::Rect(..) | Shape::Window(_))
+                && grow_px(r, -reach).union(&a) == grow_px(r, -reach);
+            touches(grow_px(r, reach)) && !deep_inside
+        }
+    };
+    match &shape {
+        _ if !marks_touch || marks_hidden => {}
+        Shape::Rect(r, handles) => {
+            // The Text extractor's thin outline lies just outside the edge.
+            let line = if thin {
+                RectF::from(*r).grow(marks.width / 2.0)
+            } else {
+                inset(RectF::from(*r), marks.width / 2.0)
+            };
+            if *handles {
+                paint_frame(p, line, &marks, &px, FrameLook::of(&moving));
+            } else {
+                marks.rect(p, line);
+            }
+        }
+        Shape::Window(r) if thin => marks.rect(p, inset(RectF::from(*r), marks.width / 2.0)),
+        // Pointing at a window: a solid line, flying with the light.
+        Shape::Window(r) => {
+            let at = moving.line.unwrap_or(RectF::from(*r));
+            let look = Outline {
+                gap: moving.gap.unwrap_or(0.0),
+                step: 0.0,
+                opacity: moving.line_fade.unwrap_or(1.0),
+            };
+            marks.outline(p, inset(at, marks.width / 2.0), look);
+        }
+        // The hole's polygon is the shape's outline; just closed, its closing stretch runs
+        // from the last point towards the first.
+        Shape::Path(..) => match moving.closing {
+            Some((close, _)) if close < 1.0 => {
+                let points = hole.points();
+                if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                    let end = PointF {
+                        x: last.x + (first.x - last.x) * close,
+                        y: last.y + (first.y - last.y) * close,
+                    };
+                    let mut line = Vec::with_capacity(points.len() + 1);
+                    line.extend_from_slice(points);
+                    line.push(end);
+                    marks.path(p, &line, false);
+                }
+            }
+            _ => marks.path(p, hole.points(), true),
+        },
+        Shape::Drawing(points, _) => {
+            // While the shape is drawn, a frame repaints its new end: when one stretch of
+            // the line reaches the part, only that stretch is stroked, so a frame costs
+            // what it changes, not the whole line. Where the line comes back across the
+            // part, the whole line is stroked (clipped): stretches stroked one by one
+            // would blend their edges twice where they overlap, which the whole line,
+            // one shape, does not.
+            let stretch = only.map(|a| drawing_runs(points, a, marks.path_reach()));
+            match stretch.as_deref() {
+                Some([]) => {}
+                Some([(r, before)]) => {
+                    let line: Vec<PointF> = points[r.clone()].iter().map(|q| centre(*q)).collect();
+                    marks.path_stretch(p, &line, *before);
+                }
+                _ => {
+                    let points: Vec<PointF> = points.iter().map(|q| centre(*q)).collect();
+                    marks.path(p, &points, false);
+                }
+            }
+        }
+        Shape::None => {}
+    }
+    // Marks that went fade out where they were.
+    if let Some((ghost, opacity)) = moving.ghost
+        && !marks_hidden
+    {
+        let at = ghost.rect();
+        let reach = marks_reach(scale);
+        if touches(grow_px(outer(at), reach)) {
+            let line = inset(at, marks.width / 2.0);
+            match ghost {
+                MarksGhost::Line(_) => marks.outline(p, line, Outline::solid(opacity)),
+                MarksGhost::Handles(_) => {
+                    let look = FrameLook {
+                        outline: None,
+                        grow: 1.0,
+                        handles: opacity,
+                    };
+                    paint_frame(p, line, &marks, &px, look);
+                }
+                MarksGhost::Selection(_) => {
+                    p.opacity_within(at.grow(reach as f32), opacity, |p| {
+                        paint_frame(p, line, &marks, &px, FrameLook::SETTLED);
+                    });
+                }
+            }
+        }
+    }
+    if let Some(strength) = view.motion.border_flash
+        && strength > 0.0
+        && shape
+            .bounds()
+            .is_some_and(|r| touches(grow_px(r, glow_reach(scale))))
+    {
+        paint_glow(p, &shape, &hole, scale, strength);
+    }
+    glow(p);
+
+    if let Some((text, r)) = size_label_rect(view, &shape)
+        && touches(label_area(r))
+    {
+        match view.markup.label_fade {
+            Some(o) if o <= 0.0 => {}
+            Some(o) if o < 1.0 => {
+                let area = RectF::from(label_area(r));
+                p.opacity_within(area, o, |p| {
+                    paint_passing_label(p, text, r, view.dark, scale)
+                });
+            }
+            _ => paint_passing_label(p, text, r, view.dark, scale),
+        }
+    }
+
+    let magnifier = view
+        .markup
+        .magnifier
+        .filter(|m| touches(m.magnifier.area()));
+    let lens = view.markup.lens.filter(|l| touches(l.lens.area()));
+    // The frozen picture's top-left, for the magnifier's cells read from it.
+    let picture_origin = Point {
+        x: view.monitor.left,
+        y: view.monitor.top,
+    };
+    let hint = view
+        .markup
+        .hint
+        .filter(|_| hint_area(view).is_some_and(touches));
+    let hint_opacity = view.motion.hint_fade.unwrap_or(1.0);
+    // QR chips that went fade out ([`crate::TIP`]), under those shown.
+    if let Some((ghost, opacity)) = &view.motion.chips_ghost {
+        for chip in ghost.iter().filter(|chip| touches(chip_area(chip))) {
+            p.opacity(*opacity, |p| {
+                let fades = &view.motion.copy_fades;
+                let (dark, backdrop) = (view.dark, view.backdrop);
+                paint_chip_in(p, chip, None, dark, accent, backdrop, under, fades);
+            });
+        }
+    }
+    if !view.exiting
+        && let Some(c) = &view.markup.chips
+    {
+        if let Some(code) = c.outline.filter(|_| !c.chips.is_empty())
+            && touches(outline_area(code, scale))
+        {
+            let w = px(CODE_OUTLINE_DIP).max(1.0);
+            p.stroke_rect(RectF::from(code).grow(w / 2.0), w, accent);
+        }
+        // They fade in as a whole, each in a layer, opaque once in.
+        let fade = view.motion.chips_fade;
+        for chip in c.chips.iter().filter(|chip| touches(chip_area(chip))) {
+            let paint = |p: &mut Painter<'_>| {
+                let fades = &view.motion.copy_fades;
+                let (dark, backdrop) = (view.dark, view.backdrop);
+                paint_chip_in(p, chip, c.hovered, dark, accent, backdrop, under, fades);
+            };
+            match fade {
+                Some(o) if o <= 0.0 => {}
+                Some(o) if o < 1.0 => p.opacity(o, paint),
+                _ => paint(p),
+            }
+        }
+    }
+    // A message's toast and the lasting notice, under the bars: each comes out from
+    // under its bar.
+    for t in [view.markup.notice, view.markup.toast]
+        .into_iter()
+        .flatten()
+        .filter(|t| touches(t.area()))
+    {
+        paint_bar_toast_in(p, &t, view.dark, view.backdrop, under);
+    }
+    if !bar_areas(view).into_iter().flatten().any(touches) {
+        if let Some(m) = magnifier {
+            m.paint(
+                p,
+                Some((frozen_part, picture_origin)),
+                view.dark,
+                view.backdrop,
+            );
+        }
+        if let Some(l) = lens {
+            l.paint(
+                p,
+                Some((frozen_part, picture_origin)),
+                view.dark,
+                view.backdrop,
+            );
+        }
+        if let Some(t) = hint {
+            paint_hint_with(p, t, view.dark, scale, hint_opacity, view.backdrop, under);
+        }
+        return;
+    }
+
+    let m = &view.motion;
+    paint_main_bar(
+        p,
+        view.bar,
+        view.dark,
+        accent,
+        view.focus,
+        m,
+        view.backdrop,
+        under,
+    );
+    // A toolbar that went fades out, sliding back to the selection's side.
+    if let Some((ghost, e)) = &m.toolbar_ghost
+        && e.opacity > 0.0
+    {
+        let dy = toolbar_offset(ghost, drawing_clip(&shape), e.slide);
+        let reach = RectF::from(grow_px(
+            ghost.rect,
+            dip_to_px(BAR_REACH_DIP, ghost.scale_percent),
+        ));
+        p.translate(0.0, dy, |p| {
+            p.opacity_within(reach, e.opacity, |p| {
+                paint_bar_moving(
+                    p,
+                    ghost,
+                    view.dark,
+                    accent,
+                    None,
+                    &Motion::SETTLED,
+                    view.backdrop,
+                    under,
+                );
+            });
+        });
+    }
+    if let Some(strip) = view.strip {
+        // The toolbar only blends its buttons; it has no menu to reveal, so the same motion
+        // serves. While it enters it fades in and slides from the selection's side; its
+        // acrylic is made where it ends and moves with it.
+        let paint = |p: &mut Painter<'_>| {
+            paint_bar_moving(
+                p,
+                strip,
+                view.dark,
+                accent,
+                view.focus,
+                m,
+                view.backdrop,
+                under,
+            );
+        };
+        match m.toolbar_entrance {
+            Some(e) if e.opacity <= 0.0 => {}
+            Some(e) => {
+                let dy = toolbar_offset(strip, drawing_clip(&shape), e.slide);
+                let reach = RectF::from(grow_px(
+                    strip.rect,
+                    dip_to_px(BAR_REACH_DIP, strip.scale_percent),
+                ));
+                p.translate(0.0, dy, |p| p.opacity_within(reach, e.opacity, paint));
+            }
+            None => paint(p),
+        }
+    }
+    // A flyout that closed fades out and slides back, under the one open.
+    if let Some((f, a)) = &m.flyout_ghost
+        && touches(grow_px(f.rect, dip_to_px(BAR_REACH_DIP, f.scale_percent)))
+    {
+        let ghost = Motion::flyout_appearing(*a);
+        paint_flyout_in(p, f, view.dark, accent, None, &ghost, view.backdrop, under);
+    }
+    if let Some(f) = view.markup.flyout
+        && touches(grow_px(f.rect, dip_to_px(BAR_REACH_DIP, f.scale_percent)))
+    {
+        paint_flyout_in(p, f, view.dark, accent, view.focus, m, view.backdrop, under);
+    }
+    if let Some(m) = magnifier {
+        m.paint(
+            p,
+            Some((frozen_part, picture_origin)),
+            view.dark,
+            view.backdrop,
+        );
+    }
+    if let Some(l) = lens {
+        l.paint(
+            p,
+            Some((frozen_part, picture_origin)),
+            view.dark,
+            view.backdrop,
+        );
+    }
+    // The access keys' tips fade in and out as a tooltip does.
+    if let Some((tips, opacity)) = &m.key_tips_ghost
+        && tips
+            .area()
+            .is_some_and(|a| touches(grow_px(a, dip_to_px(BAR_REACH_DIP, scale))))
+    {
+        paint_key_tips(p, tips, view.dark, *opacity, view.backdrop);
+    }
+    if let Some(tips) = view.markup.key_tips
+        && tips
+            .area()
+            .is_some_and(|a| touches(grow_px(a, dip_to_px(BAR_REACH_DIP, scale))))
+    {
+        let opacity = m.key_tips_fade.unwrap_or(1.0);
+        paint_key_tips(p, tips, view.dark, opacity, view.backdrop);
+    }
+    // A tooltip fades in and out ([`crate::TIP`]).
+    if let Some((t, opacity)) = &m.tooltip_ghost
+        && touches(grow_px(t.rect, dip_to_px(BAR_REACH_DIP, scale)))
+    {
+        paint_tooltip_with(p, t, view.dark, scale, *opacity, view.backdrop);
+    }
+    if let Some(t) = view.markup.tooltip
+        && touches(grow_px(t.rect, dip_to_px(BAR_REACH_DIP, scale)))
+    {
+        let opacity = m.tooltip_fade.unwrap_or(1.0);
+        paint_tooltip_with(p, t, view.dark, scale, opacity, view.backdrop);
+    }
+    if let Some(t) = hint {
+        paint_hint_with(p, t, view.dark, scale, hint_opacity, view.backdrop, under);
+    }
+}
+
+/// The outline pulse at `strength` (0.0 to 1.0): the glow just outside a rectangle's edge,
+/// or along a freeform shape's outline, never inside the selection.
+fn paint_glow(p: &mut Painter<'_>, shape: &Shape<'_>, hole: &Hole, scale: u32, strength: f32) {
+    const WHITE_RGB: [u8; 3] = [0xff, 0xff, 0xff];
+    let px_per_dip = scale as f32 / 100.0;
+    match shape {
+        Shape::Rect(r, _) | Shape::Window(r) => {
+            let reach = dip_to_px(GLOW_REACH_DIP, scale);
+            let reach_dip = reach as f32 / px_per_dip;
+            let stops: Vec<(f32, f32)> = GLOW_SAMPLES_DIP
+                .iter()
+                .map(|&d| (d / reach_dip, glow_alpha(d)))
+                .collect();
+            p.glow_around_rect(*r, reach, &stops, WHITE_RGB, strength);
+        }
+        Shape::Path(..) => {
+            // Bands out to evenly spaced distances, each holding the glow's value in the
+            // middle of its stretch: widest first, so where they overlap they add up to it.
+            let step = GLOW_REACH_DIP / GLOW_BANDS as f32;
+            let mut bands = [(0.0, 0.0); GLOW_BANDS];
+            for (i, band) in bands.iter_mut().enumerate() {
+                let k = GLOW_BANDS - i;
+                let (out, mid) = (step * k as f32, step * (k as f32 - 0.5));
+                *band = (out * px_per_dip, glow_alpha(mid));
+            }
+            // A band adds only what the wider ones under it leave: 1 - (1 - a) / (1 - under).
+            for i in (1..GLOW_BANDS).rev() {
+                let under = bands[i - 1].1;
+                let want = bands[i].1;
+                bands[i].1 = 1.0 - (1.0 - want) / (1.0 - under).max(f32::EPSILON);
+            }
+            p.glow_around_polygon(hole.points(), &bands, WHITE_RGB, strength);
+        }
+        Shape::None | Shape::Drawing(..) => {}
+    }
+}
+
+/// The glow's alpha at its peak `d` DIPs outside the selection's edge: its layers laid over
+/// one another ([`GLOW_LAYERS`], the ring), each a blurred edge.
+fn glow_alpha(d: f32) -> f32 {
+    let ring = if d < GLOW_RING_DIP {
+        GLOW_RING_ALPHA
+    } else {
+        0.0
+    };
+    let clear = GLOW_LAYERS
+        .iter()
+        .fold(1.0 - ring, |clear, &(spread, sigma, alpha)| {
+            clear * (1.0 - alpha * normal_above((d - spread) / sigma))
+        });
+    1.0 - clear
+}
+
+/// The share of a standard normal distribution above `z`.
+fn normal_above(z: f32) -> f32 {
+    0.5 * erfc(z / std::f32::consts::SQRT_2)
+}
+
+/// The complementary error function (Abramowitz and Stegun 7.1.26, within 1.5e-7).
+fn erfc(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let poly = t
+        * (0.254_829_6
+            + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152_1 + t * 1.061_405_4))));
+    let e = poly * (-x * x).exp();
+    if x >= 0.0 { e } else { 2.0 - e }
+}
+
+/// How far the outline pulse paints past the selection's edge, in pixels at `scale`.
+fn glow_reach(scale: u32) -> i32 {
+    dip_to_px(GLOW_REACH_DIP, scale) + 1
+}
+
+/// How far the toolbar `strip` is from where it ends, down, at `t` (0.0 to 1.0) into its
+/// entrance: it comes from the side of the `selection` it stands beside, so it starts above
+/// its place when it is below the selection, below it when above.
+fn toolbar_offset(strip: &Bar, selection: Option<Rect>, t: f32) -> f32 {
+    let slide = dip_to_px(TOOLBAR_SLIDE_DIP, strip.scale_percent) as f32;
+    let away = (1.0 - t.clamp(0.0, 1.0)) * slide;
+    let below = selection.is_none_or(|s| strip.rect.top + strip.rect.bottom >= s.top + s.bottom);
+    if below { -away } else { away }
+}
+
+/// Where a drawing shows for the selection's `shape`: inside a rectangle (selected or being
+/// dragged), or a freeform shape's bounds; nowhere otherwise.
+fn drawing_clip(shape: &Shape<'_>) -> Option<Rect> {
+    match shape {
+        Shape::Rect(r, _) | Shape::Path(_, r) => Some(*r),
+        Shape::None | Shape::Drawing(..) | Shape::Window(_) => None,
+    }
+}
+
+/// Paints the objects of `d` that reach into `area` (the caller clips to it), back to
+/// front, the one being moved in its place, a new one in progress on top, then the selected
+/// shape's frame. Blurs hide `backing` (the frozen picture) and the objects before them.
+fn paint_drawing(
+    p: &mut Painter<'_>,
+    d: &DrawingView<'_>,
+    backing: &Backing<'_>,
+    area: Rect,
+    accent: [u8; 4],
+) {
+    let objects = in_order(d.doc, d.in_progress, d.hidden);
+    paint_objects(p, Some(backing), &objects, Some(RectF::from(area)));
+    if let Some(o) = d.selected {
+        paint_selection_frame(p, o, ViewTransform::IDENTITY, accent, d.handle_scale);
+    }
+}
+
+/// Makes, ahead of time, what the bars' first frames would otherwise make while the user
+/// waits: the mode menu's and the More tools menu's blurred backdrops and shadows (for the
+/// bar of `view`, with each menu open), the shadows of the Quick markup toolbar, at each
+/// of its widths (text tools hidden, off and on), and the magnifier's shadow. Paints nothing. Call it once the
+/// overlay shows, on the bar's monitor, with the painter of its window.
+///
+/// The toolbar's blurred backdrop depends on where the selection ends, so it is still made
+/// on the toolbar's first frame (about half a millisecond at 4K on a graphics card,
+/// measured 2026-11-22 for a smaller strip).
+pub fn prepare_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    let mut bar = view.bar.clone();
+    bar.menu.open = true;
+    let monitor = Monitor {
+        id: MonitorId(0),
+        bounds: view.monitor,
+        scale_percent: bar.scale_percent,
+        hdr: false,
+    };
+    let strips = [TextTools::Hidden, TextTools::Off, TextTools::On].map(|text| {
+        let toolbar = markup_toolbar(
+            ToolbarKind::Overlay,
+            monitor.scale_percent,
+            Tool::Select,
+            &default_style(),
+            false,
+            false,
+            text,
+        );
+        let at = place_toolbar(
+            view.monitor,
+            toolbar.rect.size(),
+            view.monitor,
+            dip_to_px(TOOLBAR_GAP_DIP, monitor.scale_percent),
+        );
+        toolbar.translate(at.x, at.y)
+    });
+    let hole = Shape::of(view.selection).hole();
+    let under = Under {
+        image: frozen_part,
+        origin: Point {
+            x: view.monitor.left,
+            y: view.monitor.top,
+        },
+        backdrop: view.backdrop,
+        dim: view.dim,
+        hole: hole.points(),
+    };
+    let under = view.transparency.then_some(&under);
+    let nowhere = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+    // Clipped to nothing: the pictures are made, nothing is drawn.
+    p.clip(nowhere, |p| {
+        let settled = Motion::SETTLED;
+        paint_bar_moving(
+            p,
+            &bar,
+            view.dark,
+            view.accent,
+            None,
+            &settled,
+            view.backdrop,
+            under,
+        );
+        for strip in &strips {
+            paint_bar_moving(
+                p,
+                strip,
+                view.dark,
+                view.accent,
+                None,
+                &settled,
+                view.backdrop,
+                None,
+            );
+        }
+        // The magnifier while selecting shows from the opening on: its shadow.
+        crate::controls::prepare_magnifier(p, monitor.scale_percent, view.dark, view.backdrop);
+        // The lens while selecting shows from the opening on (Ctrl held): its shadow.
+        crate::controls::prepare_lens(p, monitor.scale_percent, view.dark, view.backdrop);
+        // The colour picker's bar, with its format menu, over the undimmed screen it shows
+        // on: its first frame (entering while the capture bar fades out) then makes nothing.
+        let mut picker = crate::controls::color_picker_bar(
+            &monitor,
+            [0, 0, 0, 0xff],
+            crate::controls::ColorFormat::Hex,
+            true,
+        );
+        picker.menu.open = true;
+        let clear = Under {
+            image: frozen_part,
+            origin: Point {
+                x: view.monitor.left,
+                y: view.monitor.top,
+            },
+            backdrop: view.backdrop,
+            dim: 0.0,
+            hole: &[],
+        };
+        paint_bar_moving(
+            p,
+            &picker,
+            view.dark,
+            view.accent,
+            None,
+            &settled,
+            view.backdrop,
+            view.transparency.then_some(&clear),
+        );
+    });
+    // Its entrance is painted in a layer, faded: one at its place, fully transparent, so
+    // Direct2D has the layer's surface before the first frame needs it. Nothing shows.
+    let reach = dip_to_px(BAR_REACH_DIP, monitor.scale_percent);
+    p.clip(RectF::from(grow_px(picker_rect(&monitor), reach)), |p| {
+        let picker = crate::controls::color_picker_bar(
+            &monitor,
+            [0, 0, 0, 0xff],
+            crate::controls::ColorFormat::Hex,
+            true,
+        );
+        p.opacity(0.0, |p| {
+            paint_bar_moving(
+                p,
+                &picker,
+                view.dark,
+                view.accent,
+                None,
+                &Motion::SETTLED,
+                view.backdrop,
+                None,
+            );
+        });
+    });
+    p.clip(nowhere, |p| {
+        let settled = Motion::SETTLED;
+        // The More tools menu too: it takes the mode menu's place while open.
+        if let Some(mut more) = view.bar.menu_aside.clone() {
+            more.open = true;
+            let mut with_more = view.bar.clone();
+            with_more.menu = more;
+            paint_bar_moving(
+                p,
+                &with_more,
+                view.dark,
+                view.accent,
+                None,
+                &settled,
+                view.backdrop,
+                under,
+            );
+        }
+    });
+}
+
+/// Makes, before the first frame of the QR chips of `view` ([`MarkupView::chips`]), what
+/// their fade in needs: their shadows and, with `view.transparency`, their blurred
+/// backdrops, kept in `view.backdrop`, and the layer they fade in, made by painting each
+/// once at its place fully transparent. Nothing shows. Call it with the painter of each
+/// window they show on, once they are placed.
+pub fn prepare_chips(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    let Some(c) = view.markup.chips.filter(|c| !c.chips.is_empty()) else {
+        return;
+    };
+    let hole = Shape::of(view.selection).hole();
+    let under = Under {
+        image: frozen_part,
+        origin: Point {
+            x: view.monitor.left,
+            y: view.monitor.top,
+        },
+        backdrop: view.backdrop,
+        dim: view.dim,
+        hole: hole.points(),
+    };
+    let under = view.transparency.then_some(&under);
+    let (dark, accent) = (view.dark, view.accent);
+    for chip in c.chips {
+        p.clip(RectF::from(chip_area(chip)), |p| {
+            p.opacity(0.0, |p| {
+                paint_chip_in(p, chip, None, dark, accent, view.backdrop, under, &[]);
+            });
+        });
+    }
+}
+
+/// Makes, before the first frame of the toast of `view` ([`MarkupView::toast`]) and of
+/// its notice ([`MarkupView::notice`]), what their frames need: the shadow and, with
+/// `view.transparency`, the blurred backdrop where each rests, kept in `view.backdrop`, so
+/// an entrance only moves and fades pictures already made. Paints nothing. Call it with
+/// the painter of the window they show on.
+pub fn prepare_toast(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    let toasts: Vec<BarToast<'_>> = [view.markup.notice, view.markup.toast]
+        .into_iter()
+        .flatten()
+        .map(|t| t.at_rest())
+        .collect();
+    if toasts.is_empty() {
+        return;
+    }
+    let hole = Shape::of(view.selection).hole();
+    let under = Under {
+        image: frozen_part,
+        origin: Point {
+            x: view.monitor.left,
+            y: view.monitor.top,
+        },
+        backdrop: view.backdrop,
+        dim: view.dim,
+        hole: hole.points(),
+    };
+    let under = view.transparency.then_some(&under);
+    let nowhere = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+    p.clip(nowhere, |p| {
+        for toast in &toasts {
+            paint_bar_toast_in(p, toast, view.dark, view.backdrop, under);
+        }
+    });
+}
+
+/// Makes, before a tool flyout's first frame, what painting it needs (its shadow and, with
+/// `view.transparency`, its blurred backdrop, kept in `view.backdrop`), so its opening
+/// starts without a hitch. Paints nothing. Call it with the painter of
+/// the window the flyout of `view` shows on.
+pub fn prepare_flyout(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    let Some(f) = view.markup.flyout else {
+        return;
+    };
+    let hole = Shape::of(view.selection).hole();
+    let under = Under {
+        image: frozen_part,
+        origin: Point {
+            x: view.monitor.left,
+            y: view.monitor.top,
+        },
+        backdrop: view.backdrop,
+        dim: view.dim,
+        hole: hole.points(),
+    };
+    let under = view.transparency.then_some(&under);
+    let nowhere = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+    p.clip(nowhere, |p| {
+        paint_flyout_in(
+            p,
+            f,
+            view.dark,
+            view.accent,
+            None,
+            &Motion::SETTLED,
+            view.backdrop,
+            under,
+        );
+    });
+}
+
+/// Space between a selection and its Quick markup toolbar, in DIPs. TODO(F7 observe): where
+/// Snipping Tool's toolbar sits.
+pub const TOOLBAR_GAP_DIP: f32 = 8.0;
+
+/// The size label and where it goes: above the selection's top-left corner, or inside it
+/// when there is no room.
+fn size_label_rect<'v>(view: &'v OverlayView<'_>, shape: &Shape<'_>) -> Option<(&'v str, RectF)> {
+    let (text, r) = (view.size_label.as_deref()?, shape.bounds()?);
+    let rect = size_label_at(text, r, view.monitor.top, view.bar.scale_percent);
+    Some((text, rect))
+}
+
+/// Where the size label `text` of a selection whose bounds are `selection` goes, on a
+/// monitor whose top is `monitor_top`, at the bar's `scale_percent`: above the selection's
+/// top-left corner, or inside it when there is no room. For the overlay, which fades it
+/// aside where the lens would cover it ([`MarkupView::label_fade`]).
+pub fn size_label_at(text: &str, selection: Rect, monitor_top: i32, scale_percent: u32) -> RectF {
+    let gap = dip_to_px(LABEL_GAP_DIP, scale_percent) as f32;
+    let f = RectF::from(selection);
+    let monitor_top = monitor_top as f32;
+    let place = |height: f32| {
+        let above = f.top - gap - height;
+        // TODO(F7 observe): "Rectangle: size label while dragging": where it sits.
+        if above >= monitor_top {
+            above
+        } else {
+            f.top + gap
+        }
+    };
+    label_rect(text, f.left, place, scale_percent)
+}
+
+/// The alpha of the dim `dim` (0.0 to 1.0), as painted and as the compositor's dim
+/// surface holds it.
+pub fn dim_alpha(dim: f32) -> u8 {
+    (dim.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Whether the dim around `shape` is painted into the marks layer: a selected freeform
+/// shape's ([`dim_bands`]).
+fn dim_painted(shape: &Shape<'_>) -> bool {
+    matches!(shape, Shape::Path(..))
+}
+
+/// Paints only `parts` of one monitor's marks layer (virtual-desktop pixels), each clipped
+/// on its own, leaving every other pixel of the target as it was: for a frame of which
+/// [`changed_parts`] found only these parts changed. Each part is cleared and painted
+/// whole, so it comes out as [`paint_marks`] would paint it.
+pub fn paint_marks_parts(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    parts: &[Rect],
+) {
+    for part in parts {
+        p.clip(RectF::from(*part), |p| {
+            paint_overlay_in(p, frozen_part, view, Some(*part), true);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What changed between two frames
+
+/// How far the selection's marks (dark edge, dashes, corner brackets, side handles) and
+/// the antialiased edge of a painted dim reach from the selection's edge, either way, in
+/// DIPs.
+/// They reach under 5; the rest is room.
+const MARKS_REACH_DIP: f32 = 8.0;
+/// How far a bar paints past its panel, in DIPs: its shadow (8 DIPs down, blurred by 8),
+/// with room.
+const BAR_REACH_DIP: f32 = 48.0;
+/// When the parts that changed cover more than this share of the monitor, the whole frame
+/// is painted instead, which costs less than many clipped passes.
+const WHOLE_SHARE: f64 = 0.5;
+/// At most this many parts are painted and presented on their own; more are merged.
+const MAX_PARTS: usize = 8;
+/// Two parts are joined into their bounding box when it adds at most this share of the
+/// area they cover ([`merge`]).
+const JOIN_WASTE: f64 = 0.25;
+
+/// What one frame of an overlay window's marks layer shows ([`paint_marks`]), reduced to
+/// what decides which pixels it paints: compare two with [`changed_parts`]. The dim the
+/// compositor lays under it ([`dim_bands`]) is not in it: a selection that changes only
+/// moves that dim, which costs no pixels, and the marks along its edges.
+///
+/// Made for every window at every frame, so it holds no copies of what it describes: the
+/// bars and the label's text are compared by a hash of them, a freeform shape by its
+/// length, its start and its last points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Footprint {
+    /// What every pixel depends on.
+    whole: Whole,
+    mark: Mark,
+    /// How the selection's marks look while they move ([`SelectionMotion`]), by its bits.
+    marks_look: [u32; 7],
+    /// A hash of marks that went and still fade out, and their outer edge.
+    ghost: Option<(u64, Rect)>,
+    /// The drawing, where it shows.
+    drawing: Option<DrawingPrint>,
+    /// Scan text's highlights.
+    text: Option<TextPrint>,
+    /// Highlights that went and still fade out.
+    text_ghost: Option<TextPrint>,
+    /// A hash of Scan text's QR chips and their hover, and where each paints, shadow
+    /// included.
+    chips: Option<(u64, Vec<Rect>)>,
+    /// A hash of chips that went and still fade out, and where they paint.
+    chips_ghost: Option<(u64, Rect)>,
+    /// Where the outline round the hovered chip's code paints.
+    outline: Option<Rect>,
+    /// A hash of the size label's text, and its area, shadow included.
+    label: Option<(u64, Rect)>,
+    /// A hash of the colour picker's magnifier (where it is, the pixels it shows), and its
+    /// area, shadow included: a move repaints only where it was and where it is.
+    magnifier: Option<(u64, Rect)>,
+    /// The same of the lens while selecting ([`Lens::area`](crate::Lens::area)).
+    lens: Option<(u64, Rect)>,
+    /// The selection's outline pulse, by its strength's bits.
+    flash: Option<u32>,
+    /// A hash of the start-over hint and its opacity, and its area, shadow included.
+    hint: Option<(u64, Rect)>,
+    /// The Text extractor's part.
+    extractor: Option<ExtractorPrint>,
+    /// Scan text's glow: its turn, width and opacity, by their bits.
+    scan_glow: Option<[u32; 3]>,
+    /// A hash of the toast beside a bar, and where it paints, shadow included.
+    toast: Option<(u64, Rect)>,
+    /// The same of the lasting notice under the capture bar.
+    notice: Option<(u64, Rect)>,
+    bars: Bars,
+}
+
+/// The Text extractor's part of a frame ([`ExtractorView`]), as a [`Footprint`] tells it
+/// apart.
+#[derive(Debug, Clone, PartialEq)]
+struct ExtractorPrint {
+    /// The glow: its turn, width and opacity, by their bits.
+    glow: Option<[u32; 3]>,
+    marks: bool,
+    /// The lines shown, by their id, and the read picture's top-left.
+    lines: Option<(u64, Point)>,
+}
+
+impl Footprint {
+    /// Whether the frame shows the start-over hint.
+    pub fn shows_hint(&self) -> bool {
+        self.hint.is_some()
+    }
+
+    /// Whether the frame shows the selection's outline pulse (at a strength above 0).
+    pub fn shows_flash(&self) -> bool {
+        self.flash.is_some()
+    }
+
+    /// Whether the frame is the exit's: no bars, labels or marks.
+    pub fn shows_exit(&self) -> bool {
+        self.whole.exiting
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Whole {
+    monitor: Rect,
+    dim: f32,
+    /// The dim is painted into the layer (a selected freeform shape), not the compositor's.
+    painted_dim: bool,
+    dark: bool,
+    accent: [u8; 4],
+    transparency: bool,
+    exiting: bool,
+    scale: u32,
+    /// The Text extractor's thin outline.
+    thin: bool,
+}
+
+/// The selection's marks and its undimmed hole.
+#[derive(Debug, Clone, PartialEq)]
+enum Mark {
+    None,
+    /// A rectangle selected (`handles`), being dragged, or the window under the pointer;
+    /// its marks' outer edge is `line` (where the line over a window has flown to), else
+    /// `rect`.
+    Rect {
+        rect: Rect,
+        handles: bool,
+        line: Rect,
+    },
+    /// A freeform shape, selected or being drawn.
+    Points(Stroke),
+}
+
+/// How many of a freeform shape's last points a [`Footprint`] keeps: far more than a frame
+/// adds while it is drawn.
+const TAIL: usize = 16;
+
+/// A freeform shape, told apart from another by its first point, its length, its bounds
+/// and its last points: enough to find the new end of a shape being drawn.
+#[derive(Debug, Clone, PartialEq)]
+struct Stroke {
+    /// Selected (closed), or being drawn.
+    closed: bool,
+    first: Point,
+    count: usize,
+    bounds: Rect,
+    /// The last `min(count, TAIL)` points, oldest first; the rest are left at default.
+    tail: [Point; TAIL],
+}
+
+impl Stroke {
+    fn new(points: &[Point], bounds: Rect, closed: bool) -> Stroke {
+        let mut tail = [Point::default(); TAIL];
+        let kept = &points[points.len().saturating_sub(TAIL)..];
+        tail[..kept.len()].copy_from_slice(kept);
+        Stroke {
+            closed,
+            first: points.first().copied().unwrap_or_default(),
+            count: points.len(),
+            bounds,
+            tail,
+        }
+    }
+
+    /// The points from index `from` to the end, when the tail still holds them.
+    fn since(&self, from: usize) -> Option<&[Point]> {
+        let kept = self.count.min(TAIL);
+        let start = self.count - kept;
+        (from >= start && from <= self.count).then(|| &self.tail[from - start..kept])
+    }
+
+    /// The point at `index`, when the tail holds it.
+    fn at(&self, index: usize) -> Option<Point> {
+        self.since(index).and_then(|p| p.first().copied())
+    }
+}
+
+/// Scan text's highlights as a [`Footprint`] tells them apart: by their revision, where
+/// they show and what decides their pixels.
+#[derive(Debug, Clone, PartialEq)]
+struct TextPrint {
+    revision: u64,
+    /// Where they show.
+    clip: Rect,
+    /// Where the read picture's top-left lies.
+    origin: Point,
+    selected: Option<(WordIndex, WordIndex)>,
+    lines: SameLines,
+    /// Their opacity's bits while they fade in or out.
+    opacity: u32,
+}
+
+/// The lines of a scan's words, equal only to themselves: a clone of the same [`Arc`]
+/// (which the footprint holding it keeps alive, so its address is not reused).
+#[derive(Debug, Clone)]
+struct SameLines(Arc<WordLines>);
+
+impl PartialEq for SameLines {
+    fn eq(&self, other: &SameLines) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Where highlights `t` can paint: round all their words, inside their clip.
+fn words_area(t: &TextPrint) -> Option<Rect> {
+    let r = t.lines.0.area()?;
+    let o = PointF {
+        x: t.origin.x as f32,
+        y: t.origin.y as f32,
+    };
+    let placed = RectF {
+        left: r.left + o.x,
+        top: r.top + o.y,
+        right: r.right + o.x,
+        bottom: r.bottom + o.y,
+    };
+    grow_px(outer(placed), TEXT_LAYER_REACH_PX + 1).intersect(&t.clip)
+}
+
+/// Adds the parts where Scan text's highlights changed from `a` to `b`: when only the
+/// selection changed, the lines it changed ([`WordLines::changed`]); when only their
+/// opacity did (a fade), round their words; otherwise wherever either shows.
+fn text_parts(a: Option<&TextPrint>, b: Option<&TextPrint>, parts: &mut Vec<Rect>) {
+    match (a, b) {
+        (None, None) => {}
+        (Some(a), Some(b)) if a == b => {}
+        (Some(a), Some(b))
+            if a.opacity != b.opacity
+                && TextPrint {
+                    opacity: b.opacity,
+                    ..a.clone()
+                } == *b =>
+        {
+            parts.extend(words_area(b));
+        }
+        (Some(a), Some(b))
+            if a.clip == b.clip
+                && a.origin == b.origin
+                && a.lines == b.lines
+                && a.opacity == b.opacity =>
+        {
+            let place = ViewTransform {
+                scale: 1.0,
+                offset: PointF {
+                    x: b.origin.x as f32,
+                    y: b.origin.y as f32,
+                },
+            };
+            parts.extend(
+                b.lines
+                    .0
+                    .changed(a.selected, b.selected)
+                    .into_iter()
+                    .filter_map(|band| {
+                        grow_px(place.to_target(band), TEXT_LAYER_REACH_PX).intersect(&b.clip)
+                    }),
+            );
+        }
+        // Highlights that appear or go: round their words.
+        (None, Some(t)) | (Some(t), None) => parts.extend(words_area(t)),
+        _ => parts.extend(a.iter().chain(&b).map(|t| grow_px(t.clip, 1))),
+    }
+}
+
+/// A drawing as shown: what it is (by its revision), where it is clipped, and what changed
+/// since the target's frame.
+#[derive(Debug, Clone, PartialEq)]
+struct DrawingPrint {
+    revision: u64,
+    clip: Rect,
+    dirty: Option<Vec<Rect>>,
+}
+
+/// The bars as painted.
+#[derive(Debug, Clone, PartialEq)]
+struct Bars {
+    /// A hash of the bar, the toolbar, the flyout, the tooltip, the focus and the motion.
+    look: u64,
+    /// Where they paint: each panel, the open menu, the flyout and the tooltip, with their
+    /// shadows.
+    area: [Option<Rect>; BAR_AREAS],
+}
+
+fn grow_px(r: Rect, by: i32) -> Rect {
+    Rect {
+        left: r.left.saturating_sub(by),
+        top: r.top.saturating_sub(by),
+        right: r.right.saturating_add(by),
+        bottom: r.bottom.saturating_add(by),
+    }
+}
+
+/// The pixels `r` touches.
+fn outer(r: RectF) -> Rect {
+    Rect {
+        left: r.left.floor() as i32,
+        top: r.top.floor() as i32,
+        right: r.right.ceil() as i32,
+        bottom: r.bottom.ceil() as i32,
+    }
+}
+
+/// Where a label (the size label, the Window-mode message) at `r` paints, shadow included.
+fn label_area(r: RectF) -> Rect {
+    grow_px(outer(r), LABEL_SHADOW_PX + 1)
+}
+
+/// Where the bars paint: each panel, the open menu, the flyout and the tooltip, with their
+/// shadows.
+fn bar_areas(view: &OverlayView<'_>) -> [Option<Rect>; BAR_AREAS] {
+    let reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
+    let m = &view.motion;
+    let flyout = |f: &Flyout| grow_px(f.rect, dip_to_px(BAR_REACH_DIP, f.scale_percent));
+    // A bar that is away paints nothing but its ghost.
+    let bar = (!m.bar_away).then_some(view.bar);
+    [
+        bar.map(|b| grow_px(b.rect, reach)),
+        bar.filter(|b| b.menu_open())
+            .map(|b| grow_px(b.menu.rect, reach)),
+        view.strip.map(|strip| grow_px(strip.rect, reach)),
+        view.markup.flyout.map(flyout),
+        view.markup.tooltip.map(|t| grow_px(t.rect, reach)),
+        view.markup
+            .key_tips
+            .and_then(KeyTips::area)
+            .map(|a| grow_px(a, reach)),
+        // What went and still fades out: a menu, the bar replaced, the toolbar, a flyout.
+        m.menu_ghost.as_ref().map(|(g, _)| grow_px(g.rect, reach)),
+        m.bar_ghost.as_ref().map(|(g, _)| grow_px(g.rect, reach)),
+        m.toolbar_ghost
+            .as_ref()
+            .map(|(g, _)| grow_px(g.rect, reach)),
+        m.flyout_ghost.as_ref().map(|(f, _)| flyout(f)),
+        m.tooltip_ghost
+            .as_ref()
+            .map(|(t, _)| grow_px(t.rect, reach)),
+        m.key_tips_ghost
+            .as_ref()
+            .and_then(|(t, _)| t.area())
+            .map(|a| grow_px(a, reach)),
+        // The capture bar's layout before it morphed, while it closes up.
+        m.bar_morph
+            .as_ref()
+            .map(|morph| grow_px(morph.from.rect, reach)),
+    ]
+}
+
+/// Where the colour picker's bar stands on `monitor`.
+fn picker_rect(monitor: &Monitor) -> Rect {
+    crate::controls::color_picker_bar(
+        monitor,
+        [0, 0, 0, 0xff],
+        crate::controls::ColorFormat::Hex,
+        true,
+    )
+    .rect
+}
+
+/// How many areas [`bar_areas`] tells.
+const BAR_AREAS: usize = 13;
+
+/// Where a QR chip paints, shadow included.
+fn chip_area(c: &Chip) -> Rect {
+    grow_px(c.rect, dip_to_px(BAR_REACH_DIP, c.scale_percent))
+}
+
+/// Where the outline round a hovered chip's `code` paints at `scale`, a pixel to spare.
+fn outline_area(code: Rect, scale: u32) -> Rect {
+    grow_px(code, dip_to_px(CODE_OUTLINE_DIP, scale).max(1) + 1)
+}
+
+/// Where the start-over hint paints, shadow included.
+fn hint_area(view: &OverlayView<'_>) -> Option<Rect> {
+    let reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
+    view.markup.hint.map(|t| grow_px(t.rect, reach))
+}
+
+/// A hash of how the bars look in `view`: equal hashes, equal bars (a collision, one in
+/// 2^64, would leave one frame's bars unpainted).
+fn bars_look(view: &OverlayView<'_>) -> u64 {
+    let mut h = DefaultHasher::new();
+    view.bar.hash(&mut h);
+    view.strip.hash(&mut h);
+    view.focus.hash(&mut h);
+    view.markup.flyout.hash(&mut h);
+    view.markup.tooltip.hash(&mut h);
+    view.markup.key_tips.hash(&mut h);
+    motion_hash(&view.motion, &mut h);
+    for b in view.motion.blends.iter().chain(&view.motion.flyout_blends) {
+        (b.id, b.from, b.t.to_bits()).hash(&mut h);
+    }
+    for (id, knob) in &view.motion.knobs {
+        (id, knob.to_bits()).hash(&mut h);
+    }
+    copy_fades_hash(&view.motion, &mut h);
+    h.finish()
+}
+
+/// How far the bars' menus, flyouts and bars are in their appearing or going, into `h`
+/// (what a ghost shows does not change while it fades: its look stands for it).
+pub fn motion_hash(m: &Motion, h: &mut DefaultHasher) {
+    let entrance = |e: &crate::controls::Entrance| (e.opacity.to_bits(), e.slide.to_bits());
+    m.menu_reveal.map(f32::to_bits).hash(h);
+    m.menu_fade.map(f32::to_bits).hash(h);
+    m.menu_ghost
+        .as_ref()
+        .map(|(g, a)| (g.button, [a.opacity, a.slide, a.reveal].map(f32::to_bits)))
+        .hash(h);
+    m.flyout_reveal.map(f32::to_bits).hash(h);
+    m.flyout_slide.map(f32::to_bits).hash(h);
+    m.flyout_ghost
+        .as_ref()
+        .map(|(f, a)| (f.kind, f.rect, [a.opacity, a.slide].map(f32::to_bits)))
+        .hash(h);
+    m.toolbar_entrance.as_ref().map(entrance).hash(h);
+    m.toolbar_ghost
+        .as_ref()
+        .map(|(b, e)| (b.rect, entrance(e)))
+        .hash(h);
+    m.bar_entrance.as_ref().map(entrance).hash(h);
+    m.bar_ghost
+        .as_ref()
+        .map(|(b, e)| (b.rect, entrance(e)))
+        .hash(h);
+    m.bar_away.hash(h);
+    m.tooltip_fade.map(f32::to_bits).hash(h);
+    m.tooltip_ghost
+        .as_ref()
+        .map(|(t, o)| (t.rect, o.to_bits()))
+        .hash(h);
+    m.key_tips_fade.map(f32::to_bits).hash(h);
+    m.key_tips_ghost
+        .as_ref()
+        .map(|(t, o)| (t.area(), o.to_bits()))
+        .hash(h);
+    m.bar_morph
+        .as_ref()
+        .map(|morph| (morph.from.rect, morph.t.to_bits(), morph.fade.to_bits()))
+        .hash(h);
+}
+
+/// How far Scan text's highlights and QR chips are in their fading in or out, into `h`.
+/// Kept out of [`motion_hash`]: their fades repaint them, not the bars.
+pub fn scan_motion_hash(m: &Motion, h: &mut DefaultHasher) {
+    m.words_fade.map(f32::to_bits).hash(h);
+    m.words_ghost
+        .as_ref()
+        .map(|(w, o)| (w.lines.id(), w.selected, w.origin, o.to_bits()))
+        .hash(h);
+    m.chips_fade.map(f32::to_bits).hash(h);
+    m.chips_ghost
+        .as_ref()
+        .map(|(c, o)| (&**c, o.to_bits()))
+        .hash(h);
+}
+
+/// The copy buttons' cross-fades of `motion` into `h`: the bar's and the chips'.
+fn copy_fades_hash(motion: &Motion, h: &mut DefaultHasher) {
+    for f in &motion.copy_fades {
+        (f.id, f.copy.to_bits(), f.check.to_bits()).hash(h);
+    }
+}
+
+/// How far the selection's marks reach from its edge, either way, in pixels at `scale`.
+fn marks_reach(scale: u32) -> i32 {
+    dip_to_px(MARKS_REACH_DIP, scale).max(1) + 2
+}
+
+/// What `view` shows, for [`changed_parts`].
+pub fn footprint(view: &OverlayView<'_>) -> Footprint {
+    let scale = view.bar.scale_percent;
+    let moving = if view.markup.extractor.is_some() {
+        SelectionMotion::SETTLED
+    } else {
+        view.motion.marks
+    };
+    let shape = Shape::of(view.selection).lit(&moving);
+    let mark = match &shape {
+        Shape::None => Mark::None,
+        Shape::Rect(rect, handles) => Mark::Rect {
+            rect: *rect,
+            handles: *handles,
+            line: *rect,
+        },
+        Shape::Window(rect) => Mark::Rect {
+            rect: *rect,
+            handles: false,
+            line: moving.line.map_or(*rect, outer),
+        },
+        Shape::Path(points, b) => Mark::Points(Stroke::new(points, *b, true)),
+        Shape::Drawing(points, b) => Mark::Points(Stroke::new(points, *b, false)),
+    };
+    let label = size_label_rect(view, &shape).map(|(text, r)| {
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        view.markup.label_fade.map(f32::to_bits).hash(&mut h);
+        (h.finish(), label_area(r))
+    });
+    let drawing = view
+        .markup
+        .drawing
+        .filter(|d| !view.exiting && (d.doc.objects().next().is_some() || d.in_progress.is_some()))
+        .and_then(|d| {
+            Some(DrawingPrint {
+                revision: d.revision,
+                clip: drawing_clip(&shape)?,
+                dirty: d.dirty.map(<[Rect]>::to_vec),
+            })
+        });
+    let m = &view.motion;
+    let text = view.markup.text.filter(|_| !view.exiting).and_then(|t| {
+        Some(TextPrint {
+            revision: t.revision,
+            clip: drawing_clip(&shape)?,
+            origin: t.origin,
+            selected: t.selected,
+            lines: SameLines(Arc::clone(t.lines)),
+            opacity: m.words_fade.unwrap_or(1.0).to_bits(),
+        })
+    });
+    let text_ghost = m
+        .words_ghost
+        .as_ref()
+        .filter(|_| !view.exiting)
+        .and_then(|(g, opacity)| {
+            Some(TextPrint {
+                revision: 0,
+                clip: drawing_clip(&shape)?,
+                origin: g.origin,
+                selected: g.selected,
+                lines: SameLines(Arc::clone(&g.lines)),
+                opacity: opacity.to_bits(),
+            })
+        });
+    let chips = view
+        .markup
+        .chips
+        .filter(|c| !view.exiting && !c.chips.is_empty())
+        .map(|c| {
+            let mut h = DefaultHasher::new();
+            (c.chips, c.hovered).hash(&mut h);
+            copy_fades_hash(m, &mut h);
+            m.chips_fade.map(f32::to_bits).hash(&mut h);
+            (h.finish(), c.chips.iter().map(chip_area).collect())
+        });
+    let chips_ghost = m.chips_ghost.as_ref().and_then(|(c, opacity)| {
+        let area = c.iter().map(chip_area).reduce(|a, b| a.union(&b))?;
+        let mut h = DefaultHasher::new();
+        (&**c, opacity.to_bits()).hash(&mut h);
+        copy_fades_hash(m, &mut h);
+        Some((h.finish(), area))
+    });
+    let outline = view
+        .markup
+        .chips
+        .filter(|c| !view.exiting && !c.chips.is_empty())
+        .and_then(|c| c.outline)
+        .map(|code| outline_area(code, scale));
+    Footprint {
+        whole: Whole {
+            monitor: view.monitor,
+            dim: view.dim,
+            dark: view.dark,
+            accent: view.accent,
+            transparency: view.transparency,
+            exiting: view.exiting,
+            painted_dim: dim_painted(&shape),
+            scale,
+            thin: view.markup.extractor.is_some(),
+        },
+        mark,
+        marks_look: moving.look(),
+        ghost: moving.ghost.map(|(g, opacity)| {
+            let mut h = DefaultHasher::new();
+            let kind = match g {
+                MarksGhost::Line(_) => 0u8,
+                MarksGhost::Handles(_) => 1,
+                MarksGhost::Selection(_) => 2,
+            };
+            (kind, opacity.to_bits()).hash(&mut h);
+            (h.finish(), outer(g.rect()))
+        }),
+        drawing,
+        text,
+        text_ghost,
+        chips,
+        chips_ghost,
+        outline,
+        label,
+        magnifier: view.markup.magnifier.map(|m| {
+            let mut h = DefaultHasher::new();
+            m.hash_into(&mut h);
+            (h.finish(), m.magnifier.area())
+        }),
+        lens: view.markup.lens.map(|l| {
+            let mut h = DefaultHasher::new();
+            l.hash_into(&mut h);
+            (h.finish(), l.lens.area())
+        }),
+        flash: view
+            .motion
+            .border_flash
+            .filter(|f| *f > 0.0)
+            .map(f32::to_bits),
+        hint: view.markup.hint.and_then(|t| {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            view.motion.hint_fade.map(f32::to_bits).hash(&mut h);
+            Some((h.finish(), hint_area(view)?))
+        }),
+        extractor: view.markup.extractor.map(|e| ExtractorPrint {
+            glow: e
+                .glow
+                .map(|g| [g.turn_deg, g.width_dip, g.opacity].map(f32::to_bits)),
+            marks: e.marks,
+            lines: e.lines.map(|(l, origin)| (l.id(), origin)),
+        }),
+        scan_glow: view
+            .markup
+            .scan_glow
+            .map(|g| [g.turn_deg, g.width_dip, g.opacity].map(f32::to_bits)),
+        toast: view.markup.toast.map(toast_print),
+        notice: view.markup.notice.map(toast_print),
+        bars: Bars {
+            look: bars_look(view),
+            area: bar_areas(view),
+        },
+    }
+}
+
+/// A toast as a [`Footprint`] tells it apart: a hash of it, and where it paints.
+fn toast_print(t: BarToast<'_>) -> (u64, Rect) {
+    let mut h = DefaultHasher::new();
+    t.hash(&mut h);
+    (h.finish(), t.area())
+}
+
+/// What to paint for a frame that shows `now` over a target that shows `before`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    /// The whole frame: there is no earlier frame, something every pixel depends on
+    /// changed, or the parts would cover most of it.
+    Whole,
+    /// Only these parts, virtual-desktop pixels inside the monitor; they may overlap
+    /// (each is painted whole, so overlaps come out the same). None at all when nothing
+    /// changed.
+    Parts(Vec<Rect>),
+}
+
+/// Which parts of the monitor differ between a frame showing `before` (`None`: unknown, as
+/// before the first frame) and one showing `now`. Every pixel outside the parts is the same
+/// in both frames.
+pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
+    let Some(before) = before else {
+        return Changed::Whole;
+    };
+    if before.whole != now.whole {
+        return Changed::Whole;
+    }
+    let reach = marks_reach(now.whole.scale);
+    let mut parts = Vec::new();
+    if before.mark != now.mark || before.marks_look != now.marks_look {
+        mark_parts(&before.mark, &now.mark, reach, &now.bars.area, &mut parts);
+    }
+    if before.ghost != now.ghost {
+        for (_, r) in before.ghost.iter().chain(&now.ghost) {
+            parts.extend(ring(*r, reach));
+        }
+    }
+    drawing_parts(before.drawing.as_ref(), now.drawing.as_ref(), &mut parts);
+    text_parts(before.text.as_ref(), now.text.as_ref(), &mut parts);
+    text_parts(
+        before.text_ghost.as_ref(),
+        now.text_ghost.as_ref(),
+        &mut parts,
+    );
+    if before.chips_ghost != now.chips_ghost {
+        parts.extend(
+            before
+                .chips_ghost
+                .iter()
+                .chain(&now.chips_ghost)
+                .map(|(_, r)| *r),
+        );
+    }
+    if before.chips != now.chips {
+        parts.extend(
+            before
+                .chips
+                .iter()
+                .chain(&now.chips)
+                .flat_map(|(_, r)| r.iter().copied()),
+        );
+    }
+    if before.outline != now.outline {
+        parts.extend(before.outline.iter().chain(&now.outline));
+    }
+    if before.label != now.label {
+        parts.extend(before.label.iter().chain(&now.label).map(|(_, r)| *r));
+    }
+    if before.magnifier != now.magnifier {
+        parts.extend(
+            before
+                .magnifier
+                .iter()
+                .chain(&now.magnifier)
+                .map(|(_, r)| *r),
+        );
+    }
+    if before.lens != now.lens {
+        parts.extend(before.lens.iter().chain(&now.lens).map(|(_, r)| *r));
+    }
+    if before.flash != now.flash {
+        // The pulse glows just outside the selection's edge: a ring round a rectangle.
+        let glow = glow_reach(now.whole.scale);
+        for mark in [&before.mark, &now.mark] {
+            match mark {
+                Mark::None => {}
+                Mark::Rect { rect, .. } => parts.extend(ring_outside(*rect, glow)),
+                Mark::Points(stroke) => parts.push(grow_px(stroke.bounds, glow)),
+            }
+        }
+    }
+    if before.hint != now.hint {
+        parts.extend(before.hint.iter().chain(&now.hint).map(|(_, r)| *r));
+    }
+    if before.extractor != now.extractor {
+        extractor_parts(
+            (before.extractor.as_ref(), &before.mark),
+            (now.extractor.as_ref(), &now.mark),
+            reach,
+            now.whole.scale,
+            &mut parts,
+        );
+    }
+    if before.scan_glow != now.scan_glow {
+        let glow = glow_reach_px(now.whole.scale);
+        for m in [&before.mark, &now.mark] {
+            if let Mark::Rect { rect, .. } = m {
+                parts.extend(ring_outside(*rect, glow));
+            }
+        }
+    }
+    if before.toast != now.toast {
+        parts.extend(before.toast.iter().chain(&now.toast).map(|(_, r)| *r));
+    }
+    if before.notice != now.notice {
+        parts.extend(before.notice.iter().chain(&now.notice).map(|(_, r)| *r));
+    }
+    if before.bars != now.bars {
+        parts.extend(before.bars.area.iter().chain(&now.bars.area).flatten());
+    }
+    let monitor = now.whole.monitor;
+    let parts = merge(parts.iter().filter_map(|r| r.intersect(&monitor)).collect());
+    let covered: u64 = parts.iter().map(area).sum();
+    if covered as f64 > WHOLE_SHARE * area(&monitor) as f64 {
+        return Changed::Whole;
+    }
+    Changed::Parts(parts)
+}
+
+/// Adds the parts where the Text extractor's part changed from `a` to `b`, each with the
+/// selection's mark it went with: the ring the glow paints, the selection's marks, its
+/// inside where the lines dim it.
+fn extractor_parts(
+    a: (Option<&ExtractorPrint>, &Mark),
+    b: (Option<&ExtractorPrint>, &Mark),
+    reach: i32,
+    scale: u32,
+    parts: &mut Vec<Rect>,
+) {
+    let rects = [a.1, b.1].map(|m| match m {
+        Mark::Rect { rect, .. } => Some(*rect),
+        Mark::None | Mark::Points(_) => None,
+    });
+    let rects = rects.iter().flatten();
+    let (ea, eb) = (a.0, b.0);
+    if ea.map(|e| e.glow) != eb.map(|e| e.glow) {
+        let glow = glow_reach_px(scale);
+        parts.extend(rects.clone().flat_map(|r| ring_outside(*r, glow)));
+    }
+    if ea.map(|e| e.marks) != eb.map(|e| e.marks) {
+        parts.extend(rects.clone().flat_map(|r| ring(*r, reach)));
+    }
+    if ea.map(|e| e.lines) != eb.map(|e| e.lines) {
+        parts.extend(rects.map(|r| grow_px(*r, 1)));
+    }
+}
+
+fn area(r: &Rect) -> u64 {
+    u64::from(r.width()) * u64::from(r.height())
+}
+
+/// Adds the parts where the drawing changed from `a` to `b`: where it changed inside the
+/// clip (`dirty`, or the whole clip when unknown), and, when the clip moved, between the
+/// two clips. A drawing that appears or goes repaints its clip.
+fn drawing_parts(a: Option<&DrawingPrint>, b: Option<&DrawingPrint>, parts: &mut Vec<Rect>) {
+    match (a, b) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            if a.clip != b.clip {
+                rect_change(a.clip, b.clip, 1, parts);
+            }
+            if a.revision != b.revision {
+                match &b.dirty {
+                    Some(dirty) => parts.extend(
+                        dirty
+                            .iter()
+                            .filter_map(|d| d.intersect(&b.clip))
+                            .map(|r| grow_px(r, 1)),
+                    ),
+                    None => parts.push(grow_px(b.clip, 1)),
+                }
+            }
+        }
+        (Some(d), None) | (None, Some(d)) => parts.push(grow_px(d.clip, 1)),
+    }
+}
+
+/// Adds the parts of the marks layer where a change of the selection from `a` to `b` can
+/// change pixels: within `reach` of either's edge, where the marks are (a freeform shape's
+/// marks and painted dim, within its bounds); and, under the bars (`bars`: where they
+/// paint), wherever the hole changed, as their acrylic shows the picture dimmed around it.
+/// Elsewhere the layer is transparent in both frames: the dim that moves with the hole is
+/// the compositor's.
+fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut Vec<Rect>) {
+    match (a, b) {
+        (Mark::Rect { line: ra, .. }, Mark::Rect { line: rb, .. }) => {
+            // Both rings, or the frame between both rectangles (which holds them, and
+            // costs less when they are close: a small move), whichever covers less. Where
+            // the marks are, not the hole: the dim that moves with it is the compositor's.
+            let mut frame = Vec::new();
+            rect_change(*ra, *rb, reach, &mut frame);
+            let mut rings = ring(*ra, reach);
+            rings.extend(ring(*rb, reach));
+            let total = |v: &[Rect]| v.iter().map(area).sum::<u64>();
+            parts.extend(if total(&frame) <= total(&rings) {
+                frame
+            } else {
+                rings
+            });
+        }
+        (Mark::Points(sa), Mark::Points(sb)) if grew(sa, sb).is_some() => {
+            // A freeform shape being drawn grew: only its new end changed, from the last
+            // segment it had (whose end becomes a join).
+            if let Some(r) = grew(sa, sb).and_then(bounds) {
+                parts.push(grow_px(r, reach));
+            }
+        }
+        _ => {
+            for mark in [a, b] {
+                match mark {
+                    Mark::None => {}
+                    Mark::Rect { line, .. } => parts.extend(ring(*line, reach)),
+                    Mark::Points(stroke) => parts.push(grow_px(stroke.bounds, reach)),
+                }
+            }
+        }
+    }
+    let (ha, hb) = (mark_hole(a), mark_hole(b));
+    if ha == hb {
+        return;
+    }
+    let mut changed = Vec::new();
+    match (ha, hb) {
+        (Some(ra), Some(rb)) => rect_change(ra, rb, reach, &mut changed),
+        (Some(r), None) | (None, Some(r)) => changed.push(r),
+        (None, None) => {}
+    }
+    for c in &changed {
+        parts.extend(bars.iter().flatten().filter_map(|bar| c.intersect(bar)));
+    }
+}
+
+/// The undimmed hole of `mark`, as far as the bars' acrylic can tell: a rectangle's, or a
+/// selected freeform shape's bounds (inside which its hole lies). `None` without one.
+fn mark_hole(mark: &Mark) -> Option<Rect> {
+    match mark {
+        Mark::Rect { rect, .. } => Some(*rect),
+        Mark::Points(stroke) if stroke.closed => Some(stroke.bounds),
+        Mark::None | Mark::Points(_) => None,
+    }
+}
+
+/// The pixels within `reach` of the edge of `r`, either way: four thin bands, or `r` grown
+/// by `reach` when it is too small to have an inside past that.
+/// The band `reach` wide just outside `r`: four rectangles round it.
+fn ring_outside(r: Rect, reach: i32) -> [Rect; 4] {
+    let o = grow_px(r, reach);
+    [
+        Rect { bottom: r.top, ..o },
+        Rect { top: r.bottom, ..o },
+        Rect {
+            left: o.left,
+            top: r.top,
+            right: r.left,
+            bottom: r.bottom,
+        },
+        Rect {
+            left: r.right,
+            top: r.top,
+            right: o.right,
+            bottom: r.bottom,
+        },
+    ]
+}
+
+fn ring(r: Rect, reach: i32) -> Vec<Rect> {
+    let o = grow_px(r, reach);
+    let i = grow_px(r, -reach);
+    if i.is_empty() {
+        return vec![o];
+    }
+    vec![
+        Rect { bottom: i.top, ..o },
+        Rect { top: i.bottom, ..o },
+        Rect {
+            left: o.left,
+            top: i.top,
+            right: i.left,
+            bottom: i.bottom,
+        },
+        Rect {
+            left: i.right,
+            top: i.top,
+            right: o.right,
+            bottom: i.bottom,
+        },
+    ]
+}
+
+/// When the open shape `b` is `a` with points added: those points with the last two of
+/// `a` (its last segment, whose end becomes a join), what changed. `None` when `b` is not
+/// `a` grown, or the change reaches past what `b` keeps of its end.
+fn grew<'b>(a: &Stroke, b: &'b Stroke) -> Option<&'b [Point]> {
+    if a.closed || b.closed || a.first != b.first || b.count < a.count || a.count == 0 {
+        return None;
+    }
+    // The same shape: the last point of `a` is where `b` has it.
+    if b.at(a.count - 1)? != a.at(a.count - 1)? {
+        return None;
+    }
+    b.since(a.count.saturating_sub(2))
+}
+
+/// Adds the parts where a rectangular selection changing from `a` to `b` changes pixels:
+/// the frame between both together grown by `reach` and their common part shrunk by it
+/// (four bands at most), or each grown by `reach` when they share nothing past their marks.
+fn rect_change(a: Rect, b: Rect, reach: i32, parts: &mut Vec<Rect>) {
+    let inner = a
+        .intersect(&b)
+        .map(|r| grow_px(r, -reach))
+        .filter(|r| !r.is_empty());
+    let Some(inner) = inner else {
+        parts.extend([grow_px(a, reach), grow_px(b, reach)]);
+        return;
+    };
+    let o = grow_px(a.union(&b), reach);
+    let bands = [
+        Rect {
+            bottom: inner.top,
+            ..o
+        },
+        Rect {
+            top: inner.bottom,
+            ..o
+        },
+        Rect {
+            left: o.left,
+            top: inner.top,
+            right: inner.left,
+            bottom: inner.bottom,
+        },
+        Rect {
+            left: inner.right,
+            top: inner.top,
+            right: o.right,
+            bottom: inner.bottom,
+        },
+    ];
+    parts.extend(bands.into_iter().filter(|r| !r.is_empty()));
+}
+
+/// `parts` with two joined into their bounding box only when it adds little: at most
+/// [`JOIN_WASTE`] of what the two cover. Parts that overlap but would make a much bigger
+/// box (a size label inside the selection's corner touches the bands of two edges) stay
+/// apart, overlapping: joining them would chain the thin bands along the selection's edges
+/// into its whole bounding box. Past [`MAX_PARTS`], the pair whose join adds the least is
+/// joined anyway.
+fn merge(mut parts: Vec<Rect>) -> Vec<Rect> {
+    parts.retain(|r| !r.is_empty());
+    loop {
+        let n = parts.len();
+        // (first, second, area the join adds, area the two cover)
+        let mut best: Option<(usize, usize, u64, u64)> = None;
+        for i in 0..n {
+            for j in i + 1..n {
+                let (a, b) = (parts[i], parts[j]);
+                let shared = a.intersect(&b).map_or(0, |r| area(&r));
+                let covered = (area(&a) + area(&b)).saturating_sub(shared);
+                let added = area(&a.union(&b)).saturating_sub(covered);
+                if best.is_none_or(|(_, _, least, _)| added < least) {
+                    best = Some((i, j, added, covered));
+                }
+            }
+        }
+        match best {
+            Some((i, j, added, covered))
+                if added as f64 <= JOIN_WASTE * covered as f64 || n > MAX_PARTS =>
+            {
+                let b = parts.swap_remove(j);
+                parts[i] = parts[i].union(&b);
+            }
+            _ => return parts,
+        }
+    }
+}
+
+/// Paints the capture bar with its menu open, as acrylic, off-screen at `scale_percent` in
+/// the `dark` or light theme, so the overlay's first frame on a monitor of that scale does
+/// not wait for Direct2D to prepare the effects behind acrylic (measured at 7 to 15 ms the
+/// first time, once per blur size), nor its first opening for the bars' shadows
+/// ([`prepare_overlay`]): `backdrop` (the monitor's window's) keeps them (2026-11-29: about
+/// 2 ms of the first opening). Call it whenever the overlay's windows are made, once per
+/// window.
+pub fn warm_up(
+    renderer: &Renderer,
+    scale_percent: u32,
+    dark: bool,
+    backdrop: &Backdrop,
+) -> Result<(), WinError> {
+    let px = |dip: f32| dip_to_px(dip, scale_percent).max(1);
+    // Room for the bar and its open menu.
+    let size = Size {
+        w: px(320.0).unsigned_abs(),
+        h: px(260.0).unsigned_abs(),
+    };
+    let bounds = Rect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(size.w).unwrap_or(i32::MAX),
+        bottom: i32::try_from(size.h).unwrap_or(i32::MAX),
+    };
+    let monitor = Monitor {
+        id: MonitorId(0),
+        bounds,
+        scale_percent,
+        hdr: false,
+    };
+    let layout = Layout::new(vec![monitor.clone()])
+        .map_err(|_| WinError::new("render: warm-up layout", E_INVALIDARG))?;
+    let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 0);
+    let mut bar = capture_bar(&monitor, Mode::Rectangle, false, false, false);
+    bar.menu.open = true;
+    let mut picture = Bitmap::new(size);
+    picture.bgra.fill(0x80);
+    let image = renderer.image(&picture)?;
+    let mut target = renderer.offscreen(size)?;
+    let view = OverlayView {
+        selection: &selection,
+        bar: &bar,
+        strip: None,
+        focus: None,
+        monitor: bounds,
+        dim: 0.25,
+        size_label: None,
+        dark,
+        accent: [0, 0, 0, 0xff],
+        motion: Motion::SETTLED,
+        backdrop,
+        transparency: true,
+        exiting: false,
+        markup: MarkupView::default(),
+    };
+    let mut p = target.begin()?;
+    paint_overlay(&mut p, &image, &view);
+    prepare_overlay(&mut p, &image, &view);
+    // Blur and pixelate at the starting strength, so the first blur drawn does not wait
+    // for Direct2D to prepare their effects either.
+    let mut doc = Document::new(size);
+    let half = (size.w / 2) as f32;
+    for (i, look) in [BlurLook::Blur, BlurLook::Pixelate].into_iter().enumerate() {
+        let left = i as f32 * half;
+        doc.add(Object::Blur(Blur {
+            rect: RectF {
+                left,
+                top: 0.0,
+                right: left + half,
+                bottom: size.h as f32,
+            },
+            look,
+            strength: default_style().blur.strength_of(look),
+        }));
+    }
+    let backing = Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    paint_document(
+        &mut p,
+        Some(&backing),
+        &doc,
+        None,
+        None,
+        ViewTransform::IDENTITY,
+    );
+    let done = p.finish();
+    // The blurred backdrops of the grey picture are of no use; the shadows stay.
+    backdrop.clear();
+    done
+}
+
+const E_INVALIDARG: i32 = windows::Win32::Foundation::E_INVALIDARG.0;
+
+/// `r` moved in by `d` on every side, never turned inside out.
+fn inset(r: RectF, d: f32) -> RectF {
+    let (mid_x, mid_y) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    RectF {
+        left: (r.left + d).min(mid_x),
+        top: (r.top + d).min(mid_y),
+        right: (r.right - d).max(mid_x),
+        bottom: (r.bottom - d).max(mid_y),
+    }
+}
+
+/// The dashed white outline and its faint dark edge, in physical pixels.
+struct Marks {
+    /// Width of the white line.
+    width: f32,
+    /// Width of the dark edge on each side of it.
+    halo: f32,
+    /// Its dashes and gaps, in units of `width`.
+    dashes: Dashes,
+}
+
+impl Marks {
+    /// Width of the dark line under the white dashes: `halo` wider on each side.
+    fn halo_width(&self) -> f32 {
+        self.width + 2.0 * self.halo
+    }
+
+    /// The dark line is solid, so on light content the outline reads as white and dark
+    /// dashes, and on dark content it barely shows.
+    ///
+    /// Filled as four bands that do not overlap (what a stroke of the rectangle paints, on
+    /// whole pixels): rectangles cost less than a stroke, and bands outside the clip
+    /// nothing.
+    fn rect_halo(&self, p: &mut Painter<'_>, line: RectF) {
+        let half = self.halo_width() / 2.0;
+        p.fill_around(line.grow(half), line.grow(-half), HALO);
+    }
+
+    fn rect_white(&self, p: &mut Painter<'_>, line: RectF) {
+        p.stroke_rect_dashed(line, self.width, self.dashes, WHITE);
+    }
+
+    /// The outline centred on `line`.
+    fn rect(&self, p: &mut Painter<'_>, line: RectF) {
+        self.rect_halo(p, line);
+        self.rect_white(p, line);
+    }
+
+    /// The outline centred on `line` as `look` says: solid, dashed, or between.
+    fn outline(&self, p: &mut Painter<'_>, line: RectF, look: Outline) {
+        self.outline_halo(p, line, look.opacity);
+        self.outline_white(p, line, look);
+    }
+
+    /// The dark edge of [`Marks::outline`], at `opacity`.
+    fn outline_halo(&self, p: &mut Painter<'_>, line: RectF, opacity: f32) {
+        let half = self.halo_width() / 2.0;
+        p.fill_around(line.grow(half), line.grow(-half), faded(HALO, opacity));
+    }
+
+    /// The white line of [`Marks::outline`]. Its dashes and gaps always add up to the
+    /// selection's, so a gap that grows from nothing opens the line into its dashes; they
+    /// step clockwise.
+    fn outline_white(&self, p: &mut Painter<'_>, line: RectF, look: Outline) {
+        if look.gap <= 0.0 {
+            let half = self.width / 2.0;
+            p.fill_around(
+                line.grow(half),
+                line.grow(-half),
+                faded(WHITE, look.opacity),
+            );
+            return;
+        }
+        let d = self.dashes;
+        let period = d.dash + d.gap;
+        let gap = d.gap * look.gap.min(1.0);
+        let dashes = Dashes {
+            dash: period - gap,
+            gap,
+            offset: d.offset - period * look.step,
+        };
+        if look.opacity < 1.0 {
+            // A tile per opacity would be made for the dashes: one layer instead.
+            p.opacity_within(line.grow(self.width), look.opacity, |p| {
+                p.stroke_rect_dashed(line, self.width, dashes, WHITE);
+            });
+        } else {
+            p.stroke_rect_dashed(line, self.width, dashes, WHITE);
+        }
+    }
+
+    /// The outline through `points`.
+    fn path(&self, p: &mut Painter<'_>, points: &[PointF], closed: bool) {
+        p.polyline(points, self.halo_width(), HALO, closed);
+        p.polyline_dashed(points, self.width, self.dashes, WHITE, closed);
+    }
+
+    /// A stretch of an open outline ([`drawing_runs`]), `before` pixels of line after its
+    /// start: painted as [`Marks::path`] paints it as part of the whole line, the dash
+    /// pattern going on from where the line before it left off.
+    fn path_stretch(&self, p: &mut Painter<'_>, line: &[PointF], before: f64) {
+        p.polyline(line, self.halo_width(), HALO, false);
+        let period = f64::from(self.dashes.dash + self.dashes.gap);
+        let into =
+            (f64::from(self.dashes.offset) + before / f64::from(self.width)).rem_euclid(period);
+        let dashes = Dashes {
+            offset: into as f32,
+            ..self.dashes
+        };
+        p.polyline_dashed(line, self.width, dashes, WHITE, false);
+    }
+
+    /// How far the outline of a freeform shape paints from its centre line, in pixels:
+    /// the dark edge's round ends and joins, or the white line's mitres (up to 10 half
+    /// widths from the corner, past which they are bevelled), with a pixel of room.
+    fn path_reach(&self) -> f32 {
+        (self.halo_width() / 2.0).max(DASHED_MITER_LIMIT * self.width / 2.0) + 1.0
+    }
+}
+
+/// How an outline looks while it changes ([`SelectionMotion`]).
+#[derive(Debug, Clone, Copy)]
+struct Outline {
+    /// Its gaps as a share of the selection's: 0.0 a solid line, 1.0 the dashes.
+    gap: f32,
+    /// How far its dashes have stepped clockwise, as a share of one dash and gap.
+    step: f32,
+    opacity: f32,
+}
+
+impl Outline {
+    /// The selection's dashes, at rest.
+    const DASHED: Outline = Outline {
+        gap: 1.0,
+        step: 0.0,
+        opacity: 1.0,
+    };
+
+    /// The solid line over a window, at `opacity`.
+    fn solid(opacity: f32) -> Outline {
+        Outline {
+            gap: 0.0,
+            step: 0.0,
+            opacity,
+        }
+    }
+}
+
+/// How a selected rectangle's marks look while they come in or go.
+#[derive(Debug, Clone, Copy)]
+struct FrameLook {
+    /// The outline; `None`: the handles alone (their outline went on as the line).
+    outline: Option<Outline>,
+    /// How far the corner brackets have grown out of the corners and the side handles
+    /// come in, 0.0 to 1.0.
+    grow: f32,
+    /// The handles' opacity.
+    handles: f32,
+}
+
+impl FrameLook {
+    /// In full, at rest.
+    const SETTLED: FrameLook = FrameLook {
+        outline: Some(Outline::DASHED),
+        grow: 1.0,
+        handles: 1.0,
+    };
+
+    /// As `m` has it.
+    fn of(m: &SelectionMotion) -> FrameLook {
+        let (grow, handles) = m.handles.unwrap_or((1.0, 1.0));
+        FrameLook {
+            outline: Some(Outline {
+                gap: m.gap.unwrap_or(1.0),
+                step: m.step.unwrap_or(0.0),
+                opacity: 1.0,
+            }),
+            grow,
+            handles,
+        }
+    }
+}
+
+/// `bgra` at `opacity` of its alpha.
+fn faded(bgra: [u8; 4], opacity: f32) -> [u8; 4] {
+    if opacity >= 1.0 {
+        return bgra;
+    }
+    let [b, g, r, a] = bgra;
+    [b, g, r, (f32::from(a) * opacity.max(0.0)).round() as u8]
+}
+
+/// The stretches of an open line through the centres of `points` that can paint pixels of
+/// `area`, for a frame painted by parts: each a range of `points` with the line's length
+/// before its first point. A segment counts when it passes within `reach` of `area`; each
+/// stretch takes one segment more at either end, so that its joins near `area` are painted
+/// as on the whole line and its own ends (cut where the whole line goes on) paint nothing
+/// in `area`. Stretches that would meet are one.
+///
+/// Every segment is looked at, which costs little next to stroking them all: a shape that
+/// comes back across its new end is painted there too.
+fn drawing_runs(points: &[Point], area: Rect, reach: f32) -> Vec<(std::ops::Range<usize>, f64)> {
+    let Some(last) = points.len().checked_sub(2) else {
+        return Vec::new();
+    };
+    let near = RectF {
+        left: area.left as f32 - reach,
+        top: area.top as f32 - reach,
+        right: area.right as f32 + reach,
+        bottom: area.bottom as f32 + reach,
+    };
+    // Segments by index (segment j joins points j and j + 1), both ends included.
+    let mut stretches: Vec<(usize, usize)> = Vec::new();
+    for (j, pair) in points.windows(2).enumerate() {
+        let (a, b) = (centre(pair[0]), centre(pair[1]));
+        let touches = a.x.max(b.x) >= near.left
+            && a.x.min(b.x) <= near.right
+            && a.y.max(b.y) >= near.top
+            && a.y.min(b.y) <= near.bottom;
+        if !touches {
+            continue;
+        }
+        let (from, to) = (j.saturating_sub(1), (j + 1).min(last));
+        match stretches.last_mut() {
+            Some(s) if from <= s.1 + 1 => s.1 = s.1.max(to),
+            _ => stretches.push((from, to)),
+        }
+    }
+    let length = |j: usize| {
+        let (a, b) = (points[j], points[j + 1]);
+        f64::from(b.x - a.x).hypot(f64::from(b.y - a.y))
+    };
+    let (mut before, mut at) = (0.0, 0);
+    stretches
+        .into_iter()
+        .map(|(from, to)| {
+            while at < from {
+                before += length(at);
+                at += 1;
+            }
+            (from..to + 2, before)
+        })
+        .collect()
+}
+
+/// The look of a selected rectangle `r` (its outer edge, target pixels) at `scale`
+/// percent: the white dashed outline with its dark edge, the corner brackets and the side
+/// handles. The editor's crop rectangle has it.
+pub(crate) fn paint_selection_marks(p: &mut Painter<'_>, r: Rect, scale: u32) {
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let marks = Marks {
+        width: px(OUTLINE_DIP).max(1.0),
+        halo: px(HALO_DIP).max(1.0),
+        dashes: OUTLINE_DASHES,
+    };
+    let line = inset(RectF::from(r), marks.width / 2.0);
+    paint_frame(p, line, &marks, &px, FrameLook::SETTLED);
+}
+
+/// How far [`paint_selection_marks`] paints from the rectangle's edge, either way.
+pub(crate) fn selection_marks_reach(scale: u32) -> i32 {
+    marks_reach(scale)
+}
+
+/// A selected rectangle: the outline centred on `line`, an L-shaped bracket at each corner
+/// and a pill-shaped handle at the middle of each side that has room for one, as `look`
+/// says while they come in or go. Every dark edge is painted before any white, so the
+/// white parts join without a seam.
+fn paint_frame(
+    p: &mut Painter<'_>,
+    line: RectF,
+    marks: &Marks,
+    px: &impl Fn(f32) -> f32,
+    look: FrameLook,
+) {
+    let thick = px(BRACKET_DIP);
+    let (w, h) = (line.right - line.left, line.bottom - line.top);
+    // The brackets grow out of the corners: none until their arms have some length.
+    let grown = px(BRACKET_ARM_DIP) * look.grow;
+    let brackets_shown = grown >= 0.5;
+    // The round end adds half the thickness to an arm.
+    let arm = (grown - thick / 2.0).max(0.0);
+    // On a small selection the brackets meet (also when only a sliver of outline would be
+    // left between them); their arms then overlap by the round end, so no notch shows.
+    let fit = |side: f32| {
+        if side / 2.0 - arm < thick {
+            (side / 2.0 + thick / 2.0).min(side)
+        } else {
+            arm
+        }
+    };
+    let (arm_x, arm_y) = (fit(w), fit(h));
+    let brackets = [
+        (line.left, line.top, 1.0, 1.0),
+        (line.right, line.top, -1.0, 1.0),
+        (line.right, line.bottom, -1.0, -1.0),
+        (line.left, line.bottom, 1.0, -1.0),
+    ]
+    .map(|(x, y, sx, sy)| {
+        [
+            PointF {
+                x,
+                y: y + sy * arm_y,
+            },
+            PointF { x, y },
+            PointF {
+                x: x + sx * arm_x,
+                y,
+            },
+        ]
+    });
+
+    // The side handles come in from half their size.
+    let size = 0.5 + 0.5 * look.grow;
+    let (long, short) = (px(PILL_LENGTH_DIP) * size, px(PILL_DIP) * size);
+    let room = 2.0 * px(BRACKET_ARM_DIP) + px(PILL_LENGTH_DIP) + 2.0 * px(PILL_ROOM_DIP);
+    let (mid_x, mid_y) = (
+        (line.left + line.right) / 2.0,
+        (line.top + line.bottom) / 2.0,
+    );
+    let along_x = |y: f32| RectF {
+        left: mid_x - long / 2.0,
+        top: y - short / 2.0,
+        right: mid_x + long / 2.0,
+        bottom: y + short / 2.0,
+    };
+    let along_y = |x: f32| RectF {
+        left: x - short / 2.0,
+        top: mid_y - long / 2.0,
+        right: x + short / 2.0,
+        bottom: mid_y + long / 2.0,
+    };
+    let mut pills = Vec::with_capacity(4);
+    if w >= room {
+        pills.extend([along_x(line.top), along_x(line.bottom)]);
+    }
+    if h >= room {
+        pills.extend([along_y(line.left), along_y(line.right)]);
+    }
+
+    let halo = marks.halo;
+    // Only what shows inside the clip (a thin band along an edge, while the selection is
+    // resized) is drawn. Brackets that do not meet are stroked one by one; once they meet
+    // (a small selection), together, so their dark edges do not darken where they overlap.
+    let reach = thick / 2.0 + halo;
+    let apart = arm_x == arm && arm_y == arm;
+    let shown: Vec<&[PointF]> = brackets
+        .iter()
+        .filter(|_| brackets_shown)
+        .filter(|b| !apart || p.visible(points_bounds(b.as_slice()).grow(reach)))
+        .map(|b| b.as_slice())
+        .collect();
+    pills.retain(|r| p.visible(r.grow(halo)));
+    let stroke = |p: &mut Painter<'_>, width: f32, color: [u8; 4]| {
+        if apart {
+            for b in &shown {
+                p.polyline(b, width, color, false);
+            }
+        } else {
+            p.polylines(&shown, width, color);
+        }
+    };
+    let (dark, white) = (faded(HALO, look.handles), faded(WHITE, look.handles));
+    if let Some(o) = look.outline {
+        marks.outline_halo(p, line, o.opacity);
+    }
+    stroke(p, thick + 2.0 * halo, dark);
+    for r in &pills {
+        p.fill_round_rect(r.grow(halo), short / 2.0 + halo, dark);
+    }
+    if let Some(o) = look.outline {
+        marks.outline_white(p, line, o);
+    }
+    stroke(p, thick, white);
+    for r in &pills {
+        p.fill_round_rect(*r, short / 2.0, white);
+    }
+}
+
+/// The bounds of `points`.
+fn points_bounds(points: &[PointF]) -> RectF {
+    points.iter().fold(
+        RectF {
+            left: f32::MAX,
+            top: f32::MAX,
+            right: f32::MIN,
+            bottom: f32::MIN,
+        },
+        |r, q| RectF {
+            left: r.left.min(q.x),
+            top: r.top.min(q.y),
+            right: r.right.max(q.x),
+            bottom: r.bottom.max(q.y),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn covered_by(parts: &[Rect], p: Point) -> bool {
+        parts.iter().any(|r| r.contains(p))
+    }
+
+    fn pt(x: i32, y: i32) -> Point {
+        Point { x, y }
+    }
+
+    #[test]
+    fn a_new_end_far_from_the_line_is_one_stretch_from_its_last_segment() {
+        // A line along y = 100, 10 px a segment, then up to (95, 60).
+        let mut points: Vec<Point> = (0..10).map(|i| pt(i * 10, 100)).collect();
+        points.push(pt(95, 60));
+        // Only the new segment (9) reaches the part; the stretch takes segment 8 too,
+        // for the join: points 8 to 10, after 80 px of line.
+        let runs = drawing_runs(&points, rect(90, 55, 100, 70), 3.0);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let (range, before) = &runs[0];
+        assert_eq!(range.clone(), 8..11);
+        assert!((before - 80.0).abs() < 1e-9, "{before}");
+    }
+
+    #[test]
+    fn a_line_coming_back_across_the_part_makes_two_stretches() {
+        // Out along y = 100, back along y = 160, then up across the start.
+        let mut points: Vec<Point> = (0..20).map(|i| pt(i * 10, 100)).collect();
+        points.extend((0..20).rev().map(|i| pt(i * 10, 160)));
+        points.push(pt(5, 40));
+        let runs = drawing_runs(&points, rect(0, 40, 12, 110), 3.0);
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!(runs[0].0.start, 0);
+        assert_eq!(runs[0].1, 0.0);
+        assert_eq!(runs[1].0.end, points.len());
+        // Nothing far from the part, and fewer than 2 points paint nothing.
+        assert!(drawing_runs(&points, rect(500, 500, 510, 510), 3.0).is_empty());
+        assert!(drawing_runs(&points[..1], rect(0, 0, 1000, 1000), 3.0).is_empty());
+    }
+
+    #[test]
+    fn a_glide_frame_repaints_two_thin_rings_not_the_windows() {
+        // A large window lit at once, far from the one before; the line has flown 30 px of
+        // the way. The frame repaints at most the line's old and new rings, never either
+        // window's inside, whatever the hole did.
+        let reach = marks_reach(150);
+        let (from, to) = (rect(0, 0, 1600, 1000), rect(2000, 900, 3600, 1900));
+        let (la, lb) = (rect(10, 8, 1610, 1008), rect(40, 30, 1640, 1030));
+        let mut parts = Vec::new();
+        let window = |rect, line| Mark::Rect {
+            rect,
+            handles: false,
+            line,
+        };
+        mark_parts(&window(from, la), &window(to, lb), reach, &[], &mut parts);
+        let rings: u64 = ring(la, reach)
+            .iter()
+            .chain(&ring(lb, reach))
+            .map(area)
+            .sum();
+        let painted: u64 = parts.iter().map(area).sum();
+        assert!(painted <= rings, "{painted} px > {rings} px: {parts:?}");
+        for p in [pt(800, 500), pt(2800, 1400), pt(1900, 950)] {
+            assert!(!covered_by(&parts, p), "{p:?} in {parts:?}");
+        }
+        // A seated line over the new window, a frame later: only its ring.
+        let mut parts = Vec::new();
+        mark_parts(&window(to, to), &window(to, to), reach, &[], &mut parts);
+        assert!(parts.iter().map(area).sum::<u64>() <= ring(to, reach).iter().map(area).sum());
+    }
+
+    #[test]
+    fn a_grown_rectangle_changes_only_bands_around_both_edges() {
+        let (a, b) = (rect(100, 100, 500, 400), rect(100, 100, 520, 410));
+        let mut parts = Vec::new();
+        rect_change(a, b, 10, &mut parts);
+        // Deep inside both, and far outside both, nothing changes.
+        assert!(!covered_by(&parts, Point { x: 300, y: 250 }));
+        assert!(!covered_by(&parts, Point { x: 700, y: 700 }));
+        // Along every edge of either, it does.
+        for p in [(100, 250), (300, 100), (505, 250), (515, 250), (300, 405)] {
+            assert!(covered_by(&parts, Point { x: p.0, y: p.1 }), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn rectangles_far_apart_change_each_on_its_own() {
+        let mut parts = Vec::new();
+        rect_change(
+            rect(0, 0, 100, 100),
+            rect(900, 900, 1000, 1000),
+            5,
+            &mut parts,
+        );
+        assert_eq!(parts, [rect(-5, -5, 105, 105), rect(895, 895, 1005, 1005)]);
+    }
+
+    #[test]
+    fn merging_joins_parts_whose_box_adds_little() {
+        let merged = merge(vec![
+            rect(0, 0, 10, 10),
+            rect(1, 1, 11, 11),
+            rect(100, 0, 110, 10),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.contains(&rect(0, 0, 11, 11)));
+        assert!(merged.contains(&rect(100, 0, 110, 10)));
+    }
+
+    fn any_rect() -> impl Strategy<Value = Rect> {
+        (0..400i32, 0..400i32, 1..200i32, 1..200i32)
+            .prop_map(|(x, y, w, h)| rect(x, y, x + w, y + h))
+    }
+
+    #[test]
+    fn a_label_in_the_corner_does_not_join_the_edge_bands() {
+        // A selection from (300, 40) to (3500, 1950) whose top edge moved down by 3: the
+        // bands along its edges, and the size label inside its top-left corner, touching
+        // the top and left bands.
+        let mut parts = Vec::new();
+        rect_change(
+            rect(300, 40, 3500, 1950),
+            rect(300, 43, 3500, 1950),
+            14,
+            &mut parts,
+        );
+        parts.extend([rect(296, 48, 447, 92), rect(296, 51, 447, 95)]);
+        let merged = merge(parts);
+        let covered: u64 = merged.iter().map(area).sum();
+        assert!(covered < 3200 * 1910 / 10, "{merged:?}");
+        // The two labels, nearly the same, become one.
+        assert_eq!(merged.len(), 5, "{merged:?}");
+    }
+
+    /// The pixels of `monitor` the bands cover, each at most once.
+    fn band_cover(bands: &[Rect; 4], monitor: Rect) -> Vec<Vec<u8>> {
+        let (w, h) = (monitor.width() as usize, monitor.height() as usize);
+        let mut cover = vec![vec![0u8; w]; h];
+        for b in bands {
+            assert!(b.is_empty() || b.intersect(&monitor) == Some(*b), "{b:?}");
+            for y in b.top..b.bottom {
+                for x in b.left..b.right {
+                    cover[(y - monitor.top) as usize][(x - monitor.left) as usize] += 1;
+                }
+            }
+        }
+        cover
+    }
+
+    #[test]
+    fn the_bands_cover_the_monitor_outside_the_hole_exactly() {
+        // Monitors at the origin and away from it (left of and above the primary).
+        for monitor in [
+            rect(0, 0, 64, 48),
+            rect(-64, -20, 0, 28),
+            rect(1920, 300, 1984, 348),
+        ] {
+            let (l, t, r, b) = (monitor.left, monitor.top, monitor.right, monitor.bottom);
+            let holes = [
+                // Inside, touching each edge, at a corner, over all of it and past it.
+                rect(l + 10, t + 5, l + 30, t + 20),
+                rect(l, t + 5, l + 30, t + 20),
+                rect(l + 10, t, l + 30, t + 20),
+                rect(l + 10, t + 5, r, t + 20),
+                rect(l + 10, t + 5, l + 30, b),
+                rect(l, t, l + 1, t + 1),
+                rect(r - 1, b - 1, r, b),
+                monitor,
+                rect(l - 100, t - 100, r + 100, b + 100),
+                rect(l - 5, t + 3, l + 7, b + 9),
+            ];
+            for hole in holes {
+                let bands = bands_around(monitor, Some(hole));
+                let cover = band_cover(&bands, monitor);
+                for y in t..b {
+                    for x in l..r {
+                        let n = cover[(y - t) as usize][(x - l) as usize];
+                        let inside = hole.contains(Point { x, y });
+                        assert_eq!(
+                            n,
+                            u8::from(!inside),
+                            "({x}, {y}) for {hole:?} on {monitor:?}"
+                        );
+                    }
+                }
+            }
+            // No hole, or one on another monitor: the first band is the whole monitor.
+            let other = rect(r + 10, t, r + 50, b);
+            for hole in [None, Some(other), Some(rect(l, t, l, b))] {
+                let bands = bands_around(monitor, hole);
+                assert_eq!(bands[0], monitor);
+                assert!(bands[1..].iter().all(Rect::is_empty), "{bands:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ring_is_the_pixels_near_an_edge() {
+        let r = rect(100, 100, 300, 200);
+        let bands = ring(r, 10);
+        assert_eq!(bands.len(), 4);
+        let covered = |x, y| bands.iter().any(|b| b.contains(Point { x, y }));
+        for (x, y) in [
+            (90, 90),
+            (309, 209),
+            (200, 95),
+            (105, 150),
+            (295, 150),
+            (200, 205),
+        ] {
+            assert!(covered(x, y), "({x}, {y})");
+        }
+        for (x, y) in [(200, 150), (89, 150), (200, 211), (111, 111)] {
+            assert!(!covered(x, y), "({x}, {y})");
+        }
+        // Too small for an inside: all of it, grown.
+        assert_eq!(ring(rect(0, 0, 15, 15), 8), vec![rect(-8, -8, 23, 23)]);
+    }
+
+    fn stroke(points: &[Point], closed: bool) -> Stroke {
+        Stroke::new(points, bounds(points).unwrap(), closed)
+    }
+
+    fn line(n: i32) -> Vec<Point> {
+        (0..n)
+            .map(|i| Point {
+                x: i * 10,
+                y: i % 7,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_shape_being_drawn_changes_at_its_new_end_only() {
+        let (a, b) = (line(100), line(103));
+        let grown = stroke(&b, false);
+        let new = grew(&stroke(&a, false), &grown).unwrap();
+        // Its last segment before, and the points added.
+        assert_eq!(new, &b[98..]);
+        // Selected, or another shape: not grown.
+        assert!(grew(&stroke(&a, false), &stroke(&b, true)).is_none());
+        let other: Vec<Point> = b.iter().map(|p| Point { y: p.y + 1, ..*p }).collect();
+        assert!(grew(&stroke(&a, false), &stroke(&other, false)).is_none());
+        // More added than the footprint keeps: the whole shape counts as changed.
+        let far = line(100 + TAIL as i32);
+        assert!(grew(&stroke(&a, false), &stroke(&far, false)).is_none());
+        let mut parts = Vec::new();
+        mark_parts(
+            &Mark::Points(stroke(&a, false)),
+            &Mark::Points(stroke(&far, false)),
+            2,
+            &[None, None, None],
+            &mut parts,
+        );
+        assert!(parts.iter().any(|r| r.contains(Point { x: 0, y: 0 })));
+    }
+
+    #[test]
+    fn a_short_shape_keeps_all_its_points() {
+        let a = line(3);
+        let s = stroke(&a, false);
+        assert_eq!(s.since(0), Some(&a[..]));
+        assert_eq!(s.at(2), Some(a[2]));
+        assert_eq!(s.at(3), None);
+        assert_eq!(grew(&stroke(&a[..1], false), &s), Some(&a[..]));
+    }
+
+    proptest! {
+        #[test]
+        fn merged_parts_cover_every_part(
+            parts in prop::collection::vec(any_rect(), 0..14)
+        ) {
+            let merged = merge(parts.clone());
+            prop_assert!(merged.len() <= MAX_PARTS);
+            for p in &parts {
+                prop_assert!(
+                    merged.iter().any(|m| m.union(p) == *m),
+                    "{p:?} not inside one of {merged:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_selection_change_covers_every_pixel_of_the_marks_that_can_change(
+            a in any_rect(),
+            b in any_rect(),
+            bar in any_rect(),
+            reach in 1..12i32,
+            x in -20..620i32,
+            y in -20..620i32,
+        ) {
+            let mut parts = Vec::new();
+            let mark = |rect| Mark::Rect { rect, handles: true, line: rect };
+            mark_parts(&mark(a), &mark(b), reach, &[Some(bar), None, None], &mut parts);
+            let p = Point { x, y };
+            // In the marks layer, a pixel changes within `reach` of either's edge (the
+            // marks), or under the bar where it is inside one and not the other (the
+            // acrylic shows the dim around the hole). The dim itself is the compositor's.
+            let near_edge = |r: Rect| grow_px(r, reach).contains(p) && !grow_px(r, -reach).contains(p);
+            let under_bar = bar.contains(p) && a.contains(p) != b.contains(p);
+            if near_edge(a) || near_edge(b) || under_bar {
+                prop_assert!(covered_by(&parts, p), "{p:?} for {a:?} -> {b:?}, parts {parts:?}");
+            }
+            // And nothing far from both edges away from the bar.
+            let far = |r: Rect| !grow_px(r, reach).contains(p) || grow_px(r, -reach).contains(p);
+            if far(a) && far(b) && !bar.contains(p) {
+                prop_assert!(!covered_by(&parts, p), "{p:?} for {a:?} -> {b:?}, parts {parts:?}");
+            }
+        }
+
+        #[test]
+        fn a_flying_line_repaints_its_rings_whatever_the_hole_does(
+            holes in (any_rect(), any_rect()),
+            lines in (any_rect(), any_rect()),
+            reach in 1..12i32,
+            x in -20..620i32,
+            y in -20..620i32,
+        ) {
+            // The hole jumps from window to window (the compositor's bands); the line flies
+            // from `la` to `lb` behind it. No bar: only the line's pixels can change.
+            let ((a, b), (la, lb)) = (holes, lines);
+            let mut parts = Vec::new();
+            let window = |rect, line| Mark::Rect { rect, handles: false, line };
+            mark_parts(&window(a, la), &window(b, lb), reach, &[None, None, None], &mut parts);
+            let p = Point { x, y };
+            let near_edge = |r: Rect| grow_px(r, reach).contains(p) && !grow_px(r, -reach).contains(p);
+            if near_edge(la) || near_edge(lb) {
+                prop_assert!(covered_by(&parts, p), "{p:?} for {la:?} -> {lb:?}, parts {parts:?}");
+            }
+            let far = |r: Rect| !grow_px(r, reach).contains(p) || grow_px(r, -reach).contains(p);
+            if far(la) && far(lb) {
+                prop_assert!(!covered_by(&parts, p), "{p:?} for {la:?} -> {lb:?}, parts {parts:?}");
+            }
+        }
+
+        #[test]
+        fn a_rectangle_change_covers_every_pixel_that_can_change(
+            a in any_rect(),
+            b in any_rect(),
+            reach in 1..12i32,
+            x in -20..620i32,
+            y in -20..620i32,
+        ) {
+            let mut parts = Vec::new();
+            rect_change(a, b, reach, &mut parts);
+            let p = Point { x, y };
+            // A pixel changes when it is inside one and not the other (the dim), or within
+            // `reach` of either's edge (the marks).
+            let near_edge = |r: Rect| grow_px(r, reach).contains(p) && !grow_px(r, -reach).contains(p);
+            let may_change = a.contains(p) != b.contains(p) || near_edge(a) || near_edge(b);
+            if may_change {
+                prop_assert!(covered_by(&parts, p), "{p:?} for {a:?} -> {b:?}, parts {parts:?}");
+            }
+        }
+    }
+}

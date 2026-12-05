@@ -1,0 +1,204 @@
+//! The overlay's video side: the capture bar's Snip and Record switch,
+//! the Start bar where the Quick markup toolbar goes, and the zone handed to Core.
+
+use std::borrow::Cow;
+
+use snip_geometry::video::{recording_zone, zone_is_recordable};
+use snip_geometry::{Mode, Rect, Region, WindowInfo};
+use snip_render::{ControlId, ToastKind, capture_bar};
+
+use super::extractor::ToastOn;
+use super::{OverlayResult, State, region_bounds};
+use crate::record_flow::RecordSelection;
+
+/// The selection modes offered for recording, as Snipping Tool's:
+/// Freeform stays in the menu, greyed.
+pub(crate) const RECORD_MODES: [Mode; 3] = [Mode::Rectangle, Mode::Window, Mode::FullScreen];
+/// Whether the Record side is remembered, as in Snipping Tool: no; the
+/// overlay opens on Snip unless a Record entry point opened it.
+pub(crate) const REMEMBER_RECORD_SIDE: bool = false;
+/// The note when the zone is too small to record (16 by 16 pixels once even).
+pub(crate) const SELECT_BIGGER: &str = "Select a bigger area";
+/// For an on-screen A/B of the pop-up fix only: `exclude` brings back Start's old way
+/// (the shown windows left out of captures, then the fade), which is suspected of leaving
+/// other programs' pop-ups unable to open. Unset, nothing changes.
+pub(crate) const POPUP_BISECT_VAR: &str = "SNIP_POPUP_BISECT";
+
+/// Whether [`POPUP_BISECT_VAR`] asks for Start's old way.
+fn old_exclusion_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("exclude"))
+}
+
+/// The mode the overlay opens in on its Record side: Freeform becomes Rectangle.
+pub(crate) fn record_mode(mode: Mode) -> Mode {
+    if RECORD_MODES.contains(&mode) {
+        mode
+    } else {
+        Mode::Rectangle
+    }
+}
+
+/// What a selection records: the window picked in Window mode, otherwise the zone with the
+/// monitors' rectangles (Core clips it to the one holding most of it). `None` when the
+/// part that would be recorded is under 16 by 16 pixels once even.
+pub(crate) fn record_selection(
+    region: &Region,
+    mode: Mode,
+    window: Option<&WindowInfo>,
+    monitors: Vec<Rect>,
+) -> Option<RecordSelection> {
+    let bounds = region_bounds(region);
+    if let (Mode::Window, Some(w)) = (mode, window) {
+        return zone_is_recordable(bounds.size())
+            .then_some(RecordSelection::Window { hwnd: w.id, bounds });
+    }
+    let (_, part) = recording_zone(bounds, &monitors)?;
+    zone_is_recordable(part.size()).then_some(RecordSelection::Zone {
+        zone: bounds,
+        monitors,
+    })
+}
+
+impl State {
+    /// Snip (`video` false) or Record chosen on the capture bar's switch: the bar is made
+    /// again for that side, Freeform becomes Rectangle on the Record side, and the toolbar
+    /// beside a selection becomes the Start bar (or Quick markup's, back on Snip).
+    pub(super) fn switch_video(&mut self, video: bool) {
+        let available = self.video_available;
+        let Some(s) = &mut self.session else { return };
+        if s.video == video || !available {
+            self.redraw();
+            return;
+        }
+        s.video = video;
+        let mode = if video {
+            record_mode(s.selection.mode())
+        } else {
+            s.selection.mode()
+        };
+        let monitor = self
+            .windows
+            .get(s.bar_window)
+            .map(|w| w.monitor.clone())
+            .or_else(|| self.layout.monitors().first().cloned());
+        if let Some(monitor) = monitor {
+            s.bar = capture_bar(&monitor, mode, s.quick_markup, available, video);
+        }
+        s.markup.set_video(video);
+        s.markup.toolbar = None;
+        s.markup.close_flyout();
+        if mode != s.selection.mode() {
+            let outcome = s.selection.set_mode(mode);
+            self.apply(outcome);
+            return;
+        }
+        if let Some(bounds) = s.selection.region().map(region_bounds)
+            && (video || s.quick_markup)
+        {
+            s.markup.place_toolbar(&self.layout, bounds);
+        }
+        self.redraw();
+    }
+
+    /// Start (or Enter) on the Record side: with a zone big enough, it closes with the zone
+    /// for Core, fading out only when the recording counts down ([`super::fade::fades_out`]);
+    /// with one too small, the bar's note says so and the overlay stays.
+    ///
+    /// The windows' capture exclusion is left alone. They used to be set to
+    /// `WDA_EXCLUDEFROMCAPTURE` here while shown, hidden, then set back to
+    /// `WDA_NONE`: after that, other programs' XAML pop-ups (Windows Terminal's new-tab
+    /// menu, File Explorer's address bar list) no longer opened until Facet ended. The
+    /// warm-up did the same toggle around its hidden show, with the
+    /// same symptom; a capture that never toggles it leaves the pop-ups working.
+    pub(super) fn start_recording(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(region) = s.selection.region().cloned() else {
+            return;
+        };
+        let monitors = self.layout.monitors().iter().map(|m| m.bounds).collect();
+        // The window picked, only while the zone is still its rectangle (a handle or a
+        // move since makes it a zone again).
+        let picked = record_selection(
+            &region,
+            s.selection.mode(),
+            s.selection.picked_window(),
+            monitors,
+        );
+        let Some(selection) = picked else {
+            self.show_toast(ToastKind::Note, Cow::Borrowed(SELECT_BIGGER), ToastOn::Bar);
+            return;
+        };
+        if old_exclusion_asked(std::env::var(POPUP_BISECT_VAR).ok().as_deref()) {
+            tracing::info!("record: {POPUP_BISECT_VAR}=exclude: the overlay left out of captures");
+            self.record_fades = true;
+            if !self.exclude_from_capture() {
+                tracing::warn!("record: the overlay cannot be left out of captures");
+            }
+        }
+        self.finish(OverlayResult::Record(selection));
+    }
+
+    /// A sound switch of the Start bar (`id`) was clicked: it turns over, the job made at
+    /// Start records with it, and Core writes it to the settings
+    /// ([`super::Overlay::take_record_sound_change`]).
+    pub(super) fn toggle_record_sound(&mut self, id: ControlId) {
+        let (mut system_sound, mut microphone) = self.record_sound;
+        match id {
+            ControlId::RecSystemSound => system_sound = !system_sound,
+            ControlId::RecMicrophone => microphone = !microphone,
+            _ => return,
+        }
+        self.record_sound = (system_sound, microphone);
+        self.record_sound_changed = Some(self.record_sound);
+        if let Some(s) = &mut self.session {
+            s.markup.set_record_sound(system_sound, microphone);
+        }
+        self.redraw();
+    }
+
+    /// A control of the video side was clicked: true when it was one.
+    pub(super) fn activate_video(&mut self, id: ControlId) -> bool {
+        match id {
+            ControlId::Photo => self.switch_video(false),
+            ControlId::Video => self.switch_video(true),
+            ControlId::RecStart => self.start_recording(),
+            ControlId::RecSystemSound | ControlId::RecMicrophone => self.toggle_record_sound(id),
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn only_exclude_brings_back_the_old_way() {
+        assert!(!old_exclusion_asked(None));
+        assert!(!old_exclusion_asked(Some("off")));
+        assert!(old_exclusion_asked(Some(" Exclude ")));
+    }
+
+    #[test]
+    fn a_zone_whose_recorded_part_is_too_small_is_not_started() {
+        let monitors = vec![r(0, 0, 1920, 1080), r(1920, 0, 3840, 1080)];
+        // 10 pixels on the left monitor, 400 on the right: the right part is recorded.
+        let wide = Region::Rect(r(1910, 0, 2320, 300));
+        assert!(record_selection(&wide, Mode::Rectangle, None, monitors.clone()).is_some());
+        let thin = Region::Rect(r(100, 100, 115, 400));
+        assert_eq!(
+            record_selection(&thin, Mode::Rectangle, None, monitors),
+            None
+        );
+    }
+}

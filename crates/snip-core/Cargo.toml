@@ -1,0 +1,96 @@
+[package]
+name = "snip-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "facet"
+path = "src/main.rs"
+
+[features]
+# `snip --crash-test panic|exception` (or `SNIP_CRASH_TEST`) crashes Core 1 s after it starts,
+# for `tests/crash.rs`. Never in the shipped program.
+crash-test = []
+
+# Starts real facet.exe processes that crash; needs the feature above.
+[[test]]
+name = "crash"
+path = "tests/crash.rs"
+required-features = ["crash-test"]
+
+[dependencies]
+snip-capture = { path = "../snip-capture" }
+snip-draw = { path = "../snip-draw" }
+snip-geometry = { path = "../snip-geometry" }
+snip-ipc = { path = "../snip-ipc" }
+snip-ocr = { path = "../snip-ocr" }
+snip-output = { path = "../snip-output" }
+snip-render = { path = "../snip-render" }
+snip-settings = { path = "../snip-settings" }
+snip-text = { path = "../snip-text" }
+snip-win = { path = "../snip-win" }
+# For the `#[implement]` macro (the overlay's UI Automation provider, `uia.rs`): its
+# expansion refers to `::windows_core`.
+windows-core.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[dev-dependencies]
+snip-capture = { path = "../snip-capture", features = ["test-support"] }
+# `calls`: tests check that no recognition ran.
+snip-ocr = { path = "../snip-ocr", features = ["test-support"] }
+snip-render = { path = "../snip-render", features = ["test-support"] }
+
+[dev-dependencies.windows]
+workspace = true
+# Threading, ToolHelp and Wdk: `tests/crash.rs` finds the facet.exe processes it started and
+# reads their command lines. Shell and FileSystem: `tests/icon.rs` counts the icons in
+# facet.exe and reads its version resource.
+features = [
+    "Wdk_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+]
+
+[lints]
+workspace = true

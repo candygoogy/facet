@@ -1,0 +1,265 @@
+//! Hidden overlays: the warm-up, the show's steps and the desktop's foreground.
+
+use super::*;
+use snip_render::MarksSet;
+
+/// Review A: the warm-up shows each window once, cloaked, a tool window that a click
+/// cannot activate, and shown without activation; then hides it, and everything is as
+/// before: hidden, uncloaked, its style unchanged, the foreground untouched. Its display
+/// affinity is never touched (the toggle broke other programs' pop-ups).
+#[test]
+fn the_warm_up_shows_each_window_unseen_and_leaves_it_as_it_was() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let hwnd = overlay.state.borrow().windows[0].hwnd;
+    // SAFETY: a plain query on our own window.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    PLACED.with(|p| p.borrow_mut().clear());
+    let done = overlay.warm_up(WarmShow::Cloaked);
+    assert_eq!(done.skipped, None);
+    assert_eq!((done.how, done.shown), (WarmShow::Cloaked, 1));
+    assert!(done.foreground_kept);
+    let placed = PLACED.with(|p| p.borrow().clone());
+    assert_eq!(placed.len(), 2, "one show and one hide");
+    let (show, hide) = (placed[0], placed[1]);
+    assert_eq!((show.hwnd, hide.hwnd), (hwnd, hwnd));
+    assert!(has(show.flags, SWP_SHOWWINDOW | SWP_NOACTIVATE));
+    assert!(!has(show.flags, SWP_HIDEWINDOW));
+    assert!(show.cloaked && !show.excluded);
+    let tool = WS_EX_TOOLWINDOW.0 as isize;
+    let no_activate = WS_EX_NOACTIVATE.0 as isize;
+    assert_eq!(show.ex_style & (tool | no_activate), tool | no_activate);
+    assert!(has(hide.flags, SWP_HIDEWINDOW | SWP_NOACTIVATE));
+    assert!(!has(hide.flags, SWP_SHOWWINDOW));
+    // SAFETY: plain queries on our own window.
+    unsafe {
+        assert!(!windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool());
+        assert_eq!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE), style);
+        assert_ne!(GetForegroundWindow(), hwnd);
+    }
+    assert!(!cloaked(hwnd));
+    assert_eq!(affinity(hwnd), WDA_NONE.0);
+    assert!(!overlay.state.borrow().capture_excluded);
+    // A capture shows as usual afterwards.
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    assert!(overlay.is_open());
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// The picture layer is one DirectComposition surface, which a show paints the
+/// frozen picture into, unless the switch brings back its swap chain.
+#[test]
+fn the_picture_layer_is_a_surface_unless_the_switch_asks_for_the_swap_chain() {
+    assert_eq!(picture_layer_from(None), PictureLayer::Surface);
+    assert_eq!(picture_layer_from(Some("0")), PictureLayer::Surface);
+    assert_eq!(picture_layer_from(Some(" 1 ")), PictureLayer::SwapChain);
+    assert_eq!(picture_layer_from(Some("On")), PictureLayer::SwapChain);
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        // As the environment of this run says (a surface when it says nothing).
+        let surface = picture_layer() == PictureLayer::Surface;
+        assert_eq!(w.picture.is_surface(), surface);
+        assert!(w.picture_shown && w.marks.presented.is_some());
+        // Painted while hidden; a surface keeps it once the window shows, so no second 4K
+        // painting goes to the graphics card before the marks' first visible frame. A
+        // swap chain shows nothing presented while hidden: painted again.
+        assert_eq!(w.picture_paints, if surface { 1 } else { 2 });
+    }
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// Review A: off shows nothing; "clear" (nothing to draw) once a capture has shown,
+/// whose frames may still be in the swap chains, shows cloaked instead; nothing shows
+/// while the overlay is open.
+#[test]
+fn the_warm_up_is_cloaked_once_a_capture_has_shown_and_never_over_an_open_one() {
+    // Off unless asked for: a warm show broke other programs' pop-ups.
+    assert_eq!(WarmShow::parse(None), WarmShow::Off);
+    assert_eq!(WarmShow::parse(Some(" off ")), WarmShow::Off);
+    assert_eq!(WarmShow::parse(Some("Cloaked")), WarmShow::Cloaked);
+    assert_eq!(WarmShow::parse(Some("Clear")), WarmShow::Clear);
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    PLACED.with(|p| p.borrow_mut().clear());
+    assert_eq!(overlay.warm_up(WarmShow::Off).shown, 0);
+    assert!(PLACED.with(|p| p.borrow().is_empty()));
+    // Fresh windows: nothing presented yet, shown uncloaked.
+    let fresh = overlay.warm_up(WarmShow::Clear);
+    assert_eq!((fresh.how, fresh.shown), (WarmShow::Clear, 1));
+    assert!(PLACED.with(|p| p.borrow().iter().all(|p| !p.cloaked && !p.excluded)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    PLACED.with(|p| p.borrow_mut().clear());
+    let open = overlay.warm_up(WarmShow::Cloaked);
+    assert_eq!(open.skipped, Some("the overlay is in use"));
+    assert!(PLACED.with(|p| p.borrow().is_empty()));
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+    let after = overlay.warm_up(WarmShow::Clear);
+    assert_eq!((after.how, after.shown), (WarmShow::Cloaked, 1));
+    assert!(PLACED.with(|p| p.borrow()[0].cloaked));
+}
+
+/// Review C: a show records where its time went, the parts within the whole.
+#[test]
+fn a_show_records_its_steps() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    assert!(overlay.show_steps().is_none());
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let s = overlay.show_steps().unwrap();
+    let parts = s.setup_ms
+        + s.show_windows_ms
+        + s.take_foreground_ms
+        + s.paint_ms
+        + s.present_ms
+        + s.bars_ms;
+    assert!(
+        s.present_ms > 0.0,
+        "the first visible frame presented: {s:?}"
+    );
+    assert!(parts <= s.total_ms + 1e-6, "{s:?}");
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// The real foreground window as it may be under load: another one at every look.
+fn foreground_switching() -> isize {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    static NEXT: AtomicIsize = AtomicIsize::new(0x7000_0000);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A test overlay's watch timer runs, but sees nothing of the desktop: whatever the user
+/// or another program brings in front, it stays open.
+#[test]
+fn a_hidden_overlay_stays_open_whatever_comes_in_front_on_the_desktop() {
+    let layout = Layout::new(vec![Monitor {
+        id: MonitorId(1),
+        bounds: rect(0, 0, 640, 360),
+        scale_percent: 100,
+        hdr: false,
+    }])
+    .unwrap();
+    let mut overlay = Overlay::prepare(&layout).unwrap();
+    {
+        let mut state = overlay.state.borrow_mut();
+        // What `prepare` reads, made to change on every look.
+        state.foreground = foreground_switching;
+        hide_from_the_desktop(&mut state, false);
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    overlay.state.borrow_mut().watch();
+    overlay.state.borrow_mut().watch();
+    assert!(overlay.is_open());
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// A borderless window that covers a monitor and has the focus is taken for a
+/// full-screen game, and on a display with a variable refresh rate the refresh then
+/// follows the overlay's frames (240 Hz fell to 72 during drags with a 125 Hz mouse). A
+/// caption style, which Snipping Tool's own overlay window has too, keeps the display at
+/// its rate; the client area is still the whole window, so no frame or caption shows.
+#[test]
+fn an_overlay_window_has_a_caption_style_and_its_client_area_is_the_whole_window() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClientRect, GetWindowRect, WS_CAPTION,
+    };
+    let (overlay, _layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let hwnd = overlay.state.borrow().windows[0].hwnd;
+    let (mut window, mut client) = (RECT::default(), RECT::default());
+    // SAFETY: plain queries on our own window; the rectangles are live locals.
+    let style = unsafe {
+        GetWindowRect(hwnd, &mut window).unwrap();
+        GetClientRect(hwnd, &mut client).unwrap();
+        GetWindowLongPtrW(hwnd, GWL_STYLE) as u32
+    };
+    assert_eq!(
+        style & WS_CAPTION.0,
+        WS_CAPTION.0,
+        "borderless: {style:#010x}"
+    );
+    assert_eq!(
+        (window.right - window.left, window.bottom - window.top),
+        (640, 360)
+    );
+    assert_eq!((client.left, client.top), (0, 0));
+    assert_eq!((client.right, client.bottom), (640, 360));
+}
+
+/// After a capture, the next Win+Shift+S showed its selection box for
+/// a moment before the overlay. A window's marks layer keeps the last frame it showed, the
+/// last capture's, and a frame presented while the window is hidden is never shown (flip
+/// model): so the marks are held at 0 until a frame of this capture's is presented on the
+/// shown window, and are there with that frame, at once.
+#[test]
+fn the_marks_wait_for_a_frame_presented_on_the_shown_window() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
+    overlay.state.borrow_mut().shown_check = |_| false;
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    {
+        let state = overlay.state.borrow();
+        assert!(state.windows[0].marks.presented.is_some());
+        assert_eq!(state.windows[0].stack.marks_set(), MarksSet::Held(0.0));
+    }
+    // Shown: its next frame brings the marks.
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.shown_check = |_| true;
+        state.windows[0].forget_frames();
+        state.redraw();
+        assert_eq!(state.windows[0].stack.marks_set(), MarksSet::Held(1.0));
+    }
+    overlay.state.borrow_mut().close();
+}
+
+/// The marks never come before the graphics card has drawn their frame: when the wait for it
+/// runs out they stay at 0 and the window waits again on its next turns, up to
+/// `UNVEIL_TRIES`; then they come anyway, so the bar never stays hidden.
+#[test]
+fn marks_whose_frame_is_late_wait_on_the_next_turns_then_come_anyway() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
+    overlay.state.borrow_mut().shown_check = |_| false;
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let mut state = overlay.state.borrow_mut();
+    state.shown_check = |_| true;
+    state.frame_drawn = |_| false;
+    state.windows[0].forget_frames();
+    for turn in 1..=paint::UNVEIL_TRIES {
+        state.redraw();
+        let w = &state.windows[0];
+        if turn < paint::UNVEIL_TRIES {
+            assert_eq!(w.stack.marks_set(), MarksSet::Held(0.0), "turn {turn}");
+            assert!(w.veiled && w.stale, "turn {turn}: waits for its next turn");
+        } else {
+            assert_eq!(w.stack.marks_set(), MarksSet::Held(1.0), "gave up");
+            assert!(!w.veiled);
+        }
+    }
+    drop(state);
+    overlay.state.borrow_mut().close();
+}

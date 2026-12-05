@@ -1,0 +1,267 @@
+//! The name of an icon-only button, shown after the pointer rests on it for Windows' hover
+//! time, in the renderer's tooltip look: WinUI's `DefaultToolTipStyle`, one line of 12/16
+//! Caption text (Segoe UI Variable at its Small optical size) in 9 / 6 / 9 / 8 of padding
+//! inside a 1-DIP edge, corners of 4, on the menus' surface. It fades in and out as
+//! the renderer's tooltips do (167 ms, linear).
+//!
+//! GPUI shows the tooltip (its delay, its place by the pointer, when it goes) and removes it
+//! at once. So each tooltip notes where it was drawn and how strongly, every frame it is
+//! drawn, and the window's [`TipTrail`] (a child of each window that shows tooltips) draws a
+//! copy there on the frames after GPUI drops it, fading out over the same 167 ms. With
+//! Windows' "Animation effects" off it goes at once.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, AnyView, App, AppContext as _, AvailableSpace,
+    Bounds, Context, Div, Element, ElementId, Global, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement, LayoutId, ParentElement as _, Pixels, Point, Position, Render, SharedString,
+    Style, Styled as _, Window, WindowId, deferred, div, px,
+};
+
+use crate::theme::{FONT_SMALL, RADIUS_INNER, TypeRamp as _, palette};
+use crate::widgets::motion::FAST;
+
+/// How long the pointer rests before the name shows: Windows' mouse hover time, as the
+/// renderer's windows wait.
+pub fn tip_delay() -> Duration {
+    snip_win::mouse_hover_time()
+}
+
+/// How long a tooltip takes to come and to go: the renderer's 167 ms (`TIP`), linear.
+pub const TIP_FADE: Duration = FAST;
+
+/// Above every other deferred layer of a window (menus, pop-ups), as GPUI's own tooltip.
+const TRAIL_PRIORITY: usize = 1 << 16;
+
+/// The tooltip's look, saying `text`.
+fn body(text: SharedString, cx: &App) -> Div {
+    let p = palette(cx);
+    // `ToolTipBorderBrush`: #33000000 dark, #0F000000 light.
+    let stroke = Hsla::black().opacity(if p.dark { 0.2 } else { 0.06 });
+    div()
+        .pl(px(9.0))
+        .pr(px(9.0))
+        .pt(px(6.0))
+        .pb(px(8.0))
+        .rounded(px(RADIUS_INNER))
+        .bg(p.fly)
+        .border_1()
+        .border_color(stroke)
+        .type_caption()
+        .font_family(FONT_SMALL)
+        .text_color(p.text)
+        .whitespace_nowrap()
+        .child(text)
+}
+
+/// A tooltip saying one line.
+pub struct Tip {
+    text: SharedString,
+    /// How far its fade-in has got, from 0 to 1.
+    shown: Rc<Cell<f32>>,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = Rc::clone(&self.shown);
+        let noted = Rc::clone(&self.shown);
+        let text = self.text.clone();
+        // GPUI prepaints a tooltip only on the frames it draws it: that is when it is noted.
+        div()
+            .child(body(self.text.clone(), cx).with_animation(
+                "tip-in",
+                Animation::new(TIP_FADE),
+                move |this, t| {
+                    shown.set(t);
+                    this.opacity(t)
+                },
+            ))
+            .on_children_prepainted(move |bounds, window, cx| {
+                if let Some(b) = bounds.first() {
+                    note_drawn(text.clone(), b.origin, noted.get(), window, cx);
+                }
+            })
+    }
+}
+
+/// What builds the tooltip saying `text`, for an element's `tooltip`.
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| {
+        cx.new(|_| Tip {
+            text: text.clone(),
+            shown: Rc::new(Cell::new(0.0)),
+        })
+        .into()
+    }
+}
+
+/// The last tooltip drawn, in one window (only one shows at a time, under the pointer).
+struct Last {
+    window: WindowId,
+    text: SharedString,
+    origin: Point<Pixels>,
+    /// How strongly it was drawn (its fade-in may not have ended).
+    opacity: f32,
+    /// GPUI drew it in the frame being drawn.
+    drawn: bool,
+    /// When GPUI stopped drawing it.
+    gone_at: Option<Instant>,
+}
+
+impl Last {
+    /// How strongly its copy shows at `now`, `None` once it has faded away.
+    fn fading(&self, now: Instant) -> Option<f32> {
+        let Some(gone_at) = self.gone_at else {
+            return Some(self.opacity);
+        };
+        let left =
+            1.0 - now.saturating_duration_since(gone_at).as_secs_f32() / TIP_FADE.as_secs_f32();
+        (left > 0.0).then_some(self.opacity * left)
+    }
+}
+
+/// The app's last tooltip, and how strongly a tooltip was last drawn in which window.
+#[derive(Default)]
+struct Trail {
+    last: Option<Last>,
+    painted: Option<(WindowId, f32)>,
+}
+
+impl Global for Trail {}
+
+fn note_drawn(
+    text: SharedString,
+    origin: Point<Pixels>,
+    opacity: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let trail = cx.default_global::<Trail>();
+    trail.last = Some(Last {
+        window: window.window_handle().window_id(),
+        text,
+        origin,
+        opacity,
+        drawn: true,
+        gone_at: None,
+    });
+}
+
+/// How strongly a tooltip shows in `window`, as last drawn (GPUI's own, or its copy fading
+/// out): `None` when none shows.
+pub fn tip_opacity(window: &Window, cx: &App) -> Option<f32> {
+    let id = window.window_handle().window_id();
+    cx.try_global::<Trail>()
+        .and_then(|t| t.painted)
+        .filter(|(w, _)| *w == id)
+        .map(|(_, o)| o)
+}
+
+/// Where a window's tooltips fade out: a child of the window's outer element, drawn above
+/// everything else in the window, taking no room.
+pub fn tip_trail() -> impl IntoElement {
+    deferred(TipTrail).with_priority(TRAIL_PRIORITY)
+}
+
+/// Draws the copy of a tooltip GPUI has just dropped, fading out (see the module's note).
+struct TipTrail;
+
+impl Element for TipTrail {
+    type RequestLayoutState = ();
+    /// The copy, laid out and placed, with how strongly it shows; and the window.
+    type PrepaintState = (Option<(AnyElement, f32)>, WindowId);
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style {
+            position: Position::Absolute,
+            ..Style::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    /// Runs before GPUI's own tooltip is placed: the copy is made ready in case the tooltip
+    /// is not drawn this frame, which only painting knows.
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let id = window.window_handle().window_id();
+        let now = cx.background_executor().now();
+        let reduced = cx.reduce_motion();
+        let trail = cx.default_global::<Trail>();
+        let Some(last) = trail.last.as_mut().filter(|l| l.window == id) else {
+            return (None, id);
+        };
+        last.drawn = false;
+        let shown = last.fading(now).filter(|_| !reduced);
+        let Some(opacity) = shown else {
+            trail.last = None;
+            return (None, id);
+        };
+        let (text, origin) = (last.text.clone(), last.origin);
+        let mut copy = body(text, cx).opacity(opacity).into_any_element();
+        copy.layout_as_root(AvailableSpace::min_size(), window, cx);
+        copy.prepaint_at(origin, window, cx);
+        (Some((copy, opacity)), id)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        (copy, id): &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let now = cx.background_executor().now();
+        let reduced = cx.reduce_motion();
+        let trail = cx.default_global::<Trail>();
+        let last = trail.last.as_ref().filter(|l| l.window == *id);
+        let (drawn, opacity) = (last.map(|l| l.drawn), last.map_or(0.0, |l| l.opacity));
+        let painted = match (drawn, copy.take()) {
+            (Some(true), _) => Some(opacity),
+            (Some(false), Some((mut copy, opacity))) if !reduced => {
+                if let Some(last) = trail.last.as_mut() {
+                    last.gone_at.get_or_insert(now);
+                }
+                copy.paint(window, cx);
+                window.request_animation_frame();
+                Some(opacity)
+            }
+            (Some(false), _) => {
+                trail.last = None;
+                None
+            }
+            (None, _) => None,
+        };
+        let trail = cx.default_global::<Trail>();
+        if painted.is_some() || trail.painted.is_some_and(|(w, _)| w == *id) {
+            trail.painted = painted.map(|o| (*id, o));
+        }
+    }
+}

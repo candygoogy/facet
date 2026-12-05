@@ -1,0 +1,2000 @@
+//! `facet-video.exe`'s life: its pipe, the recording session, and the loop of its UI thread,
+//! which owns the windows (countdown, border, record bar) and the recorder.
+//!
+//! Nothing slow runs on the UI thread: the recorder is prepared, stopped, discarded and
+//! dropped on worker threads, which post their results back ([`Event`]). The pipe's
+//! connection threads hand each request to the UI thread and wait for its answer; a
+//! `Finish` is answered once the file is closed. State reports to Core go out on their own
+//! thread ([`link::report`]), never waited for.
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use snip_geometry::Rect;
+use snip_geometry::video::even_size;
+use snip_ipc::{
+    JobError, RecState, RecordJob, Server, StopReason, Target, VideoProtocol, VideoReply,
+    VideoRequest, clip_path_allowed, validate, video_pipe_name,
+};
+use snip_media::{
+    Armed, GraphicsDevice, MediaError, Recorder, RecorderHooks, Summary, TICKS_PER_SECOND,
+    TOO_SHORT, Ticks,
+};
+use snip_render::window::transient;
+use snip_render::{Backend, RecMic, RecordBarState, Renderer, StartBarState};
+use snip_win::{Launch as InstanceLaunch, single_instance};
+use tracing::{error, info, warn};
+use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WPARAM};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, INFINITE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP, WM_QUIT,
+};
+use windows::core::Interface;
+
+use crate::clip_window::ClipWindow;
+
+use crate::border::Border;
+use crate::control_bar::{BarAction, ControlBar, Look, MicSwitch, mic_state, rec_mic};
+use crate::countdown::Countdown;
+use crate::follow::{self, Follow, Screen, Spot};
+use crate::link;
+use crate::session::{ALREADY_RUNNING, Cmd, Session};
+
+/// The command line.
+pub const USAGE: &str =
+    "usage: facet-video [--data <folder>] [--settings <file>] record | clip <path>";
+/// The exit code after handing the arguments to the helper already running
+/// ([`snip_ipc::HELPER_FORWARDED_EXIT`]).
+const FORWARDED_EXIT: u8 = snip_ipc::HELPER_FORWARDED_EXIT;
+/// How long a request waits for the UI thread's answer.
+const REPLY_WAIT: Duration = Duration::from_millis(1500);
+/// How long a `Finish` waits for the file to be closed.
+const FINISH_WAIT: Duration = Duration::from_secs(10);
+/// A helper started for a recording that gets no `Start` exits after this. Core starts it
+/// ahead of the job, as the overlay shows its Record side, and tells it to end when the
+/// overlay closes without a recording; this covers a user who stays long on the Record side
+/// (the Start then starts a new helper) and a Core that ended without saying so. While it
+/// waits it holds its graphics device and pipe only: no window, no capture, no audio device.
+const IDLE_EXIT: Duration = Duration::from_secs(60);
+/// The longest the helper waits, ready to end, for the clip windows' work that owns a
+/// temporary file (a trim or GIF export, cancelled by its window's close, stops within a
+/// frame; an opening clip's remux may still be running). Save as copies are not bounded by
+/// it ([`crate::clip_window::saves_holding`]).
+const TRIM_WAIT: Duration = Duration::from_secs(5);
+/// After [`TRIM_WAIT`], what still runs is cut ([`crate::clip_window::cut_temp_work`]) and
+/// given this long to remove its temporary.
+const CUT_WAIT: Duration = Duration::from_secs(1);
+
+/// What the helper does about ending, at a turn of its loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndStep {
+    /// Not now.
+    Stay,
+    /// Waited long enough: cut the work still running, then wait a little for it.
+    Cut,
+    /// End now.
+    Exit,
+}
+
+/// Whether the helper ends now: `ready` (its own reasons met) and no worker owning a
+/// temporary file running (`work`). With one running it waits [`TRIM_WAIT`] from when it
+/// was first ready (`since`, kept between calls; cleared while not ready), then cuts it and
+/// waits [`CUT_WAIT`] more, then ends anyway.
+fn end_step(ready: bool, work: usize, since: &mut Option<Instant>, now: Instant) -> EndStep {
+    if !ready {
+        *since = None;
+        return EndStep::Stay;
+    }
+    if work == 0 {
+        return EndStep::Exit;
+    }
+    let waited = now.saturating_duration_since(*since.get_or_insert(now));
+    if waited >= TRIM_WAIT + CUT_WAIT {
+        warn!(
+            work,
+            "a clip window's work did not end in time; the helper ends anyway"
+        );
+        EndStep::Exit
+    } else if waited >= TRIM_WAIT {
+        EndStep::Cut
+    } else {
+        EndStep::Stay
+    }
+}
+
+/// What becomes of a prepare's result.
+#[derive(Debug, PartialEq, Eq)]
+enum Fate<T, E> {
+    /// The recorder of the job counting down now.
+    Arm(T),
+    /// That job's prepare failed: the job ends with this error.
+    Fail(E),
+    /// Another job's, or no longer wanted: an armed recorder is thrown away off the UI
+    /// thread, an error only logged.
+    Dispose(Option<T>),
+}
+
+/// The fate of a prepare made for job `of` while job `current` is the session's: armed
+/// only for that job, while it counts down and holds no recorder yet (`armed`).
+fn fate<T, E>(r: Result<T, E>, of: u64, current: u64, counting: bool, armed: bool) -> Fate<T, E> {
+    let wanted = of == current && counting;
+    match r {
+        Ok(t) if wanted && !armed => Fate::Arm(t),
+        Err(e) if wanted => Fate::Fail(e),
+        Ok(t) => Fate::Dispose(Some(t)),
+        Err(_) => Fate::Dispose(None),
+    }
+}
+
+/// A request is acted on only this long before its connection gives up waiting for the
+/// answer, so the helper never does what Core was told it refused.
+const REPLY_MARGIN: Duration = Duration::from_millis(100);
+/// How long the last report may take to reach Core before the helper exits.
+const LAST_REPORT_WAIT: Duration = Duration::from_secs(2);
+/// The longest wait of the loop while something animates (the frame clock's fallback).
+const FRAME_LIMIT_MS: u32 = 50;
+/// One second of the countdown.
+const SECOND: Duration = Duration::from_secs(1);
+/// The longest wait of the loop, in milliseconds, while something may change without waking
+/// it (a worker's count, a stalled Save as copy, the end's waits): it looks once a second.
+const LOOK_MS: u32 = 1000;
+/// A recording stopped within this much of [`TOO_SHORT`] may still be too short to keep: its
+/// clip window shows only once the clip is there, so that it never shows only to go.
+const STAND_IN_MARGIN: Ticks = TICKS_PER_SECOND / 10;
+
+/// The loop's wait while nothing moves, in milliseconds: until `due` (from now), at least
+/// 1 ms. While `quiet` (nothing can change without waking the loop) it waits for exactly
+/// that, or for ever with nothing due; otherwise at most [`LOOK_MS`].
+fn idle_wait_ms(due: Option<Duration>, quiet: bool) -> u32 {
+    let longest = if quiet { INFINITE - 1 } else { LOOK_MS };
+    match due {
+        None if quiet => INFINITE,
+        None => LOOK_MS,
+        Some(d) => u32::try_from(d.as_millis())
+            .unwrap_or(u32::MAX)
+            .clamp(1, longest),
+    }
+}
+
+/// How long the loop waits for its next turn, in milliseconds, its windows `animating` or
+/// not: for the frame clock at most [`FRAME_LIMIT_MS`] while they do; otherwise
+/// [`idle_wait_ms`] with `idle` (when the next thing is due, from now, and whether the
+/// loop is quiet), asked only then.
+pub(crate) fn loop_wait_ms(
+    animating: bool,
+    idle: impl FnOnce() -> (Option<Duration>, bool),
+) -> u32 {
+    if animating {
+        return FRAME_LIMIT_MS;
+    }
+    let (due, quiet) = idle();
+    idle_wait_ms(due, quiet)
+}
+
+/// What the program was started for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    /// `record`: wait for one `Start` on the pipe.
+    Record,
+    /// `clip <path>`: open a clip in the player. Takes a `Start` too.
+    Clip(PathBuf),
+}
+
+/// Reads the command line (without the program's name): the folders Core named
+/// (`--data <folder>`, `--settings <file>`, each at most once, before the command), then the
+/// command.
+pub fn parse_command(args: &[String]) -> Result<(link::Folders, Launch), String> {
+    let mut folders = link::Folders::default();
+    let mut rest = args;
+    loop {
+        match rest {
+            [flag, value, tail @ ..]
+                if flag == snip_ipc::HELPER_DATA_ARG && folders.data.is_none() =>
+            {
+                folders.data = Some(PathBuf::from(value));
+                rest = tail;
+            }
+            [flag, value, tail @ ..]
+                if flag == snip_ipc::HELPER_SETTINGS_ARG && folders.settings.is_none() =>
+            {
+                folders.settings = Some(PathBuf::from(value));
+                rest = tail;
+            }
+            _ => break,
+        }
+    }
+    Ok((folders, parse_args(rest)?))
+}
+
+/// Reads the command itself (`record`, `clip <path>`).
+pub fn parse_args(args: &[String]) -> Result<Launch, String> {
+    match args {
+        [cmd] if cmd == "record" => Ok(Launch::Record),
+        [cmd, path] if cmd == "clip" => Ok(Launch::Clip(PathBuf::from(path))),
+        _ => Err(format!("unknown arguments: {}", args.join(" "))),
+    }
+}
+
+/// Wakes the UI thread's loop from another thread.
+#[derive(Debug, Clone, Copy)]
+struct Waker(u32);
+
+impl Waker {
+    fn wake(self) {
+        // SAFETY: a thread message to our UI thread; plain values. Lost only if the thread
+        // has ended, when nobody waits any more.
+        let _ = unsafe { PostThreadMessageW(self.0, WM_APP, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// What other threads tell the UI thread.
+enum Event {
+    /// A request from Core.
+    Request(Asked),
+    /// The recorder of job `.0` is prepared (or could not be).
+    Prepared(u64, Result<Armed, MediaError>),
+    /// The recording of job `.0` stopped by itself.
+    StoppedByItself(u64, StopReason),
+    /// `Recorder::stop` of job `.0` is done.
+    Stopped(u64, Result<Summary, MediaError>),
+    /// The recorder of job `.0` was dropped for a `Finish`: the file is closed, not
+    /// remuxed.
+    Kept(u64, Summary),
+    /// A worker that gives nothing back ended (a discard).
+    WorkerDone,
+    /// A second launch's arguments.
+    Args(Vec<String>),
+}
+
+/// A request from Core, where its answer goes, and until when the asker waits for it.
+pub struct Asked {
+    /// The request.
+    pub request: VideoRequest,
+    /// Where the answer goes.
+    pub reply: Sender<VideoReply>,
+    /// After this the connection has answered "did not answer" already.
+    pub deadline: Instant,
+}
+
+impl Asked {
+    /// A request sent at `sent` whose connection waits `wait` for the answer: it is acted
+    /// on until [`REPLY_MARGIN`] before that.
+    pub fn new(
+        request: VideoRequest,
+        reply: Sender<VideoReply>,
+        sent: Instant,
+        wait: Duration,
+    ) -> Asked {
+        Asked {
+            request,
+            reply,
+            deadline: sent + wait.saturating_sub(REPLY_MARGIN),
+        }
+    }
+
+    /// The request and its answer's way while it may still be acted on at `now`; `None`
+    /// (logged, and the answer's way closed) once its asker has given up: a `Start` Core
+    /// was told was refused must not start a recording later.
+    pub fn live(self, now: Instant) -> Option<(VideoRequest, Sender<VideoReply>)> {
+        if now > self.deadline {
+            warn!(request = ?self.request, "a request came too late to act on; dropped");
+            return None;
+        }
+        Some((self.request, self.reply))
+    }
+}
+
+/// The recorder's stage.
+enum Rec {
+    None,
+    Armed(Armed),
+    Running(Recorder),
+}
+
+/// The zone and the screen it is on.
+#[derive(Debug, Clone, Copy)]
+struct Geo {
+    zone: Rect,
+    screen: Screen,
+}
+
+/// The process's age in milliseconds (from its creation, so the loader counts too).
+fn process_age_ms() -> Option<u64> {
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: this process's pseudo-handle; four live out pointers.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    // SAFETY: plain call.
+    let now = unsafe { GetSystemTimePreciseAsFileTime() };
+    let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    Some(t(now).saturating_sub(t(created)) / 10_000)
+}
+
+/// Which stop reason a recorder error stands for.
+pub fn reason_of(e: &MediaError) -> StopReason {
+    match e {
+        MediaError::TargetGone => StopReason::TargetClosed,
+        MediaError::DisplayLost => StopReason::DisplayLost,
+        MediaError::Disk(_) => StopReason::WriteFailed,
+        MediaError::NoMediaFeatures => StopReason::NoMediaFeatures,
+        _ => StopReason::EncoderFailed,
+    }
+}
+
+/// The words for Core when a job is refused.
+fn job_refusal(e: JobError) -> &'static str {
+    match e {
+        JobError::ZoneTooSmall => "Select a bigger area",
+        JobError::BadFps => "The frame rate must be 30 or 60",
+        JobError::BadPath => "The recording's file is not in the recordings folder",
+    }
+}
+
+/// True when `path` is a clip the helper may open: one of the recordings folder, or of the
+/// temporary recordings folder that holds the clips made while auto-save is off.
+fn clip_allowed(path: &std::path::Path) -> bool {
+    link::data_dir().is_some_and(|data| snip_ipc::is_temporary_clip(path, &data))
+        || snip_win::recordings_folder(&link::settings().recording.folder)
+            .is_ok_and(|folder| clip_path_allowed(path, &folder))
+}
+
+/// Removes, on a thread of its own, the temporaries a helper (or Core) that was killed or
+/// crashed left in the recordings folder: those of processes no longer running.
+fn sweep_leftovers() {
+    let spawned = std::thread::Builder::new()
+        .name("facet-video-sweep".into())
+        .spawn(|| {
+            let setting = link::settings().recording.folder;
+            let Ok(folder) = snip_win::recordings_path(&setting) else {
+                return;
+            };
+            // Only a process known to have ended: one that cannot be opened may still
+            // run (or be ending) and hold its temporary.
+            let ended = |pid: u32| {
+                pid != std::process::id() && snip_win::liveness(pid) == snip_win::Liveness::Ended
+            };
+            let removed = crate::clip_window::sweep_leftovers(&folder, &ended);
+            if removed > 0 {
+                info!(removed, "temporaries left by an ended process removed");
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("no thread to sweep leftovers: {e}");
+    }
+}
+
+/// Runs the helper until it is done; the process's exit code.
+pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
+    let _ = snip_win::set_dpi_awareness();
+    let guard = match single_instance(&link::instance_name(), args) {
+        // Not 0: Core tells this apart from a crash and watches the running helper instead.
+        Ok(InstanceLaunch::Forwarded) => return FORWARDED_EXIT,
+        Ok(InstanceLaunch::First(g)) => g,
+        Err(e) => {
+            error!("cannot start: {e}");
+            return 1;
+        }
+    };
+    let Some(core_pipe) = link::core_pipe() else {
+        return 1;
+    };
+    // SAFETY: plain call.
+    let waker = Waker(unsafe { GetCurrentThreadId() });
+    let (tx, rx) = mpsc::channel::<Event>();
+    {
+        let tx = tx.clone();
+        guard.on_args(move |a| {
+            let _ = tx.send(Event::Args(a));
+            waker.wake();
+        });
+    }
+    let server = {
+        let tx = tx.clone();
+        Server::listen_as::<VideoProtocol>(&video_pipe_name(&core_pipe), move |req| {
+            let wait = if matches!(req, VideoRequest::Finish) {
+                FINISH_WAIT
+            } else {
+                REPLY_WAIT
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let asked = Asked::new(req, reply_tx, Instant::now(), wait);
+            if tx.send(Event::Request(asked)).is_err() {
+                return VideoReply::Refused {
+                    reason: "The video helper is closing".into(),
+                };
+            }
+            waker.wake();
+            reply_rx.recv_timeout(wait).unwrap_or(VideoReply::Refused {
+                reason: "The video helper did not answer".into(),
+            })
+        })
+    };
+    let server = match server {
+        Ok(s) => s,
+        Err(e) => {
+            error!("cannot listen on the helper's pipe: {e:?}");
+            return 1;
+        }
+    };
+    link::init(core_pipe);
+    let renderer = match GraphicsDevice::new()
+        .map_err(|e| e.to_string())
+        .and_then(|g| Renderer::with_device(g.device()).map_err(|e| e.to_string()))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("no video device ({e}); painting on a plain one");
+            match Renderer::new(Backend::Hardware) {
+                Ok(r) => r,
+                Err(e) => {
+                    error!("no renderer: {e}");
+                    return 1;
+                }
+            }
+        }
+    };
+    info!(
+        ready_ms = main_started.elapsed().as_millis() as u64,
+        process_ms = process_age_ms(),
+        ?launch,
+        "facet-video ready"
+    );
+    sweep_leftovers();
+    let clip = match &launch {
+        Launch::Clip(path) => Some(path.clone()),
+        Launch::Record => None,
+    };
+    let mut app = App::new(Rc::new(renderer), tx, rx, waker, main_started);
+    if let Some(path) = clip {
+        let answer = app.open_clip(path);
+        info!(?answer, "clip launch");
+    }
+    app.run();
+    server.stop();
+    link::flush(LAST_REPORT_WAIT);
+    drop(guard);
+    0
+}
+
+struct App {
+    renderer: Rc<Renderer>,
+    /// The clip windows open; the helper stays while one is.
+    clips: Vec<ClipWindow>,
+    /// The clip window of a recording the user stopped, made hidden at the Stop to take the
+    /// foreground while it may ([`ClipWindow::open_ahead`]); it joins `clips` once the file
+    /// is closed, and goes if the clip does not open for review after all.
+    ahead: Option<ClipWindow>,
+    session: Session,
+    job: Option<RecordJob>,
+    geo: Option<Geo>,
+    rec: Rec,
+    /// The number of the last job begun: a worker's result for another is not applied.
+    job_id: u64,
+    countdown: Option<Countdown>,
+    border: Option<Border>,
+    bar: Option<ControlBar>,
+    follow: Option<Follow>,
+    /// When the recording stopped, until the record bar and the border are gone (the log).
+    stopped_at: Option<Instant>,
+    /// When the recording stopped, until its file is closed (the log).
+    finishing_since: Option<Instant>,
+    /// The recorded window is minimised: the border and the Recording toolbar are out, and
+    /// one made meanwhile (the bar once the recorder is ready; either after a graphics
+    /// reset) is made out too.
+    away: bool,
+    count_start: Option<Instant>,
+    ticks: u8,
+    workers: usize,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    waker: Waker,
+    look: Look,
+    system_sound: bool,
+    /// The microphone switch, as shown.
+    mic: MicSwitch,
+    /// A `Finish` came: the answer goes once the file is closed, then the helper exits
+    /// (or stays for its clip windows).
+    quitting: Quitting,
+    /// Exit at this time while idle.
+    idle_exit: Option<Instant>,
+    /// Ready to end since then, waiting for a trim to wind down.
+    trims_wait: Option<Instant>,
+    /// The Save as copies that held the helper at the last look ([`App::should_exit`]).
+    saves: usize,
+    main_started: Instant,
+    /// When the helper was ready to take a job.
+    ready_at: Instant,
+    /// When the last job came, until its record bar's first frame shows.
+    job_at: Option<Instant>,
+    cold_start_logged: bool,
+    quit: bool,
+}
+
+impl App {
+    fn new(
+        renderer: Rc<Renderer>,
+        tx: Sender<Event>,
+        rx: Receiver<Event>,
+        waker: Waker,
+        main_started: Instant,
+    ) -> App {
+        let dark = snip_win::is_dark_mode();
+        App {
+            renderer,
+            clips: Vec::new(),
+            ahead: None,
+            session: Session::new(),
+            job: None,
+            geo: None,
+            rec: Rec::None,
+            job_id: 0,
+            countdown: None,
+            border: None,
+            bar: None,
+            follow: None,
+            stopped_at: None,
+            finishing_since: None,
+            away: false,
+            count_start: None,
+            ticks: 0,
+            workers: 0,
+            tx,
+            rx,
+            waker,
+            look: Look {
+                dark,
+                accent: snip_win::accent_color_for_theme(dark),
+                animate: snip_win::animations_enabled(),
+            },
+            system_sound: false,
+            mic: MicSwitch::new(false),
+            quitting: Quitting::default(),
+            idle_exit: Some(Instant::now() + IDLE_EXIT),
+            trims_wait: None,
+            saves: 0,
+            main_started,
+            ready_at: Instant::now(),
+            job_at: None,
+            cold_start_logged: false,
+            quit: false,
+        }
+    }
+
+    fn run(&mut self) {
+        loop {
+            let now = Instant::now();
+            let animating = self.needs_frame(now);
+            let handles: Vec<HANDLE> = if animating {
+                transient::request_frame()
+            } else {
+                Vec::new()
+            };
+            let timeout = loop_wait_ms(animating, || {
+                (
+                    self.next_due().map(|t| t.saturating_duration_since(now)),
+                    self.quiet(now),
+                )
+            });
+            // SAFETY: the handles live through the call (the frame clock's, never closed).
+            let woke: WAIT_EVENT = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    (!handles.is_empty()).then_some(handles.as_slice()),
+                    timeout,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            let signalled = usize::try_from(woke.0)
+                .ok()
+                .and_then(|i| handles.get(i).copied());
+            if !self.pump() {
+                break;
+            }
+            self.drain();
+            self.turn();
+            if animating && transient::is_frame(signalled) || !animating {
+                self.frame();
+            }
+            if self.should_exit() {
+                break;
+            }
+        }
+        self.leave_now();
+    }
+
+    /// Windows' theme or accent changed (heard by the bar's or a layer's window): the
+    /// countdown, the border and the record bar take it on their next frame. Clip windows
+    /// follow it themselves.
+    fn theme_changed(&mut self) {
+        let dark = snip_win::is_dark_mode();
+        let accent = snip_win::accent_color_for_theme(dark);
+        if dark == self.look.dark && accent == self.look.accent {
+            return;
+        }
+        info!(dark, "theme changed");
+        self.look.dark = dark;
+        self.look.accent = accent;
+        if let Some(b) = &mut self.border {
+            b.repaint();
+        }
+        if let Some(c) = &mut self.countdown {
+            c.repaint();
+        }
+        if let Some(b) = &mut self.bar {
+            b.set_theme(dark, accent);
+        }
+    }
+
+    /// Handles the window messages waiting; false on WM_QUIT.
+    fn pump(&mut self) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is a live MSG; messages of this thread only.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            if msg.hwnd.is_invalid() {
+                // A wake-up (WM_APP) or another thread message: nothing to dispatch.
+                continue;
+            }
+            // SAFETY: a message just taken from this thread's queue.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        true
+    }
+
+    /// Handles what other threads posted.
+    fn drain(&mut self) {
+        while let Ok(e) = self.rx.try_recv() {
+            match e {
+                Event::Request(asked) => {
+                    if let Some((r, reply)) = asked.live(Instant::now()) {
+                        self.request(r, reply);
+                    }
+                }
+                Event::Prepared(job, r) => {
+                    self.workers = self.workers.saturating_sub(1);
+                    self.prepared(job, r);
+                }
+                Event::StoppedByItself(job, reason) if job == self.job_id => {
+                    info!(?reason, "the recording stopped by itself");
+                    let _ = self.apply(Cmd::StoppedByItself(reason));
+                }
+                Event::StoppedByItself(job, reason) => {
+                    info!(
+                        job,
+                        ?reason,
+                        "an earlier recording stopped by itself; ignored"
+                    );
+                }
+                Event::Stopped(job, r) => {
+                    self.workers = self.workers.saturating_sub(1);
+                    if job != self.job_id {
+                        warn!(job, "a stop of an earlier recording; ignored");
+                        continue;
+                    }
+                    if let Some(t) = self.finishing_since.take() {
+                        info!(
+                            since_stop_ms = t.elapsed().as_millis() as u64,
+                            "recording stop: the file is closed"
+                        );
+                    }
+                    let cmd = match r {
+                        Ok(s) => {
+                            info!(
+                                duration_ms = s.duration / (TICKS_PER_SECOND / 1000),
+                                frames = s.frames_written,
+                                dropped = s.frames_dropped,
+                                remux_ms = s.remux_ms,
+                                "recording saved"
+                            );
+                            Cmd::Finished(s)
+                        }
+                        Err(MediaError::TooShort) => Cmd::TooShort,
+                        Err(e) => {
+                            warn!("the recording could not be finished: {e}");
+                            Cmd::Failed(reason_of(&e))
+                        }
+                    };
+                    let _ = self.apply(cmd);
+                }
+                Event::Kept(job, s) => {
+                    self.workers = self.workers.saturating_sub(1);
+                    if job == self.job_id {
+                        let _ = self.apply(Cmd::Finished(s));
+                    } else {
+                        warn!(job, "a kept file of an earlier recording; ignored");
+                    }
+                }
+                Event::WorkerDone => self.workers = self.workers.saturating_sub(1),
+                Event::Args(a) => match parse_command(&a).map(|(_, l)| l) {
+                    // A second `clip <path>`: as the pipe's OpenClip.
+                    Ok(Launch::Clip(path)) => {
+                        let answer = self.open_clip(path);
+                        info!(?answer, "another launch: clip");
+                    }
+                    _ => info!(args = ?a, "another launch"),
+                },
+            }
+        }
+        if self.workers == 0
+            && (self.session.is_over() || matches!(self.session.state(), RecState::Idle))
+            && self.quitting.waiting()
+        {
+            // Clip windows stay open after Core has gone; the helper ends with the last.
+            self.quit = self.quitting.answer(!self.clips.is_empty());
+        }
+    }
+
+    fn request(&mut self, r: VideoRequest, reply: Sender<VideoReply>) {
+        let state_reply = |r: Result<RecState, &'static str>| match r {
+            Ok(state) => VideoReply::State { state },
+            Err(reason) => VideoReply::Refused {
+                reason: reason.into(),
+            },
+        };
+        let answer = match r {
+            VideoRequest::Start { job } => self.start(job),
+            VideoRequest::Stop => state_reply(self.apply(Cmd::Stop)),
+            VideoRequest::PauseRecording => state_reply(self.apply(Cmd::Pause)),
+            VideoRequest::ResumeRecording => state_reply(self.apply(Cmd::Resume)),
+            VideoRequest::Discard => state_reply(self.apply(Cmd::Discard)),
+            VideoRequest::SetSound {
+                system_sound,
+                microphone,
+            } => {
+                self.set_sound(system_sound, microphone);
+                VideoReply::Ok
+            }
+            VideoRequest::OpenClip { path } => self.open_clip(path),
+            VideoRequest::Finish => {
+                self.finish(reply);
+                return;
+            }
+        };
+        let _ = reply.send(answer);
+    }
+
+    /// Makes the clip window of the recording the user just stopped, hidden, and brings it to
+    /// the foreground while the Stop still allows it ([`ClipWindow::open_ahead`]).
+    fn review_ahead(&mut self) {
+        let Some(path) = self.job.as_ref().map(|j| j.out_path.clone()) else {
+            return;
+        };
+        if !clip_allowed(&path) {
+            return;
+        }
+        let waker = self.waker;
+        let wake: crate::clip_window::Wake = Arc::new(move || waker.wake());
+        match ClipWindow::open_ahead(Rc::clone(&self.renderer), path, wake, self.stand_in()) {
+            Ok(w) => self.ahead = Some(w),
+            Err(e) => warn!("clip: no window at the Stop: {e}"),
+        }
+    }
+
+    /// What the clip window made at the Stop shows until the clip can play: the recording's
+    /// first frame and the time recorded. None for a recording that may be too short to keep
+    /// (its window would show only to go), or without a first frame on this device.
+    fn stand_in(&self) -> Option<(ID3D11Texture2D, u64)> {
+        let Rec::Running(r) = &self.rec else {
+            return None;
+        };
+        let elapsed = r.elapsed();
+        if elapsed < TOO_SHORT + STAND_IN_MARGIN {
+            return None;
+        }
+        let texture = r.first_frame()?;
+        // SAFETY: a plain getter on a live texture.
+        let device = unsafe { texture.GetDevice() }.ok()?;
+        if device.as_raw() != self.renderer.device().as_raw() {
+            return None;
+        }
+        let ms = u64::try_from(elapsed / (TICKS_PER_SECOND / 1000)).unwrap_or(0);
+        Some((texture, ms))
+    }
+
+    /// Opens the clip the user stopped for review: in the window made at the Stop when it is
+    /// this clip's, otherwise as any clip ([`App::open_clip`]).
+    fn open_review(&mut self, path: PathBuf) -> VideoReply {
+        match self.ahead.take() {
+            // Shown at the Stop and closed by the user before the clip was there: not again.
+            Some(w) if w.closed() && w.shown() => {
+                info!("clip: the window shown at the Stop was closed before the clip came");
+                VideoReply::Ok
+            }
+            // One closed meanwhile (an Escape meant for the recorded window reached it, say)
+            // is replaced.
+            Some(w) if !w.closed() && w.path() == path && path.is_file() => {
+                w.finished();
+                self.clips.push(w);
+                self.idle_exit = None;
+                VideoReply::Ok
+            }
+            _ => self.open_clip(path),
+        }
+    }
+
+    /// Opens a clip in a clip window: from the pipe's `OpenClip`, the `clip <path>` launch
+    /// or a second one. Only a clip of the recordings folder (or of the temporary one) that
+    /// exists opens; one already open comes to the front. A recording may run alongside.
+    fn open_clip(&mut self, path: PathBuf) -> VideoReply {
+        let allowed = clip_allowed(&path) && path.is_file();
+        if !allowed {
+            warn!(path = %path.display(), "open clip: refused");
+            return VideoReply::Refused {
+                reason: "The clip is not a recording in the recordings folder".into(),
+            };
+        }
+        if let Some(open) = self.clips.iter().find(|c| !c.closed() && c.path() == path) {
+            open.bring_to_front();
+            return VideoReply::Ok;
+        }
+        let waker = self.waker;
+        let wake: crate::clip_window::Wake = Arc::new(move || waker.wake());
+        match ClipWindow::open(Rc::clone(&self.renderer), path, wake) {
+            Ok(w) => {
+                self.clips.push(w);
+                self.idle_exit = None;
+                VideoReply::Ok
+            }
+            Err(e) => {
+                warn!("open clip: no window: {e}");
+                VideoReply::Refused {
+                    reason: "The clip window could not open".into(),
+                }
+            }
+        }
+    }
+
+    /// Core is quitting: stop and keep the file, answer once it is closed, then exit.
+    fn finish(&mut self, reply: Sender<VideoReply>) {
+        // Core quits, or the overlay closed without using a helper started ahead (idle).
+        info!(state = ?self.session.state(), "Core asks the helper to finish");
+        self.quitting.ask(reply);
+        match self.session.state() {
+            RecState::Countdown { .. } => {
+                let _ = self.apply(Cmd::Discard);
+            }
+            RecState::Recording { .. } | RecState::Paused { .. } => {
+                let _ = self.apply(Cmd::Stop);
+            }
+            // Finishing: the stop under way answers; Idle or over: answered by `drain`.
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, job: RecordJob) -> VideoReply {
+        let now = Instant::now();
+        // How long the helper had been ready: near 0 for one started for this job.
+        info!(
+            waited_ms = now.saturating_duration_since(self.ready_at).as_millis() as u64,
+            since_main_ms = now.saturating_duration_since(self.main_started).as_millis() as u64,
+            "job received"
+        );
+        if self.session.is_over() && !self.quitting.waiting() {
+            // The last recording is over and its windows are still leaving: a new one may
+            // start (the session itself takes a Start only when idle).
+            self.session = Session::new();
+            self.bar = None;
+            self.countdown = None;
+        }
+        if !matches!(self.session.state(), RecState::Idle) {
+            return VideoReply::Refused {
+                reason: ALREADY_RUNNING.into(),
+            };
+        }
+        let Some(data) = link::data_dir() else {
+            return VideoReply::Refused {
+                reason: "Facet's data folder is unknown".into(),
+            };
+        };
+        // Auto-save off: Core names a file in the temporary recordings folder, which it made.
+        let folder = if snip_ipc::is_temporary_clip(&job.out_path, &data) {
+            snip_ipc::temporary_recordings_folder(&data)
+        } else {
+            let settings = link::settings();
+            match snip_win::recordings_folder(&settings.recording.folder) {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!("no recordings folder: {e}");
+                    return VideoReply::Refused {
+                        reason: "The recordings folder cannot be used".into(),
+                    };
+                }
+            }
+        };
+        if let Err(e) = validate(&job, &folder, &data) {
+            warn!(?e, "job refused");
+            return VideoReply::Refused {
+                reason: job_refusal(e).into(),
+            };
+        }
+        // Core always names a free file; a job naming one that exists would replace it,
+        // and a discard would then delete it.
+        if job.out_path.exists() {
+            warn!("job refused: its file exists");
+            return VideoReply::Refused {
+                reason: "The recording's file exists already".into(),
+            };
+        }
+        if let Some(dir) = job.thumbnail_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        self.job = Some(job.clone());
+        self.system_sound = job.system_sound;
+        self.mic = MicSwitch::new(job.microphone);
+        self.idle_exit = None;
+        match self.apply(Cmd::Start(job)) {
+            Ok(state) => {
+                self.job_at = Some(now);
+                VideoReply::State { state }
+            }
+            Err(reason) => VideoReply::Refused {
+                reason: reason.into(),
+            },
+        }
+    }
+
+    /// Applies `cmd` to the session, tells Core, and does what the new state needs.
+    fn apply(&mut self, cmd: Cmd) -> Result<RecState, &'static str> {
+        let before = self.session.state().clone();
+        let quiet = matches!(cmd, Cmd::Progress { .. });
+        let mut after = self.session.on(cmd)?;
+        if self.session.will_review() && self.ahead.is_none() && !self.quitting.waiting() {
+            self.review_ahead();
+        }
+        // A clip the user stopped opens here, in this process, before Core hears of it:
+        // Core then shows no notice, and this helper stays for the window. Not while Core
+        // quits. Should the window not open, Core's notice shows at once.
+        if let Some(path) = self.session.to_review().map(PathBuf::from)
+            && !self.quitting.waiting()
+        {
+            let answer = self.open_review(path);
+            info!(?answer, "the clip opens for review");
+            if matches!(answer, VideoReply::Ok) {
+                after = self.session.opened();
+            }
+        }
+        if !self.session.will_review()
+            && let Some(w) = self.ahead.take()
+        {
+            // Too short, failed, or Core quits: no review after all. One already shown leaves
+            // as the user's close does: hidden (Windows' close motion), then dropped.
+            info!(
+                shown = w.shown(),
+                "clip: the window made at the Stop is not needed"
+            );
+            w.close();
+        }
+        if !quiet || mic_of(&before) != mic_of(&after) {
+            link::report(&after);
+        }
+        if !quiet {
+            info!(state = ?after, "state");
+        }
+        self.enter(&before, &after);
+        Ok(after)
+    }
+
+    fn enter(&mut self, before: &RecState, after: &RecState) {
+        let now = Instant::now();
+        match (before, after) {
+            (RecState::Idle, RecState::Countdown { .. }) => self.begin(now),
+            (RecState::Countdown { .. }, RecState::Recording { .. }) => self.record(now),
+            (RecState::Paused { .. }, RecState::Recording { .. }) => {
+                if let Rec::Running(r) = &mut self.rec {
+                    r.resume();
+                }
+                self.paused_look(false, now);
+            }
+            (RecState::Recording { .. }, RecState::Paused { .. }) => {
+                if let Rec::Running(r) = &mut self.rec {
+                    r.pause();
+                }
+                self.paused_look(true, now);
+            }
+            (_, RecState::Finishing) => {
+                self.stopped_at = Some(now);
+                self.finishing_since = Some(now);
+                self.windows_leave(now);
+                self.stop_recorder();
+            }
+            (_, RecState::Discarded | RecState::Failed { .. }) => {
+                self.windows_leave(now);
+                let keep = matches!(after, RecState::Failed { .. });
+                self.end_recorder(keep);
+            }
+            _ => {}
+        }
+    }
+
+    /// A job began: the border and the countdown show, the recorder is prepared.
+    fn begin(&mut self, now: Instant) {
+        let Some(job) = self.job.clone() else {
+            return;
+        };
+        self.geo = geo_of(&job);
+        self.away = false;
+        if let Target::Window { hwnd, .. } = job.target {
+            self.follow = Follow::start(hwnd);
+        }
+        if let Some(g) = self.geo {
+            let scale = g.screen.scale_percent;
+            match Border::new(
+                &self.renderer,
+                g.zone,
+                g.screen.monitor,
+                scale,
+                self.look.animate,
+            ) {
+                Ok(mut b) => {
+                    if job.countdown {
+                        b.set_counting();
+                    }
+                    b.show(now);
+                    self.border = Some(b);
+                }
+                Err(e) => warn!("no border: {e}"),
+            }
+            if job.countdown {
+                match Countdown::new(&self.renderer, g.zone, scale, self.look.animate) {
+                    Ok(mut c) => {
+                        c.start(now);
+                        self.countdown = Some(c);
+                    }
+                    Err(e) => warn!("no countdown: {e}"),
+                }
+            }
+        }
+        // The record bar takes the Start bar's place at once, looking as it did, so the bar
+        // the user pressed Start on stays where it was and turns into this one.
+        self.bar_ready();
+        if let (Some(b), Some(g)) = (&mut self.bar, self.geo) {
+            let start = StartBarState {
+                size: even_size(g.zone.size()),
+                system_sound: job.system_sound,
+                mic: if job.microphone {
+                    RecMic::On
+                } else {
+                    RecMic::Off
+                },
+            };
+            b.take_over(start, now);
+        }
+        self.count_start = job.countdown.then_some(now);
+        self.ticks = 0;
+        self.job_id += 1;
+        let id = self.job_id;
+        // The recorder is prepared on a worker: Media Foundation, the encoder, Graphics
+        // Capture and the sound devices take up to seconds.
+        let device = self.renderer.device();
+        let (tx, waker) = (self.tx.clone(), self.waker);
+        let spawned = std::thread::Builder::new()
+            .name("facet-video-prepare".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let r = GraphicsDevice::on(&device)
+                    .and_then(|g| Recorder::prepare(&job, &g, RecorderHooks::default()));
+                info!(
+                    ms = t0.elapsed().as_millis() as u64,
+                    ok = r.is_ok(),
+                    "prepare done"
+                );
+                let _ = tx.send(Event::Prepared(id, r));
+                waker.wake();
+            });
+        match spawned {
+            Ok(_) => self.workers += 1,
+            Err(e) => {
+                warn!("no prepare thread: {e}");
+                let _ = self.apply(Cmd::Failed(StopReason::EncoderFailed));
+            }
+        }
+    }
+
+    /// The prepare of job `job` came back. Only the job counting down now takes it, and
+    /// only once: one of an earlier job (discarded during its countdown, its prepare slow)
+    /// never arms or fails the next.
+    fn prepared(&mut self, job: u64, r: Result<Armed, MediaError>) {
+        let counting = matches!(self.session.state(), RecState::Countdown { .. });
+        let armed = !matches!(self.rec, Rec::None);
+        match fate(r, job, self.job_id, counting, armed) {
+            Fate::Arm(armed) => {
+                self.rec = Rec::Armed(armed);
+                self.bar_ready();
+                let _ = self.apply(Cmd::Prepared);
+            }
+            Fate::Fail(e) => {
+                warn!("the recording could not be prepared: {e}");
+                let _ = self.apply(Cmd::Failed(reason_of(&e)));
+            }
+            // Another job's, or stopped or discarded meanwhile: thrown away, off this thread.
+            Fate::Dispose(Some(armed)) => {
+                info!(
+                    job,
+                    current = self.job_id,
+                    "a prepare no longer wanted; thrown away"
+                );
+                self.spawn_end(Rec::Armed(armed), false);
+            }
+            Fate::Dispose(None) => info!(job, "a prepare no longer wanted failed"),
+        }
+    }
+
+    /// The countdown is over and the recorder ready: time 0 is now; the bar's clock starts
+    /// (the bar comes in, should it not show since the Start).
+    fn record(&mut self, now: Instant) {
+        if let Rec::Armed(armed) = std::mem::replace(&mut self.rec, Rec::None) {
+            let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
+            // Runs on the recorder's frame thread: only pass the reason on.
+            let mut recorder = armed.start(move |reason| {
+                let _ = tx.send(Event::StoppedByItself(id, reason));
+                waker.wake();
+            });
+            let (system, mic) = (self.system_sound, self.mic.wanted());
+            if let Some(job) = &self.job
+                && (job.system_sound, job.microphone) != (system, mic)
+            {
+                recorder.set_sound(system, mic);
+            }
+            self.rec = Rec::Running(recorder);
+        }
+        info!(
+            since_main_ms = self.main_started.elapsed().as_millis() as u64,
+            "recording"
+        );
+        // The dial shows the dot and leaves; the border goes from half to full.
+        if let Some(c) = &mut self.countdown {
+            c.zero(now);
+        }
+        if let Some(b) = &mut self.border {
+            b.set_paused(false, now);
+        }
+        self.bar_ready();
+        // From the first frame after its window is made: its entrance is never cut short.
+        if let Some(b) = &mut self.bar {
+            b.show(Instant::now());
+        }
+    }
+
+    /// Makes the record bar, hidden, unless it is made already: at the Start, where the
+    /// Start bar was ([`ControlBar::take_over`]); should that fail, again once the recorder
+    /// is ready, so the window is not made at time 0 and its entrance starts on its first
+    /// frame.
+    fn bar_ready(&mut self) {
+        if self.bar.is_some() {
+            return;
+        }
+        let Some(g) = self.geo else {
+            return;
+        };
+        let state = self.bar_state();
+        match ControlBar::new(
+            &self.renderer,
+            g.zone,
+            g.screen.work,
+            g.screen.scale_percent,
+            state,
+            self.look,
+        ) {
+            Ok(mut b) => {
+                b.set_away(self.away, Instant::now());
+                self.bar = Some(b);
+            }
+            Err(e) => warn!("no record bar: {e}"),
+        }
+    }
+
+    fn paused_look(&mut self, paused: bool, now: Instant) {
+        if let Some(b) = &mut self.border {
+            b.set_paused(paused, now);
+        }
+        let state = self.bar_state();
+        if let Some(b) = &mut self.bar {
+            b.set_state(state, now);
+        }
+    }
+
+    fn bar_state(&self) -> RecordBarState {
+        let (paused, elapsed_ms) = match self.session.state() {
+            RecState::Recording { elapsed_ms, .. } => (false, *elapsed_ms),
+            RecState::Paused { elapsed_ms, .. } => (true, *elapsed_ms),
+            _ => (false, 0),
+        };
+        RecordBarState {
+            paused,
+            elapsed_ms,
+            system_sound: self.system_sound,
+            mic: rec_mic(self.mic.shown()),
+        }
+    }
+
+    fn set_sound(&mut self, system_sound: bool, microphone: bool) {
+        self.system_sound = system_sound;
+        self.mic.ask(microphone);
+        if let Rec::Running(r) = &mut self.rec {
+            r.set_sound(system_sound, microphone);
+        }
+        // Core hears the asked microphone state at once too.
+        if let Some(elapsed_ms) = elapsed_of(self.session.state()) {
+            let mic = self.mic.shown();
+            let _ = self.apply(Cmd::Progress { elapsed_ms, mic });
+        }
+        let state = self.bar_state();
+        if let Some(b) = &mut self.bar {
+            b.set_state(state, Instant::now());
+        }
+    }
+
+    /// Stops the recorder on a worker: `stop` (finish and remux), or for Core's `Finish` a
+    /// drop (the file finished, not remuxed, bounded), so Core is answered quickly.
+    fn stop_recorder(&mut self) {
+        let Rec::Running(recorder) = std::mem::replace(&mut self.rec, Rec::None) else {
+            let _ = self.apply(Cmd::Failed(StopReason::EncoderFailed));
+            return;
+        };
+        let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
+        let for_quit = self.quitting.stop_kind() == StopKind::DropForQuit;
+        let job = self.job.clone();
+        let spawned = std::thread::Builder::new()
+            .name("facet-video-stop".into())
+            .spawn(move || {
+                let event = if for_quit {
+                    // A dropped recorder gives no summary: the path and the time recorded
+                    // are real; `encoder`, `without_sound` and the counts are placeholders,
+                    // and there is no thumbnail (Core is quitting and shows no notice).
+                    let duration = recorder.elapsed();
+                    drop(recorder);
+                    Event::Kept(
+                        id,
+                        Summary {
+                            path: job.as_ref().map(|j| j.out_path.clone()).unwrap_or_default(),
+                            duration,
+                            frames_written: 0,
+                            frames_dropped: 0,
+                            encoder: snip_media::EncoderKind::Hardware,
+                            without_sound: false,
+                            thumbnail: None,
+                            remux_ms: 0,
+                            first_frame_at: None,
+                        },
+                    )
+                } else {
+                    Event::Stopped(id, recorder.stop())
+                };
+                let _ = tx.send(event);
+                waker.wake();
+            });
+        match spawned {
+            Ok(_) => self.workers += 1,
+            Err(e) => {
+                // The recorder went with the closure that could not run: dropped, its file
+                // finished as it was. Never stuck in Finishing.
+                warn!("no stop thread ({e}); the clip is kept as it is");
+                let _ = self.apply(Cmd::Failed(StopReason::EncoderFailed));
+            }
+        }
+    }
+
+    /// Ends the recorder without a summary: discarded, or kept as it is after a failure.
+    fn end_recorder(&mut self, keep: bool) {
+        let rec = std::mem::replace(&mut self.rec, Rec::None);
+        self.spawn_end(rec, keep);
+    }
+
+    fn spawn_end(&mut self, rec: Rec, keep: bool) {
+        if matches!(rec, Rec::None) {
+            return;
+        }
+        let (tx, waker) = (self.tx.clone(), self.waker);
+        let spawned = std::thread::Builder::new()
+            .name("facet-video-end".into())
+            .spawn(move || {
+                match rec {
+                    Rec::Running(r) if !keep => r.discard(),
+                    // Dropping finishes the file (a recorder) or deletes it (armed only).
+                    other => drop(other),
+                }
+                let _ = tx.send(Event::WorkerDone);
+                waker.wake();
+            });
+        match spawned {
+            Ok(_) => self.workers += 1,
+            Err(e) => warn!("no discard thread: {e}"),
+        }
+    }
+
+    /// The clip windows open, and the one made at the Stop.
+    fn clip_windows(&self) -> impl Iterator<Item = &ClipWindow> {
+        self.clips.iter().chain(self.ahead.as_ref())
+    }
+
+    fn windows_leave(&mut self, now: Instant) {
+        if let Some(c) = &mut self.countdown {
+            c.cancel(now);
+        }
+        if let Some(b) = &mut self.border {
+            b.leave(now);
+        }
+        if let Some(b) = &mut self.bar {
+            b.leave(now);
+        }
+        self.follow = None;
+        self.away = false;
+    }
+
+    /// The timers, the bar's clicks and the followed window.
+    fn turn(&mut self) {
+        let now = Instant::now();
+        if let Some(start) = self.count_start {
+            while self.ticks < crate::session::COUNTDOWN_SECONDS
+                && now >= start + SECOND * u32::from(self.ticks + 1)
+            {
+                self.ticks += 1;
+                if self.apply(Cmd::CountdownTick).is_err() {
+                    self.count_start = None;
+                    break;
+                }
+            }
+        }
+        let actions = self
+            .bar
+            .as_mut()
+            .map(|b| b.take_input(now))
+            .unwrap_or_default();
+        for a in actions {
+            self.act(a);
+        }
+        if follow::take_changed() {
+            self.follow_target();
+        }
+        if crate::layer::take_theme_change() {
+            self.theme_changed();
+        }
+        for c in self.clip_windows() {
+            c.turn(now);
+        }
+        let open = self.clips.len();
+        self.clips.retain(|c| !c.closed());
+        if open > 0 && self.clips.is_empty() && self.job.is_none() {
+            // The last clip window closed and no recording was asked for: done.
+            self.idle_exit = Some(now);
+        }
+        if let Rec::Running(r) = &self.rec {
+            let elapsed_ms = u64::try_from(r.elapsed() / (TICKS_PER_SECOND / 1000)).unwrap_or(0);
+            let mic = self.mic.heard(mic_state(r.mic_state()));
+            let changed = mic_of(self.session.state()) != Some(mic);
+            let _ = self.apply(Cmd::Progress { elapsed_ms, mic });
+            if changed {
+                let state = self.bar_state();
+                if let Some(b) = &mut self.bar {
+                    b.set_state(state, now);
+                }
+            }
+        }
+    }
+
+    fn act(&mut self, a: BarAction) {
+        info!(?a, "record bar");
+        let _ = match a {
+            BarAction::PauseResume => {
+                if matches!(self.session.state(), RecState::Paused { .. }) {
+                    self.apply(Cmd::Resume)
+                } else {
+                    self.apply(Cmd::Pause)
+                }
+            }
+            BarAction::Stop => self.apply(Cmd::Stop),
+            BarAction::Discard => self.apply(Cmd::Discard),
+            BarAction::SystemSound => {
+                self.set_sound(!self.system_sound, self.mic.wanted());
+                Ok(self.session.state().clone())
+            }
+            BarAction::Microphone => {
+                self.set_sound(self.system_sound, !self.mic.wanted());
+                Ok(self.session.state().clone())
+            }
+        };
+    }
+
+    /// The recorded window moved, resized, or was minimised or restored.
+    fn follow_target(&mut self) {
+        let Some(Target::Window { hwnd, .. }) = self.job.as_ref().map(|j| j.target.clone()) else {
+            return;
+        };
+        let spot = follow::spot(hwnd);
+        let away = !matches!(spot, Spot::At(_));
+        let now = Instant::now();
+        if let Spot::At(zone) = spot
+            && let Ok(screen) = follow::screen_of(zone)
+        {
+            self.geo = Some(Geo { zone, screen });
+            let scale = screen.scale_percent;
+            if let Some(b) = &mut self.border {
+                b.follow(zone, screen.monitor, scale);
+            }
+            if let Some(b) = &mut self.bar {
+                b.follow(zone, screen.work, scale, now);
+            }
+            if let Some(c) = &mut self.countdown {
+                c.follow(zone, scale);
+            }
+        }
+        if !matches!(spot, Spot::Gone) {
+            self.away = away;
+            if let Some(b) = &mut self.border {
+                b.set_away(away, now);
+            }
+            if let Some(b) = &mut self.bar {
+                b.set_away(away, now);
+            }
+            if let Some(c) = &mut self.countdown {
+                c.set_away(away);
+            }
+        }
+    }
+
+    fn needs_frame(&self, now: Instant) -> bool {
+        self.countdown.as_ref().is_some_and(|c| c.needs_frame(now))
+            || self.border.as_ref().is_some_and(|b| b.needs_frame(now))
+            || self.bar.as_ref().is_some_and(|b| b.needs_frame(now))
+            || self.clip_windows().any(|c| c.needs_frame(now))
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let clip = self.clip_windows().filter_map(|c| c.next_due(now)).min();
+        let tick = self
+            .count_start
+            .filter(|_| self.ticks < crate::session::COUNTDOWN_SECONDS)
+            .map(|s| s + SECOND * u32::from(self.ticks + 1));
+        [
+            tick,
+            self.bar.as_ref().and_then(ControlBar::next_due),
+            self.idle_exit,
+            // The recording's progress (the microphone's state) is looked at twice a second.
+            matches!(self.rec, Rec::Running(_)).then(|| now + SECOND / 2),
+            clip,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// One frame of each window that needs one.
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let mut failed = false;
+        if let Some(c) = &mut self.countdown
+            && c.needs_frame(now)
+        {
+            match c.frame(now, self.look.dark, self.look.accent) {
+                Ok(true) if !self.cold_start_logged => {
+                    self.cold_start_logged = true;
+                    info!(
+                        process_ms = process_age_ms(),
+                        since_main_ms = self.main_started.elapsed().as_millis() as u64,
+                        "countdown: \"3\" shown (cold start)"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!("countdown: {e}");
+                    failed = true;
+                }
+            }
+        }
+        if let Some(b) = &mut self.border
+            && b.needs_frame(now)
+            && let Err(e) = b.frame(now, self.look.accent)
+        {
+            warn!("border: {e}");
+            failed = true;
+        }
+        let elapsed = match self.session.state() {
+            RecState::Recording { elapsed_ms, .. } | RecState::Paused { elapsed_ms, .. } => {
+                *elapsed_ms
+            }
+            _ => 0,
+        };
+        let mic_peak = match &self.rec {
+            Rec::Running(r) => r.mic_level().peak(),
+            _ => 0.0,
+        };
+        if let Some(b) = &mut self.bar
+            && b.needs_frame(now)
+            && let Err(e) = b.frame(&self.renderer, now, elapsed, mic_peak)
+        {
+            warn!("record bar: {e}");
+            failed = true;
+        }
+        if let Some(job_at) = self.job_at
+            && self.bar.as_ref().is_some_and(ControlBar::on_screen)
+        {
+            self.job_at = None;
+            info!(
+                since_job_ms = job_at.elapsed().as_millis() as u64,
+                process_ms = process_age_ms(),
+                "record bar: first frame shown"
+            );
+        }
+        for c in self.clip_windows() {
+            if c.needs_frame(now) {
+                c.frame(now);
+            }
+        }
+        if let Some(stop) = self.stopped_at
+            && self.bar.as_ref().is_none_or(|b| b.gone(now))
+            && self.border.as_ref().is_none_or(|b| b.gone(now))
+        {
+            self.stopped_at = None;
+            info!(
+                since_stop_ms = stop.elapsed().as_millis() as u64,
+                "recording stop: the record bar and the border are gone"
+            );
+        }
+        if failed {
+            self.recover(now);
+        }
+    }
+
+    /// After a failed paint: a new device if it was lost, and new windows on it.
+    fn recover(&mut self, now: Instant) {
+        match self.renderer.recover_if_lost() {
+            Ok(true) => info!("graphics device recovered"),
+            Ok(false) => {}
+            Err(e) => {
+                warn!("graphics device not recovered: {e}");
+                return;
+            }
+        }
+        let Some(g) = self.geo else {
+            return;
+        };
+        let scale = g.screen.scale_percent;
+        let (renderer, away) = (&self.renderer, self.away);
+        let counting = matches!(self.session.state(), RecState::Countdown { .. });
+        if self
+            .border
+            .as_ref()
+            .is_some_and(|b| !b.usable_with(renderer))
+        {
+            self.border = Border::new(renderer, g.zone, g.screen.monitor, scale, false)
+                .ok()
+                .map(|mut b| {
+                    if counting {
+                        b.set_counting();
+                    }
+                    b.show(now);
+                    b.set_away(away, now);
+                    b
+                });
+        }
+        if self
+            .countdown
+            .as_ref()
+            .is_some_and(|c| !c.usable_with(renderer))
+        {
+            self.countdown = None;
+        }
+        if self.bar.as_ref().is_some_and(|b| !b.usable_with(renderer)) {
+            // One made during the countdown waits hidden, as the one it replaces did.
+            let entered = self.bar.as_ref().is_some_and(ControlBar::entered);
+            let state = self.bar_state();
+            let look = Look {
+                animate: false,
+                ..self.look
+            };
+            self.bar = ControlBar::new(renderer, g.zone, g.screen.work, scale, state, look)
+                .ok()
+                .map(|mut b| {
+                    b.set_away(away, now);
+                    if entered {
+                        b.show(now);
+                        b.set_counting(counting, now);
+                    }
+                    b
+                });
+        }
+    }
+
+    /// Whether the loop ends: [`App::ready_to_exit`], once every Save as copy has ended
+    /// (or stalled and been cut), and once the clip windows' other work that owns a
+    /// temporary file has ended (closing a window cancels its trim or GIF export; an opening
+    /// clip's remux is waited for), within [`TRIM_WAIT`], then cut; never while a closed
+    /// window's notice is being handed to Windows.
+    fn should_exit(&mut self) -> bool {
+        use crate::clip_window::{
+            cut_temp_work, notices_open, saves_holding, temp_work_cut, temp_work_running,
+        };
+        // A Save as copy holds the helper to its end, whatever its window does (it is cut
+        // only when it stalls: `saves_holding`).
+        let saves = saves_holding(Instant::now());
+        self.saves = saves;
+        let ready = self.ready_to_exit() && notices_open() == 0 && saves == 0;
+        let step = end_step(
+            ready,
+            temp_work_running(),
+            &mut self.trims_wait,
+            Instant::now(),
+        );
+        match step {
+            EndStep::Stay => {
+                // Not ending after all (a window opened, a message shows): work runs again.
+                if !ready && temp_work_cut() {
+                    cut_temp_work(false);
+                }
+                false
+            }
+            EndStep::Cut => {
+                if !temp_work_cut() {
+                    warn!("the clip windows' work still runs; it is cut");
+                    cut_temp_work(true);
+                }
+                false
+            }
+            EndStep::Exit => true,
+        }
+    }
+
+    /// Whether nothing can change without waking the loop, so it needs no look once a second
+    /// ([`idle_wait_ms`]): only clip windows open and still (their workers wake the loop when
+    /// done; their timers are in [`App::next_due`]), no recording, worker, Save as copy,
+    /// notice or temporary file's work under way, and not ending.
+    fn quiet(&self, now: Instant) -> bool {
+        use crate::clip_window::{notices_open, temp_work_running};
+        !self.clips.is_empty()
+            && !self.quit
+            && !self.quitting.waiting()
+            && self.workers == 0
+            && self.saves == 0
+            && self.trims_wait.is_none()
+            && matches!(self.rec, Rec::None)
+            && (self.session.is_over() || matches!(self.session.state(), RecState::Idle))
+            && self.countdown.as_ref().is_none_or(|c| !c.running())
+            && self.border.as_ref().is_none_or(|b| b.gone(now))
+            && self.bar.as_ref().is_none_or(|b| b.gone(now))
+            && temp_work_running() == 0
+            && notices_open() == 0
+    }
+
+    fn ready_to_exit(&self) -> bool {
+        if self.quit {
+            return true;
+        }
+        if !self.clips.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        if matches!(self.session.state(), RecState::Idle) {
+            return self.idle_exit.is_some_and(|t| now >= t) && self.workers == 0;
+        }
+        // Over: once the windows have left and the workers are done (an open clip window
+        // keeps the helper: above).
+        self.session.is_over()
+            && self.workers == 0
+            && self.border.as_ref().is_none_or(|b| b.gone(now))
+            && self.bar.as_ref().is_none_or(|b| b.gone(now))
+            && self.countdown.as_ref().is_none_or(|c| !c.running())
+    }
+
+    /// The loop ended: anything still recording is finished and kept.
+    fn leave_now(&mut self) {
+        if !matches!(self.rec, Rec::None) {
+            warn!("leaving with a recorder: its file is finished as it is");
+            self.rec = Rec::None;
+        }
+        self.bar = None;
+        self.border = None;
+        self.countdown = None;
+        self.follow = None;
+        self.ahead = None;
+        self.clips.clear();
+        self.quitting.answer(false);
+        info!(state = ?self.session.state(), "facet-video ends");
+    }
+}
+
+/// How a recording's stop ends its recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopKind {
+    /// `Recorder::stop`: the file finished and remuxed, a summary and a thumbnail.
+    Finish,
+    /// Core is quitting: the recorder dropped (the file finished, not remuxed, bounded), so
+    /// Core is answered quickly.
+    DropForQuit,
+}
+
+/// Core's `Finish`: its answer waiting, and how a stop ends the recorder meanwhile.
+#[derive(Default)]
+struct Quitting {
+    reply: Option<Sender<VideoReply>>,
+    for_quit: bool,
+}
+
+impl Quitting {
+    /// Core is quitting: answer `reply` once the file is closed.
+    fn ask(&mut self, reply: Sender<VideoReply>) {
+        self.reply = Some(reply);
+        self.for_quit = true;
+    }
+
+    /// Whether Core waits for its answer.
+    fn waiting(&self) -> bool {
+        self.reply.is_some()
+    }
+
+    /// Answers Core, if it waits. True when the helper leaves now: no clip window open
+    /// (`clips_open` false). Staying for its clips, the helper is Core's again: should Core
+    /// start and record through it, that stop finishes the file as usual.
+    fn answer(&mut self, clips_open: bool) -> bool {
+        let Some(reply) = self.reply.take() else {
+            return false;
+        };
+        let _ = reply.send(VideoReply::Ok);
+        if clips_open {
+            self.for_quit = false;
+        }
+        !clips_open
+    }
+
+    /// How a stop ends the recorder now.
+    fn stop_kind(&self) -> StopKind {
+        if self.for_quit {
+            StopKind::DropForQuit
+        } else {
+            StopKind::Finish
+        }
+    }
+}
+
+/// The time recorded of a running state.
+fn elapsed_of(s: &RecState) -> Option<u64> {
+    match s {
+        RecState::Recording { elapsed_ms, .. } | RecState::Paused { elapsed_ms, .. } => {
+            Some(*elapsed_ms)
+        }
+        _ => None,
+    }
+}
+
+/// The microphone of a running state.
+fn mic_of(s: &RecState) -> Option<snip_ipc::MicState> {
+    match s {
+        RecState::Recording { mic, .. } | RecState::Paused { mic, .. } => Some(*mic),
+        _ => None,
+    }
+}
+
+/// The zone and screen of `job`: a zone as given; a window where it is now.
+fn geo_of(job: &RecordJob) -> Option<Geo> {
+    let (zone, monitor) = match &job.target {
+        Target::Zone { monitor, rect } => (Rect::from(*rect), Some(Rect::from(*monitor))),
+        Target::Window { hwnd, bounds } => match follow::spot(*hwnd) {
+            Spot::At(r) => (r, None),
+            _ => (Rect::from(*bounds), None),
+        },
+    };
+    match follow::screen_of(zone) {
+        Ok(mut screen) => {
+            if let Some(m) = monitor {
+                screen.monitor = m;
+            }
+            Some(Geo { zone, screen })
+        }
+        Err(e) => {
+            warn!("no screen for the zone: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With only still clip windows open the loop sleeps until it is woken or something is
+    /// due, never waking once a second for nothing; while something may change without
+    /// waking it, it still looks once a second.
+    #[test]
+    fn a_quiet_loop_waits_for_its_next_due_time_only() {
+        assert_eq!(idle_wait_ms(None, true), INFINITE);
+        assert_eq!(idle_wait_ms(Some(Duration::from_secs(30)), true), 30_000);
+        assert_eq!(idle_wait_ms(Some(Duration::ZERO), true), 1);
+        assert_ne!(idle_wait_ms(Some(Duration::MAX), true), INFINITE);
+        assert_eq!(idle_wait_ms(None, false), LOOK_MS);
+        assert_eq!(idle_wait_ms(Some(Duration::from_secs(30)), false), LOOK_MS);
+        assert_eq!(idle_wait_ms(Some(Duration::from_millis(250)), false), 250);
+    }
+
+    /// Ready to end, the helper still waits while a clip window's trim winds down (so the
+    /// trim removes its temporary file), at most `TRIM_WAIT`; not ready, it never ends.
+    #[test]
+    fn the_helper_waits_for_a_trim_before_it_ends() {
+        use EndStep::{Cut, Exit, Stay};
+        let t0 = Instant::now();
+        let mut since = None;
+        assert_eq!(end_step(false, 0, &mut since, t0), Stay);
+        assert_eq!(end_step(true, 0, &mut since, t0), Exit);
+        // Work still running (a trim, a Save as copy, a remux): it waits.
+        assert_eq!(end_step(true, 1, &mut since, t0), Stay);
+        assert_eq!(end_step(true, 1, &mut since, t0 + TRIM_WAIT / 2), Stay);
+        // The work ended: at once.
+        assert_eq!(end_step(true, 0, &mut since, t0 + TRIM_WAIT / 2), Exit);
+        // Work that does not end: cut at the limit, then given a moment to clean up.
+        let mut since = None;
+        assert_eq!(end_step(true, 1, &mut since, t0), Stay);
+        assert_eq!(end_step(true, 1, &mut since, t0 + TRIM_WAIT), Cut);
+        assert_eq!(end_step(true, 0, &mut since, t0 + TRIM_WAIT), Exit);
+        assert_eq!(
+            end_step(true, 1, &mut since, t0 + TRIM_WAIT + CUT_WAIT),
+            Exit
+        );
+        // No longer ready: the wait starts again next time.
+        assert_eq!(end_step(false, 1, &mut since, t0 + TRIM_WAIT), Stay);
+        assert_eq!(since, None);
+    }
+
+    /// The prepare of a recording discarded during its countdown comes
+    /// back in the next recording's countdown; it is thrown away, never armed, and its
+    /// failure fails nothing.
+    #[test]
+    fn a_prepare_of_an_earlier_job_is_disposed_of_not_adopted() {
+        let ok = |v: u8| -> Result<u8, &str> { Ok(v) };
+        assert_eq!(fate(ok(1), 1, 2, true, false), Fate::Dispose(Some(1)));
+        assert_eq!(
+            fate(Err::<u8, _>("slow"), 1, 2, true, false),
+            Fate::Dispose(None)
+        );
+        // Its own job's: armed, or its failure ends the job.
+        assert_eq!(fate(ok(2), 2, 2, true, false), Fate::Arm(2));
+        assert_eq!(fate(Err::<u8, _>("x"), 2, 2, true, false), Fate::Fail("x"));
+        // Never over a recorder already armed or running, nor after the countdown.
+        assert_eq!(fate(ok(2), 2, 2, true, true), Fate::Dispose(Some(2)));
+        assert_eq!(fate(ok(2), 2, 2, false, false), Fate::Dispose(Some(2)));
+    }
+
+    /// The folders Core names come first and are kept; without them the
+    /// helper has none (outside a test copy's `SNIP_DATA_DIR`), so it writes nothing.
+    #[test]
+    fn the_folders_core_names_are_used_and_none_are_guessed() {
+        let a = |s: &[&str]| parse_command(&s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let Ok((folders, launch)) = a(&[
+            "--data",
+            r"C:\L\snip",
+            "--settings",
+            r"C:\R\snip\settings.toml",
+            "clip",
+            r"C:\v\a.mp4",
+        ]) else {
+            panic!("not read");
+        };
+        assert_eq!(launch, Launch::Clip(PathBuf::from(r"C:\v\a.mp4")));
+        assert_eq!(folders.data_dir(None), Some(PathBuf::from(r"C:\L\snip")));
+        assert_eq!(
+            folders.settings_path(None),
+            Some(PathBuf::from(r"C:\R\snip\settings.toml"))
+        );
+        let Ok((none, launch)) = a(&["record"]) else {
+            panic!("not read");
+        };
+        assert_eq!(launch, Launch::Record);
+        assert_eq!(none.data_dir(None), None);
+        assert_eq!(none.settings_path(None), None);
+        // A test copy's folder.
+        let t = PathBuf::from(r"D:\t");
+        assert_eq!(none.data_dir(Some(t.clone())), Some(t.clone()));
+        assert_eq!(
+            none.settings_path(Some(t.clone())),
+            Some(t.join("settings.toml"))
+        );
+        assert!(a(&["--data", r"C:\x", "--data", r"C:\y", "record"]).is_err());
+    }
+
+    /// Re-review N2: "forwarded" has a code of its own: none of the helper's other codes
+    /// (0 done, 1 cannot start, 2 bad arguments), not the C runtime's `abort()` (3), not a
+    /// panic out of `main` (101). Core reads a crash as one.
+    #[test]
+    fn forwarded_has_an_exit_code_nothing_else_uses() {
+        assert!(![0, 1, 2, 3, 101].contains(&u32::from(FORWARDED_EXIT)));
+    }
+
+    #[test]
+    fn the_command_line_is_read() {
+        let a = |s: &[&str]| parse_args(&s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(a(&["record"]), Ok(Launch::Record));
+        assert!(a(&["record", "--standby"]).is_err());
+        assert_eq!(
+            a(&["clip", r"C:\v\a.mp4"]),
+            Ok(Launch::Clip(PathBuf::from(r"C:\v\a.mp4")))
+        );
+        assert!(a(&[]).is_err());
+        assert!(a(&["record", "--other"]).is_err());
+    }
+
+    #[test]
+    fn a_request_whose_asker_gave_up_is_dropped_not_acted_on() {
+        let t0 = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let late = Asked::new(VideoRequest::Stop, tx, t0, REPLY_WAIT);
+        // Handled after its connection answered "did not answer": dropped, its answer's way
+        // closed.
+        assert!(late.live(t0 + REPLY_WAIT).is_none());
+        assert!(rx.try_recv().is_err());
+        // Still inside its time (less the margin): acted on.
+        let (tx, _rx) = mpsc::channel();
+        let soon = Asked::new(VideoRequest::Stop, tx, t0, REPLY_WAIT);
+        assert!(soon.live(t0 + REPLY_WAIT - REPLY_MARGIN).is_some());
+        let (tx, _rx) = mpsc::channel();
+        let edge = Asked::new(VideoRequest::Stop, tx, t0, REPLY_WAIT);
+        assert!(
+            edge.live(t0 + REPLY_WAIT - REPLY_MARGIN + Duration::from_millis(1))
+                .is_none()
+        );
+    }
+
+    /// Core quits while a clip window is open: answered, the helper stays. Core starts
+    /// again and records through this helper: that recording's Stop finishes the file
+    /// (remux, summary, thumbnail), not the quit's drop.
+    #[test]
+    fn finish_with_a_clip_open_then_start_and_stop_stops_normally() {
+        let mut q = Quitting::default();
+        assert_eq!(q.stop_kind(), StopKind::Finish);
+        let (tx, rx) = mpsc::channel();
+        q.ask(tx);
+        // A recording stopped by the Finish itself is dropped, for a quick answer.
+        assert_eq!(q.stop_kind(), StopKind::DropForQuit);
+        assert!(q.waiting());
+        let leaves = q.answer(true);
+        assert!(!leaves, "a clip window keeps the helper");
+        assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
+        assert!(!q.waiting());
+        // Start and Stop from Core started again.
+        assert_eq!(q.stop_kind(), StopKind::Finish);
+        // With no clip open the helper leaves once Core is answered.
+        let (tx, _rx) = mpsc::channel();
+        q.ask(tx);
+        assert!(q.answer(false));
+    }
+
+    #[test]
+    fn recorder_errors_map_to_their_reasons() {
+        assert_eq!(reason_of(&MediaError::TargetGone), StopReason::TargetClosed);
+        assert_eq!(
+            reason_of(&MediaError::Disk("full".into())),
+            StopReason::WriteFailed
+        );
+        assert_eq!(
+            reason_of(&MediaError::Encoder("x".into())),
+            StopReason::EncoderFailed
+        );
+        assert_eq!(
+            reason_of(&MediaError::NoMediaFeatures),
+            StopReason::NoMediaFeatures
+        );
+    }
+}

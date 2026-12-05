@@ -1,0 +1,448 @@
+//! Painting drawing objects. Off-screen, on the software backend.
+
+// Test helpers outside `#[test]` functions unwrap too.
+#![allow(clippy::unwrap_used)]
+
+use std::time::Instant;
+
+use snip_draw::{
+    Color, Document, Input, Mods, Object, Redaction, Shape, ShapeKind, Stroke, Tool, ToolState,
+    default_style,
+};
+use snip_geometry::{Bitmap, PointF, Rect, RectF, Size};
+use snip_render::{
+    Backend, Renderer, ViewTransform, assert_picture, paint_document, paint_selection_frame,
+};
+
+const WHITE: [u8; 4] = [255, 255, 255, 255];
+const RED: Color = Color {
+    r: 0xe8,
+    g: 0x12,
+    b: 0x24,
+    a: 255,
+};
+const BLUE: Color = Color {
+    r: 0x00,
+    g: 0x78,
+    b: 0xd4,
+    a: 255,
+};
+const YELLOW: Color = Color {
+    r: 0xfc,
+    g: 0xe1,
+    b: 0x00,
+    a: 102,
+};
+
+fn p(x: f32, y: f32) -> PointF {
+    PointF { x, y }
+}
+
+fn stroke(points: Vec<PointF>, color: Color, width: f32, highlighter: bool) -> Object {
+    Object::Stroke(Stroke {
+        points,
+        color,
+        width,
+        highlighter,
+    })
+}
+
+fn doc(size: Size, objects: Vec<Object>) -> Document {
+    let mut d = Document::new(size);
+    for o in objects {
+        d.add(o);
+    }
+    d
+}
+
+/// The document painted whole on white.
+fn paint(
+    r: &Renderer,
+    d: &Document,
+    in_progress: Option<&Object>,
+    view: ViewTransform,
+    size: Size,
+) -> Bitmap {
+    let mut t = r.offscreen(size).unwrap();
+    let mut pt = t.begin().unwrap();
+    pt.clear(WHITE);
+    paint_document(&mut pt, None, d, in_progress, None, view);
+    pt.finish().unwrap();
+    t.read_back().unwrap()
+}
+
+fn zigzag(x0: f32, y0: f32, n: usize, step: f32, amp: f32) -> Vec<PointF> {
+    (0..n)
+        .map(|i| {
+            p(
+                x0 + i as f32 * step,
+                y0 + if i % 2 == 0 { 0.0 } else { amp },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn pen_widths() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let mut objects = Vec::new();
+    for (i, w) in [2.0, 4.0, 8.0].into_iter().enumerate() {
+        let y = 20.0 + i as f32 * 40.0;
+        objects.push(stroke(zigzag(10.0, y, 8, 12.0, 14.0), RED, w, false));
+        objects.push(stroke(zigzag(120.0, y, 8, 12.0, 14.0), BLUE, w, false));
+    }
+    objects.push(stroke(
+        vec![p(230.0, 30.0), p(230.0, 30.0)],
+        RED,
+        8.0,
+        false,
+    ));
+    let size = Size { w: 240, h: 140 };
+    let b = paint(&r, &doc(size, objects), None, ViewTransform::IDENTITY, size);
+    assert_picture("draw-pen", &b);
+}
+
+#[test]
+fn highlighter_does_not_darken_on_itself() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let x = stroke(
+        vec![p(10.0, 10.0), p(90.0, 90.0), p(90.0, 10.0), p(10.0, 90.0)],
+        YELLOW,
+        16.0,
+        true,
+    );
+    let size = Size { w: 100, h: 100 };
+    let b = paint(&r, &doc(size, vec![x]), None, ViewTransform::IDENTITY, size);
+    let crossing = b.pixel(50, 50).unwrap();
+    let single = b.pixel(30, 30).unwrap();
+    assert_eq!(crossing, single);
+    assert_ne!(single, WHITE);
+}
+
+#[test]
+fn highlighter_is_see_through() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let h = stroke(vec![p(0.0, 50.0), p(100.0, 50.0)], YELLOW, 16.0, true);
+    let size = Size { w: 100, h: 100 };
+    let b = paint(&r, &doc(size, vec![h]), None, ViewTransform::IDENTITY, size);
+    // 40 % yellow over white: blue goes down to about 60 %, red and green stay near full.
+    let [bl, g, rd, a] = b.pixel(50, 50).unwrap();
+    assert_eq!(a, 255);
+    assert!((150..=156).contains(&bl), "blue {bl}");
+    assert!(g > 240 && rd > 250, "{g} {rd}");
+}
+
+fn shape(kind: ShapeKind, a: PointF, b: PointF, fill: Option<Color>) -> Object {
+    Object::Shape(Shape {
+        kind,
+        a,
+        b,
+        outline: RED,
+        width: 4.0,
+        fill,
+        angle: 0.0,
+    })
+}
+
+#[test]
+fn shapes() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let objects = vec![
+        shape(ShapeKind::Rectangle, p(10.0, 10.0), p(70.0, 50.0), None),
+        shape(
+            ShapeKind::Rectangle,
+            p(160.0, 50.0),
+            p(90.0, 10.0),
+            Some(BLUE),
+        ),
+        shape(ShapeKind::Oval, p(10.0, 70.0), p(70.0, 110.0), None),
+        shape(ShapeKind::Oval, p(90.0, 70.0), p(160.0, 110.0), Some(BLUE)),
+        shape(ShapeKind::Line, p(10.0, 130.0), p(70.0, 170.0), None),
+        shape(ShapeKind::Arrow, p(90.0, 170.0), p(160.0, 130.0), None),
+        shape(ShapeKind::Arrow, p(180.0, 20.0), p(180.0, 160.0), None),
+    ];
+    let size = Size { w: 200, h: 180 };
+    let b = paint(&r, &doc(size, objects), None, ViewTransform::IDENTITY, size);
+    assert_picture("draw-shapes", &b);
+}
+
+#[test]
+fn redaction_is_opaque_black() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let box_ = Object::Redaction(Redaction {
+        rect: RectF {
+            left: 10.0,
+            top: 10.0,
+            right: 30.0,
+            bottom: 20.0,
+        },
+    });
+    let size = Size { w: 40, h: 30 };
+    let b = paint(
+        &r,
+        &doc(size, vec![box_]),
+        None,
+        ViewTransform::IDENTITY,
+        size,
+    );
+    for (x, y) in [(10, 10), (20, 15), (29, 19)] {
+        assert_eq!(b.pixel(x, y), Some([0, 0, 0, 255]), "{x},{y}");
+    }
+    assert_eq!(b.pixel(9, 15), Some(WHITE));
+    assert_eq!(b.pixel(30, 15), Some(WHITE));
+}
+
+#[test]
+fn view_transform_scales() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let line = stroke(vec![p(10.0, 20.0), p(20.0, 20.0)], RED, 2.0, false);
+    let size = Size { w: 60, h: 60 };
+    let view = ViewTransform {
+        scale: 2.0,
+        offset: p(0.0, 0.0),
+    };
+    let b = paint(
+        &r,
+        &doc(Size { w: 30, h: 30 }, vec![line]),
+        None,
+        view,
+        size,
+    );
+    let red = [0x24, 0x12, 0xe8, 255];
+    for x in [20, 30, 39] {
+        assert_eq!(b.pixel(x, 39), Some(red), "x {x}");
+    }
+    assert_eq!(b.pixel(46, 39), Some(WHITE));
+    assert_eq!(b.pixel(14, 39), Some(WHITE));
+}
+
+#[test]
+fn to_target_rounds_outwards_with_a_pixel_for_smoothing() {
+    let v = ViewTransform {
+        scale: 1.5,
+        offset: p(1.0, 2.0),
+    };
+    let t = v.to_target(RectF {
+        left: 0.2,
+        top: 0.0,
+        right: 1.0,
+        bottom: 2.0,
+    });
+    // 1.3..2.5 across, 2.0..5.0 down, outwards, then one pixel more each side.
+    assert_eq!(
+        t,
+        Rect {
+            left: 0,
+            top: 1,
+            right: 4,
+            bottom: 6
+        }
+    );
+}
+
+/// 60 000 points, 2 px apart, back and forth across 1000 x 600.
+fn long_stroke() -> Object {
+    let points = (0..60_000)
+        .map(|i| {
+            let row = i / 500;
+            let col = i % 500;
+            let x = if row % 2 == 0 { col } else { 499 - col };
+            p(x as f32 * 2.0, row as f32 * 5.0)
+        })
+        .collect();
+    stroke(points, RED, 4.0, false)
+}
+
+#[test]
+fn long_stroke_paints_fast() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 1000, h: 600 };
+    let d = doc(size, vec![long_stroke()]);
+    let mut t = r.offscreen(size).unwrap();
+    let mut times = Vec::new();
+    for _ in 0..4 {
+        let start = Instant::now();
+        let mut pt = t.begin().unwrap();
+        pt.clear(WHITE);
+        paint_document(&mut pt, None, &d, None, None, ViewTransform::IDENTITY);
+        pt.finish().unwrap();
+        times.push(start.elapsed());
+    }
+    let near = RectF {
+        left: 500.0,
+        top: 300.0,
+        right: 520.0,
+        bottom: 320.0,
+    };
+    // The best of three, as for the whole repaint: one run can be slowed by other work on
+    // the machine (2.1 ms once in a full parallel run, 2026-11-27).
+    let clipped = (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let mut pt = t.begin().unwrap();
+            pt.clip(near, |pt| {
+                pt.fill_rect(near, WHITE);
+                paint_document(pt, None, &d, None, None, ViewTransform::IDENTITY);
+            });
+            pt.finish().unwrap();
+            start.elapsed()
+        })
+        .min()
+        .unwrap();
+    let cached = times[1..].iter().min().unwrap();
+    eprintln!("long stroke paints: {times:?}, clipped to 20 x 20: {clipped:?}");
+    // What drawing costs per frame: a small area repainted over the whole stroke.
+    assert!(
+        clipped.as_secs_f64() * 1000.0 < 2.0,
+        "clipped paint {clipped:?}"
+    );
+    // A whole repaint (undo, zoom) from the kept tessellation; without it, about 25 ms.
+    // The software renderer spends ~6 ms filling the pixels (hardware: ~3.6 ms).
+    assert!(
+        cached.as_secs_f64() * 1000.0 < 12.0,
+        "cached paint {cached:?}"
+    );
+}
+
+#[test]
+fn a_drawn_stroke_s_points_are_read_once_however_often_it_is_painted() {
+    // A frame's cost does not grow with the points drawn.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 1000, h: 600 };
+    let d = doc(size, vec![long_stroke(), long_stroke()]);
+    let mut t = r.offscreen(size).unwrap();
+    for _ in 0..3 {
+        let mut pt = t.begin().unwrap();
+        pt.clear(WHITE);
+        paint_document(&mut pt, None, &d, None, None, ViewTransform::IDENTITY);
+        pt.finish().unwrap();
+    }
+    assert_eq!(t.ink_summaries_made(), 2);
+}
+
+#[test]
+fn a_stroke_being_drawn_keeps_only_its_finished_chunks() {
+    // Nothing piles up while the last chunk grows. Its points
+    // change on each move, so it is stroked plainly, not tessellated and kept: making a
+    // tessellation took 2-3 ms now and then (a graphics allocation), and
+    // 2-10 ms each move on a scribble.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 300, h: 120 };
+    let mut d = Document::new(size);
+    let mut tools = ToolState::new(default_style());
+    tools.set_tool(Tool::Pen);
+    let mut t = r.offscreen(size).unwrap();
+    tools.on_input(&mut d, Input::Down(p(10.0, 60.0)), Mods::default());
+    for i in 1..=1000 {
+        let a = i as f32 * 0.07;
+        let at = p(10.0 + i as f32 * 0.25, 60.0 + 40.0 * a.sin());
+        tools.on_input(&mut d, Input::Move(at), Mods::default());
+        let mut pt = t.begin().unwrap();
+        pt.clear(WHITE);
+        paint_document(
+            &mut pt,
+            None,
+            &d,
+            tools.in_progress(),
+            None,
+            ViewTransform::IDENTITY,
+        );
+        pt.finish().unwrap();
+        let points = match tools.in_progress() {
+            Some(Object::Stroke(s)) => s.points.len(),
+            _ => 0,
+        };
+        // A chunk is finished once it has all its segments.
+        let finished = (points - 1) / snip_draw::INK_CHUNK;
+        let kept = t.kept().1;
+        assert!(
+            kept <= finished,
+            "move {i}: {kept} kept for {finished} finished chunks"
+        );
+    }
+}
+
+#[test]
+fn partial_paint_matches_full_paint() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    // Just long enough for two ink chunks completed during the stroke and a third ending
+    // it (each is repainted whole once, when complete, and the
+    // last at the end). Every move paints, so each adds a point: a step of 1.2 px along
+    // loops of radius 20 drifting right, which keeps the repainted chunks small.
+    let moves = 2 * snip_draw::INK_CHUNK + 16;
+    let size = Size { w: 200, h: 120 };
+    let view = ViewTransform::IDENTITY;
+    for tool in [Tool::Pen, Tool::Highlighter] {
+        let mut d = Document::new(size);
+        let mut tools = ToolState::new(default_style());
+        tools.set_tool(tool);
+        let mut t = r.offscreen(size).unwrap();
+        let mut pt = t.begin().unwrap();
+        pt.clear(WHITE);
+        pt.finish().unwrap();
+        let mut inputs = vec![Input::Down(p(10.0, 60.0))];
+        for i in 1..=moves {
+            let a = i as f32 * 0.06;
+            inputs.push(Input::Move(p(
+                30.0 - 20.0 * a.cos() + i as f32 * 0.1,
+                60.0 + 20.0 * a.sin(),
+            )));
+        }
+        inputs.push(Input::Up(p(190.0, 60.0)));
+        for input in inputs {
+            tools.on_input(&mut d, input, Mods::default());
+            let Some(area) = tools.changed_area() else {
+                continue;
+            };
+            let part = view.to_target(area);
+            let clip = RectF {
+                left: part.left as f32,
+                top: part.top as f32,
+                right: part.right as f32,
+                bottom: part.bottom as f32,
+            };
+            let mut pt = t.begin().unwrap();
+            pt.clip(clip, |pt| {
+                pt.fill_rect(clip, WHITE);
+                paint_document(pt, None, &d, tools.in_progress(), tools.hidden(), view);
+            });
+            pt.finish().unwrap();
+        }
+        let points = match d.objects().next() {
+            Some((_, Object::Stroke(s))) => s.points.len(),
+            _ => 0,
+        };
+        assert!(points > 2 * snip_draw::INK_CHUNK, "{points} points");
+        let parts = t.read_back().unwrap();
+        let whole = paint(&r, &d, None, view, size);
+        let diffs: Vec<_> = (0..size.h)
+            .flat_map(|y| (0..size.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| parts.pixel(x, y) != whole.pixel(x, y))
+            .map(|(x, y)| (x, y, parts.pixel(x, y), whole.pixel(x, y)))
+            .collect();
+        assert!(
+            diffs.is_empty(),
+            "{tool:?}: {} pixels differ from the whole painting, first {:?}",
+            diffs.len(),
+            &diffs[..diffs.len().min(6)]
+        );
+    }
+}
+
+#[test]
+fn selection_frame() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let rect = shape(ShapeKind::Rectangle, p(20.0, 20.0), p(80.0, 60.0), None);
+    let arrow = shape(ShapeKind::Arrow, p(110.0, 70.0), p(170.0, 20.0), None);
+    let size = Size { w: 190, h: 90 };
+    let d = doc(size, vec![rect.clone(), arrow.clone()]);
+    let mut t = r.offscreen(size).unwrap();
+    let mut pt = t.begin().unwrap();
+    pt.clear(WHITE);
+    paint_document(&mut pt, None, &d, None, None, ViewTransform::IDENTITY);
+    let accent = [0xd4, 0x78, 0x00, 255];
+    paint_selection_frame(&mut pt, &rect, ViewTransform::IDENTITY, accent, 1.0);
+    paint_selection_frame(&mut pt, &arrow, ViewTransform::IDENTITY, accent, 1.0);
+    pt.finish().unwrap();
+    assert_picture("draw-selection", &t.read_back().unwrap());
+}

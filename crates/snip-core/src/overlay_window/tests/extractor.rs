@@ -1,0 +1,374 @@
+//! The Text extractor on the overlay: Win+Shift+T's rectangle, its text
+//! recognised when the drag ends. The recogniser is the stand-in of the scan tests.
+
+use super::super::extractor::{Extraction, GLOW_HELD, shows_at};
+use super::*;
+
+/// A hidden Text extractor overlay with `options`, text on (the stand-in recogniser), with
+/// Windows' "Animation effects" as `animations`.
+fn extractor_with(options: ExtractorOptions, animations: bool) -> Overlay {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), animations);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.text = TextActions::with_submit(true, keep_job);
+        state.text_sink = Some(TextSink::new(|_| {}));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_extractor(frozen, options, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    take_jobs();
+    overlay
+}
+
+fn extractor(options: ExtractorOptions) -> Overlay {
+    extractor_with(options, false)
+}
+
+/// Drags a rectangle from `from` to `to`, and turns the loop until its pixels have gone
+/// to the recogniser: the job.
+fn drag(overlay: &mut Overlay, from: Point, to: Point) -> snip_ocr::Job {
+    overlay.state.borrow_mut().on_down(from);
+    overlay.state.borrow_mut().on_move(to, true);
+    overlay.state.borrow_mut().on_up(to);
+    wait_for_job(overlay)
+}
+
+/// Starts the glow's clock now, as if the drag had ended this moment (the read back of a
+/// test's pixels may take a while under load): when what the scan found shows if it is
+/// answered now.
+fn released_now(overlay: &Overlay) -> Instant {
+    let now = Instant::now();
+    let mut state = overlay.state.borrow_mut();
+    let s = state.session.as_mut().unwrap();
+    assert!(s.extraction.glow.is_some(), "the drag's release glows");
+    s.extraction.glow = Some(now);
+    now + GLOW_HELD
+}
+
+/// The extractor's next step at `at`, as the frame or the timer then takes it.
+fn due(overlay: &Overlay, at: Instant) {
+    overlay.state.borrow_mut().extractor_due(at);
+}
+
+fn words_shown(overlay: &Overlay) -> bool {
+    let state = overlay.state.borrow();
+    state.session.as_ref().unwrap().extraction.shown
+}
+
+fn toast_shown(overlay: &Overlay) -> bool {
+    let state = overlay.state.borrow();
+    state.session.as_ref().unwrap().toast.is_some()
+}
+
+/// "Hello world" on one line and "Bye" under it.
+fn two_lines() -> snip_text::Recognised {
+    let mut words = hello_world();
+    let bye = words_at(&[("Bye", 10.0, 50.0)]);
+    words.lines.extend(bye.lines);
+    words
+}
+
+const MS: Duration = Duration::from_millis(1);
+
+/// Clicks the bar's `id`.
+fn click_bar(overlay: &mut Overlay, id: ControlId) {
+    let p = bar_point(overlay, id);
+    click_at(overlay, p);
+}
+
+fn bar_state(overlay: &Overlay, id: ControlId) -> Option<ControlState> {
+    let state = overlay.state.borrow();
+    let bar = &state.session.as_ref()?.bar;
+    bar.controls.iter().find(|c| c.id == id).map(|c| c.state)
+}
+
+#[test]
+fn what_the_scan_found_shows_once_the_glow_has_shown_300_ms() {
+    let released = Instant::now();
+    // Read in 50 ms: shown at 300 ms. Read in 420 ms: shown then.
+    assert_eq!(shows_at(released, released + 50 * MS), released + 300 * MS);
+    assert_eq!(shows_at(released, released + 420 * MS), released + 420 * MS);
+}
+
+#[test]
+fn with_auto_copy_the_drag_copies_all_the_text_and_the_overlay_closes() {
+    for (remove_line_breaks, want) in [(true, "Hello world Bye"), (false, "Hello world\r\nBye")] {
+        let mut overlay = extractor(ExtractorOptions {
+            auto_copy: true,
+            remove_line_breaks,
+        });
+        // Its own bar: the two switches, Copy all text and Close; no toolbar ever.
+        let ids: Vec<ControlId> = {
+            let state = overlay.state.borrow();
+            let bar = &state.session.as_ref().unwrap().bar;
+            bar.controls.iter().map(|c| c.id).collect()
+        };
+        use ControlId::*;
+        assert_eq!(
+            ids,
+            [
+                ExtractorAutoCopy,
+                ExtractorRemoveLineBreaks,
+                CopyAllText,
+                Close
+            ]
+        );
+        let job = drag(&mut overlay, at(200, 200), at(800, 600));
+        assert!(!job.qr, "the Text extractor reads no QR codes");
+        assert_eq!(job.picture.size, Size { w: 601, h: 401 });
+        assert!(scan_text_on(&overlay));
+        answer(&mut overlay, &job, two_lines());
+        assert!(!overlay.is_open());
+        let text = match overlay.take_result() {
+            Some((OverlayResult::TextCopied { text, .. }, _)) => Some(text),
+            _ => None,
+        };
+        assert_eq!(text.as_deref(), Some(want));
+        // The overlay copies nothing itself (Core does), and the picture is never copied.
+        assert!(copied_on_click().is_empty());
+        // The rectangle is not what the next Win+Shift+S starts with.
+        assert_eq!(overlay.last_choices(), None);
+        settle_frames(&mut overlay);
+    }
+}
+
+#[test]
+fn with_auto_copy_the_text_goes_at_once_and_the_glow_holds_the_windows_until_300_ms() {
+    let mut overlay = extractor_with(
+        ExtractorOptions {
+            auto_copy: true,
+            remove_line_breaks: true,
+        },
+        true,
+    );
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    let held_until = released_now(&overlay);
+    answer(&mut overlay, &job, two_lines());
+    // The text is Core's for the clipboard now, not at 300 ms.
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::TextCopied { .. }, _))
+    ));
+    let held = |o: &Overlay| o.state.borrow().exit.as_ref().and_then(|e| e.held);
+    assert_eq!(held(&overlay), Some(held_until));
+    assert!(overlay.is_fading());
+    // Its bar fades out over 83 ms while the "Text copied" toast comes in over it (a
+    // cross-fade): once the exit's first frame is shown, the toast may come.
+    let leaving = |o: &Overlay, ms: u64| {
+        let state = o.state.borrow();
+        let e = state.exit.as_ref().unwrap();
+        let since = e.leaving.as_ref().map(|(_, since)| *since).unwrap();
+        e.leaving_at(since + Duration::from_millis(ms))
+            .map(|(_, opacity)| opacity)
+    };
+    assert_eq!(leaving(&overlay, 0), Some(1.0));
+    // Fast out (decelerate): mostly gone at half its time, so the toast never shows over it.
+    assert!(leaving(&overlay, 41).is_some_and(|o| o > 0.0 && o < 0.25));
+    assert_eq!(leaving(&overlay, 83), None);
+    settle_until_exit_shown(&mut overlay);
+    due(&overlay, held_until - MS);
+    assert_eq!(held(&overlay), Some(held_until));
+    // At 300 ms the dim fades out, the glow with it.
+    due(&overlay, held_until);
+    assert!(overlay.is_fading() && held(&overlay).is_none());
+    overlay.end_exit();
+}
+
+/// Turns the loop until the windows have shown the exit's frame, without the bars.
+fn settle_until_exit_shown(overlay: &mut Overlay) {
+    let shown = run_until(overlay, Duration::from_secs(1), |o| !o.exit_needs_frames());
+    assert!(shown, "the frame without the bars never showed");
+}
+
+#[test]
+fn without_auto_copy_the_words_stay_to_select_copy_or_drag_anew() {
+    let mut overlay = extractor(ExtractorOptions {
+        auto_copy: false,
+        remove_line_breaks: true,
+    });
+    assert_eq!(
+        bar_state(&overlay, ControlId::CopyAllText),
+        Some(ControlState::Disabled)
+    );
+    // No text: the area glows its time, then goes; the toast says so, and the overlay stays.
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    let shows = released_now(&overlay);
+    answer(&mut overlay, &job, snip_text::Recognised::default());
+    due(&overlay, shows - MS);
+    assert!(selection_and_strip(&overlay).0.is_some() && !toast_shown(&overlay));
+    due(&overlay, shows);
+    assert!(overlay.is_open());
+    assert!(toast_shown(&overlay));
+    assert_eq!(hint_text(&overlay), None);
+    assert_eq!(selection_and_strip(&overlay).0, None);
+    // A new drag reads another area; its words show once it has glowed its time, and
+    // stay to select. "Copy all text" works as soon as they are read.
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    let shows = released_now(&overlay);
+    answer(&mut overlay, &job, two_lines());
+    assert_eq!(
+        bar_state(&overlay, ControlId::CopyAllText),
+        Some(ControlState::Normal)
+    );
+    assert!(!words_shown(&overlay));
+    due(&overlay, shows);
+    assert!(words_shown(&overlay));
+    assert!(overlay.is_open() && scan_text_on(&overlay));
+    // Copy all text, on one line; the overlay stays.
+    click_bar(&mut overlay, ControlId::CopyAllText);
+    assert_eq!(copied_on_click(), vec!["Hello world Bye".to_owned()]);
+    assert_eq!(toast_says(&overlay), Some(as_toast("Text copied")));
+    // A press on "Hello" selects it; Ctrl+C copies it, never the picture.
+    overlay.state.borrow_mut().on_down(at(215, 220));
+    overlay.state.borrow_mut().on_up(at(220, 220));
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+    assert_eq!(copied_on_click(), vec!["Hello".to_owned()]);
+    // Enter and Ctrl+S neither copy nor save it.
+    overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS);
+    overlay.state.borrow_mut().on_key(u16::from(b'S'), CTRL);
+    assert!(overlay.is_open() && overlay.take_result().is_none());
+    // A switch turns over on the bar and goes to Core for the settings.
+    click_bar(&mut overlay, ControlId::ExtractorRemoveLineBreaks);
+    assert_eq!(
+        overlay.take_extractor_change(),
+        Some(ExtractorOptions {
+            auto_copy: false,
+            remove_line_breaks: false,
+        })
+    );
+    assert_eq!(overlay.take_extractor_change(), None);
+    click_bar(&mut overlay, ControlId::CopyAllText);
+    assert_eq!(copied_on_click(), vec!["Hello world\r\nBye".to_owned()]);
+    // A drag outside the area starts a new one; its words go.
+    let job = drag(&mut overlay, at(900, 100), at(1100, 300));
+    assert_eq!(job.picture.size, Size { w: 201, h: 201 });
+    assert!(!words_shown(&overlay));
+    // Esc closes it.
+    overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Cancelled, _))
+    ));
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_held_no_text_toast_takes_no_frames_and_its_leaving_rides_a_held_drags_frames() {
+    let leaves = snip_render::toast_leaves(snip_render::ToastKind::Note.hold(), None, true);
+    let mut overlay = extractor_with(
+        ExtractorOptions {
+            auto_copy: false,
+            remove_line_breaks: false,
+        },
+        true,
+    );
+    // Without the magnifier while selecting: its fade-in as the drag below starts (the
+    // test's pointer never hovered first) would give that frame something to paint.
+    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    let shows = released_now(&overlay);
+    answer(&mut overlay, &job, snip_text::Recognised::default());
+    due(&overlay, shows);
+    assert!(toast_shown(&overlay));
+    let toast_since = |o: &Overlay, since: Instant| {
+        let mut state = o.state.borrow_mut();
+        if let Some(t) = &mut state.session.as_mut().unwrap().toast {
+            t.since = since;
+        }
+    };
+    // Come in and held: the toast wants no frames.
+    toast_since(&overlay, Instant::now() - Duration::from_secs(1));
+    settle_frames(&mut overlay);
+    assert!(toast_shown(&overlay));
+    // A new drag, held still after a frame: its signal was taken with nothing to paint.
+    overlay.state.borrow_mut().on_down(at(100, 100));
+    overlay.state.borrow_mut().on_move(at(300, 200), true);
+    turn(&mut overlay);
+    let h = pacer_signal(&overlay);
+    overlay.state.borrow_mut().windows[0].stale = true;
+    overlay.on_frame(Some(h));
+    assert!(overlay.state.borrow().windows[0].signal_taken);
+    // The toast starts to leave on its timer: no frame of its own, the drag's next one.
+    toast_since(
+        &overlay,
+        Instant::now() - leaves - Duration::from_millis(30),
+    );
+    let held = paints(&overlay);
+    overlay.state.borrow_mut().on_extract_timer();
+    assert_eq!(paints(&overlay), held);
+    assert!(overlay.state.borrow().windows[0].stale);
+    let clock: Vec<HANDLE> = snip_render::window::transient::request_frame();
+    assert_eq!(overlay.frame_waits(), Some(clock.clone()));
+    overlay.on_frame(clock.first().copied());
+    assert_eq!(paints(&overlay), held + 1);
+    overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS);
+    overlay.end_exit();
+}
+
+#[test]
+fn a_no_text_result_shows_the_shared_toast_under_the_extractor_s_bar() {
+    let mut overlay = extractor_with(
+        ExtractorOptions {
+            auto_copy: false,
+            remove_line_breaks: false,
+        },
+        true,
+    );
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    let shows = released_now(&overlay);
+    answer(&mut overlay, &job, snip_text::Recognised::default());
+    due(&overlay, shows);
+    assert_eq!(
+        toast_says(&overlay).as_deref(),
+        Some("There was no text detected")
+    );
+    assert_eq!(toast_kind(&overlay), Some(snip_render::ToastKind::Note));
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref().unwrap();
+    let toast = super::super::extractor::session_toast(s, &state.layout, Instant::now()).unwrap();
+    assert_eq!(toast.anchor.bar, s.bar.rect);
+    assert_eq!(toast.anchor.side, snip_render::ToastSide::Below);
+}
+
+#[test]
+fn with_auto_copy_and_no_animations_the_bar_goes_at_once_for_the_toast() {
+    let mut overlay = extractor(ExtractorOptions {
+        auto_copy: true,
+        remove_line_breaks: true,
+    });
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    released_now(&overlay);
+    answer(&mut overlay, &job, two_lines());
+    {
+        let state = overlay.state.borrow();
+        let e = state.exit.as_ref().expect("held");
+        assert!(e.held.is_some());
+        assert!(e.leaving.is_none() && e.leaving_at(Instant::now()).is_none());
+    }
+    settle_until_exit_shown(&mut overlay);
+    overlay.end_exit();
+}
+
+/// Scan text's glow on the overlay's selection: a scan that ends within 167 ms never shows
+/// it; a slower one's fades out from its end (or goes at once with Windows' "Animation
+/// effects" off).
+#[test]
+fn a_scan_glows_only_when_slow_and_fades_out_at_its_end() {
+    let t0 = Instant::now();
+    let mut e = Extraction::default();
+    e.scan_started(t0);
+    e.scan_ended(t0 + Duration::from_millis(100), true);
+    assert_eq!(e.scan, None);
+    e.scan_started(t0);
+    let end = t0 + Duration::from_millis(400);
+    e.scan_ended(end, true);
+    assert_eq!(e.scan, Some((t0, Some(end))));
+    let glow = |at| snip_render::scan_glow(t0, Some(end), at, true);
+    assert!(glow(end).is_some());
+    assert!(glow(end + snip_render::GLOW_FADE).is_none());
+    e.scan_started(t0);
+    e.scan_ended(end, false);
+    assert_eq!(e.scan, None);
+}

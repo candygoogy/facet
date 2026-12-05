@@ -1,0 +1,1325 @@
+//! Painting only what changed in the overlay's marks layer: a frame painted part by part
+//! over the one before must come out as the same frame painted whole. Off-screen, on the
+//! software backend, over a made-up picture (never a capture).
+
+// Test helpers outside `#[test]` functions unwrap too.
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::panic, reason = "a test fails by panicking")]
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use snip_draw::{Color, Document, Object, Stroke, default_style};
+use snip_geometry::{
+    Bitmap, Layout, Mode, Monitor, MonitorId, Point, PointF, Pointer, Rect, Selection, Size,
+    WindowInfo,
+};
+use snip_render::{
+    Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ControlId, ControlState, DrawingView,
+    Flyout, FlyoutKind, Highlights, LensView, LensZoom, MarkupView, Motion, OverlayView, Renderer,
+    START_OVER_HINT, TextView, Tooltip, WordLines, capture_bar, changed_parts, flyout, footprint,
+    hint_beside, lens, paint_marks, paint_marks_parts, qr_chip, selection_strip, tooltip_for,
+};
+use snip_text::{Line, Recognised, Word, WordIndex};
+
+const W: u32 = 1280;
+const H: u32 = 800;
+const MONITOR: Rect = Rect {
+    left: 0,
+    top: 0,
+    right: W as i32,
+    bottom: H as i32,
+};
+
+fn monitor() -> Monitor {
+    Monitor {
+        id: MonitorId(1),
+        bounds: MONITOR,
+        scale_percent: 125,
+        hdr: false,
+    }
+}
+
+/// A gradient with a hard-edged checker, so any stale or shifted pixel shows.
+fn pattern() -> Bitmap {
+    let mut b = Bitmap::new(Size { w: W, h: H });
+    for y in 0..H {
+        for x in 0..W {
+            let check = ((x / 16) + (y / 16)) % 2 == 0;
+            let rgb = [
+                (x * 255 / W) as u8,
+                (y * 255 / H) as u8,
+                if check { 0xe0 } else { 0x30 },
+            ];
+            let at = ((y * W + x) * 4) as usize;
+            b.bgra[at..at + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], 0xff]);
+        }
+    }
+    b
+}
+
+/// One frame's state.
+#[derive(Clone)]
+struct Frame {
+    selection: Selection,
+    bar: Bar,
+    strip: Option<Bar>,
+    focus: Option<ControlId>,
+    label: Option<String>,
+    /// Quick markup's drawing, its revision and what changed since the frame before.
+    doc: Document,
+    revision: u64,
+    dirty: Option<Rect>,
+    flyout: Option<Flyout>,
+    /// The flyout's rows blending and its knobs sliding.
+    flyout_blends: Vec<Blend>,
+    knobs: Vec<(ControlId, f32)>,
+    /// The selection's border flash, and the start-over hint.
+    flash: Option<f32>,
+    hint: Option<Tooltip>,
+    hint_fade: Option<f32>,
+    /// A bar button's tooltip.
+    tooltip: Option<Tooltip>,
+    /// Scan text's QR chips, and the code outlined for the chip under the pointer.
+    chips: Vec<Chip>,
+    outline: Option<Rect>,
+    /// Scan text's words and their lines, where the read picture's top-left lies, the
+    /// words selected and the revision of both.
+    words: Option<(Arc<Recognised>, Arc<WordLines>, Point)>,
+    selected: Option<(WordIndex, WordIndex)>,
+    text_revision: u64,
+    /// The highlights' and the chips' fades in, and what went and still fades out.
+    words_fade: Option<f32>,
+    words_ghost: Option<(Arc<Highlights>, f32)>,
+    chips_fade: Option<f32>,
+    chips_ghost: Option<(Arc<Vec<Chip>>, f32)>,
+    /// The lens while selecting, and the size label's fade as it steps aside.
+    lens: Option<LensView>,
+    label_fade: Option<f32>,
+}
+
+impl Frame {
+    fn new(mode: Mode, windows: Vec<WindowInfo>) -> Frame {
+        let layout = Layout::new(vec![monitor()]).unwrap();
+        Frame {
+            selection: Selection::new(mode, layout, windows, 10),
+            bar: capture_bar(&monitor(), mode, true, false, false),
+            strip: None,
+            focus: None,
+            label: None,
+            doc: Document::new(Size { w: W, h: H }),
+            revision: 0,
+            dirty: None,
+            flyout: None,
+            flyout_blends: Vec::new(),
+            knobs: Vec::new(),
+            flash: None,
+            hint: None,
+            hint_fade: None,
+            tooltip: None,
+            chips: Vec::new(),
+            outline: None,
+            words: None,
+            selected: None,
+            text_revision: 0,
+            words_fade: None,
+            words_ghost: None,
+            chips_fade: None,
+            chips_ghost: None,
+            lens: None,
+            label_fade: None,
+        }
+    }
+
+    /// `o` added to the drawing, its area marked changed.
+    fn draw(mut self, o: Object) -> Frame {
+        let b = snip_draw::bounds(&o);
+        self.doc.add(o);
+        self.revision += 1;
+        self.dirty = Some(Rect {
+            left: b.left.floor() as i32 - 1,
+            top: b.top.floor() as i32 - 1,
+            right: b.right.ceil() as i32 + 1,
+            bottom: b.bottom.ceil() as i32 + 1,
+        });
+        self
+    }
+
+    /// The pointer events, and the size label of a rectangle, as the overlay sets it.
+    fn pointer(mut self, events: &[Pointer]) -> Frame {
+        for e in events {
+            self.selection.on_pointer(*e);
+        }
+        let r = self.selection.region().and_then(|r| match r {
+            snip_geometry::Region::Rect(r) => Some(*r),
+            snip_geometry::Region::Path(_) => None,
+        });
+        self.label = r
+            .or_else(|| self.selection.dragging_rect())
+            .map(|r| format!("{} x {}", r.width(), r.height()));
+        self
+    }
+
+    fn view<'a>(&'a self, backdrop: &'a Backdrop) -> OverlayView<'a> {
+        OverlayView {
+            selection: &self.selection,
+            bar: &self.bar,
+            strip: self.strip.as_ref(),
+            focus: self.focus,
+            monitor: MONITOR,
+            dim: 0.6,
+            size_label: self.label.clone(),
+            dark: true,
+            accent: [0xd4, 0x78, 0x00, 0xff],
+            motion: Motion {
+                border_flash: self.flash,
+                hint_fade: self.hint_fade,
+                words_fade: self.words_fade,
+                words_ghost: self.words_ghost.clone(),
+                chips_fade: self.chips_fade,
+                chips_ghost: self.chips_ghost.clone(),
+                flyout_blends: self.flyout_blends.clone(),
+                knobs: self.knobs.clone(),
+                ..Motion::SETTLED
+            },
+            backdrop,
+            transparency: true,
+            exiting: false,
+            markup: MarkupView {
+                drawing: Some(DrawingView {
+                    doc: &self.doc,
+                    in_progress: None,
+                    hidden: None,
+                    selected: None,
+                    handle_scale: 1.0,
+                    revision: self.revision,
+                    dirty: self.dirty.as_ref().map(std::slice::from_ref),
+                }),
+                flyout: self.flyout.as_ref(),
+                toast: None,
+                scan_glow: None,
+                notice: None,
+                tooltip: self.tooltip.as_ref(),
+                key_tips: None,
+                magnifier: None,
+                lens: self.lens,
+                label_fade: self.label_fade,
+                hint: self.hint.as_ref(),
+                text: self.words.as_ref().map(|(words, lines, origin)| TextView {
+                    words,
+                    lines,
+                    selected: self.selected,
+                    origin: *origin,
+                    revision: self.text_revision,
+                }),
+                chips: Some(ChipsView {
+                    chips: &self.chips,
+                    hovered: None,
+                    outline: self.outline,
+                }),
+                extractor: None,
+            },
+        }
+    }
+}
+
+fn pen(points: &[(f32, f32)]) -> Object {
+    Object::Stroke(Stroke {
+        points: points.iter().map(|&(x, y)| PointF { x, y }).collect(),
+        color: Color {
+            r: 0xe8,
+            g: 0x11,
+            b: 0x23,
+            a: 0xff,
+        },
+        width: 4.0,
+        highlighter: false,
+    })
+}
+
+fn selected_with_a_drawing() -> Frame {
+    Frame::new(Mode::Rectangle, Vec::new())
+        .pointer(&[
+            Pointer::Down(at(200, 200)),
+            Pointer::Move(at(800, 600)),
+            Pointer::Up(at(800, 600)),
+        ])
+        .draw(pen(&[(250.5, 250.5), (500.5, 400.5), (700.5, 300.5)]))
+}
+
+#[test]
+fn a_stroke_added_repaints_only_its_area() {
+    let before = selected_with_a_drawing();
+    let after = before.clone().draw(pen(&[(300.5, 500.5), (340.5, 520.5)]));
+    let changed = check(&before, &after);
+    assert!(covered(&changed) < 80 * 50, "{changed:?}");
+}
+
+#[test]
+fn a_drawing_stays_put_when_the_selection_shrinks_and_moves() {
+    let before = selected_with_a_drawing();
+    let mut after = before.clone();
+    after.dirty = None;
+    after.selection.on_pointer(Pointer::Down(at(800, 600)));
+    after.selection.on_pointer(Pointer::Move(at(520, 420)));
+    after.selection.on_pointer(Pointer::Up(at(520, 420)));
+    check(&before, &after);
+    let mut moved = after.clone();
+    moved.selection.on_pointer(Pointer::Down(at(400, 300)));
+    moved.selection.on_pointer(Pointer::Move(at(700, 330)));
+    moved.selection.on_pointer(Pointer::Up(at(700, 330)));
+    check(&after, &moved);
+}
+
+#[test]
+fn the_drawing_going_away_repaints_its_clip() {
+    let before = selected_with_a_drawing();
+    let mut after = before.clone();
+    after.doc.undo();
+    after.revision += 1;
+    check(&before, &after);
+}
+
+#[test]
+fn a_flyout_opening_repaints_only_around_it() {
+    let before = selected_with_a_drawing();
+    let mut after = before.clone();
+    let anchor = Rect {
+        left: 600,
+        top: 610,
+        right: 650,
+        bottom: 660,
+    };
+    after.flyout = Some(flyout(
+        FlyoutKind::Pen,
+        anchor,
+        MONITOR,
+        125,
+        &default_style(),
+    ));
+    let changed = check(&before, &after);
+    assert!(
+        covered(&changed) < u64::from(W) * u64::from(H) / 3,
+        "{changed:?}"
+    );
+}
+
+#[test]
+fn a_flyout_row_blending_and_its_knob_sliding_repaint_by_parts() {
+    let mut before = selected_with_a_drawing();
+    let anchor = Rect {
+        left: 600,
+        top: 610,
+        right: 650,
+        bottom: 660,
+    };
+    let kind = FlyoutKind::Redact {
+        emails: true,
+        phones: false,
+    };
+    let f = flyout(kind, anchor, MONITOR, 125, &default_style());
+    before.flyout = Some(f);
+    let mut after = before.clone();
+    // Halfway out of its hover, its knob halfway across.
+    after.flyout_blends = vec![Blend {
+        id: ControlId::RedactEmails,
+        from: ControlState::Hovered,
+        t: 0.5,
+    }];
+    after.knobs = vec![(ControlId::RedactEmails, 0.5)];
+    // Painted by parts as whole (the bars' areas, the flyout's among them), not whole.
+    let changed = check(&before, &after);
+    assert!(
+        covered(&changed) < u64::from(W) * u64::from(H) / 3,
+        "{changed:?}"
+    );
+}
+
+#[test]
+fn the_border_flash_repaints_only_along_the_edge() {
+    let before = selected_with_a_drawing();
+    let mut after = before.clone();
+    after.dirty = None;
+    after.flash = Some(0.6);
+    let changed = check(&before, &after);
+    // Bands just outside the 600 x 400 selection's edges, as deep as the glow reaches
+    // (45 DIPs, 57 px at 125 %), not its inside.
+    assert!(
+        covered(&changed) < 2 * (600 + 400 + 2 * 60) * 60,
+        "{changed:?}"
+    );
+    let mut gone = after.clone();
+    gone.flash = None;
+    check(&after, &gone);
+}
+
+#[test]
+fn the_start_over_hint_repaints_only_around_itself() {
+    let before = selected_with_a_drawing();
+    let mut after = before.clone();
+    after.dirty = None;
+    after.hint = Some(hint_beside(
+        START_OVER_HINT,
+        0.0,
+        at(1000, 650),
+        MONITOR,
+        100,
+    ));
+    let changed = check(&before, &after);
+    assert!(covered(&changed) < 400 * 150, "{changed:?}");
+    // Each step of its fade repaints only it too.
+    let mut fading = after.clone();
+    fading.hint_fade = Some(0.5);
+    let changed = check(&after, &fading);
+    assert!(covered(&changed) < 400 * 150, "{changed:?}");
+}
+
+/// The lens at `at`'s pixel, settled at x6, over the selection of `f`.
+fn lens_at(f: &Frame, at: Point) -> LensView {
+    let r = match f.selection.region() {
+        Some(snip_geometry::Region::Rect(r)) => Some(*r),
+        _ => None,
+    };
+    LensView {
+        lens: lens(at, at, MONITOR, 100, LensZoom::X6.cell_px(100)),
+        selection: r,
+        dim: 0.6,
+        opacity: 1.0,
+    }
+}
+
+#[test]
+fn the_lens_repaints_only_where_it_was_and_where_it_is() {
+    let before = selected_with_a_drawing();
+    let mut shown = before.clone();
+    shown.dirty = None;
+    shown.lens = Some(lens_at(&shown, at(800, 600)));
+    let side = 160 + 2 * 32;
+    let changed = check(&before, &shown);
+    assert!(covered(&changed) < 2 * side * side, "{changed:?}");
+    // It follows the corner, and the size label fades aside: only those repaint.
+    let mut moved = shown.clone();
+    moved.lens = Some(lens_at(&moved, at(805, 603)));
+    moved.label_fade = Some(0.5);
+    let changed = check(&shown, &moved);
+    assert!(covered(&changed) < 3 * side * side, "{changed:?}");
+}
+
+/// Six lines of words, 30 px apart, read from the selection of [`selected_with_a_drawing`]
+/// with its top-left at (200, 200).
+fn with_words() -> Frame {
+    let lines = (0..6)
+        .map(|line| Line {
+            words: (0..5)
+                .map(|word| {
+                    let left = 10.5 + word as f32 * 70.0;
+                    let top = 20.25 + line as f32 * 30.0;
+                    Word {
+                        text: "word".into(),
+                        rect: snip_geometry::RectF {
+                            left,
+                            top,
+                            right: left + 60.0,
+                            bottom: top + 18.0,
+                        },
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    let words = Recognised { lines };
+    let lines = Arc::new(WordLines::of(&words));
+    let mut f = selected_with_a_drawing();
+    f.dirty = None;
+    f.words = Some((Arc::new(words), lines, at(200, 200)));
+    f
+}
+
+/// Lines `first` to `last` selected, whole.
+fn select_lines(mut f: Frame, first: usize, last: usize) -> Frame {
+    f.selected = Some((
+        WordIndex {
+            line: first,
+            word: 0,
+        },
+        WordIndex {
+            line: last,
+            word: 4,
+        },
+    ));
+    f.text_revision += 1;
+    f
+}
+
+#[test]
+fn a_selection_grown_by_a_line_repaints_only_that_line() {
+    let before = select_lines(with_words(), 1, 2);
+    let after = select_lines(before.clone(), 1, 3);
+    let changed = check(&before, &after);
+    // Line 3 (the fourth) lies at y 310.25..328.25 and x 210.5..560.5 on the screen: only
+    // it is repainted, with a few pixels round it.
+    let band = Rect {
+        left: 200,
+        top: 300,
+        right: 571,
+        bottom: 339,
+    };
+    for r in parts(&changed) {
+        assert!(r.intersect(&band) == Some(*r), "{r:?} outside {band:?}");
+    }
+    assert!(covered(&changed) > 0, "{changed:?}");
+    // A word selected inside one line changes only that line too, and none selected all
+    // that were.
+    let mut one = after.clone();
+    one.selected = Some((
+        WordIndex { line: 4, word: 2 },
+        WordIndex { line: 4, word: 2 },
+    ));
+    one.text_revision += 1;
+    check(&after, &one);
+    let mut none = one.clone();
+    none.selected = None;
+    none.text_revision += 1;
+    check(&one, &none);
+}
+
+#[test]
+fn new_words_repaint_where_they_show() {
+    let before = select_lines(with_words(), 1, 2);
+    let mut after = with_words();
+    after.text_revision = before.text_revision + 1;
+    check(&before, &after);
+}
+
+/// Scan text's highlights fading in, shown, and fading out once Scan text is off ([`TIP`]):
+/// each frame repaints round the words only, never the whole selection, and comes out as
+/// painted whole.
+///
+/// [`TIP`]: snip_render::TIP
+#[test]
+fn highlights_fading_in_and_out_repaint_only_round_their_words() {
+    let shown = select_lines(with_words(), 1, 1);
+    let mut none = shown.clone();
+    none.words = None;
+    let fade_in = |o: f32| Frame {
+        words_fade: Some(o),
+        ..shown.clone()
+    };
+    let (words, lines, origin) = shown.words.clone().unwrap();
+    let ghost = Arc::new(Highlights {
+        words,
+        lines,
+        selected: shown.selected,
+        origin,
+    });
+    let fade_out = |o: f32| Frame {
+        words_ghost: Some((Arc::clone(&ghost), o)),
+        ..none.clone()
+    };
+    // The words lie at 210.5..560.5 x 220.25..388.25 on the screen.
+    let round = Rect {
+        left: 200,
+        top: 210,
+        right: 571,
+        bottom: 399,
+    };
+    let frames = [
+        none.clone(),
+        fade_in(0.0),
+        fade_in(0.4),
+        shown.clone(),
+        fade_out(0.7),
+        fade_out(0.2),
+        none.clone(),
+    ];
+    for pair in frames.windows(2) {
+        let changed = check(&pair[0], &pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+        for r in parts(&changed) {
+            assert!(r.intersect(&round) == Some(*r), "{r:?} outside {round:?}");
+        }
+    }
+}
+
+/// The QR chips fading in and out as a toast or a tooltip does ([`TIP`]): each frame
+/// repaints the chips only, and comes out as painted whole.
+///
+/// [`TIP`]: snip_render::TIP
+#[test]
+fn chips_fading_in_and_out_repaint_only_round_them() {
+    let mut none = selected_with_a_drawing();
+    none.dirty = None;
+    let chip = qr_chip(
+        Rect {
+            left: 300,
+            top: 300,
+            right: 400,
+            bottom: 400,
+        },
+        MONITOR,
+        125,
+        "https://example.com".to_owned(),
+        snip_text::QrKind::Link,
+        0,
+    );
+    let mut shown = none.clone();
+    shown.chips = vec![chip.clone()];
+    let fade_in = |o: f32| Frame {
+        chips_fade: Some(o),
+        ..shown.clone()
+    };
+    let ghost = Arc::new(vec![chip.clone()]);
+    let fade_out = |o: f32| Frame {
+        chips_ghost: Some((Arc::clone(&ghost), o)),
+        ..none.clone()
+    };
+    // The chip and its shadow (48 DIPs at 125 %), no more.
+    let round = Rect {
+        left: chip.rect.left - 60,
+        top: chip.rect.top - 60,
+        right: chip.rect.right + 60,
+        bottom: chip.rect.bottom + 60,
+    };
+    let frames = [
+        none.clone(),
+        fade_in(0.0),
+        fade_in(0.5),
+        shown.clone(),
+        fade_out(0.6),
+        none.clone(),
+    ];
+    for pair in frames.windows(2) {
+        let changed = check(&pair[0], &pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+        for r in parts(&changed) {
+            assert!(r.intersect(&round) == Some(*r), "{r:?} outside {round:?}");
+        }
+    }
+}
+
+fn at(x: i32, y: i32) -> Point {
+    Point { x, y }
+}
+
+/// Paints `before` whole, then `after` by the parts [`changed_parts`] finds, and checks the
+/// result against `after` painted whole. Returns what was found.
+fn check(before: &Frame, after: &Frame) -> Changed {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let size = Size { w: W, h: H };
+
+    let mut t = r.offscreen(size).unwrap();
+    let mut p = t.begin().unwrap();
+    paint_marks(&mut p, &image, &before.view(&backdrop));
+    p.finish().unwrap();
+    let changed = changed_parts(
+        Some(&footprint(&before.view(&backdrop))),
+        &footprint(&after.view(&backdrop)),
+    );
+    let mut p = t.begin().unwrap();
+    match &changed {
+        Changed::Whole => paint_marks(&mut p, &image, &after.view(&backdrop)),
+        Changed::Parts(parts) => {
+            paint_marks_parts(&mut p, &image, &after.view(&backdrop), parts);
+        }
+    }
+    p.finish().unwrap();
+    let partial = t.read_back().unwrap();
+
+    let mut fresh = r.offscreen(size).unwrap();
+    let mut p = fresh.begin().unwrap();
+    paint_marks(&mut p, &image, &after.view(&backdrop));
+    p.finish().unwrap();
+    let whole = fresh.read_back().unwrap();
+
+    let wrong = (0..H)
+        .flat_map(|y| (0..W).map(move |x| (x, y)))
+        .filter(|&(x, y)| partial.pixel(x, y) != whole.pixel(x, y))
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "{} pixels differ, first at {:?}; parts {changed:?}",
+        wrong.len(),
+        wrong.first()
+    );
+    changed
+}
+
+fn parts(changed: &Changed) -> &[Rect] {
+    match changed {
+        Changed::Parts(p) => p,
+        Changed::Whole => panic!("the whole frame was painted"),
+    }
+}
+
+fn covered(changed: &Changed) -> u64 {
+    parts(changed)
+        .iter()
+        .map(|r| u64::from(r.width()) * u64::from(r.height()))
+        .sum()
+}
+
+#[test]
+fn a_qr_codes_outline_repaints_only_around_the_code() {
+    // Hovering a chip outlines its code in the picture.
+    let mut before = selected_with_a_drawing();
+    before.dirty = None;
+    let code = Rect {
+        left: 300,
+        top: 300,
+        right: 400,
+        bottom: 400,
+    };
+    before.chips = vec![qr_chip(
+        code,
+        MONITOR,
+        125,
+        "https://example.com".to_owned(),
+        snip_text::QrKind::Link,
+        0,
+    )];
+    let mut after = before.clone();
+    after.outline = Some(code);
+    let changed = check(&before, &after);
+    assert!(covered(&changed) < 120 * 120, "{changed:?}");
+    check(&after, &before);
+}
+
+#[test]
+fn a_rectangle_being_dragged_repaints_only_around_its_edges() {
+    let start = Frame::new(Mode::Rectangle, Vec::new());
+    let before = start
+        .clone()
+        .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
+    let after = start.pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(712, 661))]);
+    let changed = check(&before, &after);
+    // Bands along the edges and the label, far less than the selection's 500 x 350.
+    assert!(covered(&changed) < 500 * 350 / 2, "{changed:?}");
+}
+
+#[test]
+fn a_selected_rectangle_resized_by_its_corner() {
+    let start = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(200, 300)),
+        Pointer::Move(at(700, 650)),
+        Pointer::Up(at(700, 650)),
+    ]);
+    let before = start.clone();
+    let after = start.pointer(&[Pointer::Down(at(700, 650)), Pointer::Move(at(690, 640))]);
+    check(&before, &after);
+}
+
+#[test]
+fn a_selected_rectangle_moved_far() {
+    let start = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(100, 300)),
+        Pointer::Move(at(300, 450)),
+        Pointer::Up(at(300, 450)),
+    ]);
+    let before = start.clone();
+    let after = start.pointer(&[Pointer::Down(at(200, 400)), Pointer::Move(at(900, 500))]);
+    check(&before, &after);
+}
+
+/// A selection that covers most of the monitor and reaches up to its top, so the size label
+/// sits inside its top-left corner, under the capture bar.
+fn large_selection() -> Frame {
+    Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(40, 20)),
+        Pointer::Move(at(1240, 780)),
+        Pointer::Up(at(1240, 780)),
+    ])
+}
+
+/// Thin bands along the edges, the label and the handles: a small share of the monitor.
+fn assert_thin(changed: &Changed) {
+    let monitor = u64::from(W) * u64::from(H);
+    assert!(covered(changed) < monitor / 8, "{changed:?}");
+}
+
+#[test]
+fn a_large_selection_resized_by_its_corner_repaints_thin_bands() {
+    let before = large_selection();
+    let after = before
+        .clone()
+        .pointer(&[Pointer::Down(at(1240, 780)), Pointer::Move(at(1231, 773))]);
+    assert_thin(&check(&before, &after));
+}
+
+#[test]
+fn a_large_selection_resized_by_its_left_edge() {
+    let before = large_selection();
+    let after = before
+        .clone()
+        .pointer(&[Pointer::Down(at(40, 400)), Pointer::Move(at(52, 400))]);
+    assert_thin(&check(&before, &after));
+}
+
+#[test]
+fn a_large_selection_resized_by_its_top_edge_under_the_bar() {
+    let before = large_selection();
+    let after = before
+        .clone()
+        .pointer(&[Pointer::Down(at(640, 20)), Pointer::Move(at(640, 26))]);
+    assert_thin(&check(&before, &after));
+}
+
+#[test]
+fn a_large_selection_moved_a_little() {
+    // The frozen picture stays where it is; only the hole and the marks move, so moving
+    // repaints bands too, not the selection's inside.
+    let before = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(40, 20)),
+        Pointer::Move(at(1200, 760)),
+        Pointer::Up(at(1200, 760)),
+    ]);
+    let after = before
+        .clone()
+        .pointer(&[Pointer::Down(at(600, 400)), Pointer::Move(at(611, 406))]);
+    assert_thin(&check(&before, &after));
+}
+
+#[test]
+fn a_large_selection_moved_in_steps_stays_exact() {
+    // Several frames in a row, each painted over the one before, as on screen.
+    let mut frame = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(60, 30)),
+        Pointer::Move(at(1180, 740)),
+        Pointer::Up(at(1180, 740)),
+        Pointer::Down(at(600, 400)),
+    ]);
+    for i in 1..6 {
+        let next = frame
+            .clone()
+            .pointer(&[Pointer::Move(at(600 - i * 9, 400 - i * 5))]);
+        assert_thin(&check(&frame, &next));
+        frame = next;
+    }
+}
+
+#[test]
+fn a_selection_dragged_under_the_bar_repaints_the_bar_right() {
+    // The capture bar sits at the top middle; the selection's hole shows through it.
+    let start = Frame::new(Mode::Rectangle, Vec::new());
+    let before = start
+        .clone()
+        .pointer(&[Pointer::Down(at(400, 0)), Pointer::Move(at(600, 30))]);
+    let after = start.pointer(&[Pointer::Down(at(400, 0)), Pointer::Move(at(660, 45))]);
+    check(&before, &after);
+}
+
+#[test]
+fn the_label_moves_inside_at_the_top_edge() {
+    let start = Frame::new(Mode::Rectangle, Vec::new());
+    let before = start
+        .clone()
+        .pointer(&[Pointer::Down(at(900, 200)), Pointer::Move(at(1100, 400))]);
+    // Dragged up to the monitor's top: the label goes inside the selection.
+    let after = start.pointer(&[Pointer::Down(at(900, 200)), Pointer::Move(at(1100, 2))]);
+    check(&before, &after);
+}
+
+#[test]
+fn window_mode_moving_between_windows() {
+    let windows = vec![
+        WindowInfo {
+            id: 1,
+            bounds: Rect {
+                left: 100,
+                top: 200,
+                right: 600,
+                bottom: 700,
+            },
+            title: String::new(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: Rect {
+                left: 500,
+                top: 150,
+                right: 1200,
+                bottom: 600,
+            },
+            title: String::new(),
+        },
+    ];
+    let start = Frame::new(Mode::Window, windows);
+    let before = start.clone().pointer(&[Pointer::Move(at(200, 650))]);
+    let after = start.pointer(&[Pointer::Move(at(1000, 300))]);
+    let changed = check(&before, &after);
+    // The dim moves with the compositor's bands: only the outlines' strips (and the bar's
+    // acrylic, over the hole) are repainted.
+    assert!(covered(&changed) < u64::from(W * H) / 4, "{changed:?}");
+}
+
+#[test]
+fn window_mode_from_a_small_window_to_one_over_the_whole_monitor() {
+    // What made the whole 4K monitor repaint before the dim was the compositor's: a
+    // highlight going from a small window to a full-screen one, and back.
+    let windows = vec![
+        WindowInfo {
+            id: 1,
+            bounds: Rect {
+                left: 500,
+                top: 300,
+                right: 700,
+                bottom: 450,
+            },
+            title: String::new(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: MONITOR,
+            title: String::new(),
+        },
+    ];
+    let start = Frame::new(Mode::Window, windows);
+    let small = start.clone().pointer(&[Pointer::Move(at(600, 400))]);
+    let whole = start.pointer(&[Pointer::Move(at(100, 700))]);
+    for (before, after) in [(&small, &whole), (&whole, &small)] {
+        let changed = check(before, after);
+        assert!(covered(&changed) < u64::from(W * H) / 4, "{changed:?}");
+    }
+}
+
+#[test]
+fn a_freeform_shape_selected_paints_its_dim_whole() {
+    // Drawn, the compositor dims everything; selected, its dim is painted into the marks
+    // layer, every pixel of which changes.
+    let start = Frame::new(Mode::Freeform, Vec::new());
+    let mut events = vec![Pointer::Down(at(300, 300))];
+    for p in [at(600, 280), at(700, 500), at(400, 600), at(280, 450)] {
+        events.push(Pointer::Move(p));
+    }
+    let drawing = start.pointer(&events);
+    let selected = drawing.clone().pointer(&[Pointer::Up(at(280, 450))]);
+    assert!(matches!(
+        selected.selection.region(),
+        Some(snip_geometry::Region::Path(_))
+    ));
+    assert_eq!(check(&drawing, &selected), Changed::Whole);
+}
+
+#[test]
+fn a_freeform_shape_being_drawn_repaints_its_new_end() {
+    let start = Frame::new(Mode::Freeform, Vec::new());
+    let mut events = vec![Pointer::Down(at(300, 300))];
+    for i in 1..40 {
+        events.push(Pointer::Move(at(300 + i * 12, 300 + (i * i) % 200)));
+    }
+    let before = start.clone().pointer(&events);
+    let after = start.pointer(&{
+        let mut more = events.clone();
+        more.push(Pointer::Move(at(800, 420)));
+        more
+    });
+    let changed = check(&before, &after);
+    assert!(covered(&changed) < 200 * 200, "{changed:?}");
+}
+
+/// A figure eight drawn point by point: the line crosses its own earlier stretches.
+fn figure_eight(n: usize) -> Vec<Pointer> {
+    let mut events = vec![Pointer::Down(at(640, 400))];
+    for i in 1..n {
+        let t = i as f64 * 0.035;
+        let x = 640.0 + 330.0 * t.sin();
+        let y = 400.0 + 220.0 * (2.0 * t).sin();
+        events.push(Pointer::Move(at(x.round() as i32, y.round() as i32)));
+    }
+    events
+}
+
+#[test]
+fn a_long_freeform_shape_repaints_only_its_new_end_exactly() {
+    // Some 1700 pixels of line, crossed once: the new end's stretch is stroked on its own,
+    // its dashes going on from the line's length so far.
+    let events = figure_eight(170);
+    let last = match events.last() {
+        Some(Pointer::Move(p)) => *p,
+        _ => unreachable!(),
+    };
+    let start = Frame::new(Mode::Freeform, Vec::new());
+    let before = start.clone().pointer(&events);
+    let after = start.pointer(&{
+        let mut more = events.clone();
+        more.push(Pointer::Move(at(last.x - 7, last.y + 9)));
+        more
+    });
+    let changed = check(&before, &after);
+    assert!(covered(&changed) < 60 * 60, "{changed:?}");
+}
+
+#[test]
+fn a_freeform_end_across_the_line_repaints_exactly() {
+    // The new end crosses the start of the line: both stretches lie in its part.
+    let events = figure_eight(170);
+    let start = Frame::new(Mode::Freeform, Vec::new());
+    let before = start.clone().pointer(&events);
+    let after = start.pointer(&{
+        let mut more = events.clone();
+        more.push(Pointer::Move(at(655, 406)));
+        more
+    });
+    check(&before, &after);
+}
+
+#[test]
+fn a_freeform_shape_drawn_frame_by_frame_ends_as_painted_whole() {
+    // Every frame paints only its parts over the last one, as the overlay does while the
+    // shape is drawn; after the whole stroke, the picture is the one painted at once.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let size = Size { w: W, h: H };
+    let events = figure_eight(260);
+    let mut frame = Frame::new(Mode::Freeform, Vec::new()).pointer(&events[..2]);
+    let mut t = r.offscreen(size).unwrap();
+    let mut p = t.begin().unwrap();
+    paint_marks(&mut p, &image, &frame.view(&backdrop));
+    p.finish().unwrap();
+    for chunk in events[2..].chunks(3) {
+        let shown = footprint(&frame.view(&backdrop));
+        frame = frame.pointer(chunk);
+        let changed = changed_parts(Some(&shown), &footprint(&frame.view(&backdrop)));
+        let Changed::Parts(ps) = &changed else {
+            panic!("a whole frame while drawing");
+        };
+        let mut p = t.begin().unwrap();
+        paint_marks_parts(&mut p, &image, &frame.view(&backdrop), ps);
+        p.finish().unwrap();
+    }
+    let partial = t.read_back().unwrap();
+    let mut fresh = r.offscreen(size).unwrap();
+    let mut p = fresh.begin().unwrap();
+    paint_marks(&mut p, &image, &frame.view(&backdrop));
+    p.finish().unwrap();
+    let whole = fresh.read_back().unwrap();
+    let (mut wrong, mut worst) = (0usize, 0u8);
+    for y in 0..H {
+        for x in 0..W {
+            let (a, b) = (partial.pixel(x, y).unwrap(), whole.pixel(x, y).unwrap());
+            let d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+            if d > 0 {
+                wrong += 1;
+                worst = worst.max(d);
+            }
+        }
+    }
+    eprintln!("frame by frame: {wrong} pixels differ, by {worst} at most");
+    assert_eq!((wrong, worst), (0, 0));
+}
+
+#[test]
+fn hovering_a_button_repaints_the_bar_only() {
+    let before = Frame::new(Mode::Rectangle, Vec::new());
+    let mut after = before.clone();
+    let button = after.bar.controls[2].rect;
+    after.bar.hover(Some(at(
+        (button.left + button.right) / 2,
+        (button.top + button.bottom) / 2,
+    )));
+    assert_ne!(after.bar, before.bar);
+    let changed = check(&before, &after);
+    let bar = after.bar.rect;
+    assert!(
+        parts(&changed)
+            .iter()
+            .all(|p| p.intersect(&bar).is_some() && p.width() < W / 2),
+        "{changed:?}"
+    );
+}
+
+#[test]
+fn opening_the_menu_and_moving_the_focus() {
+    let before = Frame::new(Mode::Rectangle, Vec::new());
+    let mut after = before.clone();
+    after.bar.menu.open = true;
+    after.focus = Some(ControlId::ModeMenu);
+    check(&before, &after);
+}
+
+#[test]
+fn the_strip_appearing_beside_a_selection() {
+    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(200, 300)),
+        Pointer::Move(at(700, 650)),
+        Pointer::Up(at(700, 650)),
+    ]);
+    let mut after = selected.clone();
+    after.strip = Some(selection_strip(
+        &monitor(),
+        Rect {
+            left: 200,
+            top: 300,
+            right: 701,
+            bottom: 651,
+        },
+    ));
+    check(&selected, &after);
+}
+
+#[test]
+fn a_tooltip_replaced_by_the_next_buttons_repaints_where_it_was() {
+    // A's pixels must not stay on screen beside B's.
+    let mut a = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(200, 300)),
+        Pointer::Move(at(700, 650)),
+        Pointer::Up(at(700, 650)),
+    ]);
+    let strip = selection_strip(
+        &monitor(),
+        Rect {
+            left: 200,
+            top: 300,
+            right: 701,
+            bottom: 651,
+        },
+    );
+    a.tooltip = tooltip_for(&strip, ControlId::Copy, MONITOR);
+    a.strip = Some(strip);
+    let mut b = a.clone();
+    b.tooltip = tooltip_for(b.strip.as_ref().unwrap(), ControlId::Save, MONITOR);
+    let old = a.tooltip.as_ref().unwrap().rect;
+    assert_ne!(Some(old), b.tooltip.as_ref().map(|t| t.rect));
+    let changed = check(&a, &b);
+    let parts = parts(&changed);
+    for y in old.top..old.bottom {
+        for x in old.left..old.right {
+            assert!(
+                parts.iter().any(|r| r.contains(at(x, y))),
+                "{x},{y} of A's tooltip {old:?} is not repainted: {parts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nothing_changed_paints_nothing() {
+    let frame = Frame::new(Mode::Rectangle, Vec::new())
+        .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
+    assert_eq!(check(&frame, &frame), Changed::Parts(Vec::new()));
+}
+
+#[test]
+fn a_new_dim_or_no_earlier_frame_paints_everything() {
+    let frame = Frame::new(Mode::Rectangle, Vec::new());
+    let backdrop = Backdrop::new(0.6);
+    let now = footprint(&frame.view(&backdrop));
+    assert_eq!(changed_parts(None, &now), Changed::Whole);
+    let mut dimmer = frame.view(&backdrop);
+    dimmer.dim = 0.3;
+    assert_eq!(
+        changed_parts(Some(&footprint(&dimmer)), &now),
+        Changed::Whole
+    );
+}
+
+#[test]
+fn the_exit_starts_with_a_whole_frame() {
+    // The bars and marks go at once when the overlay starts closing, even before the dim
+    // has moved.
+    let frame = Frame::new(Mode::Rectangle, Vec::new())
+        .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
+    let backdrop = Backdrop::new(0.6);
+    let open = footprint(&frame.view(&backdrop));
+    let mut closing = frame.view(&backdrop);
+    closing.exiting = true;
+    assert_eq!(
+        changed_parts(Some(&open), &footprint(&closing)),
+        Changed::Whole
+    );
+}
+
+fn drag_view<'a>(
+    f: &'a (Selection, Option<String>),
+    bar: &'a Bar,
+    backdrop: &'a Backdrop,
+    monitor: Rect,
+) -> OverlayView<'a> {
+    OverlayView {
+        selection: &f.0,
+        bar,
+        strip: None,
+        focus: None,
+        monitor,
+        dim: 0.6,
+        size_label: f.1.clone(),
+        dark: true,
+        accent: [0xd4, 0x78, 0x00, 0xff],
+        motion: Motion::SETTLED,
+        backdrop,
+        transparency: true,
+        exiting: false,
+        markup: MarkupView::default(),
+    }
+}
+
+/// One drag at 4K, 150 %: the frames' selections and size labels.
+fn drag_frames(scenario: &str, layout: &Layout) -> Vec<(Selection, Option<String>)> {
+    let mut selection = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 12);
+    let label = |s: &Selection| {
+        s.region()
+            .and_then(|r| match r {
+                snip_geometry::Region::Rect(r) => Some(*r),
+                snip_geometry::Region::Path(_) => None,
+            })
+            .or_else(|| s.dragging_rect())
+            .map(|r| format!("{} x {}", r.width(), r.height()))
+    };
+    let select = |s: &mut Selection, a: Point, b: Point| {
+        s.on_pointer(Pointer::Down(a));
+        s.on_pointer(Pointer::Move(b));
+        s.on_pointer(Pointer::Up(b));
+    };
+    // Each frame moves the pointer by a few pixels, as at 240 Hz.
+    let (start, step): (Point, (i32, i32)) = match scenario {
+        "new drag" => {
+            selection.on_pointer(Pointer::Down(at(800, 600)));
+            (at(2400, 1500), (7, 5))
+        }
+        "resize corner" => {
+            select(&mut selection, at(300, 200), at(3500, 1950));
+            (at(3499, 1949), (-6, -4))
+        }
+        "resize edge" => {
+            select(&mut selection, at(300, 200), at(3500, 1950));
+            (at(3499, 1000), (-6, 0))
+        }
+        "resize under bar" => {
+            select(&mut selection, at(300, 40), at(3500, 1950));
+            (at(1900, 40), (0, 3))
+        }
+        "move" => {
+            select(&mut selection, at(300, 200), at(3400, 1900));
+            (at(1800, 1000), (-6, -4))
+        }
+        _ => panic!("{scenario}"),
+    };
+    if scenario != "new drag" {
+        selection.on_pointer(Pointer::Down(start));
+    }
+    (0..51)
+        .map(|i| {
+            selection.on_pointer(Pointer::Move(at(
+                start.x + i * step.0,
+                start.y + i * step.1,
+            )));
+            let l = label(&selection);
+            (selection.clone(), l)
+        })
+        .collect()
+}
+
+fn percentile(v: &mut [f64], p: f64) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[((v.len() - 1) as f64 * p).round() as usize]
+}
+
+/// Provisional timing: 50 pointer moves
+/// of drags at 4K, painted whole and by parts, on the software renderer and the graphics
+/// card. Each run of 50 frames ends with one read-back, so the card has finished; the
+/// read-back's own time is taken off. Run with `--ignored --nocapture`; nothing is asserted.
+#[test]
+#[ignore = "timing only: prints numbers"]
+fn time_a_pointer_move_whole_and_by_parts() {
+    let (w, h) = (3840u32, 2160u32);
+    let mon = Monitor {
+        id: MonitorId(1),
+        bounds: Rect {
+            left: 0,
+            top: 0,
+            right: w as i32,
+            bottom: h as i32,
+        },
+        scale_percent: 150,
+        hdr: false,
+    };
+    let layout = Layout::new(vec![mon.clone()]).unwrap();
+    let bar = capture_bar(&mon, Mode::Rectangle, true, false, false);
+    for backend in [Backend::Software, Backend::Hardware] {
+        let r = Renderer::new(backend).unwrap();
+        let mut picture = Bitmap::new(Size { w, h });
+        picture.bgra.fill(0x80);
+        let image = r.image(&picture).unwrap();
+        let backdrop = Backdrop::new(0.6);
+        let mut target = r.offscreen(Size { w, h }).unwrap();
+        for scenario in [
+            "new drag",
+            "resize corner",
+            "resize edge",
+            "resize under bar",
+            "move",
+        ] {
+            let frames = drag_frames(scenario, &layout);
+            let view = |f| drag_view(f, &bar, &backdrop, mon.bounds);
+            let parts: Vec<Changed> = frames
+                .windows(2)
+                .map(|pair| {
+                    changed_parts(
+                        Some(&footprint(&view(&pair[0]))),
+                        &footprint(&view(&pair[1])),
+                    )
+                })
+                .collect();
+            let mut run = |by_parts: bool| {
+                // Warm up, then time.
+                let mut p = target.begin().unwrap();
+                paint_marks(&mut p, &image, &view(&frames[0]));
+                p.finish().unwrap();
+                let _ = target.read_back().unwrap();
+                let mut cpu = Vec::new();
+                let t = Instant::now();
+                for (f, changed) in frames[1..].iter().zip(&parts) {
+                    let c = Instant::now();
+                    let mut p = target.begin().unwrap();
+                    match (by_parts, changed) {
+                        (true, Changed::Parts(ps)) => {
+                            paint_marks_parts(&mut p, &image, &view(f), ps);
+                        }
+                        _ => paint_marks(&mut p, &image, &view(f)),
+                    }
+                    p.finish().unwrap();
+                    cpu.push(c.elapsed().as_secs_f64() * 1000.0);
+                }
+                let _ = target.read_back().unwrap();
+                let total = t.elapsed().as_secs_f64() * 1000.0;
+                (total, percentile(&mut cpu, 0.5), percentile(&mut cpu, 0.95))
+            };
+            let whole = run(false);
+            let by_parts = run(true);
+            let t = Instant::now();
+            let _ = target.read_back().unwrap();
+            let readback = t.elapsed().as_secs_f64() * 1000.0;
+            let mut dirty: Vec<f64> = parts
+                .iter()
+                .map(|c| match c {
+                    Changed::Parts(ps) => ps
+                        .iter()
+                        .map(|r| u64::from(r.width()) * u64::from(r.height()))
+                        .sum::<u64>() as f64,
+                    Changed::Whole => f64::from(w * h),
+                })
+                .collect();
+            let count = parts
+                .iter()
+                .map(|c| match c {
+                    Changed::Parts(ps) => ps.len(),
+                    Changed::Whole => 1,
+                })
+                .max()
+                .unwrap_or(0);
+            println!(
+                "{backend:?} {scenario}: per frame whole {:.3} ms (cpu p50 {:.3} p95 {:.3}), by parts {:.3} ms (cpu p50 {:.3} p95 {:.3}); dirty p95 {:.0} px ({:.2} %), at most {count} parts",
+                (whole.0 - readback) / 50.0,
+                whole.1,
+                whole.2,
+                (by_parts.0 - readback) / 50.0,
+                by_parts.1,
+                by_parts.2,
+                percentile(&mut dirty, 0.95),
+                percentile(&mut dirty, 0.95) * 100.0 / f64::from(w * h),
+            );
+        }
+    }
+}

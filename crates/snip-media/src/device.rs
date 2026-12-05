@@ -1,0 +1,170 @@
+//! Types every media task shares: the error, the graphics device and the source frame.
+
+#![allow(unsafe_code)]
+
+use std::fmt;
+
+use snip_geometry::Size;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
+use windows::core::Interface;
+
+use crate::timeline::Ticks;
+
+/// Why a media job failed or stopped.
+#[derive(Debug)]
+pub enum MediaError {
+    /// This PC or Windows cannot do it.
+    Unsupported(&'static str),
+    /// The window or screen being recorded is gone.
+    TargetGone,
+    /// The display was lost (mode change, lock, driver reset).
+    DisplayLost,
+    /// A Windows call failed.
+    Device(snip_win::WinError),
+    /// The encoder failed.
+    Encoder(String),
+    /// The audio side failed.
+    Audio(String),
+    /// Writing to disk failed.
+    Disk(String),
+    /// The recording is shorter than `TOO_SHORT`.
+    TooShort,
+    /// The job was cancelled.
+    Cancelled,
+    /// Media Foundation is not on this Windows (an "N" edition without the Media Feature
+    /// Pack): `MFStartup` answers `E_NOTIMPL`.
+    NoMediaFeatures,
+}
+
+impl fmt::Display for MediaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MediaError::Unsupported(s) => write!(f, "not supported: {s}"),
+            MediaError::TargetGone => f.write_str("the recorded window or screen is gone"),
+            MediaError::DisplayLost => f.write_str("the display was lost"),
+            MediaError::Device(e) => write!(f, "{e}"),
+            MediaError::Encoder(s) => write!(f, "encoder: {s}"),
+            MediaError::Audio(s) => write!(f, "audio: {s}"),
+            MediaError::Disk(s) => write!(f, "disk: {s}"),
+            MediaError::TooShort => f.write_str("the recording is too short"),
+            MediaError::Cancelled => f.write_str("cancelled"),
+            MediaError::NoMediaFeatures => f.write_str("Windows has no media features"),
+        }
+    }
+}
+
+impl std::error::Error for MediaError {}
+
+pub(crate) fn dev_err(context: &'static str, e: &windows::core::Error) -> MediaError {
+    MediaError::Device(snip_win::WinError::new(context, e.code().0))
+}
+
+/// One Direct3D 11 device per helper, shared by the source, encoder, player and renderer.
+pub struct GraphicsDevice {
+    device: ID3D11Device,
+    manager: IMFDXGIDeviceManager,
+}
+
+impl GraphicsDevice {
+    /// A BGRA and video capable device (hardware, else WARP), multithread-protected, with its
+    /// Media Foundation device manager.
+    pub fn new() -> Result<GraphicsDevice, MediaError> {
+        let flags: D3D11_CREATE_DEVICE_FLAG =
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        let make = |driver| {
+            let mut device = None;
+            // SAFETY: the out pointer is valid for the call; no adapter is given because the
+            // driver type is not UNKNOWN; no software module is used.
+            unsafe {
+                D3D11CreateDevice(
+                    None::<&IDXGIAdapter>,
+                    driver,
+                    HMODULE::default(),
+                    flags,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )
+            }
+            .map(|()| device)
+        };
+        let device = match make(D3D_DRIVER_TYPE_HARDWARE) {
+            Ok(Some(d)) => d,
+            first => {
+                tracing::warn!("hardware D3D11 device failed ({first:?}); trying WARP");
+                make(D3D_DRIVER_TYPE_WARP)
+                    .map_err(|e| dev_err("D3D11CreateDevice", &e))?
+                    .ok_or(MediaError::Unsupported("no Direct3D 11 device"))?
+            }
+        };
+        GraphicsDevice::on(&device)
+    }
+
+    /// The same around a device made elsewhere: after a graphics reset the clip window's
+    /// renderer makes its own device, and the player is opened again on
+    /// `GraphicsDevice::on(&renderer.device())`. Media Foundation decodes on the graphics card
+    /// only when the device was made with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`.
+    pub fn on(device: &ID3D11Device) -> Result<GraphicsDevice, MediaError> {
+        let device = device.clone();
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            // SAFETY: `mt` is a live interface of `device`.
+            let _ = unsafe { mt.SetMultithreadProtected(true) };
+        }
+        let mut token = 0u32;
+        let mut manager = None;
+        // SAFETY: both out pointers are valid for the call.
+        unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager) }
+            .map_err(|e| dev_err("MFCreateDXGIDeviceManager", &e))?;
+        let manager = manager.ok_or(MediaError::Unsupported("no device manager"))?;
+        // SAFETY: `token` came from the call that created `manager`.
+        unsafe { manager.ResetDevice(&device, token) }
+            .map_err(|e| dev_err("IMFDXGIDeviceManager::ResetDevice", &e))?;
+        Ok(GraphicsDevice { device, manager })
+    }
+
+    /// The Direct3D device.
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// The Media Foundation device manager for the same device.
+    pub fn manager(&self) -> &IMFDXGIDeviceManager {
+        &self.manager
+    }
+}
+
+/// One frame from a source: BGRA8 sRGB at the video size.
+#[derive(Debug, Clone)]
+pub struct SourceFrame {
+    /// The picture.
+    pub texture: ID3D11Texture2D,
+    /// When it was captured.
+    pub capture_time: Ticks,
+    /// The part of the texture that holds the content.
+    pub content_size: Size,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_device_has_video_support() {
+        let g = GraphicsDevice::new();
+        assert!(g.is_ok(), "no device: {:?}", g.as_ref().err());
+        if let Ok(g) = g {
+            // SAFETY: plain getter on a live device.
+            let flags = unsafe { g.device().GetCreationFlags() };
+            assert!(flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0);
+        }
+    }
+}

@@ -1,0 +1,512 @@
+//! Pen and highlighter strokes, painted fast however long they get.
+//!
+//! A stroke is cut into chunks of [`CHUNK`] segments (each chunk starts on the last point of
+//! the one before). Each finished chunk is kept by the target, keyed by its points, width,
+//! kind and the flattening tolerance of the scale it is drawn at: tessellated once into a
+//! Direct2D geometry realization when its curve has no tight turn, else as its geometry,
+//! stroked plainly each time. Direct2D makes a realization of a tight turn slowly (0.1 to
+//! 0.6 ms each, measured 2026-11-29 on a graphics card: 2-10 ms for a scribbled chunk, 150 ms
+//! for a zigzag one), and strokes it plainly in 0.02-0.3 ms a chunk whatever its shape; a
+//! smooth chunk's realization is made in about 0.2 ms and draws in almost nothing. The last
+//! chunk of a stroke being drawn changes with each move, so it is stroked plainly: a
+//! realization made each frame cost 2-3 ms now and then besides (a graphics allocation). So
+//! a finished stroke rebuilds nothing, and chunks outside the clip are skipped. The stroke
+//! drawn whole and the stroke drawn as it grows are the same chunks; the tools repaint each
+//! whole once it is finished, so they end with the same pixels.
+//!
+//! What a paint needs from a stroke's points (its reach, each chunk's reach and the hash of
+//! its points) is read once per stroke of the drawing and kept by the target under the
+//! stroke's stamp ([`snip_draw::Document::stamped`]), so a frame's cost does not grow with
+//! the points already drawn; only the stroke in progress, which has no stamp, is read each
+//! time.
+//!
+//! A chunk is drawn as a smooth curve through its points, as Windows Ink draws with
+//! `InkDrawingAttributes.FitToCurve` (on by default): quadratic Béziers from the middle of
+//! one segment to the middle of the next, each with the point between as its control, and
+//! the first and last half-segments straight, so the line still reaches the newest point
+//! (no point ahead is waited for). The curve stays inside its points' hull, so the tools'
+//! bounds and hit tests on the points hold. A chunk's curve depends on its own points only:
+//! where two chunks meet the line goes straight through their shared point.
+//!
+//! A see-through colour (the highlighter) is painted opaque into a layer that is blended
+//! once with the colour's alpha, so the stroke does not darken where it crosses itself or
+//! where two chunks meet.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use snip_geometry::{PointF, RectF};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_ELLIPSE,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_QUADRATIC_BEZIER_SEGMENT, ID2D1Factory1,
+    ID2D1GeometryRealization, ID2D1PathGeometry1, ID2D1StrokeStyle,
+};
+
+use super::{Painter, rect};
+use crate::renderer::win;
+
+/// Segments per chunk: as the tools repaint them ([`snip_draw::INK_CHUNK`]).
+pub(crate) const CHUNK: usize = snip_draw::INK_CHUNK;
+/// Chunks a target keeps before it drops the ones not used lately.
+const KEEP: usize = 4096;
+/// Stroke summaries a target keeps before it drops the ones not used lately.
+const KEEP_SUMMARIES: usize = 1024;
+/// Direct2D's default flattening tolerance, in target pixels.
+const TOLERANCE: f32 = 0.25;
+
+/// What a chunk was tessellated from: a hash of its points, its point count, width and
+/// kind, and the tolerance (as bits).
+type InkKey = [u64; 4];
+
+/// The finished chunks a target keeps, with the frame each was last drawn in; and the
+/// summaries of the drawing's strokes, by stamp.
+#[derive(Default)]
+pub(crate) struct InkCache {
+    chunks: HashMap<InkKey, (Kept, u64)>,
+    summaries: HashMap<u64, (Rc<Summary>, u64)>,
+    /// How many summaries were made: for tests that check they are kept.
+    summaries_made: usize,
+    frame: u64,
+}
+
+/// A chunk as painted: tessellated, or (the last chunk of a stroke being drawn, a curve with
+/// a tight turn, or a device context that cannot make realizations) its geometry, stroked
+/// plainly.
+#[derive(Clone)]
+enum Kept {
+    Realized(ID2D1GeometryRealization),
+    Plain(ID2D1PathGeometry1),
+}
+
+/// What painting a stroke reads from its points, worked out once.
+pub(crate) struct Summary {
+    /// What the stroke covers, as [`snip_draw::bounds`] gives it.
+    pub(crate) bounds: RectF,
+    /// What it may touch: grown by a pixel for smoothed edges.
+    reach: RectF,
+    /// All its points are one point (a dot).
+    dot: bool,
+    /// Each chunk's reach and the hash of its points.
+    chunks: Vec<(RectF, u64)>,
+}
+
+impl Summary {
+    fn of(points: &[PointF], width: f32) -> Summary {
+        let h = width / 2.0;
+        let bounds = around(points, h);
+        let dot = points
+            .first()
+            .is_some_and(|&f| points.iter().all(|&q| q == f));
+        let mut chunks = Vec::new();
+        let last = points.len().saturating_sub(1);
+        let mut start = 0;
+        while start < last {
+            let end = (start + CHUNK).min(last);
+            let chunk = &points[start..=end];
+            chunks.push((around(chunk, h + 1.0), points_hash(chunk)));
+            start = end;
+        }
+        Summary {
+            bounds,
+            reach: bounds.grow(1.0),
+            dot,
+            chunks,
+        }
+    }
+}
+
+impl InkCache {
+    /// Drops every chunk and summary kept.
+    pub(crate) fn clear(&mut self) {
+        self.chunks.clear();
+        self.summaries.clear();
+    }
+
+    /// How many stroke summaries were made.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn summaries_made(&self) -> usize {
+        self.summaries_made
+    }
+
+    /// How many chunks are kept.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// A new frame starts: when the cache is over its size, drops what the last two frames
+    /// did not draw.
+    pub(crate) fn next_frame(&mut self) {
+        self.frame += 1;
+        let recent = self.frame.saturating_sub(2);
+        if self.chunks.len() > KEEP {
+            self.chunks.retain(|_, (_, used)| *used >= recent);
+            if self.chunks.len() > KEEP {
+                self.chunks.clear();
+            }
+        }
+        if self.summaries.len() > KEEP_SUMMARIES {
+            self.summaries.retain(|_, (_, used)| *used >= recent);
+        }
+    }
+}
+
+impl<'a> Painter<'a> {
+    /// A pen stroke (round ends and joins) or a highlighter stroke (flat ends, round
+    /// joins) through `points`, `width` wide, in `bgra` with straight alpha. A stroke whose
+    /// points are all one point is a dot: round for the pen, square for the highlighter.
+    pub fn ink(&mut self, points: &[PointF], width: f32, bgra: [u8; 4], highlighter: bool) {
+        self.ink_stamped(None, points, width, bgra, highlighter);
+    }
+
+    /// [`Painter::ink`] for a stroke of the drawing with its `stamp`, whose summary the
+    /// target keeps ([`Painter::ink_summary`]); `None` reads the points (a stroke in
+    /// progress).
+    pub(crate) fn ink_stamped(
+        &mut self,
+        stamp: Option<u64>,
+        points: &[PointF],
+        width: f32,
+        bgra: [u8; 4],
+        highlighter: bool,
+    ) {
+        let Some(&first) = points.first() else {
+            return;
+        };
+        let summary = stamp.map(|s| self.ink_summary(s, points, width));
+        let reach = summary
+            .as_ref()
+            .map_or_else(|| around(points, width / 2.0 + 1.0), |s| s.reach);
+        if width <= 0.0 || !self.visible(reach) {
+            return;
+        }
+        let [b, g, r, a] = bgra;
+        let opaque = [b, g, r, 255];
+        let dot = summary
+            .as_ref()
+            .map_or_else(|| points.iter().all(|&q| q == first), |s| s.dot);
+        let draw = |p: &mut Painter<'a>| {
+            if dot {
+                let h = width / 2.0;
+                if highlighter {
+                    let square = RectF {
+                        left: first.x - h,
+                        top: first.y - h,
+                        right: first.x + h,
+                        bottom: first.y + h,
+                    };
+                    p.fill_rect(square, opaque);
+                } else {
+                    p.fill_ellipse(first, h, h, opaque);
+                }
+            } else {
+                p.ink_chunks(points, width, opaque, highlighter, summary.as_deref());
+            }
+        };
+        if a == 255 {
+            draw(self);
+        } else {
+            self.layer(reach, f32::from(a) / 255.0, draw);
+        }
+    }
+
+    /// The summary of the stroke with `stamp` (its `points`, `width` wide): kept, or made
+    /// now.
+    pub(crate) fn ink_summary(&mut self, stamp: u64, points: &[PointF], width: f32) -> Rc<Summary> {
+        let ink = &mut self.target.res.ink;
+        let frame = ink.frame;
+        if let Some((s, used)) = ink.summaries.get_mut(&stamp) {
+            *used = frame;
+            return Rc::clone(s);
+        }
+        let s = Rc::new(Summary::of(points, width));
+        ink.summaries.insert(stamp, (Rc::clone(&s), frame));
+        ink.summaries_made += 1;
+        s
+    }
+
+    fn ink_chunks(
+        &mut self,
+        points: &[PointF],
+        width: f32,
+        bgra: [u8; 4],
+        highlighter: bool,
+        summary: Option<&Summary>,
+    ) {
+        let tolerance = TOLERANCE / self.scale().max(1e-3);
+        let style = if highlighter {
+            self.target.res.flat.clone()
+        } else {
+            self.target.res.round.clone()
+        };
+        self.set_color(bgra);
+        let last = points.len() - 1;
+        let mut start = 0;
+        let mut k = 0;
+        while start < last {
+            let end = (start + CHUNK).min(last);
+            let chunk = &points[start..=end];
+            start = end;
+            let kept = summary.and_then(|s| s.chunks.get(k)).copied();
+            k += 1;
+            let reach = kept.map_or_else(|| around(chunk, width / 2.0 + 1.0), |(r, _)| r);
+            if !self.visible(reach) {
+                continue;
+            }
+            let hash = kept.map_or_else(|| points_hash(chunk), |(_, h)| h);
+            let key = key(hash, chunk.len(), width, highlighter, tolerance);
+            // The stroke in progress has no summary; its last chunk grows until it has all
+            // its segments (the tools repaint it whole then).
+            let growing = summary.is_none() && start == last && chunk.len() <= CHUNK;
+            let kept = if growing {
+                curve_geometry(&self.target.res.factory, chunk)
+                    .map(Kept::Plain)
+                    .map_err(win("render: ink"))
+            } else {
+                self.finished_chunk(key, chunk, width, tolerance, &style)
+            };
+            match kept {
+                Ok(Kept::Realized(made)) => self.draw_realization(&made),
+                Ok(Kept::Plain(geometry)) => self.stroke_geometry(&geometry, width, &style),
+                Err(e) => return self.fail(e),
+            }
+        }
+    }
+
+    /// The finished chunk as kept, or made now and kept: its realization when its curve
+    /// has no tight turn and the device context can make one, else its geometry.
+    fn finished_chunk(
+        &mut self,
+        key: InkKey,
+        chunk: &[PointF],
+        width: f32,
+        tolerance: f32,
+        style: &ID2D1StrokeStyle,
+    ) -> Result<Kept, snip_win::WinError> {
+        let res = &mut self.target.res;
+        let frame = res.ink.frame;
+        if let Some((kept, used)) = res.ink.chunks.get_mut(&key) {
+            *used = frame;
+            return Ok(kept.clone());
+        }
+        let geometry = curve_geometry(&res.factory, chunk).map_err(win("render: ink"))?;
+        let kept = match res.ctx1.clone().filter(|_| !has_tight_turn(chunk, width)) {
+            // SAFETY: the geometry is closed before it is realized.
+            Some(ctx1) => {
+                unsafe { ctx1.CreateStrokedGeometryRealization(&geometry, tolerance, width, style) }
+                    .map(Kept::Realized)
+                    .map_err(win("render: ink realization"))?
+            }
+            None => Kept::Plain(geometry),
+        };
+        res.ink.chunks.insert(key, (kept.clone(), frame));
+        Ok(kept)
+    }
+
+    /// A chunk's curve stroked plainly.
+    fn stroke_geometry(
+        &mut self,
+        geometry: &ID2D1PathGeometry1,
+        width: f32,
+        style: &ID2D1StrokeStyle,
+    ) {
+        let res = &self.target.res;
+        // SAFETY: drawing a closed geometry with live resources between BeginDraw and
+        // EndDraw.
+        unsafe { res.ctx.DrawGeometry(geometry, &res.brush, width, style) };
+    }
+
+    fn draw_realization(&mut self, made: &ID2D1GeometryRealization) {
+        let res = &self.target.res;
+        if let Some(ctx1) = &res.ctx1 {
+            // SAFETY: a realization of this device context, drawn between BeginDraw and
+            // EndDraw with a live brush.
+            unsafe { ctx1.DrawGeometryRealization(made, &res.brush) };
+        }
+    }
+
+    /// The scale of the current transform (painters only move and scale).
+    pub(crate) fn scale(&self) -> f32 {
+        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
+        // SAFETY: `m` is a live local of the right type.
+        unsafe { self.target.res.ctx.GetTransform(&mut m) };
+        m.M11.abs()
+    }
+
+    /// Paints with `f` into a layer limited to `bounds`, blended over what was there with
+    /// `opacity`.
+    pub(crate) fn layer(&mut self, bounds: RectF, opacity: f32, f: impl FnOnce(&mut Painter<'a>)) {
+        let mut params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rect(bounds),
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Default::default(),
+            opacity: opacity.clamp(0.0, 1.0),
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        params.maskTransform.M11 = 1.0;
+        params.maskTransform.M22 = 1.0;
+        // SAFETY: pushed and popped around `f`; the parameters hold no interfaces, so the
+        // `ManuallyDrop` fields leak nothing.
+        unsafe { self.target.res.ctx.PushLayer(&params, None) };
+        f(self);
+        // SAFETY: pops the layer pushed above.
+        unsafe { self.target.res.ctx.PopLayer() };
+    }
+}
+
+/// The smooth curve through `chunk` (module documentation), as a closed path geometry.
+fn curve_geometry(
+    factory: &ID2D1Factory1,
+    chunk: &[PointF],
+) -> windows::core::Result<ID2D1PathGeometry1> {
+    let v = |q: PointF| vec2!(q.x, q.y);
+    let mid = |a: PointF, b: PointF| vec2!((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    // SAFETY: plain calls on live objects; the sink is closed before the geometry is used.
+    unsafe {
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        if let [first, .., last] = chunk {
+            sink.BeginFigure(v(*first), D2D1_FIGURE_BEGIN_HOLLOW);
+            if chunk.len() == 2 {
+                sink.AddLine(v(*last));
+            } else {
+                sink.AddLine(mid(chunk[0], chunk[1]));
+                let quads: Vec<D2D1_QUADRATIC_BEZIER_SEGMENT> = chunk
+                    .windows(2)
+                    .skip(1)
+                    .map(|w| D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: v(w[0]),
+                        point2: mid(w[0], w[1]),
+                    })
+                    .collect();
+                sink.AddQuadraticBeziers(&quads);
+                sink.AddLine(v(*last));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+        sink.Close()?;
+        Ok(geometry)
+    }
+}
+
+/// Whether the curve through `chunk` (module documentation) bends anywhere more tightly than
+/// a stroke `width` wide can follow: tighter than half the width, where the inner edge of
+/// the stroke folds back on itself. Direct2D makes a realization of such a turn slowly.
+///
+/// Each Bézier's tangent changes linearly, B'(t) = 2((1 - t)u + tv) with u and v its two
+/// half-segments, and B' x B'' = 4(u x v) is constant, so its tightest radius is
+/// 2 * min|(1 - t)u + tv|^3 / |u x v|, where the tangent is shortest.
+fn has_tight_turn(chunk: &[PointF], width: f32) -> bool {
+    let half = width / 2.0;
+    chunk.windows(3).any(|w| {
+        let u = ((w[1].x - w[0].x) / 2.0, (w[1].y - w[0].y) / 2.0);
+        let v = ((w[2].x - w[1].x) / 2.0, (w[2].y - w[1].y) / 2.0);
+        let (uu, vv) = (u.0 * u.0 + u.1 * u.1, v.0 * v.0 + v.1 * v.1);
+        if uu == 0.0 || vv == 0.0 {
+            // A repeated point: the Bézier is straight.
+            return false;
+        }
+        let cross = u.0 * v.1 - u.1 * v.0;
+        if cross.abs() <= 1e-6 * uu.max(vv) {
+            // In line: straight on, or straight back (a cusp).
+            return u.0 * v.0 + u.1 * v.1 < 0.0;
+        }
+        // The shortest tangent, where u + t(v - u) is perpendicular to v - u.
+        let d = (v.0 - u.0, v.1 - u.1);
+        let t = (-(u.0 * d.0 + u.1 * d.1) / (d.0 * d.0 + d.1 * d.1)).clamp(0.0, 1.0);
+        let m = (u.0 + t * d.0, u.1 + t * d.1);
+        let shortest = (m.0 * m.0 + m.1 * m.1).sqrt();
+        2.0 * shortest.powi(3) / cross.abs() < half
+    })
+}
+
+/// FNV-1a over the points' bits.
+fn points_hash(chunk: &[PointF]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for q in chunk {
+        for v in [q.x.to_bits(), q.y.to_bits()] {
+            h ^= u64::from(v);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn key(hash: u64, len: usize, width: f32, highlighter: bool, tolerance: f32) -> InkKey {
+    [
+        hash,
+        len as u64,
+        u64::from(width.to_bits()) | (u64::from(highlighter) << 32),
+        u64::from(tolerance.to_bits()),
+    ]
+}
+
+/// The smallest rectangle around `points`, grown by `by`.
+fn around(points: &[PointF], by: f32) -> RectF {
+    let mut r = RectF {
+        left: f32::MAX,
+        top: f32::MAX,
+        right: f32::MIN,
+        bottom: f32::MIN,
+    };
+    for q in points {
+        r.left = r.left.min(q.x);
+        r.top = r.top.min(q.y);
+        r.right = r.right.max(q.x);
+        r.bottom = r.bottom.max(q.y);
+    }
+    RectF {
+        left: r.left - by,
+        top: r.top - by,
+        right: r.right + by,
+        bottom: r.bottom + by,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(n: usize, f: impl Fn(f32) -> (f32, f32)) -> Vec<PointF> {
+        (0..n)
+            .map(|i| {
+                let (x, y) = f(i as f32);
+                PointF { x, y }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tight_turn_is_one_a_stroke_of_its_width_cannot_follow() {
+        let straight = line(64, |i| (i, 10.0));
+        let arc = line(64, |i| {
+            let a = i * 2.0 / 400.0;
+            (400.0 * a.cos(), 400.0 * a.sin())
+        });
+        // Radius 15: loose for a 4 px pen, tight for a 40 px one.
+        let loops = line(64, |i| {
+            let a = i * 2.0 / 15.0;
+            (15.0 * a.cos() + i * 0.4, 15.0 * a.sin())
+        });
+        let zigzag = line(64, |i| (i * 4.0, if i % 2.0 == 0.0 { 0.0 } else { 20.0 }));
+        let scribble = line(64, |i| {
+            let a = i * std::f32::consts::TAU / 12.0;
+            (i * 3.0, 100.0 * a.sin())
+        });
+        let back = line(3, |i| (if i == 1.0 { 10.0 } else { 0.0 }, 0.0));
+        for (name, points, width, tight) in [
+            ("straight", &straight, 4.0, false),
+            ("arc", &arc, 4.0, false),
+            ("loops", &loops, 4.0, false),
+            ("loops, wide pen", &loops, 40.0, true),
+            ("zigzag", &zigzag, 4.0, true),
+            ("scribble", &scribble, 4.0, true),
+            ("straight back", &back, 4.0, true),
+        ] {
+            assert_eq!(has_tight_turn(points, width), tight, "{name}");
+        }
+    }
+}

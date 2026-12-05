@@ -1,0 +1,302 @@
+//! The video writer, the remux at Stop and the clip inspection, on clips made from the test
+//! pattern's marks on the graphics card. No screen: the frames are generated.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use snip_geometry::Size;
+use snip_media::marks::{TONE_HZ, TONE_MS, draw_marks};
+use snip_media::*;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+const FPS: u8 = 60;
+/// 540 is not a multiple of 16, so the encoder pads and the size must come from the aperture.
+const SIZE: Size = Size { w: 960, h: 540 };
+const RATE: usize = 48_000;
+/// A key frame every second.
+const KEY_EVERY: usize = FPS as usize;
+
+/// A clip path in the scratch folder, deleted (with the remux's temporaries) when dropped.
+struct Clip(PathBuf);
+
+impl Clip {
+    fn new(name: &str) -> Clip {
+        let dir = Path::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-video"));
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{name}-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Clip(path)
+    }
+
+    /// Files the remux left beside the clip (`~<name>.<pid>-<n>.facet-tmp`).
+    fn temporaries(&self) -> Vec<PathBuf> {
+        let name = self.0.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::read_dir(self.0.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|f| f.to_string_lossy().starts_with(&format!("~{name}.")))
+            })
+            .collect()
+    }
+}
+
+impl Drop for Clip {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        for t in self.temporaries() {
+            let _ = std::fs::remove_file(t);
+        }
+    }
+}
+
+/// The pattern's frame `n` on the graphics card: grey with the marks, stripe on each second's
+/// first frame.
+fn pattern_texture(device: &GraphicsDevice, n: u64) -> ID3D11Texture2D {
+    let stride = SIZE.w as usize * 4;
+    let mut bgra = vec![128u8; stride * SIZE.h as usize];
+    draw_marks(&mut bgra, stride, SIZE, n, n.is_multiple_of(u64::from(FPS)));
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: SIZE.w,
+        Height: SIZE.h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bgra.as_ptr().cast(),
+        SysMemPitch: stride as u32,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture = None;
+    // SAFETY: `desc` and `data` describe `bgra`, which outlives the call; the out pointer is
+    // valid.
+    unsafe {
+        device
+            .device()
+            .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
+    }
+    .unwrap();
+    texture.unwrap()
+}
+
+/// Frame `n`'s share of the sound: the 1 kHz tone during each second's first `TONE_MS`.
+fn sound_for(n: u64) -> Vec<f32> {
+    let per_frame = RATE / usize::from(FPS);
+    let tone = RATE * TONE_MS as usize / 1000;
+    let first = n as usize * per_frame;
+    let mut out = Vec::with_capacity(per_frame * 2);
+    for i in first..first + per_frame {
+        let in_second = i % RATE;
+        let v = if in_second < tone {
+            let phase = in_second as f32 * TONE_HZ as f32 / RATE as f32;
+            0.5 * (phase * std::f32::consts::TAU).sin()
+        } else {
+            0.0
+        };
+        out.extend([v, v]);
+    }
+    out
+}
+
+/// Writes frames `0..total` (except those `skip` names) and the sound for all of them, each
+/// at its own time as a source would give them; none may be dropped.
+fn write(
+    writer: &mut VideoWriter,
+    device: &GraphicsDevice,
+    total: u64,
+    skip: impl Fn(u64) -> bool,
+) {
+    let start = Instant::now();
+    for n in 0..total {
+        let t = time_of(n, FPS);
+        let due = start + Duration::from_nanos(t as u64 * 100);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        if !skip(n) {
+            let frame = SourceFrame {
+                texture: pattern_texture(device, n),
+                capture_time: t,
+                content_size: SIZE,
+            };
+            writer.write_frame(&frame, t).unwrap();
+        }
+        writer.write_audio(&sound_for(n), t).unwrap();
+    }
+    assert_eq!(writer.dropped_busy(), 0);
+}
+
+fn assert_clean_two_seconds(r: &ClipReport, fragmented: bool) {
+    assert_eq!(r.frames, 120, "{r:?}");
+    assert_eq!(r.counter_gaps, 0, "{r:?}");
+    assert_eq!(r.repeated, 0, "{r:?}");
+    assert_eq!(r.size, SIZE, "{r:?}");
+    assert!(
+        (r.duration - 2 * TICKS_PER_SECOND).abs() <= frame_duration(FPS),
+        "{r:?}"
+    );
+    assert!(r.has_audio, "{r:?}");
+    assert!(
+        r.worst_av_offset_ms.is_some_and(|o| o.abs() < 25.0),
+        "{r:?}"
+    );
+    assert_eq!(r.coloured_pixels, 0, "{r:?}");
+    assert_eq!(r.fragmented, fragmented, "{r:?}");
+}
+
+/// Key frames every `KEY_EVERY` frames, each an IDR picture, and no other frame marked as one.
+fn assert_key_frames(path: &Path) {
+    let coded = coded_frames(path).unwrap();
+    let keys: Vec<usize> = (0..coded.len()).filter(|&i| coded[i].key).collect();
+    let idr: Vec<usize> = (0..coded.len()).filter(|&i| coded[i].idr()).collect();
+    let want: Vec<usize> = (0..coded.len()).step_by(KEY_EVERY).collect();
+    assert_eq!(keys, want, "key frames");
+    assert_eq!(idr, want, "IDR frames");
+}
+
+/// Two seconds through `writer`, then the checks before and after the remux.
+fn round_trip(clip: &Clip, mut writer: VideoWriter, device: &GraphicsDevice) {
+    write(&mut writer, device, 120, |_| false);
+    writer.finish().unwrap();
+    let fragmented = inspect(&clip.0).unwrap();
+    eprintln!("fragmented: {fragmented:?}");
+    assert_clean_two_seconds(&fragmented, true);
+
+    remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
+    let plain = inspect(&clip.0).unwrap();
+    eprintln!("plain: {plain:?}");
+    assert_clean_two_seconds(&plain, false);
+    assert_key_frames(&clip.0);
+    assert!(clip.temporaries().is_empty(), "{:?}", clip.temporaries());
+}
+
+#[test]
+#[ignore = "media: needs the GPU encoder; run with --ignored"]
+fn two_seconds_round_trip_and_remux() {
+    let device = GraphicsDevice::new().unwrap();
+    let clip = Clip::new("round-trip");
+    let writer = VideoWriter::create(&clip.0, SIZE, FPS, &device).unwrap();
+    eprintln!("encoder: {:?}", writer.kind());
+    round_trip(&clip, writer, &device);
+}
+
+#[test]
+#[ignore = "media: needs the GPU video processor and takes over 2 s; run with --ignored"]
+fn software_encoder_when_hardware_is_unavailable() {
+    let device = GraphicsDevice::new().unwrap();
+    let clip = Clip::new("software");
+    let writer = VideoWriter::create_without_hardware(&clip.0, SIZE, FPS, &device).unwrap();
+    assert_eq!(writer.kind(), EncoderKind::Software);
+    round_trip(&clip, writer, &device);
+}
+
+#[test]
+#[ignore = "media: needs the GPU encoder; run with --ignored"]
+fn left_out_frames_are_counter_gaps() {
+    let device = GraphicsDevice::new().unwrap();
+    let clip = Clip::new("gaps");
+    let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, &device).unwrap();
+    write(&mut writer, &device, 130, |n| (50..60).contains(&n));
+    writer.finish().unwrap();
+    let r = inspect(&clip.0).unwrap();
+    assert_eq!(r.frames, 120, "{r:?}");
+    assert_eq!(r.counter_gaps, 10, "{r:?}");
+}
+
+#[test]
+#[ignore = "media: needs the GPU encoder; run with --ignored"]
+fn writer_dropped_without_finish_leaves_a_clip() {
+    let device = GraphicsDevice::new().unwrap();
+    let clip = Clip::new("crash");
+    let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, &device).unwrap();
+    write(&mut writer, &device, 240, |_| false);
+    drop(writer);
+    let r = inspect(&clip.0).unwrap();
+    eprintln!("after a crash: {r:?}");
+    assert!(r.frames > 0, "{r:?}");
+    assert!(r.fragmented, "{r:?}");
+}
+
+/// A fragmented clip (a crash's leftover; every Stop remuxes) opens and holds every frame;
+/// once remuxed, it seeks to the exact frame. The fragmented file itself does not: its
+/// fragments start on P-frames, so it is remuxed before it is opened.
+#[test]
+#[ignore = "media: needs the GPU encoder and takes 10 s; run with --ignored"]
+fn fragmented_clip_once_remuxed_seeks_exactly() {
+    let device = GraphicsDevice::new().unwrap();
+    let clip = Clip::new("seek");
+    let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, &device).unwrap();
+    write(&mut writer, &device, 600, |_| false);
+    writer.finish().unwrap();
+    let r = inspect(&clip.0).unwrap();
+    assert!(r.fragmented, "{r:?}");
+    assert_eq!((r.frames, r.counter_gaps), (600, 0), "{r:?}");
+    remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
+    assert_key_frames(&clip.0);
+    // Fixed pseudo-random frames, plus the ones the player's test saw go wrong.
+    let mut frames = vec![137u64, 465, 30, 19, 59, 0, 599];
+    let mut x = 0x2545_f491u64;
+    for _ in 0..20 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        frames.push(x % 600);
+    }
+    // A quarter into each frame, as the player seeks.
+    let times: Vec<Ticks> = frames
+        .iter()
+        .map(|&n| time_of(n, FPS) + frame_duration(FPS) / 4)
+        .collect();
+    // Each seek starts decoding on an IDR picture at most a key interval before the frame.
+    let landings: Vec<Option<CodedFrame>> = times
+        .iter()
+        .map(|&t| seek_landing(&clip.0, t).unwrap())
+        .collect();
+    let bad: Vec<(u64, &Option<CodedFrame>)> = frames
+        .iter()
+        .zip(&times)
+        .zip(&landings)
+        .filter(|((_, t), l)| {
+            !l.as_ref().is_some_and(|l| {
+                l.idr() && l.time <= **t && **t - l.time < KEY_EVERY as i64 * frame_duration(FPS)
+            })
+        })
+        .map(|((n, _), l)| (*n, l))
+        .collect();
+    assert!(bad.is_empty(), "(asked, landed on): {bad:?}");
+    let shown: Vec<Option<u64>> = times
+        .iter()
+        .map(|&t| counter_at(&clip.0, t).unwrap())
+        .collect();
+    let wrong: Vec<(u64, Option<u64>)> = frames
+        .iter()
+        .zip(&shown)
+        .filter(|(n, s)| **s != Some(**n))
+        .map(|(n, s)| (*n, *s))
+        .collect();
+    assert!(wrong.is_empty(), "(asked, shown): {wrong:?}");
+}
+
+#[test]
+fn remux_past_its_time_keeps_the_file() {
+    let clip = Clip::new("remux-timeout");
+    let bytes = b"not really a clip, but the remux gives up before it reads anything".to_vec();
+    std::fs::write(&clip.0, &bytes).unwrap();
+    assert!(remux_to_plain(&clip.0, Duration::ZERO).is_err());
+    assert_eq!(std::fs::read(&clip.0).unwrap(), bytes);
+    assert!(clip.temporaries().is_empty(), "{:?}", clip.temporaries());
+}

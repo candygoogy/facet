@@ -1,0 +1,969 @@
+//! The frame source: Windows Graphics Capture of a zone of one monitor or of one window, with
+//! the yellow border off and the pointer as asked, turned into BGRA sRGB frames at the video
+//! size on the graphics card.
+//!
+//! A zone is cropped from its monitor's frames (Core has already clipped it to one monitor).
+//! A window is followed by Graphics Capture itself; the video keeps the window's size at the
+//! start; content that grows is scaled down to fit inside it, content that shrinks stays pixel
+//! for pixel, centred, with black around it. On an HDR monitor the frames arrive as scRGB half
+//! floats and are converted with the monitor's SDR white level (`convert.rs`); on a normal
+//! monitor they arrive as BGRA and are copied, with no shader.
+
+#![allow(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use snip_geometry::video::even_size;
+use snip_geometry::{Rect, Size};
+use snip_ipc::Target;
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11ShaderResourceView, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
+};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+use windows::core::{IInspectable, Interface};
+
+use crate::convert::{Converter, shader_view, target_view, texture_desc};
+use crate::device::{GraphicsDevice, MediaError, SourceFrame, dev_err};
+use crate::timeline::{TICKS_PER_SECOND, Ticks};
+
+/// Frames handed out before a texture is drawn into again: a frame's texture stays as it is
+/// while the next `RING - 1` frames are made. Copy it to keep it longer.
+const RING: usize = 4;
+/// Buffers in Graphics Capture's frame pool.
+const POOL_BUFFERS: i32 = 2;
+/// Shader views of captured textures kept at once (the pool's buffers, with room to spare).
+const VIEWS_KEPT: usize = 4;
+/// The longest wait between two checks of the target (closed, minimised, monitor gone).
+const CHECK_EVERY: Duration = Duration::from_millis(50);
+/// SDR white in scRGB frames of a normal monitor: scRGB 1.0, 80 nits.
+const SDR_WHITE_ON_NORMAL: f32 = 80.0;
+
+/// What [`Source::next`] reports.
+#[derive(Debug)]
+pub enum SourceEvent {
+    /// A new frame; while the window is minimised, the last frame again with a new time.
+    Frame(SourceFrame),
+    /// The recorded window closed. Reported again on every later call.
+    TargetClosed,
+    /// The recorded window was minimised.
+    TargetMinimised,
+    /// The recorded window came back from minimised.
+    TargetRestored,
+    /// The monitor being recorded went away or changed mode, or the graphics card was
+    /// reset. Reported again on every later call.
+    DisplayLost,
+}
+
+/// Which part of the content goes where in a video frame; the rest of the frame is black.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Placement {
+    /// The part of the content, from its top-left corner.
+    pub(crate) src: Rect,
+    /// Where it goes in the frame.
+    pub(crate) dst: Rect,
+}
+
+impl Placement {
+    /// Whether the content is resampled (otherwise it is copied pixel for pixel).
+    pub(crate) fn scaled(&self) -> bool {
+        self.src.size() != self.dst.size()
+    }
+}
+
+fn rect_at(x: u32, y: u32, s: Size) -> Rect {
+    Rect {
+        left: x as i32,
+        top: y as i32,
+        right: (x + s.w) as i32,
+        bottom: (y + s.h) as i32,
+    }
+}
+
+/// Where content of size `content` goes in a frame of size `video`. Content that fits (an odd
+/// extra row or column is left out) stays pixel for pixel, centred; content larger than the
+/// frame is scaled down to the largest size that fits, keeping its shape, centred. Never
+/// scaled up. `None` for empty content.
+pub(crate) fn place(content: Size, video: Size) -> Option<Placement> {
+    if content.w == 0 || content.h == 0 || video.w == 0 || video.h == 0 {
+        return None;
+    }
+    if content.w <= video.w + 1 && content.h <= video.h + 1 {
+        let s = Size {
+            w: content.w.min(video.w),
+            h: content.h.min(video.h),
+        };
+        return Some(Placement {
+            src: rect_at(0, 0, s),
+            dst: rect_at((video.w - s.w) / 2, (video.h - s.h) / 2, s),
+        });
+    }
+    let scale =
+        (f64::from(video.w) / f64::from(content.w)).min(f64::from(video.h) / f64::from(content.h));
+    let side = |c: u32, v: u32| ((f64::from(c) * scale).round() as u32).clamp(1, v);
+    let s = Size {
+        w: side(content.w, video.w),
+        h: side(content.h, video.h),
+    };
+    Some(Placement {
+        src: rect_at(0, 0, content),
+        dst: rect_at((video.w - s.w) / 2, (video.h - s.h) / 2, s),
+    })
+}
+
+/// How a capture asks for its colours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Colours {
+    /// BGRA as shown on a normal monitor: copied, no shader.
+    Normal,
+    /// scRGB half floats from an HDR monitor, converted with its SDR white level in nits.
+    Scrgb { white: f32 },
+}
+
+/// The colours for a monitor: scRGB only when HDR is on, and only then is its SDR white level
+/// read (as the freeze does).
+pub(crate) fn colours(hdr: bool, sdr_white: impl FnOnce() -> f32) -> Colours {
+    if hdr {
+        Colours::Scrgb { white: sdr_white() }
+    } else {
+        Colours::Normal
+    }
+}
+
+/// The frame pool's pixel format for `c`.
+pub(crate) fn pixel_format(c: Colours) -> DirectXPixelFormat {
+    match c {
+        Colours::Normal => DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        Colours::Scrgb { .. } => DirectXPixelFormat::R16G16B16A16Float,
+    }
+}
+
+/// The white to convert scRGB frames with: a frame of the old format may still arrive after
+/// the window moved to a normal monitor, where scRGB 1.0 is white.
+fn scrgb_white(c: Colours) -> f32 {
+    match c {
+        Colours::Normal => SDR_WHITE_ON_NORMAL,
+        Colours::Scrgb { white } => white,
+    }
+}
+
+/// What the source sees of its target at one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Observed {
+    /// Graphics Capture said the item closed.
+    pub(crate) item_closed: bool,
+    /// The window still exists, or the monitor still has its size and place.
+    pub(crate) target_present: bool,
+    /// The window is minimised (always false for a zone).
+    pub(crate) minimised: bool,
+    /// The graphics card was removed or reset.
+    pub(crate) device_lost: bool,
+}
+
+/// What a check found worth reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    Closed,
+    DisplayLost,
+    Minimised,
+    Restored,
+}
+
+/// Turns checks into notices: each change once, an ending for good.
+#[derive(Debug)]
+pub(crate) struct Watch {
+    window: bool,
+    minimised: bool,
+    ended: Option<Notice>,
+}
+
+impl Watch {
+    pub(crate) fn new(window: bool) -> Watch {
+        Watch {
+            window,
+            minimised: false,
+            ended: None,
+        }
+    }
+
+    pub(crate) fn update(&mut self, o: Observed) -> Option<Notice> {
+        if let Some(end) = self.ended {
+            return Some(end);
+        }
+        let end = if o.device_lost {
+            Some(Notice::DisplayLost)
+        } else if o.item_closed || !o.target_present {
+            Some(if self.window {
+                Notice::Closed
+            } else {
+                Notice::DisplayLost
+            })
+        } else {
+            None
+        };
+        if end.is_some() {
+            self.ended = end;
+            return end;
+        }
+        if self.window && o.minimised != self.minimised {
+            self.minimised = o.minimised;
+            return Some(if o.minimised {
+                Notice::Minimised
+            } else {
+                Notice::Restored
+            });
+        }
+        None
+    }
+
+    pub(crate) fn minimised(&self) -> bool {
+        self.minimised
+    }
+}
+
+/// What is recorded, as the source needs it.
+enum Kind {
+    /// `crop` is the zone in the monitor's own pixels; `monitor` its place on the desktop.
+    Zone {
+        monitor: Rect,
+        crop: Rect,
+        mode_changed: bool,
+    },
+    /// `on` is the monitor the window was last seen on.
+    Window { hwnd: HWND, on: HMONITOR },
+}
+
+/// A running capture. Not thread-safe: use it on the thread that opened it.
+pub struct Source {
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    item: GraphicsCaptureItem,
+    frame_token: Option<i64>,
+    closed_token: Option<i64>,
+    winrt_device: IDirect3DDevice,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    /// Made on first need: SDR captures copied pixel for pixel never compile the shader.
+    converter: Option<Converter>,
+    woken: mpsc::Receiver<()>,
+    /// Set (with a wake) by an [`Interrupter`]: the wait in `next` ends with nothing.
+    interrupt: Arc<AtomicBool>,
+    interrupt_wake: mpsc::SyncSender<()>,
+    closed: Arc<AtomicBool>,
+    kind: Kind,
+    /// What the pool asks for now.
+    colours: Colours,
+    pool_size: SizeInt32,
+    video: Size,
+    /// The frame textures with their render-target views.
+    ring: Vec<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    next_slot: usize,
+    /// Shader views of the pool's textures, newest last; emptied when the pool is remade.
+    views: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    last: Option<SourceFrame>,
+    watch: Watch,
+}
+
+fn monitor_at(r: Rect) -> Option<HMONITOR> {
+    let corner = POINT {
+        x: r.left,
+        y: r.top,
+    };
+    // SAFETY: a plain query.
+    let h = unsafe { MonitorFromPoint(corner, MONITOR_DEFAULTTONULL) };
+    (!h.is_invalid() && monitor_rect(h) == Some(r)).then_some(h)
+}
+
+fn monitor_rect(h: HMONITOR) -> Option<Rect> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` has its size set; a stale handle only makes the call fail.
+    if !unsafe { GetMonitorInfoW(h, &mut info) }.as_bool() {
+        return None;
+    }
+    let m = info.rcMonitor;
+    Some(Rect {
+        left: m.left,
+        top: m.top,
+        right: m.right,
+        bottom: m.bottom,
+    })
+}
+
+/// The colours for the monitor `h`: scRGB when HDR is on for it.
+fn colours_of(h: HMONITOR) -> Colours {
+    let hdr = monitor_rect(h).is_some_and(|bounds| {
+        snip_win::monitors().is_ok_and(|l| l.monitors().iter().any(|m| m.hdr && m.bounds == bounds))
+    });
+    colours(hdr, || snip_capture::sdr_white_level(h.0 as isize))
+}
+
+/// Now, in the clock of Graphics Capture's `SystemRelativeTime` (QPC, 100 ns).
+fn now_ticks() -> Ticks {
+    let (mut count, mut freq) = (0i64, 0i64);
+    // SAFETY: both pointers are valid; the calls cannot fail on Windows XP or later.
+    let ok = unsafe { QueryPerformanceCounter(&mut count) }.is_ok()
+        && unsafe { QueryPerformanceFrequency(&mut freq) }.is_ok();
+    if !ok || freq <= 0 {
+        return 0;
+    }
+    (i128::from(count) * i128::from(TICKS_PER_SECOND) / i128::from(freq)) as Ticks
+}
+
+fn size_of_rect(r: Rect) -> Size {
+    Size {
+        w: r.width(),
+        h: r.height(),
+    }
+}
+
+/// Ends a wait in [`Source::next`] from another thread, without the timer: the wait is on a
+/// channel, which wakes at once (a sleep or timeout would wait for the next timer tick, up
+/// to 15.6 ms).
+pub(crate) struct Interrupter {
+    flag: Arc<AtomicBool>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl Interrupter {
+    /// The current or next wait in `next` returns `None` at once.
+    pub(crate) fn interrupt(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        // A wake already pending is as good: `next` checks the flag before each wait.
+        let _ = self.wake.try_send(());
+    }
+}
+
+impl Source {
+    /// Starts capturing `target`, with the pointer drawn when `pointer` is true.
+    pub fn open(
+        target: &Target,
+        pointer: bool,
+        device: &GraphicsDevice,
+    ) -> Result<Source, MediaError> {
+        let err = |context: &'static str| move |e: windows::core::Error| dev_err(context, &e);
+        if !GraphicsCaptureSession::IsSupported().map_err(err("GraphicsCaptureSession"))? {
+            return Err(MediaError::Unsupported("Windows Graphics Capture"));
+        }
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(err("IGraphicsCaptureItemInterop"))?;
+        let (kind, item, video, colours) = match target {
+            Target::Zone { monitor, rect } => {
+                let (monitor, rect): (Rect, Rect) = ((*monitor).into(), (*rect).into());
+                if rect.intersect(&monitor) != Some(rect) {
+                    return Err(MediaError::Unsupported("the zone is not on its monitor"));
+                }
+                let handle = monitor_at(monitor).ok_or(MediaError::DisplayLost)?;
+                let video = even_size(rect.size());
+                let crop = Rect {
+                    left: rect.left - monitor.left,
+                    top: rect.top - monitor.top,
+                    right: rect.left - monitor.left + video.w as i32,
+                    bottom: rect.top - monitor.top + video.h as i32,
+                };
+                // SAFETY: `handle` is a monitor Windows gave moments ago.
+                let item: GraphicsCaptureItem =
+                    unsafe { interop.CreateForMonitor(handle) }.map_err(err("CreateForMonitor"))?;
+                let kind = Kind::Zone {
+                    monitor,
+                    crop,
+                    mode_changed: false,
+                };
+                (kind, item, video, colours_of(handle))
+            }
+            Target::Window { hwnd, bounds } => {
+                let hwnd = HWND(*hwnd as usize as *mut _);
+                // SAFETY: a plain query; any value is accepted.
+                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                    return Err(MediaError::TargetGone);
+                }
+                // SAFETY: `hwnd` is a window, checked above.
+                let item: GraphicsCaptureItem =
+                    unsafe { interop.CreateForWindow(hwnd) }.map_err(err("CreateForWindow"))?;
+                // The window's size at the start is what Graphics Capture delivers, so its
+                // frames are copied, not resampled.
+                let size = item.Size().map_err(err("GraphicsCaptureItem::Size"))?;
+                let video = even_size(Size {
+                    w: size.Width.max(0) as u32,
+                    h: size.Height.max(0) as u32,
+                });
+                let b: Rect = (*bounds).into();
+                if even_size(b.size()) != video {
+                    tracing::info!(
+                        "window capture is {}x{}, Core's bounds {}x{}; the capture's size is used",
+                        size.Width,
+                        size.Height,
+                        b.width(),
+                        b.height()
+                    );
+                }
+                // SAFETY: a plain query.
+                let on = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                (Kind::Window { hwnd, on }, item, video, colours_of(on))
+            }
+        };
+        if video.w == 0 || video.h == 0 {
+            return Err(MediaError::Unsupported("nothing to record"));
+        }
+        let d3d = device.device().clone();
+        let dxgi: IDXGIDevice = d3d.cast().map_err(err("IDXGIDevice"))?;
+        // SAFETY: `dxgi` is a live DXGI device.
+        let winrt_device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .and_then(|d| d.cast())
+            .map_err(err("CreateDirect3D11DeviceFromDXGIDevice"))?;
+        let pool_size = item.Size().map_err(err("GraphicsCaptureItem::Size"))?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            pixel_format(colours),
+            POOL_BUFFERS,
+            pool_size,
+        )
+        .map_err(err("Direct3D11CaptureFramePool"))?;
+        // The free-threaded pool and the item raise their events on Windows' own threads; both
+        // only wake `next`, and one pending wake is enough.
+        let (wake, woken) = mpsc::sync_channel::<()>(1);
+        let frame_wake = wake.clone();
+        let interrupt_wake = wake.clone();
+        let frame_token = pool
+            .FrameArrived(
+                &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                    let _ = frame_wake.try_send(());
+                    Ok(())
+                }),
+            )
+            .ok();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_flag = Arc::clone(&closed);
+        let closed_token = item
+            .Closed(
+                &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                    closed_flag.store(true, Ordering::SeqCst);
+                    let _ = wake.try_send(());
+                    Ok(())
+                }),
+            )
+            .ok();
+        let session = match pool.CreateCaptureSession(&item) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = pool.Close();
+                return Err(dev_err("CreateCaptureSession", &e));
+            }
+        };
+        // Refused on older Windows; the capture still works, with the border or pointer.
+        if session.SetIsBorderRequired(false).is_err() {
+            tracing::warn!("the capture border cannot be turned off");
+        }
+        if session.SetIsCursorCaptureEnabled(pointer).is_err() {
+            tracing::warn!("the pointer setting was refused (asked {pointer})");
+        }
+        // SAFETY: a plain getter on a live device.
+        let context =
+            unsafe { d3d.GetImmediateContext() }.map_err(|e| dev_err("GetImmediateContext", &e))?;
+        let ring = (0..RING)
+            .map(|_| {
+                let t = frame_texture(&d3d, video)?;
+                let v = target_view(&d3d, &t)?;
+                Ok((t, v))
+            })
+            .collect::<Result<Vec<_>, MediaError>>()?;
+        let watch = Watch::new(matches!(kind, Kind::Window { .. }));
+        let source = Source {
+            pool,
+            session,
+            item,
+            frame_token,
+            closed_token,
+            winrt_device,
+            device: d3d,
+            context,
+            converter: None,
+            woken,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            interrupt_wake,
+            closed,
+            kind,
+            colours,
+            pool_size,
+            video,
+            ring,
+            next_slot: 0,
+            views: Vec::with_capacity(VIEWS_KEPT),
+            last: None,
+            watch,
+        };
+        source.session.StartCapture().map_err(err("StartCapture"))?;
+        Ok(source)
+    }
+
+    /// The video's size: the zone's, or the window's at the start, made even.
+    pub fn video_size(&self) -> Size {
+        self.video
+    }
+
+    /// The next event, waiting up to `timeout_ms`; `None` when nothing happened. While the
+    /// window is minimised, captured frames are dropped and a wait that ends gives the last
+    /// frame again.
+    pub fn next(&mut self, timeout_ms: u32) -> Option<SourceEvent> {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            if let Some(notice) = self.check() {
+                return Some(match notice {
+                    Notice::Closed => SourceEvent::TargetClosed,
+                    Notice::DisplayLost => SourceEvent::DisplayLost,
+                    Notice::Minimised => SourceEvent::TargetMinimised,
+                    Notice::Restored => SourceEvent::TargetRestored,
+                });
+            }
+            if let Ok(frame) = self.pool.TryGetNextFrame() {
+                if self.watch.minimised() {
+                    // A minimised window's frames hold nothing worth showing.
+                    let _ = frame.Close();
+                    continue;
+                }
+                let made = self.take(&frame);
+                let _ = frame.Close();
+                match made {
+                    Ok(Some(f)) => return Some(SourceEvent::Frame(f)),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!("a captured frame was lost: {e}");
+                        continue;
+                    }
+                }
+            }
+            if self.interrupt.swap(false, Ordering::SeqCst) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                if self.watch.minimised()
+                    && let Some(last) = &self.last
+                {
+                    return Some(SourceEvent::Frame(SourceFrame {
+                        capture_time: now_ticks(),
+                        ..last.clone()
+                    }));
+                }
+                return None;
+            }
+            let _ = self.woken.recv_timeout((deadline - now).min(CHECK_EVERY));
+        }
+    }
+
+    /// A handle another thread uses to end a wait in [`Source::next`] at once.
+    pub(crate) fn interrupter(&self) -> Interrupter {
+        Interrupter {
+            flag: Arc::clone(&self.interrupt),
+            wake: self.interrupt_wake.clone(),
+        }
+    }
+
+    /// Builds the HDR conversion shader now if this capture's monitor is HDR, so the first
+    /// frame does not wait for it (the recorder calls this during the countdown).
+    pub(crate) fn prepare_converter(&mut self) -> Result<(), MediaError> {
+        if matches!(self.colours, Colours::Scrgb { .. }) && self.converter.is_none() {
+            self.converter = Some(Converter::new(&self.device)?);
+        }
+        Ok(())
+    }
+
+    /// Ends the capture.
+    pub fn close(self) {
+        drop(self);
+    }
+
+    fn check(&mut self) -> Option<Notice> {
+        // SAFETY: a plain getter on a live device.
+        let device_lost = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+        let (target_present, minimised) = match &self.kind {
+            Kind::Zone {
+                monitor,
+                mode_changed,
+                ..
+            } => (!mode_changed && monitor_at(*monitor).is_some(), false),
+            Kind::Window { hwnd, .. } => {
+                // SAFETY: plain queries; a closed window's handle only gives false.
+                let alive = unsafe { IsWindow(Some(*hwnd)) }.as_bool();
+                (alive, alive && unsafe { IsIconic(*hwnd) }.as_bool())
+            }
+        };
+        self.watch.update(Observed {
+            item_closed: self.closed.load(Ordering::SeqCst),
+            target_present,
+            minimised,
+            device_lost,
+        })
+    }
+
+    /// Makes a video frame of a captured one (`None` when it holds nothing to show), then
+    /// remakes the pool if the content's size or the window's monitor changed.
+    fn take(&mut self, frame: &Direct3D11CaptureFrame) -> Result<Option<SourceFrame>, MediaError> {
+        let err = |context: &'static str| move |e: windows::core::Error| dev_err(context, &e);
+        let content = frame.ContentSize().map_err(err("ContentSize"))?;
+        let time = frame
+            .SystemRelativeTime()
+            .map_err(err("SystemRelativeTime"))?
+            .Duration;
+        let surface = frame.Surface().map_err(err("Surface"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface
+            .cast()
+            .map_err(err("IDirect3DDxgiInterfaceAccess"))?;
+        // SAFETY: the frame's surface wraps a Direct3D 11 texture, valid until the frame is
+        // closed after this call; the work below is queued before that.
+        let captured: ID3D11Texture2D =
+            unsafe { access.GetInterface() }.map_err(err("GetInterface"))?;
+        let made = if content.Width > 0 && content.Height > 0 {
+            self.make(&captured, content, time)?
+        } else {
+            None
+        };
+        self.follow(content)?;
+        Ok(made)
+    }
+
+    /// After a frame: the window's monitor may need other colours, the content another size.
+    fn follow(&mut self, content: SizeInt32) -> Result<(), MediaError> {
+        let mut want = self.colours;
+        if let Kind::Window { hwnd, on } = &mut self.kind {
+            // SAFETY: a plain query.
+            let now_on = unsafe { MonitorFromWindow(*hwnd, MONITOR_DEFAULTTONEAREST) };
+            if now_on != *on {
+                *on = now_on;
+                want = colours_of(now_on);
+            }
+        }
+        let size = if content.Width > 0 && content.Height > 0 {
+            content
+        } else {
+            self.pool_size
+        };
+        let format_changes = pixel_format(want) != pixel_format(self.colours);
+        self.colours = want;
+        if size != self.pool_size || format_changes {
+            // Later frames get the new size whole and the new format.
+            self.pool
+                .Recreate(&self.winrt_device, pixel_format(want), POOL_BUFFERS, size)
+                .map_err(|e| dev_err("Direct3D11CaptureFramePool::Recreate", &e))?;
+            self.pool_size = size;
+            self.views.clear();
+        }
+        Ok(())
+    }
+
+    fn make(
+        &mut self,
+        captured: &ID3D11Texture2D,
+        content: SizeInt32,
+        time: Ticks,
+    ) -> Result<Option<SourceFrame>, MediaError> {
+        let desc = texture_desc(captured);
+        let shown = Size {
+            w: (content.Width as u32).min(desc.Width),
+            h: (content.Height as u32).min(desc.Height),
+        };
+        let full = rect_at(0, 0, self.video);
+        let p = match &mut self.kind {
+            Kind::Zone {
+                monitor,
+                crop,
+                mode_changed,
+            } => {
+                let whole = rect_at(0, 0, shown);
+                if size_of_rect(*monitor) != shown || crop.intersect(&whole) != Some(*crop) {
+                    // The monitor changed mode under the zone: `check` reports it.
+                    *mode_changed = true;
+                    return Ok(None);
+                }
+                Placement {
+                    src: *crop,
+                    dst: full,
+                }
+            }
+            Kind::Window { .. } => match place(shown, self.video) {
+                Some(p) => p,
+                None => return Ok(None),
+            },
+        };
+        // The texture's own format decides: a frame of the old format can arrive just after
+        // the pool was remade.
+        let white =
+            (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT).then(|| scrgb_white(self.colours));
+        let (out, rtv) = self.ring[self.next_slot].clone();
+        self.next_slot = (self.next_slot + 1) % self.ring.len();
+        if p.dst != full {
+            // SAFETY: a live view of a frame texture on this device.
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0])
+            };
+        }
+        if white.is_none() && !p.scaled() {
+            let area = D3D11_BOX {
+                left: p.src.left as u32,
+                top: p.src.top as u32,
+                front: 0,
+                right: p.src.right as u32,
+                bottom: p.src.bottom as u32,
+                back: 1,
+            };
+            // SAFETY: both textures are live BGRA textures on this device; the box lies
+            // inside `captured` (checked above) and fits in `out` at the destination.
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &out,
+                    0,
+                    p.dst.left as u32,
+                    p.dst.top as u32,
+                    0,
+                    captured,
+                    0,
+                    Some(&area),
+                );
+            }
+        } else {
+            let srv = self.view_of(captured)?;
+            if self.converter.is_none() {
+                self.converter = Some(Converter::new(&self.device)?);
+            }
+            if let Some(c) = &self.converter {
+                c.draw(&srv, (desc.Width, desc.Height), p.src, &rtv, p.dst, white);
+            }
+        }
+        let made = SourceFrame {
+            texture: out,
+            capture_time: time,
+            content_size: p.dst.size(),
+        };
+        self.last = Some(made.clone());
+        Ok(Some(made))
+    }
+
+    /// A shader view of one of the pool's textures, made once per texture.
+    fn view_of(&mut self, t: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView, MediaError> {
+        if let Some((_, v)) = self.views.iter().find(|(k, _)| k == t) {
+            return Ok(v.clone());
+        }
+        let v = shader_view(&self.device, t)?;
+        if self.views.len() >= VIEWS_KEPT {
+            self.views.remove(0);
+        }
+        // Holding the texture keeps its address from being reused by another one.
+        self.views.push((t.clone(), v.clone()));
+        Ok(v)
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Some(t) = self.frame_token.take() {
+            let _ = self.pool.RemoveFrameArrived(t);
+        }
+        if let Some(t) = self.closed_token.take() {
+            let _ = self.item.RemoveClosed(t);
+        }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+/// One BGRA texture of the video's size that frames are drawn or copied into.
+fn frame_texture(device: &ID3D11Device, s: Size) -> Result<ID3D11Texture2D, MediaError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: s.w,
+        Height: s.h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut t = None;
+    // SAFETY: the description is valid and the out pointer lives through the call.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
+        .map_err(|e| dev_err("CreateTexture2D", &e))?;
+    t.ok_or(MediaError::Unsupported("no frame texture"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sz(w: u32, h: u32) -> Size {
+        Size { w, h }
+    }
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn same_size_content_is_copied() {
+        let p = place(sz(800, 600), sz(800, 600)).unwrap();
+        assert_eq!((p.src, p.dst), (r(0, 0, 800, 600), r(0, 0, 800, 600)));
+        // An odd side loses its last pixel.
+        let p = place(sz(801, 601), sz(800, 600)).unwrap();
+        assert_eq!((p.src, p.dst), (r(0, 0, 800, 600), r(0, 0, 800, 600)));
+        assert!(!p.scaled());
+    }
+
+    #[test]
+    fn smaller_content_stays_pixel_for_pixel_centred() {
+        let p = place(sz(400, 300), sz(800, 600)).unwrap();
+        assert_eq!((p.src, p.dst), (r(0, 0, 400, 300), r(200, 150, 600, 450)));
+        assert!(!p.scaled());
+        // Narrower but one pixel taller: no scaling, the extra row left out.
+        let p = place(sz(300, 601), sz(800, 600)).unwrap();
+        assert_eq!((p.src, p.dst), (r(0, 0, 300, 600), r(250, 0, 550, 600)));
+    }
+
+    #[test]
+    fn larger_content_is_scaled_down_to_fit() {
+        // Wider: bars above and below.
+        let p = place(sz(1600, 600), sz(800, 600)).unwrap();
+        assert_eq!((p.src, p.dst), (r(0, 0, 1600, 600), r(0, 150, 800, 450)));
+        // Taller: bars left and right.
+        let p = place(sz(300, 1200), sz(800, 600)).unwrap();
+        assert_eq!((p.src, p.dst), (r(0, 0, 300, 1200), r(325, 0, 475, 600)));
+        // Twice the size, same shape: fills the frame.
+        let p = place(sz(1600, 1200), sz(800, 600)).unwrap();
+        assert_eq!(p.dst, r(0, 0, 800, 600));
+        assert!(p.scaled());
+    }
+
+    #[test]
+    fn a_placement_never_leaves_the_frame() {
+        for (w, h) in [
+            (1, 5000),
+            (5000, 1),
+            (799, 601),
+            (3, 3),
+            (803, 599),
+            (802, 602),
+        ] {
+            let p = place(sz(w, h), sz(800, 600)).unwrap();
+            let d = p.dst;
+            assert!(d.left >= 0 && d.top >= 0 && d.right <= 800 && d.bottom <= 600);
+            assert!(!d.is_empty(), "{w}x{h}");
+            assert!(p.src.width() <= w && p.src.height() <= h, "{w}x{h}");
+            assert!(
+                d.width() <= p.src.width() && d.height() <= p.src.height(),
+                "{w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_content_is_skipped() {
+        assert_eq!(place(sz(0, 600), sz(800, 600)), None);
+    }
+
+    #[test]
+    fn a_normal_monitor_gets_bgra_without_reading_its_white() {
+        let c = colours(false, || {
+            panic!("the white level of a normal monitor is not read")
+        });
+        assert_eq!(c, Colours::Normal);
+        assert_eq!(pixel_format(c), DirectXPixelFormat::B8G8R8A8UIntNormalized);
+        assert_eq!(scrgb_white(c), 80.0);
+    }
+
+    #[test]
+    fn an_hdr_monitor_gets_scrgb_with_its_white() {
+        let c = colours(true, || 240.0);
+        assert_eq!(c, Colours::Scrgb { white: 240.0 });
+        assert_eq!(pixel_format(c), DirectXPixelFormat::R16G16B16A16Float);
+        assert_eq!(scrgb_white(c), 240.0);
+    }
+
+    fn seen(present: bool, minimised: bool) -> Observed {
+        Observed {
+            item_closed: false,
+            target_present: present,
+            minimised,
+            device_lost: false,
+        }
+    }
+
+    #[test]
+    fn a_zone_whose_monitor_goes_reports_display_lost_for_good() {
+        let mut w = Watch::new(false);
+        assert_eq!(w.update(seen(true, false)), None);
+        assert_eq!(w.update(seen(false, false)), Some(Notice::DisplayLost));
+        // Even if a monitor shows up at that place again.
+        assert_eq!(w.update(seen(true, false)), Some(Notice::DisplayLost));
+    }
+
+    #[test]
+    fn a_closed_item_ends_a_zone_as_display_lost_and_a_window_as_closed() {
+        let closed = Observed {
+            item_closed: true,
+            ..seen(true, false)
+        };
+        assert_eq!(Watch::new(false).update(closed), Some(Notice::DisplayLost));
+        assert_eq!(Watch::new(true).update(closed), Some(Notice::Closed));
+    }
+
+    #[test]
+    fn a_lost_device_is_display_lost() {
+        let lost = Observed {
+            device_lost: true,
+            ..seen(true, false)
+        };
+        assert_eq!(Watch::new(true).update(lost), Some(Notice::DisplayLost));
+    }
+
+    #[test]
+    fn minimise_and_restore_are_reported_once_each() {
+        let mut w = Watch::new(true);
+        assert_eq!(w.update(seen(true, true)), Some(Notice::Minimised));
+        assert_eq!(w.update(seen(true, true)), None);
+        assert!(w.minimised());
+        assert_eq!(w.update(seen(true, false)), Some(Notice::Restored));
+        assert_eq!(w.update(seen(true, false)), None);
+    }
+
+    #[test]
+    fn a_closed_minimised_window_is_closed() {
+        let mut w = Watch::new(true);
+        assert_eq!(w.update(seen(true, true)), Some(Notice::Minimised));
+        assert_eq!(w.update(seen(false, false)), Some(Notice::Closed));
+    }
+}

@@ -1,0 +1,262 @@
+//! The recognition thread: started by the first [`submit`], ended after a while without
+//! work, started again by the next.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use snip_geometry::{Bitmap, Rect};
+use snip_text::Recognised;
+
+use crate::pool::Workers;
+use crate::{OcrError, QrHit, read_qr, recognise};
+
+/// Recognitions and QR reads so far in this process.
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// A picture to read: [`Job::part`] of it, with fully transparent pixels read as white
+/// paper. Shared, so the window that asks copies nothing on its own thread; the
+/// recognition thread cuts and whitens it when it must.
+#[derive(Debug, Clone)]
+pub struct Job {
+    /// Comes back in [`Done::token`], so the caller can tell whether it still wants the
+    /// result.
+    pub token: u64,
+    /// The picture.
+    pub picture: Arc<Bitmap>,
+    /// The part of `picture` to read, in its pixels; `None` reads all of it. Words and
+    /// codes come back in this part's pixels.
+    pub crop: Option<Rect>,
+    /// Read QR codes too.
+    pub qr: bool,
+}
+
+impl Job {
+    /// The pixels read: the crop of the picture, every fully transparent pixel white
+    /// (outside a freeform shape, between monitors). Borrows the picture when it is read
+    /// whole and has no such pixel; `None` when the crop does not lie inside the picture.
+    pub fn part(&self) -> Option<Cow<'_, Bitmap>> {
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            right: i32::try_from(self.picture.size.w).ok()?,
+            bottom: i32::try_from(self.picture.size.h).ok()?,
+        };
+        let mut part = match self.crop {
+            Some(r) if r != whole => Cow::Owned(self.picture.crop(r)?),
+            _ => Cow::Borrowed(&*self.picture),
+        };
+        let transparent = |px: &[u8; 4]| px[3] == 0;
+        if part.bgra.as_chunks::<4>().0.iter().any(transparent) {
+            for px in part.to_mut().bgra.as_chunks_mut::<4>().0 {
+                if transparent(px) {
+                    *px = [0xff; 4];
+                }
+            }
+        }
+        Some(part)
+    }
+}
+
+/// What a [`Job`] found.
+#[derive(Debug, Clone)]
+pub struct Done {
+    /// The job's token.
+    pub token: u64,
+    /// The words, or why they could not be read.
+    pub text: Result<Recognised, OcrError>,
+    /// The QR codes found.
+    pub qr: Vec<QrHit>,
+}
+
+/// A job and what to do with its result.
+type Work = (Job, Box<dyn FnOnce(Done) + Send>);
+
+/// Queues `job` on the recognition thread, starting the thread when it is not running. `done` is
+/// called there with the result, so it must not touch a window: it should post the result
+/// on to the window's thread. False when the thread cannot start.
+pub fn submit(job: Job, done: Box<dyn FnOnce(Done) + Send>) -> bool {
+    WORKER
+        .send(0, (job, done), |(job, done)| done(work(job, recognise)))
+        .is_ok()
+}
+
+/// How many recognitions and QR reads have run in this process.
+#[cfg(feature = "test-support")]
+pub fn calls() -> usize {
+    CALLS.load(Ordering::Relaxed)
+}
+
+/// Counts one recognition or QR read, for [`calls`].
+pub(crate) fn count_call() {
+    CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The recognition thread, which starts on the first job and ends after a while without
+/// one, dropping its engine ([`crate::pool`]).
+static WORKER: Workers<Work> = Workers::new("snip-ocr");
+
+/// Reads `job`'s words with `recognise` and, when the job asks for them, its QR codes on a
+/// second thread at the same time (a 4K picture costs ~110 ms of QR reading, which would
+/// otherwise add to recognition's time). The codes are read even when the words cannot be.
+fn work(job: Job, recognise: impl FnOnce(&Bitmap) -> Result<Recognised, OcrError>) -> Done {
+    let Some(part) = job.part() else {
+        return Done {
+            token: job.token,
+            text: Err(OcrError::Failed(snip_win::WinError::new(
+                "ocr: the part to read lies outside the picture",
+                windows::Win32::Foundation::E_INVALIDARG.0,
+            ))),
+            qr: Vec::new(),
+        };
+    };
+    let picture: &Bitmap = &part;
+    let (text, qr) = std::thread::scope(|s| {
+        let qr_thread = job
+            .qr
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("snip-ocr-qr".into())
+                    .spawn_scoped(s, || read_qr(picture))
+                    .ok()
+            })
+            .flatten();
+        let text = recognise(picture);
+        let qr = match qr_thread {
+            Some(t) => t.join().unwrap_or_default(),
+            // No second thread: read here, after the words, rather than not at all.
+            None if job.qr => read_qr(picture),
+            None => Vec::new(),
+        };
+        (text, qr)
+    });
+    Done {
+        token: job.token,
+        text,
+        qr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qrcodegen::{QrCode, QrCodeEcc};
+    use snip_geometry::Size;
+
+    /// A white picture with a code for `text`, 4-pixel modules, 16 pixels of quiet zone.
+    fn code_picture(text: &str) -> Bitmap {
+        let Ok(code) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
+            return Bitmap {
+                size: Size { w: 0, h: 0 },
+                bgra: Vec::new(),
+            };
+        };
+        let side = (code.size() + 8) * 4;
+        let mut bgra = vec![255; (side * side * 4) as usize];
+        for y in 0..side {
+            for x in 0..side {
+                if code.get_module(x / 4 - 4, y / 4 - 4) {
+                    let i = ((y * side + x) * 4) as usize;
+                    bgra[i..i + 3].fill(0);
+                }
+            }
+        }
+        Bitmap {
+            size: Size {
+                w: side as u32,
+                h: side as u32,
+            },
+            bgra,
+        }
+    }
+
+    #[test]
+    fn qr_is_read_when_recognition_fails() {
+        let job = Job {
+            token: 3,
+            picture: Arc::new(code_picture("https://example.com/no-language")),
+            crop: None,
+            qr: true,
+        };
+        let done = work(job, |_| Err(OcrError::NoLanguage));
+        assert_eq!(done.token, 3);
+        assert_eq!(done.text, Err(OcrError::NoLanguage));
+        let texts: Vec<&str> = done.qr.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["https://example.com/no-language"]);
+    }
+
+    #[test]
+    fn a_crop_is_read_in_its_own_pixels_with_transparent_pixels_white() {
+        // The code at 30,20 of a larger, partly transparent picture; the crop is the code
+        // and a transparent strip left of it.
+        let code = code_picture("https://example.com/crop");
+        let side = code.size.w;
+        let mut whole = Bitmap::new(Size {
+            w: side + 60,
+            h: side + 40,
+        });
+        let stride = whole.size.w as usize * 4;
+        for (y, row) in code.bgra.chunks_exact(side as usize * 4).enumerate() {
+            let at = (y + 20) * stride + 30 * 4;
+            whole.bgra[at..at + row.len()].copy_from_slice(row);
+        }
+        let crop = Rect {
+            left: 20,
+            top: 20,
+            right: 30 + side as i32,
+            bottom: 20 + side as i32,
+        };
+        let job = Job {
+            token: 4,
+            picture: Arc::new(whole),
+            crop: Some(crop),
+            qr: true,
+        };
+        let part = job.part().unwrap();
+        assert_eq!(part.size, crop.size());
+        assert_eq!(
+            part.pixel(0, 0),
+            Some([0xff; 4]),
+            "transparent reads as white"
+        );
+        assert_eq!(part.pixel(10, 0), code.pixel(0, 0));
+        let read = std::sync::Mutex::new(None);
+        let done = work(job, |b| {
+            *read.lock().unwrap() = Some(b.size);
+            Ok(Recognised::default())
+        });
+        assert_eq!(read.into_inner().unwrap(), Some(crop.size()));
+        let alone = read_qr(&code);
+        assert_eq!(alone.len(), 1);
+        let hits: Vec<(&str, Rect)> = done.qr.iter().map(|h| (h.text.as_str(), h.rect)).collect();
+        let moved = Rect {
+            left: alone[0].rect.left + 10,
+            right: alone[0].rect.right + 10,
+            ..alone[0].rect
+        };
+        assert_eq!(hits, [("https://example.com/crop", moved)]);
+    }
+
+    #[test]
+    fn an_opaque_picture_read_whole_is_not_copied_and_a_crop_outside_fails() {
+        let job = Job {
+            token: 5,
+            picture: Arc::new(code_picture("x")),
+            crop: None,
+            qr: false,
+        };
+        assert!(matches!(job.part(), Some(Cow::Borrowed(_))));
+        let outside = Job {
+            crop: Some(Rect {
+                left: 0,
+                top: 0,
+                right: 10_000,
+                bottom: 10,
+            }),
+            ..job
+        };
+        assert!(outside.part().is_none());
+        let done = work(outside, |_| Ok(Recognised::default()));
+        assert!(matches!(done.text, Err(OcrError::Failed(_))));
+    }
+}

@@ -1,0 +1,927 @@
+//! The home window, headless: GPUI's test platform draws no window on the
+//! screen. Core is a fake pipe server on a pipe name of the test's own, never the name of
+//! the user's Core, reached through snip-ui's real client.
+
+// A test program: unwrapping is how it reports failure.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    AppContext as _, Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels,
+    TestAppContext, VisualTestContext, Window, point, px,
+};
+use gpui_component::Root;
+use snip_ipc::{Always, IpcError, Reply, Request, Server};
+use snip_settings::ModeName;
+use snip_ui::client::{CoreClient, CoreLink, SettingsStore, Tell};
+use snip_ui::home::{self, Hide, Home};
+use snip_ui::widgets::tooltip;
+
+/// A pipe name nobody else uses: this process, the time and a counter.
+fn random_name() -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        r"\\.\pipe\snip-ui-test-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A fake Core: answers `Status` (paused as the test says, at first not) and everything
+/// else with `Ok`, and keeps every request but `Status`.
+struct FakeCore {
+    _server: Server,
+    seen: Arc<Mutex<Vec<Request>>>,
+    paused: Arc<AtomicBool>,
+    pipe: String,
+}
+
+impl FakeCore {
+    fn start() -> FakeCore {
+        let pipe = random_name();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let paused = Arc::new(AtomicBool::new(false));
+        let says = Arc::clone(&paused);
+        let server = Server::listen(&pipe, move |r| match r {
+            Request::Status => Reply::Status {
+                paused: says.load(Ordering::Relaxed),
+                recording: false,
+                hook_alive: true,
+                version: "test".into(),
+                always: Always::Off,
+                failed_shortcuts: vec![],
+            },
+            other => {
+                log.lock().unwrap().push(other);
+                Reply::Ok
+            }
+        })
+        .unwrap();
+        FakeCore {
+            _server: server,
+            seen,
+            paused,
+            pipe,
+        }
+    }
+
+    fn seen(&self) -> Vec<Request> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn link(&self) -> Arc<dyn CoreLink> {
+        Arc::new(TestLink(CoreClient::on_pipe(self.pipe.clone())))
+    }
+}
+
+/// snip-ui's client on the fake's pipe; "starting" Core only asks whether it answers, so a
+/// test never starts a real facet.exe.
+struct TestLink(CoreClient);
+
+impl CoreLink for TestLink {
+    fn send(&self, request: Request) -> Result<Reply, IpcError> {
+        self.0.send(request)
+    }
+
+    fn start_if_needed(&self) -> bool {
+        self.0.status().is_some()
+    }
+}
+
+/// Telling Core nothing: the home window never writes the settings.
+struct Quiet;
+
+impl Tell for Quiet {
+    fn tell(&self, _: Request) {}
+}
+
+/// A settings file of the test's own holding `text`, beside the test program under cargo's
+/// target folder (never C:'s temp, never the real settings folder).
+fn settings_file(tag: &str, text: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap().join(format!("snip-ui-home-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// The settings with `recording.enabled` as given, in a file of the test's own.
+fn settings(tag: &str, recording: bool) -> SettingsStore {
+    let path = settings_file(tag, &format!("[recording]\nenabled = {recording}\n"));
+    SettingsStore::open(Some(path), Box::new(Quiet))
+}
+
+/// Opens the home window on GPUI's test platform and draws its first frame. The test
+/// platform's window has no HWND, so New can't cloak it and takes the fallback: it closes
+/// the window and waits [`home::HIDE_WAIT`].
+fn open(
+    cx: &mut TestAppContext,
+    core: Arc<dyn CoreLink>,
+    store: SettingsStore,
+) -> &mut VisualTestContext {
+    open_hiding(cx, core, store, None)
+}
+
+/// [`open`], New taking the window out of the picture with `hide` when given.
+fn open_hiding(
+    cx: &mut TestAppContext,
+    core: Arc<dyn CoreLink>,
+    store: SettingsStore,
+    hide: Option<Arc<dyn Hide>>,
+) -> &mut VisualTestContext {
+    cx.update(gpui_component::init);
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let home = cx.new(|cx| {
+            let home = Home::new(core, store, |_, _| {}, window, cx);
+            match hide {
+                Some(hide) => home.hide_with(hide),
+                None => home,
+            }
+        });
+        Root::new(home, window, cx)
+    });
+    draw(cx);
+    cx
+}
+
+/// A cloak that works, and a compositor pass that takes no time; counts the cloaks.
+#[derive(Default)]
+struct Cloak {
+    cloaks: AtomicU32,
+}
+
+impl Hide for Cloak {
+    fn cloak(&self, _: &Window) -> bool {
+        self.cloaks.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn settle(&self) -> bool {
+        true
+    }
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+}
+
+/// The first frame of the window adopts every state: nothing asks for another frame (the
+/// scene's march steps on a timer of its own, not on frames).
+#[gpui::test]
+fn the_first_frame_runs_no_animation(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("first-frame", false));
+    assert_eq!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "no animation on the window's first frame"
+    );
+}
+
+/// Presses and releases `key` (GPUI's buttons act on the release).
+fn press(cx: &mut VisualTestContext, key: &'static str) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+}
+
+fn click(cx: &mut VisualTestContext, bounds: Bounds<Pixels>) {
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    draw(cx);
+}
+
+fn captures(core: &FakeCore) -> Vec<Request> {
+    core.seen()
+        .into_iter()
+        .filter(|r| matches!(r, Request::Capture { .. }))
+        .collect()
+}
+
+/// After the window is gone: nothing reaches Core before the wait, the request just after.
+fn assert_sent_after_the_wait(cx: &mut VisualTestContext, core: &FakeCore, expected: Request) {
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "the window is gone at once");
+    assert!(captures(core).is_empty(), "nothing is sent before the wait");
+    cx.executor()
+        .advance_clock(home::HIDE_WAIT - Duration::from_millis(1));
+    cx.run_until_parked();
+    assert!(captures(core).is_empty(), "nothing is sent before the wait");
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(captures(core), vec![expected]);
+}
+
+/// The fallback (no cloak): the window closes, and the request waits out Windows' animation.
+#[gpui::test]
+fn enter_on_new_hides_the_window_then_sends_the_capture(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("enter", false));
+
+    // New has the focus when the window opens.
+    press(cx, "enter");
+
+    assert_sent_after_the_wait(
+        cx,
+        &core,
+        Request::Capture {
+            mode: None,
+            delay_seconds: 0,
+        },
+    );
+}
+
+/// Cloaked, the window is off the screen one compositor pass later: the request goes then,
+/// long before [`home::HIDE_WAIT`], and the window closes after it.
+#[gpui::test]
+fn new_with_the_cloak_sends_at_once_then_closes(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cloak = Arc::new(Cloak::default());
+    let cx = open_hiding(
+        cx,
+        core.link(),
+        settings("cloak", false),
+        Some(cloak.clone()),
+    );
+
+    press(cx, "enter");
+    // The clock does not move: nothing waits for a timer.
+    cx.run_until_parked();
+    assert_eq!(cloak.cloaks.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        captures(&core),
+        vec![Request::Capture {
+            mode: None,
+            delay_seconds: 0,
+        }]
+    );
+    assert!(cx.windows().is_empty(), "the window closes after the send");
+}
+
+/// A mode chosen in the segmented control goes with the capture, as the list's did.
+#[gpui::test]
+fn a_chosen_mode_goes_with_the_capture(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("mode", false));
+
+    let window = cx
+        .debug_bounds(home::mode_selector(ModeName::Window))
+        .expect("a Window segment");
+    click(cx, window);
+
+    let new = cx.debug_bounds(home::NEW_SELECTOR).expect("a New button");
+    cx.simulate_click(new.center(), Modifiers::default());
+
+    assert_sent_after_the_wait(
+        cx,
+        &core,
+        Request::Capture {
+            mode: Some(ModeName::Window),
+            delay_seconds: 0,
+        },
+    );
+}
+
+/// Ctrl+N anywhere in the window runs New, with the chosen mode and delay (Snipping Tool's
+/// "New screenshot (Ctrl + N)").
+#[gpui::test]
+fn ctrl_n_runs_new_with_the_chosen_mode_and_delay(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("ctrl-n", false));
+
+    let window = cx
+        .debug_bounds(home::mode_selector(ModeName::Window))
+        .expect("a Window segment");
+    click(cx, window);
+    let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay list");
+    click(cx, delay);
+    cx.simulate_keystrokes("down enter");
+    draw(cx);
+
+    // The focus is not on New now. Ctrl+N acts as it goes down (the window is gone before
+    // the key comes up).
+    cx.simulate_event(KeyDownEvent {
+        keystroke: Keystroke::parse("ctrl-n").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+
+    assert_sent_after_the_wait(
+        cx,
+        &core,
+        Request::Capture {
+            mode: Some(ModeName::Window),
+            delay_seconds: 3,
+        },
+    );
+}
+
+/// A row picked in a menu gives the focus back to what opened it, as Escape does (WinUI's
+/// combo boxes and menus): the next Tab moves on from the delay list to More.
+#[gpui::test]
+fn a_picked_row_gives_the_focus_back_to_its_trigger(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("pick-focus", false));
+
+    let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay list");
+    click(cx, delay);
+    cx.simulate_keystrokes("down enter");
+    draw(cx);
+    assert!(
+        cx.debug_bounds(home::SHORTCUTS_SELECTOR).is_none(),
+        "the More menu is shut"
+    );
+
+    // From the delay list, Tab goes to More, and Enter opens it.
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    press(cx, "enter");
+    draw(cx);
+
+    assert!(captures(&core).is_empty(), "New did not get the keys");
+    assert!(
+        cx.debug_bounds(home::SHORTCUTS_SELECTOR).is_some(),
+        "the More menu opened from the keyboard"
+    );
+}
+
+/// The More menu opens (with its entrance) and its Settings item opens the settings.
+#[gpui::test]
+fn the_more_menu_opens_the_settings(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let opened = Arc::new(AtomicU32::new(0));
+    let cx = {
+        let opened = Arc::clone(&opened);
+        cx.update(gpui_component::init);
+        let settings = settings("more", false);
+        let link = core.link();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let home = cx.new(|cx| {
+                Home::new(
+                    link,
+                    settings,
+                    move |_, _| {
+                        opened.fetch_add(1, Ordering::Relaxed);
+                    },
+                    window,
+                    cx,
+                )
+            });
+            Root::new(home, window, cx)
+        });
+        draw(cx);
+        cx
+    };
+
+    let more = cx.debug_bounds(home::MORE_SELECTOR).expect("a More button");
+    click(cx, more);
+    // The menu has the focus: up wraps to its last item, Settings.
+    cx.simulate_keystrokes("up enter");
+    draw(cx);
+
+    assert_eq!(opened.load(Ordering::Relaxed), 1);
+}
+
+/// The settings `text`, in a file of the test's own.
+fn settings_with(tag: &str, text: &str) -> SettingsStore {
+    SettingsStore::open(Some(settings_file(tag, text)), Box::new(Quiet))
+}
+
+/// New's options are the actions, not a copy of the bar: New screenshot always; New recording
+/// and Text extractor only while each is on.
+#[gpui::test]
+fn new_options_offer_only_the_actions_that_are_on(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let store = settings_with(
+        "options-off",
+        "[recording]\nenabled = false\n[text]\nenabled = false\n",
+    );
+    let cx = open(cx, core.link(), store);
+    let chevron = cx
+        .debug_bounds(home::NEW_OPTIONS_SELECTOR)
+        .expect("New's chevron");
+    click(cx, chevron);
+    assert!(cx.debug_bounds(home::NEW_SCREENSHOT_SELECTOR).is_some());
+    assert!(cx.debug_bounds(home::NEW_RECORDING_SELECTOR).is_none());
+    assert!(cx.debug_bounds(home::TEXT_EXTRACTOR_SELECTOR).is_none());
+}
+
+/// New recording, from New's options while recording is on: the window goes, then
+/// `Record` in the mode chosen.
+#[gpui::test]
+fn new_recording_hides_the_window_then_sends_the_recording(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let store = settings_with(
+        "options-on",
+        "[recording]\nenabled = true\n[text]\nenabled = true\n",
+    );
+    let cx = open(cx, core.link(), store);
+
+    let window = cx
+        .debug_bounds(home::mode_selector(ModeName::Window))
+        .expect("a Window segment");
+    click(cx, window);
+    let chevron = cx
+        .debug_bounds(home::NEW_OPTIONS_SELECTOR)
+        .expect("New's chevron");
+    click(cx, chevron);
+    assert!(cx.debug_bounds(home::TEXT_EXTRACTOR_SELECTOR).is_some());
+    let record = cx
+        .debug_bounds(home::NEW_RECORDING_SELECTOR)
+        .expect("a New recording row");
+    cx.simulate_click(record.center(), Modifiers::default());
+
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "the window is gone at once");
+    cx.executor().advance_clock(home::HIDE_WAIT);
+    cx.run_until_parked();
+    assert_eq!(
+        core.seen(),
+        vec![Request::Record {
+            mode: Some(ModeName::Window)
+        }]
+    );
+}
+
+/// No Core, and none can be started: New tries to start it, says it can't and stays.
+#[gpui::test]
+fn new_without_core_says_so_and_stays(cx: &mut TestAppContext) {
+    #[derive(Default)]
+    struct NoCore {
+        starts: AtomicU32,
+    }
+    impl CoreLink for NoCore {
+        fn send(&self, _: Request) -> Result<Reply, IpcError> {
+            Err(IpcError::NoServer)
+        }
+        fn start_if_needed(&self) -> bool {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    let core = Arc::new(NoCore::default());
+    let cx = open(cx, core.clone(), settings("no-core", false));
+    // Opening tried once already.
+    assert_eq!(core.starts.load(Ordering::Relaxed), 1);
+    press(cx, "enter");
+    draw(cx);
+    assert_eq!(core.starts.load(Ordering::Relaxed), 2, "New tried again");
+    assert_eq!(cx.windows().len(), 1, "the window stays");
+    assert!(cx.debug_bounds(home::PROBLEM_SELECTOR).is_some());
+}
+
+/// A key changed and the shortcuts paused elsewhere (the settings window, the tray) while
+/// the home window was in the background: coming back to it shows both.
+#[gpui::test]
+fn activation_shows_the_keys_and_the_pause_as_they_are_now(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let path = settings_file("activation", "");
+    let store = SettingsStore::open(Some(path.clone()), Box::new(Quiet));
+    let cx = open(cx, core.link(), store);
+    let keys = |shortcut: &str| -> &'static str {
+        Box::leak(home::keys_selector(shortcut).into_boxed_str())
+    };
+    assert!(cx.debug_bounds(keys("Win+Shift+S")).is_some());
+    assert!(cx.debug_bounds(home::PAUSED_SELECTOR).is_none());
+
+    cx.deactivate_window();
+    std::fs::write(&path, "[shortcuts]\nscreenshot = \"Ctrl+Alt+F10\"\n").unwrap();
+    core.paused.store(true, Ordering::Relaxed);
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+
+    assert!(cx.debug_bounds(keys("Ctrl+Alt+F10")).is_some());
+    assert!(cx.debug_bounds(keys("Win+Shift+S")).is_none());
+    assert!(cx.debug_bounds(home::PAUSED_SELECTOR).is_some());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The stage shows New's Ctrl+N beside the global keys, labelled "in this window", on their
+/// row, which fits the 660-DIP window (GPUI's test fonts are wider than Segoe UI; the test
+/// window is wider, so the row's width is what counts).
+#[gpui::test]
+fn the_stage_shows_ctrl_n_for_this_window(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("ctrl-n-hint", false));
+    let hint = cx
+        .debug_bounds(home::NEW_KEY_SELECTOR)
+        .expect("a Ctrl+N hint");
+    let global = cx
+        .debug_bounds(Box::leak(
+            home::keys_selector("Win+Shift+S").into_boxed_str(),
+        ))
+        .expect("the global keys");
+    assert!(hint.left() > global.right(), "after the global keys");
+    assert_eq!(hint.center().y, global.center().y, "on their row");
+    // The row, from the first cap to "in this window", inside 16 at each side.
+    let row = f32::from(hint.right() - global.left());
+    assert!(row <= 660.0 - 32.0, "the row needs {row} DIPs");
+}
+
+/// In its widest state (recording on, Full screen chosen, the 10-second
+/// delay) the bar fits the 660-DIP window, and the delay field has grown to hold its label
+/// whole. GPUI's test fonts are wider than Segoe UI, so this errs on the safe side.
+#[gpui::test]
+fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("widest", true));
+    let narrow = cx
+        .debug_bounds(home::DELAY_SELECTOR)
+        .expect("a delay")
+        .size
+        .width;
+
+    let full = cx
+        .debug_bounds(home::mode_selector(ModeName::FullScreen))
+        .expect("a Full screen segment");
+    click(cx, full);
+    let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
+    click(cx, delay);
+    cx.simulate_keystrokes("down down down enter");
+    cx.executor().advance_clock(Duration::from_millis(400));
+    draw(cx);
+
+    let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
+    assert!(delay.size.width > narrow, "the field grows to its label");
+    let new = cx.debug_bounds(home::NEW_SELECTOR).expect("a New button");
+    // 16 at each side, then the 8-DIP gap and "…"'s 32 after the delay.
+    let needed = f32::from(delay.right() - new.left()) + 8.0 + 32.0 + 16.0 + 16.0;
+    assert!(needed <= 660.0, "the bar needs {needed} DIPs");
+}
+
+/// New's options: New screenshot captures as New does.
+#[gpui::test]
+fn new_options_screenshot_captures_as_new_does(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(
+        cx,
+        core.link(),
+        settings_with("options-shot", "[text]\nenabled = true\n"),
+    );
+    let chevron = cx
+        .debug_bounds(home::NEW_OPTIONS_SELECTOR)
+        .expect("New's chevron");
+    click(cx, chevron);
+    let shot = cx
+        .debug_bounds(home::NEW_SCREENSHOT_SELECTOR)
+        .expect("a New screenshot row");
+    cx.simulate_click(shot.center(), Modifiers::default());
+    assert_sent_after_the_wait(
+        cx,
+        &core,
+        Request::Capture {
+            mode: None,
+            delay_seconds: 0,
+        },
+    );
+}
+
+/// New's options: Text extractor asks Core for it.
+#[gpui::test]
+fn new_options_text_extractor_sends_its_request(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(
+        cx,
+        core.link(),
+        settings_with("options-text", "[text]\nenabled = true\n"),
+    );
+    let chevron = cx
+        .debug_bounds(home::NEW_OPTIONS_SELECTOR)
+        .expect("New's chevron");
+    click(cx, chevron);
+    let text = cx
+        .debug_bounds(home::TEXT_EXTRACTOR_SELECTOR)
+        .expect("a Text extractor row");
+    cx.simulate_click(text.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(home::HIDE_WAIT);
+    cx.run_until_parked();
+    assert_eq!(core.seen(), vec![Request::TextExtractor]);
+}
+
+/// "…": the Shortcuts switch pauses the shortcuts, and the menu stays open as it turns.
+#[gpui::test]
+fn the_shortcuts_switch_pauses_and_the_menu_stays(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("switch", false));
+    let more = cx.debug_bounds(home::MORE_SELECTOR).expect("a More button");
+    click(cx, more);
+    let switch = cx
+        .debug_bounds(home::SHORTCUTS_SELECTOR)
+        .expect("a Shortcuts row");
+    click(cx, switch);
+    assert_eq!(core.seen(), vec![Request::Pause]);
+    assert!(
+        cx.debug_bounds(home::SHORTCUTS_SELECTOR).is_some(),
+        "the menu stays open"
+    );
+}
+
+/// A new mode's overlay cross-fades in over the last one's over 250 ms.
+#[gpui::test]
+fn the_scene_morphs_to_a_new_mode(cx: &mut TestAppContext) {
+    use snip_ui::widgets::scene::overlay_selector;
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("morph", false));
+    assert!(
+        cx.debug_bounds(overlay_selector(ModeName::Rectangle))
+            .is_some()
+    );
+    let window = cx
+        .debug_bounds(home::mode_selector(ModeName::Window))
+        .expect("a Window segment");
+    click(cx, window);
+    assert!(
+        cx.debug_bounds(overlay_selector(ModeName::Rectangle))
+            .is_some()
+            && cx
+                .debug_bounds(overlay_selector(ModeName::Window))
+                .is_some(),
+        "both while they cross-fade"
+    );
+    cx.executor().advance_clock(Duration::from_millis(300));
+    draw(cx);
+    assert!(
+        cx.debug_bounds(overlay_selector(ModeName::Rectangle))
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds(overlay_selector(ModeName::Window))
+            .is_some()
+    );
+}
+
+/// A second change of mode during a cross-fade: the first mode's overlay keeps fading from
+/// where it was rather than vanishing in one frame.
+#[gpui::test]
+fn a_second_mode_change_mid_fade_keeps_the_first_fading(cx: &mut TestAppContext) {
+    use snip_ui::widgets::scene::overlay_selector;
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("morph-twice", false));
+    for mode in [ModeName::Window, ModeName::FullScreen] {
+        let segment = cx
+            .debug_bounds(home::mode_selector(mode))
+            .expect("a segment");
+        click(cx, segment);
+        cx.executor().advance_clock(Duration::from_millis(60));
+        draw(cx);
+    }
+    assert!(
+        cx.debug_bounds(overlay_selector(ModeName::Rectangle))
+            .is_some(),
+        "the first mode is still fading out"
+    );
+    assert!(
+        cx.debug_bounds(overlay_selector(ModeName::FullScreen))
+            .is_some()
+    );
+    cx.executor().advance_clock(Duration::from_millis(400));
+    draw(cx);
+    assert!(
+        cx.debug_bounds(overlay_selector(ModeName::Rectangle))
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds(overlay_selector(ModeName::Window))
+            .is_none()
+    );
+}
+
+/// The delay list opens with its chosen row over the field,
+/// 6 DIPs above the field's top (row 36 over field 32, plus the list's 4 of padding), as the
+/// Settings lists do, or at the window's top edge for a field nearer to it; no sliver of the
+/// field shows above it.
+#[gpui::test]
+fn the_delay_list_opens_over_its_field(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("delay-align", false));
+    let field = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
+    click(cx, field);
+    cx.executor().advance_clock(Duration::from_millis(400));
+    draw(cx);
+    let list = cx
+        .debug_bounds(Box::leak(
+            format!("{}-list", home::DELAY_SELECTOR).into_boxed_str(),
+        ))
+        .expect("the open list");
+    // 6 above the field, or the window's top edge for a field nearer to it than that.
+    let expected = (f32::from(field.top()) - 6.0).max(0.0);
+    assert_eq!(f32::from(list.top()), expected, "{field:?} {list:?}");
+    assert_eq!(list.left(), field.left());
+}
+
+/// The Full screen chip is clear of both windows.
+#[gpui::test]
+fn the_full_screen_chip_is_clear_of_the_windows(cx: &mut TestAppContext) {
+    use snip_ui::widgets::scene::{FULL_SCREEN_CHIP_SELECTOR, WINDOW_SELECTORS};
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("chip", false));
+    let full = cx
+        .debug_bounds(home::mode_selector(ModeName::FullScreen))
+        .expect("a Full screen segment");
+    click(cx, full);
+    cx.executor().advance_clock(Duration::from_millis(400));
+    draw(cx);
+    let chip = cx
+        .debug_bounds(FULL_SCREEN_CHIP_SELECTOR)
+        .expect("the chip");
+    for window in WINDOW_SELECTORS {
+        let w = cx.debug_bounds(window).expect("a window");
+        assert!(!chip.intersects(&w), "{chip:?} over {w:?}");
+    }
+}
+
+/// Core that says the shortcuts are paused until it goes away, and counts the `Resume`s
+/// that reach it.
+#[derive(Default)]
+struct GoingAway {
+    gone: AtomicBool,
+    resumes: AtomicU32,
+}
+
+impl CoreLink for GoingAway {
+    fn send(&self, request: Request) -> Result<Reply, IpcError> {
+        match request {
+            Request::Status if !self.gone.load(Ordering::Relaxed) => Ok(Reply::Status {
+                paused: true,
+                recording: false,
+                hook_alive: true,
+                version: "test".into(),
+                always: Always::Off,
+                failed_shortcuts: vec![],
+            }),
+            Request::Resume => {
+                self.resumes.fetch_add(1, Ordering::Relaxed);
+                Err(IpcError::NoServer)
+            }
+            _ => Err(IpcError::NoServer),
+        }
+    }
+
+    fn start_if_needed(&self) -> bool {
+        true
+    }
+}
+
+/// The paused bar gives way to "not running" (Core went away): a click where Resume was,
+/// once the bars have crossed, lands on the new bar, never on the Resume fading out.
+fn a_bar_going_away_takes_no_clicks(reduce: bool, tag: &str, cx: &mut TestAppContext) {
+    let core = Arc::new(GoingAway::default());
+    let cx = open(cx, core.clone(), settings(tag, false));
+    cx.update(|_, cx| cx.set_reduce_motion(reduce));
+    draw(cx);
+    let resume = cx.debug_bounds(home::RESUME_SELECTOR).expect("Resume");
+
+    core.gone.store(true, Ordering::Relaxed);
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    assert!(cx.debug_bounds(home::PROBLEM_SELECTOR).is_some());
+
+    // The 83 ms cross-fade is over.
+    cx.executor().advance_clock(Duration::from_millis(100));
+    draw(cx);
+    cx.simulate_click(resume.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(core.resumes.load(Ordering::Relaxed), 0);
+}
+
+#[gpui::test]
+fn a_bar_going_away_takes_no_clicks_with_animations(cx: &mut TestAppContext) {
+    a_bar_going_away_takes_no_clicks(false, "bar-away-on", cx);
+}
+
+#[gpui::test]
+fn a_bar_going_away_takes_no_clicks_without_animations(cx: &mut TestAppContext) {
+    a_bar_going_away_takes_no_clicks(true, "bar-away-off", cx);
+}
+
+/// Where the InfoBar's top is now (it slides with its opacity, both from one value).
+fn bar_top(cx: &mut VisualTestContext) -> f32 {
+    let bar = cx
+        .debug_bounds(home::INFO_BAR_SELECTOR)
+        .expect("the InfoBar");
+    f32::from(bar.origin.y)
+}
+
+/// The paused bar, sent away and called back halfway, turns from where it got to: no jump
+/// in its opacity (its slide is drawn from the same value, so the slide shows it).
+#[gpui::test]
+fn an_info_bar_called_back_halfway_turns_without_a_jump(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    core.paused.store(true, Ordering::Relaxed);
+    let cx = open(cx, core.link(), settings("bar-back", false));
+    cx.executor().advance_clock(Duration::from_millis(400));
+    draw(cx);
+    let at_rest = bar_top(cx);
+
+    // Resumed: the bar leaves; halfway through its 167 ms it is called back (paused again).
+    core.paused.store(false, Ordering::Relaxed);
+    let resume = cx.debug_bounds(home::RESUME_SELECTOR).expect("Resume");
+    click(cx, resume);
+    cx.executor().advance_clock(Duration::from_millis(83));
+    draw(cx);
+    let halfway = bar_top(cx);
+    assert!(
+        halfway < at_rest,
+        "the bar is on its way up: {halfway} vs {at_rest}"
+    );
+
+    core.paused.store(true, Ordering::Relaxed);
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    let turned = bar_top(cx);
+    assert!(
+        (turned - halfway).abs() < 0.5,
+        "the bar turns where it was: {turned} vs {halfway}"
+    );
+
+    // It ends where it started.
+    cx.executor().advance_clock(Duration::from_millis(400));
+    draw(cx);
+    assert!((bar_top(cx) - at_rest).abs() < 0.01);
+}
+
+/// How strongly a tooltip shows in the window, as last drawn.
+fn tip_opacity(cx: &mut VisualTestContext) -> Option<f32> {
+    cx.update(|window, cx| tooltip::tip_opacity(window, cx))
+}
+
+/// Rests the pointer on New until its tooltip shows in full, then moves it away and draws
+/// the frame in which GPUI drops the tooltip.
+fn rest_on_new_then_leave(cx: &mut VisualTestContext) {
+    let new = cx.debug_bounds(home::NEW_SELECTOR).expect("New");
+    cx.simulate_mouse_move(new.center(), None, Modifiers::default());
+    cx.executor().advance_clock(tooltip::tip_delay());
+    draw(cx);
+    cx.executor().advance_clock(tooltip::TIP_FADE);
+    draw(cx);
+    assert_eq!(tip_opacity(cx), Some(1.0), "New's tooltip shows in full");
+
+    let away = point(new.center().x, new.bottom() + px(200.0));
+    cx.simulate_mouse_move(away, None, Modifiers::default());
+    draw(cx);
+}
+
+/// A tooltip fades out as the renderer's do once the pointer leaves: still drawn, at about
+/// half its strength 83 ms on (linear), gone at 167 ms.
+#[gpui::test]
+fn a_tooltip_fades_out_after_the_pointer_leaves(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("tip-out", false));
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    rest_on_new_then_leave(cx);
+    assert_eq!(
+        tip_opacity(cx),
+        Some(1.0),
+        "still drawn as the pointer leaves"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(83));
+    draw(cx);
+    let half = tip_opacity(cx).expect("still drawn at 83 ms");
+    assert!((half - 0.5).abs() < 0.02, "about half at 83 ms: {half}");
+
+    cx.executor().advance_clock(Duration::from_millis(84));
+    draw(cx);
+    assert_eq!(tip_opacity(cx), None, "gone at 167 ms");
+    cx.update(|window, cx| {
+        let _ = window.simulate_next_frame(cx);
+    });
+    draw(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "nothing runs once it has gone"
+    );
+}
+
+/// With Windows' animation effects off, a tooltip goes at once.
+#[gpui::test]
+fn a_tooltip_goes_at_once_without_animations(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("tip-out-reduced", false));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    rest_on_new_then_leave(cx);
+    assert_eq!(tip_opacity(cx), None, "gone as the pointer leaves");
+}

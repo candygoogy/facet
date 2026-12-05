@@ -1,0 +1,95 @@
+//! Windows basics: single instance, system queries, the settings-change journal, keys and
+//! the restart after a crash.
+//!
+//! Thin safe wrappers over Windows calls. Every unsafe block states why it is sound.
+
+pub mod announce;
+mod capture_exclusion;
+mod clipboard_watch;
+mod cloak;
+mod cover_window;
+mod cursor;
+mod dialog;
+mod error;
+mod footprint;
+mod frame;
+mod hidden_window;
+mod instance;
+mod journal;
+mod keys;
+pub mod legacy;
+mod mica;
+mod mouse_trail;
+pub mod notification;
+pub mod on_top;
+mod process;
+mod recycle;
+mod restart;
+mod save_failure;
+pub mod screenclip;
+mod shell_surface;
+mod sound;
+mod system;
+mod tray;
+pub mod windows_records;
+
+pub use capture_exclusion::{
+    DEMO_SHOW_CHROME_VAR, demo_show_chrome, leave_out_of_captures, leave_out_of_captures_unless,
+    show_chrome_from,
+};
+pub use clipboard_watch::{active_window_area, clipboard_has_foreign_bitmap, listen_to_clipboard};
+pub use cloak::{cloak_window, wait_for_composition};
+pub use cover_window::{COVER_STYLE, hidden_caption};
+pub use cursor::{CursorState, cursor_state};
+pub use dialog::{
+    CANCEL_LABEL, CloseChoice, DISCARD_LABEL, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE, ask_unsaved,
+};
+pub use error::WinError;
+pub use footprint::{
+    Footprint, PRINT_SCREEN, STARTUP, SystemSetting, registry_footprint, snapshot,
+};
+pub use frame::{ClientRect, client_rect, fit_work_area, set_client_rect};
+pub use hidden_window::{
+    HiddenWindow, Hides, Shown, foreground_hides, hidden_window_over, hidden_window_over_any,
+    hiding_over,
+};
+pub use instance::{
+    InstanceGuard, Launch, end_instance, forward_to_running, single_instance,
+    wait_for_instance_free,
+};
+pub use journal::{Journal, RegistryStore, Store, TestRegistryStore};
+pub use keys::{
+    DUMMY_VK, Decision, HookEvent, HotKeys, KeyCapture, KeyEvent, KeyMachine, KeyRouting,
+    KeyboardHook, OverlayKey, Trigger, Watchdog, remove_keyboard_hooks,
+};
+pub use mica::{
+    MICA_BACKDROP, apply_mica, backdrop_type, is_theme_area, is_theme_change, set_dark_frame,
+};
+pub use mouse_trail::{MOVE_HISTORY, MovePoint, MoveTrail, message_time, move_history};
+pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_exit};
+pub use recycle::{RecycleError, recycle_file};
+pub use restart::{
+    MAX_RESTARTS, RESTART_WINDOW_SECS, RestartGuard, catch_panic, install_crash_handlers, relaunch,
+};
+pub use save_failure::SaveFailure;
+pub use shell_surface::{
+    ShellSurface, send_escape_to_shell, shell_surface_of, shortcut_modifiers_held,
+};
+pub use sound::play_capture_sound;
+pub use system::{
+    ColourWatch, ForegroundTry, FullScreenCheck, MMCSS_TASK, NotificationState, PriorityBoost,
+    accent_color, accent_color_for_theme, acrylic_allowed, allow_foreground, animations_enabled,
+    bring_to_front, desktop_is_interactive, energy_saver_on, full_screen_game_monitor,
+    is_dark_mode, monitors, mouse_hover_time, open_address, print_to_console,
+    process_created_unix_us, raise_priority, recordings_folder, recordings_path,
+    screenshots_folder, set_dpi_awareness, show_in_folder, take_foreground,
+    transparency_effects_enabled, try_foreground, videos_folder, with_mta,
+};
+pub use tray::{Tray, TrayCommand, app_icon_bitmap, pale_icon_pixels};
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Locks `m`, also when a thread panicked while holding it: the data here stays usable.
+pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}

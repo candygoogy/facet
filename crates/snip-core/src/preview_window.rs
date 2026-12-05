@@ -1,0 +1,1275 @@
+//! The corner card window.
+//!
+//! A topmost transient window ([`snip_render::window::transient`]) at the bottom right of
+//! the primary monitor's work area, with Windows' acrylic behind it, that never takes
+//! keyboard focus.
+//! It rises 12 DIPs over 250 ms on decelerate while fading in over 167 ms, as the toast
+//! enters ([`snip_render::window::transient::CARD_MOTION`]), stays `seconds` and for as
+//! long as the pointer is over it, then fades out while dropping 8 DIPs over 167 ms. With
+//! Windows' "Animation effects" off it appears and goes at once.
+//!
+//! Its content is painted once when it shows, again when the picture arrives and on hover
+//! and press (its buttons blend over 83 ms, [`PreviewLooks`]), each time at the next frame;
+//! its motion only fades and moves the window ([`transient::Placement`]).
+//!
+//! A newer card takes the place of one still showing ([`Preview::show`] with the old one):
+//! the window stays where it is (its bottom edge, should its height change), at the opacity
+//! it has, with no second entrance; once the new picture is made the content cross-fades
+//! over 83 ms on decelerate, and the stay starts again. A capture drops the old card
+//! instead, at once. While it moves or has something to repaint,
+//! [`Preview::frame_waits`] gives the compositor clock's handle ([`transient::FrameClock`])
+//! for the owner's message loop to wait on, and [`Preview::on_frame`] makes the frame. It
+//! lives on the thread that made it, which must run a message loop.
+//!
+//! The picture is cut and scaled from the capture on a worker thread ([`cover`] reads every
+//! pixel of a 4K capture), so showing the card does not hold up the toast's animation; it
+//! appears a few frames into the entrance, while the card is still nearly transparent.
+//!
+//! A screen recording's card ([`Preview::show_clip`]) is the same window with
+//! the recording layout; its picture is the helper's thumbnail, read from its PNG file and
+//! decoded on the same worker thread.
+//!
+//! Its window is made once ([`Preview::prepare`]) and waits hidden in a [`HostSlot`]
+//! between two cards: making it on the spot stalled the overlay's exit fade.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use snip_geometry::{Bitmap, Point, Rect, Size};
+use snip_render::{
+    Image, PREVIEW_BLEND, PreviewAction, PreviewLayout, PreviewLooks, PreviewNote, PreviewView,
+    Renderer, Surface, cover, fit_clip_lines, paint_preview, paint_preview_replacing,
+    preview_announcement, preview_layout, preview_rect, replace_progress, tallest_preview_rect,
+};
+use snip_win::announce::{self, Description, Urgency};
+use snip_win::{WinError, accent_color_for_theme, animations_enabled, is_dark_mode};
+use tracing::warn;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_CLIENT, ROLE_SYSTEM_PUSHBUTTON};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, EVENT_OBJECT_NAMECHANGE, GWLP_USERDATA, GetWindowLongPtrW, KillTimer, SetTimer,
+    SetWindowLongPtrW, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_PAINT, WM_TIMER,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::frame_pacing::{FramePacing, log_entrance};
+use crate::win_input::client_point;
+use snip_render::window::transient::{self, CARD_MOTION, Frame, Host, HostSlot, Phase, Placement};
+
+/// Timer id: the end of the stay.
+const TIMER_STAY: usize = 2;
+/// The window class.
+const CLASS: PCWSTR = w!("snip.preview");
+/// The window's name, read by Narrator: Snipping Tool's `ToastImageDescription`.
+const NAME: PCWSTR = w!("Snipped screen area");
+/// The name of a recording's card.
+const CLIP_NAME: PCWSTR = w!("Screen recording");
+
+/// The state the window procedure changes.
+struct Inner {
+    /// The window and its swap chain, until the card ends and gives them back.
+    host: Option<Host>,
+    /// Painting failed: the window is destroyed rather than kept.
+    broken: bool,
+    thumb: Option<Image>,
+    /// The picture on its way from the worker thread, then made into `thumb` at a frame.
+    coming: Option<Receiver<Bitmap>>,
+    arrived: Option<Bitmap>,
+    /// The content must be painted again, at the next frame.
+    stale: bool,
+    /// In client coordinates.
+    layout: PreviewLayout,
+    note: PreviewNote,
+    auto_save: bool,
+    dark: bool,
+    accent: [u8; 4],
+    surface: Surface,
+    /// Top-left of the window at rest, on the virtual desktop, and the scale there.
+    origin: Point,
+    scale: u32,
+    /// The current downward offset from `origin` in DIPs, and opacity: where a turn of the
+    /// motion starts from.
+    offset: f32,
+    opacity: f32,
+    /// What the window shows now.
+    placed: Placement,
+    phase: Phase,
+    animate: bool,
+    stay: Duration,
+    /// The pointer is over the window, and `TrackMouseEvent` will tell when it leaves.
+    hovered: bool,
+    /// What a click under the pointer would do.
+    hover: Option<PreviewAction>,
+    /// What the left button went down on.
+    pressed: Option<PreviewAction>,
+    /// The buttons' looks blending into hover and press, and back.
+    looks: PreviewLooks,
+    /// A blend of the looks runs (or has just ended and needs its last paint).
+    looks_moving: bool,
+    /// The card this one took the place of, while its content cross-fades out.
+    replacing: Option<Replaced>,
+    /// The entrance's frames, logged once it is at rest; `None` once logged.
+    pacing: Option<FramePacing>,
+    /// What Narrator has been told about this card.
+    voice: CardVoice,
+}
+
+/// What Narrator has been told about one card: its lines when it appeared (once), and
+/// which button the pointer is over. The card never takes the keyboard, so its buttons are named as the pointer reaches them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CardVoice {
+    /// The card's lines have been said.
+    told: bool,
+    /// The button under the pointer, by name; `None` for the card itself.
+    over: Option<&'static str>,
+}
+
+impl CardVoice {
+    /// The card shows: whether its lines are to be said now (only the first time).
+    fn appear(&mut self) -> bool {
+        !std::mem::replace(&mut self.told, true)
+    }
+
+    /// The pointer is over the button named `name` (`None`: the card itself, or gone):
+    /// whether that is news.
+    fn hover(&mut self, name: Option<&'static str>) -> bool {
+        std::mem::replace(&mut self.over, name) != name
+    }
+}
+
+/// The content of a card a newer one took the place of, cross-fading out.
+struct Replaced {
+    layout: PreviewLayout,
+    note: PreviewNote,
+    auto_save: bool,
+    thumb: Option<Image>,
+    dark: bool,
+    accent: [u8; 4],
+    /// How far down its content sits in the window now, in pixels: the window keeps its
+    /// bottom edge when the new card is taller or shorter.
+    dy: f32,
+    /// When the cross-fade began: once the new picture was made (`None` until then).
+    since: Option<Instant>,
+}
+
+/// What a card hands to a newer one that takes its place ([`Preview::give_up`]).
+struct Carry {
+    host: Host,
+    /// The top of the old card at rest, physical pixels.
+    top: i32,
+    offset: f32,
+    opacity: f32,
+    phase: Phase,
+    hovered: bool,
+    old: Replaced,
+}
+
+/// Shared between the [`Preview`] handle and the window procedure.
+struct Shared {
+    inner: RefCell<Inner>,
+    on_action: Box<dyn Fn(PreviewAction)>,
+    /// Where the window goes back when the card ends.
+    slot: HostSlot,
+    /// The window, until the card ends.
+    hwnd: Cell<Option<HWND>>,
+    /// The action has been reported, or the handle dropped: nothing more is reported.
+    done: Cell<bool>,
+}
+
+/// The corner card. Dropping it closes the window at once without reporting an action.
+///
+/// It belongs to the thread that showed it, which must run a message loop and, while
+/// [`Preview::frame_waits`] gives `Some`, call [`Preview::on_frame`].
+pub struct Preview {
+    shared: Rc<Shared>,
+}
+
+impl Preview {
+    /// Makes the card's window, hidden, where a card goes on the primary monitor, and
+    /// leaves it in `slot` for [`Preview::show`].
+    pub(crate) fn prepare(renderer: &Renderer, slot: &HostSlot) -> Result<(), WinError> {
+        if slot.borrow().is_some() {
+            return Ok(());
+        }
+        let (work, scale) = transient::primary_work_area()?;
+        // The tallest card, so no card needs its buffers resized.
+        let card = tallest_preview_rect(work, scale);
+        let host = Host::new(renderer, CLASS, NAME, Some(wndproc), card, false)?;
+        *slot.borrow_mut() = Some(host);
+        Ok(())
+    }
+
+    /// Shows the card of `thumb` (cut and scaled to fill its picture) with `note`, on the
+    /// primary monitor, for `seconds` plus the time the pointer is over it. `auto_save`
+    /// tells whether auto-save was on for this capture.
+    ///
+    /// `on_action` is called exactly once, on this thread, after the window is gone: with
+    /// the action of a click (the close button gives `Dismissed`), or with `Dismissed`
+    /// when the card timed out. "Mark-up and share" and a click on the rest of the card
+    /// give `Open`. `renderer` makes the window's target; the
+    /// card does not keep it ([`Preview::on_frame`] lends it again for the picture). The
+    /// window is the one waiting in `slot`, or a new one; it goes back there when the card
+    /// ends.
+    ///
+    /// `old`, a card still showing, gives up its place: the new card takes its window where
+    /// it is, without a second entrance (see the module's documentation).
+    #[allow(clippy::too_many_arguments, reason = "one card's full description")]
+    pub(crate) fn show(
+        renderer: &Renderer,
+        slot: &HostSlot,
+        thumb: &Arc<Bitmap>,
+        note: PreviewNote,
+        auto_save: bool,
+        seconds: u8,
+        on_action: impl Fn(PreviewAction) + 'static,
+        old: Option<Preview>,
+    ) -> Result<Preview, WinError> {
+        let card = Card {
+            note,
+            auto_save,
+            name: NAME,
+        };
+        Self::show_card(
+            renderer,
+            slot,
+            Picture::Capture(Arc::clone(thumb)),
+            card,
+            seconds,
+            Box::new(on_action),
+            old,
+        )
+    }
+
+    /// Shows a screen recording's card as [`Preview::show`] does a capture's:
+    /// `note` is [`PreviewNote::ClipSaved`] (with a warning or not), with the helper's thumbnail `thumbnail` (a PNG
+    /// Core asked for; none, or one that cannot be read, leaves the picture empty), or
+    /// [`PreviewNote::ClipMessage`], which has no picture. `auto_save` off says the clip was
+    /// copied rather than saved. `on_action` gets `Open` (the button or the card), `Copy`,
+    /// `Folder` or `Dismissed`. `old` gives up its place as for [`Preview::show`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn show_clip(
+        renderer: &Renderer,
+        slot: &HostSlot,
+        mut note: PreviewNote,
+        thumbnail: Option<PathBuf>,
+        auto_save: bool,
+        seconds: u8,
+        on_action: impl Fn(PreviewAction) + 'static,
+        old: Option<Preview>,
+    ) -> Result<Preview, WinError> {
+        // A message's lines measured at the card's scale; else the estimate stands.
+        if let Ok((_, scale)) = transient::primary_work_area()
+            && let Err(e) = fit_clip_lines(renderer, &mut note, scale)
+        {
+            warn!("preview: the message's lines are not measured: {e}");
+        }
+        let picture = match thumbnail {
+            Some(path) if matches!(note, PreviewNote::ClipSaved { .. }) => Picture::Png(path),
+            _ => Picture::None,
+        };
+        let card = Card {
+            note,
+            auto_save,
+            name: CLIP_NAME,
+        };
+        Self::show_card(
+            renderer,
+            slot,
+            picture,
+            card,
+            seconds,
+            Box::new(on_action),
+            old,
+        )
+    }
+
+    fn show_card(
+        renderer: &Renderer,
+        slot: &HostSlot,
+        picture: Picture,
+        card_of: Card,
+        seconds: u8,
+        on_action: Box<dyn Fn(PreviewAction)>,
+        old: Option<Preview>,
+    ) -> Result<Preview, WinError> {
+        let Card {
+            note,
+            auto_save,
+            name,
+        } = card_of;
+        let (work, scale) = transient::primary_work_area()?;
+        let card = preview_rect(work, scale, &note);
+        let local = Rect {
+            left: 0,
+            top: 0,
+            right: card.right - card.left,
+            bottom: card.bottom - card.top,
+        };
+        let layout = preview_layout(local, scale, &note);
+        let animate = animations_enabled();
+        // The old card goes at once unless it can give its window up.
+        let carry = old.and_then(|o| o.give_up(scale));
+        // Without an entrance there are no nearly transparent frames to hide the picture's
+        // arrival in: make it now.
+        let room = layout.media.size();
+        let (image, coming) = match picture {
+            Picture::None => (None, None),
+            _ if animate => (None, Some(picture_later(picture, room))),
+            _ => (image_of(renderer, &picture.make(room))?, None),
+        };
+        let now = Instant::now();
+        let dark = is_dark_mode();
+        if let Some(carry) = carry {
+            let state = Fresh {
+                thumb: image,
+                coming,
+                layout,
+                note,
+                auto_save,
+                dark,
+                stay: Duration::from_secs(u64::from(seconds)),
+            };
+            return Self::take_place(carry, state, card, scale, name, animate, slot, on_action);
+        }
+        let phase = Phase::enter(&CARD_MOTION, now);
+        let first = transient::frame(&CARD_MOTION, phase, now, animate);
+        let placed = Placement::of(&first, card.top, scale);
+
+        let mut host = Host::take_or_new(slot, renderer, |r| {
+            Host::new(r, CLASS, NAME, Some(wndproc), card, false)
+        })?;
+        // On error, dropping `host` destroys the window.
+        let surface = host.place(
+            card.translate(0, placed.y - card.top),
+            first.opacity,
+            name,
+            dark,
+        )?;
+        let hwnd = host.hwnd();
+        let shared = Rc::new(Shared {
+            inner: RefCell::new(Inner {
+                host: Some(host),
+                broken: false,
+                thumb: image,
+                coming,
+                arrived: None,
+                stale: false,
+                layout,
+                note,
+                auto_save,
+                dark,
+                accent: accent_color_for_theme(dark),
+                surface,
+                origin: Point {
+                    x: card.left,
+                    y: card.top,
+                },
+                scale,
+                offset: first.offset,
+                opacity: first.opacity,
+                placed,
+                phase: if first.done { Phase::Shown } else { phase },
+                animate,
+                stay: Duration::from_secs(u64::from(seconds)),
+                hovered: false,
+                hover: None,
+                pressed: None,
+                looks: PreviewLooks::default(),
+                looks_moving: false,
+                replacing: None,
+                pacing: animate.then(FramePacing::default),
+                voice: CardVoice::default(),
+            }),
+            on_action,
+            slot: Rc::clone(slot),
+            hwnd: Cell::new(Some(hwnd)),
+            done: Cell::new(false),
+        });
+        // The window holds one reference from here until the card ends ([`detach`]).
+        let raw = Rc::into_raw(Rc::clone(&shared));
+        // SAFETY: our window, on this thread; `raw` stays valid until `detach` (or, should
+        // the window be destroyed first, WM_NCDESTROY) takes it back.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
+        let preview = Preview { shared };
+
+        if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
+            // On error, dropping `preview` hides the window and destroys it.
+            paint(&mut inner)?;
+        }
+        transient::show(hwnd);
+        if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
+            // Once more at the first frame now that it shows: a flip-model swap chain may
+            // show nothing presented while its window was hidden. Not now: a second present
+            // in a row would wait for the display to take the first.
+            inner.stale = true;
+            if inner.phase.moving() {
+                // The entrance counts from when the window shows.
+                inner.phase = Phase::enter(&CARD_MOTION, Instant::now());
+            }
+            speak_appearance(&mut inner, hwnd);
+        }
+        if first.done {
+            // No animation: the stay starts now.
+            // SAFETY: our window, on this thread.
+            unsafe { SetTimer(Some(hwnd), TIMER_STAY, stay_ms(seconds), None) };
+        }
+        Ok(preview)
+    }
+
+    /// The newer card's side of taking the place of `carry`'s: the window where it is, at
+    /// its opacity, its motion going on (a leave comes back); the old content cross-fades
+    /// out once the new picture is made; the stay starts again.
+    #[allow(clippy::too_many_arguments, reason = "one card's full description")]
+    fn take_place(
+        carry: Carry,
+        fresh: Fresh,
+        card: Rect,
+        scale: u32,
+        name: PCWSTR,
+        animate: bool,
+        slot: &HostSlot,
+        on_action: Box<dyn Fn(PreviewAction)>,
+    ) -> Result<Preview, WinError> {
+        let Carry {
+            mut host,
+            top,
+            offset,
+            opacity,
+            phase,
+            hovered,
+            mut old,
+        } = carry;
+        let now = Instant::now();
+        let phase = match phase {
+            _ if !animate => Phase::Shown,
+            Phase::Leaving { .. } => Phase::Entering {
+                start: now,
+                from_opacity: opacity,
+                from_offset: offset,
+            },
+            p => p,
+        };
+        let f = Frame {
+            opacity,
+            offset,
+            done: false,
+        };
+        let placed = Placement::of(&f, card.top, scale);
+        // On error, dropping `host` destroys the window.
+        let surface = host.place(
+            card.translate(0, placed.y - card.top),
+            opacity,
+            name,
+            fresh.dark,
+        )?;
+        let hwnd = host.hwnd();
+        old.dy = (top - card.top) as f32;
+        let shared = Rc::new(Shared {
+            inner: RefCell::new(Inner {
+                host: Some(host),
+                broken: false,
+                thumb: fresh.thumb,
+                coming: fresh.coming,
+                arrived: None,
+                stale: false,
+                layout: fresh.layout,
+                note: fresh.note,
+                auto_save: fresh.auto_save,
+                dark: fresh.dark,
+                accent: accent_color_for_theme(fresh.dark),
+                surface,
+                origin: Point {
+                    x: card.left,
+                    y: card.top,
+                },
+                scale,
+                offset,
+                opacity,
+                placed,
+                phase,
+                animate,
+                stay: fresh.stay,
+                hovered,
+                hover: None,
+                pressed: None,
+                looks: PreviewLooks::default(),
+                looks_moving: false,
+                replacing: animate.then_some(old),
+                pacing: None,
+                voice: CardVoice::default(),
+            }),
+            on_action,
+            slot: Rc::clone(slot),
+            hwnd: Cell::new(Some(hwnd)),
+            done: Cell::new(false),
+        });
+        // As in `show_card`: the window holds one reference until the card ends.
+        let raw = Rc::into_raw(Rc::clone(&shared));
+        // SAFETY: our window, on this thread; `raw` stays valid until `detach` (or
+        // WM_NCDESTROY) takes it back. The old card cleared its own pointer first.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
+        let preview = Preview { shared };
+        if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
+            // Now, as the window may have taken a new height: the old content over the new
+            // card's surface. On error, dropping `preview` hides the window and destroys it.
+            paint(&mut inner)?;
+            if inner.phase == Phase::Shown {
+                // The full stay again from now (none while the pointer is over the card).
+                start_stay(&inner, hwnd);
+            }
+            // A newer card: its own lines, once.
+            speak_appearance(&mut inner, hwnd);
+        }
+        Ok(preview)
+    }
+
+    /// Gives this card's window up to a newer card at `scale`, without hiding it: where it
+    /// is, its motion, and its content for the cross-fade. `None` (and the card goes at
+    /// once) when it has ended, is going, or the scale changed.
+    fn give_up(self, scale: u32) -> Option<Carry> {
+        if self.shared.done.get() {
+            return None;
+        }
+        self.shared.hwnd.get()?;
+        let (top, offset, opacity, phase, hovered, old) = {
+            let mut inner = self.shared.inner.try_borrow_mut().ok()?;
+            let gone = matches!(inner.phase, Phase::Leaving { .. })
+                && transient::frame(&CARD_MOTION, inner.phase, Instant::now(), inner.animate).done;
+            if gone || inner.scale != scale || inner.host.is_none() || inner.broken {
+                return None;
+            }
+            let old = Replaced {
+                layout: inner.layout.clone(),
+                note: inner.note.clone(),
+                auto_save: inner.auto_save,
+                thumb: inner.thumb.take(),
+                dark: inner.dark,
+                accent: inner.accent,
+                dy: 0.0,
+                since: None,
+            };
+            (
+                inner.origin.y,
+                inner.offset,
+                inner.opacity,
+                inner.phase,
+                inner.hovered,
+                old,
+            )
+        };
+        self.shared.done.set(true);
+        let (host, _) = release(&self.shared)?;
+        Some(Carry {
+            host,
+            top,
+            offset,
+            opacity,
+            phase,
+            hovered,
+            old,
+        })
+    }
+
+    /// Whether the window is still there.
+    pub fn is_open(&self) -> bool {
+        self.shared.hwnd.get().is_some()
+    }
+
+    /// While the card moves, waits for its picture or has something to repaint, the
+    /// handles to wait on for its next frame (the frame clock's, asked for its next tick;
+    /// empty without one, then wait a short while); `None` when it is still. Wait on them
+    /// with the message queue, then call [`Preview::on_frame`].
+    pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+        if self.shared.done.get() || self.shared.hwnd.get().is_none() {
+            return None;
+        }
+        let inner = self.shared.inner.try_borrow().ok()?;
+        needs_frame(&inner).then(transient::request_frame)
+    }
+
+    /// Makes the next frame when `signalled` is the frame clock's handle from
+    /// [`Preview::frame_waits`], or `None` (the wait timed out): moves and fades the window,
+    /// and repaints it if something changed. `renderer`, the one that showed the card,
+    /// makes the picture once it has arrived. May end the card and report its action.
+    pub fn on_frame(&self, signalled: Option<HANDLE>, renderer: Option<&Renderer>) {
+        let Some(hwnd) = self.shared.hwnd.get() else {
+            return;
+        };
+        if self.shared.done.get() || !transient::is_frame(signalled) {
+            return;
+        }
+        let finished = {
+            let Ok(mut inner) = self.shared.inner.try_borrow_mut() else {
+                return;
+            };
+            if !needs_frame(&inner) {
+                return;
+            }
+            tick(&mut inner, hwnd, renderer)
+        };
+        if let Some(action) = finished {
+            finish(&self.shared, action);
+        }
+    }
+}
+
+/// Whether the card needs frames: it moves, its picture is on the way, its content must
+/// be painted again, cross-fades or blends.
+fn needs_frame(inner: &Inner) -> bool {
+    inner.phase.moving()
+        || inner.stale
+        || inner.coming.is_some()
+        || inner.arrived.is_some()
+        || inner.replacing.is_some()
+        || inner.looks_moving
+}
+
+/// A new card's own state, for [`Preview::take_place`].
+struct Fresh {
+    thumb: Option<Image>,
+    coming: Option<Receiver<Bitmap>>,
+    layout: PreviewLayout,
+    note: PreviewNote,
+    auto_save: bool,
+    dark: bool,
+    stay: Duration,
+}
+
+/// What a card is about, besides its picture.
+struct Card {
+    note: PreviewNote,
+    auto_save: bool,
+    /// The window's name, for Narrator.
+    name: PCWSTR,
+}
+
+/// Where a card's picture comes from.
+#[derive(Clone)]
+enum Picture {
+    /// A capture, cut and scaled.
+    Capture(Arc<Bitmap>),
+    /// A recording's thumbnail: a PNG file, read, decoded, cut and scaled.
+    Png(PathBuf),
+    /// None: a message's card.
+    None,
+}
+
+impl Picture {
+    /// The picture for a room of `room` ([`cover`]); empty when there is none.
+    fn make(&self, room: Size) -> Bitmap {
+        let empty = || Bitmap::new(Size { w: 0, h: 0 });
+        match self {
+            Picture::Capture(src) => cover(src, room),
+            Picture::Png(path) => match std::fs::read(path) {
+                Ok(bytes) => {
+                    snip_output::encode::decode_png(&bytes).map_or_else(empty, |b| cover(&b, room))
+                }
+                Err(e) => {
+                    warn!("preview: cannot read the recording's thumbnail: {e}");
+                    empty()
+                }
+            },
+            Picture::None => empty(),
+        }
+    }
+}
+
+/// Starts making `picture` for `room` on a worker thread; it comes on the returned channel
+/// (made here if no thread can start).
+fn picture_later(picture: Picture, room: Size) -> Receiver<Bitmap> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let work = picture.clone();
+    let sent = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("snip-card-picture".into())
+        .spawn(move || {
+            let _ = sent.send(work.make(room));
+        });
+    if spawned.is_err() {
+        let _ = tx.send(picture.make(room));
+    }
+    rx
+}
+
+/// The image of the card's picture `small`; `None` when it is empty.
+fn image_of(renderer: &Renderer, small: &Bitmap) -> Result<Option<Image>, WinError> {
+    if small.size.w > 0 && small.size.h > 0 {
+        renderer.image(small).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.shared.done.set(true);
+        detach(&self.shared);
+    }
+}
+
+/// Ends the card's use of its window: the window hides and goes back to its slot (or is
+/// destroyed, when painting failed), and no message reaches this card any more. The caller
+/// holds a reference to `shared` of its own, so taking back the window's one leaves it alive.
+fn detach(shared: &Shared) {
+    if let Some((host, broken)) = release(shared) {
+        host.put_back(&shared.slot, broken);
+    }
+}
+
+/// Ends the card's use of its window without hiding it: no message reaches this card any
+/// more, and the window (with whether it is broken) is handed back, for its slot or for a
+/// newer card ([`Preview::give_up`]).
+fn release(shared: &Shared) -> Option<(Host, bool)> {
+    let hwnd = shared.hwnd.take()?;
+    // SAFETY: our window and its timer, on this thread; a handle is used only on its own
+    // thread because `Preview` is neither Send nor Sync.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_STAY);
+    }
+    let taken = shared
+        .inner
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut inner| inner.host.take().map(|h| (h, inner.broken)));
+    // SAFETY: our window, on this thread. The pointer, if set, came from `Rc::into_raw` in
+    // `Preview::show`; clearing it first means it is taken back exactly once.
+    unsafe {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
+        if !raw.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(raw));
+        }
+    }
+    taken
+}
+
+fn stay_ms(seconds: u8) -> u32 {
+    u32::from(seconds) * 1000
+}
+
+/// Paints the card and shows it. A failure marks the window broken, so it is not kept.
+fn paint(inner: &mut Inner) -> Result<(), WinError> {
+    inner.stale = false;
+    let painted = paint_card(inner);
+    if painted.is_err() {
+        inner.broken = true;
+    }
+    painted
+}
+
+fn paint_card(inner: &mut Inner) -> Result<(), WinError> {
+    let Inner {
+        host,
+        thumb,
+        layout,
+        note,
+        auto_save,
+        dark,
+        accent,
+        surface,
+        hover,
+        pressed,
+        looks,
+        replacing,
+        animate,
+        ..
+    } = inner;
+    let Some(target) = host.as_mut().and_then(Host::target_mut) else {
+        return Ok(());
+    };
+    let now = Instant::now();
+    let blends = looks.blends_at(now, *animate);
+    let view = PreviewView {
+        layout,
+        note,
+        auto_save: *auto_save,
+        thumb: thumb.as_ref(),
+        dark: *dark,
+        accent: *accent,
+        surface: *surface,
+        hover: *hover,
+        pressed: *pressed,
+        blends: &blends,
+    };
+    let mut p = target.begin()?;
+    // Clear: Windows' material shows through wherever the card paints nothing.
+    p.clear([0, 0, 0, 0]);
+    match replacing {
+        Some(r) => {
+            let from = PreviewView {
+                layout: &r.layout,
+                note: &r.note,
+                auto_save: r.auto_save,
+                thumb: r.thumb.as_ref(),
+                dark: r.dark,
+                accent: r.accent,
+                hover: None,
+                pressed: None,
+                blends: &[],
+                ..view
+            };
+            let t = r.since.map_or(0.0, |s| replace_progress(s, now));
+            paint_preview_replacing(&mut p, &from, r.dy, &view, t);
+        }
+        None => paint_preview(&mut p, &view),
+    }
+    p.finish()?;
+    target.present()
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = transient::frame_message(hwnd, msg) {
+        return r;
+    }
+    // SAFETY: our window, on its own thread.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Shared;
+    if raw.is_null() {
+        // SAFETY: the default handling, with the message's own arguments.
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    if msg == WM_NCDESTROY {
+        // SAFETY: as above; the last message to this window, after which no message
+        // reads the pointer.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        // SAFETY: `raw` came from `Rc::into_raw` in `Preview::show`; this takes back the
+        // window's reference exactly once.
+        let shared = unsafe { Rc::from_raw(raw) };
+        shared.hwnd.set(None);
+        drop(shared);
+        // SAFETY: as above.
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    // SAFETY: the window's reference keeps `raw` alive until WM_NCDESTROY; one more
+    // reference keeps it alive through this call even if the window is destroyed in it.
+    let shared = unsafe {
+        Rc::increment_strong_count(raw);
+        Rc::from_raw(raw)
+    };
+    let (result, finished) = handle(&shared, hwnd, msg, wp, lp);
+    if let Some(action) = finished {
+        finish(&shared, action);
+    }
+    match result {
+        Some(r) => r,
+        // SAFETY: the default handling, with the message's own arguments.
+        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Starts the stay: the full time from now, unless the pointer is over the card.
+fn start_stay(inner: &Inner, hwnd: HWND) {
+    if inner.hovered {
+        return;
+    }
+    let ms = u32::try_from(inner.stay.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: our window.
+    unsafe { SetTimer(Some(hwnd), TIMER_STAY, ms, None) };
+}
+
+/// Handles `msg`. Returns the result (`None` for the default handling) and the action
+/// that ends the card, if any. Never ends the card itself, so no borrow of the state is
+/// held while the window is destroyed or `on_action` runs.
+fn handle(
+    shared: &Shared,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> (Option<LRESULT>, Option<PreviewAction>) {
+    let Ok(mut inner) = shared.inner.try_borrow_mut() else {
+        return (None, None);
+    };
+    if msg == WM_DESTROY {
+        // Destroyed while still in use (not the usual way, which hides it first): release
+        // the swap chain while the window still exists; the window is not kept.
+        inner.broken = true;
+        if let Some(host) = inner.host.as_mut() {
+            host.release_target();
+        }
+        return (Some(LRESULT(0)), None);
+    }
+    if shared.done.get() {
+        return (None, None);
+    }
+    let handled = Some(LRESULT(0));
+    match msg {
+        WM_TIMER if wp.0 == TIMER_STAY => {
+            // SAFETY: our window and timer.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_STAY) };
+            if inner.hovered || inner.phase != Phase::Shown {
+                return (handled, None);
+            }
+            if !inner.animate {
+                return (handled, Some(PreviewAction::Dismissed));
+            }
+            // The owner's loop sees the motion and asks for frames.
+            inner.phase = Phase::Leaving {
+                start: Instant::now(),
+                from_opacity: inner.opacity,
+                from_offset: inner.offset,
+            };
+            (handled, None)
+        }
+        WM_MOUSEMOVE => {
+            if !inner.hovered {
+                inner.hovered = true;
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
+                let _ = unsafe { TrackMouseEvent(&mut track) };
+                // Stay while the pointer is over the card; come back if it was going.
+                // SAFETY: our window and timer.
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_STAY) };
+                if let Phase::Leaving { .. } = inner.phase {
+                    inner.phase = Phase::Entering {
+                        start: Instant::now(),
+                        from_opacity: inner.opacity,
+                        from_offset: inner.offset,
+                    };
+                }
+            }
+            let p = client_point(lp);
+            let name = inner.layout.name_at(p);
+            speak_hover(&mut inner, hwnd, name);
+            let hover = inner.layout.hit(p);
+            if hover != inner.hover {
+                inner.hover = hover;
+                inner.stale = true;
+                sync_looks(&mut inner);
+            }
+            (handled, None)
+        }
+        WM_MOUSELEAVE => {
+            inner.hovered = false;
+            speak_hover(&mut inner, hwnd, None);
+            let had_hover = inner.hover.take().is_some();
+            let had_press = inner.pressed.take().is_some();
+            if had_hover || had_press {
+                inner.stale = true;
+                sync_looks(&mut inner);
+            }
+            if inner.phase == Phase::Shown {
+                // The full stay again from when the pointer leaves.
+                start_stay(&inner, hwnd);
+            }
+            (handled, None)
+        }
+        WM_LBUTTONDOWN => {
+            inner.pressed = inner.layout.hit(client_point(lp));
+            inner.stale = true;
+            sync_looks(&mut inner);
+            (handled, None)
+        }
+        WM_LBUTTONUP => {
+            let action = inner.layout.hit(client_point(lp));
+            let pressed = inner.pressed.take();
+            if action != pressed {
+                inner.stale = true;
+            }
+            sync_looks(&mut inner);
+            (handled, action.filter(|_| action == pressed))
+        }
+        WM_PAINT => {
+            // Repainted at the next frame; the default handling validates the window.
+            inner.stale = true;
+            (None, None)
+        }
+        _ => (None, None),
+    }
+}
+
+/// The card itself for Narrator: named by its lines (`text`).
+fn card_description(text: &str) -> Description<'_> {
+    Description {
+        name: text,
+        role: ROLE_SYSTEM_CLIENT,
+        state: 0,
+    }
+}
+
+/// The card shows: Narrator says its lines ([`preview_announcement`]) once, after what it is
+/// saying, and they stay the card's name. Nothing while no client listens.
+fn speak_appearance(inner: &mut Inner, hwnd: HWND) {
+    if !inner.voice.appear() || !announce::clients_listening() {
+        return;
+    }
+    let text = preview_announcement(&inner.note, inner.auto_save);
+    announce::describe(hwnd, &card_description(&text), None);
+    announce::announce(hwnd, &text, Urgency::Polite);
+}
+
+/// The pointer moved onto the button named `name` (`None`: the card itself, or off it):
+/// the card's client object stands for that button for Narrator, a name change telling
+/// so, as the toolbar's stands for its focused button. Nothing while no client listens.
+fn speak_hover(inner: &mut Inner, hwnd: HWND, name: Option<&'static str>) {
+    if !inner.voice.hover(name) || !announce::clients_listening() {
+        return;
+    }
+    let event = Some(EVENT_OBJECT_NAMECHANGE);
+    match name {
+        Some(name) => announce::describe(
+            hwnd,
+            &Description {
+                name,
+                role: ROLE_SYSTEM_PUSHBUTTON,
+                state: 0,
+            },
+            event,
+        ),
+        None => {
+            let text = preview_announcement(&inner.note, inner.auto_save);
+            announce::describe(hwnd, &card_description(&text), event);
+        }
+    }
+}
+
+/// The buttons' looks follow the pointer's hover and press: a change starts their blend.
+fn sync_looks(inner: &mut Inner) {
+    let now = Instant::now();
+    if inner.looks.set(
+        &inner.layout,
+        inner.hover,
+        inner.pressed,
+        now,
+        inner.animate,
+    ) {
+        inner.looks_moving = inner.animate;
+    }
+}
+
+/// Takes the picture from the worker thread once it is there, and makes its image with
+/// `renderer` (kept until one is given).
+fn take_picture(inner: &mut Inner, renderer: Option<&Renderer>) {
+    if let Some(coming) = &inner.coming {
+        match coming.try_recv() {
+            Ok(b) => {
+                inner.coming = None;
+                inner.arrived = Some(b);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => inner.coming = None,
+        }
+    }
+    if let Some(r) = renderer
+        && let Some(b) = inner.arrived.take()
+    {
+        match image_of(r, &b) {
+            Ok(image) => {
+                inner.thumb = image;
+                inner.stale = true;
+            }
+            Err(e) => warn!("preview: no picture: {e}"),
+        }
+    }
+}
+
+/// One frame: fades and moves the window while it enters or leaves, and paints the
+/// content only when it changed. Returns `Dismissed` when the leave has ended or painting
+/// failed.
+fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<PreviewAction> {
+    let now = Instant::now();
+    take_picture(inner, renderer);
+    // The old card's content cross-fades out once the new picture is made, so it does not
+    // arrive after the fade; repainted at each frame and once at the end.
+    let picture_ready = inner.coming.is_none() && inner.arrived.is_none();
+    if let Some(r) = inner.replacing.as_mut() {
+        if picture_ready && r.since.is_none() {
+            r.since = Some(now);
+        }
+        if let Some(since) = r.since {
+            inner.stale = true;
+            if now.saturating_duration_since(since) >= PREVIEW_BLEND {
+                inner.replacing = None;
+            }
+        }
+    }
+    if inner.looks_moving {
+        inner.stale = true;
+        inner.looks_moving = inner.looks.running(now, inner.animate);
+    }
+    let mut ended = None;
+    if inner.phase.moving() {
+        let f = transient::frame(&CARD_MOTION, inner.phase, now, inner.animate);
+        inner.opacity = f.opacity;
+        inner.offset = f.offset;
+        let placed = Placement::of(&f, inner.origin.y, inner.scale);
+        transient::apply_placement(hwnd, inner.origin.x, inner.placed, placed);
+        inner.placed = placed;
+        if let (Phase::Entering { .. }, Some(p)) = (inner.phase, &mut inner.pacing) {
+            p.record(now);
+            if f.done {
+                log_entrance("card", p);
+                inner.pacing = None;
+            }
+        }
+        if f.done {
+            match inner.phase {
+                Phase::Entering { .. } => {
+                    inner.phase = Phase::Shown;
+                    start_stay(inner, hwnd);
+                }
+                Phase::Leaving { .. } => ended = Some(PreviewAction::Dismissed),
+                Phase::Shown => {}
+            }
+        }
+    }
+    if ended.is_none() && inner.stale && paint(inner).is_err() {
+        return Some(PreviewAction::Dismissed);
+    }
+    ended
+}
+
+// Ends the card: hides the window (see [`detach`]), then reports `action`, once. No
+/// borrow of the state may be held.
+fn finish(shared: &Shared, action: PreviewAction) {
+    if shared.done.replace(true) {
+        return;
+    }
+    detach(shared);
+    (shared.on_action)(action);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use snip_render::Backend;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+
+    /// Narrator hears a card's lines once, when it appears: not again for its picture, a
+    /// repaint or the pointer; a newer card is a new voice and says its own. The pointer's
+    /// button is news only when it changes.
+    #[test]
+    fn a_card_is_announced_once_and_each_button_when_reached() {
+        let mut voice = CardVoice::default();
+        assert!(voice.appear());
+        assert!(!voice.appear());
+        assert!(!voice.appear());
+        assert!(CardVoice::default().appear());
+
+        assert!(!voice.hover(None));
+        assert!(voice.hover(Some("Close")));
+        assert!(!voice.hover(Some("Close")));
+        assert!(voice.hover(Some("Mark-up and share")));
+        assert!(voice.hover(None));
+        assert!(!voice.hover(None));
+        assert!(!voice.appear());
+    }
+
+    /// Shows a card of a grey picture for 1 second and pumps messages and frames until it
+    /// reports. Keep the pointer away from the bottom right corner, or it stays.
+    #[test]
+    #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+    fn times_out_with_exactly_one_dismissed() {
+        snip_win::set_dpi_awareness().unwrap();
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let mut thumb = Bitmap::new(Size { w: 640, h: 360 });
+        thumb.bgra.fill(0x80);
+        let thumb = Arc::new(thumb);
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&got);
+        let slot = HostSlot::default();
+        let preview = Preview::show(
+            &renderer,
+            &slot,
+            &thumb,
+            PreviewNote::None,
+            true,
+            1,
+            move |a| {
+                sink.borrow_mut().push(a);
+            },
+            None,
+        )
+        .unwrap();
+        assert!(preview.is_open());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut msg = MSG::default();
+        while Instant::now() < deadline {
+            // SAFETY: `msg` is a live local; this thread's own messages.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if preview.frame_waits().is_some() {
+                preview.on_frame(None, Some(&renderer));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*got.borrow(), vec![PreviewAction::Dismissed]);
+        assert!(!preview.is_open());
+        // The window waits, hidden, for the next card.
+        assert!(slot.borrow().is_some());
+    }
+
+    /// A newer card takes the old one's window where it is, at its
+    /// opacity, and reports nothing for the old one; dropping it, as a capture does, hides
+    /// it at once.
+    #[test]
+    #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+    fn a_newer_card_takes_the_window_where_it_is_and_a_capture_clears_it_at_once() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        snip_win::set_dpi_awareness().unwrap();
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let slot = HostSlot::default();
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let message = |title: &'static str| {
+            PreviewNote::ClipMessage(snip_render::ClipWarning::new(title, "A line."))
+        };
+        let sink = Rc::clone(&got);
+        let first = Preview::show_clip(
+            &renderer,
+            &slot,
+            message("First"),
+            None,
+            true,
+            5,
+            move |a| sink.borrow_mut().push(a),
+            None,
+        )
+        .unwrap();
+        let hwnd = first.shared.hwnd.get().unwrap();
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until {
+            if first.frame_waits().is_some() {
+                first.on_frame(None, Some(&renderer));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = first.shared.inner.borrow().placed;
+        let second = Preview::show_clip(
+            &renderer,
+            &slot,
+            message("Second"),
+            None,
+            true,
+            5,
+            |_| {},
+            Some(first),
+        )
+        .unwrap();
+        assert_eq!(second.shared.hwnd.get(), Some(hwnd));
+        assert_eq!(second.shared.inner.borrow().placed, before);
+        assert!(second.shared.inner.borrow().replacing.is_some());
+        drop(second);
+        // SAFETY: plain query of our own window.
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert!(got.borrow().is_empty(), "the old card reports nothing");
+    }
+}

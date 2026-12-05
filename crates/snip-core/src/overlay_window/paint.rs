@@ -1,0 +1,1094 @@
+//! Painting the overlay's windows and deciding when each presents its frame.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+use snip_geometry::{Layout, Mode, Point, Rect, RectF, Region, Selection};
+use snip_render::{
+    Bar, Changed, Chip, ChipsView, ControlId, DrawingView, Entrance, Footprint, Highlights,
+    LensView, MarkupView, Motion, OverlayView, Target, TextView, Tooltip, changed_parts, dim_bands,
+    footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
+};
+use snip_win::WinError;
+use windows::Win32::Foundation::HANDLE;
+
+use tracing::{debug, info};
+
+use super::extractor::{
+    extraction_moving, extractor_view, notice_view, scan_glow_view, toast_view,
+};
+use super::fade::{entrance_curve, exit_curve, over_opacity};
+use super::loupe;
+use super::misclick::bar_away;
+
+/// How many compositor frames before its commit the entrance's dim curve begins
+/// ([`snip_render::Layers::fade_dim_begun`]).
+const ENTRANCE_HEAD_START_FRAMES: u32 = 1;
+
+/// The longest the commit that brings the marks waits, on one turn, for their first
+/// frame's drawing on the graphics card ([`frame_drawn`]).
+pub(super) const UNVEIL_WAIT: Duration = Duration::from_millis(4);
+
+/// How many turns that wait is made before the marks come anyway: the bar of a very busy
+/// card shows no later than that, maybe with the layer's old frame for a compositor frame.
+pub(super) const UNVEIL_TRIES: u32 = 3;
+
+/// Waits, for at most [`UNVEIL_WAIT`], until the graphics card has drawn the marks' frame
+/// that brings them ([`Window::veiled`]): a frame painted whole, its drawing alone
+/// ([`Target::mark_drawn`]); one of parts, all the work so far, as `Present1` copies its
+/// other pixels on the card. True when it has.
+pub(super) fn frame_drawn(target: &mut Target) -> bool {
+    match target.wait_for_drawn(UNVEIL_WAIT) {
+        Some(done) => done,
+        None => target.wait_for_gpu(UNVEIL_WAIT),
+    }
+}
+use super::scan::{place_chips, qr_outline};
+use super::{
+    Cancel, DIM, DIM_TIME, Deferral, EXIT_TIME, Go, Press, Session, Stage, State, Taker, Window,
+    deferred_name, region_bounds,
+};
+use crate::frame_pacing::FrameTimes;
+use crate::frame_trace::{self, TraceKind, TraceRow};
+use crate::late_latch;
+use crate::text_actions::TextState;
+use crate::vblank_guard;
+
+impl State {
+    /// Paints every window and presents it.
+    pub(super) fn paint(&mut self) -> Result<(), WinError> {
+        self.paint_windows(Taker::Input, |_| true, |_, _, _| Go::Always)
+    }
+
+    /// Paints the windows `pick` chooses, as things are now, and presents them. A window
+    /// painted while something moves (the menu opening, a button's look) stays stale, so it
+    /// gets the next frame too.
+    ///
+    /// Each window has two layers and the dim between them ([`Layers`]). The picture is
+    /// painted once, when the overlay shows (or its picture changes). The dim is the
+    /// compositor's: four bands around the selection's hole ([`dim_bands`]), moved with no
+    /// pixel painted, whose opacity it fades in and out by itself (started here, once a
+    /// window has presented both layers). Only the marks layer is painted as things change,
+    /// and only what changed in it since the frame it last presented
+    /// (`IDXGISwapChain1::Present1` with dirty rectangles; Windows copies the rest from that
+    /// frame): a pointer move during a drag, or a new highlight in Window mode, repaints
+    /// bands along the old and new selection's edges and its label. Its frame is presented
+    /// first, then the bands that go with it are committed, at once, so both normally show
+    /// in the same compositor frame (DirectComposition commits atomically, but a swap
+    /// chain's frames are not part of a commit). A layer where nothing changed is left
+    /// alone. The first frame of a layer, and the exit's, repaint everything.
+    ///
+    /// A selected freeform shape's hole is no rectangle: its dim is painted into the marks
+    /// layer instead, frame by frame while it rises; at the exit the marks layer then fades
+    /// out with the dim.
+    ///
+    /// `pick` chooses the windows to look at; of those with something to show, `ready`
+    /// tells which present now (it may take their frame signal), given the window's pacing
+    /// target ([`Window::pacer`]), whether it has presented since it appeared and
+    /// [`Window::signal_taken`], and why ([`Go`]). The others stay stale and get their frame
+    /// at their next signal. A signal `ready` takes is tagged with `taker`, the caller's
+    /// path ([`Window::took`]), for the log of highlight changes that wait.
+    ///
+    /// During a drag, a window whose late-latched frame waits for its time ([`Window::latch`])
+    /// presents nothing until it is due. After each frame of the drag the swap chain's
+    /// frame statistics are counted ([`crate::frame_pacing::DragFrames::record_swap`]);
+    /// while late latching, they also set the latch's margin
+    /// ([`crate::late_latch::Margin::observe`]).
+    pub(super) fn paint_windows(
+        &mut self,
+        taker: Taker,
+        mut pick: impl FnMut(&mut Window) -> bool,
+        mut ready: impl FnMut(&mut Target, bool, bool) -> Go,
+    ) -> Result<(), WinError> {
+        self.prepare_flyout();
+        self.messages_give_way(Instant::now());
+        let frame_driven = self.frame_driven();
+        let move_at = self.move_at;
+        let by_clock = self.move_by_clock;
+        let turn = self.turn;
+        let trace_on = frame_trace::on();
+        let shown_check = self.shown_check;
+        let frame_drawn_now = self.frame_drawn;
+        // The misses this drag's frames show feed the late latch's margin.
+        let latching = self.latches() && self.latch.timer.is_some();
+        let now = Instant::now();
+        let lens_at = self.lens_at_time(now);
+        // The lens while selecting as this frame shows it (its dim set per window), and the
+        // size label's fade as it steps aside for it.
+        let mut lens_shown: Option<LensView> = None;
+        let mut label_fade: Option<f32> = None;
+        let (s, exit, held, leaving) = if let Some(s) = &mut self.session {
+            (s, None, false, None)
+        } else if let Some(e) = &mut self.exit {
+            // The Text extractor's bar fades out while its glow holds the windows.
+            let leaving = e.leaving_at(now);
+            (&mut e.session, Some(e.from), e.held.is_some(), leaving)
+        } else {
+            return Ok(());
+        };
+        let exiting = exit.is_some();
+        if !exiting {
+            // The QR chips by the toolbar as it is now: it widens with Scan text's tools.
+            place_chips(s, &self.layout);
+        }
+        // Scan text's words, highlighted in Scan text mode only; the Text extractor's once
+        // its glow has shown long enough.
+        let words_shown = s.extractor.is_none() || s.extraction.shown;
+        let text = match (self.text.state(), s.scan.shared.origin) {
+            (TextState::Ready { text, lines, .. }, Some(origin))
+                if !text.is_empty() && s.markup.scan_text_on() && words_shown =>
+            {
+                Some((text, lines, origin))
+            }
+            _ => None,
+        };
+        let (motion, moving) = if exiting {
+            let moving = leaving.is_some();
+            let motion = Motion {
+                bar_ghost: leaving.map(|(bar, opacity)| {
+                    let e = Entrance {
+                        opacity,
+                        slide: 1.0,
+                    };
+                    (bar, e)
+                }),
+                ..Motion::SETTLED
+            };
+            (motion, moving)
+        } else {
+            let picking = s.picker.is_some();
+            // The copy buttons shown: the bar's, and the QR chips' in Scan text mode.
+            let chips: &mut [Chip] = if s.markup.scan_text_on() && !picking {
+                &mut s.scan.chips
+            } else {
+                &mut []
+            };
+            let copies = chips.iter_mut().map(|c| &mut c.copy);
+            s.copied.mark(s.bar.controls.iter_mut().chain(copies), now);
+            s.motion.update_chips(chips, now);
+            // The first bar rides the overlay's entrance (the marks layer rises with the
+            // dim); a bar that replaces it later enters by itself.
+            // The capture bar leaves during a selection drag and while Quick markup's toolbar
+            // has taken over; then it enters again.
+            s.motion.set_bar_away(bar_away(s), now);
+            if !s.motion.bar_showing() && !s.motion.bar_left() {
+                s.motion.bar_at_once(&s.bar);
+            }
+            let flyout = s.markup.flyout.as_ref().filter(|_| !picking);
+            s.motion.set_flyout(flyout, now);
+            s.flyout_looks.update(flyout, now);
+            s.motion.set_tooltip(s.tip.shown.as_ref(), now);
+            s.motion.set_key_tips(s.access.shown.as_ref(), now);
+            // The highlights and the chips fade in and out ([`snip_render::TIP`]).
+            let highlights = text.map(|(words, lines, origin)| Highlights {
+                words: std::sync::Arc::clone(words),
+                lines: std::sync::Arc::clone(lines),
+                selected: s.scan.shared.selected,
+                origin,
+            });
+            s.motion.set_words(highlights.as_ref(), now);
+            s.motion.set_chips(
+                (s.markup.scan_text_on() && !picking).then_some(&s.scan.chips),
+                now,
+            );
+            // The Start bar's slot glides to the width of the zone's new size.
+            let start_gliding = s.markup.step_start_glide(now, s.motion.enabled());
+            s.motion
+                .set_toolbar(s.markup.shown_toolbar().filter(|_| !picking), now);
+            s.motion
+                .update(&s.bar, s.markup.shown_toolbar().filter(|_| !picking), now);
+            // The lens while selecting follows its pixel with no easing; it grows out of it
+            // and back, and zooms.
+            s.lens.show(lens_at, now);
+            lens_shown = lens_view(s, &self.layout, now);
+            // The size label fades aside while the lens would cover it.
+            let covered = lens_shown.filter(|_| s.lens.shown()).is_some_and(|l| {
+                label_covered(&s.selection, &l, s.bar.scale_percent, &self.layout)
+            });
+            s.label_shown.set(!covered, now);
+            label_fade = match s.label_shown.at(now) {
+                Some(a) => Some(a.opacity),
+                None if s.label_shown.shown() => None,
+                None => Some(0.0),
+            };
+            let lens_moving = s.lens.running(now) || s.label_shown.running(now);
+            let mut motion = s.motion.motion(now);
+            s.flyout_looks.add_to(&mut motion, now);
+            let looks_moving = s.flyout_looks.running(now);
+            // The selection's marks set off after what the selection shows now; nothing
+            // reads them back. The colour picker shows none of them, and the Text
+            // extractor's thin outline stands still.
+            s.marks_motion
+                .update(&s.selection, s.bar.scale_percent, now);
+            let marks_shown = !picking && s.extractor.is_none();
+            let marks_moving = marks_shown && s.marks_motion.running(now);
+            if marks_shown {
+                motion.marks = s.marks_motion.motion(now);
+            }
+            // The size label fades in when it first shows, and aside for the lens.
+            if let Some(o) = motion.marks.label_fade {
+                label_fade = Some(label_fade.unwrap_or(1.0) * o);
+            }
+            (
+                motion,
+                s.motion.running(now)
+                    || lens_moving
+                    || looks_moving
+                    || marks_moving
+                    || start_gliding,
+            )
+        };
+        // The Text extractor's glow turns on while it is held after the overlay closed;
+        // once the fade starts it stands still and fades out with the dim, with no frames.
+        let moving = moving || ((!exiting || held) && extraction_moving(s, now));
+        // The fade each window starts once it has presented both layers.
+        let curve = match (exit, s.stage) {
+            (Some(_), _) if held => None,
+            (Some(from), _) => Some(exit_curve(from)),
+            (None, Stage::Entering { .. }) => Some(entrance_curve()),
+            _ => None,
+        };
+        let fade_length = if exiting { EXIT_TIME } else { DIM_TIME };
+        // How far the dim has got: a dim painted into the marks layer is painted that dark.
+        // At the exit the marks layer falls with the dim on the compositor, so it is
+        // painted at full strength then; at the entrance the marks are there at once (the
+        // capture bar, as Snipping Tool's), so a painted dim follows the rising dim.
+        let risen = if exiting {
+            1.0
+        } else {
+            over_opacity(s.stage, now)
+        };
+        let rising = !exiting && matches!(s.stage, Stage::Entering { .. });
+        // While the colour picker is open, the screen shows undimmed with the picker's bar
+        // and magnifier only: the selection, its toolbar and the drawing wait unseen.
+        let picker = s.picker.as_ref();
+        let picking = picker.is_some();
+        let selection = picker.map_or(&s.selection, |p| &p.blank);
+        let strip = s.markup.shown_toolbar().filter(|_| !exiting && !picking);
+        // In an open flyout its item has the focus, else a bar's button.
+        let focus = s
+            .markup
+            .flyout
+            .as_ref()
+            .and(s.flyout_focus)
+            .or(s.focus)
+            .filter(|_| !exiting);
+        let text = text.map(|(words, lines, origin)| TextView {
+            words,
+            lines,
+            selected: s.scan.shared.selected,
+            origin,
+            revision: s.scan.shared.revision,
+        });
+        // Its QR codes' chips, in Scan text mode only (never over the colour picker, which
+        // shows none of Quick markup's part). The fields, not `s`: it changes meanwhile.
+        let chips = Some(ChipsView {
+            chips: if s.markup.scan_text_on() {
+                &s.scan.chips
+            } else {
+                &[]
+            },
+            hovered: s.scan.shared.chip_hover,
+            outline: qr_outline(s),
+        });
+        // Quick markup's part, the same for every window but for what its drawing changed
+        // since that window's last frame (set per window below). Nothing of it at the exit.
+        let extractor = extractor_view(s, &self.text, now, exiting);
+        // Scan text's glow round the selection while a slow scan reads it.
+        let scan_glow = scan_glow_view(s, now).filter(|_| !exiting);
+        // A message's toast beside its bar (the picker's while picking, its toolbar hidden);
+        // not at the exit.
+        let toast = toast_view(
+            s.toast.as_ref(),
+            s.bar.rect,
+            s.markup
+                .shown_toolbar()
+                .filter(|_| !picking)
+                .map(|t| t.rect),
+            s.selection.region().map(region_bounds),
+            s.animations,
+            &self.layout,
+            now,
+        )
+        .filter(|_| !exiting);
+        // The lasting notice under the capture bar: a window that hides itself from
+        // screenshots, or Window mode with no window to pick.
+        let notice = notice_view(
+            s.notice.as_ref(),
+            s.bar.rect,
+            s.animations,
+            &self.layout,
+            now,
+        )
+        .filter(|_| !exiting && !picking);
+        let markup_now = || {
+            if exiting {
+                return MarkupView {
+                    extractor,
+                    ..MarkupView::default()
+                };
+            }
+            if let Some(p) = picker {
+                return MarkupView {
+                    magnifier: p.view(),
+                    tooltip: s.tip.shown.as_ref(),
+                    hint: shown_hint(&s.hint, &s.hint_leaving, &motion),
+                    toast,
+                    ..MarkupView::default()
+                };
+            }
+            let m = &s.markup;
+            MarkupView {
+                drawing: Some(DrawingView {
+                    doc: &m.doc,
+                    in_progress: m.tools.in_progress(),
+                    hidden: m.tools.hidden(),
+                    selected: m.selected_object(),
+                    handle_scale: m.tools.handle_scale(),
+                    revision: m.revision(),
+                    dirty: None,
+                }),
+                flyout: m.flyout.as_ref(),
+                tooltip: s.tip.shown.as_ref(),
+                key_tips: s.access.shown.as_ref(),
+                magnifier: None,
+                lens: lens_shown,
+                label_fade,
+                hint: shown_hint(&s.hint, &s.hint_leaving, &motion),
+                text,
+                chips: chips.filter(|c| !c.chips.is_empty()),
+                extractor,
+                scan_glow,
+                toast,
+                notice,
+            }
+        };
+        let mut fades_started: Option<Instant> = None;
+        let first_fade = self.windows.iter().all(|w| w.fade.is_none());
+        // Window mode with no button held: the window highlighted now, to tell the frames
+        // that change the highlight.
+        let highlight_now = (selection.mode() == Mode::Window && s.press.is_none() && !exiting)
+            .then(|| selection.hover_window().map(|w| w.id));
+        let mut highlight_painted = false;
+        // This frame would show a highlight other than the one shown.
+        let changes_highlight = matches!(
+            (highlight_now, s.highlight_shown),
+            (Some(h), Some(shown)) if h != shown
+        );
+        // Made once, when a window paints.
+        let mut size_label: Option<Option<String>> = None;
+        for (index, w) in self.windows.iter_mut().enumerate() {
+            if w.image.is_none() || !pick(w) {
+                continue;
+            }
+            let Some(image) = &w.image else { continue };
+            let origin = w.monitor.bounds;
+            // The compositor's dim, in window pixels; `None` when the marks layer paints it.
+            // None at all while picking: the colours are true (TODO: observe Snipping Tool). Over a
+            // window its hole is the light, flying with the line: the bands are committed
+            // with each of the flight's frames, on whole pixels, and nothing is painted.
+            let bands = if picking {
+                Some([Rect::default(); 4])
+            } else {
+                dim_bands(selection, &motion.marks, origin)
+                    .map(|b| b.map(|r| r.translate(-origin.left, -origin.top)))
+            };
+            let wanted = bands.map_or([None; 4], |b| b.map(|r| Some(r).filter(|r| !r.is_empty())));
+            let bands_due = w.stack.bands() != wanted;
+            let painted_dim = bands.is_none();
+            let dim = if picking {
+                0.0
+            } else if painted_dim {
+                DIM * risen
+            } else {
+                DIM
+            };
+            let dirty = w.drawing_dirty.clone();
+            let mut markup = markup_now();
+            if let Some(d) = &mut markup.drawing {
+                d.dirty = (!dirty.is_empty()).then_some(dirty.as_slice());
+            }
+            // Inside the lens the outside of the selection is as dim as on this window.
+            if let Some(l) = &mut markup.lens {
+                l.dim = dim;
+            }
+            let key = frame_key(
+                selection, &s.bar, strip, &markup, focus, dim, &motion, exiting, picking,
+            );
+            let picture_due = !w.picture_shown;
+            // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
+            // flyout) and fades out on the compositor with the dim: no frames of ours. Not
+            // while the Text extractor's glow holds the windows: its "Text copied" toast
+            // comes in at once over its bar, which fades out meanwhile ([`QUICK_LEAVE`]),
+            // so they cross-fade instead of stacking.
+            let marks_due = if exiting && !held {
+                w.marks.presented.is_none()
+            } else {
+                w.marks.presented.is_none() || w.marks.shown_key != Some(key)
+            };
+            let mut commit = false;
+            // A drag's frame painted here, recorded once the bands are committed.
+            let mut drag_frame: Option<(Duration, u64, FrameTimes)> = None;
+            // Its times for the frame trace, while that is on ([`crate::frame_trace`]).
+            let mut traced: Option<TraceRow> = None;
+            // Whether this window's marks layer presented a frame on this pass.
+            let mut presented_marks = false;
+            // A frame the marks layer presents now brings the marks ([`Window::veiled`]);
+            // not at the exit, whose fade takes them from where they are.
+            let unveiling = w.veiled && !exiting && shown_check(w.hwnd);
+            // A window where no layer needs a frame needs no frames for now (input that
+            // changes something marks it stale again); its frame signal is left for the
+            // frame that changes something.
+            if picture_due || marks_due {
+                let shown_yet = w.picture_shown || w.marks.presented.is_some();
+                let taken = w.signal_taken;
+                let held = frame_driven && w.latch.is_some_and(|l| !l.due);
+                let signals = w.marks.target.signals_taken();
+                let go = if held {
+                    Go::Wait
+                } else {
+                    ready(&mut w.marks.target, shown_yet, taken)
+                };
+                if w.marks.target.signals_taken() != signals {
+                    let seen = Instant::now();
+                    w.took = Some((taker, seen));
+                    w.signal_seen = Some(seen);
+                    if trace_on {
+                        w.signal_qpc = Some(vblank_guard::qpc_now());
+                        w.guard_look = None;
+                    }
+                }
+                // Not ready: the bands wait too, for the frame of the marks they go with.
+                if !go.presents() {
+                    if changes_highlight && w.deferred.is_none() {
+                        let took = w.took;
+                        w.deferred = Some(Deferral {
+                            moved: move_at.unwrap_or(now),
+                            took: took.map(|(t, _)| t),
+                            by_clock,
+                        });
+                        let ago = |at: Option<Instant>| {
+                            at.map(|at| now.saturating_duration_since(at).as_micros() as u64)
+                        };
+                        debug!(
+                            window = index,
+                            took_by = took.map_or("none", |(t, _)| t.name()),
+                            took_ago_us = ago(took.map(|(_, at)| at)),
+                            since_present_us = ago(w.presented_at),
+                            "overlay highlight waits for the frame signal"
+                        );
+                    }
+                    w.stale = true;
+                    continue;
+                }
+                let size_label = size_label
+                    .get_or_insert_with(|| {
+                        selection
+                            .region()
+                            .and_then(|r| match r {
+                                Region::Rect(r) => Some(*r),
+                                Region::Path(_) => None,
+                            })
+                            .or_else(|| selection.dragging_rect())
+                            .filter(|_| !exiting)
+                            .map(|r| format!("{} x {}", r.width(), r.height()))
+                    })
+                    .clone();
+                let painting = Instant::now();
+                // Every frame while a button is held on the overlay, whatever it drags.
+                if trace_on && let Some(press) = s.press {
+                    traced = Some(TraceRow {
+                        paint_start_qpc: vblank_guard::qpc_now(),
+                        kind: trace_kind(press),
+                        ..TraceRow::default()
+                    });
+                }
+                let mut dirty = 0;
+                let mut painted = false;
+                let mut whole = false;
+                // When the marks layer's present was called, if it was, and when it returned.
+                let mut marks_presented: Option<Instant> = None;
+                let mut present_returned: Option<Instant> = None;
+                if picture_due {
+                    let mut p = w.picture.begin()?;
+                    p.translate(-origin.left as f32, -origin.top as f32, |p| {
+                        paint_picture(p, image, origin);
+                    });
+                    p.finish()?;
+                    let presenting = Instant::now();
+                    w.picture.present()?;
+                    w.picture_paints += 1;
+                    self.presenting = self.presenting.saturating_add(presenting.elapsed());
+                    w.picture_shown = true;
+                    self.paints += 1;
+                    painted = true;
+                    whole = true;
+                    let size = w.picture.size();
+                    dirty += u64::from(size.w) * u64::from(size.h);
+                }
+                if marks_due {
+                    let view = OverlayView {
+                        selection,
+                        bar: &s.bar,
+                        strip,
+                        focus,
+                        monitor: origin,
+                        dim,
+                        size_label,
+                        dark: s.dark,
+                        accent: s.accent,
+                        motion: motion.clone(),
+                        backdrop: &w.backdrop,
+                        transparency: s.transparency,
+                        exiting,
+                        markup,
+                    };
+                    let layer = &mut w.marks;
+                    let shows = footprint(&view);
+                    let changed = if layer.target.can_present_parts() {
+                        changed_parts(layer.presented.as_ref(), &shows)
+                    } else {
+                        Changed::Whole
+                    };
+                    if matches!(&changed, Changed::Parts(parts) if parts.is_empty()) {
+                        // Nothing changed on this layer.
+                        layer.shown_key = Some(key);
+                        w.drawing_dirty.clear();
+                    } else {
+                        // A signal left from an earlier frame must not start the next one
+                        // early.
+                        layer.target.frame_ready();
+                        let mut p = layer.target.begin()?;
+                        if let Some(t) = &mut traced {
+                            t.marks_begun_qpc = Some(vblank_guard::qpc_now());
+                        }
+                        p.translate(
+                            -origin.left as f32,
+                            -origin.top as f32,
+                            |p| match &changed {
+                                Changed::Whole => paint_marks(p, image, &view),
+                                Changed::Parts(parts) => paint_marks_parts(p, image, &view, parts),
+                            },
+                        );
+                        p.finish()?;
+                        // The frame that brings the marks waits for its drawing alone, not
+                        // for what its present queues ([`Target::mark_drawn`]).
+                        if unveiling && matches!(changed, Changed::Whole) {
+                            layer.target.mark_drawn();
+                        }
+                        if let Some(t) = &mut traced {
+                            t.marks_painted_qpc = Some(vblank_guard::qpc_now());
+                        }
+                        // Unknown until the present below succeeds.
+                        layer.presented = None;
+                        layer.shown_key = None;
+                        marks_presented = Some(Instant::now());
+                        presented_marks = true;
+                        match &changed {
+                            Changed::Whole => layer.target.present()?,
+                            Changed::Parts(parts) => {
+                                let local: Vec<Rect> = parts
+                                    .iter()
+                                    .map(|r| r.translate(-origin.left, -origin.top))
+                                    .collect();
+                                layer.target.present_parts(&local)?;
+                            }
+                        }
+                        let returned = Instant::now();
+                        if let Some(t) = &mut traced {
+                            t.present_done_qpc = Some(vblank_guard::qpc_now());
+                        }
+                        present_returned = Some(returned);
+                        self.presenting =
+                            self.presenting
+                                .saturating_add(returned.saturating_duration_since(
+                                    marks_presented.unwrap_or(returned),
+                                ));
+                        layer.presented = Some(shows);
+                        layer.shown_key = Some(key);
+                        w.drawing_dirty.clear();
+                        self.paints += 1;
+                        painted = true;
+                        whole |= matches!(changed, Changed::Whole);
+                        let marks_px = match &changed {
+                            Changed::Whole => {
+                                let size = layer.target.size();
+                                u64::from(size.w) * u64::from(size.h)
+                            }
+                            Changed::Parts(parts) => parts
+                                .iter()
+                                .map(|r| u64::from(r.width()) * u64::from(r.height()))
+                                .sum(),
+                        };
+                        dirty += marks_px;
+                        self.marks_px = marks_px;
+                    }
+                }
+                // `ready` may have taken the frame signal: when nothing was presented, the
+                // display can still take a frame now.
+                w.signal_taken = !painted;
+                if !painted {
+                    traced = None;
+                }
+                if let Some(at) = marks_presented {
+                    w.took = None;
+                    w.presented_at = Some(at);
+                    if w.marks
+                        .presented
+                        .as_ref()
+                        .is_some_and(Footprint::shows_hint)
+                        && let Some(since) = s.feedback_at.take()
+                    {
+                        info!(
+                            window = index,
+                            by = taker.name(),
+                            ms = at.saturating_duration_since(since).as_secs_f64() * 1000.0,
+                            "overlay: a held-back press's hint presented"
+                        );
+                    }
+                }
+                if painted {
+                    let deferred = w.deferred.take();
+                    let latch = w.latch.take().filter(|l| l.due && frame_driven);
+                    if latch.is_some() {
+                        self.latch.margin.latched();
+                    }
+                    if s.drag.is_some() {
+                        let paint = painting.elapsed();
+                        self.latch.margin.record_paint(paint);
+                        let presented = marks_presented.unwrap_or(painting);
+                        let times = FrameTimes {
+                            signal: w.signal_seen,
+                            messages: turn.map_or(0, |t| t.messages),
+                            handling: turn.map_or(Duration::ZERO, |t| t.handling),
+                            paint: presented.saturating_duration_since(painting),
+                            present: present_returned
+                                .map_or(Duration::ZERO, |r| r.saturating_duration_since(presented)),
+                            commit: Duration::ZERO,
+                        };
+                        // Recorded once the bands are committed, with the commit's time.
+                        drag_frame = Some((paint, dirty, times));
+                        // A move's frame presented without its signal: only on a display in
+                        // variable refresh ([`Self::redraw`]).
+                        if taker == Taker::Input
+                            && frame_driven
+                            && matches!(go, Go::Ready | Go::Shown)
+                            && let Some(drag) = &mut s.drag
+                        {
+                            drag.paced_by_input();
+                        }
+                    }
+                    highlight_painted = true;
+                    if let (Some(h), Some(shown)) = (highlight_now, s.highlight_shown)
+                        && h != shown
+                    {
+                        s.highlight.record(now, painting.elapsed(), dirty);
+                        s.highlight_whole += u32::from(whole);
+                        let at = marks_presented.unwrap_or(now);
+                        let (how, from) = match deferred {
+                            Some(d) => (deferred_name(d.took), d.moved),
+                            None => (go.name(), move_at.unwrap_or(now)),
+                        };
+                        let delay = at.saturating_duration_since(from);
+                        let by_clock = deferred.map_or(by_clock, |d| d.by_clock);
+                        s.highlight_timing
+                            .record(how, deferred.is_none(), by_clock, delay);
+                        debug!(
+                            window = index,
+                            how,
+                            by_clock,
+                            delay_us = delay.as_micros() as u64,
+                            "overlay highlight change"
+                        );
+                    }
+                    // Frames painted while the compositor fades: input, or the bars' own
+                    // animations.
+                    if index == s.bar_window
+                        && w.fade.is_some()
+                        && let Some(pacing) = &mut s.pacing
+                    {
+                        pacing.record(now);
+                    }
+                }
+            }
+            // The dim moves with the marks' frame just presented: committed right after it.
+            if bands_due {
+                w.stack.set_bands(bands.as_ref())?;
+                commit = true;
+            }
+            // The marks come with their first frame presented on the shown window
+            // ([`Window::veiled`]), in the same commit. That commit waits for the graphics
+            // card to finish the frame's drawing ([`frame_drawn`]): a commit that reached
+            // the compositor before the frame did would show the layer's old frame for one
+            // compositor frame. When the wait runs out the marks stay at 0, and the window
+            // waits again on its next turns, up to [`UNVEIL_TRIES`] in all. Counted with
+            // the presents, and on its own ([`State::unveil_wait`]).
+            if unveiling && (presented_marks || w.unveil_tries > 0) {
+                let waiting = Instant::now();
+                let done = frame_drawn_now(&mut w.marks.target);
+                let waited = waiting.elapsed();
+                self.presenting = self.presenting.saturating_add(waited);
+                self.unveil_wait = self.unveil_wait.saturating_add(waited);
+                w.unveil_waited = w.unveil_waited.saturating_add(waited);
+                let late = w.unveil_tries > 0;
+                if !done {
+                    w.unveil_tries += 1;
+                }
+                let gave_up = w.unveil_tries >= UNVEIL_TRIES;
+                if done || gave_up {
+                    if late || gave_up {
+                        info!(
+                            window = index,
+                            waits = w.unveil_tries + u32::from(done),
+                            wait_ms = snip_capture::ms(w.unveil_waited),
+                            gave_up,
+                            "overlay: the marks came late"
+                        );
+                    }
+                    w.stack.set_marks(1.0)?;
+                    w.veiled = false;
+                    w.unveil_tries = 0;
+                    w.unveil_waited = Duration::ZERO;
+                    commit = true;
+                }
+            }
+            // Still at `now` means this frame is the final one; a painted dim that rises
+            // needs the next frame too, and so do marks still held back for their frame.
+            w.stale = moving || (painted_dim && rising) || (w.veiled && w.unveil_tries > 0);
+            // Both layers show what the fade needs: the compositor takes it from here.
+            if let Some(curve) = &curve
+                && w.fade.is_none()
+                && w.picture_shown
+                && w.marks.presented.is_some()
+            {
+                if exiting {
+                    w.stack.fade_dim(curve)?;
+                } else {
+                    // The entrance: begun a frame back, so the dim's first visible step
+                    // comes with the capture bar's first frame.
+                    w.stack.fade_dim_begun(curve, ENTRANCE_HEAD_START_FRAMES)?;
+                }
+                // At the exit the marks fade with the dim, from where it had got; at the
+                // entrance they are there already.
+                if exiting {
+                    w.stack.fade_marks(curve)?;
+                }
+                commit = true;
+                let started = Instant::now();
+                w.fade = Some(started);
+                fades_started = Some(started);
+            }
+            if commit {
+                let committing = Instant::now();
+                w.stack.commit()?;
+                if let Some((_, _, times)) = &mut drag_frame {
+                    times.commit = committing.elapsed();
+                }
+                if let Some(t) = &mut traced {
+                    t.commit_done_qpc = Some(vblank_guard::qpc_now());
+                }
+            }
+            // A drag of the selection's frame, and any frame traced (while a button is held).
+            let drag = drag_frame.zip(s.drag.as_mut());
+            // During any drag the vblank guard acts on (a selection's or a markup stroke's:
+            // [`State::frame_driven`]), its clock learns from each frame presented.
+            let guard_learns = frame_driven && presented_marks;
+            if drag.is_none() && traced.is_none() && !guard_learns {
+                continue;
+            }
+            let drag = drag.map(|((paint, dirty, times), drag)| {
+                drag.record_timed(now, paint, dirty, times);
+                drag
+            });
+            // After the present and the commit, off the frame's way to the screen.
+            let sample = w.marks.target.swap_sample();
+            if let (Some(trace), Some(mut row)) = (&mut s.trace, traced) {
+                let freq = vblank_guard::qpc_freq();
+                row.window = index;
+                row.frame = trace.next_frame(index);
+                row.signal_qpc = w.signal_qpc;
+                // The clock as it was at the signal: during a drag of the selection it learns
+                // this frame's sample below.
+                row.guard_next_vblank_qpc =
+                    w.signal_qpc.and_then(|q| w.vblank.next_refresh(q, freq));
+                row.guard = w.guard_look.take();
+                row.present_id = w.marks.target.last_present_count();
+                row.sample = sample;
+                // One more call per frame: only when asked for ([`frame_trace`]).
+                row.comp_next_frame_qpc = frame_trace::compositor_on()
+                    .then(|| w.stack.compositor_next_frame_qpc(freq))
+                    .flatten();
+                trace.push(row);
+            }
+            if guard_learns || drag.is_some() {
+                // The monitor's own rate, once, to tell a variable display by.
+                if sample.is_some() && w.vblank.needs_rate() {
+                    let hz = late_latch::monitor_hz(w.hwnd);
+                    w.vblank.set_rate(hz, vblank_guard::qpc_freq());
+                }
+                w.vblank.observe(sample);
+            }
+            if let Some(drag) = drag {
+                let stretch = drag.record_swap(index, sample);
+                drag.record_mode(w.marks.target.presentation_mode());
+                if let Some(stretch) = stretch.filter(|_| latching) {
+                    self.latch.margin.observe(stretch);
+                }
+            }
+        }
+        if highlight_painted && let Some(h) = highlight_now {
+            s.highlight_shown = Some(h);
+        }
+        if let Some(started) = fades_started {
+            if first_fade
+                && !exiting
+                && let Stage::Entering { since } = &mut s.stage
+            {
+                *since = started;
+            }
+            self.extend_fade(started + fade_length);
+        }
+        Ok(())
+    }
+
+    /// Paints the change now on each monitor whose display can take a frame, so a pointer
+    /// move shows at once, whatever else animates; the other monitors show it at their next
+    /// frame signal, with the latest state then ([`present_decision`]). Animations and input
+    /// share the frames: never more than one per refresh, never one queued behind another.
+    /// A failure (such as a graphics reset) closes the overlay as cancelled.
+    ///
+    /// During a drag of the selection ([`State::frame_driven`]) a window that has shown a
+    /// frame is only marked for its next one, and its frame signal is left for the loop's
+    /// wait ([`present_decision`]); only a window whose signal was already taken with no frame
+    /// since (after a pause) presents now. Not on a display in variable refresh
+    /// ([`vblank_guard::VblankClock::input_frame_due`]): there the move presents as other
+    /// input does, so the display, which refreshes when the frame comes, follows the mouse.
+    pub(super) fn redraw(&mut self) {
+        self.refresh_cursor();
+        let frame_driven = self.frame_driven();
+        // The frame signals of the windows whose moves present at once (none, and nothing
+        // allocated, on displays at a fixed rate).
+        let input_paced: Vec<HANDLE> = if frame_driven {
+            let now = Instant::now();
+            self.windows
+                .iter()
+                .filter(|w| {
+                    let since = w.presented_at.map(|at| now.saturating_duration_since(at));
+                    w.vblank.input_frame_due(since)
+                })
+                .filter_map(|w| w.pacer().frame_waitable())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for w in &mut self.windows {
+            w.stale = true;
+        }
+        let painted = self.paint_windows(
+            Taker::Input,
+            |_| true,
+            |t, shown, taken| {
+                let paced = t.frame_waitable().is_some();
+                let waits_for_signal =
+                    frame_driven && !t.frame_waitable().is_some_and(|h| input_paced.contains(&h));
+                present_decision(
+                    shown,
+                    paced,
+                    waits_for_signal,
+                    taken,
+                    t,
+                    Target::frame_ready,
+                    |t| t.last_frame_shown().is_some_and(|(shown, ..)| shown),
+                )
+            },
+        );
+        if painted.is_err() {
+            self.cancel_by(Cancel::Broken("a picture failed to paint"));
+        }
+    }
+}
+
+/// Whether a window repainted for input presents now: when it has shown no frame since it
+/// appeared (`shown` false), is not paced, its frame signal was taken with no frame since
+/// (`taken`: the display can take one, and the signal will not come again until a frame is
+/// presented), or its display has taken its last frame (`ready`, asked only when needed, as
+/// asking takes the signal). Otherwise it presents at its next frame signal, with the
+/// latest state then: a frame queued behind one the display has not taken yet would show
+/// an older pointer position for a refresh longer, and presenting to a swap chain that
+/// cannot take a frame blocks the thread.
+///
+/// While the pointer drives the picture (`frame_driven`: a drag of the selection), input
+/// never asks `ready`, so it never takes the signal: the frame is painted when the loop's
+/// wait returns the signal ([`Overlay::on_frame`]), early in the refresh, with the pointer
+/// where it is then. Frames presented as moves came landed anywhere in the refresh, and
+/// some showed a refresh late (`cargo xtask smooth`, 2026-11-22: 5 to 15 % of a drag's
+/// frames); and a move that took the signal only to leave the frame for later made that
+/// refresh go without one (a mouse polled at 4 to 8 kHz wakes the loop all the time:
+/// 125 to 140 frames/s at 240 Hz, 2026-11-22). Only after a pause, the signal taken by a
+/// frame that had nothing to paint, does a move present at once.
+///
+/// Other input (a new highlight in Window mode, a button's look) whose signal is not there
+/// asks `displayed` last (the swap chain's statistics, [`Target::last_frame_shown`]): when
+/// the display has shown the last frame presented, a frame presented now is queued behind
+/// none, so it presents at once although the signal is missing. The answer says why
+/// ([`Go`]), for the log.
+pub(super) fn present_decision<T: ?Sized>(
+    shown: bool,
+    paced: bool,
+    frame_driven: bool,
+    taken: bool,
+    target: &mut T,
+    ready: impl FnOnce(&mut T) -> bool,
+    displayed: impl FnOnce(&T) -> bool,
+) -> Go {
+    if !shown {
+        Go::First
+    } else if !paced {
+        Go::Unpaced
+    } else if taken {
+        Go::Taken
+    } else if frame_driven {
+        Go::Wait
+    } else if ready(target) {
+        Go::Ready
+    } else if displayed(target) {
+        Go::Shown
+    } else {
+        Go::Wait
+    }
+}
+
+/// A hash of everything that decides what a window of the overlay paints, besides what
+/// stays the same while it is open (its monitor, the frozen picture, the theme): equal
+/// keys, the same pixels. The selection counts by its revision, so this costs no copy of
+/// a freeform shape however long.
+#[allow(clippy::too_many_arguments, reason = "everything one frame shows")]
+fn frame_key(
+    selection: &Selection,
+    bar: &Bar,
+    strip: Option<&Bar>,
+    markup: &MarkupView<'_>,
+    focus: Option<ControlId>,
+    dim: f32,
+    motion: &Motion,
+    exiting: bool,
+    picking: bool,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    picking.hash(&mut h);
+    if let Some(m) = &markup.magnifier {
+        m.hash_into(&mut h);
+    }
+    if let Some(l) = &markup.lens {
+        l.hash_into(&mut h);
+    }
+    markup.label_fade.map(f32::to_bits).hash(&mut h);
+    selection.revision().hash(&mut h);
+    bar.hash(&mut h);
+    strip.hash(&mut h);
+    markup.drawing.map(|d| d.revision).hash(&mut h);
+    markup.text.map(|t| t.revision).hash(&mut h);
+    markup.chips.hash(&mut h);
+    markup.flyout.hash(&mut h);
+    markup.tooltip.hash(&mut h);
+    markup.key_tips.hash(&mut h);
+    markup.hint.hash(&mut h);
+    focus.hash(&mut h);
+    dim.to_bits().hash(&mut h);
+    snip_render::motion_hash(motion, &mut h);
+    snip_render::scan_motion_hash(motion, &mut h);
+    motion.border_flash.map(f32::to_bits).hash(&mut h);
+    motion.hint_fade.map(f32::to_bits).hash(&mut h);
+    motion.marks.hash_into(&mut h);
+    if let Some(e) = &markup.extractor {
+        e.glow
+            .map(|g| [g.turn_deg, g.width_dip, g.opacity].map(f32::to_bits))
+            .hash(&mut h);
+        e.marks.hash(&mut h);
+        e.lines.map(|(l, origin)| (l.id(), origin)).hash(&mut h);
+    }
+    markup.toast.hash(&mut h);
+    markup.notice.hash(&mut h);
+    for b in &motion.blends {
+        (b.id, b.from, b.t.to_bits()).hash(&mut h);
+    }
+    exiting.hash(&mut h);
+    h.finish()
+}
+
+/// The hint a frame shows with `motion`: the one up now, or the one whose time is up while
+/// it fades out.
+fn shown_hint<'s>(
+    hint: &'s Option<(Tooltip, Instant)>,
+    leaving: &'s Option<Tooltip>,
+    motion: &Motion,
+) -> Option<&'s Tooltip> {
+    hint.as_ref()
+        .map(|(t, _)| t)
+        .or_else(|| leaving.as_ref().filter(|_| motion.hint_fade.is_some()))
+}
+
+/// The lens of `s` as it looks at `now` ([`snip_render::LensMotion::look`]), placed on the
+/// monitor of its pixel, over the rectangle selection shown (none for a freeform shape);
+/// `None` while it is gone. Its dim is the overlay's, set per window.
+fn lens_view(s: &Session, layout: &Layout, now: Instant) -> Option<LensView> {
+    // Its pixel first, for its monitor's scale; then how it looks there.
+    let at = s.lens.look(100, now)?.at;
+    let m = layout.nearest(at);
+    let look = s.lens.look(m.scale_percent, now)?;
+    let readout = loupe::readout(look.at, layout);
+    let lens = snip_render::lens(
+        look.at,
+        readout,
+        m.bounds,
+        m.scale_percent,
+        look.magnification,
+    );
+    Some(LensView {
+        lens,
+        selection: shown_rect(&s.selection),
+        dim: DIM,
+        opacity: look.opacity,
+    })
+}
+
+/// The rectangle `selection` shows, as its outline and size label do: the one selected, or
+/// the one being dragged out or moved by the keyboard; `None` for a freeform shape.
+fn shown_rect(selection: &Selection) -> Option<Rect> {
+    match selection.region() {
+        Some(Region::Rect(r)) => Some(*r),
+        Some(Region::Path(_)) => None,
+        None => selection.dragging_rect(),
+    }
+}
+
+/// Whether the lens `l` would cover the size label of `selection` (at the bar's `scale`):
+/// its frame or its own label overlaps it.
+fn label_covered(selection: &Selection, l: &LensView, scale: u32, layout: &Layout) -> bool {
+    let Some(r) = shown_rect(selection) else {
+        return false;
+    };
+    let text = format!("{} x {}", r.width(), r.height());
+    let top = layout
+        .nearest(Point {
+            x: r.left,
+            y: r.top,
+        })
+        .bounds
+        .top;
+    let label = size_label_at(&text, r, top, scale);
+    let overlaps = |a: RectF, b: RectF| {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    };
+    overlaps(label, RectF::from(l.lens.frame)) || overlaps(label, l.lens.label)
+}
+
+/// The trace's `kind` of a frame painted while `press` is held ([`frame_trace`]).
+fn trace_kind(press: Press) -> TraceKind {
+    match press {
+        Press::Selection => TraceKind::Select,
+        Press::Markup => TraceKind::Markup,
+        Press::Controls | Press::Swallowed | Press::Chip(_) => TraceKind::Other,
+    }
+}

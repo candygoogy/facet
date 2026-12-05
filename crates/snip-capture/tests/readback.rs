@@ -1,0 +1,216 @@
+//! Reading a selection back without waiting, on a software (WARP) device: no screen is
+//! captured, no window shows. The frozen pictures are synthetic (`Frozen::from_pictures`).
+//!
+//! Built when `test-support` is on, as `cargo test --workspace` has it (snip-core's tests
+//! turn it on).
+
+#![cfg(feature = "test-support")]
+// The helpers below are test code too, outside `#[test]` functions.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::{Duration, Instant};
+
+use snip_capture::{Frozen, Picture, read_region, start_read};
+use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Rect, Region};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+
+fn device() -> ID3D11Device {
+    let mut device = None;
+    // SAFETY: the out pointer is valid; no adapter with WARP means the software rasteriser.
+    unsafe {
+        D3D11CreateDevice(
+            None::<&IDXGIAdapter>,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    device.unwrap()
+}
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// Two monitors side by side, the second shorter, so a selection across both has a gap.
+fn layout() -> Layout {
+    let monitor = |id, bounds| Monitor {
+        id: MonitorId(id),
+        bounds,
+        scale_percent: 100,
+        hdr: false,
+    };
+    Layout::new(vec![
+        monitor(1, rect(0, 0, 64, 48)),
+        monitor(2, rect(64, 0, 112, 32)),
+    ])
+    .unwrap()
+}
+
+/// Each pixel holds its desktop x and y, and the monitor's number; alpha 0 as a desktop
+/// frame may have it.
+fn pictures(layout: &Layout) -> Vec<Bitmap> {
+    layout
+        .monitors()
+        .iter()
+        .map(|m| {
+            let mut b = Bitmap::new(m.bounds.size());
+            for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = m.bounds.left + (i as u32 % m.bounds.width()) as i32;
+                let y = m.bounds.top + (i as u32 / m.bounds.width()) as i32;
+                *px = [x as u8, y as u8, m.id.0 as u8 * 50, 0];
+            }
+            b
+        })
+        .collect()
+}
+
+/// Polls until the picture is back, as Core's loop does on later turns.
+fn poll_until_ready(frozen: &Frozen, region: &Region) -> Picture {
+    let mut readback = start_read(frozen, region).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(picture) = readback.poll().unwrap() {
+            return picture;
+        }
+        assert!(Instant::now() < deadline, "the readback never became ready");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_polled_readback_gives_the_pixels_a_waited_one_does() {
+    let layout = layout();
+    let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    // Across both monitors; rows 32..40 lie below the second one.
+    let region = Region::Rect(rect(50, 20, 80, 40));
+    let picture = poll_until_ready(&frozen, &region);
+    let b = &picture.bitmap;
+    assert_eq!((b.size.w, b.size.h), (30, 20));
+    assert_eq!(b.pixel(0, 0), Some([50, 20, 50, 255]));
+    assert_eq!(b.pixel(29, 11), Some([79, 31, 100, 255]));
+    assert_eq!(
+        b.pixel(29, 12),
+        Some([0, 0, 0, 0]),
+        "below the second monitor"
+    );
+    assert!(!picture.all_black);
+    assert_eq!(read_region(&frozen, &region).unwrap(), picture.bitmap);
+}
+
+#[test]
+fn the_readback_outlives_the_frozen_screen() {
+    let layout = layout();
+    let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let region = Region::Rect(rect(10, 10, 20, 20));
+    let mut readback = start_read(&frozen, &region).unwrap();
+    // Core drops the frozen screen as soon as the copy is queued.
+    drop(frozen);
+    let picture = readback.wait().unwrap();
+    assert_eq!(picture.bitmap.pixel(0, 0), Some([10, 10, 50, 255]));
+}
+
+#[test]
+fn a_black_selection_is_told() {
+    let layout = layout();
+    let black: Vec<Bitmap> = layout
+        .monitors()
+        .iter()
+        .map(|m| Bitmap::new(m.bounds.size()))
+        .collect();
+    let frozen = Frozen::from_pictures(&device(), &layout, &black).unwrap();
+    let picture = poll_until_ready(&frozen, &Region::Rect(rect(0, 0, 112, 48)));
+    assert!(picture.all_black);
+    assert_eq!(picture.bitmap.pixel(0, 0), Some([0, 0, 0, 255]));
+}
+
+/// The same pictures with every pixel's blue channel 200: tells the pointer-free picture
+/// from the first one.
+fn clean_pictures(layout: &Layout) -> Vec<Bitmap> {
+    let mut out = pictures(layout);
+    for b in &mut out {
+        for px in b.bgra.as_chunks_mut::<4>().0 {
+            px[0] = 200;
+        }
+    }
+    out
+}
+
+#[test]
+fn a_capture_confirmed_before_the_pointer_free_picture_waits_for_it() {
+    use snip_capture::CleanPicture;
+    let layout = layout();
+    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let clean = clean_pictures(&layout).remove(0);
+    frozen
+        .clean_later(0, Some(clean), Duration::from_millis(40))
+        .unwrap();
+    assert!(frozen.clean_pending());
+    assert_eq!(frozen.notes()[0].clean(), CleanPicture::Pending);
+    assert!(frozen.notes()[0].pointer_in_picture());
+    // Not in yet: nothing changes without waiting.
+    assert!(frozen.take_clean().is_empty());
+    let settled = frozen.settle();
+    assert_eq!(settled, vec![MonitorId(1)]);
+    assert!(!frozen.clean_pending());
+    let note = frozen.notes()[0];
+    assert!(matches!(note.clean(), CleanPicture::Replaced(_)));
+    assert!(!note.pointer_in_picture() && note.pointer_avoided());
+    // The second monitor needed nothing.
+    assert_eq!(frozen.notes()[1].clean(), CleanPicture::NotNeeded);
+    let picture = read_region(&frozen, &Region::Rect(rect(10, 10, 11, 11))).unwrap();
+    assert_eq!(picture.pixel(0, 0), Some([200, 10, 50, 255]));
+}
+
+#[test]
+fn a_pointer_free_picture_that_came_in_is_taken_without_waiting_and_told() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let layout = layout();
+    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let clean = clean_pictures(&layout).remove(1);
+    frozen.clean_later(1, Some(clean), Duration::ZERO).unwrap();
+    let told = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&told);
+    frozen.notify_clean(move || flag.store(true, Ordering::SeqCst));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !told.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "never told");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(frozen.take_clean(), vec![MonitorId(2)]);
+    assert!(frozen.take_clean().is_empty(), "settled once");
+    let picture = read_region(&frozen, &Region::Rect(rect(70, 5, 71, 6))).unwrap();
+    assert_eq!(picture.pixel(0, 0), Some([200, 5, 100, 255]));
+}
+
+#[test]
+fn without_a_pointer_free_picture_the_first_one_stays() {
+    use snip_capture::CleanPicture;
+    let layout = layout();
+    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    frozen.clean_later(0, None, Duration::ZERO).unwrap();
+    assert_eq!(frozen.settle(), vec![MonitorId(1)]);
+    let note = frozen.notes()[0];
+    assert_eq!(note.clean(), CleanPicture::NotDelivered);
+    // A capture with the pointer beats none.
+    assert!(note.pointer_in_picture() && !note.pointer_avoided());
+    let picture = read_region(&frozen, &Region::Rect(rect(10, 10, 11, 11))).unwrap();
+    assert_eq!(picture.pixel(0, 0), Some([10, 10, 50, 255]));
+}

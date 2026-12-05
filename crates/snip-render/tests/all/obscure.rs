@@ -1,0 +1,906 @@
+//! Blur and pixelate: what they hide, and that they leave everything else alone. Off-screen,
+//! on the software backend, over made-up pictures (never a capture).
+
+// Test helpers outside `#[test]` functions unwrap too.
+#![allow(clippy::unwrap_used)]
+
+use crate::common::p;
+use snip_draw::{
+    Blur, BlurLook, Color, Document, Object, Shape, ShapeKind, blur_feather, blur_reach,
+    blur_sigma, pixel_block,
+};
+use snip_geometry::{
+    Bitmap, Layout, Mode, Monitor, MonitorId, Point, PointF, Pointer, Rect, RectF, Region,
+    Selection, Size,
+};
+use snip_render::{
+    Backdrop, Backend, Backing, DrawingView, MarkupView, Motion, OverlayView, Renderer,
+    ViewTransform, assert_picture, capture_bar, flatten, paint_document, paint_marks,
+    paint_marks_parts,
+};
+
+const RED: Color = Color {
+    r: 255,
+    g: 0,
+    b: 0,
+    a: 255,
+};
+const BLUE: Color = Color {
+    r: 0,
+    g: 0x40,
+    b: 255,
+    a: 255,
+};
+
+fn rf(left: f32, top: f32, right: f32, bottom: f32) -> RectF {
+    RectF {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn blur(rect: RectF, look: BlurLook, strength: u8) -> Object {
+    Object::Blur(Blur {
+        rect,
+        look,
+        strength,
+    })
+}
+
+fn line(a: PointF, b: PointF, color: Color, width: f32) -> Object {
+    Object::Shape(Shape {
+        kind: ShapeKind::Line,
+        a,
+        b,
+        outline: color,
+        width,
+        fill: None,
+        angle: 0.0,
+    })
+}
+
+fn doc(size: Size, objects: Vec<Object>) -> Document {
+    let mut d = Document::new(size);
+    for o in objects {
+        d.add(o);
+    }
+    d
+}
+
+/// A picture with a different colour in nearly every pixel, so any shift shows.
+fn varied(size: Size) -> Bitmap {
+    let mut b = Bitmap::new(size);
+    for y in 0..size.h {
+        for x in 0..size.w {
+            let at = ((y * size.w + x) * 4) as usize;
+            let px = [
+                (x * 7 + y * 3) as u8,
+                (y * 5 + x) as u8,
+                ((x ^ y) * 11) as u8,
+                255,
+            ];
+            b.bgra[at..at + 4].copy_from_slice(&px);
+        }
+    }
+    b
+}
+
+/// Black and white pixels, one pixel each.
+fn checkerboard(size: Size) -> Bitmap {
+    let mut b = Bitmap::new(size);
+    for y in 0..size.h {
+        for x in 0..size.w {
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            let at = ((y * size.w + x) * 4) as usize;
+            b.bgra[at..at + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    b
+}
+
+/// The whole of `base` with the drawing flattened into it.
+fn flat(r: &Renderer, base: &Bitmap, d: &Document) -> Bitmap {
+    let out = Region::Rect(Rect {
+        left: 0,
+        top: 0,
+        right: base.size.w as i32,
+        bottom: base.size.h as i32,
+    });
+    flatten(r, base, d, Point { x: 0, y: 0 }, &out).unwrap()
+}
+
+fn close(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= by)
+}
+
+/// The mean colour of the pixels of `base` in `x0..x1`, `y0..y1`.
+fn mean(base: &Bitmap, x0: u32, y0: u32, x1: u32, y1: u32) -> [u8; 4] {
+    let mut sum = [0u64; 4];
+    let mut n = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = base.pixel(x, y).unwrap();
+            for c in 0..4 {
+                sum[c] += u64::from(px[c]);
+            }
+            n += 1;
+        }
+    }
+    sum.map(|s| ((s + n / 2) / n) as u8)
+}
+
+#[test]
+fn pixelate_blocks_are_uniform() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 100, h: 100 };
+    let base = checkerboard(size);
+    let d = doc(
+        size,
+        vec![blur(rf(10.0, 10.0, 82.0, 82.0), BlurLook::Pixelate, 1)],
+    );
+    let f = flat(&r, &base, &d);
+    assert_eq!(pixel_block(1), 9);
+    for by in 0..8 {
+        for bx in 0..8 {
+            let (x0, y0) = (10 + bx * 9, 10 + by * 9);
+            let want = mean(&base, x0, y0, x0 + 9, y0 + 9);
+            let first = f.pixel(x0, y0).unwrap();
+            assert!(
+                close(first, want, 1),
+                "block {bx},{by}: {first:?} not {want:?}"
+            );
+            for y in y0..y0 + 9 {
+                for x in x0..x0 + 9 {
+                    assert_eq!(f.pixel(x, y), Some(first), "block {bx},{by} at {x},{y}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pixelate_averages_each_block_inside_the_rect() {
+    // Odd and even block sides, with blocks cut by the right and bottom edges: each block
+    // is the mean of its pixels inside the rectangle, aligned to its top left.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 140, h: 120 };
+    let base = varied(size);
+    for strength in [1u8, 2] {
+        let n = pixel_block(strength);
+        let (left, top, right, bottom) = (13u32, 7u32, 113u32, 90u32);
+        let d = doc(
+            size,
+            vec![blur(
+                rf(left as f32, top as f32, right as f32, bottom as f32),
+                BlurLook::Pixelate,
+                strength,
+            )],
+        );
+        let f = flat(&r, &base, &d);
+        for y in top..bottom {
+            for x in left..right {
+                let x0 = left + (x - left) / n * n;
+                let y0 = top + (y - top) / n * n;
+                let want = mean(&base, x0, y0, (x0 + n).min(right), (y0 + n).min(bottom));
+                let got = f.pixel(x, y).unwrap();
+                assert!(
+                    close(got, want, 1),
+                    "strength {strength} at {x},{y}: {got:?}, block mean {want:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn outside_the_rect_and_its_band_is_untouched() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 160, h: 120 };
+    let base = varied(size);
+    let rect = Rect {
+        left: 30,
+        top: 20,
+        right: 111,
+        bottom: 93,
+    };
+    for look in [BlurLook::Blur, BlurLook::Pixelate] {
+        for strength in [1u8, 4, 10] {
+            let d = doc(
+                size,
+                vec![blur(
+                    rf(
+                        rect.left as f32,
+                        rect.top as f32,
+                        rect.right as f32,
+                        rect.bottom as f32,
+                    ),
+                    look,
+                    strength,
+                )],
+            );
+            let f = flat(&r, &base, &d);
+            // A blur's feather band lies outside its box; a pixelation has none.
+            let band = match look {
+                BlurLook::Blur => blur_feather(strength) as i32,
+                BlurLook::Pixelate => 0,
+            };
+            let painted = Rect {
+                left: rect.left - band,
+                top: rect.top - band,
+                right: rect.right + band,
+                bottom: rect.bottom + band,
+            };
+            let mut changed_inside = 0;
+            for y in 0..size.h {
+                for x in 0..size.w {
+                    let at = Point {
+                        x: x as i32,
+                        y: y as i32,
+                    };
+                    if rect.contains(at) {
+                        changed_inside += usize::from(f.pixel(x, y) != base.pixel(x, y));
+                    } else if !painted.contains(at) {
+                        assert_eq!(
+                            f.pixel(x, y),
+                            base.pixel(x, y),
+                            "{look:?} {strength} at {x},{y}"
+                        );
+                    }
+                }
+            }
+            // And it does hide what is inside.
+            let area = (rect.width() * rect.height()) as usize;
+            assert!(
+                changed_inside > area * 9 / 10,
+                "{look:?} {strength}: only {changed_inside} of {area} pixels changed"
+            );
+        }
+    }
+}
+
+/// The Gaussian blur of `base` at `x`, `y` with standard deviation `sigma`, reading only
+/// the pixels inside `reads` (weights renormalised), a plain Gaussian of the
+/// grown input: f64 on the CPU, three deviations each way.
+fn gaussian_at(base: &Bitmap, reads: Rect, sigma: f64, x: i32, y: i32) -> [f64; 3] {
+    let radius = (3.0 * sigma).ceil() as i32;
+    let mut sum = [0.0; 3];
+    let mut weight = 0.0;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let (sx, sy) = (x + dx, y + dy);
+            if !reads.contains(Point { x: sx, y: sy }) {
+                continue;
+            }
+            let w = (-(f64::from(dx * dx + dy * dy)) / (2.0 * sigma * sigma)).exp();
+            let px = base.pixel(sx as u32, sy as u32).unwrap();
+            for c in 0..3 {
+                sum[c] += w * f64::from(px[c]);
+            }
+            weight += w;
+        }
+    }
+    sum.map(|v| v / weight)
+}
+
+#[test]
+fn inside_the_box_is_the_gaussian_of_the_picture_round_it() {
+    // The blur reads the picture around its box (grown by three
+    // deviations, kept to the picture), so inside it equals the plain Gaussian of that.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 140, h: 110 };
+    let base = varied(size);
+    let strength = 4u8;
+    let rect = Rect {
+        left: 12,
+        top: 30,
+        right: 96,
+        bottom: 80,
+    };
+    let d = doc(
+        size,
+        vec![blur(
+            rf(
+                rect.left as f32,
+                rect.top as f32,
+                rect.right as f32,
+                rect.bottom as f32,
+            ),
+            BlurLook::Blur,
+            strength,
+        )],
+    );
+    let f = flat(&r, &base, &d);
+    let reach = blur_reach(strength) as i32;
+    let picture = Rect {
+        left: 0,
+        top: 0,
+        right: size.w as i32,
+        bottom: size.h as i32,
+    };
+    let reads = Rect {
+        left: rect.left - reach,
+        top: rect.top - reach,
+        right: rect.right + reach,
+        bottom: rect.bottom + reach,
+    }
+    .intersect(&picture)
+    .unwrap();
+    let sigma = f64::from(blur_sigma(strength));
+    let mut worst = 0.0f64;
+    for y in (rect.top..rect.bottom).step_by(3) {
+        for x in (rect.left..rect.right).step_by(3) {
+            let want = gaussian_at(&base, reads, sigma, x, y);
+            let got = f.pixel(x as u32, y as u32).unwrap();
+            for c in 0..3 {
+                worst = worst.max((f64::from(got[c]) - want[c]).abs());
+            }
+        }
+    }
+    // Direct2D's balanced Gaussian (the faster one, kept for speed) comes within 2.1 of the
+    // exact one here; its quality mode within 1.4. Both are rounded to 8 bits.
+    assert!(worst <= 2.5, "off by {worst} from the Gaussian");
+}
+
+#[test]
+fn a_red_line_at_the_edge_tints_the_middle_no_more_than_the_gaussian() {
+    // Replaces the old "nothing bleeds in": a colour at the box's edge is read as a
+    // Gaussian reads it, it does not smear across the box.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 200, h: 160 };
+    let mut base = Bitmap::new(size);
+    for y in 0..size.h {
+        for x in 0..size.w {
+            // White, with a red line 4 px wide along the box's left edge.
+            let px = if (38..42).contains(&x) {
+                [0, 0, 255, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+            let at = ((y * size.w + x) * 4) as usize;
+            base.bgra[at..at + 4].copy_from_slice(&px);
+        }
+    }
+    for strength in [4u8, 10] {
+        let d = doc(
+            size,
+            vec![blur(rf(40.0, 40.0, 160.0, 120.0), BlurLook::Blur, strength)],
+        );
+        let f = flat(&r, &base, &d);
+        let sigma = f64::from(blur_sigma(strength));
+        for y in [60u32, 80, 100] {
+            // The middle of the box, 60 px from the line: no red at all.
+            let px = f.pixel(100, y).unwrap();
+            assert!(
+                px[0] >= 254 && px[1] >= 254,
+                "strength {strength} at 100,{y}: {px:?}"
+            );
+            // Near the edge it is no redder than the Gaussian of the line.
+            for x in [41u32, 44, 50] {
+                let d0 = f64::from(x) + 0.5 - 40.0;
+                let share = (-(d0 * d0) / (2.0 * sigma * sigma)).exp() * 4.0
+                    / (sigma * (2.0 * std::f64::consts::PI).sqrt());
+                let px = f.pixel(x, y).unwrap();
+                let lost = 255.0 - f64::from(px[0]);
+                assert!(
+                    lost <= 255.0 * share * 1.15 + 6.0,
+                    "strength {strength} at {x},{y}: {px:?}, Gaussian share {share}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_default_blur_leaves_no_trace_of_text() {
+    // Black 1 px strokes on white, as small text is, under the
+    // Blur look at its default strength: no pixel inside the box stands out from its
+    // neighbours as a stroke's edge does (255 levels).
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 200, h: 130 };
+    let mut base = Bitmap::new(size);
+    for px in base.bgra.as_chunks_mut::<4>().0 {
+        *px = [255, 255, 255, 255];
+    }
+    let mut ink = |x: u32, y: u32| {
+        let at = ((y * size.w + x) * 4) as usize;
+        base.bgra[at..at + 4].copy_from_slice(&[0, 0, 0, 255]);
+    };
+    // Four lines of 18 glyphs, 7 x 11 px each, 9 px apart: a stem, a top, middle and
+    // bottom bar of varied length, and on every other glyph a second stem.
+    for line in 0..4u32 {
+        for g in 0..18u32 {
+            let (x0, y0) = (20 + g * 9, 30 + line * 18);
+            for y in y0..y0 + 11 {
+                ink(x0, y);
+                if g % 2 == 1 {
+                    ink(x0 + 6, y);
+                }
+            }
+            for (bar, dy) in [0u32, 5, 10].into_iter().enumerate() {
+                for x in x0..x0 + 3 + (g + bar as u32) % 5 {
+                    ink(x, y0 + dy);
+                }
+            }
+        }
+    }
+    let rect = Rect {
+        left: 16,
+        top: 26,
+        right: 186,
+        bottom: 106,
+    };
+    let strength = snip_draw::BLUR_DEFAULT_STRENGTH;
+    let d = doc(
+        size,
+        vec![blur(
+            rf(
+                rect.left as f32,
+                rect.top as f32,
+                rect.right as f32,
+                rect.bottom as f32,
+            ),
+            BlurLook::Blur,
+            strength,
+        )],
+    );
+    let f = flat(&r, &base, &d);
+    // Between two neighbours, the exact Gaussian of any picture differs by at most
+    // 255 / (sigma * sqrt(2 pi)) (10.6 levels at the default sigma, 9.6); Direct2D's
+    // balanced Gaussian adds up to 2.5 to each of the two
+    // (`inside_the_box_is_the_gaussian_of_the_picture_round_it`).
+    let sigma = f64::from(blur_sigma(strength));
+    let limit = 255.0 / (sigma * (2.0 * std::f64::consts::PI).sqrt()) + 5.0;
+    let mut worst = (0.0f64, 0, 0);
+    for y in rect.top as u32..rect.bottom as u32 - 1 {
+        for x in rect.left as u32..rect.right as u32 - 1 {
+            let here = f.pixel(x, y).unwrap();
+            for next in [f.pixel(x + 1, y).unwrap(), f.pixel(x, y + 1).unwrap()] {
+                for c in 0..3 {
+                    let step = f64::from(here[c].abs_diff(next[c]));
+                    if step > worst.0 {
+                        worst = (step, x, y);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        worst.0 <= limit,
+        "a step of {} levels at {},{} (limit {limit:.1})",
+        worst.0,
+        worst.1,
+        worst.2
+    );
+}
+
+#[test]
+fn the_band_fades_from_blurred_to_sharp() {
+    // A one-pixel checkerboard: blurred it is mid grey, sharp it is black or white. Across
+    // the band, column by column, the picture comes back step by step.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 200, h: 120 };
+    let base = checkerboard(size);
+    let strength = 10u8;
+    let d = doc(
+        size,
+        vec![blur(rf(40.0, 20.0, 120.0, 100.0), BlurLook::Blur, strength)],
+    );
+    let f = flat(&r, &base, &d);
+    let band = blur_feather(strength) as u32;
+    // How far a column is from the sharp picture, over the rows level with the box.
+    let away = |x: u32| -> f64 {
+        (30..90)
+            .map(|y| {
+                let a = f.pixel(x, y).unwrap()[0];
+                let b = base.pixel(x, y).unwrap()[0];
+                f64::from(a.abs_diff(b))
+            })
+            .sum::<f64>()
+            / 60.0
+    };
+    // Fully blurred just inside, sharp past the band, and never back towards blurred.
+    assert!(away(119) > 100.0, "{}", away(119));
+    assert_eq!(away(120 + band), 0.0);
+    let mut last = away(119);
+    for x in 120..120 + band {
+        let now = away(x);
+        assert!(now <= last + 1.0, "column {x}: {now} after {last}");
+        last = now;
+    }
+    assert!(away(120 + band - 1) < 20.0, "{}", away(120 + band - 1));
+}
+
+#[test]
+fn covers_earlier_objects_only() {
+    // A red line, a blur and a pixelation over part of it, then a blue line: the red line
+    // is hidden under both, the blue one stays sharp.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 240, h: 120 };
+    let base = varied(size);
+    let d = doc(
+        size,
+        vec![
+            line(p(10.0, 40.0), p(230.0, 40.0), RED, 6.0),
+            blur(rf(30.0, 15.0, 110.0, 105.0), BlurLook::Blur, 2),
+            blur(rf(130.0, 15.0, 210.0, 105.0), BlurLook::Pixelate, 2),
+            line(p(10.0, 80.0), p(230.0, 80.0), BLUE, 6.0),
+        ],
+    );
+    let f = flat(&r, &base, &d);
+    let red = [0, 0, 255, 255];
+    let blue = [BLUE.b, BLUE.g, BLUE.r, 255];
+    for x in [20, 70, 170, 220] {
+        let under = (30..110).contains(&x) || (130..210).contains(&x);
+        assert_eq!(f.pixel(x, 40) == Some(red), !under, "red at {x}");
+        assert_eq!(f.pixel(x, 80), Some(blue), "blue at {x}");
+    }
+    assert_picture("blur-order", &f);
+}
+
+#[test]
+fn pixelate_blocks_scale_with_the_view() {
+    // At 200 % (the editor zoomed in) a block is twice as many target pixels: sizes are
+    // picture pixels.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 60, h: 60 };
+    let base = varied(size);
+    let image = r.image(&base).unwrap();
+    let d = doc(
+        size,
+        vec![blur(rf(0.0, 0.0, 54.0, 54.0), BlurLook::Pixelate, 1)],
+    );
+    let mut t = r.offscreen(Size { w: 120, h: 120 }).unwrap();
+    let mut pt = t.begin().unwrap();
+    let view = ViewTransform {
+        scale: 2.0,
+        offset: p(0.0, 0.0),
+    };
+    let backing = Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    pt.scaled(2.0, 0.0, 0.0, |pt| {
+        pt.bitmap(
+            &image,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 60,
+                bottom: 60,
+            },
+            rf(0.0, 0.0, 60.0, 60.0),
+        );
+    });
+    paint_document(&mut pt, Some(&backing), &d, None, None, view);
+    pt.finish().unwrap();
+    let shown = t.read_back().unwrap();
+    let flat = flat(&r, &base, &d);
+    for y in 0..108 {
+        for x in 0..108 {
+            assert_eq!(shown.pixel(x, y), flat.pixel(x / 2, y / 2), "at {x},{y}");
+        }
+    }
+}
+
+#[test]
+fn a_blur_with_nothing_changed_under_it_is_not_made_again() {
+    // The result is kept between frames by what makes it (the
+    // blur, the objects before it, the picture); a stroke drawn in front changes none of
+    // them, a zoom only how it is drawn.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 120, h: 120 };
+    let image = r.image(&varied(size)).unwrap();
+    let mut d = doc(
+        size,
+        vec![blur(rf(10.0, 10.0, 90.0, 90.0), BlurLook::Blur, 5)],
+    );
+    let backing = Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    let mut t = r.offscreen(size).unwrap();
+    let paint = |t: &mut snip_render::Target, d: &Document, scale: f32| {
+        let mut pt = t.begin().unwrap();
+        let view = ViewTransform {
+            scale,
+            offset: p(0.0, 0.0),
+        };
+        paint_document(&mut pt, Some(&backing), d, None, None, view);
+        pt.finish().unwrap();
+    };
+    paint(&mut t, &d, 1.0);
+    paint(&mut t, &d, 1.0);
+    d.add(line(p(5.0, 100.0), p(115.0, 100.0), RED, 4.0));
+    paint(&mut t, &d, 1.0);
+    paint(&mut t, &d, 2.0);
+    assert_eq!(t.blurs_made(), 1);
+}
+
+#[test]
+fn a_blur_dragged_larger_makes_few_scratch_bitmaps() {
+    // A bitmap larger than every kept one is made half as large
+    // again. A blur dragged from 100 to 2800 pixels in 300-pixel moves outgrows a 256-pixel
+    // step on every frame, so steps alone would make two bitmaps (what is under it, and its
+    // result) on each of the 10 frames: 20. Growing makes 13, as the larger frames fit in
+    // what the earlier ones made. Few frames, as each pixelates on the software renderer.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 2900, h: 2900 };
+    let image = r.image(&varied(size)).unwrap();
+    let backing = Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    let d = Document::new(size);
+    let mut t = r.offscreen(size).unwrap();
+    for side in (100..=2800).step_by(300) {
+        // Being drawn: no stamp, nothing kept from frame to frame but the bitmaps.
+        let b = blur(
+            rf(10.0, 10.0, side as f32, side as f32),
+            BlurLook::Pixelate,
+            3,
+        );
+        let mut pt = t.begin().unwrap();
+        let view = ViewTransform {
+            scale: 1.0,
+            offset: p(0.0, 0.0),
+        };
+        paint_document(&mut pt, Some(&backing), &d, Some(&b), None, view);
+        pt.finish().unwrap();
+    }
+    let made = t.scratch_made();
+    assert!(made <= 14, "{made} scratch bitmaps made");
+}
+
+#[test]
+fn trim_drops_the_scratch_bitmaps_and_the_ink() {
+    // A hidden overlay or a closed editor gives its video memory back: after a blur and a
+    // pen stroke, trim leaves no scratch bitmap and no ink tessellation kept.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 120, h: 120 };
+    let image = r.image(&varied(size)).unwrap();
+    let mut d = doc(
+        size,
+        vec![blur(rf(10.0, 10.0, 90.0, 90.0), BlurLook::Blur, 5)],
+    );
+    d.add(Object::Stroke(snip_draw::Stroke {
+        points: vec![p(5.0, 100.0), p(60.0, 110.0), p(115.0, 100.0)],
+        color: RED,
+        width: 4.0,
+        highlighter: false,
+    }));
+    let mut t = r.offscreen(size).unwrap();
+    let mut pt = t.begin().unwrap();
+    let backing = Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    let view = ViewTransform {
+        scale: 1.0,
+        offset: p(0.0, 0.0),
+    };
+    paint_document(&mut pt, Some(&backing), &d, None, None, view);
+    pt.finish().unwrap();
+    let (scratch, ink) = t.kept();
+    assert!(
+        scratch > 0 && ink > 0,
+        "painting keeps both: {scratch}, {ink}"
+    );
+    t.trim();
+    assert_eq!(t.kept(), (0, 0));
+    // The next frame makes again what it needs.
+    let mut pt = t.begin().unwrap();
+    paint_document(&mut pt, Some(&backing), &d, None, None, view);
+    pt.finish().unwrap();
+}
+
+// The overlay: the drawing in the marks layer over the frozen picture.
+
+const W: u32 = 400;
+const H: u32 = 300;
+const MONITOR: Rect = Rect {
+    left: 0,
+    top: 0,
+    right: W as i32,
+    bottom: H as i32,
+};
+
+fn selection(from: Point, to: Point) -> Selection {
+    let m = Monitor {
+        id: MonitorId(1),
+        bounds: MONITOR,
+        scale_percent: 100,
+        hdr: false,
+    };
+    let mut s = Selection::new(
+        Mode::Rectangle,
+        Layout::new(vec![m]).unwrap(),
+        Vec::new(),
+        10,
+    );
+    for e in [Pointer::Down(from), Pointer::Move(to), Pointer::Up(to)] {
+        s.on_pointer(e);
+    }
+    s
+}
+
+fn drawing() -> Document {
+    doc(
+        Size { w: W, h: H },
+        vec![
+            line(p(60.0, 120.0), p(340.0, 160.0), RED, 8.0),
+            blur(rf(80.0, 80.0, 200.0, 220.0), BlurLook::Blur, 6),
+            blur(rf(170.0, 100.0, 300.0, 200.0), BlurLook::Pixelate, 3),
+            line(p(60.0, 200.0), p(340.0, 120.0), BLUE, 5.0),
+        ],
+    )
+}
+
+/// The marks layer composed over the picture, as the desktop compositor shows it.
+fn compose(marks: &Bitmap, picture: &Bitmap) -> Bitmap {
+    let mut out = picture.clone();
+    for (o, m) in out
+        .bgra
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(marks.bgra.as_chunks::<4>().0)
+    {
+        let keep = 255 - u32::from(m[3]);
+        for c in 0..4 {
+            o[c] = (u32::from(m[c]) + (u32::from(o[c]) * keep + 127) / 255).min(255) as u8;
+        }
+    }
+    out
+}
+
+fn view<'a>(
+    sel: &'a Selection,
+    bar: &'a snip_render::Bar,
+    backdrop: &'a Backdrop,
+    d: &'a Document,
+    dirty: Option<&'a Rect>,
+) -> OverlayView<'a> {
+    OverlayView {
+        selection: sel,
+        bar,
+        strip: None,
+        focus: None,
+        monitor: MONITOR,
+        dim: 0.6,
+        size_label: None,
+        dark: true,
+        accent: [0xd4, 0x78, 0x00, 0xff],
+        motion: Motion::SETTLED,
+        backdrop,
+        transparency: false,
+        exiting: false,
+        markup: MarkupView {
+            drawing: Some(DrawingView {
+                doc: d,
+                in_progress: None,
+                hidden: None,
+                selected: None,
+                handle_scale: 1.0,
+                revision: 1,
+                dirty: dirty.map(std::slice::from_ref),
+            }),
+            flyout: None,
+            toast: None,
+            notice: None,
+            tooltip: None,
+            key_tips: None,
+            magnifier: None,
+            lens: None,
+            label_fade: None,
+            hint: None,
+            text: None,
+            chips: None,
+            extractor: None,
+            scan_glow: None,
+        },
+    }
+}
+
+#[test]
+fn screen_equals_flatten() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let picture = varied(Size { w: W, h: H });
+    let image = r.image(&picture).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let m = Monitor {
+        id: MonitorId(1),
+        bounds: MONITOR,
+        scale_percent: 100,
+        hdr: false,
+    };
+    let bar = capture_bar(&m, Mode::Rectangle, true, false, false);
+    let sel = selection(Point { x: 40, y: 60 }, Point { x: 360, y: 260 });
+    let d = drawing();
+    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
+    let mut pt = t.begin().unwrap();
+    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &d, None));
+    pt.finish().unwrap();
+    let screen = compose(&t.read_back().unwrap(), &picture);
+    // The selection's own marks (outline, brackets, handles and their halo), to leave out.
+    let none = Document::new(Size { w: W, h: H });
+    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
+    let mut pt = t.begin().unwrap();
+    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &none, None));
+    pt.finish().unwrap();
+    let marks = t.read_back().unwrap();
+    let out = Rect {
+        left: 40,
+        top: 60,
+        right: 360,
+        bottom: 260,
+    };
+    let f = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &Region::Rect(out)).unwrap();
+    let mut compared = 0;
+    for y in out.top..out.bottom {
+        for x in out.left..out.right {
+            if marks.pixel(x as u32, y as u32).unwrap()[3] != 0 {
+                continue;
+            }
+            compared += 1;
+            let s = screen.pixel(x as u32, y as u32).unwrap();
+            let c = f
+                .pixel((x - out.left) as u32, (y - out.top) as u32)
+                .unwrap();
+            assert!(close(s, c, 1), "at {x},{y}: screen {s:?}, copy {c:?}");
+        }
+    }
+    assert!(compared > 50_000, "{compared}");
+}
+
+#[test]
+fn a_part_repainted_over_blurs_matches_the_whole() {
+    // A frame painted part by part (a stroke added across both blurs) comes out as the
+    // frame painted whole.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let picture = varied(Size { w: W, h: H });
+    let image = r.image(&picture).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let m = Monitor {
+        id: MonitorId(1),
+        bounds: MONITOR,
+        scale_percent: 100,
+        hdr: false,
+    };
+    let bar = capture_bar(&m, Mode::Rectangle, true, false, false);
+    let sel = selection(Point { x: 40, y: 60 }, Point { x: 360, y: 260 });
+    let before = drawing();
+    let mut after = before.clone();
+    after.add(line(p(150.0, 150.0), p(250.0, 150.0), BLUE, 4.0));
+    let part = Rect {
+        left: 146,
+        top: 146,
+        right: 254,
+        bottom: 154,
+    };
+    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
+    let mut pt = t.begin().unwrap();
+    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
+    pt.finish().unwrap();
+    let mut pt = t.begin().unwrap();
+    paint_marks_parts(
+        &mut pt,
+        &image,
+        &view(&sel, &bar, &backdrop, &after, Some(&part)),
+        &[part],
+    );
+    pt.finish().unwrap();
+    let partial = t.read_back().unwrap();
+    let mut fresh = r.offscreen(Size { w: W, h: H }).unwrap();
+    let mut pt = fresh.begin().unwrap();
+    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &after, None));
+    pt.finish().unwrap();
+    let whole = fresh.read_back().unwrap();
+    for y in 0..H {
+        for x in 0..W {
+            let (a, b) = (partial.pixel(x, y).unwrap(), whole.pixel(x, y).unwrap());
+            assert!(close(a, b, 1), "at {x},{y}: part {a:?}, whole {b:?}");
+        }
+    }
+}

@@ -1,0 +1,285 @@
+//! The mode menu and the bar's input handling, and the text menu. Pure.
+
+use snip_draw::default_style;
+use snip_geometry::{Mode, Point, Rect};
+
+use super::flyout::{Flyout, FlyoutKind, flyout};
+use super::{Bar, Control, ControlId, ControlState};
+
+/// An item of the text menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextMenuItem {
+    /// "Copy text": copies the selected words.
+    CopyText,
+    /// "Select all": selects every word.
+    SelectAll,
+    /// "Redact text": covers the selected words.
+    RedactText,
+    /// "Remove redaction": takes away the redaction under the pointer.
+    RemoveRedaction,
+}
+
+/// The text menu for a right-click at `at` in Scan text mode, opening there as the
+/// editor's right-click menu does and kept inside `bounds`: over a word, Copy text, Select
+/// all and Redact text; over a redaction (`on_redaction`), only Remove redaction. Its items
+/// are [`ControlId::TextMenu`]; it is a [`Flyout`] of kind [`FlyoutKind::TextMenu`],
+/// painted and hit-tested as every flyout is.
+pub fn text_menu(on_redaction: bool, at: Point, bounds: Rect, scale_percent: u32) -> Flyout {
+    let anchor = Rect {
+        left: at.x,
+        top: at.y,
+        right: at.x + 1,
+        bottom: at.y + 1,
+    };
+    flyout(
+        FlyoutKind::TextMenu { on_redaction },
+        anchor,
+        bounds,
+        scale_percent,
+        &default_style(),
+    )
+}
+
+/// A drop-down menu: a flyout of items under its button.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Menu {
+    /// The flyout, in physical pixels.
+    pub rect: Rect,
+    /// The items, top to bottom. `tooltip` holds each item's label.
+    pub items: Vec<Control>,
+    /// Whether the flyout is shown.
+    pub open: bool,
+    /// The item under the pointer or chosen with the arrow keys; never a disabled one.
+    pub highlight: Option<ControlId>,
+    /// The drop-down button that opens it.
+    pub button: ControlId,
+}
+
+impl Menu {
+    /// A menu with no items, which never opens: for bars without a drop-down.
+    pub(crate) fn none() -> Menu {
+        Menu {
+            rect: Rect::default(),
+            items: Vec::new(),
+            open: false,
+            highlight: None,
+            button: ControlId::ModeMenu,
+        }
+    }
+}
+
+/// What the bar did with a click or a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarResponse {
+    /// Not for the bar: the overlay handles it (a selection starts, Esc closes the overlay).
+    Ignored,
+    /// The bar used it (the menu opened or closed, or the bar's background was clicked).
+    Handled,
+    /// A button was clicked or a menu item picked. A picked mode is already the bar's
+    /// [`Bar::mode`].
+    Activated(ControlId),
+}
+
+/// The keys the bar handles. Tab is [`Bar::next_focus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    /// Enter: opens the menu on the focused drop-down, picks the highlighted item.
+    Enter,
+    /// Space: as Enter.
+    Space,
+    /// Alt+Down: opens or closes the menu on the focused drop-down.
+    AltDown,
+    /// Up arrow: the item above, wrapping.
+    Up,
+    /// Down arrow: the item below, wrapping.
+    Down,
+    /// Esc: closes the menu (only the menu while it is open).
+    Escape,
+}
+
+impl Bar {
+    /// Whether the mode menu is open.
+    pub fn menu_open(&self) -> bool {
+        self.menu.open
+    }
+
+    /// A click at `p`. While the menu is open: an item is picked, the drop-down button
+    /// closes the menu, a click elsewhere closes it too. While closed: the drop-down
+    /// button opens the menu, another button is activated.
+    pub fn click(&mut self, p: Point) -> BarResponse {
+        if self.menu.open {
+            if let Some(id) = self.hit(p) {
+                return self.pick(id);
+            }
+            if !self.menu.rect.contains(p) {
+                self.close_menu();
+            }
+            return BarResponse::Handled;
+        }
+        match self.hit(p) {
+            Some(id) if self.is_dropdown(id) => {
+                self.open_menu(id);
+                BarResponse::Handled
+            }
+            Some(id) => BarResponse::Activated(id),
+            None if self.rect.contains(p) => BarResponse::Handled,
+            None => BarResponse::Ignored,
+        }
+    }
+
+    /// A key, with keyboard focus on `focus`.
+    pub fn key(&mut self, focus: Option<ControlId>, key: MenuKey) -> BarResponse {
+        if !self.menu.open {
+            let opens = matches!(key, MenuKey::Enter | MenuKey::Space | MenuKey::AltDown);
+            if opens && let Some(id) = focus.filter(|id| self.is_dropdown(*id)) {
+                self.open_menu(id);
+                return BarResponse::Handled;
+            }
+            return BarResponse::Ignored;
+        }
+        match key {
+            MenuKey::Up => self.move_highlight(true),
+            MenuKey::Down => self.move_highlight(false),
+            MenuKey::Enter | MenuKey::Space => {
+                if let Some(id) = self.menu.highlight {
+                    return self.pick(id);
+                }
+            }
+            MenuKey::AltDown | MenuKey::Escape => self.close_menu(),
+        }
+        BarResponse::Handled
+    }
+
+    /// The pointer moved to `p` (`None`: it left the window). Highlights the menu item
+    /// under it while the menu is open, otherwise marks the button under it `Hovered`.
+    /// Returns whether anything changed.
+    pub fn hover(&mut self, p: Option<Point>) -> bool {
+        let hit = p.and_then(|p| self.hit(p));
+        let mut changed = false;
+        if self.menu.open && self.menu.highlight != hit {
+            self.menu.highlight = hit;
+            changed = true;
+        }
+        let on_button = if self.menu.open { None } else { hit };
+        for c in &mut self.controls {
+            let to = match c.state {
+                ControlState::Normal if on_button == Some(c.id) => ControlState::Hovered,
+                ControlState::Hovered if on_button != Some(c.id) => ControlState::Normal,
+                _ => continue,
+            };
+            c.state = to;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Makes `mode` current: checked in the menu, its icon on the drop-down button.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        let current = ControlId::of_mode(mode);
+        let Some(menu) = std::iter::once(&mut self.menu)
+            .chain(self.menu_aside.as_mut())
+            .find(|m| m.button == ControlId::ModeMenu)
+        else {
+            return;
+        };
+        for item in &mut menu.items {
+            if item.state != ControlState::Disabled {
+                item.state = if item.id == current {
+                    ControlState::Checked
+                } else {
+                    ControlState::Normal
+                };
+            }
+        }
+        let icon = menu.items.iter().find(|i| i.id == current).map(|i| i.icon);
+        if let (Some(icon), Some(button)) = (
+            icon,
+            self.controls
+                .iter_mut()
+                .find(|c| c.id == ControlId::ModeMenu),
+        ) {
+            button.icon = icon;
+        }
+    }
+
+    fn enabled_items(&self) -> Vec<ControlId> {
+        self.menu
+            .items
+            .iter()
+            .filter(|i| i.state != ControlState::Disabled)
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// Opens the menu of drop-down `button`, which changes places with the menu kept in
+    /// [`Bar::menu`] when it is the other one ([`Bar::menu_aside`]). The current item (the
+    /// checked one) is highlighted, else the first enabled one.
+    fn open_menu(&mut self, button: ControlId) {
+        if self.menu.button != button
+            && let Some(aside) = self.menu_aside.as_mut()
+            && aside.button == button
+        {
+            std::mem::swap(&mut self.menu, aside);
+        }
+        let enabled = self.enabled_items();
+        let current = self
+            .menu
+            .items
+            .iter()
+            .find(|i| i.state == ControlState::Checked)
+            .map(|i| i.id);
+        self.menu.open = true;
+        self.menu.highlight = current
+            .filter(|c| enabled.contains(c))
+            .or_else(|| enabled.first().copied());
+        for c in &mut self.controls {
+            if c.state == ControlState::Hovered {
+                c.state = ControlState::Normal;
+            }
+        }
+    }
+
+    /// Closes the open menu; the first drop-down's menu goes back into [`Bar::menu`].
+    pub fn close_menu(&mut self) {
+        self.menu.open = false;
+        self.menu.highlight = None;
+        let first = self
+            .controls
+            .iter()
+            .map(|c| c.id)
+            .find(|id| self.is_dropdown(*id));
+        if let Some(aside) = self.menu_aside.as_mut()
+            && first == Some(aside.button)
+        {
+            std::mem::swap(&mut self.menu, aside);
+        }
+    }
+
+    fn move_highlight(&mut self, up: bool) {
+        let enabled = self.enabled_items();
+        let n = enabled.len();
+        if n == 0 {
+            return;
+        }
+        let next = match self
+            .menu
+            .highlight
+            .and_then(|h| enabled.iter().position(|&i| i == h))
+        {
+            None if up => n - 1,
+            None => 0,
+            Some(i) if up => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+        };
+        self.menu.highlight = enabled.get(next).copied();
+    }
+
+    fn pick(&mut self, id: ControlId) -> BarResponse {
+        if let Some(mode) = id.mode() {
+            self.set_mode(mode);
+        }
+        self.close_menu();
+        BarResponse::Activated(id)
+    }
+}

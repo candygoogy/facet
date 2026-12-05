@@ -1,0 +1,667 @@
+//! The settings-change journal: every Windows setting snip changes, with its old value, so
+//! each can be put back when its feature is switched off or snip is removed, even after a
+//! crash.
+//!
+//! The old value reaches the journal file before the new value reaches the setting.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_SUCCESS};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
+    RRF_NOEXPAND, RRF_RT_ANY, RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetKeyValueW,
+};
+use windows::core::{PCWSTR, PWSTR};
+
+use crate::WinError;
+use crate::system::wide;
+
+/// Where settings live: a key holds named values, each with text data.
+pub trait Store {
+    /// The data of `value` under `key`, or `None` if it is absent.
+    fn read(&self, key: &str, value: &str) -> Option<String>;
+    /// Sets the data of `value` under `key`; `None` deletes the value.
+    fn write(&mut self, key: &str, value: &str, data: Option<&str>);
+    /// Deletes `key` itself if it holds no value and no subkey, so a key a feature created
+    /// goes once its values are put back. A store that only holds values does nothing.
+    fn remove_empty_key(&mut self, _key: &str) {}
+    /// The names of `key`'s direct subkeys (none when it is missing). A store that only
+    /// holds values has none.
+    fn subkeys(&self, _key: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Deletes `key` with every value and subkey under it. For records Windows keeps about
+    /// snip under keys of their own, which uninstalling removes whole. A store that only
+    /// holds values does nothing.
+    fn remove_key_tree(&mut self, _key: &str) {}
+}
+
+/// The registry of the current user. Keys are written `HKCU\...` (or `HKEY_CURRENT_USER\...`);
+/// any other key reads as absent and is never written.
+///
+/// Data is text. A DWORD or QWORD reads as its decimal number; REG_SZ and REG_EXPAND_SZ read
+/// as their text, unexpanded. Other types read as absent. A write keeps the value's current
+/// type when the data fits it; a new value becomes a DWORD when the data is a decimal number
+/// that fits 32 bits, and REG_SZ otherwise.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RegistryStore;
+
+impl Store for RegistryStore {
+    fn read(&self, key: &str, value: &str) -> Option<String> {
+        let (ty, bytes) = reg_read(hkcu_subkey(key)?, value)?;
+        match ty {
+            REG_DWORD => Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?).to_string()),
+            REG_QWORD => Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?).to_string()),
+            REG_SZ | REG_EXPAND_SZ => {
+                let units: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .take_while(|u| *u != 0)
+                    .collect();
+                Some(String::from_utf16_lossy(&units))
+            }
+            _ => None,
+        }
+    }
+
+    fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+        let Some(subkey) = hkcu_subkey(key) else {
+            return;
+        };
+        let (subkey_w, value_w) = (wide(subkey), wide(value));
+        let Some(data) = data else {
+            // SAFETY: both names are NUL-terminated. A missing value is not an error here.
+            let _ = unsafe {
+                RegDeleteKeyValueW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey_w.as_ptr()),
+                    PCWSTR(value_w.as_ptr()),
+                )
+            };
+            return;
+        };
+        let current = reg_read(subkey, value).map(|(ty, _)| ty);
+        let number = (!data.is_empty() && data.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| data.parse::<u64>().ok())
+            .flatten();
+        let dword = number.and_then(|n| u32::try_from(n).ok());
+        let (ty, bytes): (REG_VALUE_TYPE, Vec<u8>) = match (current, dword, number) {
+            (Some(REG_DWORD), Some(n), _) | (None, Some(n), _) => {
+                (REG_DWORD, n.to_le_bytes().to_vec())
+            }
+            (Some(REG_QWORD), _, Some(n)) => (REG_QWORD, n.to_le_bytes().to_vec()),
+            (Some(REG_EXPAND_SZ), _, _) => (REG_EXPAND_SZ, utf16_bytes(data)),
+            _ => (REG_SZ, utf16_bytes(data)),
+        };
+        let Ok(size) = u32::try_from(bytes.len()) else {
+            return;
+        };
+        // SAFETY: both names are NUL-terminated; the data buffer holds `size` bytes. The key
+        // is created if it is missing.
+        let _ = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                ty.0,
+                Some(bytes.as_ptr().cast()),
+                size,
+            )
+        };
+    }
+
+    fn remove_empty_key(&mut self, key: &str) {
+        let Some(subkey) = hkcu_subkey(key).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if key_counts(subkey) != Some((0, 0)) {
+            return;
+        }
+        let name = wide(subkey);
+        // SAFETY: the name is NUL-terminated. RegDeleteKeyW never deletes a key that has
+        // subkeys; a value written into it since the look above would go with it, which
+        // only another program writing our own keys at that moment could cause.
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(name.as_ptr())) };
+    }
+
+    fn subkeys(&self, key: &str) -> Vec<String> {
+        let Some(subkey) = hkcu_subkey(key) else {
+            return Vec::new();
+        };
+        let name = wide(subkey);
+        let mut opened = HKEY::default();
+        // SAFETY: the name is NUL-terminated; `opened` receives the handle, closed below.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(name.as_ptr()),
+                None,
+                KEY_READ,
+                &mut opened,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        // A key name is at most 255 characters.
+        let mut buf = [0u16; 256];
+        for index in 0u32.. {
+            let mut len = buf.len() as u32;
+            // SAFETY: `opened` is open; the buffer holds `len` characters, which the call is told.
+            let status = unsafe {
+                RegEnumKeyExW(
+                    opened,
+                    index,
+                    Some(PWSTR(buf.as_mut_ptr())),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        // SAFETY: opened above and not used afterwards.
+        let _ = unsafe { RegCloseKey(opened) };
+        names
+    }
+
+    fn remove_key_tree(&mut self, key: &str) {
+        // Never the hive itself, nor a key directly under it (`Software`, `Control Panel`).
+        let Some(subkey) = hkcu_subkey(key).filter(|s| s.trim_matches('\\').contains('\\')) else {
+            return;
+        };
+        let name = wide(subkey);
+        // SAFETY: the name is NUL-terminated. With a subkey named, the key itself goes too;
+        // a missing key is not an error here.
+        let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(name.as_ptr())) };
+    }
+}
+
+/// The registry of the current user moved under `HKCU\Software\snip-test\<tag>`: every
+/// `HKCU\X` is read and written as `HKCU\Software\snip-test\<tag>\X`, with
+/// [`RegistryStore`]'s rules. For test copies of snip (`SNIP_TEST_REGISTRY`), which then
+/// never touch the user's own settings. Keys outside the current user's hive read as absent
+/// and are never written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestRegistryStore {
+    /// `HKCU\Software\snip-test\<tag>`.
+    root: String,
+}
+
+impl TestRegistryStore {
+    /// The key every test store lives under.
+    pub const PARENT: &str = r"HKCU\Software\snip-test";
+
+    /// The store under [`Self::PARENT`]`\<tag>`. Only ASCII letters, digits, `-` and `_` of
+    /// `tag` are kept (an empty result becomes `default`), so the store never leaves its key.
+    pub fn new(tag: &str) -> TestRegistryStore {
+        let mut safe: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe.is_empty() {
+            safe.push_str("default");
+        }
+        TestRegistryStore {
+            root: format!(r"{}\{safe}", Self::PARENT),
+        }
+    }
+
+    /// The store's own key, `HKCU\Software\snip-test\<tag>`.
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// Where `key` lives in this store; `None` for keys outside the current user's hive.
+    fn map(&self, key: &str) -> Option<String> {
+        hkcu_subkey(key).map(|rest| format!(r"{}\{rest}", self.root))
+    }
+}
+
+impl Store for TestRegistryStore {
+    fn read(&self, key: &str, value: &str) -> Option<String> {
+        RegistryStore.read(&self.map(key)?, value)
+    }
+
+    fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+        if let Some(key) = self.map(key) {
+            RegistryStore.write(&key, value, data);
+        }
+    }
+
+    fn remove_empty_key(&mut self, key: &str) {
+        if let Some(key) = self.map(key) {
+            RegistryStore.remove_empty_key(&key);
+        }
+    }
+
+    fn subkeys(&self, key: &str) -> Vec<String> {
+        self.map(key)
+            .map(|key| RegistryStore.subkeys(&key))
+            .unwrap_or_default()
+    }
+
+    fn remove_key_tree(&mut self, key: &str) {
+        // Only below the store's own key: never the root itself.
+        if let Some(key) = self.map(key).filter(|k| k.len() > self.root.len() + 1) {
+            RegistryStore.remove_key_tree(&key);
+        }
+    }
+}
+
+/// How many subkeys and values `subkey` (under HKEY_CURRENT_USER) holds; `None` when it
+/// cannot be opened (it does not exist, for one).
+pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
+    let name = wide(subkey);
+    let mut key = HKEY::default();
+    // SAFETY: the name is NUL-terminated; `key` receives the opened handle.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(name.as_ptr()),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+    };
+    if opened != ERROR_SUCCESS {
+        return None;
+    }
+    let (mut subkeys, mut values) = (0u32, 0u32);
+    // SAFETY: `key` is open; only the two counts are asked for, into live locals.
+    let queried = unsafe {
+        RegQueryInfoKeyW(
+            key,
+            None,
+            None,
+            None,
+            Some(&mut subkeys),
+            None,
+            None,
+            Some(&mut values),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    // SAFETY: opened above and not used afterwards.
+    let _ = unsafe { RegCloseKey(key) };
+    (queried == ERROR_SUCCESS).then_some((subkeys, values))
+}
+
+/// `HKCU\Software\x` -> `Software\x`; `None` for keys outside the current user's hive.
+pub(crate) fn hkcu_subkey(key: &str) -> Option<&str> {
+    ["HKCU\\", "HKEY_CURRENT_USER\\"].iter().find_map(|prefix| {
+        let head = key.get(..prefix.len())?;
+        head.eq_ignore_ascii_case(prefix)
+            .then(|| &key[prefix.len()..])
+    })
+}
+
+/// Text as UTF-16 bytes with the closing NUL, as REG_SZ stores it.
+fn utf16_bytes(text: &str) -> Vec<u8> {
+    wide(text).iter().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+/// The type and raw bytes of a value under HKEY_CURRENT_USER.
+pub(crate) fn reg_read(subkey: &str, value: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
+    let (subkey, value) = (wide(subkey), wide(value));
+    // The value may grow between the size query and the read; try a few times.
+    for _ in 0..3 {
+        let mut ty = REG_VALUE_TYPE(0);
+        let mut size = 0u32;
+        // SAFETY: both names are NUL-terminated; with no buffer, only the type and size are
+        // written.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(value.as_ptr()),
+                RRF_RT_ANY | RRF_NOEXPAND,
+                Some(&mut ty),
+                None,
+                Some(&mut size),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: as above; the buffer holds `size` bytes, which RegGetValueW is told.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(value.as_ptr()),
+                RRF_RT_ANY | RRF_NOEXPAND,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            buf.truncate(size as usize);
+            return Some((ty, buf));
+        }
+    }
+    None
+}
+
+/// One changed setting and what it was before.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Entry {
+    id: String,
+    key: String,
+    value: String,
+    /// The data before the first change; absent when the value did not exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old: Option<String>,
+}
+
+/// The journal file: `[[change]]` tables.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct FileForm {
+    #[serde(default, rename = "change")]
+    changes: Vec<Entry>,
+}
+
+const FILE_HEADER: &str = "# Windows settings Facet has changed, with their old values.\n\
+                           # Facet puts each back when its feature is switched off. Do not edit.\n\n";
+
+/// The settings snip has changed and not yet put back.
+#[derive(Debug)]
+pub struct Journal {
+    file: PathBuf,
+    entries: Vec<Entry>,
+}
+
+impl Journal {
+    /// Reads the journal file (normally `<data_dir>\journal.toml`). A missing file is an
+    /// empty journal; a file that cannot be read or parsed is an error, so old values are
+    /// never silently lost.
+    pub fn open(file: &Path) -> Result<Journal, WinError> {
+        let entries = match std::fs::read_to_string(file) {
+            Ok(text) => {
+                toml::from_str::<FileForm>(&text)
+                    .map_err(|_| {
+                        WinError::from_win32("journal: parse the file", ERROR_INVALID_DATA)
+                    })?
+                    .changes
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(WinError::from_io("journal: read the file", &e)),
+        };
+        Ok(Journal {
+            file: file.to_path_buf(),
+            entries,
+        })
+    }
+
+    /// Changes `value` under `key` to `new` (`None` deletes it) and records the change as
+    /// `id`. The first change of an id records the old data and saves the journal before
+    /// the store is touched; later changes of the same id keep that first old data.
+    ///
+    /// Fails if the journal cannot be saved (then the store is untouched), if `id` is
+    /// already recorded for another key or value, or if the store does not hold `new`
+    /// afterwards.
+    pub fn change(
+        &mut self,
+        store: &mut dyn Store,
+        id: &str,
+        key: &str,
+        value: &str,
+        new: Option<&str>,
+    ) -> Result<(), WinError> {
+        match self.entries.iter().find(|e| e.id == id) {
+            Some(e) if e.key != key || e.value != value => {
+                return Err(WinError::failed(
+                    "journal: the id is recorded for another setting",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                self.entries.push(Entry {
+                    id: id.to_string(),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    old: store.read(key, value),
+                });
+                if let Err(e) = self.save() {
+                    self.entries.pop();
+                    return Err(e);
+                }
+            }
+        }
+        store.write(key, value, new);
+        if store.read(key, value).as_deref() != new {
+            return Err(WinError::failed("journal: the new value did not take"));
+        }
+        Ok(())
+    }
+
+    /// Puts back the old data of `id` and drops it from the journal. Nothing happens for an
+    /// id that is not recorded. If the store does not take the old data, the id stays
+    /// recorded.
+    pub fn restore(&mut self, store: &mut dyn Store, id: &str) -> Result<(), WinError> {
+        let Some(i) = self.entries.iter().position(|e| e.id == id) else {
+            return Ok(());
+        };
+        let e = &self.entries[i];
+        store.write(&e.key, &e.value, e.old.as_deref());
+        if store.read(&e.key, &e.value) != e.old {
+            return Err(WinError::failed("journal: the old value did not take"));
+        }
+        let restored = self.entries.remove(i);
+        if let Err(err) = self.save() {
+            // Putting the old value back again later is harmless.
+            self.entries.insert(i, restored);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Restores every recorded id. Goes on after a failure and returns the first one.
+    pub fn restore_all(&mut self, store: &mut dyn Store) -> Result<(), WinError> {
+        let mut first_error = None;
+        for id in self.pending() {
+            if let Err(e) = self.restore(store, &id) {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// The key and value name `id` is recorded for, if it is recorded.
+    pub fn recorded(&self, id: &str) -> Option<(&str, &str)> {
+        self.entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+    }
+
+    /// The ids changed and not restored, oldest first.
+    pub fn pending(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.id.clone()).collect()
+    }
+
+    /// Writes the journal to a temporary file, flushes it to disk, then renames it over the
+    /// journal file, so the file on disk is always either the old or the new journal.
+    fn save(&self) -> Result<(), WinError> {
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| WinError::from_io("journal: create the folder", &e))?;
+        }
+        let body = toml::to_string(&FileForm {
+            changes: self.entries.clone(),
+        })
+        .map_err(|_| WinError::failed("journal: encode"))?;
+        let mut tmp_name = self.file.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp = self.file.with_file_name(tmp_name);
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(FILE_HEADER.as_bytes())?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()
+        });
+        written.map_err(|e| WinError::from_io("journal: write", &e))?;
+        std::fs::rename(&tmp, &self.file)
+            .map_err(|e| WinError::from_io("journal: replace the file", &e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    const KEY: &str = r"HKCU\Control Panel\Keyboard";
+    const VALUE: &str = "PrintScreenKeyForSnippingEnabled";
+
+    #[derive(Default)]
+    struct FakeStore(HashMap<(String, String), String>);
+
+    impl FakeStore {
+        fn with(data: &str) -> Self {
+            let mut s = FakeStore::default();
+            s.write(KEY, VALUE, Some(data));
+            s
+        }
+    }
+
+    impl Store for FakeStore {
+        fn read(&self, key: &str, value: &str) -> Option<String> {
+            self.0.get(&(key.to_string(), value.to_string())).cloned()
+        }
+        fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+            let k = (key.to_string(), value.to_string());
+            match data {
+                Some(d) => self.0.insert(k, d.to_string()),
+                None => self.0.remove(&k),
+            };
+        }
+    }
+
+    /// A journal file of its own for each test, removed when dropped.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(test: &str) -> Self {
+            // Under the workspace target folder on D:, never the C: temp folder.
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/tmp")
+                .join(format!("snip-win-journal-{}-{test}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            TempFile(dir.join("journal.toml"))
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn the_test_store_stays_under_snip_test() {
+        let s = TestRegistryStore::new(r"cleanup-1\..\x y");
+        assert_eq!(s.root(), r"HKCU\Software\snip-test\cleanup-1xy");
+        assert_eq!(
+            s.map(KEY).as_deref(),
+            Some(r"HKCU\Software\snip-test\cleanup-1xy\Control Panel\Keyboard")
+        );
+        assert_eq!(
+            s.map(r"HKEY_CURRENT_USER\Software\snip").as_deref(),
+            Some(r"HKCU\Software\snip-test\cleanup-1xy\Software\snip")
+        );
+        assert_eq!(s.map(r"HKLM\Software\snip"), None);
+        assert_eq!(
+            TestRegistryStore::new(r"\\").root(),
+            r"HKCU\Software\snip-test\default"
+        );
+    }
+
+    #[test]
+    fn change_then_restore_puts_back_absent() {
+        let file = TempFile::new("absent");
+        let mut store = FakeStore::default();
+        let mut j = Journal::open(&file.0).unwrap();
+        j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
+            .unwrap();
+        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("0"));
+        j.restore(&mut store, "print-screen").unwrap();
+        assert_eq!(store.read(KEY, VALUE), None);
+        assert!(j.pending().is_empty());
+    }
+
+    #[test]
+    fn second_change_keeps_first_old_value() {
+        let file = TempFile::new("twice");
+        let mut store = FakeStore::with("1");
+        let mut j = Journal::open(&file.0).unwrap();
+        j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
+            .unwrap();
+        j.change(&mut store, "print-screen", KEY, VALUE, Some("5"))
+            .unwrap();
+        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("5"));
+        j.restore(&mut store, "print-screen").unwrap();
+        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn journal_survives_reopen() {
+        let file = TempFile::new("reopen");
+        let mut store = FakeStore::with("1");
+        let mut j = Journal::open(&file.0).unwrap();
+        j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
+            .unwrap();
+        drop(j);
+        let mut j = Journal::open(&file.0).unwrap();
+        assert_eq!(j.pending(), ["print-screen"]);
+        j.restore(&mut store, "print-screen").unwrap();
+        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
+        assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+    }
+
+    struct PanickingStore(FakeStore);
+
+    impl Store for PanickingStore {
+        fn read(&self, key: &str, value: &str) -> Option<String> {
+            self.0.read(key, value)
+        }
+        fn write(&mut self, _: &str, _: &str, _: Option<&str>) {
+            panic!("the store was written");
+        }
+    }
+
+    #[test]
+    fn old_value_is_on_disk_before_the_store_is_written() {
+        let file = TempFile::new("crash");
+        let mut store = PanickingStore(FakeStore::with("1"));
+        let mut j = Journal::open(&file.0).unwrap();
+        let crashed = catch_unwind(AssertUnwindSafe(|| {
+            j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
+        }));
+        assert!(crashed.is_err());
+        let reopened = Journal::open(&file.0).unwrap();
+        assert_eq!(reopened.pending(), ["print-screen"]);
+        let mut plain = store.0;
+        let mut reopened = reopened;
+        plain.write(KEY, VALUE, Some("0"));
+        reopened.restore(&mut plain, "print-screen").unwrap();
+        assert_eq!(plain.read(KEY, VALUE).as_deref(), Some("1"));
+    }
+}
