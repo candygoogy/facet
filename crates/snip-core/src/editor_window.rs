@@ -6804,8 +6804,10 @@ mod tests {
         let mid = s.shown_view_at(g.since + Duration::from_millis(40));
         assert!(mid.0.factor > start.0.factor && mid.0.factor < landed.0.factor);
         let (a, b) = (picture_under(start, centre), picture_under(mid, centre));
+        // Within a tenth of a picture pixel: the views in between are placed on whole device
+        // pixels, so the point under the anchor may move by a fraction of one.
         assert!(
-            (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01,
+            (a.x - b.x).abs() < 0.1 && (a.y - b.y).abs() < 0.1,
             "{a:?} {b:?}"
         );
         assert_eq!(s.shown_view_at(g.since + ZOOM_GLIDE), landed);

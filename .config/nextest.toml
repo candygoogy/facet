@@ -1,0 +1,4 @@
+# Test runner settings. CI selects the `ci` profile (NEXTEST_PROFILE in .github/workflows/ci.yml)
+# so one failing test does not hide the others.
+[profile.ci]
+fail-fast = false
