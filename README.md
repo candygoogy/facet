@@ -10,7 +10,6 @@ A free, open-source replacement for Windows 11's Snipping Tool, written in Rust.
 
 ## Why Facet
 
-<!-- TODO(author): this paragraph speaks for you. Check that it is in your own words. -->
 What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool, with the same keys and the same quick editing, that doesn't make me wait. Where Snipping Tool falls short, I tried to do a little better.
 
 - Facet runs in the background with its renderer loaded and a hidden capture window for each monitor already made, so a key press only has to paint the frozen screen into them and show them. While you hold Win+Shift, it gets the screen copy ready for the S that usually follows.
