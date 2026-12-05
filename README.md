@@ -47,7 +47,7 @@ To remove it, use Windows' Installed apps. The uninstaller puts back every Windo
 | Win+Shift+S | Opens the capture screen: the frozen screen with a bar at the top, where you choose what to capture |
 | PrtScn | The same. A setting makes it take the whole screen at once instead |
 | Win+Shift+R | Opens the capture screen ready to record. Pressed during a recording, it stops it |
-| Win+Shift+T | Text extractor: drag over some text and the text is on the clipboard |
+| Win+Shift+T | Text extractor: drag over some text and the text is on the clipboard, or pick the words to copy (see [Text](#text)) |
 | Alt+PrtScn | Windows copies the active window, as it always did; Facet adds a short message to confirm it |
 
 On the capture screen, Enter or Ctrl+C copies the selection, Ctrl+S saves it under a name you choose, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
@@ -101,7 +101,7 @@ Clicking the notification opens the capture in an editor window, which adds crop
 
 ### Text
 
-Text recognition uses the recogniser built into Windows, in the languages installed there. On a capture you can select words and copy them, cover every email address or every phone number with a switch, and open or copy what a QR code holds. The Text extractor needs no capture: it puts the text of the rectangle you drag straight on the clipboard, with or without its line breaks.
+Text recognition uses the recogniser built into Windows, in the languages installed there. On a capture you can select words and copy them, cover every email address or every phone number with a switch, and open or copy what a QR code holds. The Text extractor needs no capture: it puts the text of the rectangle you drag straight on the clipboard, with or without its line breaks. To choose what to copy instead, as Snipping Tool does, turn off "Automatically copy text" on its bar: the words stay highlighted, you drag over the ones you want and press Ctrl+C, or use "Copy all text". Facet remembers the switch.
 
 <p align="center">
   <img src="docs/images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Windows reads it, and a 'Text copied' notice appears.">
