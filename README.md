@@ -24,7 +24,7 @@ What I like about Snipping Tool is that it does what I ask and nothing else. Wha
 | **Facet 0.1.0** | **13.8 ms** | 15.1 ms |
 | Snipping Tool 11.2610.22.0 | 121 ms | 140 ms |
 
-40 presses each, measured with `cargo xtask bench`: the key is pressed by `SendInput`, and the time runs until Desktop Duplication delivers the first frame that shows the tool's dimmed screen. AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300. Facet's run was made at normal priority on an idle PC. Snipping Tool's run had the measuring program at below-normal priority, but Snipping Tool itself ran at normal priority. After a selection, Facet's capture reaches the clipboard in 3.2 ms (median).
+Each tool was measured over 40 key presses with `cargo xtask bench`, which presses the key with `SendInput` and stops the clock when Desktop Duplication delivers the first frame showing the tool's dimmed screen. Both tools ran at normal priority on the same idle PC: AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300. (In Snipping Tool's run, only the measuring program itself was at below-normal priority.) After a selection, Facet's capture reaches the clipboard in 3.2 ms (median).
 
 Some things are left out on purpose, so look elsewhere if you need one of them: cloud upload and sharing, scrolling capture, pinning a capture to the screen, AI features, automatic updates, and languages other than English.
 
@@ -178,7 +178,7 @@ cd facet
 cargo build --release
 ```
 
-The programs land in `target\release`: `facet.exe` (the part that always runs: keys, capture screen, editor), `facet-ui.exe` (Home and Settings) and `facet-video.exe` (recording and the clip window). Run `facet.exe` to start. In the code, crates and environment variables keep the working name, `snip-*` and `SNIP_*`.
+The programs land in `target\release`: `facet.exe` (the part that always runs: keys, capture screen, editor), `facet-ui.exe` (Home and Settings) and `facet-video.exe` (recording and the clip window). Everything that shows a capture (the capture screen, the editor, the clip window) is drawn by Facet's own Direct2D renderer; Home, Settings and the Welcome page are built with [GPUI](https://www.gpui.rs), the UI framework of the Zed editor. Run `facet.exe` to start. In the code, crates and environment variables keep the working name, `snip-*` and `SNIP_*`.
 
 Before sending a change, run the formatter, lints, tests and licence check:
 
