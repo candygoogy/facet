@@ -23,7 +23,7 @@ panic = "deny"
 windows = "0.62"
 # The `windows` crate's core, named directly only for its `#[implement]` macro, whose
 # expansion refers to `::windows_core` (snip-win's notification activator).
-windows-core = "0.62"
+windows-core = "0.100"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 thiserror = "2"
