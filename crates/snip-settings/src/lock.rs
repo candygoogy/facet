@@ -61,11 +61,23 @@ pub(crate) fn take(path: &Path) -> Option<Held> {
 /// The mutex's name for `path`: in the session's namespace and named after the file (the
 /// file is the user's own, so the lock is too), as a hash, since a name holds no `\`.
 fn name(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
     // FNV-1a: the same in every build, unlike `DefaultHasher`, so Core and `snip-ui` agree.
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
+    // Stream directly over chars to avoid allocating intermediate normalized strings.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut buf = [0u8; 4];
+    for c in path.to_string_lossy().chars() {
+        let c = if c == '/' { '\\' } else { c };
+        if c.is_ascii() {
+            let b = c.to_ascii_lowercase() as u8;
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        } else {
+            for lc in c.to_lowercase() {
+                for &b in lc.encode_utf8(&mut buf).as_bytes() {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+    }
     format!(r"Local\Facet-settings-{hash:016x}")
 }
 

@@ -250,11 +250,13 @@ pub(crate) fn copy_through_temp(
     cut: &dyn Fn() -> bool,
     progressed: &dyn Fn(),
 ) -> bool {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = to
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let temp = to.with_file_name(format!("~{name}.{}.facet-tmp", std::process::id()));
+    let temp = to.with_file_name(format!("~{name}.{}-{n}.facet-tmp", std::process::id()));
     let done = write_blocks(src, &temp, cut, progressed).and_then(|()| std::fs::rename(&temp, to));
     if let Err(e) = &done {
         warn!("clip: cannot save as {}: {e}", to.display());

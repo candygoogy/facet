@@ -394,8 +394,13 @@ pub fn paint_selection_frame(
     };
     // How far the frame stands off the outline's centre, on screen.
     let g = s.width * view.scale / 2.0 + FRAME_GAP;
-    let handles: Vec<PointF> = match s.kind {
-        ShapeKind::Line | ShapeKind::Arrow => vec![view.point(s.a), view.point(s.b)],
+    let mut handles_buf = [PointF::default(); 4];
+    let handles_len = match s.kind {
+        ShapeKind::Line | ShapeKind::Arrow => {
+            handles_buf[0] = view.point(s.a);
+            handles_buf[1] = view.point(s.b);
+            2
+        }
         ShapeKind::Rectangle | ShapeKind::Oval => {
             let r = view.rect(RectF {
                 left: s.a.x.min(s.b.x),
@@ -416,7 +421,10 @@ pub fn paint_selection_frame(
                     p.stroke_rect(frame, 1.0, accent)
                 });
             }
-            s.corners().iter().map(|&c| view.point(c)).collect()
+            for (dst, &c) in handles_buf.iter_mut().zip(s.corners().iter()) {
+                *dst = view.point(c);
+            }
+            4
         }
     };
     if matches!(o, Object::Shape(_)) {
@@ -438,7 +446,7 @@ pub fn paint_selection_frame(
         }
         paint_handle(p, h, accent);
     }
-    for h in handles {
+    for &h in &handles_buf[..handles_len] {
         paint_handle(p, h, accent);
     }
 }

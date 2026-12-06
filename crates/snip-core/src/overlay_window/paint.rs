@@ -11,7 +11,6 @@ use snip_render::{
     footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
 };
 use snip_win::WinError;
-use windows::Win32::Foundation::HANDLE;
 
 use tracing::{debug, info};
 
@@ -58,7 +57,7 @@ use crate::vblank_guard;
 impl State {
     /// Paints every window and presents it.
     pub(super) fn paint(&mut self) -> Result<(), WinError> {
-        self.paint_windows(Taker::Input, |_| true, |_, _, _| Go::Always)
+        self.paint_windows(Taker::Input, |_| true, |_, _, _, _| Go::Always)
     }
 
     /// Paints the windows while they are still hidden, as a show begins: a picture surface
@@ -112,10 +111,11 @@ impl State {
         &mut self,
         taker: Taker,
         mut pick: impl FnMut(&mut Window) -> bool,
-        mut ready: impl FnMut(&mut Target, bool, bool) -> Go,
+        mut ready: impl FnMut(&mut Target, bool, bool, bool) -> Go,
     ) -> Result<(), WinError> {
         self.prepare_flyout();
-        self.messages_give_way(Instant::now());
+        let now = Instant::now();
+        self.messages_give_way(now);
         let frame_driven = self.frame_driven();
         let move_at = self.move_at;
         let by_clock = self.move_by_clock;
@@ -126,21 +126,34 @@ impl State {
         let pictures_only = self.pictures_only;
         // The misses this drag's frames show feed the late latch's margin.
         let latching = self.latches() && self.latch.timer.is_some();
-        let now = Instant::now();
         let lens_at = self.lens_at_time(now);
         // The lens while selecting as this frame shows it (its dim set per window), and the
         // size label's fade as it steps aside for it.
         let mut lens_shown: Option<LensView> = None;
         let mut label_fade: Option<f32> = None;
-        let (s, exit, held, leaving) = if let Some(s) = &mut self.session {
-            (s, None, false, None)
-        } else if let Some(e) = &mut self.exit {
-            // The Text extractor's bar fades out while its glow holds the windows.
-            let leaving = e.leaving_at(now);
-            (&mut e.session, Some(e.from), e.held.is_some(), leaving)
-        } else {
-            return Ok(());
-        };
+        // Formatted once when needed (shared between the lens overlap check and the windows).
+        let mut size_label: Option<Option<String>> = None;
+        let (s, exit, held, record_handoff, leaving, record_morph, morph_moving, marks_fade) =
+            if let Some(s) = &mut self.session {
+                (s, None, false, false, None, None, false, None)
+            } else if let Some(e) = &mut self.exit {
+                // Leaving bars, record pill morph and selection-frame fade run while held.
+                let leaving = e.leaving_at(now);
+                let (record_morph, morph_moving) = e.record_morph_at(now);
+                let marks_fade = e.exiting_marks_fade_at(now);
+                (
+                    &mut e.session,
+                    Some(e.from),
+                    e.held.is_some(),
+                    e.record_handoff,
+                    leaving,
+                    record_morph,
+                    morph_moving,
+                    marks_fade,
+                )
+            } else {
+                return Ok(());
+            };
         let exiting = exit.is_some();
         if !exiting {
             // The QR chips by the toolbar as it is now: it widens with Scan text's tools.
@@ -158,7 +171,7 @@ impl State {
             _ => None,
         };
         let (motion, moving) = if exiting {
-            let moving = leaving.is_some();
+            let moving = leaving.is_some() || morph_moving || marks_fade.is_some();
             let motion = Motion {
                 bar_ghost: leaving.map(|(bar, opacity)| {
                     let e = Entrance {
@@ -167,6 +180,8 @@ impl State {
                     };
                     (bar, e)
                 }),
+                record_morph,
+                exiting_marks_fade: marks_fade,
                 ..Motion::SETTLED
             };
             (motion, moving)
@@ -199,6 +214,7 @@ impl State {
                 words: std::sync::Arc::clone(words),
                 lines: std::sync::Arc::clone(lines),
                 selected: s.scan.shared.selected,
+                hovered: s.scan.shared.hovered,
                 origin,
             });
             s.motion.set_words(highlights.as_ref(), now);
@@ -218,7 +234,10 @@ impl State {
             lens_shown = lens_view(s, &self.layout, now);
             // The size label fades aside while the lens would cover it.
             let covered = lens_shown.filter(|_| s.lens.shown()).is_some_and(|l| {
-                label_covered(&s.selection, &l, s.bar.scale_percent, &self.layout)
+                let text = size_label.get_or_insert_with(|| format_size_label(&s.selection));
+                text.as_deref().is_some_and(|text| {
+                    label_covered(&s.selection, text, &l, s.bar.scale_percent, &self.layout)
+                })
             });
             s.label_shown.set(!covered, now);
             label_fade = match s.label_shown.at(now) {
@@ -244,13 +263,17 @@ impl State {
             if let Some(o) = motion.marks.label_fade {
                 label_fade = Some(label_fade.unwrap_or(1.0) * o);
             }
+            let magnetic_moving = !picking
+                && (s.magnetic.step_visuals(now, s.animations)
+                    || s.magnetic.pulse_running(now, s.animations));
             (
                 motion,
                 s.motion.running(now)
                     || lens_moving
                     || looks_moving
                     || marks_moving
-                    || start_gliding,
+                    || start_gliding
+                    || magnetic_moving,
             )
         };
         // The Text extractor's glow turns on while it is held after the overlay closed;
@@ -292,6 +315,7 @@ impl State {
             words,
             lines,
             selected: s.scan.shared.selected,
+            hovered: s.scan.shared.hovered,
             origin,
             revision: s.scan.shared.revision,
         });
@@ -376,6 +400,7 @@ impl State {
                 scan_glow,
                 toast,
                 notice,
+                snap_guides: s.magnetic.view_guides(now, s.last_pointer, s.animations),
             }
         };
         let mut fades_started: Option<Instant> = None;
@@ -390,8 +415,7 @@ impl State {
             (highlight_now, s.highlight_shown),
             (Some(h), Some(shown)) if h != shown
         );
-        // Made once, when a window paints.
-        let mut size_label: Option<Option<String>> = None;
+        let window_count = self.windows.len();
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.image.is_none() || !pick(w) {
                 continue;
@@ -418,10 +442,9 @@ impl State {
             } else {
                 DIM
             };
-            let dirty = w.drawing_dirty.clone();
             let mut markup = markup_now();
             if let Some(d) = &mut markup.drawing {
-                d.dirty = (!dirty.is_empty()).then_some(dirty.as_slice());
+                d.dirty = (!w.drawing_dirty.is_empty()).then_some(w.drawing_dirty.as_slice());
             }
             // Inside the lens the outside of the selection is as dim as on this window.
             if let Some(l) = &mut markup.lens {
@@ -439,11 +462,11 @@ impl State {
             let marks_due = if pictures_only {
                 false
             } else if exiting && !held {
-                w.marks.presented.is_none()
+                w.marks.presented.is_none() || (record_handoff && w.marks.shown_key != Some(key))
             } else {
                 w.marks.presented.is_none() || w.marks.shown_key != Some(key)
             };
-            let mut commit = false;
+            let mut commit = std::mem::take(&mut w.commit_pending);
             // A drag's frame painted here, recorded once the bands are committed.
             let mut drag_frame: Option<(Duration, u64, FrameTimes)> = None;
             // Its times for the frame trace, while that is on ([`crate::frame_trace`]).
@@ -464,7 +487,11 @@ impl State {
                 let go = if held {
                     Go::Wait
                 } else {
-                    ready(&mut w.marks.target, shown_yet, taken)
+                    let input_due = frame_driven
+                        && w.vblank.input_frame_due(
+                            w.presented_at.map(|at| now.saturating_duration_since(at)),
+                        );
+                    ready(&mut w.marks.target, shown_yet, taken, input_due)
                 };
                 if w.marks.target.signals_taken() != signals {
                     let seen = Instant::now();
@@ -498,19 +525,16 @@ impl State {
                     w.stale = true;
                     continue;
                 }
-                let size_label = size_label
-                    .get_or_insert_with(|| {
-                        selection
-                            .region()
-                            .and_then(|r| match r {
-                                Region::Rect(r) => Some(*r),
-                                Region::Path(_) => None,
-                            })
-                            .or_else(|| selection.dragging_rect())
-                            .filter(|_| !exiting)
-                            .map(|r| format!("{} x {}", r.width(), r.height()))
-                    })
-                    .clone();
+                let size_label = if exiting {
+                    None
+                } else {
+                    let cached = size_label.get_or_insert_with(|| format_size_label(selection));
+                    if index + 1 == window_count {
+                        cached.take()
+                    } else {
+                        cached.clone()
+                    }
+                };
                 let painting = Instant::now();
                 // Every frame while a button is held on the overlay, whatever it drags.
                 if trace_on && let Some(press) = s.press {
@@ -604,11 +628,21 @@ impl State {
                         match &changed {
                             Changed::Whole => layer.target.present()?,
                             Changed::Parts(parts) => {
-                                let local: Vec<Rect> = parts
-                                    .iter()
-                                    .map(|r| r.translate(-origin.left, -origin.top))
-                                    .collect();
-                                layer.target.present_parts(&local)?;
+                                if origin.left == 0 && origin.top == 0 {
+                                    layer.target.present_parts(parts)?;
+                                } else if parts.len() <= 16 {
+                                    let mut local = [Rect::default(); 16];
+                                    for (dst, src) in local.iter_mut().zip(parts.iter()) {
+                                        *dst = src.translate(-origin.left, -origin.top);
+                                    }
+                                    layer.target.present_parts(&local[..parts.len()])?;
+                                } else {
+                                    let local: Vec<Rect> = parts
+                                        .iter()
+                                        .map(|r| r.translate(-origin.left, -origin.top))
+                                        .collect();
+                                    layer.target.present_parts(&local)?;
+                                }
                             }
                         }
                         let returned = Instant::now();
@@ -883,31 +917,15 @@ impl State {
     pub(super) fn redraw(&mut self) {
         self.refresh_cursor();
         let frame_driven = self.frame_driven();
-        // The frame signals of the windows whose moves present at once (none, and nothing
-        // allocated, on displays at a fixed rate).
-        let input_paced: Vec<HANDLE> = if frame_driven {
-            let now = Instant::now();
-            self.windows
-                .iter()
-                .filter(|w| {
-                    let since = w.presented_at.map(|at| now.saturating_duration_since(at));
-                    w.vblank.input_frame_due(since)
-                })
-                .filter_map(|w| w.pacer().frame_waitable())
-                .collect()
-        } else {
-            Vec::new()
-        };
         for w in &mut self.windows {
             w.stale = true;
         }
         let painted = self.paint_windows(
             Taker::Input,
             |_| true,
-            |t, shown, taken| {
+            |t, shown, taken, input_due| {
                 let paced = t.frame_waitable().is_some();
-                let waits_for_signal =
-                    frame_driven && !t.frame_waitable().is_some_and(|h| input_paced.contains(&h));
+                let waits_for_signal = frame_driven && !input_due;
                 present_decision(
                     shown,
                     paced,
@@ -1017,6 +1035,7 @@ fn frame_key(
     motion.border_flash.map(f32::to_bits).hash(&mut h);
     motion.hint_fade.map(f32::to_bits).hash(&mut h);
     motion.marks.hash_into(&mut h);
+    markup.extractor.is_some().hash(&mut h);
     if let Some(e) = &markup.extractor {
         e.glow
             .map(|g| [g.turn_deg, g.width_dip, g.opacity].map(f32::to_bits))
@@ -1026,6 +1045,7 @@ fn frame_key(
     }
     markup.toast.hash(&mut h);
     markup.notice.hash(&mut h);
+    markup.snap_guides.hash(&mut h);
     for b in &motion.blends {
         (b.id, b.from, b.t.to_bits()).hash(&mut h);
     }
@@ -1079,13 +1099,23 @@ fn shown_rect(selection: &Selection) -> Option<Rect> {
     }
 }
 
-/// Whether the lens `l` would cover the size label of `selection` (at the bar's `scale`):
-/// its frame or its own label overlaps it.
-fn label_covered(selection: &Selection, l: &LensView, scale: u32, layout: &Layout) -> bool {
+/// Formats the selection's size label ("W x H") when a rectangle is shown or dragged.
+fn format_size_label(selection: &Selection) -> Option<String> {
+    shown_rect(selection).map(|r| format!("{} x {}", r.width(), r.height()))
+}
+
+/// Whether the lens `l` would cover the size label `text` of `selection` (at the bar's
+/// `scale`): its frame or its own label overlaps it.
+fn label_covered(
+    selection: &Selection,
+    text: &str,
+    l: &LensView,
+    scale: u32,
+    layout: &Layout,
+) -> bool {
     let Some(r) = shown_rect(selection) else {
         return false;
     };
-    let text = format!("{} x {}", r.width(), r.height());
     let top = layout
         .nearest(Point {
             x: r.left,
@@ -1093,7 +1123,7 @@ fn label_covered(selection: &Selection, l: &LensView, scale: u32, layout: &Layou
         })
         .bounds
         .top;
-    let label = size_label_at(&text, r, top, scale);
+    let label = size_label_at(text, r, top, scale);
     let overlaps = |a: RectF, b: RectF| {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
     };

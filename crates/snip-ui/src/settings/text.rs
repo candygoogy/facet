@@ -1,11 +1,16 @@
-//! Text recognition: the switch for it, with the Text extractor's two switches hanging from
-//! it (the same keys its capture bar writes), the installed languages and a button to
-//! Windows' language settings, where more are added.
+//! Text recognition: a summary card with status, installed languages and Windows' language
+//! settings, then the switch for text recognition with the Text extractor's two switches
+//! hanging from it (the same keys its capture bar writes).
 
-use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, div, px,
+};
 
 use super::{Model, open_off_thread, setting_selector, switch_card};
-use crate::widgets::card::{CardGroup, SettingsCard, section_header};
+use crate::theme::palette;
+use crate::widgets::card::{CardGroup, SummaryCard, summary_tile};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
 
@@ -13,17 +18,65 @@ use crate::widgets::icon::glyph;
 /// Time and language > Language).
 const LANGUAGE_SETTINGS: &str = "ms-settings:regionlanguage";
 
+/// The subtitle on Text recognition's summary card: installed languages or a status note.
+fn languages_summary(languages: Option<&[String]>) -> SharedString {
+    match languages {
+        None => "Looking for installed languages\u{2026}".into(),
+        Some([]) => "No OCR languages installed".into(),
+        Some(list) => format!("Languages: {}", list.join(", ")).into(),
+    }
+}
+
+/// The summary card opening Text recognition: on/off status, installed languages and
+/// Windows' language settings button.
+fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
+    let p = palette(cx);
+    let title = if enabled {
+        "Text recognition is on"
+    } else {
+        "Text recognition is off"
+    };
+    let tag = if enabled { "on" } else { "off" };
+    let subtitle = languages_summary(m.languages.as_deref());
+    let dot = if enabled {
+        match m.languages.as_deref() {
+            None => None,
+            Some([]) => Some(p.warn),
+            Some(_) => Some(p.ok),
+        }
+    } else {
+        Some(p.warn)
+    };
+    let status = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .debug_selector(move || setting_selector(&format!("text.summary.{tag}")))
+        .when_some(dot, |this, dot| {
+            this.child(div().flex_none().size(px(8.0)).rounded(px(4.0)).bg(dot))
+        })
+        .child(div().flex_1().min_w_0().child(subtitle));
+
+    SummaryCard::new("text.summary", title)
+        .lead(summary_tile(glyph::FONT, cx))
+        .setting_selector("text.summary")
+        .description(status)
+        .child(
+            // `SettingLink_PrintScreenSettings`'s wording.
+            PushButton::new("language-settings")
+                .label("Change in Windows settings")
+                .trailing(glyph::OPEN_OUT)
+                .setting_selector("text.languages")
+                .on_click(|_, _, cx| {
+                    open_off_thread(LANGUAGE_SETTINGS, "Windows\u{2019} language settings", cx);
+                }),
+        )
+        .into_any_element()
+}
+
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let enabled = m.settings().text.enabled;
-    let languages: SharedString = match &m.languages {
-        None => "Looking for installed languages\u{2026}".into(),
-        Some(list) if list.is_empty() => {
-            "None: add a language with its text recognition (OCR) in Windows\u{2019} settings"
-                .into()
-        }
-        Some(list) => list.join(", ").into(),
-    };
     let recognition = CardGroup::new()
         .row(
             switch_card(
@@ -36,7 +89,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .icon(glyph::FONT)
-            .description("Read the text in screenshots with Windows\u{2019} own text recognition"),
+            .description("Read text in screenshots with Windows OCR"),
         )
         // The extractor's switches mean nothing while recognition is off: they fold away.
         .row_if(
@@ -50,9 +103,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .dependent()
-            .description(
-                "Text extractor: the text goes to the clipboard as soon as it is read. Off, you pick the words to copy",
-            ),
+            .description("Text extractor: copy all the text at once"),
             enabled,
         )
         .row_if(
@@ -66,28 +117,24 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .dependent()
-            .description("Text extractor: the text copied is one line"),
+            .description("Text extractor: join copied lines into one"),
             enabled,
         );
-    let languages = SettingsCard::new("text.languages.card", "Installed languages")
-        .icon(glyph::LANGUAGE)
-        .description(languages)
-        .wrap_description()
-        // The list fades in where "Looking…" was.
-        .description_fades_in(m.languages.is_some())
-        .child(
-            // `SettingLink_PrintScreenSettings`'s wording.
-            PushButton::new("language-settings")
-                .label("Change in Windows settings")
-                .trailing(glyph::OPEN_OUT)
-                .test_selector(setting_selector("text.languages"))
-                .on_click(|_, _, cx| {
-                    open_off_thread(LANGUAGE_SETTINGS, "Windows' language settings", cx);
-                }),
+    vec![summary(m, enabled, cx), recognition.into_any_element()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::languages_summary;
+
+    #[test]
+    fn languages_summary_handles_loading_empty_and_loaded() {
+        assert_eq!(
+            languages_summary(None),
+            "Looking for installed languages\u{2026}"
         );
-    vec![
-        recognition.into_any_element(),
-        section_header("Languages", false, cx),
-        languages.into_any_element(),
-    ]
+        assert_eq!(languages_summary(Some(&[])), "No OCR languages installed");
+        let langs = vec!["en-GB".to_owned(), "it-IT".to_owned()];
+        assert_eq!(languages_summary(Some(&langs)), "Languages: en-GB, it-IT");
+    }
 }

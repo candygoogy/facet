@@ -32,7 +32,7 @@ pub enum IpcError {
     Windows(i32),
 }
 
-const REQUEST_TYPES: [&str; 10] = [
+const REQUEST_TYPES: [&str; 11] = [
     "Capture",
     "TextExtractor",
     "Record",
@@ -42,6 +42,7 @@ const REQUEST_TYPES: [&str; 10] = [
     "SettingsChanged",
     "Screenclip",
     "Status",
+    "FirstNotification",
     "RecordingState",
 ];
 const REPLY_TYPES: [&str; 3] = ["Ok", "Status", "Refused"];
@@ -70,12 +71,12 @@ pub trait Protocol: 'static {
 
     /// Decodes a request frame body, checking its fields.
     fn decode_request(body: &[u8]) -> Result<Self::Request, IpcError> {
-        decode::<Self::Request>(body, Self::REQUEST_TYPES).map(|(r, _)| r)
+        decode::<Self::Request>(body, Self::REQUEST_TYPES)
     }
 
     /// Decodes a reply frame body.
     fn decode_reply(body: &[u8]) -> Result<Self::Reply, IpcError> {
-        decode::<Self::Reply>(body, Self::REPLY_TYPES).map(|(r, _)| r)
+        decode::<Self::Reply>(body, Self::REPLY_TYPES)
     }
 }
 
@@ -105,29 +106,31 @@ impl Protocol for VideoProtocol {
 
 /// Any message as a frame: the length, then JSON.
 pub(crate) fn encode_message<T: Serialize>(m: &T) -> Vec<u8> {
-    frame(serde_json::to_vec(m).unwrap_or_default())
-}
-
-fn frame(body: Vec<u8>) -> Vec<u8> {
-    let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&body);
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&[0u8; 4]);
+    if serde_json::to_writer(&mut out, m).is_err() {
+        out.truncate(4);
+    }
+    let len = u32::try_from(out.len() - 4).unwrap_or(u32::MAX);
+    out[..4].copy_from_slice(&len.to_le_bytes());
     out
 }
 
 /// A request as a frame: the length, then JSON.
 pub fn encode_request(r: &Request) -> Vec<u8> {
-    frame(serde_json::to_vec(r).unwrap_or_default())
+    encode_message(r)
 }
 
 /// A reply as a frame: the length, then JSON.
 pub fn encode_reply(r: &Reply) -> Vec<u8> {
-    frame(serde_json::to_vec(r).unwrap_or_default())
+    encode_message(r)
 }
 
-/// Parses `body` as one of the message `types`; also returns the JSON for field checks.
-fn decode<T: DeserializeOwned>(body: &[u8], types: &[&str]) -> Result<(T, Value), IpcError> {
+/// Parses `body` as one of the message `types`.
+fn decode<T: DeserializeOwned>(body: &[u8], types: &[&str]) -> Result<T, IpcError> {
+    if let Ok(parsed) = serde_json::from_slice::<T>(body) {
+        return Ok(parsed);
+    }
     let value: Value = serde_json::from_slice(body).map_err(|_| IpcError::NotJson)?;
     let known = value
         .get("type")
@@ -136,10 +139,7 @@ fn decode<T: DeserializeOwned>(body: &[u8], types: &[&str]) -> Result<(T, Value)
     if !known {
         return Err(IpcError::UnknownMessage);
     }
-    match serde_json::from_value(value.clone()) {
-        Ok(parsed) => Ok((parsed, value)),
-        Err(_) => Err(IpcError::InvalidField(bad_field(&value))),
-    }
+    Err(IpcError::InvalidField(bad_field(&value)))
 }
 
 /// The field to blame when a known message does not parse: the delay if that is what a
@@ -156,7 +156,7 @@ fn bad_field(value: &Value) -> &'static str {
 
 /// Decodes a frame body (without its length) into a request.
 pub fn decode_request(frame: &[u8]) -> Result<Request, IpcError> {
-    let (request, _) = decode::<Request>(frame, &REQUEST_TYPES)?;
+    let request = decode::<Request>(frame, &REQUEST_TYPES)?;
     if let Request::Capture { delay_seconds, .. } = request
         && !matches!(delay_seconds, 0 | 3 | 5 | 10)
     {
@@ -167,7 +167,7 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, IpcError> {
 
 /// Decodes a frame body (without its length) into a reply.
 pub fn decode_reply(frame: &[u8]) -> Result<Reply, IpcError> {
-    decode::<Reply>(frame, &REPLY_TYPES).map(|(r, _)| r)
+    decode::<Reply>(frame, &REPLY_TYPES)
 }
 
 /// Reads one frame body from `r`. A declared length over [`MAX_FRAME`] is refused before
@@ -229,6 +229,14 @@ mod tests {
             decode_request(j),
             Err(IpcError::InvalidField("delay_seconds"))
         );
+    }
+
+    #[test]
+    fn first_notification_round_trips() {
+        let r = Request::FirstNotification;
+        assert_eq!(decode_request(&body_of(encode_request(&r))), Ok(r));
+        let bad = br#"{"type":"Screenclip","on":true,"extra":1}"#;
+        assert_eq!(decode_request(bad), Err(IpcError::InvalidField("fields")));
     }
 
     #[test]

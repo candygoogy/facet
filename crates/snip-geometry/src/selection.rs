@@ -209,6 +209,35 @@ impl Selection {
         }
     }
 
+    /// The handle being dragged, the press origin, and the original rectangle before the
+    /// resize began; `None` when not adjusting a handle.
+    pub fn adjusting_state(&self) -> Option<(Handle, Point, Rect)> {
+        match self.phase {
+            Phase::Adjusting {
+                handle,
+                start,
+                original,
+            } => Some((handle, start, original)),
+            _ => None,
+        }
+    }
+
+    /// The fixed anchor corner of a rectangle drag under way (or a restart drag waiting to
+    /// pass the minimum size); `None` otherwise.
+    pub fn dragging_anchor(&self) -> Option<Point> {
+        match self.phase {
+            Phase::Dragging { anchor, .. } | Phase::Restarting { anchor, path: None } => {
+                Some(anchor)
+            }
+            _ => None,
+        }
+    }
+
+    /// The desktop windows passed when the selection opened, front to back.
+    pub fn windows(&self) -> &[WindowInfo] {
+        &self.windows
+    }
+
     /// Whether the drag under way counts: a rectangle or freeform shape drawn past the
     /// minimum size (a release now would select it), or a handle of the selection moved at
     /// least [`MIN_DRAG_PX`] either way. A click, or a smaller drag, does not count. The
@@ -723,7 +752,7 @@ impl Selection {
         let counts = match &path {
             None => anchor.x.abs_diff(current.x) >= min && anchor.y.abs_diff(current.y) >= min,
             Some((path, bounds)) => {
-                bounds.width() >= min && bounds.height() >= min && path.clone().close().is_some()
+                bounds.width() >= min && bounds.height() >= min && path.has_three_distinct()
             }
         };
         if !counts {

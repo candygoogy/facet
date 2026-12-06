@@ -49,7 +49,7 @@ pub fn drag_trim(
         },
         ControlId::TrimEnd => TrimRange {
             first: range.first,
-            last: frame.max(range.first + room).min(last),
+            last: frame.max(range.first.saturating_add(room)).min(last),
         },
         _ => range,
     }
@@ -73,10 +73,10 @@ pub fn trim_readouts(range: TrimRange, fps: u8) -> [(String, String); 2] {
 
 /// What `range` keeps at `fps`: its length to the millisecond, and its frames.
 pub fn kept_of(range: TrimRange, fps: u8) -> (u64, u64) {
-    let span = time_of(range.last.saturating_add(1), fps) - time_of(range.first, fps);
+    let span = time_of(range.last.saturating_add(1), fps).saturating_sub(time_of(range.first, fps));
     (
         ticks_to_ms(span),
-        range.last.saturating_sub(range.first) + 1,
+        range.last.saturating_sub(range.first).saturating_add(1),
     )
 }
 

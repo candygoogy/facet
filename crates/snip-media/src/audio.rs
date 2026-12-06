@@ -139,8 +139,10 @@ struct Lane {
     state: AudioSourceState,
     /// Frame where the next packet is joined on.
     next: Option<i64>,
-    /// Frames from the capture's read position on, interleaved.
+    /// Frames from the capture's read position on, interleaved (starting at `head`).
     buf: Vec<f32>,
+    /// Start index of unread samples in `buf`, avoiding a memmove on every 20 ms read.
+    head: usize,
     /// When a device change left this source silent; `None` while it is not.
     changed_at: Option<Ticks>,
     /// When to try re-opening again after a device change.
@@ -158,6 +160,7 @@ impl Lane {
             state: AudioSourceState::Silent(Silent::Off),
             next: None,
             buf: Vec::new(),
+            head: 0,
             changed_at: None,
             retry_at: 0,
             heard_at: 0,
@@ -205,6 +208,7 @@ impl Lane {
         self.stream = None;
         self.next = None;
         self.buf.clear();
+        self.head = 0;
         self.changed_at = None;
         self.state = AudioSourceState::Silent(Silent::Off);
     }
@@ -229,8 +233,9 @@ impl Lane {
             return;
         }
         let ch = i64::from(CHANNELS);
-        let from = ((pos + skip - base) * ch) as usize;
-        let src = &p.samples[(skip * ch) as usize..];
+        let from = self.head + ((pos + skip - base) * ch) as usize;
+        let usable = (frames * ch) as usize;
+        let src = &p.samples[(skip * ch) as usize..usable];
         let to = from + src.len();
         if self.buf.len() < to {
             self.buf.resize(to, 0.0);
@@ -238,12 +243,46 @@ impl Lane {
         self.buf[from..to].copy_from_slice(src);
     }
 
-    /// The next `len` samples (silence where nothing was placed), removed from the lane.
-    fn take(&mut self, len: usize) -> Vec<f32> {
-        let have = len.min(self.buf.len());
-        let mut out: Vec<f32> = self.buf.drain(..have).collect();
-        out.resize(len, 0.0);
-        out
+    /// Advances the unread cursor by `n` samples, compacting only once at least half the
+    /// buffer (and >= 0.5 s) has been consumed.
+    fn consume(&mut self, n: usize) {
+        self.head += n;
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= RATE as usize && self.head * 2 >= self.buf.len() {
+            let remaining = self.buf.len() - self.head;
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(remaining);
+            self.head = 0;
+        }
+    }
+
+    /// Copies up to `out.len()` buffered samples into `out` (the tail stays zero) and
+    /// removes them from the lane. Returns how many samples were written.
+    fn take_into(&mut self, out: &mut [f32]) -> usize {
+        let have = out.len().min(self.buf.len() - self.head);
+        if have > 0 {
+            out[..have].copy_from_slice(&self.buf[self.head..self.head + have]);
+            self.consume(have);
+        }
+        have
+    }
+
+    /// Adds up to `out.len()` buffered samples into `out` and removes them from the lane.
+    /// Returns how many samples were added.
+    fn add_into(&mut self, out: &mut [f32]) -> usize {
+        let have = out.len().min(self.buf.len() - self.head);
+        if have > 0 {
+            for (d, &s) in out[..have]
+                .iter_mut()
+                .zip(&self.buf[self.head..self.head + have])
+            {
+                *d += s;
+            }
+            self.consume(have);
+        }
+        have
     }
 }
 
@@ -341,9 +380,36 @@ impl AudioCapture {
         let end = self.frame_of(until).max(self.base);
         let len = ((end - self.base) * i64::from(CHANNELS)) as usize;
         self.base = end;
-        let system = self.lanes[0].take(len);
-        let mic = self.lanes[1].take(len);
-        mix(&system, &mic)
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0.0f32; len];
+        let have0 = self.lanes[0].take_into(&mut out);
+        let have1 = self.lanes[1].add_into(&mut out);
+        for v in &mut out[..have0.max(have1)] {
+            *v = v.clamp(-1.0, 1.0);
+        }
+        out
+    }
+
+    /// Advances the read position to `until` without allocating, copying, or mixing output
+    /// samples. Still refreshes sources, handles device changes, and updates [`MicLevel`].
+    pub fn discard_until(&mut self, until: Ticks) {
+        let now = self.endpoints.now();
+        let until = until.min(now.saturating_add(READ_AHEAD_LIMIT));
+        self.refresh(now);
+        let end = self.frame_of(until).max(self.base);
+        let len = ((end - self.base) * i64::from(CHANNELS)) as usize;
+        self.base = end;
+        if len == 0 {
+            return;
+        }
+        for lane in &mut self.lanes {
+            let have = len.min(lane.buf.len() - lane.head);
+            if have > 0 {
+                lane.consume(have);
+            }
+        }
     }
 
     /// Whether the sound up to clock time `at` is in, taking what the sources captured: each
@@ -395,13 +461,15 @@ impl AudioCapture {
             if !self.scratch.is_empty() {
                 self.lanes[i].heard_at = now;
             }
-            for p in std::mem::take(&mut self.scratch) {
+            let mut packets = std::mem::take(&mut self.scratch);
+            for p in packets.drain(..) {
                 let pos = p.time.map(|t| self.frame_of(t));
                 self.lanes[i].place(&p, pos, self.base);
                 if self.lanes[i].source == Source::Microphone {
                     peak = Some(peak.unwrap_or(0.0).max(peak_of(&p.samples)));
                 }
             }
+            self.scratch = packets;
             // A pass that found no packet keeps the last peak (they come every 10 ms, the
             // passes about every 20); a microphone without a stream is silent.
             if self.lanes[i].source == Source::Microphone {
@@ -435,10 +503,15 @@ impl AudioCapture {
 /// Sample-wise sum, clamped to -1.0..=1.0; as long as the longer input.
 pub fn mix(a: &[f32], b: &[f32]) -> Vec<f32> {
     let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    long.iter()
-        .enumerate()
-        .map(|(i, &v)| (v + short.get(i).copied().unwrap_or(0.0)).clamp(-1.0, 1.0))
-        .collect()
+    let mut out = Vec::with_capacity(long.len());
+    out.extend(
+        long[..short.len()]
+            .iter()
+            .zip(short)
+            .map(|(&l, &s)| (l + s).clamp(-1.0, 1.0)),
+    );
+    out.extend(long[short.len()..].iter().map(|&v| v.clamp(-1.0, 1.0)));
+    out
 }
 
 /// Clock time now: `QueryPerformanceCounter` in 100 ns units, the clock WASAPI packets and
@@ -1143,5 +1216,26 @@ mod tests {
         let s = a.read(at(5280));
         assert_eq!(s.len(), 5280 * 2);
         assert!(s.iter().all(|&v| v == 0.1));
+    }
+
+    #[test]
+    fn discard_until_advances_timeline_and_updates_mic_level_without_mixing() {
+        let (e, script) = stub(Mic::Works);
+        let level = MicLevel::default();
+        let mut a = AudioCapture::open_with(e, true, true).with_mic_level(level.clone());
+        script.feed.lock().unwrap().push_back(packet(0, 480, 0.25));
+        script.feed.lock().unwrap().push_back(packet(480, 480, 0.5));
+        script
+            .mic_feed
+            .lock()
+            .unwrap()
+            .push_back(packet(0, 480, -0.75));
+        script.clock.store(at(480), Ordering::SeqCst);
+        a.discard_until(at(480));
+        assert_eq!(level.peak(), 0.75);
+        // The next read starts right at frame 480 and returns only the second packet.
+        let s = read_at(&mut a, &script, at(960));
+        assert_eq!(s.len(), 480 * 2);
+        assert!(s.iter().all(|&v| v == 0.5));
     }
 }

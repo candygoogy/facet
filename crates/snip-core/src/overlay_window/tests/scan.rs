@@ -426,3 +426,45 @@ fn a_new_message_replaces_the_toast_showing_and_never_stacks() {
     );
     assert!(t.since > first.since);
 }
+
+#[test]
+fn hovering_a_recognised_word_sets_hover_state_and_ibeam_cursor() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    settle_frames(&mut overlay);
+
+    // Selection is at (200, 200)..(801, 601); "Hello" is at local (10..50, 10..30) -> (210..250, 210..230).
+    let on_hello = at(225, 220);
+    overlay.state.borrow_mut().on_move(on_hello, false);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(
+            s.scan.shared.hovered,
+            Some(snip_text::WordIndex { line: 0, word: 0 })
+        );
+        assert_eq!(state.shape_at(Some(on_hello)), Some(Shape::IBeam));
+    }
+
+    // Moving to empty space inside the selection clears hover and leaves the I-beam.
+    let empty_inside = at(500, 450);
+    overlay.state.borrow_mut().on_move(empty_inside, false);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(s.scan.shared.hovered, None);
+        assert_eq!(state.shape_at(Some(empty_inside)), Some(Shape::Arrow));
+    }
+
+    // Starting a text drag clears hover and holds the I-beam while dragging.
+    overlay.state.borrow_mut().on_down(on_hello);
+    overlay.state.borrow_mut().on_move(empty_inside, true);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(s.scan.shared.hovered, None);
+        assert_eq!(state.shape_at(Some(empty_inside)), Some(Shape::IBeam));
+    }
+    overlay.state.borrow_mut().on_up(empty_inside);
+}

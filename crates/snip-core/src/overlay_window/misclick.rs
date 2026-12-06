@@ -95,9 +95,21 @@ impl State {
 
     /// The hint goes once its time is up at `now`, fading out.
     pub(super) fn expire_hint(&mut self, now: Instant) {
-        let Some(s) = &mut self.session else { return };
-        if s.hint.as_ref().is_some_and(|(_, until)| now >= *until) {
-            self.end_hint(true);
+        let Some(s) = &mut self.session else {
+            self.kill_hint_timer();
+            return;
+        };
+        match s.hint.as_ref() {
+            Some((_, until)) if now >= *until => self.end_hint(true),
+            Some(_) => {}
+            None => self.kill_hint_timer(),
+        }
+    }
+
+    fn kill_hint_timer(&self) {
+        if let Some(first) = self.windows.first() {
+            // SAFETY: our own window; killing a timer it does not have fails harmlessly.
+            let _ = unsafe { KillTimer(Some(first.hwnd), HINT_TIMER) };
         }
     }
 
@@ -121,10 +133,7 @@ impl State {
         };
         s.motion.hide_hint(Instant::now(), fade);
         s.hint_leaving = fade.then_some(hint);
-        if let Some(first) = self.windows.first() {
-            // SAFETY: our own window; killing a timer it does not have fails harmlessly.
-            let _ = unsafe { KillTimer(Some(first.hwnd), HINT_TIMER) };
-        }
+        self.kill_hint_timer();
         self.redraw();
     }
 }
@@ -160,7 +169,7 @@ pub(super) fn has_work(s: &Session) -> bool {
 /// press would start a new one (outside the selection, its handles, the bars, the toolbar,
 /// its flyout and the selected shape's handles).
 pub(super) fn holds_back(s: &Session, p: Point) -> bool {
-    s.quick_markup
+    s.keeps_selection()
         && s.picker.is_none()
         && has_work(s)
         && !over_controls(s, p)
@@ -171,7 +180,7 @@ pub(super) fn holds_back(s: &Session, p: Point) -> bool {
 /// Whether a press at `p` inside the selection is held back: something is drawn on it and
 /// the press would move it (the drawing would leave the frame). Its edges and corners still resize it.
 pub(super) fn locks_move(s: &Session, p: Point) -> bool {
-    s.quick_markup
+    s.keeps_selection()
         && s.picker.is_none()
         && s.markup.has_drawing()
         && !over_controls(s, p)

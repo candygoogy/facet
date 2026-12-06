@@ -13,6 +13,7 @@
 //! With Windows' "Animation effects" off the dashes hold still (no steps run), and march
 //! again once they are on.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -339,65 +340,73 @@ fn brackets(x: f32, y: f32, w: f32, h: f32) -> Div {
 }
 
 /// Samples a smooth closed organic freeform lasso around the scene's foreground content.
-fn freeform_loop() -> Vec<(f32, f32)> {
-    type Pt = (f32, f32);
-    type Cubic = (Pt, Pt, Pt, Pt);
-    // 4 smooth cubic Bézier segments forming a natural hand-drawn lasso.
-    const SEGS: [Cubic; 4] = [
-        ((118.0, 96.0), (104.0, 60.0), (132.0, 34.0), (174.0, 36.0)),
-        ((174.0, 36.0), (216.0, 38.0), (246.0, 58.0), (236.0, 88.0)),
-        (
-            (236.0, 88.0),
-            (228.0, 114.0),
-            (196.0, 108.0),
-            (178.0, 122.0),
-        ),
-        (
-            (178.0, 122.0),
-            (160.0, 134.0),
-            (130.0, 126.0),
-            (118.0, 96.0),
-        ),
-    ];
-    let per_seg = 16usize;
-    let mut out = Vec::with_capacity(SEGS.len() * per_seg);
-    for (p0, c1, c2, p3) in SEGS {
-        for i in 0..per_seg {
-            #[allow(clippy::cast_precision_loss)]
-            let t = i as f32 / per_seg as f32;
-            let u = 1.0 - t;
-            let x = u * u * u * p0.0
-                + 3.0 * u * u * t * c1.0
-                + 3.0 * u * t * t * c2.0
-                + t * t * t * p3.0;
-            let y = u * u * u * p0.1
-                + 3.0 * u * u * t * c1.1
-                + 3.0 * u * t * t * c2.1
-                + t * t * t * p3.1;
-            out.push((x * SCENE_W / 300.0, y * SCENE_H / 168.0));
+/// Cached once since the scene geometry is constant.
+fn freeform_loop() -> &'static [(f32, f32)] {
+    static LOOP: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    LOOP.get_or_init(|| {
+        type Pt = (f32, f32);
+        type Cubic = (Pt, Pt, Pt, Pt);
+        // 4 smooth cubic Bézier segments forming a natural hand-drawn lasso.
+        const SEGS: [Cubic; 4] = [
+            ((118.0, 96.0), (104.0, 60.0), (132.0, 34.0), (174.0, 36.0)),
+            ((174.0, 36.0), (216.0, 38.0), (246.0, 58.0), (236.0, 88.0)),
+            (
+                (236.0, 88.0),
+                (228.0, 114.0),
+                (196.0, 108.0),
+                (178.0, 122.0),
+            ),
+            (
+                (178.0, 122.0),
+                (160.0, 134.0),
+                (130.0, 126.0),
+                (118.0, 96.0),
+            ),
+        ];
+        let per_seg = 16usize;
+        let mut out = Vec::with_capacity(SEGS.len() * per_seg);
+        for (p0, c1, c2, p3) in SEGS {
+            for i in 0..per_seg {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f32 / per_seg as f32;
+                let u = 1.0 - t;
+                let x = u * u * u * p0.0
+                    + 3.0 * u * u * t * c1.0
+                    + 3.0 * u * t * t * c2.0
+                    + t * t * t * p3.0;
+                let y = u * u * u * p0.1
+                    + 3.0 * u * u * t * c1.1
+                    + 3.0 * u * t * t * c2.1
+                    + t * t * t * p3.1;
+                out.push((x * SCENE_W / 300.0, y * SCENE_H / 168.0));
+            }
         }
-    }
-    out
+        out
+    })
 }
 
 /// The scene's outline with its 12-DIP corners, clockwise from the top left.
-fn rounded_outline() -> Vec<(f32, f32)> {
-    let r = RADIUS_SCENE;
-    let corners = [
-        (r, r, std::f32::consts::PI),
-        (SCENE_W - r, r, -std::f32::consts::FRAC_PI_2),
-        (SCENE_W - r, SCENE_H - r, 0.0),
-        (r, SCENE_H - r, std::f32::consts::FRAC_PI_2),
-    ];
-    let mut out = Vec::with_capacity(4 * 7);
-    for (cx, cy, start) in corners {
-        for i in 0..=6 {
-            #[allow(clippy::cast_precision_loss)]
-            let a = start + std::f32::consts::FRAC_PI_2 * (i as f32 / 6.0);
-            out.push((cx + r * a.cos(), cy + r * a.sin()));
+/// Cached once since the scene geometry is constant.
+fn rounded_outline() -> &'static [(f32, f32)] {
+    static OUTLINE: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    OUTLINE.get_or_init(|| {
+        let r = RADIUS_SCENE;
+        let corners = [
+            (r, r, std::f32::consts::PI),
+            (SCENE_W - r, r, -std::f32::consts::FRAC_PI_2),
+            (SCENE_W - r, SCENE_H - r, 0.0),
+            (r, SCENE_H - r, std::f32::consts::FRAC_PI_2),
+        ];
+        let mut out = Vec::with_capacity(4 * 7);
+        for (cx, cy, start) in corners {
+            for i in 0..=6 {
+                #[allow(clippy::cast_precision_loss)]
+                let a = start + std::f32::consts::FRAC_PI_2 * (i as f32 / 6.0);
+                out.push((cx + r * a.cos(), cy + r * a.sin()));
+            }
         }
-    }
-    out
+        out
+    })
 }
 
 /// Paints the freeform preview: an even-odd dim covering everything outside the smooth lasso,
@@ -410,7 +419,7 @@ fn paint_freeform(origin: gpui::Point<Pixels>, phase: u8, dark: bool, window: &m
     let mut dim = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
         fill_rule: FillRule::EvenOdd,
     }));
-    for (i, (x, y)) in rounded_outline().into_iter().enumerate() {
+    for (i, &(x, y)) in rounded_outline().iter().enumerate() {
         let pt = origin + point(px(x), px(y));
         if i == 0 {
             dim.move_to(pt);

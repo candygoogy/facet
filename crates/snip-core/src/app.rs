@@ -55,7 +55,7 @@ use snip_win::{
     Tray, TrayCommand, Trigger, Watchdog, WinError,
 };
 use snip_win::{legacy, notification};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::{
     HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
@@ -238,11 +238,18 @@ const WINDOW_COPY_TIMER: usize = 0x5351;
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
 
-/// How the screen is frozen: `snip_capture::freeze_quick` in the product, with the Desktop
-/// Duplication sessions made ahead when there are any (a freeze that does not use them
-/// drops them).
-pub type FreezeFn =
-    Box<dyn FnMut(&ID3D11Device, &Layout, Option<WarmDuplication>) -> Result<Frozen, CaptureError>>;
+/// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
+/// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
+/// use them drops them) and `defer_clean` controlling whether a pointer-free live-screen
+/// capture may replace Desktop Duplication's frame later.
+pub type FreezeFn = Box<
+    dyn FnMut(
+        &ID3D11Device,
+        &Layout,
+        Option<WarmDuplication>,
+        bool,
+    ) -> Result<Frozen, CaptureError>,
+>;
 
 /// The notification-area icon as Core sees it: it exists while it is in the App, and
 /// leaves with it ([`snip_win::Tray`] in the product).
@@ -366,7 +373,7 @@ impl Options {
             windows: true,
             store: Box::new(RegistryStore),
             system_changes: !skip,
-            freeze: Box::new(snip_capture::freeze_quick),
+            freeze: Box::new(snip_capture::freeze_quick_with_defer),
             tray: Box::new(|paused, on| Ok(Box::new(Tray::show(paused, on)?))),
             ran_before: false,
             first_run_page: true,
@@ -397,7 +404,7 @@ impl Options {
             windows: false,
             store,
             system_changes: true,
-            freeze: Box::new(|_, _, _| Err(CaptureError::Unsupported)),
+            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
             tray: Box::new(|_, _| {
                 Err(WinError::new(
                     "tray: none in this run",
@@ -436,6 +443,9 @@ enum Event {
     Trigger(Trigger, Option<Instant>),
     /// A key for an overlay open without the focus, from the keyboard hook.
     OverlayKey(OverlayKey),
+    /// The open overlay's activation changed (`Unfocused` <-> `Focused`, e.g. cursor-trap
+    /// breakout or focus fallback): re-sync the keyboard hook's key routing immediately.
+    OverlayActivationChanged,
     /// The screenshot key's modifiers started (`true`) or stopped being held alone, from
     /// the keyboard hook ([`HookEvent::Prefix`]).
     Prefix(bool),
@@ -1285,8 +1295,7 @@ fn region_bounds(region: &Region) -> Rect {
 /// How a capture starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
-    /// The overlay opens, in this mode or else the remembered one. Over a full-screen game
-    /// the game's monitor is captured at once instead ([`instant_capture_region`]).
+    /// The overlay opens, in this mode or else the remembered one.
     Overlay(Option<Mode>),
     /// The whole virtual screen at once, with no overlay, as Windows' own PrtScn: plain
     /// PrtScn with `print_screen_full_screen` on ([`Trigger::FullScreenNow`]).
@@ -1299,56 +1308,45 @@ enum Start {
     Record(Option<Mode>),
 }
 
-/// How an overlay key's capture goes, from what the full-screen check read before the
-/// freeze.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OverlayStart {
-    /// A full-screen game holds the pointer (hidden): the monitor with these bounds is
-    /// captured at once, with no overlay.
-    Instant(Rect),
-    /// The overlay opens, taking the focus or not.
-    Overlay(Activation),
+/// How an overlay opens with `check` read:
+/// - Over a full-screen program whose pointer is free (a game menu showing the normal
+///   pointer, a browser in F11): without taking focus, so the program is not minimised.
+/// - Over a full-screen game that locks the pointer (hidden or clipped into a tight box,
+///   e.g. War Thunder or Roblox first-person): focused, so Windows restores Facet's crosshair
+///   cursor and releases the game's cursor lock on the already-frozen frame.
+/// - Otherwise: the usual focused overlay.
+fn overlay_activation(check: &FullScreenCheck) -> Activation {
+    if check.is_full_screen_app() && !check.pointer_locked() {
+        Activation::Unfocused
+    } else {
+        Activation::Focused
+    }
 }
 
-/// What an overlay key does with `check` read: an instant capture of the game's monitor
-/// when a full-screen program hides the pointer; the overlay without the focus over any
-/// other full-screen program (a game showing its menu pointer, a browser in F11), so it is
-/// not minimised; the usual focused overlay otherwise.
-fn overlay_start(check: &FullScreenCheck) -> OverlayStart {
-    match check.game_monitor() {
-        Some(monitor) => OverlayStart::Instant(monitor),
-        None if check.is_full_screen_app() => OverlayStart::Overlay(Activation::Unfocused),
-        None => OverlayStart::Overlay(Activation::Focused),
-    }
+/// Whether holding the screenshot prefix (`Win+Shift`) may open Desktop Duplication ahead
+/// of `S`: only when enabled and no full-screen app or game is in front, so holding
+/// `Win+Shift` in a game never disturbs Independent Flip or causes a frame hitch.
+fn should_warm_duplication(env_enabled: bool, full_screen_app: bool) -> bool {
+    env_enabled && !full_screen_app
+}
+
+/// Whether freezing the screen may schedule a deferred live-screen WGC capture to scrub a
+/// software pointer: disabled over full-screen games so Desktop Duplication's immediate
+/// frame is kept final (never overwritten after focus changes, never toggling
+/// `WDA_EXCLUDEFROMCAPTURE`, and never stalling `settle()`).
+fn should_defer_clean(check: Option<&FullScreenCheck>) -> bool {
+    !check.is_some_and(FullScreenCheck::is_full_screen_app)
 }
 
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
-/// opens. Plain PrtScn takes the whole virtual screen of `layout` (the frozen layout; gaps
-/// between monitors come out transparent); the overlay keys take the game's monitor when
-/// `game` (from `snip_win::FullScreenCheck::game_monitor`) says a full-screen game is in
-/// front.
-fn instant_region(start: Start, game: Option<Rect>, layout: &Layout) -> Option<Rect> {
+/// opens. Only plain PrtScn with `print_screen_full_screen` on takes the whole virtual screen
+/// of `layout` (gaps between monitors come out transparent); overlay keys always open the
+/// overlay so the user can select any region.
+fn instant_region(start: Start, layout: &Layout) -> Option<Rect> {
     match start {
         Start::FullScreenNow => Some(layout.virtual_bounds()),
-        Start::Overlay(_) => instant_capture_region(game, layout),
-        Start::TextExtractor | Start::Record(_) => None,
+        Start::Overlay(_) | Start::TextExtractor | Start::Record(_) => None,
     }
-}
-
-/// The region of an instant capture: the whole monitor a full-screen game is on, `game`
-/// being that monitor's bounds as Windows reports them (`snip_win::full_screen_game_monitor`),
-/// matched to `layout`, the frozen layout. The monitor with the same bounds, or else the one
-/// nearest the middle of `game`. `None` when no game is in front: the overlay opens.
-fn instant_capture_region(game: Option<Rect>, layout: &Layout) -> Option<Rect> {
-    let game = game?;
-    if let Some(m) = layout.monitors().iter().find(|m| m.bounds == game) {
-        return Some(m.bounds);
-    }
-    let middle = Point {
-        x: game.left + (game.right - game.left) / 2,
-        y: game.top + (game.bottom - game.top) / 2,
-    };
-    Some(layout.nearest(middle).bounds)
 }
 
 /// A window that waits to show after a capture.
@@ -1517,9 +1515,28 @@ enum Coming {
 /// standard library's sleep uses a high-resolution timer, so this is not rounded up to the
 /// 15.6 ms system tick.
 const READ_POLL: Duration = Duration::from_millis(1);
+/// How long after a confirmed capture's GPU copy starts `App::run` yields instead of sleeping
+/// [`READ_POLL`]: discrete GPUs finish a selection `CopySubresourceRegion` in ~0.1–0.3 ms,
+/// whereas `sleep(1 ms)` adds 1–2 ms to `confirm_to_clipboard_ms`.
+const FAST_READ_POLL_WINDOW: Duration = Duration::from_millis(2);
 /// Past this, a readback is waited for: the graphics card is stuck or gone, and Map then
 /// returns at once or reports the lost device.
 const READ_LIMIT: Duration = Duration::from_secs(1);
+
+/// How `App::run` paces between non-blocking GPU readback polls when nothing is animating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadPoll {
+    Yield,
+    Sleep(Duration),
+}
+
+fn read_poll_mode(reading_elapsed: Option<Duration>) -> ReadPoll {
+    if reading_elapsed.is_some_and(|e| e < FAST_READ_POLL_WINDOW) {
+        ReadPoll::Yield
+    } else {
+        ReadPoll::Sleep(READ_POLL)
+    }
+}
 
 /// The note for another program's window over `area` that hides itself from captures (a
 /// game in front, for one), if there is one: the capture is made and copied anyway, and
@@ -1790,7 +1807,11 @@ impl App {
         let (overlay, renderer) = if windows {
             let made = snip_win::monitors().and_then(|layout| {
                 let renderer = Rc::new(Renderer::new(snip_render::Backend::Hardware)?);
-                let overlay = Overlay::prepare_on(&layout, Rc::clone(&renderer))?;
+                let mut overlay = Overlay::prepare_on(&layout, Rc::clone(&renderer))?;
+                let mb = mailbox.clone();
+                overlay.set_on_activation_change(move |_| {
+                    mb.send(Event::OverlayActivationChanged);
+                });
                 Ok((overlay, renderer))
             });
             match made {
@@ -1989,17 +2010,23 @@ impl App {
     /// Desktop Duplication sessions for every monitor are made now, on this thread, which
     /// owns the device; no frame is taken, so the freeze at S still gets the screen as it is
     /// then. Not while a capture is under way or Core is paused, not on the lock screen,
-    /// and not with `SNIP_WARM_DUPLICATION=0`.
+    /// not over a full-screen app, and not with `SNIP_WARM_DUPLICATION=0`.
     fn on_prefix(&mut self, held: bool) {
         if !held {
             self.drop_warm(DropReason::Released);
             return;
         }
-        let allowed = warm::enabled()
-            && !self.paused
+        let env_enabled = warm::enabled();
+        let ready = !self.paused
             && !self.busy()
             && self.overlay.is_some()
             && snip_win::desktop_is_interactive();
+        let full_screen_app =
+            env_enabled && ready && snip_win::full_screen_game_monitor().is_full_screen_app();
+        if full_screen_app {
+            debug!("warm duplication skipped: full-screen app in front");
+        }
+        let allowed = ready && should_warm_duplication(env_enabled, full_screen_app);
         let overlay = &mut self.overlay;
         let made = self.warm.on_held(allowed, Instant::now(), || {
             let layout = snip_win::monitors().ok()?;
@@ -2118,6 +2145,7 @@ impl App {
             }
         }
         self.warm_overlay(why);
+        self.idle_trim.mark_used();
     }
 
     /// The warm-up timer fired: drops the sessions if they are old enough.
@@ -2407,6 +2435,7 @@ impl App {
         // SAFETY: the pseudo-handle of this thread.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
         let mut msg = MSG::default();
+        let mut waits = Vec::new();
         while !self.quit {
             self.poll_reading(false);
             // Scan text's pixels, read back the same way, go to the recogniser.
@@ -2414,7 +2443,7 @@ impl App {
                 overlay.poll_text();
             }
             self.show_waiting();
-            if let Some(waits) = self.frame_waits() {
+            if self.collect_frame_waits(&mut waits) {
                 if !self.animation_turn(&waits) {
                     break;
                 }
@@ -2426,7 +2455,10 @@ impl App {
                 if !self.pump() {
                     break;
                 }
-                std::thread::sleep(READ_POLL);
+                match read_poll_mode(self.reading.as_ref().map(|r| r.started.elapsed())) {
+                    ReadPoll::Yield => std::thread::yield_now(),
+                    ReadPoll::Sleep(d) => std::thread::sleep(d),
+                }
                 continue;
             }
             if self.next_waiting().is_some() {
@@ -2463,46 +2495,48 @@ impl App {
         self.shutdown();
     }
 
-    /// The handles to wait on for the next animation frame of the overlay, the corner
-    /// preview and the toast; `None` when none moves. Valid until the next message is
-    /// handled.
-    fn frame_waits(&self) -> Option<Vec<HANDLE>> {
-        let overlay = self.overlay.as_ref().and_then(Overlay::frame_waits);
-        let preview = self.preview.as_ref().and_then(Preview::frame_waits);
-        let toast = self.toast.as_ref().and_then(Toast::frame_waits);
-        let menu = self
-            .tray_menu
+    /// Populates `waits` with the unique handles to wait on for the next animation frame of
+    /// the overlay, the corner preview, the toast, the tray menu and the open editors; returns
+    /// `false` when none moves. Reuses `waits`'s allocation across 240 Hz frames. Valid until
+    /// the next message is handled.
+    fn collect_frame_waits(&self, waits: &mut Vec<HANDLE>) -> bool {
+        waits.clear();
+        let mut active = self
+            .overlay
             .as_ref()
-            .and_then(TrayMenuWindow::frame_waits);
-        let editors: Vec<HANDLE> = self
-            .editors
-            .iter()
-            .filter_map(Editor::frame_waits)
-            .collect();
-        if overlay.is_none()
-            && preview.is_none()
-            && toast.is_none()
-            && menu.is_none()
-            && editors.is_empty()
-        {
-            return None;
-        }
-        // The card and the toast may each give the frame clock's handle; a wait may not
-        // list a handle twice.
-        let mut waits: Vec<HANDLE> = Vec::new();
-        for h in overlay
-            .into_iter()
-            .chain(preview)
-            .chain(toast)
-            .chain(menu)
-            .flatten()
-            .chain(editors)
-        {
+            .is_some_and(|o| o.push_frame_waits(waits));
+        let mut push_unique = |h: HANDLE| {
             if !waits.contains(&h) {
                 waits.push(h);
             }
+        };
+        if let Some(handles) = self.preview.as_ref().and_then(Preview::frame_waits) {
+            active = true;
+            for h in handles {
+                push_unique(h);
+            }
         }
-        Some(waits)
+        if let Some(handles) = self.toast.as_ref().and_then(Toast::frame_waits) {
+            active = true;
+            for h in handles {
+                push_unique(h);
+            }
+        }
+        if let Some(handles) = self
+            .tray_menu
+            .as_ref()
+            .and_then(TrayMenuWindow::frame_waits)
+        {
+            active = true;
+            for h in handles {
+                push_unique(h);
+            }
+        }
+        for h in self.editors.iter().filter_map(Editor::frame_waits) {
+            active = true;
+            push_unique(h);
+        }
+        active
     }
 
     /// One turn of the loop while the overlay, the preview or the toast animates: waits for
@@ -2514,15 +2548,15 @@ impl App {
     /// for while input waits.
     /// `false` on WM_QUIT.
     fn animation_turn(&mut self, waits: &[HANDLE]) -> bool {
+        let limit_ms = if self.reading.is_some() {
+            1
+        } else {
+            FRAME_WAIT_LIMIT_MS
+        };
         // SAFETY: `waits` are handles owned by the overlay's, the preview's and the toast's
         // targets; no message was handled since `frame_waits` gave them, so none was closed.
         let wait = unsafe {
-            MsgWaitForMultipleObjectsEx(
-                Some(waits),
-                FRAME_WAIT_LIMIT_MS,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            )
+            MsgWaitForMultipleObjectsEx(Some(waits), limit_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
         let woke = Instant::now();
         let woke_qpc = frame_trace::on().then(vblank_guard::qpc_now);
@@ -2797,11 +2831,13 @@ impl App {
     /// Whether a window that draws with the renderer is open, or a capture or recording is
     /// under way ([`IdleTrim::on_turn`]).
     fn renderer_in_use(&self) -> bool {
-        // The overlay covers its lens; `reading` and the stage cover a picture read back from
-        // the renderer's device and its copy, before the toast and the card show.
+        // The overlay covers its lens; `reading`, the stage and `waiting` cover a picture
+        // read back from the renderer's device and its copy, before the toast and card show.
         self.delay_pending
             || self.reading.is_some()
             || self.stage.holds_windows()
+            || self.waiting.toast.is_some()
+            || self.waiting.card
             || self
                 .overlay
                 .as_ref()
@@ -2884,6 +2920,7 @@ impl App {
         {
             warn!("overlay: cannot follow the new graphics device: {e}");
         }
+        self.idle_trim.mark_used();
     }
 
     /// A tool was chosen since the last look ([`ToolMemory`]): [`TOOL_TIMER`] is set (again)
@@ -3122,6 +3159,7 @@ impl App {
                     overlay.on_hook_key(key);
                 }
             }
+            Event::OverlayActivationChanged => self.sync_key_routing(),
             Event::Video(e) => self.on_video_event(e),
             Event::Prefix(held) => self.on_prefix(held),
             Event::WindowCopy(seen) => self.on_window_copy(seen),
@@ -3246,6 +3284,17 @@ impl App {
     /// The recording helper's report of the recording's state (`Request::RecordingState`),
     /// and what shows when it ended.
     pub fn on_recording_state(&mut self, state: snip_ipc::RecState) {
+        if let Some(o) = &mut self.overlay {
+            match &state {
+                snip_ipc::RecState::Countdown { .. } | snip_ipc::RecState::Recording { .. } => {
+                    o.release_record_hold();
+                }
+                snip_ipc::RecState::Failed { .. } => {
+                    o.cancel_record_hold();
+                }
+                _ => {}
+            }
+        }
         let endings = self.recorder.on_state(state);
         self.sync_display_hold();
         self.show_endings(endings);
@@ -3257,9 +3306,26 @@ impl App {
         &mut self,
         selection: RecordSelection,
     ) -> Result<(), RecordRefusal> {
-        let started = self
-            .recorder
-            .start(&self.settings, &self.data_dir, &self.session, selection);
+        self.start_recording_with(selection, true, 0)
+    }
+
+    /// Starts recording `selection`, noting whether it came from the dedicated Record Start
+    /// bar (`from_start_bar = true`) or combined capture mode, plus any `bar_reveal_delay_ms`
+    /// while the overlay morphs its mark-up toolbar into the counting record bar.
+    pub(crate) fn start_recording_with(
+        &mut self,
+        selection: RecordSelection,
+        from_start_bar: bool,
+        bar_reveal_delay_ms: u32,
+    ) -> Result<(), RecordRefusal> {
+        let started = self.recorder.start(
+            &self.settings,
+            &self.data_dir,
+            &self.session,
+            selection,
+            from_start_bar,
+            bar_reveal_delay_ms,
+        );
         self.sync_display_hold();
         match started {
             Ok(()) => {}
@@ -3329,12 +3395,11 @@ impl App {
     /// Record side, told to end when it closes without a recording
     /// ([`Recorder::sync_ahead`]).
     fn sync_record_ahead(&mut self) {
-        let (open, record_side) = self
-            .overlay
-            .as_ref()
-            .map_or((false, false), |o| (o.is_open(), o.on_record_side()));
+        let (open, record_ready) = self.overlay.as_ref().map_or((false, false), |o| {
+            (o.is_open(), o.on_record_side() || o.can_record_selection())
+        });
         let offered = self.settings.recording_offered();
-        self.recorder.sync_ahead(open, record_side, offered);
+        self.recorder.sync_ahead(open, record_ready, offered);
     }
 
     fn say_already_running(&mut self) {
@@ -3728,7 +3793,8 @@ impl App {
         self.waiting.toast = None;
         let freeze_started = Instant::now();
         let warm_sessions = warm.as_ref().map_or(0, WarmDuplication::len);
-        let mut frozen = match freeze_now(overlay, &mut self.freeze, warm) {
+        let defer_clean = should_defer_clean(check.as_ref());
+        let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, defer_clean) {
             Ok(f) => f,
             Err(e) => {
                 error!("capture: cannot freeze the screen: {e}");
@@ -3744,49 +3810,28 @@ impl App {
         let before_freeze_ms = self
             .trigger_at
             .map(|t| snip_capture::ms(freeze_started.saturating_duration_since(t)));
-        let start_as = check.as_ref().map(overlay_start);
-        let game = match start_as {
-            Some(OverlayStart::Instant(monitor)) => Some(monitor),
-            _ => None,
-        };
-        let activation = match start_as {
-            Some(OverlayStart::Overlay(a)) => a,
-            // Only the Text extractor opens an overlay over a game holding the pointer:
-            // without the focus, so the game is not minimised.
-            Some(OverlayStart::Instant(_)) => Activation::Unfocused,
-            None => Activation::Focused,
-        };
+        let activation = check
+            .as_ref()
+            .map_or(Activation::Focused, overlay_activation);
         // What the game check read, for the log lines below.
-        let (quns, covers_monitor, pointer_hidden) = match check {
-            Some(c) => (c.state.to_string(), c.covers_monitor, c.pointer_hidden),
-            None => (String::new(), false, false),
+        let (quns, covers_monitor, pointer_hidden, pointer_clipped) = match check {
+            Some(c) => (
+                c.state.to_string(),
+                c.covers_monitor,
+                c.pointer_hidden,
+                c.pointer_clipped,
+            ),
+            None => (String::new(), false, false, false),
         };
-        if let Some(region) = instant_region(start, game, frozen.layout()) {
-            // No overlay, so the focus stays where it is. Over a game, the overlay would
-            // take the focus, and the game would minimise and keep the pointer locked: the
-            // game's whole monitor is captured as is, as a confirmed Full screen capture.
-            if start == Start::FullScreenNow {
-                info!(
-                    hook_ms,
-                    frozen_ms,
-                    before_freeze_ms,
-                    freeze_ms,
-                    warm_sessions,
-                    "capture: PrtScn; the whole screen at once"
-                );
-            } else {
-                info!(
-                    hook_ms,
-                    frozen_ms,
-                    before_freeze_ms,
-                    freeze_ms,
-                    warm_sessions,
-                    quns = quns.as_str(),
-                    covers_monitor,
-                    pointer_hidden,
-                    "capture: full-screen game in front; instant capture"
-                );
-            }
+        if let Some(region) = instant_region(start, frozen.layout()) {
+            info!(
+                hook_ms,
+                frozen_ms,
+                before_freeze_ms,
+                freeze_ms,
+                warm_sessions,
+                "capture: PrtScn; the whole screen at once"
+            );
             // Nothing shows before the read-back, so the pointer-free pictures are waited
             // for here, for the log; the worker has been fetching them since the freeze.
             let waited = Instant::now();
@@ -3816,23 +3861,31 @@ impl App {
         // Logged once the overlay shows, not before.
         let notes = frozen.notes();
         let s = &self.settings.screenshots;
+        let t = &self.settings.text;
         overlay.set_picker_options(s.picker_copy_on_click, s.picker_copy_format);
         overlay.set_selection_magnifier(s.selection_magnifier);
+        overlay.set_unified_overlay(s.unified_overlay);
         overlay.set_magnifier_slow_pointer(s.magnifier_slow_pointer);
         overlay.set_magnifier_hint_shown(s.magnifier_hint_shown);
-        overlay.set_text(self.settings.text.enabled, self.mailbox.text_sink());
+        overlay.set_magnetic_edges(s.magnetic_edges);
+        overlay.set_text(t.enabled, self.mailbox.text_sink());
+        overlay.set_extractor_options(ExtractorOptions {
+            auto_copy: t.extractor_auto_copy,
+            remove_line_breaks: t.extractor_remove_line_breaks,
+        });
         overlay.set_tool_memory(&self.tools);
         offer_video(overlay, &self.settings, start);
         let shown = if start == Start::TextExtractor {
-            let t = &self.settings.text;
             let options = ExtractorOptions {
                 auto_copy: t.extractor_auto_copy,
                 remove_line_breaks: t.extractor_remove_line_breaks,
             };
-            overlay.show_extractor(frozen, options, activation)
-        } else {
+            overlay.show_extractor_checked(frozen, options, activation)
+        } else if mode == Mode::Window || s.magnetic_edges {
             let windows = window_snapshot();
-            overlay.show_with(frozen, windows, mode, quick_markup, activation)
+            overlay.show_with_checked(frozen, windows, mode, quick_markup, activation)
+        } else {
+            overlay.show_with_lazy_windows(frozen, mode, quick_markup, activation)
         };
         if let Err(e) = shown {
             error!("capture: cannot show the overlay: {e}");
@@ -3850,6 +3903,7 @@ impl App {
                 quns = quns.as_str(),
                 covers_monitor,
                 pointer_hidden,
+                pointer_clipped,
                 ?activation,
                 clean_pending,
                 text_extractor = start == Start::TextExtractor,
@@ -3898,7 +3952,19 @@ impl App {
         let (region, drawing, save_as) = match result {
             OverlayResult::Cancelled => return,
             OverlayResult::Record(selection) => {
-                if let Err(why) = self.start_recording(selection) {
+                let (from_start_bar, bar_reveal_delay_ms) =
+                    self.overlay.as_mut().map_or((true, 0), |o| {
+                        (
+                            o.take_record_from_start_bar(),
+                            o.take_record_bar_reveal_delay_ms(),
+                        )
+                    });
+                if let Err(why) =
+                    self.start_recording_with(selection, from_start_bar, bar_reveal_delay_ms)
+                {
+                    if let Some(o) = &mut self.overlay {
+                        o.cancel_record_hold();
+                    }
                     info!(?why, "record: not started");
                 }
                 return;
@@ -5452,12 +5518,13 @@ fn freeze_now(
     overlay: &mut Overlay,
     freeze: &mut FreezeFn,
     mut warm: Option<WarmDuplication>,
+    defer_clean: bool,
 ) -> Result<Frozen, CaptureError> {
     let mut result = Err(CaptureError::NoDisplay);
     for _ in 0..2 {
         let layout = snip_win::monitors()?;
         let device = overlay.device()?;
-        result = freeze(&device, &layout, warm.take());
+        result = freeze(&device, &layout, warm.take(), defer_clean);
         if !matches!(result, Err(CaptureError::NoDisplay)) {
             break;
         }
@@ -5917,22 +5984,6 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn a_game_monitor_not_in_the_layout_falls_to_the_nearest() {
-        // The game changed the display mode between the two reads.
-        let layout = two_monitors();
-        let game = Rect {
-            left: 2560,
-            top: 0,
-            right: 3840,
-            bottom: 720,
-        };
-        assert_eq!(
-            instant_capture_region(Some(game), &layout),
-            Some(layout.monitors()[1].bounds)
-        );
-    }
-
     fn blur_doc(rect: snip_geometry::RectF) -> Document {
         let mut d = Document::new(snip_geometry::Size { w: 4000, h: 3000 });
         d.add(snip_draw::Object::Blur(snip_draw::Blur {
@@ -6127,16 +6178,7 @@ mod tests {
     fn prt_scn_takes_the_whole_screen_at_once() {
         let layout = two_monitors();
         let all = layout.virtual_bounds();
-        assert_eq!(
-            instant_region(Start::FullScreenNow, None, &layout),
-            Some(all)
-        );
-        // Over a game too: PrtScn is always the whole screen.
-        let game = Some(layout.monitors()[1].bounds);
-        assert_eq!(
-            instant_region(Start::FullScreenNow, game, &layout),
-            Some(all)
-        );
+        assert_eq!(instant_region(Start::FullScreenNow, &layout), Some(all));
         assert_eq!(
             all,
             Rect {
@@ -6149,23 +6191,29 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_keys_open_the_overlay_unless_a_game_is_in_front() {
+    fn overlay_keys_always_open_the_overlay() {
         let layout = two_monitors();
-        for mode in [None, Some(Mode::Window)] {
-            assert_eq!(instant_region(Start::Overlay(mode), None, &layout), None);
-            let game = layout.monitors()[0].bounds;
-            assert_eq!(
-                instant_region(Start::Overlay(mode), Some(game), &layout),
-                Some(game)
-            );
+        for start in [
+            Start::Overlay(None),
+            Start::Overlay(Some(Mode::Window)),
+            Start::TextExtractor,
+            Start::Record(None),
+        ] {
+            assert_eq!(instant_region(start, &layout), None);
         }
     }
 
-    fn check(state: snip_win::NotificationState, covers: bool, hidden: bool) -> FullScreenCheck {
+    fn check(
+        state: snip_win::NotificationState,
+        covers: bool,
+        hidden: bool,
+        clipped: bool,
+    ) -> FullScreenCheck {
         FullScreenCheck {
             state,
             covers_monitor: covers,
             pointer_hidden: hidden,
+            pointer_clipped: clipped,
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
@@ -6176,57 +6224,64 @@ mod tests {
     }
 
     #[test]
-    fn a_full_screen_program_gets_the_overlay_without_the_focus() {
+    fn a_full_screen_program_with_free_pointer_gets_the_overlay_without_focus() {
         use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
-        let unfocused = OverlayStart::Overlay(Activation::Unfocused);
         // Battlefield 6's menu (log of 2026-11-22): busy, covering, its pointer showing.
-        assert_eq!(overlay_start(&check(Busy, true, false)), unfocused);
         assert_eq!(
-            overlay_start(&check(RunningD3dFullScreen, false, false)),
-            unfocused
+            overlay_activation(&check(Busy, true, false, false)),
+            Activation::Unfocused
+        );
+        assert_eq!(
+            overlay_activation(&check(RunningD3dFullScreen, false, false, false)),
+            Activation::Unfocused
         );
     }
 
     #[test]
-    fn a_full_screen_game_holding_the_pointer_is_captured_at_once() {
+    fn locked_pointer_in_fullscreen_game_takes_focus_to_allow_selection() {
         use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
-        let monitor = check(Busy, true, true).monitor.unwrap();
-        assert_eq!(
-            overlay_start(&check(Busy, true, true)),
-            OverlayStart::Instant(monitor)
-        );
-        assert_eq!(
-            overlay_start(&check(RunningD3dFullScreen, false, true)),
-            OverlayStart::Instant(monitor)
-        );
-        // With the monitor unknown there is nothing to capture at once: the overlay opens,
-        // still without the focus.
-        let unknown = FullScreenCheck {
-            monitor: None,
-            ..check(Busy, true, true)
-        };
-        assert_eq!(
-            overlay_start(&unknown),
-            OverlayStart::Overlay(Activation::Unfocused)
-        );
+        // Clipped visible pointer (e.g. Roblox), hidden pointer (e.g. War Thunder), or both:
+        // always open the focused overlay so the crosshair shows and the cursor lock releases.
+        for state in [Busy, RunningD3dFullScreen] {
+            let covers = state == Busy;
+            for (hidden, clipped) in [(false, true), (true, false), (true, true)] {
+                assert_eq!(
+                    overlay_activation(&check(state, covers, hidden, clipped)),
+                    Activation::Focused,
+                    "state={state:?} hidden={hidden} clipped={clipped}"
+                );
+            }
+        }
     }
 
     #[test]
     fn everything_else_gets_the_usual_focused_overlay() {
         use snip_win::NotificationState::{AcceptsNotifications, Busy, PresentationMode};
-        let focused = OverlayStart::Overlay(Activation::Focused);
         for hidden in [false, true] {
-            // A maximised window (the taskbar's strip is left) or the desktop.
-            assert_eq!(overlay_start(&check(Busy, false, hidden)), focused);
-            assert_eq!(
-                overlay_start(&check(AcceptsNotifications, true, hidden)),
-                focused
-            );
-            assert_eq!(
-                overlay_start(&check(PresentationMode, true, hidden)),
-                focused
-            );
+            for clipped in [false, true] {
+                // A maximised window (the taskbar's strip is left) or the desktop.
+                assert_eq!(
+                    overlay_activation(&check(Busy, false, hidden, clipped)),
+                    Activation::Focused
+                );
+                assert_eq!(
+                    overlay_activation(&check(AcceptsNotifications, true, hidden, clipped)),
+                    Activation::Focused
+                );
+                assert_eq!(
+                    overlay_activation(&check(PresentationMode, true, hidden, clipped)),
+                    Activation::Focused
+                );
+            }
         }
+    }
+
+    #[test]
+    fn warm_duplication_is_skipped_over_full_screen_app() {
+        assert!(!should_warm_duplication(true, true));
+        assert!(should_warm_duplication(true, false));
+        assert!(!should_warm_duplication(false, false));
+        assert!(!should_warm_duplication(false, true));
     }
 
     #[test]
@@ -7127,7 +7182,7 @@ preview_seconds = {preview}
             windows: true,
             store: Box::new(Values::default()),
             system_changes: false,
-            freeze: Box::new(|_, _, _| Err(CaptureError::Unsupported)),
+            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
             tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
             ran_before: false,
             first_run_page: false,
@@ -7226,7 +7281,7 @@ enabled = false
             windows: true,
             store: Box::new(Values::default()),
             system_changes: false,
-            freeze: Box::new(|_, _, _| Err(CaptureError::Unsupported)),
+            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
             tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
             ran_before: false,
             first_run_page: false,
@@ -7283,5 +7338,140 @@ enabled = false
         );
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_screen_game_freeze_disables_deferred_clean_capture() {
+        use snip_win::NotificationState::{AcceptsNotifications, Busy, RunningD3dFullScreen};
+        let mon = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let check = |state, covers_monitor| FullScreenCheck {
+            state,
+            monitor: Some(mon),
+            covers_monitor,
+            pointer_hidden: false,
+            pointer_clipped: false,
+        };
+        // Full-screen game/app: never defer live-screen WGC clean capture.
+        assert!(!should_defer_clean(Some(&check(Busy, true))));
+        assert!(!should_defer_clean(Some(&check(
+            RunningD3dFullScreen,
+            false
+        ))));
+        // Normal desktop or no check: deferred clean capture stays enabled.
+        assert!(should_defer_clean(Some(&check(AcceptsNotifications, true))));
+        assert!(should_defer_clean(Some(&check(Busy, false))));
+        assert!(should_defer_clean(None));
+    }
+
+    #[test]
+    fn overlay_activation_change_syncs_app_key_routing() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-activation-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n",
+        )
+        .unwrap();
+        let options = Options {
+            keys: false,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
+            core_pipe: String::new(),
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+        };
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.ignore_system_closes = true;
+        let overlay = app.overlay.as_mut().unwrap();
+        overlay.hide_for_tests();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 360,
+        };
+        let layout = Layout::new(vec![snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        }])
+        .unwrap();
+        let mut grey = Bitmap::new(bounds.size());
+        grey.bgra.fill(0x80);
+        let device = overlay.device().unwrap();
+        let frozen = Frozen::from_pictures(&device, &layout, &[grey]).unwrap();
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                false,
+                Activation::Unfocused,
+            )
+            .unwrap();
+        app.sync_key_routing();
+        assert!(
+            app.routing.keys,
+            "unfocused overlay must enable hook key routing"
+        );
+
+        // Cursor-trap promotion notifies App via Event::OverlayActivationChanged -> turns
+        // hook key routing off.
+        app.overlay.as_mut().unwrap().promote_to_focused_for_tests();
+        app.run_pending();
+        assert_eq!(
+            app.overlay.as_ref().unwrap().activation(),
+            Some(Activation::Focused)
+        );
+        assert!(
+            !app.routing.keys,
+            "promoting to Focused must turn hook key routing off"
+        );
+
+        // Close cleanly.
+        app.overlay
+            .as_mut()
+            .unwrap()
+            .cancel(CloseReason::DisplayOff);
+        app.run_pending();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_poll_mode_yields_during_fast_window_then_sleeps() {
+        assert_eq!(read_poll_mode(None), ReadPoll::Sleep(READ_POLL));
+        assert_eq!(read_poll_mode(Some(Duration::ZERO)), ReadPoll::Yield);
+        assert_eq!(
+            read_poll_mode(Some(Duration::from_micros(500))),
+            ReadPoll::Yield
+        );
+        assert_eq!(
+            read_poll_mode(Some(FAST_READ_POLL_WINDOW)),
+            ReadPoll::Sleep(READ_POLL)
+        );
+        assert_eq!(
+            read_poll_mode(Some(Duration::from_millis(10))),
+            ReadPoll::Sleep(READ_POLL)
+        );
     }
 }

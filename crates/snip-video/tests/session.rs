@@ -32,6 +32,8 @@ fn job(countdown: bool) -> RecordJob {
         out_path: PathBuf::from(r"C:\v\Screen Recording.mp4"),
         thumbnail_path: PathBuf::from(r"C:\d\notifications\t.png"),
         review: false,
+        from_start_bar: true,
+        bar_reveal_delay_ms: 0,
     }
 }
 

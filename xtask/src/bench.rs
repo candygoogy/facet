@@ -5,7 +5,7 @@
 //! full-screen program, without the focus (as earlier runs did).
 //! `--gap-seconds N` leaves N idle seconds, with no input, before each key press, so each
 //! press comes after Core's idle trim (10 s after the last drawing) when it is on: the trim
-//! is off unless `SNIP_IDLE_TRIM=1`, so run it once with and once without.
+//! is on by default (`SNIP_IDLE_TRIM=0` turns it off for A/B comparison).
 //!
 //! The numbers count only when the user starts it from their own terminal: the harness
 //! writes the priority header line and marks the results `provisional` unless it runs at

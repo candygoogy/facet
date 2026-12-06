@@ -460,7 +460,6 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         ?launch,
         "facet-video ready"
     );
-    sweep_leftovers();
     let clip = match &launch {
         Launch::Clip(path) => Some(path.clone()),
         Launch::Record => None,
@@ -470,6 +469,8 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         let answer = app.open_clip(path);
         info!(?answer, "clip launch");
     }
+    // Deferred past `open_clip` so clip cold open does not contend with the leftover sweep.
+    sweep_leftovers();
     app.run();
     server.stop();
     link::flush(LAST_REPORT_WAIT);
@@ -1070,20 +1071,32 @@ impl App {
                 }
             }
         }
-        // The record bar takes the Start bar's place at once, looking as it did, so the bar
-        // the user pressed Start on stays where it was and turns into this one.
+        // Coming from the dedicated Start bar, take its place at once and swap into the
+        // record bar; coming from combined capture mode's standing mark-up toolbar, glide
+        // directly in as the counting record bar so no Start bar flashes in between.
         self.bar_ready();
         if let (Some(b), Some(g)) = (&mut self.bar, self.geo) {
-            let start = StartBarState {
-                size: even_size(g.zone.size()),
-                system_sound: job.system_sound,
-                mic: if job.microphone {
-                    RecMic::On
-                } else {
-                    RecMic::Off
-                },
-            };
-            b.take_over(start, now);
+            if job.from_start_bar {
+                let start = StartBarState {
+                    size: even_size(g.zone.size()),
+                    system_sound: job.system_sound,
+                    mic: if job.microphone {
+                        RecMic::On
+                    } else {
+                        RecMic::Off
+                    },
+                };
+                b.take_over(start, now);
+            } else if job.bar_reveal_delay_ms > 0 {
+                b.enter_counting_after(
+                    Duration::from_millis(u64::from(job.bar_reveal_delay_ms)),
+                    now,
+                );
+            } else if job.countdown {
+                b.enter_counting(now);
+            } else {
+                b.show(now);
+            }
         }
         self.count_start = job.countdown.then_some(now);
         self.ticks = 0;

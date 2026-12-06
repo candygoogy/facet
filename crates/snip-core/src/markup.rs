@@ -19,7 +19,7 @@ use snip_geometry::{
     Handle, Layout, Point, PointF, Rect, RectF, Region, Selection, Size, add_part, dip_to_px,
 };
 use snip_render::{
-    Bar, ControlId, ControlState, FRAME_REACH_PX, Flyout, FlyoutKind, RecMic, Slider,
+    Bar, ControlId, ControlState, FRAME_REACH_PX, Flyout, FlyoutKind, RecMic, RecordAction, Slider,
     StartBarState, TOOLBAR_GAP_DIP, TextTools, ToolbarKind, command_row, crop_toolbar, flyout,
     glide_slot_px, markup_toolbar, place_toolbar, slot_glide_share, start_bar_with_slot,
     start_size, text_menu,
@@ -212,6 +212,8 @@ pub struct Markup {
     /// [`TextTools::On`] is Scan text mode: presses inside the selection
     /// select words instead of drawing, and no drawing tool shows as chosen.
     text_tools: TextTools,
+    /// Whether the overlay toolbar includes "Start recording" (combined capture mode).
+    record_action: RecordAction,
     /// A scan is under way: the Scan text button looks pressed.
     scanning: bool,
     /// The overlay's Record side: the toolbar is the Start bar, and a
@@ -338,6 +340,7 @@ impl Markup {
             row_width: None,
             memory: ToolMemory::default(),
             text_tools: TextTools::Hidden,
+            record_action: RecordAction::Hidden,
             video: false,
             scanning: false,
             record_sound: (true, false),
@@ -351,6 +354,15 @@ impl Markup {
     pub(crate) fn set_text_tools(&mut self, tools: TextTools) {
         self.text_tools = tools;
         self.refresh_toolbar();
+    }
+
+    /// Whether the overlay toolbar includes "Start recording" (combined capture mode on a
+    /// recordable mode): the toolbar is redrawn with it where it is.
+    pub(crate) fn set_record_action(&mut self, action: RecordAction) {
+        if self.record_action != action {
+            self.record_action = action;
+            self.refresh_toolbar();
+        }
     }
 
     /// The overlay's Record side, or not: the toolbar placed from now on is the Start bar
@@ -893,6 +905,9 @@ impl Markup {
             TextTools::On => TextTools::Off,
             t => t,
         };
+        fresh.record_action = self.record_action;
+        fresh.video = self.video;
+        fresh.record_sound = self.record_sound;
         fresh.revision = self.revision + 1;
         fresh.dirty = vec![self.canvas];
         *self = fresh;
@@ -927,6 +942,11 @@ impl Markup {
     /// Whether a press is under way (the main button is held for markup).
     pub(crate) fn pressed(&self) -> bool {
         self.held.is_some()
+    }
+
+    /// Whether the main button is held dragging a Scan text / Text extractor selection.
+    pub(crate) fn selecting_text(&self) -> bool {
+        self.held == Some(Held::Text)
     }
 
     /// Switches to `tool` (the editor's crop and colour picker, which markup's toolbar
@@ -1096,6 +1116,39 @@ impl Markup {
         Some((zone, area, m.scale_percent, state))
     }
 
+    /// The counting-down record bar and state at the exact rectangle `facet-video.exe`'s
+    /// `ControlBar` will occupy for `bounds`, used as the target of combined capture mode's
+    /// standing-toolbar morph animation.
+    pub(crate) fn record_bar_target(
+        &self,
+        layout: &Layout,
+        bounds: Rect,
+    ) -> (Bar, snip_render::RecordBarState) {
+        let corner = Point {
+            x: bounds.right - 1,
+            y: bounds.bottom - 1,
+        };
+        let m = layout.nearest(corner);
+        let monitors: Vec<Rect> = layout.monitors().iter().map(|m| m.bounds).collect();
+        let (m, zone) = match recording_zone(bounds, &monitors) {
+            Some((i, part)) => (layout.monitors().get(i).unwrap_or(m), part),
+            None => (m, bounds),
+        };
+        let area = (self.work_area)(m.bounds);
+        let state = snip_render::RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: self.record_sound.0,
+            mic: if self.record_sound.1 {
+                RecMic::On
+            } else {
+                RecMic::Off
+            },
+        };
+        let bar = snip_render::record_bar_counting(zone, area, m.scale_percent, &state);
+        (bar, state)
+    }
+
     /// One frame at `now` of the Start bar's slot gliding to a new width (`animate`:
     /// Windows' "Animation effects"; off, it is there at once): the bar laid out at the
     /// frame's width, its buttons' looks kept. Whether it still glides.
@@ -1149,6 +1202,7 @@ impl Markup {
                 self.doc.can_undo(),
                 self.doc.can_redo(),
                 self.text_tools,
+                self.record_action,
             );
             // In Scan text mode it is the chosen one, no drawing tool; while it scans, it
             // looks pressed.
@@ -1296,20 +1350,27 @@ impl Markup {
     }
 
     /// Ctrl+U: the blur tool becomes active (it stays so when it is; no flyout opens).
-    /// `None` when there is no toolbar (no selection yet): the key does nothing.
+    /// `None` when there is no toolbar (no selection yet) or on the Record side: the key
+    /// does nothing.
     pub(crate) fn choose_blur(&mut self, layout: &Layout) -> Option<Effect> {
+        if self.video {
+            return None;
+        }
         self.shown_toolbar()?;
-        if self.tools.tool() == Tool::Blur {
+        if self.tools.tool() == Tool::Blur && !self.scan_text_on() {
             return Some(Effect::None);
         }
         self.click_toolbar(ControlId::Blur, layout)
     }
 
     /// Ctrl+W: the Select tool becomes active (it stays so when it is). `None` when there
-    /// is no toolbar (no selection yet): the key does nothing.
+    /// is no toolbar (no selection yet) or on the Record side: the key does nothing.
     pub(crate) fn choose_select(&mut self, layout: &Layout) -> Option<Effect> {
+        if self.video {
+            return None;
+        }
         self.shown_toolbar()?;
-        if self.tools.tool() == Tool::Select {
+        if self.tools.tool() == Tool::Select && !self.scan_text_on() {
             return Some(Effect::None);
         }
         self.click_toolbar(ControlId::Select, layout)
@@ -2419,5 +2480,37 @@ mod tests {
         let pen = default_style().pen.0;
         assert_eq!(flat.pixel(50, 50), Some([pen.b, pen.g, pen.r, 0xff]));
         assert_eq!(flat.pixel(10, 10), Some([0xff; 4]));
+    }
+
+    #[test]
+    fn choose_blur_and_select_ignore_video_mode_and_exit_scan_text() {
+        let sel = selected(at(100, 100), at(499, 399));
+        let lay = layout();
+        let mut m = markup_for(&sel);
+        m.set_text_tools(TextTools::Off);
+
+        // Video side has no drawing tools: shortcuts must not switch tools.
+        m.set_video(true);
+        assert!(m.choose_blur(&lay).is_none());
+        assert!(m.choose_select(&lay).is_none());
+
+        // Back on Snip side: choosing Blur or Select while Scan text is on must leave Scan
+        // text even if that tool was already active before Scan text opened.
+        m.set_video(false);
+        assert!(m.choose_blur(&lay).is_some());
+        assert_eq!(m.tools.tool(), Tool::Blur);
+        m.set_scan_text(true);
+        assert!(m.scan_text_on());
+        assert!(m.choose_blur(&lay).is_some());
+        assert!(!m.scan_text_on());
+        assert_eq!(m.tools.tool(), Tool::Blur);
+
+        assert!(m.choose_select(&lay).is_some());
+        assert_eq!(m.tools.tool(), Tool::Select);
+        m.set_scan_text(true);
+        assert!(m.scan_text_on());
+        assert!(m.choose_select(&lay).is_some());
+        assert!(!m.scan_text_on());
+        assert_eq!(m.tools.tool(), Tool::Select);
     }
 }

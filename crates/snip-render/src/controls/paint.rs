@@ -8,13 +8,17 @@
 use snip_geometry::design::keycap;
 use snip_geometry::{PointF, Rect, RectF, dip_to_px};
 
-use super::capture_bar::{CHEVRON, START_LABEL};
+use super::capture_bar::{CHEVRON, RECORD_LABEL, START_LABEL};
 use super::chip::paint_accent_button_from;
 use super::flyout::Behind;
 use super::layout::Metrics;
 use super::magnifier::ColorFormat;
-use super::motion::{Entrance, Morph, Motion, TOOLBAR_SLIDE_DIP, menu_item_state, shown_state};
-use super::record_bar::{STOP_LABEL, paint_zone_size};
+use super::motion::{
+    Entrance, Morph, Motion, RecordMorph, TOOLBAR_SLIDE_DIP, menu_item_state, shown_state,
+};
+use super::record_bar::{
+    STOP_LABEL, paint_instant_record_badge, paint_record_bar_insides, paint_zone_size,
+};
 use super::{Bar, Control, ControlId, ControlState, Menu, paint_copy_glyph};
 use crate::painter::{
     Backdrop, ICON_FONT, Painter, Recipe, ShadowLayer, TextAlign, TextStyle, UI_FONT, Under,
@@ -423,12 +427,12 @@ fn look(t: &Theme, id: ControlId, state: ControlState, accent: [u8; 4]) -> Look 
     }
 }
 
-/// The label of a labelled button: Start's or Stop's.
+/// The label of a labelled button: Start's, Stop's, or combined mode's Record button.
 pub(crate) fn button_label(id: ControlId) -> &'static str {
-    if id == ControlId::RecStop {
-        STOP_LABEL
-    } else {
-        START_LABEL
+    match id {
+        ControlId::RecStop => STOP_LABEL,
+        ControlId::RecordSelection => RECORD_LABEL,
+        _ => START_LABEL,
     }
 }
 
@@ -745,8 +749,7 @@ pub(crate) fn mark_rect(button: RectF, reach: f32, scale_percent: u32) -> RectF 
 /// between buttons. With `clusters_only` (a command row spread across a window), only gaps
 /// of a divider's room count: the wide gaps between clusters get none.
 pub(crate) fn dividers(bar: &Bar, clusters_only: bool) -> Vec<RectF> {
-    dividers_after(bar, clusters_only)
-        .into_iter()
+    dividers_iter(bar, clusters_only)
         .map(|(_, line)| line)
         .collect()
 }
@@ -754,30 +757,123 @@ pub(crate) fn dividers(bar: &Bar, clusters_only: bool) -> Vec<RectF> {
 /// [`dividers`], each with the button on its left: what tells one divider apart while the
 /// capture bar morphs ([`Motion::bar_morph`]).
 fn dividers_after(bar: &Bar, clusters_only: bool) -> Vec<(ControlId, RectF)> {
+    dividers_iter(bar, clusters_only).collect()
+}
+
+/// Zero-allocation iterator over `(left_button_id, divider_rect)` pairs for `bar`.
+fn dividers_iter(bar: &Bar, clusters_only: bool) -> impl Iterator<Item = (ControlId, RectF)> + '_ {
     let m = Metrics::at(bar.scale_percent);
     let line_h = dip_to_px(DIVIDER_HEIGHT_DIP, bar.scale_percent) as f32;
     let outline = RectF::from(bar.rect);
     let mid_y = (outline.top + outline.bottom) / 2.0;
-    let edge = |c: &Control| {
+    let top = (mid_y - line_h / 2.0).round();
+    let bottom = (mid_y + line_h / 2.0).round();
+    let edge = move |c: &Control| {
         if is_switch(c.id) { m.track_padding } else { 0 }
     };
-    let mut lines = Vec::new();
-    for pair in bar.controls.windows(2) {
-        let [a, b] = pair else { continue };
+    bar.controls.windows(2).filter_map(move |pair| {
+        let [a, b] = pair else { return None };
         let (after_a, before_b) = (a.rect.right + edge(a), b.rect.left - edge(b));
         let gap = before_b - after_a;
         if gap > m.gap && (!clusters_only || gap <= m.divider_room()) {
             let left = ((after_a + before_b - m.divider) / 2) as f32;
             let line = RectF {
                 left,
-                top: (mid_y - line_h / 2.0).round(),
+                top,
                 right: left + m.divider as f32,
-                bottom: (mid_y + line_h / 2.0).round(),
+                bottom,
             };
-            lines.push((a.id, line));
+            Some((a.id, line))
+        } else {
+            None
         }
-    }
-    lines
+    })
+}
+
+/// First and last switch controls (`Photo` / `Video`) in `controls`, without allocating.
+fn switch_span(controls: &[Control]) -> Option<(&Control, &Control)> {
+    let mut it = controls.iter().filter(|c| is_switch(c.id));
+    let first = it.next()?;
+    let last = it.next_back().unwrap_or(first);
+    Some((first, last))
+}
+
+/// Paints the standing mark-up toolbar morphing smoothly into the counting record bar
+/// (`morph.t`: 0.0 at `morph.from` to 1.0 at `morph.to`): the acrylic pill interpolates its
+/// bounds using the wider cached shadow/blur, while the right-edge controls stay anchored to
+/// the morphing right edge so the accent "Record" button cross-fades directly into "Stop".
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders a bar morph frame with theme, backdrop and acrylic context"
+)]
+pub(crate) fn paint_record_morph(
+    p: &mut Painter<'_>,
+    morph: &RecordMorph,
+    dark: bool,
+    accent: [u8; 4],
+    backdrop: &Backdrop,
+    under: Option<&Under<'_>>,
+) {
+    let from = &*morph.from;
+    let to = &*morph.to;
+    let panel = morph.panel();
+    let wide = from.rect.union(&to.rect);
+    let painter = Painting {
+        bar: to,
+        t: theme(dark),
+        accent,
+        focus: None,
+        motion: &Motion::SETTLED,
+        backdrop,
+        under,
+        with_panel: true,
+        clusters_only: false,
+        glyph_fade: None,
+        mark_reach: None,
+    };
+    painter.morphing_panel(p, panel, wide);
+
+    let t = morph.t.clamp(0.0, 1.0);
+    // Outgoing mark-up controls fade cleanly over the first half; incoming record controls
+    // emerge smoothly over the second half, reaching full opacity on landing.
+    let out_alpha = (1.0 - t * 2.1).clamp(0.0, 1.0);
+    let in_alpha = ((t - 0.28) / 0.72).clamp(0.0, 1.0);
+    let from_dx = panel.right - from.rect.right as f32;
+    let from_dy = panel.top - from.rect.top as f32;
+    let to_dx = panel.right - to.rect.right as f32;
+    let to_dy = panel.top - to.rect.top as f32;
+
+    let from_look = Insides {
+        dark,
+        accent,
+        focus: None,
+        motion: &Motion::SETTLED,
+        glyph_fade: None,
+        mark_reach: None,
+    };
+
+    p.clip(panel, |p| {
+        if out_alpha > 0.0 {
+            let reach = RectF::from(from.rect).grow(painter.px(SHADOW_REACH_DIP));
+            p.translate(from_dx, from_dy, |p| {
+                p.opacity_within(reach, out_alpha, |p| {
+                    paint_bar_insides(p, from, &from_look);
+                });
+            });
+        }
+        if in_alpha > 0.0 {
+            let reach = RectF::from(to.rect).grow(painter.px(SHADOW_REACH_DIP));
+            p.translate(to_dx, to_dy, |p| {
+                if in_alpha >= 1.0 {
+                    paint_record_bar_insides(p, to, &morph.state, dark, accent);
+                } else {
+                    p.opacity_within(reach, in_alpha, |p| {
+                        paint_record_bar_insides(p, to, &morph.state, dark, accent);
+                    });
+                }
+            });
+        }
+    });
 }
 
 /// One bar being painted.
@@ -841,8 +937,7 @@ impl Painting<'_> {
         }
 
         // The switch's track, around its buttons.
-        let switch: Vec<&Control> = bar.controls.iter().filter(|c| is_switch(c.id)).collect();
-        if let (Some(first), Some(last)) = (switch.first(), switch.last()) {
+        if let Some((first, last)) = switch_span(&bar.controls) {
             let track = RectF {
                 left: first.rect.left as f32,
                 top: first.rect.top as f32,
@@ -854,7 +949,7 @@ impl Painting<'_> {
         }
 
         // Dividers, centred between groups.
-        for line in dividers(bar, self.clusters_only) {
+        for (_, line) in dividers_iter(bar, self.clusters_only) {
             p.fill_rect(line, t.divider);
         }
 
@@ -922,8 +1017,7 @@ impl Painting<'_> {
             })
             .collect();
         p.clip(panel, |p| {
-            let switch: Vec<&Control> = staying.iter().filter(|c| is_switch(c.id)).collect();
-            if let (Some(first), Some(last)) = (switch.first(), switch.last()) {
+            if let Some((first, last)) = switch_span(&staying) {
                 let track = RectF {
                     left: first.rect.left as f32,
                     top: first.rect.top as f32,
@@ -1093,7 +1187,12 @@ impl Painting<'_> {
                 paint_zone_size(p, r, self.bar.scale_percent, size, t);
                 return;
             }
-            ControlId::RecStart | ControlId::RecStop => {
+            // Not a button: combined capture mode's instant-record indicator on the capture bar.
+            ControlId::InstantRecordBadge => {
+                paint_instant_record_badge(p, r, self.bar.scale_percent, t);
+                return;
+            }
+            ControlId::RecStart | ControlId::RecStop | ControlId::RecordSelection => {
                 self.labelled_button(p, c);
                 if self.focus == Some(c.id) {
                     let scale = self.bar.scale_percent;

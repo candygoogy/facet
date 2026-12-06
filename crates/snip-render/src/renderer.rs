@@ -67,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
 
 use crate::easing::CubicCurve;
-use crate::painter::{FormatCache, InkCache, Painter, Scratch};
+use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
 
 /// Maps a `windows` error to a [`WinError`] with `context`.
 pub(crate) fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
@@ -340,8 +340,12 @@ pub struct Renderer {
     video: bool,
     used: Cell<Backend>,
     factory: ID2D1Factory1,
-    dwrite: IDWriteFactory,
     text_params: IDWriteRenderingParams,
+    /// Device-independent stroke styles, text formats/layouts, and geometries shared by all
+    /// targets on this renderer so `warm_up` pre-populates frame 1 on real overlay windows.
+    round: ID2D1StrokeStyle,
+    flat: ID2D1StrokeStyle,
+    shared_formats: Rc<RefCell<SharedFormats>>,
     dev: RefCell<Rc<DeviceState>>,
     /// How many devices were made after the first ([`Renderer::generation`]).
     generation: Cell<u64>,
@@ -364,14 +368,17 @@ impl Renderer {
     /// [`Renderer::backend`].
     pub fn new(backend: Backend) -> Result<Renderer, WinError> {
         let (factory, dwrite, text_params) = factories()?;
+        let (round, flat) = stroke_styles(&factory)?;
         let (dev, used) = DeviceState::create(&factory, backend, false)?;
         Ok(Renderer {
             requested: backend,
             video: false,
             used: Cell::new(used),
             factory,
-            dwrite,
             text_params,
+            round,
+            flat,
+            shared_formats: Rc::new(RefCell::new(SharedFormats::new(dwrite))),
             dev: RefCell::new(Rc::new(dev)),
             generation: Cell::new(0),
         })
@@ -386,6 +393,7 @@ impl Renderer {
     /// then takes the new [`Renderer::device`].
     pub fn with_device(device: &ID3D11Device) -> Result<Renderer, WinError> {
         let (factory, dwrite, text_params) = factories()?;
+        let (round, flat) = stroke_styles(&factory)?;
         protect(device);
         let dev = DeviceState::on(&factory, device.clone())?;
         Ok(Renderer {
@@ -393,8 +401,10 @@ impl Renderer {
             video: true,
             used: Cell::new(Backend::Hardware),
             factory,
-            dwrite,
             text_params,
+            round,
+            flat,
+            shared_formats: Rc::new(RefCell::new(SharedFormats::new(dwrite))),
             dev: RefCell::new(Rc::new(dev)),
             generation: Cell::new(0),
         })
@@ -914,46 +924,22 @@ impl Renderer {
         bitmap: ID2D1Bitmap1,
         window: Option<Window>,
     ) -> Result<Target, WinError> {
-        let round = D2D1_STROKE_STYLE_PROPERTIES1 {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            dashCap: D2D1_CAP_STYLE_FLAT,
-            lineJoin: D2D1_LINE_JOIN_ROUND,
-            miterLimit: 10.0,
-            dashStyle: D2D1_DASH_STYLE_SOLID,
-            dashOffset: 0.0,
-            transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
-        };
-        // SAFETY: plain values into live objects.
-        let (brush, round, flat) = unsafe {
-            let brush = ctx
-                .CreateSolidColorBrush(&Default::default(), None)
-                .map_err(win("render: CreateSolidColorBrush"))?;
-            let round_style = self
-                .factory
-                .CreateStrokeStyle(&round, None)
-                .map_err(win("render: CreateStrokeStyle"))?;
-            let flat = D2D1_STROKE_STYLE_PROPERTIES1 {
-                startCap: D2D1_CAP_STYLE_FLAT,
-                endCap: D2D1_CAP_STYLE_FLAT,
-                ..round
-            };
-            let flat = self
-                .factory
-                .CreateStrokeStyle(&flat, None)
-                .map_err(win("render: CreateStrokeStyle (flat)"))?;
-            (brush, round_style.into(), flat.into())
+        // SAFETY: plain values into a live context.
+        let brush = unsafe {
+            ctx.CreateSolidColorBrush(&Default::default(), None)
+                .map_err(win("render: CreateSolidColorBrush"))?
         };
         Ok(Target {
             dev: self.dev(),
             res: TargetResources {
                 factory: self.factory.clone(),
                 brush,
-                round,
-                flat,
+                last_color: None,
+                round: self.round.clone(),
+                flat: self.flat.clone(),
                 ctx1: ctx.cast().ok(),
                 ctx,
-                formats: FormatCache::new(self.dwrite.clone()),
+                formats: FormatCache::new(Rc::clone(&self.shared_formats)),
                 ink: InkCache::default(),
                 scratch: Scratch::default(),
             },
@@ -965,6 +951,38 @@ impl Renderer {
             size,
             pending: None,
         })
+    }
+}
+
+/// Device-independent round-cap and flat-cap stroke styles shared by all targets on a
+/// [`Renderer`].
+fn stroke_styles(
+    factory: &ID2D1Factory1,
+) -> Result<(ID2D1StrokeStyle, ID2D1StrokeStyle), WinError> {
+    let round = D2D1_STROKE_STYLE_PROPERTIES1 {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        dashCap: D2D1_CAP_STYLE_FLAT,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        miterLimit: 10.0,
+        dashStyle: D2D1_DASH_STYLE_SOLID,
+        dashOffset: 0.0,
+        transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+    };
+    let flat = D2D1_STROKE_STYLE_PROPERTIES1 {
+        startCap: D2D1_CAP_STYLE_FLAT,
+        endCap: D2D1_CAP_STYLE_FLAT,
+        ..round
+    };
+    // SAFETY: plain values into a live factory.
+    unsafe {
+        let round_style = factory
+            .CreateStrokeStyle(&round, None)
+            .map_err(win("render: CreateStrokeStyle"))?;
+        let flat_style = factory
+            .CreateStrokeStyle(&flat, None)
+            .map_err(win("render: CreateStrokeStyle (flat)"))?;
+        Ok((round_style.into(), flat_style.into()))
     }
 }
 
@@ -1560,6 +1578,8 @@ pub(crate) struct TargetResources {
     pub(crate) factory: ID2D1Factory1,
     pub(crate) ctx: ID2D1DeviceContext,
     pub(crate) brush: ID2D1SolidColorBrush,
+    /// Last colour written into `brush` via `SetColor`, skipping redundant COM calls.
+    pub(crate) last_color: Option<[u8; 4]>,
     pub(crate) round: ID2D1StrokeStyle,
     /// Flat ends and round joins: the highlighter's.
     pub(crate) flat: ID2D1StrokeStyle,

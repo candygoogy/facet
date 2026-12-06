@@ -20,7 +20,7 @@ mod windows;
 pub use clean::forget_monitors;
 pub use freeze::{
     CleanPicture, DuplicationPointer, FreezeNote, FreezeTiming, Frozen, KEEP_WAIT_VAR, freeze,
-    freeze_quick, freeze_with, ms, sdr_white_level,
+    freeze_quick, freeze_quick_with_defer, freeze_with, ms, sdr_white_level,
 };
 pub use hdr::scrgb_to_srgb8;
 pub use read::{Picture, Readback, is_all_black, read_region, start_read};

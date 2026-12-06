@@ -1,15 +1,15 @@
 //! The settings window, framed as Windows 11's Settings: the
 //! pages in a list on the window's Mica, each with its
-//! colour tile and the accent's sliding pill; the page on a lighter layer with a rounded top
-//! left corner, its title pinned above its cards. Each control is bound to one settings
-//! key: a change shows at once and is written straight after, only that key, through the
-//! shared writer, off the UI thread ([`crate::client::write_changes`]), changes made
-//! meanwhile following in one write; Core is told after each write. The file is read again
-//! whenever the window becomes active, so a key Core wrote meanwhile (the last mode, the
-//! Text extractor's switches) shows as Core wrote it.
+//! Segoe Fluent glyph and the accent's sliding indicator pill; the page on a lighter layer
+//! with a rounded top-left corner, its title pinned above its cards. Each control is bound to
+//! one settings key: a change shows at once and is written straight after, only that key,
+//! through the shared writer, off the UI thread ([`crate::client::write_changes`]), changes
+//! made meanwhile following in one write; Core is told after each write. The file is read
+//! again whenever the window becomes active, so a key Core wrote meanwhile (the last mode,
+//! the Text extractor's switches) shows as Core wrote it.
 //!
-//! Every page is built from [`crate::widgets`]' cards (the drop-downs are gpui-component's
-//! `Select`). Labels are Snipping Tool's where its settings page has them, else snip's own.
+//! Every page is built from [`crate::widgets`]' cards and [`crate::widgets::facet_menu::FacetSelect`]
+//! drop-downs. Labels are Snipping Tool's where its settings page has them, else snip's own.
 
 mod about;
 mod general;
@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, ElementId,
-    Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 use gpui_base::{Transition, transition};
 use gpui_component::scroll::ScrollableElement as _;
@@ -48,8 +48,7 @@ use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::{Tile, glyph};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::motion::{Fold, kept};
-use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill};
-use crate::widgets::scene::glow;
+use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill, NavSelection};
 use crate::widgets::smooth_scroll::SmoothScroll;
 use crate::widgets::tooltip::{tip, tip_delay};
 
@@ -75,8 +74,6 @@ const PAGE_IN_DELAY: Duration = Duration::from_millis(40);
 const PAGE_RISE: f32 = 10.0;
 /// How long the page left takes to fade out under the new one.
 const PAGE_OUT: Duration = Duration::from_millis(90);
-/// How long the page's ambient light cross-fades to the new tile hue.
-const BLOOM_FADE: Duration = crate::widgets::motion::NORMAL;
 /// The page's padding left and right, and the cards' room for their focus rings.
 const PAGE_PAD_X: f32 = 34.0;
 
@@ -102,7 +99,7 @@ type Back = Rc<dyn Fn(&mut Window, &mut App)>;
 pub const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";
 
 /// Test lookup of the control bound to `key` (`general.tray_icon`, ...), or of a control
-/// with no key (`general.pause`, `about.logs`, ...).
+/// with no key (`general.summary.pause`, `about.logs`, ...).
 pub fn setting_selector(key: &str) -> String {
     format!("setting-{key}")
 }
@@ -237,6 +234,8 @@ pub(crate) struct Model {
     /// Windows has had a notification from Facet, so lists it in its notification
     /// settings; `None` until read.
     notified: Option<bool>,
+    /// Task Manager's Startup apps has Facet turned off; `None` until read off the UI thread.
+    startup_off: Option<bool>,
     /// Why the last change could not be written.
     problem: Option<SharedString>,
     /// Changes shown but not yet handed to a write.
@@ -285,6 +284,7 @@ impl Model {
             core_down: false,
             setup_done: None,
             notified: None,
+            startup_off: None,
             problem: None,
             queued: Vec::new(),
             writing: None,
@@ -428,7 +428,7 @@ impl Model {
     }
 
     fn show_status(&mut self, status: Option<Reply>, cx: &mut Context<Self>) {
-        match status {
+        let (hook_alive, paused, answered, core_down, setup_done, always, failed) = match status {
             Some(Reply::Status {
                 paused,
                 always,
@@ -436,23 +436,42 @@ impl Model {
                 first_run_done,
                 hook_alive,
                 ..
-            }) => {
-                self.hook_alive = Some(hook_alive);
-                self.paused = Some(paused);
-                self.answered = true;
-                self.core_down = false;
-                self.setup_done = Some(first_run_done);
-                self.always = Some(always);
-                self.failed = failed_shortcuts;
-            }
-            _ => {
-                self.paused = None;
-                self.core_down = true;
-                self.setup_done = None;
-                self.always = None;
-                self.failed.clear();
-            }
+            }) => (
+                Some(hook_alive),
+                Some(paused),
+                true,
+                false,
+                Some(first_run_done),
+                Some(always),
+                failed_shortcuts,
+            ),
+            _ => (
+                self.hook_alive,
+                None,
+                self.answered,
+                true,
+                None,
+                None,
+                Vec::new(),
+            ),
+        };
+        if self.hook_alive == hook_alive
+            && self.paused == paused
+            && self.answered == answered
+            && self.core_down == core_down
+            && self.setup_done == setup_done
+            && self.always == always
+            && self.failed == failed
+        {
+            return;
         }
+        self.hook_alive = hook_alive;
+        self.paused = paused;
+        self.answered = answered;
+        self.core_down = core_down;
+        self.setup_done = setup_done;
+        self.always = always;
+        self.failed = failed;
         cx.notify();
     }
 
@@ -472,16 +491,23 @@ impl Model {
         .detach();
     }
 
-    /// Reads off the UI thread whether Windows has had a notification from Facet.
+    /// Reads off the UI thread whether Windows has had a notification from Facet and whether
+    /// Task Manager's Startup apps has disabled Facet's Run entry.
     fn check_notified(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |model, cx| {
-            let notified = cx
+            let (notified, startup_off) = cx
                 .background_executor()
-                .spawn(async move { snip_win::windows_records::has_notified(&RegistryStore) })
+                .spawn(async move {
+                    (
+                        snip_win::windows_records::has_notified(&RegistryStore),
+                        snip_win::windows_records::startup_off_in_windows(),
+                    )
+                })
                 .await;
             let _ = model.update(cx, |m, cx| {
-                if m.notified != Some(notified) {
+                if m.notified != Some(notified) || m.startup_off != Some(startup_off) {
                     m.notified = Some(notified);
+                    m.startup_off = Some(startup_off);
                     cx.notify();
                 }
             });
@@ -581,19 +607,6 @@ fn wait_until_notified(store: &RegistryStore) {
     }
 }
 
-/// The ambient light hue behind each settings page's title, matching its tile.
-fn page_bloom_colour(page: Page) -> Hsla {
-    let hex = match page {
-        Page::General => 0x8691a6,
-        Page::Shortcuts => 0x8c6cff,
-        Page::Screenshots => 0x56b2f6,
-        Page::Recording => 0xff8a8a,
-        Page::Text => 0xffab58,
-        Page::About => 0x43d197,
-    };
-    gpui::rgb(hex).into()
-}
-
 /// The settings window's content.
 pub struct SettingsWindow {
     model: Entity<Model>,
@@ -681,6 +694,7 @@ impl SettingsWindow {
         self.model.update(cx, |m, cx| {
             m.reload(cx);
             m.ask_status(false, cx);
+            m.check_notified(cx);
         });
         self.focus_nav(window, cx);
     }
@@ -795,7 +809,7 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// The navigation, on the Mica: the pages and the sliding prism pill; `since` into the
+    /// The navigation, on the Mica: the pages and the sliding accent pill; `since` into the
     /// drill in, the back button and the items rise into place one after the other.
     fn nav(&self, since: Option<Duration>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let items: Vec<AnyElement> = shown_pages()
@@ -808,12 +822,26 @@ impl SettingsWindow {
                     &self.nav_focus[ix],
                 )
                 .selected(ix == self.page_ix)
-                .test_selector(nav_selector(page))
+                .prefixed_selector("settings-nav-", page.word())
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)));
                 staggered(item, ix + 1, since)
             })
             .collect();
-        // The pill rises with its item.
+        // The gliding selection fill and accent pill rise with their item.
+        let selection = match since {
+            None => NavSelection::new(self.page_ix).into_any_element(),
+            Some(since) => {
+                let (opacity, rise) = drill::stagger(self.page_ix + 1, since);
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(rise))
+                    .opacity(opacity)
+                    .child(NavSelection::new(self.page_ix))
+                    .into_any_element()
+            }
+        };
         let pill = match since {
             None => NavPill::new(self.page_ix).into_any_element(),
             Some(since) => {
@@ -868,6 +896,7 @@ impl SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap(px(NAV_ITEM_GAP))
+                    .child(selection)
                     .children(items)
                     .child(pill),
             )
@@ -892,10 +921,15 @@ impl Render for SettingsWindow {
         // The drill in's stagger, while it runs; the page's rows take part only while the
         // page it showed is still the one shown.
         let now = cx.background_executor().now();
-        let since = self.drilled.and_then(|(at, _)| {
-            let since = now.saturating_duration_since(at);
-            (since < drill::stagger_end()).then_some(since)
-        });
+        let reduced = cx.reduce_motion();
+        let since = (!reduced)
+            .then(|| {
+                self.drilled.and_then(|(at, _)| {
+                    let since = now.saturating_duration_since(at);
+                    (since < drill::stagger_end()).then_some(since)
+                })
+            })
+            .flatten();
         if since.is_some() {
             window.request_animation_frame();
         } else {
@@ -918,13 +952,6 @@ impl Render for SettingsWindow {
         let problem = kept(&ElementId::from("settings-problem"), problem, window, cx);
         let p = palette(cx);
         let nav = self.nav(since, cx);
-        let bloom_colour = transition(
-            ElementId::from("settings-page-bloom"),
-            page_bloom_colour(page),
-            Transition::new(BLOOM_FADE).easing(crate::widgets::motion::decelerate()),
-            window,
-            cx,
-        );
         let content = SmoothScroll::new(
             ("settings-page-scroll", self.page_ix),
             &self.page_scroll,
@@ -976,10 +1003,15 @@ impl Render for SettingsWindow {
         // body rise 10 DIPs as they fade in, together (40 ms in, 200 ms).
         let quiet = self.quiet_switches;
         let page_area = page_in(page_area, "page-in", switched, quiet);
-        let out = self.leaving.as_ref().and_then(|l| {
-            let t = now.saturating_duration_since(l.since).as_secs_f32() / PAGE_OUT.as_secs_f32();
-            (t < 1.0).then(|| 1.0 - crate::widgets::motion::decelerate_at(t))
-        });
+        let out = (!reduced)
+            .then(|| {
+                self.leaving.as_ref().and_then(|l| {
+                    let t = now.saturating_duration_since(l.since).as_secs_f32()
+                        / PAGE_OUT.as_secs_f32();
+                    (t < 1.0).then(|| 1.0 - crate::widgets::motion::decelerate_at(t))
+                })
+            })
+            .flatten();
         let leaving = match (out, &self.leaving) {
             (Some(opacity), Some(l)) => {
                 window.request_animation_frame();
@@ -990,9 +1022,7 @@ impl Render for SettingsWindow {
                 None
             }
         };
-        // The page on its layer: lighter than the Mica, rounded top-left corner, restrained
-        // tile-hue ambient light behind the page title.
-        let bloom_alpha = if p.dark { 0.24 } else { 0.20 };
+        // The page on its layer: lighter than the Mica, rounded top-left corner.
         let layer = v_flex()
             .relative()
             .flex_1()
@@ -1004,16 +1034,6 @@ impl Render for SettingsWindow {
             .border_color(p.layer_stroke)
             .rounded_tl(px(crate::theme::RADIUS_SURFACE))
             .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .w(px(520.0))
-                    .h(px(260.0))
-                    .overflow_hidden()
-                    .child(glow(380.0, -40.0, 420.0, bloom_colour.opacity(bloom_alpha))),
-            )
             .children(leaving)
             // While first run isn't done, Home's bar, unfolding above the page's title and
             // folding away once "Done" has been pressed.
@@ -1115,6 +1135,6 @@ pub(crate) fn switch(
     Toggle::new(key, title)
         .checked(on)
         .disabled(disabled)
-        .test_selector(setting_selector(key))
+        .setting_selector(key)
         .on_change(move |v, _, cx| changed(v, cx))
 }

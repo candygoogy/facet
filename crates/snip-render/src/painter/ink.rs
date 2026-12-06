@@ -38,9 +38,9 @@ use std::rc::Rc;
 use snip_geometry::{PointF, RectF};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_ELLIPSE,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_QUADRATIC_BEZIER_SEGMENT, ID2D1Factory1,
-    ID2D1GeometryRealization, ID2D1PathGeometry1, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_QUADRATIC_BEZIER_SEGMENT, ID2D1Factory1, ID2D1GeometryRealization,
+    ID2D1PathGeometry1, ID2D1StrokeStyle,
 };
 
 use super::{Painter, rect};
@@ -254,16 +254,16 @@ impl<'a> Painter<'a> {
             if !self.visible(reach) {
                 continue;
             }
-            let hash = kept.map_or_else(|| points_hash(chunk), |(_, h)| h);
-            let key = key(hash, chunk.len(), width, highlighter, tolerance);
             // The stroke in progress has no summary; its last chunk grows until it has all
-            // its segments (the tools repaint it whole then).
+            // its segments (the tools repaint it whole then). Skip hashing while growing.
             let growing = summary.is_none() && start == last && chunk.len() <= CHUNK;
             let kept = if growing {
                 curve_geometry(&self.target.res.factory, chunk)
                     .map(Kept::Plain)
                     .map_err(win("render: ink"))
             } else {
+                let hash = kept.map_or_else(|| points_hash(chunk), |(_, h)| h);
+                let key = key(hash, chunk.len(), width, highlighter, tolerance);
                 self.finished_chunk(key, chunk, width, tolerance, &style)
             };
             match kept {
@@ -328,10 +328,7 @@ impl<'a> Painter<'a> {
 
     /// The scale of the current transform (painters only move and scale).
     pub(crate) fn scale(&self) -> f32 {
-        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
-        // SAFETY: `m` is a live local of the right type.
-        unsafe { self.target.res.ctx.GetTransform(&mut m) };
-        m.M11.abs()
+        self.transform[0].abs()
     }
 
     /// Paints with `f` into a layer limited to `bounds`, blended over what was there with
@@ -374,15 +371,22 @@ fn curve_geometry(
                 sink.AddLine(v(*last));
             } else {
                 sink.AddLine(mid(chunk[0], chunk[1]));
-                let quads: Vec<D2D1_QUADRATIC_BEZIER_SEGMENT> = chunk
-                    .windows(2)
-                    .skip(1)
-                    .map(|w| D2D1_QUADRATIC_BEZIER_SEGMENT {
+                let mut buf = [D2D1_QUADRATIC_BEZIER_SEGMENT::default(); 64];
+                let mut len = 0;
+                for w in chunk.windows(2).skip(1) {
+                    buf[len] = D2D1_QUADRATIC_BEZIER_SEGMENT {
                         point1: v(w[0]),
                         point2: mid(w[0], w[1]),
-                    })
-                    .collect();
-                sink.AddQuadraticBeziers(&quads);
+                    };
+                    len += 1;
+                    if len == buf.len() {
+                        sink.AddQuadraticBeziers(&buf);
+                        len = 0;
+                    }
+                }
+                if len > 0 {
+                    sink.AddQuadraticBeziers(&buf[..len]);
+                }
                 sink.AddLine(v(*last));
             }
             sink.EndFigure(D2D1_FIGURE_END_OPEN);

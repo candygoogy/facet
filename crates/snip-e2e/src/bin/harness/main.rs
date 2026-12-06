@@ -93,6 +93,7 @@ pub(crate) fn capture_bar_model(m: &snip_geometry::Monitor) -> snip_render::Bar 
         true,
         RECORD_SWITCH,
         false,
+        true,
     )
 }
 
@@ -197,7 +198,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 args.soak.hours = value
                     .parse()
                     .ok()
-                    .filter(|h: &f64| *h > 0.0)
+                    .filter(|h: &f64| h.is_finite() && *h > 0.0)
                     .ok_or("--hours takes a number above 0")?;
             }
             "--interval-minutes" => {
@@ -877,10 +878,15 @@ fn e2e(args: &Args) -> Result<bool, String> {
     )
 }
 
-/// Deletes the scratch folder. SNIP_E2E_KEEP=1 keeps it (snip's logs, captures of the
-/// pattern only) for a failure to be read; whoever sets it deletes the folder afterwards.
+/// Deletes the scratch folder. `SNIP_E2E_KEEP=1` (any non-empty value other than `"0"`)
+/// keeps it (snip's logs, captures of the pattern only) for a failure to be read; whoever
+/// sets it deletes the folder afterwards.
+fn keep_scratch_value(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|s| !s.is_empty() && s != "0")
+}
+
 fn remove_scratch(dir: &Path) {
-    if std::env::var_os("SNIP_E2E_KEEP").is_none() {
+    if !keep_scratch_value(std::env::var_os("SNIP_E2E_KEEP").as_deref()) {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -1204,6 +1210,7 @@ fn overlay_toolbar(
             false,
             false,
             text,
+            snip_render::RecordAction::Hidden,
         )
     };
     let place = |size| {
@@ -1825,6 +1832,7 @@ fn editor_row(ctx: &Ctx, h: isize) -> Result<(Rect, u32, snip_render::Bar), Stri
         false,
         // The settings turn text on: Scan text, at rest, is on the row and moves the tools.
         snip_render::TextTools::Off,
+        snip_render::RecordAction::Hidden,
     );
     let row =
         snip_render::command_row(&bar, client.width() as i32).translate(client.left, client.top);
@@ -2021,15 +2029,21 @@ fn differs(a: [u8; 4], b: [u8; 4]) -> bool {
     (0..3).any(|i| (i16::from(a[i]) - i16::from(b[i])).abs() > PROBE_TOLERANCE)
 }
 
-/// Runs the benchmark; whatever happens, the clipboard is emptied, the scratch folder
-/// deleted, and the pattern captures Snipping Tool saved in the Screenshots folder removed.
+/// Runs the benchmark; whatever happens, a panic included, the clipboard is emptied, the
+/// scratch folder deleted (unless `SNIP_E2E_KEEP` is set, as for `e2e`), and the pattern
+/// captures Snipping Tool saved in the Screenshots folder removed.
 fn bench(args: &Args) -> Result<bool, String> {
     let real_shots = snip_win::screenshots_folder().ok();
     let shots_before = real_shots.as_deref().map(list_files).unwrap_or_default();
     let mut notes = Vec::new();
-    let result = bench_runs(args);
-    sys::empty_clipboard();
-    let _ = std::fs::remove_dir_all(&args.dir);
+    let result = snip_e2e::rec_guard::run_then_clean(
+        &mut Vec::new(),
+        |_| bench_runs(args),
+        || {
+            sys::empty_clipboard();
+            remove_scratch(&args.dir);
+        },
+    );
     if let Some(folder) = &real_shots {
         let (deleted, left) = delete_new_screenshots(folder, &shots_before);
         if deleted > 0 {
@@ -2143,16 +2157,25 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         };
         let end = Instant::now() + Duration::from_secs(2);
         let mut shown = None;
+        let mut frames = 0u32;
+        let mut last_px = None;
         while Instant::now() < end && shown.is_none() {
-            if let Some((t, px)) = dda.next(50, probe.0, probe.1)?
-                && differs(px, probe_expected)
-            {
-                shown = Some(t);
+            if let Some((t, px)) = dda.next(50, probe.0, probe.1)? {
+                frames += 1;
+                last_px = Some(px);
+                if differs(px, probe_expected) {
+                    shown = Some(t);
+                }
             }
         }
         let Some(shown) = shown else {
             missed += 1;
-            println!("run={run} overlay=timeout");
+            let visible = snip
+                .as_ref()
+                .is_some_and(|s| sys::any_visible(s.pid(), OVERLAY));
+            println!(
+                "run={run} overlay=timeout frames={frames} last={last_px:?} expected={probe_expected:?} overlay_visible={visible}"
+            );
             sys::press_key(0x1B);
             continue;
         };
@@ -2252,14 +2275,14 @@ fn idle(pid: u32, minutes: u32) -> Vec<String> {
         private.push(mb);
         lines.push(format!(
             "idle minute={minute} private_mb={mb:.1} cpu_ms={:.1}",
-            (cpu - last_cpu) as f64 / 10_000.0
+            cpu.saturating_sub(last_cpu) as f64 / 10_000.0
         ));
         last_cpu = cpu;
     }
     if let (Some(first), Some(last)) = (private.first(), private.last()) {
         lines.push(format!(
             "idle_private_mb first={first:.1} last={last:.1} idle_cpu_ms_total={:.1} minutes={minutes}",
-            (last_cpu - cpu_start) as f64 / 10_000.0
+            last_cpu.saturating_sub(cpu_start) as f64 / 10_000.0
         ));
     }
     lines
@@ -2314,6 +2337,15 @@ mod tests {
         assert!(parse(&["--gap-seconds", "-1"]).is_err());
         assert!(parse(&["--gap-seconds", "1.5"]).is_err());
         assert!(parse(&["--gap-seconds"]).is_err());
+    }
+
+    #[test]
+    fn keep_scratch_ignores_unset_empty_and_zero() {
+        use std::ffi::OsStr;
+        assert!(!keep_scratch_value(None));
+        assert!(!keep_scratch_value(Some(OsStr::new(""))));
+        assert!(!keep_scratch_value(Some(OsStr::new("0"))));
+        assert!(keep_scratch_value(Some(OsStr::new("1"))));
     }
 
     /// Core's bar has the Snip and Record switch, which moves More tools;

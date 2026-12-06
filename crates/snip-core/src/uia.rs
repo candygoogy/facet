@@ -229,13 +229,11 @@ impl Tree {
         if !bounds.contains(p) {
             return None;
         }
-        let at = |i: &usize| self.elements[*i].rect.contains(p);
-        let all: Vec<usize> = (0..self.elements.len()).collect();
-        all.iter()
+        let len = self.elements.len();
+        (0..len)
             .rev()
-            .find(|i| at(i) && self.elements[**i].role != Role::ToolBar)
-            .or_else(|| all.iter().rev().find(|i| at(i)))
-            .copied()
+            .find(|&i| self.elements[i].rect.contains(p) && self.elements[i].role != Role::ToolBar)
+            .or_else(|| (0..len).rev().find(|&i| self.elements[i].rect.contains(p)))
     }
 
     /// The window (of `windows`) an element shows on: the one its top-level ancestor's
@@ -375,7 +373,11 @@ fn bar_element(key: Key, name: &'static str, rect: Rect) -> Element {
 fn push_bar(out: &mut Vec<Element>, bar: &Bar, group: Group, name: &'static str, video: bool) {
     let parent = out.len();
     out.push(bar_element(Key::Bar(group), name, bar.rect));
-    for c in bar.controls.iter().filter(|c| !c.tooltip.is_empty()) {
+    for c in bar
+        .controls
+        .iter()
+        .filter(|c| !c.tooltip.is_empty() && c.id != ControlId::InstantRecordBadge)
+    {
         let at = out.len();
         out.push(element(c, group, parent, video, bar));
         if group == Group::Bar && bar.menu.open && bar.menu.button == c.id {
@@ -390,7 +392,7 @@ fn push_bar(out: &mut Vec<Element>, bar: &Bar, group: Group, name: &'static str,
 pub(crate) fn tree(inputs: &Inputs<'_>) -> Tree {
     let mut elements = Vec::new();
     if let Some(bar) = inputs.bar {
-        let picker = bar.controls.iter().any(|c| c.id == ControlId::Back);
+        let picker = bar.controls.iter().any(|c| c.id == ControlId::ColorFormat);
         let name = if picker {
             COLOR_PICKER_TOOLBAR
         } else {
@@ -1181,19 +1183,16 @@ impl Uia {
             keyboard,
             video,
         } = view;
-        let old = {
+        // Swap the model and compute event diffs in a single lock acquisition; release the
+        // mutex before raising any UIA event (callbacks may re-enter providers on this thread).
+        let any_root = self.roots.first().map(|&(h, _)| h);
+        let (focus, changed, main) = {
             let Ok(mut m) = self.shared.lock() else {
                 return;
             };
             m.windows = windows;
-            std::mem::replace(&mut m.tree, tree)
-        };
-        // Events only while a client listens: [`Uia::keep`] checked it before this sync.
-        let Some(&(any_root, _)) = self.roots.first() else {
-            return;
-        };
-        let (focus, changed, windows) = {
-            let Ok(m) = self.shared.lock() else {
+            let old = std::mem::replace(&mut m.tree, tree);
+            let Some(any_root) = any_root else {
                 return;
             };
             let t = &m.tree;
@@ -1228,7 +1227,15 @@ impl Uia {
                     }
                 }
             }
-            (focus, changed, m.windows.clone())
+            let main = m
+                .windows
+                .iter()
+                .find(|(h, _)| self.roots.iter().any(|(r, _)| r == h))
+                .map_or(any_root, |(h, _)| *h);
+            (focus, changed, main)
+        };
+        let Some(any_root) = any_root else {
+            return;
         };
         let note_root = |w: isize| {
             self.roots
@@ -1259,10 +1266,6 @@ impl Uia {
                 }
             }
         }
-        let main = windows
-            .iter()
-            .find(|(h, _)| self.roots.iter().any(|(r, _)| r == h))
-            .map_or(any_root, |(h, _)| *h);
         let Some(r) = note_root(main) else { return };
         if video.is_some() && video != self.said.video && self.said.video.is_some() {
             let text = if video == Some(true) {
@@ -1340,7 +1343,7 @@ mod tests {
 
     use snip_draw::{Tool, default_style};
     use snip_geometry::{Mode, Monitor, MonitorId};
-    use snip_render::{TextTools, ToolbarKind, capture_bar, markup_toolbar};
+    use snip_render::{RecordAction, TextTools, ToolbarKind, capture_bar, markup_toolbar};
 
     use super::*;
 
@@ -1378,7 +1381,7 @@ mod tests {
 
     #[test]
     fn the_capture_bar_reads_with_the_sheets_names_roles_states_and_bounds() {
-        let bar = capture_bar(&monitor(), Mode::Rectangle, true, true, false);
+        let bar = capture_bar(&monitor(), Mode::Rectangle, true, true, false, false);
         let t = tree(&inputs(Some(&bar), None, false));
         assert_eq!(
             names(&t),
@@ -1422,7 +1425,7 @@ mod tests {
 
     #[test]
     fn the_record_side_names_its_drop_down_and_close_as_the_sheet_does() {
-        let bar = capture_bar(&monitor(), Mode::Rectangle, false, true, true);
+        let bar = capture_bar(&monitor(), Mode::Rectangle, false, true, true, false);
         let t = tree(&inputs(Some(&bar), None, true));
         assert_eq!(
             names(&t),
@@ -1439,7 +1442,7 @@ mod tests {
 
     #[test]
     fn the_open_menu_hangs_under_its_button_and_its_highlight_has_the_focus() {
-        let mut bar = capture_bar(&monitor(), Mode::Window, false, false, false);
+        let mut bar = capture_bar(&monitor(), Mode::Window, false, false, false, false);
         bar.menu.open = true;
         bar.menu.highlight = Some(ControlId::ModeFullScreen);
         let mut i = inputs(Some(&bar), None, false);
@@ -1465,7 +1468,7 @@ mod tests {
 
     #[test]
     fn the_quick_markup_toolbar_reads_each_button_and_follows_the_focus() {
-        let bar = capture_bar(&monitor(), Mode::Rectangle, true, false, false);
+        let bar = capture_bar(&monitor(), Mode::Rectangle, true, false, false, false);
         let toolbar = markup_toolbar(
             ToolbarKind::Overlay,
             100,
@@ -1474,6 +1477,7 @@ mod tests {
             false,
             true,
             TextTools::Hidden,
+            RecordAction::Hidden,
         );
         let mut i = inputs(Some(&bar), Some(&toolbar), false);
         i.focus = Some(ControlId::Undo);
@@ -1517,6 +1521,31 @@ mod tests {
     }
 
     #[test]
+    fn unified_overlay_toolbar_exposes_start_recording_to_narrator() {
+        let bar = capture_bar(&monitor(), Mode::Rectangle, false, true, false, true);
+        let toolbar = markup_toolbar(
+            ToolbarKind::Overlay,
+            100,
+            Tool::Select,
+            &default_style(),
+            false,
+            false,
+            TextTools::Off,
+            RecordAction::Available,
+        );
+        let t = tree(&inputs(Some(&bar), Some(&toolbar), false));
+        let top = t.find(Key::Bar(Group::Toolbar)).unwrap();
+        assert_eq!(t.elements[top].name, MARKUP_TOOLBAR);
+        let rec = t
+            .find(Key::Control(Group::Toolbar, ControlId::RecordSelection))
+            .expect("Start recording button in UIA tree");
+        assert_eq!(t.elements[rec].name, "Start recording");
+        assert_eq!(t.elements[rec].role, Role::Button);
+        assert_eq!(t.elements[rec].access_key.as_deref(), Some("Alt, V"));
+        assert!(t.elements[rec].enabled);
+    }
+
+    #[test]
     fn window_mode_reads_the_highlighted_window_by_its_title_and_focuses_it() {
         let w = WindowInfo {
             id: 42,
@@ -1541,7 +1570,7 @@ mod tests {
 
     #[test]
     fn each_window_holds_the_elements_on_it_and_a_hit_finds_the_control_before_its_bar() {
-        let bar = capture_bar(&monitor(), Mode::Rectangle, false, false, false);
+        let bar = capture_bar(&monitor(), Mode::Rectangle, false, false, false, false);
         let t = tree(&inputs(Some(&bar), None, false));
         let left = monitor().bounds;
         let right = Rect {
@@ -1640,6 +1669,38 @@ mod tests {
         assert_eq!(
             freeform.text(),
             "Freeform selection area changed dimensions to 30 and 20 pixels."
+        );
+    }
+
+    #[test]
+    fn text_extractor_button_and_submode_back_are_named_for_narrator() {
+        let cap = capture_bar(&monitor(), Mode::Rectangle, true, true, false, true);
+        let t = tree(&inputs(Some(&cap), None, false));
+        let btn = get(&t, "Text extractor");
+        assert_eq!(btn.role, Role::Button);
+        assert_eq!(btn.access_key.as_deref(), Some("Alt, T, E"));
+
+        let ext = snip_render::extractor_bar(&monitor(), false, true, false, true);
+        let t = tree(&inputs(Some(&ext), None, false));
+        assert_eq!(t.elements[0].name, OVERLAY_TOOLBAR);
+        let back = get(&t, "Back to main screen capture controls");
+        assert_eq!(back.role, Role::Button);
+    }
+
+    #[test]
+    fn instant_record_badge_is_excluded_from_uia_tree() {
+        let bar = capture_bar(&monitor(), Mode::Rectangle, false, false, true, false);
+        assert!(
+            bar.controls
+                .iter()
+                .any(|c| c.id == ControlId::InstantRecordBadge),
+            "test expects instant-record bar to contain the badge"
+        );
+        let t = tree(&inputs(Some(&bar), None, true));
+        assert!(
+            t.find(Key::Control(Group::Bar, ControlId::InstantRecordBadge))
+                .is_none(),
+            "non-interactive InstantRecordBadge must not be exposed as a UIA button"
         );
     }
 }

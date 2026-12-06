@@ -295,10 +295,14 @@ fn prepare(b: &Bitmap, tile: &Tile, max_side: u32) -> Result<Prepared, OcrError>
 
 /// The lines and words of `result`.
 fn read_result(result: &OcrResult) -> windows::core::Result<Recognised> {
-    let mut out = Recognised::default();
-    for line in &result.Lines()? {
-        let mut words = Vec::new();
-        for w in &line.Words()? {
+    let lines = result.Lines()?;
+    let mut out = Recognised {
+        lines: Vec::with_capacity(lines.Size().unwrap_or(0) as usize),
+    };
+    for line in &lines {
+        let line_words = line.Words()?;
+        let mut words = Vec::with_capacity(line_words.Size().unwrap_or(0) as usize);
+        for w in &line_words {
             let r = w.BoundingRect()?;
             words.push(Word {
                 text: w.Text()?.to_string_lossy(),
@@ -364,7 +368,7 @@ fn software_bitmap(
     let out_row = out_w * 4;
     let side = m * 4;
     // One row of the margin's colour, which every margin pixel is copied from.
-    let blank: Vec<u8> = fill.iter().copied().cycle().take(out_row).collect();
+    let blank = fill.repeat(out_w);
     let copied = {
         // SAFETY: Windows gave `data` as `capacity` writable bytes, valid while `reference`
         // is open, which it is until after this block; nothing else touches them meanwhile.
@@ -391,11 +395,14 @@ fn software_bitmap(
         })
     };
     // The bitmap stays locked until both are closed, and a locked bitmap cannot be read.
-    let closed = reference.Close().and_then(|()| buffer.Close());
+    let ref_closed = reference.Close();
+    let buf_closed = buffer.Close();
     if !copied {
         return Err(bad());
     }
-    closed.map_err(failed("ocr: unlocking the bitmap"))?;
+    ref_closed
+        .and(buf_closed)
+        .map_err(failed("ocr: unlocking the bitmap"))?;
     Ok(bitmap)
 }
 
@@ -408,25 +415,49 @@ fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
         h: ((src.height() as f32 * s).round() as u32).max(1),
     };
     let mut out = Bitmap::new(size);
-    let max_x = (src.width().max(1) - 1) as f32;
-    let max_y = (src.height().max(1) - 1) as f32;
+    let max_xi = src.width().max(1) - 1;
+    let max_yi = src.height().max(1) - 1;
+    let (max_x, max_y) = (max_xi as f32, max_yi as f32);
+    let src_left = src.left.max(0) as u32;
+    let src_top = src.top.max(0) as u32;
+    let inv_s = 1.0 / s;
+    let x_map: Vec<(u32, u32, f32)> = (0..size.w)
+        .map(|x| {
+            let fx = ((x as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_x);
+            let x0 = fx as u32;
+            let x1 = (x0 + 1).min(max_xi);
+            (src_left + x0, src_left + x1, fx - x0 as f32)
+        })
+        .collect();
+    let row_stride = b.size.w as usize * 4;
     // Outside the bitmap, which a valid tile never reaches, reads as white.
-    let at = |x: u32, y: u32| {
-        b.pixel(src.left as u32 + x, src.top as u32 + y)
-            .unwrap_or([255; 4])
+    let pixel_on = |row: Option<&[u8]>, x: u32| -> [u8; 4] {
+        row.and_then(|r| {
+            let i = x as usize * 4;
+            r.get(i..i + 4)?.try_into().ok()
+        })
+        .unwrap_or([255; 4])
     };
-    for (i, px) in out.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (x, y) = ((i % size.w as usize) as f32, (i / size.w as usize) as f32);
-        let fx = ((x + 0.5) / s - 0.5).clamp(0.0, max_x);
-        let fy = ((y + 0.5) / s - 0.5).clamp(0.0, max_y);
-        let (x0, y0) = (fx as u32, fy as u32);
-        let (x1, y1) = ((x0 + 1).min(max_x as u32), (y0 + 1).min(max_y as u32));
-        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-        let (a, bb, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-        for k in 0..4 {
-            let top = a[k] as f32 + (bb[k] as f32 - a[k] as f32) * tx;
-            let bottom = c[k] as f32 + (d[k] as f32 - c[k] as f32) * tx;
-            px[k] = (top + (bottom - top) * ty).round() as u8;
+    let out_stride = size.w as usize * 4;
+    for (y, out_row) in out.bgra.chunks_exact_mut(out_stride).enumerate() {
+        let fy = ((y as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_y);
+        let y0 = fy as u32;
+        let y1 = (y0 + 1).min(max_yi);
+        let ty = fy - y0 as f32;
+        let r0 = (src_top + y0) as usize * row_stride;
+        let r1 = (src_top + y1) as usize * row_stride;
+        let row0 = b.bgra.get(r0..r0 + row_stride);
+        let row1 = b.bgra.get(r1..r1 + row_stride);
+        for (px, &(x0, x1, tx)) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&x_map) {
+            let a = pixel_on(row0, x0);
+            let bb = pixel_on(row0, x1);
+            let c = pixel_on(row1, x0);
+            let d = pixel_on(row1, x1);
+            for k in 0..4 {
+                let top = a[k] as f32 + (bb[k] as f32 - a[k] as f32) * tx;
+                let bottom = c[k] as f32 + (d[k] as f32 - c[k] as f32) * tx;
+                px[k] = (top + (bottom - top) * ty).round() as u8;
+            }
         }
     }
     out
@@ -532,5 +563,30 @@ mod tests {
             .collect();
         let wanted: Vec<String> = lines.iter().map(|(_, text)| squash(text)).collect();
         assert_eq!(read, wanted);
+    }
+
+    #[test]
+    fn enlarge_preserves_corners_and_interpolates_smoothly() {
+        let mut b = Bitmap::new(Size { w: 4, h: 4 });
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let at = ((y * 4 + x) * 4) as usize;
+                b.bgra[at..at + 4].copy_from_slice(&[(x * 80) as u8, (y * 80) as u8, 128, 255]);
+            }
+        }
+        let tile = Tile {
+            source: Rect {
+                left: 1,
+                top: 1,
+                right: 3,
+                bottom: 3,
+            },
+            scale: 2.0,
+        };
+        let big = enlarge(&b, &tile);
+        assert_eq!(big.size, Size { w: 4, h: 4 });
+        assert_eq!(big.pixel(0, 0), Some([80, 80, 128, 255]));
+        assert_eq!(big.pixel(3, 3), Some([160, 160, 128, 255]));
+        assert_eq!(big.pixel(1, 0), Some([100, 80, 128, 255]));
     }
 }

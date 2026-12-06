@@ -63,6 +63,8 @@ impl Folder {
             out_path: self.rec().join("Screen Recording test.mp4"),
             thumbnail_path: self.0.join("notifications").join("t.png"),
             review: false,
+            from_start_bar: true,
+            bar_reveal_delay_ms: 0,
         }
     }
 }

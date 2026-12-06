@@ -8,7 +8,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Entity, IntoElement as _, ParentElement as _, SharedString,
 };
 
-use super::{Model, setting_selector};
+use super::Model;
 use crate::client::data_dir;
 use crate::widgets::card::{SettingsCard, SummaryCard, chevron};
 use crate::widgets::controls::PushButton;
@@ -18,8 +18,12 @@ use crate::widgets::icon::{AppIcon, glyph};
 const LICENCES_FILE: &str = "THIRD-PARTY.txt";
 /// The program's name as About shows it.
 const NAME: &str = "Facet";
-/// The line under the name, after the version.
-const TAGLINE: &str = "every screenshot, instantly";
+/// The version and tagline line under the name, built at compile time.
+const VERSION_LINE: &str = concat!(
+    "Version ",
+    env!("CARGO_PKG_VERSION"),
+    " \u{b7} every screenshot, instantly"
+);
 /// How long the Copy version button says "Copied".
 const COPIED_FOR: Duration = Duration::from_millis(1600);
 
@@ -35,22 +39,18 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let logs_text: SharedString = m
         .logs_note
         .clone()
-        .unwrap_or_else(|| "What Facet writes while it runs, the last 7 days".into());
+        .unwrap_or_else(|| "Diagnostic logs from the last 7 days".into());
     let licences_text: SharedString = m
         .licences_note
         .clone()
-        .unwrap_or_else(|| "The licences of the open-source software in Facet".into());
+        .unwrap_or_else(|| "Open-source licences used in Facet".into());
 
     let summary = {
         let model = model.clone();
         SummaryCard::new("about.summary", NAME)
             .large_title()
-            .lead(AppIcon::new(40.0).lifted())
-            .lead_glow(gpui::rgb(0x4db4f8).into())
-            .description(format!(
-                "Version {} \u{b7} {TAGLINE}",
-                env!("CARGO_PKG_VERSION")
-            ))
+            .lead(AppIcon::new(40.0))
+            .description(VERSION_LINE)
             .child(
                 // "Copied" swaps in as the renderer's Copied check does, the button as wide
                 // as "Copy version" throughout.
@@ -58,7 +58,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     .icon(glyph::COPY)
                     .label("Copy version")
                     .swaps_to(glyph::CHECK, "Copied", copied)
-                    .test_selector(setting_selector("about.copy_version"))
+                    .setting_selector("about.copy_version")
                     .on_click(move |_, _, cx| copy_version(&model, cx)),
             )
     };
@@ -71,7 +71,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         )
         .icon(glyph::DOCUMENT)
         .description(licences_text)
-        .test_selector(setting_selector("about.licences"))
+        .setting_selector("about.licences")
         .on_click(move |_, _, cx| open_licences(&model, cx))
         .child(chevron(cx))
     };
@@ -83,7 +83,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .child(
                 PushButton::new("open-logs")
                     .label("Open log folder")
-                    .test_selector(setting_selector("about.logs"))
+                    .setting_selector("about.logs")
                     .on_click(move |_, _, cx| open_logs(&model, cx)),
             )
     };
@@ -128,7 +128,7 @@ fn open_logs(model: &Entity<Model>, cx: &mut App) {
             cx.open_with_system(&dir);
             None
         }
-        Some(_) => Some("No logs yet: Facet writes them while it runs"),
+        Some(_) => Some("No logs yet"),
         None => Some("The log folder is unknown"),
     };
     model.update(cx, |m, cx| {
@@ -146,9 +146,7 @@ fn open_licences(model: &Entity<Model>, cx: &mut App) {
             cx.open_with_system(&file);
             None
         }
-        _ => Some(format!(
-            "{LICENCES_FILE} is missing: it ships beside facet-ui.exe in a release build"
-        )),
+        _ => Some(format!("{LICENCES_FILE} isn\u{2019}t beside facet-ui.exe")),
     };
     model.update(cx, |m, cx| {
         m.licences_note = note.map(SharedString::from);

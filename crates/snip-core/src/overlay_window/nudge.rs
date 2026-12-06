@@ -52,6 +52,8 @@ impl State {
         if to != from {
             (self.move_cursor)(to);
         }
+        // Arrow nudges suppress magnetic snapping until the mouse moves 3 DIP.
+        self.magnetic_nudged(to);
         // The lens shows at once, and stays a moment after the last key.
         self.lens_nudged(Some(to));
         true

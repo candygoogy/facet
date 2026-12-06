@@ -182,6 +182,11 @@ impl Overlay {
         self.state.borrow_mut().on_key(vk, NO_MODS)
     }
 
+    /// Triggers cursor-trap breakout (`promote_to_focused`) from Core's tests.
+    pub(crate) fn promote_to_focused_for_tests(&mut self) {
+        self.state.borrow_mut().promote_to_focused();
+    }
+
     /// The open capture bar's Snip and Record switch: `None` without one, else whether it
     /// is on its Record side.
     pub(crate) fn video_switch_for_tests(&self) -> Option<bool> {
@@ -226,6 +231,8 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.foreground = || 0;
     state.desktop_check = || true;
     state.full_screen_check = || false;
+    state.take_foreground = |_| true;
+    state.free_clip = || {};
     // The warm-up's show and hide are recorded, never made.
     state.place = record_place;
     // As if shown: the marks come with the first frame.

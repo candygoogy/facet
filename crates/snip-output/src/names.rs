@@ -142,4 +142,21 @@ mod tests {
             dir.join("Screenshot 2026-11-18 214500.png")
         );
     }
+
+    #[test]
+    fn dotfiles_extensionless_and_multi_dot_clashes_number_cleanly() {
+        let dir = Path::new(r"D:\shots");
+        assert_eq!(
+            unique_path(dir, ".png", |p| p == dir.join(".png")),
+            dir.join(".png (2)")
+        );
+        assert_eq!(
+            unique_path(dir, "Screenshot", |p| p == dir.join("Screenshot")),
+            dir.join("Screenshot (2)")
+        );
+        assert_eq!(
+            unique_path(dir, "shot.v1.png", |p| p == dir.join("shot.v1.png")),
+            dir.join("shot.v1 (2).png")
+        );
+    }
 }

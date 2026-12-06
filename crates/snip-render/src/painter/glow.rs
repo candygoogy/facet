@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::core::Interface;
 
-use super::{CONIC_SIDE, Painter, rect, rounded};
+use super::{CONIC_SIDE, Painter, add_lines_chunked, rect, rounded};
 use crate::renderer::win;
 
 impl Painter<'_> {
@@ -115,24 +115,55 @@ impl Painter<'_> {
             (rect_of(ri, b, ri + w, b + w), point(ri, b)),
         ];
         let shows = |band: &Rect| !band.is_empty() && self.visible(RectF::from(*band));
-        let sides: Vec<_> = sides.into_iter().filter(|s| shows(&s.0)).collect();
-        let corners: Vec<_> = corners.into_iter().filter(|c| shows(&c.0)).collect();
-        if sides.is_empty() && corners.is_empty() {
+        let mut sides_len = 0;
+        let mut sides_vis = [(Rect::default(), vec2!(0.0, 0.0), vec2!(0.0, 0.0)); 4];
+        for s in sides {
+            if shows(&s.0) {
+                sides_vis[sides_len] = s;
+                sides_len += 1;
+            }
+        }
+        let mut corners_len = 0;
+        let mut corners_vis = [(Rect::default(), vec2!(0.0, 0.0)); 4];
+        for c in corners {
+            if shows(&c.0) {
+                corners_vis[corners_len] = c;
+                corners_len += 1;
+            }
+        }
+        if sides_len == 0 && corners_len == 0 {
             return;
         }
         let ctx = self.target.res.ctx.clone();
         let rt: &ID2D1RenderTarget = &ctx;
-        let stops = gradient_stops(stops, rgb);
+        let [r_c, g_c, b_c] = rgb.map(|c| f32::from(c) / 255.0);
+        let to_stop = |&(position, alpha): &(f32, f32)| D2D1_GRADIENT_STOP {
+            position: position.clamp(0.0, 1.0),
+            color: D2D1_COLOR_F {
+                r: r_c,
+                g: g_c,
+                b: b_c,
+                a: alpha.clamp(0.0, 1.0),
+            },
+        };
+        let mut stack_stops = [D2D1_GRADIENT_STOP::default(); 20];
+        let heap_stops: Vec<D2D1_GRADIENT_STOP>;
+        let stops: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack_stops.len() {
+            for (dst, s) in stack_stops.iter_mut().zip(stops) {
+                *dst = to_stop(s);
+            }
+            &stack_stops[..stops.len()]
+        } else {
+            heap_stops = stops.iter().map(to_stop).collect();
+            &heap_stops
+        };
         // SAFETY: plain calls on live objects of this device between BeginDraw and EndDraw;
         // the stops outlive the call that copies them.
         let drawn = unsafe {
             (|| -> windows::core::Result<()> {
-                let collection: ID2D1GradientStopCollection = rt.CreateGradientStopCollection(
-                    &stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                )?;
-                for (band, start, end) in sides {
+                let collection: ID2D1GradientStopCollection =
+                    rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                for &(band, start, end) in &sides_vis[..sides_len] {
                     let brush = rt.CreateLinearGradientBrush(
                         &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                             startPoint: start,
@@ -144,7 +175,7 @@ impl Painter<'_> {
                     brush.SetOpacity(opacity.min(1.0));
                     ctx.FillRectangle(&rect(RectF::from(band)), &brush);
                 }
-                for (square, centre) in corners {
+                for &(square, centre) in &corners_vis[..corners_len] {
                     let brush = rt.CreateRadialGradientBrush(
                         &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
                             center: centre,
@@ -202,7 +233,6 @@ impl Painter<'_> {
             vec2!(around.right, around.bottom),
             vec2!(around.left, around.bottom),
         ];
-        let outline: Vec<_> = points.iter().map(|p| vec2!(p.x, p.y)).collect();
         let res = &self.target.res;
         // SAFETY: the geometry is filled and closed before it is used; the point arrays
         // outlive the calls that read them.
@@ -213,9 +243,9 @@ impl Painter<'_> {
                 sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
                 sink.AddLines(&corners[1..]);
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                if let [first, rest @ ..] = outline.as_slice() {
-                    sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLines(rest);
+                if let [first, rest @ ..] = points {
+                    sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
+                    add_lines_chunked(&sink, rest);
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 }
                 sink.Close()?;
@@ -263,21 +293,4 @@ fn rect_of(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         right,
         bottom,
     }
-}
-
-/// The gradient stops of `stops` (position, alpha) in `rgb`, with straight alpha.
-fn gradient_stops(stops: &[(f32, f32)], rgb: [u8; 3]) -> Vec<D2D1_GRADIENT_STOP> {
-    let [r, g, b] = rgb.map(|c| f32::from(c) / 255.0);
-    stops
-        .iter()
-        .map(|&(position, alpha)| D2D1_GRADIENT_STOP {
-            position: position.clamp(0.0, 1.0),
-            color: D2D1_COLOR_F {
-                r,
-                g,
-                b,
-                a: alpha.clamp(0.0, 1.0),
-            },
-        })
-        .collect()
 }

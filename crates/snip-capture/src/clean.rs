@@ -131,8 +131,9 @@ enum Work {
     Forget,
 }
 
+static WORKER: OnceLock<Option<Sender<Work>>> = OnceLock::new();
+
 fn worker() -> Option<&'static Sender<Work>> {
-    static WORKER: OnceLock<Option<Sender<Work>>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
             let (tx, rx) = mpsc::channel();
@@ -152,7 +153,8 @@ pub(crate) fn queue(job: Job) -> bool {
 
 /// Forgets what the worker keeps per monitor. Call it when the display layout changes.
 pub fn forget_monitors() {
-    if let Some(w) = worker() {
+    // Only signal an already-started worker; avoid spawning one when nothing is cached yet.
+    if let Some(Some(w)) = WORKER.get() {
         let _ = w.send(Work::Forget);
     }
 }

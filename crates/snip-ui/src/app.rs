@@ -54,6 +54,8 @@ enum Event {
 struct State {
     windows: HashMap<Kind, Opened>,
     theme: Theme,
+    /// Shared Core pipe client resolved once on the read-ahead thread.
+    core: Arc<CoreClient>,
     /// How long the program stays once its last window has closed.
     linger: Duration,
     /// Whether the platform holds the GPU, as snip last asked (GPUI's test platform cannot
@@ -77,6 +79,7 @@ struct Opened {
 /// What [`read_ahead`] reads.
 struct Reads {
     theme: Theme,
+    core: Arc<CoreClient>,
     settings: Option<SettingsRead>,
 }
 
@@ -94,12 +97,17 @@ pub fn read_ahead(ask: Ask) -> ReadAhead {
             // UISettings on a thread of snip's own, in an apartment of its own.
             let theme = snip_win::with_mta(theme_from_system);
             measure::stamp("theme_read");
+            let core = Arc::new(CoreClient::new());
             let settings = settings.then(|| {
                 let read = SettingsStore::read_ahead();
                 measure::stamp("settings_read");
                 read
             });
-            Reads { theme, settings }
+            Reads {
+                theme,
+                core,
+                settings,
+            }
         });
     if thread.is_err() {
         warn!("start: no reading thread; reading on the UI thread");
@@ -112,6 +120,7 @@ impl ReadAhead {
     fn join(self) -> Reads {
         self.0.and_then(|t| t.join().ok()).unwrap_or_else(|| Reads {
             theme: theme_from_system(),
+            core: Arc::new(CoreClient::new()),
             settings: None,
         })
     }
@@ -150,7 +159,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         let reads = ahead.join();
         theme::apply(reads.theme, cx);
         measure::stamp("theme_applied");
-        install(reads.theme, linger, ask != Ask::Warm, cx);
+        install(reads.theme, reads.core, linger, ask != Ask::Warm, cx);
         // The colour watch starts off this thread, so the first window does not wait for
         // it (its first start takes a few milliseconds). As before, a change between the
         // theme's read and the watch's start is seen only at the next one (dark and light
@@ -180,6 +189,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
                     Event::Colours => cx.update(|cx| {
                         follow_theme(cx);
                         gpui_base::apply_system_reduce_motion(cx);
+                        crate::widgets::tooltip::refresh_tip_delay();
                     }),
                 }
             }
@@ -199,17 +209,21 @@ fn linger_from_env() -> Duration {
 /// Sets up the program's state with `theme` applied, staying `linger` once its last window
 /// has closed; `windowed` when the platform started with the GPU. The program ends only by
 /// [`end_if_idle`].
-fn install(theme: Theme, linger: Duration, windowed: bool, cx: &mut App) {
+fn install(theme: Theme, core: Arc<CoreClient>, linger: Duration, windowed: bool, cx: &mut App) {
     cx.set_quit_mode(QuitMode::Explicit);
     cx.set_global(State {
         windows: HashMap::new(),
         theme,
+        core,
         linger,
         windowed,
         idle: None,
         ending: false,
     });
-    cx.on_window_closed(|cx, _| {
+    cx.on_window_closed(|cx, closed_id| {
+        cx.global_mut::<State>()
+            .windows
+            .retain(|_, opened| opened.handle.window_id() != closed_id);
         if cx.windows().is_empty() {
             let linger = cx.global::<State>().linger;
             // Once the window is gone entirely, its GPU resources with it.
@@ -270,6 +284,7 @@ fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
     }
     follow_theme(cx);
     gpui_base::apply_system_reduce_motion(cx);
+    crate::widgets::tooltip::refresh_tip_delay();
     Some(cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())))
 }
 
@@ -332,13 +347,18 @@ fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, c
 /// waiting silently. Core's state is asked off the UI thread; a Core that doesn't answer
 /// opens the page itself as it starts (Home and Settings start it).
 fn welcome_if_setup_due(cx: &mut App) {
+    let core = Arc::clone(&cx.global::<State>().core);
     cx.spawn(async move |cx| {
         let due = cx
             .background_executor()
-            .spawn(async move { setup_due(CoreClient::new().status()) })
+            .spawn(async move { setup_due(core.status()) })
             .await;
         if due {
-            cx.update(|cx| show(Open::FirstRun, None, None, cx));
+            cx.update(|cx| {
+                if !cx.global::<State>().ending && !cx.windows().is_empty() {
+                    show(Open::FirstRun, None, None, cx);
+                }
+            });
         }
     })
     .detach();
@@ -414,7 +434,11 @@ fn open_window(
 ) -> Result<Opened, String> {
     // Each window reads the settings file as it opens (Core may have changed it while the
     // program was idle); only the program's first window takes the read made ahead.
-    let mut store = Some(settings.map_or_else(SettingsStore::load, SettingsStore::from_read));
+    let core = Arc::clone(&cx.global::<State>().core);
+    let mut store = Some(settings.map_or_else(
+        || SettingsStore::load_with(Box::new((*core).clone())),
+        |ahead| SettingsStore::from_read_with(ahead, Box::new((*core).clone())),
+    ));
     // The Welcome page's settings, read once: they size its window and fill it.
     let (width, height, resizable) = layout(open, store.as_ref());
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
@@ -449,12 +473,22 @@ fn open_window(
                 if let Some(after) = measure {
                     report_first_frames(window, after);
                 }
-                let store = store.take().unwrap_or_else(SettingsStore::load);
+                let store = store
+                    .take()
+                    .unwrap_or_else(|| SettingsStore::load_with(Box::new((*core).clone())));
                 let content: AnyView = match open {
                     Open::Home | Open::Settings(_) => {
-                        let core = Arc::new(CoreClient::new());
+                        let link = Arc::clone(&core) as Arc<dyn crate::client::CoreLink>;
+                        let reload_core = Arc::clone(&core);
                         let view = cx.new(|cx| {
-                            MainWindow::new(core, store, SettingsStore::load, open, window, cx)
+                            MainWindow::new(
+                                link,
+                                store,
+                                move || SettingsStore::load_with(Box::new((*reload_core).clone())),
+                                open,
+                                window,
+                                cx,
+                            )
                         });
                         main = Some(view.downgrade());
                         view.into()
@@ -469,6 +503,7 @@ fn open_window(
                     cx.observe_window_activation(window, |_, window, cx| {
                         if window.is_window_active() {
                             gpui_base::apply_system_reduce_motion(cx);
+                            crate::widgets::tooltip::refresh_tip_delay();
                         }
                     })
                     .detach();
@@ -533,12 +568,16 @@ mod tests {
 
     const STAY: Duration = Duration::from_secs(60);
 
+    fn test_core() -> Arc<CoreClient> {
+        Arc::new(CoreClient::on_pipe(String::new()))
+    }
+
     /// The program's state on GPUI's test platform (no window on the screen), started with
     /// the GPU, staying [`STAY`] after its last window.
     fn start(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            install(theme_from_system(), STAY, true, cx);
+            install(theme_from_system(), test_core(), STAY, true, cx);
         });
     }
 
@@ -631,7 +670,7 @@ mod tests {
     fn a_warm_start_waits_headless_for_its_first_window(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            install(theme_from_system(), STAY, false, cx);
+            install(theme_from_system(), test_core(), STAY, false, cx);
             go_idle(WARM_LINGER, cx);
         });
         assert_eq!(state(cx), (false, true, false));

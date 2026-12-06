@@ -86,10 +86,7 @@ impl Readback {
         // TODO(F7 observe): Freeform: result outside the shape (here: transparent).
         let all_black = match &self.region {
             Region::Rect(_) => !self.lit,
-            Region::Path(p) => {
-                keep_inside(&mut bitmap, &p.mask());
-                is_all_black(&bitmap)
-            }
+            Region::Path(p) => !keep_inside(&mut bitmap, &p.mask()),
         };
         Ok(Some(Picture { bitmap, all_black }))
     }
@@ -109,11 +106,12 @@ pub fn read_region(frozen: &Frozen, region: &Region) -> Result<Bitmap, CaptureEr
 /// True when every pixel is black (alpha is not looked at), as protected content and a
 /// screen that is off come out. True for an empty bitmap.
 pub fn is_all_black(b: &Bitmap) -> bool {
+    const RGB_MASK: u32 = 0x00ff_ffff;
     b.bgra
         .as_chunks::<4>()
         .0
         .iter()
-        .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+        .all(|p| u32::from_le_bytes(*p) & RGB_MASK == 0)
 }
 
 /// Copies `pixels`, BGRA rows covering `part` and `pitch` bytes apart, into `out`, which
@@ -135,6 +133,21 @@ fn paste(out: &mut Bitmap, bounds: Rect, part: Rect, pixels: &[u8], pitch: usize
     // compiler turns into wide loads and stores.
     const ALPHA: u32 = 0xff00_0000;
     let mut colour = 0u32;
+    if part == bounds && pitch == row && pixels.len() >= out.bgra.len() {
+        let src = &pixels[..out.bgra.len()];
+        for (d, s) in out
+            .bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            let px = u32::from_le_bytes(*s);
+            colour |= px;
+            *d = (px | ALPHA).to_le_bytes();
+        }
+        return colour & !ALPHA != 0;
+    }
     for i in 0..part.height() as usize {
         let start = (y0 + i) * stride + x * 4;
         let (Some(src), Some(dst)) = (
@@ -157,8 +170,11 @@ fn paste(out: &mut Bitmap, bounds: Rect, part: Rect, pixels: &[u8], pitch: usize
     colour & !ALPHA != 0
 }
 
-/// Clears every pixel of `b` where `mask` (the same size) has alpha 0.
-fn keep_inside(b: &mut Bitmap, mask: &Bitmap) {
+/// Clears every pixel of `b` where `mask` (the same size) has alpha 0. Returns true when at
+/// least one kept pixel is not black (fusing the mask and non-black check into one pass).
+fn keep_inside(b: &mut Bitmap, mask: &Bitmap) -> bool {
+    const RGB_MASK: u32 = 0x00ff_ffff;
+    let mut colour = 0u32;
     for (px, m) in b
         .bgra
         .as_chunks_mut::<4>()
@@ -168,8 +184,11 @@ fn keep_inside(b: &mut Bitmap, mask: &Bitmap) {
     {
         if m[3] == 0 {
             *px = [0; 4];
+        } else {
+            colour |= u32::from_le_bytes(*px);
         }
     }
+    colour & RGB_MASK != 0
 }
 
 #[cfg(test)]
@@ -234,9 +253,16 @@ mod tests {
         let mut out = Bitmap::new(b.size());
         let (pixels, pitch) = frame(b, 8);
         paste(&mut out, b, b, &pixels, pitch);
-        keep_inside(&mut out, &path.mask());
+        let lit = keep_inside(&mut out, &path.mask());
+        assert!(lit);
         assert_eq!(out.pixel(2, 2), Some([2, 2, 7, 255]));
         assert_eq!(out.pixel(19, 19), Some([0, 0, 0, 0]));
+        // When only pixels outside the path were non-black, `keep_inside` reports all black.
+        let mut only_outside = Bitmap::new(b.size());
+        let last = only_outside.bgra.len() - 4;
+        only_outside.bgra[last..].copy_from_slice(&[50, 60, 70, 255]);
+        assert!(!keep_inside(&mut only_outside, &path.mask()));
+        assert!(is_all_black(&only_outside));
     }
 
     #[test]

@@ -19,6 +19,7 @@ fn bar_at(scale: u32, mode: Mode, video_selected: bool) -> Bar {
         true,
         true,
         video_selected,
+        false,
     )
 }
 
@@ -67,6 +68,7 @@ fn bar_is_centred_and_scaled() {
         false,
         false,
         false,
+        false,
     );
     assert_eq!(stage_1.rect.width(), 233);
     assert_eq!(stage_1.menu.rect.left, stage_1.rect.left);
@@ -80,7 +82,7 @@ fn bar_is_centred_and_scaled() {
 #[test]
 fn bar_follows_the_monitor() {
     let m = monitor(rect(-1920, 100, 0, 1180), 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, true, false);
+    let bar = capture_bar(&m, Mode::Rectangle, true, true, false, false);
     assert_eq!(bar.rect.top, 116);
     // Equal margins, to the pixel when the bar's width is odd.
     let (left_margin, right_margin) = (bar.rect.left + 1920, -bar.rect.right);
@@ -144,7 +146,7 @@ fn states_follow_the_arguments() {
 #[test]
 fn video_controls_absent_when_unavailable() {
     let m = monitor(rect(0, 0, 1920, 1080), 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, false, false);
+    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let ids: Vec<ControlId> = bar.controls.iter().map(|c| c.id).collect();
     assert_eq!(
         ids,
@@ -414,7 +416,7 @@ fn bar_picture(bar: &Bar, size: Size, dark: bool, focus: Option<ControlId>) -> B
 /// Video pressed, Quick markup disabled; keyboard focus goes on Close.
 fn closed_bar() -> Bar {
     let m = monitor(rect(0, 0, 400, 80), 100);
-    let mut bar = capture_bar(&m, Mode::Rectangle, true, true, false);
+    let mut bar = capture_bar(&m, Mode::Rectangle, true, true, false, false);
     for c in &mut bar.controls {
         c.state = match c.id {
             ControlId::ModeMenu => ControlState::Hovered,
@@ -430,7 +432,7 @@ fn closed_bar() -> Bar {
 /// Freeform disabled.
 fn open_menu() -> Bar {
     let m = monitor(rect(0, 0, 400, 240), 100);
-    let mut bar = capture_bar(&m, Mode::Rectangle, true, true, true);
+    let mut bar = capture_bar(&m, Mode::Rectangle, true, true, true, false);
     bar.click(centre_of(&bar, ControlId::ModeMenu));
     bar.hover(Some(centre_of(&bar, ControlId::ModeWindow)));
     bar

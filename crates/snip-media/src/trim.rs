@@ -376,29 +376,45 @@ impl VideoIn {
                 Some(b) => b.Unlock2D().map_err(mf("Unlock2D")),
                 None => src.Unlock().map_err(mf("Unlock")),
             };
-            let pitch = pitch as isize;
-            // Luma rows, then the chroma rows after the buffer's full height.
-            let row = |y: usize| -> *const u8 {
-                let line = if y < h { y } else { full.h as usize + (y - h) };
-                first.offset(line as isize * pitch)
-            };
+            let pitch_u = usize::try_from(pitch).ok();
             let begin = start as usize;
-            let end = begin + length as usize;
-            let within = |p: *const u8| {
-                let p = p as usize;
-                p >= begin && p + w <= end
+            let end = begin.checked_add(length as usize);
+            let row_offset = |y: usize, stride_u: usize| -> Option<usize> {
+                let line = if y < h { y } else { full.h as usize + (y - h) };
+                let off = line.checked_mul(stride_u)?;
+                (first as usize).checked_add(off)
             };
-            if pitch < w as isize || !(0..h + h / 2).all(|y| within(row(y))) {
+            let valid = !first.is_null()
+                && !start.is_null()
+                && pitch_u.is_some_and(|p| p >= w)
+                && end.is_some_and(|end| {
+                    let stride_u = pitch_u.unwrap_or(0);
+                    (0..h + h / 2).all(|y| {
+                        row_offset(y, stride_u)
+                            .and_then(|addr| {
+                                addr.checked_add(w)
+                                    .map(|r_end| addr >= begin && r_end <= end)
+                            })
+                            .unwrap_or(false)
+                    })
+                });
+            if !valid {
                 let _ = unlock();
                 return Err(MediaError::Encoder(
                     "trim: the decoded picture's layout is unexpected".into(),
                 ));
             }
+            let stride_u = pitch_u.unwrap_or(0);
             let copied = MFCreateMemoryBuffer(len).and_then(|buf| {
                 let mut p = std::ptr::null_mut();
                 buf.Lock(&mut p, None, None)?;
-                for y in 0..h + h / 2 {
-                    std::ptr::copy_nonoverlapping(row(y), p.add(y * w), w);
+                if stride_u == w && full.h as usize == h {
+                    std::ptr::copy_nonoverlapping(first, p, bytes);
+                } else {
+                    for y in 0..h + h / 2 {
+                        let line = if y < h { y } else { full.h as usize + (y - h) };
+                        std::ptr::copy_nonoverlapping(first.add(line * stride_u), p.add(y * w), w);
+                    }
                 }
                 buf.Unlock()?;
                 buf.SetCurrentLength(len)?;
@@ -528,7 +544,11 @@ impl AudioIn {
                 .map_err(mf("ConvertToContiguousBuffer"))?;
             let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
             src.Lock(&mut p, None, Some(&mut len)).map_err(mf("Lock"))?;
-            let frames = len as usize / self.block;
+            let frames = if p.is_null() {
+                0
+            } else {
+                len as usize / self.block
+            };
             let part = audio_cut(time, frames, self.rate, t0, t1).map(|(from, n)| {
                 let bytes = n * self.block;
                 let copied = MFCreateMemoryBuffer(bytes as u32).and_then(|buf| {

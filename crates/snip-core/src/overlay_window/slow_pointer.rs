@@ -30,7 +30,7 @@ use tracing::info;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
-    RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE,
+    RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE,
     RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::ClipCursor;
@@ -300,11 +300,24 @@ impl Drop for Clip {
     }
 }
 
+/// How raw mouse input is registered for this process (Windows allows one registration per
+/// `(USAGE_PAGE_GENERIC, USAGE_MOUSE)` pair).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RawMode {
+    #[default]
+    Off,
+    /// Foreground-only (`dwFlags = 0`, `hwndTarget = NULL`): for the slow pointer.
+    Foreground,
+    /// Background (`RIDEV_INPUTSINK`, `hwndTarget = overlay window`): for cursor-trap
+    /// breakout while an overlay is open without focus.
+    InputSink(isize),
+}
+
 /// The overlay's registration for the mouse's raw input, while a capture shows; removed on
 /// drop.
 #[derive(Debug, Default)]
 pub(super) struct RawInput {
-    registered: bool,
+    mode: RawMode,
 }
 
 /// The generic desktop page and its mouse usage (HID usage tables).
@@ -316,19 +329,52 @@ impl RawInput {
     /// of the overlay's while it is in the foreground, nothing otherwise (no
     /// `RIDEV_INPUTSINK`). True when it is read.
     pub(super) fn register(&mut self) -> bool {
-        if !self.registered {
-            self.registered = set_raw_mouse(false);
+        if self.mode == RawMode::Foreground {
+            return true;
         }
-        self.registered
+        if matches!(self.mode, RawMode::InputSink(_)) {
+            self.remove();
+        }
+        if set_raw_mouse(RAWINPUTDEVICE_FLAGS(0), HWND::default()) {
+            self.mode = RawMode::Foreground;
+            true
+        } else {
+            false
+        }
     }
 
+    /// Raw mouse input comes to `hwnd` even while another program holds the foreground
+    /// (`RIDEV_INPUTSINK`), to detect a foreground game pinning the pointer.
+    pub(super) fn register_input_sink(&mut self, hwnd: HWND) -> bool {
+        let target = hwnd.0 as isize;
+        if self.mode == RawMode::InputSink(target) {
+            return true;
+        }
+        if self.mode != RawMode::Off {
+            self.remove();
+        }
+        if set_raw_mouse(RIDEV_INPUTSINK, hwnd) {
+            self.mode = RawMode::InputSink(target);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True while foreground raw mouse input is registered for the slow pointer.
     pub(super) fn registered(&self) -> bool {
-        self.registered
+        self.mode == RawMode::Foreground
+    }
+
+    /// True while background raw mouse input (`RIDEV_INPUTSINK`) is registered for cursor-trap
+    /// detection.
+    pub(super) fn input_sink(&self) -> bool {
+        matches!(self.mode, RawMode::InputSink(_))
     }
 
     pub(super) fn remove(&mut self) {
-        if std::mem::take(&mut self.registered) {
-            set_raw_mouse(true);
+        if std::mem::take(&mut self.mode) != RawMode::Off {
+            set_raw_mouse(RIDEV_REMOVE, HWND::default());
         }
     }
 }
@@ -340,22 +386,21 @@ impl Drop for RawInput {
 }
 
 /// Registers raw mouse input for this process, or removes it; true when Windows took it.
-fn set_raw_mouse(remove: bool) -> bool {
+fn set_raw_mouse(flags: RAWINPUTDEVICE_FLAGS, target: HWND) -> bool {
     let device = RAWINPUTDEVICE {
         usUsagePage: USAGE_PAGE_GENERIC,
         usUsage: USAGE_MOUSE,
-        dwFlags: if remove {
-            RIDEV_REMOVE
-        } else {
-            RAWINPUTDEVICE_FLAGS(0)
-        },
-        // No target: the focus's window when registered; required when removed.
-        hwndTarget: HWND::default(),
+        dwFlags: flags,
+        // No target for foreground-only or removal; target window for `RIDEV_INPUTSINK`.
+        hwndTarget: target,
     };
     // SAFETY: one live, fully set structure, with its size.
     let done = unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) };
     if let Err(e) = &done {
-        info!(remove, "overlay: raw mouse input not registered: {e}");
+        info!(
+            flags = flags.0,
+            "overlay: raw mouse input not registered: {e}"
+        );
     }
     done.is_ok()
 }
@@ -425,6 +470,9 @@ impl State {
     /// the foreground).
     pub(super) fn update_slow_pointer(&mut self) {
         if !self.raw_input.registered() {
+            if self.slow.on() {
+                self.release_slow();
+            }
             return;
         }
         let Some(s) = &self.session else {

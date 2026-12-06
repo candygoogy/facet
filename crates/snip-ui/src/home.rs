@@ -581,22 +581,22 @@ impl Home {
 
     /// Shows Core's state, or that Core can't be reached.
     fn show_status(&mut self, status: Option<Reply>, cx: &mut Context<Self>) {
+        let (problem, paused, setup_done) = match status {
+            Some(Reply::Status {
+                paused,
+                first_run_done,
+                ..
+            }) => (None, Some(paused), Some(first_run_done)),
+            _ => (Some(SharedString::from(NOT_RUNNING)), None, None),
+        };
+        if self.problem == problem && self.paused == paused && self.setup_done == setup_done {
+            return;
+        }
         self.change(
-            |home| match status {
-                Some(Reply::Status {
-                    paused,
-                    first_run_done,
-                    ..
-                }) => {
-                    home.problem = None;
-                    home.paused = Some(paused);
-                    home.setup_done = Some(first_run_done);
-                }
-                _ => {
-                    home.problem = Some(NOT_RUNNING.into());
-                    home.paused = None;
-                    home.setup_done = None;
-                }
+            |home| {
+                home.problem = problem;
+                home.paused = paused;
+                home.setup_done = setup_done;
             },
             cx,
         );
@@ -711,11 +711,20 @@ impl Home {
                     // Core asks about unsaved editors before it ends; this window closes.
                     MenuEntry::Item(MenuItem::new(QUIT).glyph(glyph::POWER).on_select({
                         let core = Arc::clone(&core);
-                        move |_, cx| {
-                            if let Err(e) = core.send(Request::Quit) {
-                                warn!("quit not sent: {e:?}");
-                            }
-                            cx.quit();
+                        move |window, cx| {
+                            let core = Arc::clone(&core);
+                            window.remove_window();
+                            cx.spawn(async move |cx| {
+                                let sent = cx
+                                    .background_executor()
+                                    .spawn(async move { core.send(Request::Quit) })
+                                    .await;
+                                if let Err(e) = sent {
+                                    warn!("quit not sent: {e:?}");
+                                }
+                                cx.update(|cx| cx.quit());
+                            })
+                            .detach();
                         }
                     })),
                 ]
@@ -767,20 +776,23 @@ impl Home {
         // a divider New's Ctrl+N ("in this window"), which still works then, so stays full.
         let row = || div().flex().items_center().gap(px(10.0));
         let mut global = row().opacity(keys_alpha);
-        let caps = |shortcut: &str| {
-            let selector = keys_selector(shortcut);
-            div()
-                .debug_selector(move || selector)
-                .child(Keycaps::new(keys_of(shortcut)))
-        };
         if let Some(key) = &self.key {
-            global = global.child(caps(key));
+            let key_for_sel = key.clone();
+            global = global.child(
+                div()
+                    .debug_selector(move || keys_selector(&key_for_sel))
+                    .child(Keycaps::new(keys_of(key))),
+            );
         }
         if self.print_screen {
             if self.key.is_some() {
                 global = global.child("or");
             }
-            global = global.child(caps("PrtScn"));
+            global = global.child(
+                div()
+                    .debug_selector(|| keys_selector("PrtScn"))
+                    .child(Keycaps::new(vec![SharedString::new_static("PrtScn")])),
+            );
         }
         let any_global = self.key.is_some() || self.print_screen;
         let keys = div()

@@ -109,28 +109,68 @@ const EDGE: f32 = 2.0;
 /// A line that continues in the tile beside it (their heights overlapping by more than
 /// half of the smaller one) becomes one line, its words left to right. Lines left without
 /// words are dropped.
-pub fn merge_tiles(parts: Vec<(Tile, Recognised)>) -> Recognised {
+pub fn merge_tiles(mut parts: Vec<(Tile, Recognised)>) -> Recognised {
+    if parts.len() == 1
+        && let Some((tile, found)) = parts.pop()
+    {
+        let identity = tile.source.left == 0 && tile.source.top == 0 && tile.scale == 1.0;
+        let lines = found
+            .lines
+            .into_iter()
+            .filter(|l| !l.words.is_empty())
+            .map(|line| {
+                if identity {
+                    line
+                } else {
+                    Line {
+                        words: line
+                            .words
+                            .into_iter()
+                            .map(|w| to_picture(w, &tile))
+                            .collect(),
+                    }
+                }
+            })
+            .collect();
+        return Recognised { lines };
+    }
     let sources: Vec<Rect> = parts.iter().map(|(t, _)| t.source).collect();
     let mut lines: Vec<Joined> = Vec::new();
+    // Only words that overlap at least one later tile can ever duplicate a word from a later
+    // tile, so `kept` holds the overlap strips instead of every word of every tile.
     let mut kept: Vec<Word> = Vec::new();
     for (me, (tile, found)) in parts.into_iter().enumerate() {
-        let mut fresh = Vec::new();
+        let earlier = &sources[..me];
+        let later = &sources[me + 1..];
+        let edges = InnerEdges::for_tile(&tile.source, &sources);
+        let has_side_by_side = earlier.iter().any(|a| side_by_side(a, &tile.source));
+        let mut fresh = Vec::with_capacity(found.lines.len());
         for line in found.lines {
             let words: Vec<Word> = line
                 .words
                 .into_iter()
                 .map(|w| to_picture(w, &tile))
-                .filter(|w| !cut_at_inner_edge(w, &tile.source, &sources))
-                .filter(|w| !kept.iter().any(|k| same_word(k, w)))
+                .filter(|w| !edges.cuts(w, &tile.source))
+                .filter(|w| {
+                    !overlaps_any(&w.rect, earlier) || !kept.iter().any(|k| same_word(k, w))
+                })
                 .collect();
             if !words.is_empty() {
                 fresh.push(words);
             }
         }
         // Words of the same tile are never duplicates of each other.
-        kept.extend(fresh.iter().flatten().cloned());
+        if !later.is_empty() {
+            kept.extend(
+                fresh
+                    .iter()
+                    .flatten()
+                    .filter(|w| overlaps_any(&w.rect, later))
+                    .cloned(),
+            );
+        }
         for words in fresh {
-            join_or_add(&mut lines, words, me, &sources);
+            join_or_add(&mut lines, words, me, &sources, has_side_by_side);
         }
     }
     Recognised {
@@ -138,27 +178,55 @@ pub fn merge_tiles(parts: Vec<(Tile, Recognised)>) -> Recognised {
     }
 }
 
-/// A line of the result, with the tiles its words came from.
+/// True when `r` overlaps any tile rectangle in `tiles`.
+fn overlaps_any(r: &RectF, tiles: &[Rect]) -> bool {
+    tiles.iter().any(|t| {
+        r.left < t.right as f32
+            && r.right > t.left as f32
+            && r.top < t.bottom as f32
+            && r.bottom > t.top as f32
+    })
+}
+
+/// A line of the result, with the tiles its words came from and its cached vertical span.
 struct Joined {
     words: Vec<Word>,
     tiles: Vec<usize>,
+    top: f32,
+    bottom: f32,
 }
 
 /// Adds the line `words` from tile `me`, joined to a line of the tile beside it when they
 /// are one line.
-fn join_or_add(lines: &mut Vec<Joined>, words: Vec<Word>, me: usize, sources: &[Rect]) {
+fn join_or_add(
+    lines: &mut Vec<Joined>,
+    words: Vec<Word>,
+    me: usize,
+    sources: &[Rect],
+    has_side_by_side: bool,
+) {
     let (top, bottom) = span(&words);
+    if !has_side_by_side {
+        lines.push(Joined {
+            words,
+            tiles: vec![me],
+            top,
+            bottom,
+        });
+        return;
+    }
     let beside = |t: &usize| matches!((sources.get(*t), sources.get(me)), (Some(a), Some(b)) if side_by_side(a, b));
     let target = lines.iter_mut().find(|l| {
-        let (t, b) = span(&l.words);
         !l.tiles.contains(&me)
             && l.tiles.iter().any(beside)
-            && bottom.min(b) - top.max(t) > (bottom - top).min(b - t) / 2.0
+            && bottom.min(l.bottom) - top.max(l.top) > (bottom - top).min(l.bottom - l.top) / 2.0
     });
     match target {
         Some(l) => {
             for w in words {
                 if !l.words.iter().any(|k| same_word(k, &w)) {
+                    l.top = l.top.min(w.rect.top);
+                    l.bottom = l.bottom.max(w.rect.bottom);
                     l.words.push(w);
                 }
             }
@@ -168,6 +236,8 @@ fn join_or_add(lines: &mut Vec<Joined>, words: Vec<Word>, me: usize, sources: &[
         None => lines.push(Joined {
             words,
             tiles: vec![me],
+            top,
+            bottom,
         }),
     }
 }
@@ -188,25 +258,89 @@ fn side_by_side(a: &Rect, b: &Rect) -> bool {
         && b.left <= a.right
 }
 
-/// True when `w`, found in the tile `me`, lies in the overlap with a neighbouring tile and
-/// touches `me`'s edge there: it may be cut, and the neighbour sees it whole.
-fn cut_at_inner_edge(w: &Word, me: &Rect, sources: &[Rect]) -> bool {
-    let r = &w.rect;
-    let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-    let f = |v: i32| v as f32;
-    sources.iter().filter(|n| *n != me).any(|n| {
-        let in_rows = cy >= f(n.top) && cy < f(n.bottom);
-        let in_columns = cx >= f(n.left) && cx < f(n.right);
-        // The neighbour on the right, left, below and above.
-        let right = n.left > me.left && n.left < me.right && n.right > me.right;
-        let left = n.right < me.right && n.right > me.left && n.left < me.left;
-        let below = n.top > me.top && n.top < me.bottom && n.bottom > me.bottom;
-        let above = n.bottom < me.bottom && n.bottom > me.top && n.top < me.top;
-        (in_rows && right && r.right >= f(me.right) - EDGE && r.left >= f(n.left))
-            || (in_rows && left && r.left <= f(me.left) + EDGE && r.right <= f(n.right))
-            || (in_columns && below && r.bottom >= f(me.bottom) - EDGE && r.top >= f(n.top))
-            || (in_columns && above && r.top <= f(me.top) + EDGE && r.bottom <= f(n.bottom))
-    })
+/// Precomputed overlapping neighbours of one tile, for fast inner-edge cut tests.
+struct InnerEdges {
+    right: Vec<Rect>,
+    left: Vec<Rect>,
+    below: Vec<Rect>,
+    above: Vec<Rect>,
+}
+
+impl InnerEdges {
+    fn for_tile(me: &Rect, sources: &[Rect]) -> Self {
+        let mut out = Self {
+            right: Vec::new(),
+            left: Vec::new(),
+            below: Vec::new(),
+            above: Vec::new(),
+        };
+        for &n in sources {
+            if n == *me {
+                continue;
+            }
+            if n.left > me.left && n.left < me.right && n.right > me.right {
+                out.right.push(n);
+            }
+            if n.right < me.right && n.right > me.left && n.left < me.left {
+                out.left.push(n);
+            }
+            if n.top > me.top && n.top < me.bottom && n.bottom > me.bottom {
+                out.below.push(n);
+            }
+            if n.bottom < me.bottom && n.bottom > me.top && n.top < me.top {
+                out.above.push(n);
+            }
+        }
+        out
+    }
+
+    /// True when `w`, found in the tile `me`, lies in the overlap with a neighbouring tile and
+    /// touches `me`'s edge there: it may be cut, and the neighbour sees it whole.
+    fn cuts(&self, w: &Word, me: &Rect) -> bool {
+        let r = &w.rect;
+        let f = |v: i32| v as f32;
+        if r.right >= f(me.right) - EDGE && !self.right.is_empty() {
+            let cy = (r.top + r.bottom) / 2.0;
+            if self
+                .right
+                .iter()
+                .any(|n| cy >= f(n.top) && cy < f(n.bottom) && r.left >= f(n.left))
+            {
+                return true;
+            }
+        }
+        if r.left <= f(me.left) + EDGE && !self.left.is_empty() {
+            let cy = (r.top + r.bottom) / 2.0;
+            if self
+                .left
+                .iter()
+                .any(|n| cy >= f(n.top) && cy < f(n.bottom) && r.right <= f(n.right))
+            {
+                return true;
+            }
+        }
+        if r.bottom >= f(me.bottom) - EDGE && !self.below.is_empty() {
+            let cx = (r.left + r.right) / 2.0;
+            if self
+                .below
+                .iter()
+                .any(|n| cx >= f(n.left) && cx < f(n.right) && r.top >= f(n.top))
+            {
+                return true;
+            }
+        }
+        if r.top <= f(me.top) + EDGE && !self.above.is_empty() {
+            let cx = (r.left + r.right) / 2.0;
+            if self
+                .above
+                .iter()
+                .any(|n| cx >= f(n.left) && cx < f(n.right) && r.bottom <= f(n.bottom))
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// `w`, found in `tile`, with its rectangle in the picture's pixels.
@@ -431,6 +565,101 @@ mod tests {
         assert_eq!(
             texts(&merged),
             [vec!["Seven", "blue", "lanterns", "drift"], vec!["past"]]
+        );
+    }
+
+    #[test]
+    fn single_tile_drops_empty_lines_and_keeps_identity_rects() {
+        let t = tile(0, 0, 100, 50, 1.0);
+        let found = Recognised {
+            lines: vec![
+                Line { words: Vec::new() },
+                Line {
+                    words: vec![word("hello", 5.0, 10.0, 45.0, 25.0)],
+                },
+                Line { words: Vec::new() },
+            ],
+        };
+        let merged = merge_tiles(vec![(t, found)]);
+        assert_eq!(texts(&merged), [["hello"]]);
+        let r = merged.lines[0].words[0].rect;
+        assert_eq!((r.left, r.top, r.right, r.bottom), (5.0, 10.0, 45.0, 25.0));
+    }
+
+    #[test]
+    fn four_tile_grid_dedups_overlaps_and_joins_rows() {
+        let tl = tile(0, 0, 1000, 1000, 1.0);
+        let tr = tile(936, 0, 1936, 1000, 1.0);
+        let bl = tile(0, 936, 1000, 1936, 1.0);
+        let br = tile(936, 936, 1936, 1936, 1.0);
+        let parts = vec![
+            (
+                tl,
+                Recognised {
+                    lines: vec![
+                        Line {
+                            words: vec![
+                                word("top-left", 10.0, 20.0, 90.0, 50.0),
+                                word("mid", 950.0, 20.0, 990.0, 50.0),
+                            ],
+                        },
+                        Line {
+                            words: vec![word("corner", 950.0, 950.0, 990.0, 980.0)],
+                        },
+                    ],
+                },
+            ),
+            (
+                tr,
+                Recognised {
+                    lines: vec![
+                        Line {
+                            words: vec![
+                                word("mid", 14.0, 20.0, 54.0, 50.0),
+                                word("top-right", 100.0, 20.0, 200.0, 50.0),
+                            ],
+                        },
+                        Line {
+                            words: vec![word("corner", 14.0, 950.0, 54.0, 980.0)],
+                        },
+                    ],
+                },
+            ),
+            (
+                bl,
+                Recognised {
+                    lines: vec![
+                        Line {
+                            words: vec![word("corner", 950.0, 14.0, 990.0, 44.0)],
+                        },
+                        Line {
+                            words: vec![word("bot-left", 10.0, 200.0, 90.0, 230.0)],
+                        },
+                    ],
+                },
+            ),
+            (
+                br,
+                Recognised {
+                    lines: vec![
+                        Line {
+                            words: vec![word("corner", 14.0, 14.0, 54.0, 44.0)],
+                        },
+                        Line {
+                            words: vec![word("bot-right", 100.0, 200.0, 200.0, 230.0)],
+                        },
+                    ],
+                },
+            ),
+        ];
+        let merged = merge_tiles(parts);
+        assert_eq!(
+            texts(&merged),
+            [
+                vec!["top-left", "mid", "top-right"],
+                vec!["corner"],
+                vec!["bot-left", "bot-right"],
+            ]
         );
     }
 }

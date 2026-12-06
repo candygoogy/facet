@@ -62,7 +62,19 @@ pub fn move_history(newest: MovePoint) -> Vec<MovePoint> {
     let Ok(n) = usize::try_from(n) else {
         return Vec::new();
     };
-    let found: Vec<MovePoint> = out[..n.min(MOVE_HISTORY)]
+    let slice = &out[..n.min(MOVE_HISTORY)];
+    // The first is the point asked for; anything else is not the history we know.
+    let Some(first) = slice.first() else {
+        return Vec::new();
+    };
+    let first_at = Point {
+        x: from_display(first.x),
+        y: from_display(first.y),
+    };
+    if first_at != newest.at || (newest.time != 0 && first.time != newest.time) {
+        return Vec::new();
+    }
+    slice
         .iter()
         .map(|m| MovePoint {
             at: Point {
@@ -71,14 +83,7 @@ pub fn move_history(newest: MovePoint) -> Vec<MovePoint> {
             },
             time: m.time,
         })
-        .collect();
-    // The first is the point asked for; anything else is not the history we know.
-    match found.first() {
-        Some(first) if first.at == newest.at && (newest.time == 0 || first.time == newest.time) => {
-            found
-        }
-        _ => Vec::new(),
-    }
+        .collect()
 }
 
 /// A screen coordinate as `GetMouseMovePointsEx` takes it: its low 16 bits.
@@ -126,16 +131,13 @@ impl MoveTrail {
     /// yet, oldest first, which it records as used: back from the newest to the first one
     /// used, or to anything older than the newest used.
     pub fn merge(&mut self, history: &[MovePoint]) -> Vec<Point> {
-        let mut fresh: Vec<MovePoint> = history
-            .iter()
-            .take_while(|m| !self.covers(**m))
-            .copied()
-            .collect();
-        fresh.reverse();
-        for m in &fresh {
-            self.record(*m);
+        let count = history.iter().take_while(|m| !self.covers(**m)).count();
+        let mut out = Vec::with_capacity(count);
+        for &m in history[..count].iter().rev() {
+            self.record(m);
+            out.push(m.at);
         }
-        fresh.into_iter().map(|m| m.at).collect()
+        out
     }
 
     /// Records `m` as used.

@@ -168,6 +168,12 @@ pub struct Screenshots {
     /// The tool last chosen on the overlay or in an editor; snip writes it, a moment after
     /// the choice. Default Select (the first time ever).
     pub last_tool: ToolName,
+    /// Combined capture mode: select an area first, then copy, mark up, scan text or record it
+    /// without switching modes upfront. Default off.
+    pub unified_overlay: bool,
+    /// Land selection edges on nearby window or image borders while dragging slowly or on
+    /// release; hold Ctrl to place by hand. Default off.
+    pub magnetic_edges: bool,
 }
 
 impl Default for Screenshots {
@@ -192,6 +198,8 @@ impl Default for Screenshots {
             magnifier_hint_shown: 0,
             start_tool: StartTool::Last,
             last_tool: ToolName::Select,
+            unified_overlay: false,
+            magnetic_edges: false,
         }
     }
 }
@@ -305,6 +313,15 @@ pub enum Notification {
     Card,
 }
 
+impl Notification {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Notification::Windows => "windows",
+            Notification::Card => "card",
+        }
+    }
+}
+
 /// What follows a recording the user stopped, written `review` or `notify`. A recording
 /// that stopped by itself always ends with its message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -315,6 +332,15 @@ pub enum AfterStop {
     Review,
     /// The notice "Screen recording saved", as `[screenshots] notification` says.
     Notify,
+}
+
+impl AfterStop {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            AfterStop::Review => "review",
+            AfterStop::Notify => "notify",
+        }
+    }
 }
 
 /// The colour format "Copy on click" copies in, written `last`, `hex` or `rgb`.
@@ -328,6 +354,16 @@ pub enum PickerCopyFormat {
     Hex,
     /// Always RGB, `rgb(r, g, b)`.
     Rgb,
+}
+
+impl PickerCopyFormat {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            PickerCopyFormat::Last => "last",
+            PickerCopyFormat::Hex => "hex",
+            PickerCopyFormat::Rgb => "rgb",
+        }
+    }
 }
 
 /// When the magnifier shows while a zone is chosen, written `off`, `ctrl` or `auto`.
@@ -344,6 +380,16 @@ pub enum MagnifierMode {
     Ctrl,
     /// By itself, when the pointer slows down during a drag.
     Auto,
+}
+
+impl MagnifierMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            MagnifierMode::Off => "off",
+            MagnifierMode::Ctrl => "ctrl",
+            MagnifierMode::Auto => "auto",
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for MagnifierMode {
@@ -436,6 +482,17 @@ impl StartTool {
             StartTool::Blur => Some(ToolName::Blur),
         }
     }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            StartTool::Last => "last",
+            StartTool::Select => "select",
+            StartTool::Pen => "pen",
+            StartTool::Highlighter => "highlighter",
+            StartTool::Shapes => "shapes",
+            StartTool::Blur => "blur",
+        }
+    }
 }
 
 /// `text` (a settings file) with `key = value` in `[section]`: the key's line rewritten
@@ -445,38 +502,61 @@ impl StartTool {
 /// (`true`, `"hex"`).
 pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let line = format!("{key} = {value}");
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let start = lines.iter().position(|l| is_header(l, section));
-    match start {
-        Some(start) => {
-            let end = section_end(&lines, start);
-            if let Some(i) = (start + 1..end).find(|&i| is_key(&lines[i], key)) {
-                lines[i] = match line_comment(&lines[i]) {
-                    Some((gap, comment)) => {
-                        let gap = if gap.is_empty() { " " } else { gap };
-                        format!("{line}{gap}{comment}")
-                    }
-                    None => line,
-                };
-            } else {
-                let last = (start + 1..end)
-                    .rev()
-                    .find(|&i| !lines[i].trim().is_empty())
-                    .unwrap_or(start);
-                lines.insert(last + 1, line);
+    let mut in_section = false;
+    let mut found_section = false;
+    let mut replace_at = None;
+    let mut insert_after = 0usize;
+    let mut last_non_empty = false;
+    for (i, l) in text.lines().enumerate() {
+        last_non_empty = !l.trim().is_empty();
+        if in_section {
+            if l.trim_start().starts_with('[') {
+                in_section = false;
+            } else if replace_at.is_none() && is_key(l, key) {
+                replace_at = Some(i);
+            } else if last_non_empty {
+                insert_after = i;
             }
-        }
-        None => {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push(format!("[{section}]"));
-            lines.push(line);
+        } else if !found_section && is_header(l, section) {
+            found_section = true;
+            in_section = true;
+            insert_after = i;
         }
     }
-    let mut out = lines.join(newline);
-    out.push_str(newline);
+    let mut out = String::with_capacity(text.len() + section.len() + key.len() + value.len() + 16);
+    let write_kv = |out: &mut String| {
+        out.push_str(key);
+        out.push_str(" = ");
+        out.push_str(value);
+    };
+    for (i, l) in text.lines().enumerate() {
+        if replace_at == Some(i) {
+            write_kv(&mut out);
+            if let Some((gap, comment)) = line_comment(l) {
+                out.push_str(if gap.is_empty() { " " } else { gap });
+                out.push_str(comment);
+            }
+            out.push_str(newline);
+        } else {
+            out.push_str(l);
+            out.push_str(newline);
+            if found_section && replace_at.is_none() && i == insert_after {
+                write_kv(&mut out);
+                out.push_str(newline);
+            }
+        }
+    }
+    if !found_section {
+        if last_non_empty {
+            out.push_str(newline);
+        }
+        out.push('[');
+        out.push_str(section);
+        out.push(']');
+        out.push_str(newline);
+        write_kv(&mut out);
+        out.push_str(newline);
+    }
     out
 }
 
@@ -484,30 +564,35 @@ pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
 /// none. Every other line, comment and blank stays as it was and the line endings are kept;
 /// text without the key comes back unchanged.
 pub fn remove_value(text: &str, section: &str, key: &str) -> String {
+    let mut in_section = false;
+    let mut found_section = false;
+    let mut remove_at = None;
+    for (i, l) in text.lines().enumerate() {
+        if in_section {
+            if l.trim_start().starts_with('[') {
+                break;
+            }
+            if is_key(l, key) {
+                remove_at = Some(i);
+                break;
+            }
+        } else if !found_section && is_header(l, section) {
+            found_section = true;
+            in_section = true;
+        }
+    }
+    let Some(remove_at) = remove_at else {
+        return text.to_owned();
+    };
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<&str> = text.lines().collect();
-    let Some(start) = lines.iter().position(|l| is_header(l, section)) else {
-        return text.to_owned();
-    };
-    let end = section_end(&lines, start);
-    let Some(i) = (start + 1..end).find(|&i| is_key(lines[i], key)) else {
-        return text.to_owned();
-    };
-    lines.remove(i);
-    let mut out = lines.join(newline);
-    out.push_str(newline);
+    let mut out = String::with_capacity(text.len());
+    for (i, l) in text.lines().enumerate() {
+        if i != remove_at {
+            out.push_str(l);
+            out.push_str(newline);
+        }
+    }
     out
-}
-
-/// The index just past the section whose header is at `start`: the next line that starts
-/// with `[`, else the end.
-fn section_end(lines: &[impl AsRef<str>], start: usize) -> usize {
-    lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, l)| l.as_ref().trim_start().starts_with('['))
-        .map_or(lines.len(), |(i, _)| i)
 }
 
 /// Whether `line` is the header of `section`, written as TOML allows: `[name]`,
@@ -586,6 +671,15 @@ pub enum ImageFormat {
     Jpg,
 }
 
+impl ImageFormat {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpg => "jpg",
+        }
+    }
+}
+
 /// Why the settings text could not be used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SettingsError {
@@ -609,6 +703,12 @@ pub enum SettingsError {
 
 /// Reads the settings text. Missing keys take their defaults; unknown keys are ignored.
 pub fn parse(text: &str) -> Result<Settings, SettingsError> {
+    // Fast path: deserialize directly into `Settings` without building an intermediate
+    // `toml::Table` or cloning each section's map. Only on failure do we fall back to the
+    // table walk to report the exact syntax line or offending `section.key`.
+    if let Ok(settings) = toml::from_str::<Settings>(text) {
+        return validate(settings);
+    }
     let table: Table = text.parse().map_err(|e: toml::de::Error| {
         let line = e.span().map_or(0, |span| {
             let before = text.as_bytes().get(..span.start).unwrap_or(text.as_bytes());
@@ -619,15 +719,10 @@ pub fn parse(text: &str) -> Result<Settings, SettingsError> {
             message: e.message().trim().to_owned(),
         }
     })?;
+    parse_table(&table)
+}
 
-    let mut settings = Settings {
-        general: section(&table, "general")?,
-        shortcuts: section(&table, "shortcuts")?,
-        screenshots: section(&table, "screenshots")?,
-        recording: section(&table, "recording")?,
-        text: section(&table, "text")?,
-    };
-
+fn validate(mut settings: Settings) -> Result<Settings, SettingsError> {
     if !matches!(settings.recording.fps, 30 | 60) {
         return Err(SettingsError::Invalid {
             key: "recording.fps".to_owned(),
@@ -636,6 +731,39 @@ pub fn parse(text: &str) -> Result<Settings, SettingsError> {
     }
     settings.screenshots.preview_seconds = settings.screenshots.preview_seconds.clamp(1, 30);
     Ok(settings)
+}
+
+fn parse_table(table: &Table) -> Result<Settings, SettingsError> {
+    let settings = Settings {
+        general: section(table, "general")?,
+        shortcuts: section(table, "shortcuts")?,
+        screenshots: section(table, "screenshots")?,
+        recording: section(table, "recording")?,
+        text: section(table, "text")?,
+    };
+    validate(settings)
+}
+
+/// Mirror of [`General`] that keeps `[general] first_run_done` as `Option<bool>` so
+/// [`first_run`] can validate the entire file and detect an explicit key in one pass.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GeneralFirstRun {
+    start_at_sign_in: bool,
+    tray_icon: bool,
+    first_run_done: Option<bool>,
+}
+
+/// Mirror of [`Settings`] used by [`first_run`] to validate the file without building a
+/// `toml::Table`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct FirstRunProbe {
+    general: GeneralFirstRun,
+    shortcuts: Shortcuts,
+    screenshots: Screenshots,
+    recording: Recording,
+    text: TextRecognition,
 }
 
 /// Where first run stands, as Core decides it once at start from the settings file as it is
@@ -667,18 +795,13 @@ pub fn first_run(file: Option<&str>, logs_exist: bool) -> FirstRun {
             FirstRun::NoFile
         };
     };
-    if parse(text).is_err() {
-        return FirstRun::ExistingInstall;
-    }
-    let Ok(table) = text.parse::<Table>() else {
+    let Ok(probe) = toml::from_str::<FirstRunProbe>(text) else {
         return FirstRun::ExistingInstall;
     };
-    let done = table
-        .get("general")
-        .and_then(toml::Value::as_table)
-        .and_then(|general| general.get("first_run_done"))
-        .and_then(toml::Value::as_bool);
-    match done {
+    if !matches!(probe.recording.fps, 30 | 60) {
+        return FirstRun::ExistingInstall;
+    }
+    match probe.general.first_run_done {
         Some(true) => FirstRun::Done,
         Some(false) => FirstRun::NotDone,
         None => FirstRun::ExistingInstall,
@@ -748,7 +871,21 @@ pub struct MenuKeys {
 impl Shortcuts {
     /// The keys menus show for New screenshot, New recording and Text extractor.
     pub fn menu_keys(&self) -> MenuKeys {
-        let parts = |k: Shortcut| k.to_string().split('+').map(str::to_string).collect();
+        let parts = |k: Shortcut| {
+            let mut out = Vec::with_capacity(5);
+            for (held, name) in [
+                (k.win, "Win"),
+                (k.ctrl, "Ctrl"),
+                (k.alt, "Alt"),
+                (k.shift, "Shift"),
+            ] {
+                if held {
+                    out.push(name.to_owned());
+                }
+            }
+            out.push(k.key.to_string());
+            out
+        };
         MenuKeys {
             screenshot: if self.take_screenshot_key {
                 parts(self.screenshot)
@@ -911,6 +1048,38 @@ mod tests {
         want.text.extractor_auto_copy = true;
         want.text.extractor_remove_line_breaks = false;
         assert_eq!(s, Ok(want));
+    }
+
+    #[test]
+    fn unified_overlay_and_magnetic_edges_default_false() {
+        let def = Settings::default().screenshots;
+        assert!(!def.unified_overlay);
+        assert!(!def.magnetic_edges);
+
+        let parsed = parse("").unwrap().screenshots;
+        assert!(!parsed.unified_overlay);
+        assert!(!parsed.magnetic_edges);
+    }
+
+    #[test]
+    fn unified_overlay_and_magnetic_edges_round_trip_toml() {
+        let mut s = Settings::default();
+        s.screenshots.unified_overlay = true;
+        s.screenshots.magnetic_edges = true;
+
+        let text = to_toml(&s);
+        assert!(text.contains("unified_overlay = true"), "{text}");
+        assert!(text.contains("magnetic_edges = true"), "{text}");
+        assert_eq!(parse(&text), Ok(s));
+
+        // Partial file: setting one leaves the other at its default (false).
+        let one = parse("[screenshots]\nunified_overlay = true\n").unwrap();
+        assert!(one.screenshots.unified_overlay);
+        assert!(!one.screenshots.magnetic_edges);
+
+        let other = parse("[screenshots]\nmagnetic_edges = true\n").unwrap();
+        assert!(!other.screenshots.unified_overlay);
+        assert!(other.screenshots.magnetic_edges);
     }
 }
 

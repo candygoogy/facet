@@ -31,19 +31,38 @@ pub enum TextTools {
     On,
 }
 
+/// Whether the overlay markup toolbar includes the "Start recording" action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordAction {
+    /// Not shown (default Snipping Tool flow, Editor, Freeform, or recording disabled).
+    Hidden,
+    /// Shown and enabled on the standing overlay toolbar (combined capture mode).
+    Available,
+}
+
 /// Width of the chevron beside Quick redact that opens its options, in DIPs.
 // TODO(F8 observe): Snipping Tool's split button; snip's own size.
 const REDACT_OPTIONS_DIP: f32 = 20.0;
+/// Width of the labelled accent "Record" button on the standing overlay toolbar, in DIPs:
+/// room for the 16-DIP glyph, 8-DIP gap, "Record", and horizontal padding inside its inset
+/// fill (matching `record_bar::LABELLED_DIP` for "Start").
+const RECORD_LABELLED_DIP: f32 = 96.0;
 
 /// The markup toolbar of `kind`, its top-left at 0, 0.
 ///
 /// Overlay: Select, Pen, Highlighter, Eraser, Shapes, Blur | text tools | Undo, Redo |
-/// Copy, Save as, Discard. Editor: Undo, Redo | Select, Pen, Highlighter, Eraser, Shapes,
-/// Blur | text tools | Crop | Colour picker | Zoom | Save as, Copy, More. The active tool is
-/// checked; Undo and Redo are disabled when there is nothing to undo or redo. Pen and highlighter
-/// carry their ink colour ([`Bar::ink`]). The text tools group follows `text_tools`: none, Scan
-/// text, or Scan text checked with Copy all text, Copy selected text, Quick redact and
-/// its options chevron.
+/// Copy, Save as, Discard [| Record]. Editor: Undo, Redo | Select, Pen, Highlighter,
+/// Eraser, Shapes, Blur | text tools | Crop | Colour picker | Zoom | Save as, Copy, More.
+/// The active tool is checked; Undo and Redo are disabled when there is nothing to undo or
+/// redo. Pen and highlighter carry their ink colour ([`Bar::ink`]). The text tools group
+/// follows `text_tools`: none, Scan text, or Scan text checked with Copy all text, Copy
+/// selected text, Quick redact and its options chevron. `record_action` adds a divider and
+/// the labelled accent [`ControlId::RecordSelection`] button at the right end of the overlay
+/// toolbar only.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure toolbar layout builder; each argument is a distinct control state"
+)]
 pub fn markup_toolbar(
     kind: ToolbarKind,
     scale_percent: u32,
@@ -52,6 +71,7 @@ pub fn markup_toolbar(
     can_undo: bool,
     can_redo: bool,
     text_tools: TextTools,
+    record_action: RecordAction,
 ) -> Bar {
     use ControlId::*;
     let text = match text_tools {
@@ -67,7 +87,13 @@ pub fn markup_toolbar(
     };
     let drawing = vec![Select, Pen, Highlighter, Eraser, Shapes, Blur];
     let groups: Vec<Vec<ControlId>> = match kind {
-        ToolbarKind::Overlay => vec![drawing, text, vec![Undo, Redo], vec![Copy, Save, Discard]],
+        ToolbarKind::Overlay => {
+            let mut groups = vec![drawing, text, vec![Undo, Redo], vec![Copy, Save, Discard]];
+            if record_action == RecordAction::Available {
+                groups.push(vec![RecordSelection]);
+            }
+            groups
+        }
         ToolbarKind::Editor => vec![
             vec![Undo, Redo],
             drawing,
@@ -149,10 +175,10 @@ fn build(
             controls: ids
                 .into_iter()
                 .map(|id| {
-                    let width = if id == ControlId::RedactOptions {
-                        REDACT_OPTIONS_DIP
-                    } else {
-                        BUTTON_DIP
+                    let width = match id {
+                        ControlId::RedactOptions => REDACT_OPTIONS_DIP,
+                        ControlId::RecordSelection => RECORD_LABELLED_DIP,
+                        _ => BUTTON_DIP,
                     };
                     (new_control(id, state(id)), width)
                 })
@@ -171,4 +197,111 @@ fn build(
         ink: Vec::new(),
     };
     bar.translate(-rect.left, -rect.top)
+}
+
+#[cfg(test)]
+mod tests {
+    use snip_draw::{Tool, default_style};
+
+    use super::{RecordAction, TextTools, ToolbarKind, markup_toolbar};
+    use crate::controls::{ControlId, ControlState, access_keys};
+
+    fn ids(bar: &crate::controls::Bar) -> Vec<ControlId> {
+        bar.controls.iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn overlay_markup_toolbar_includes_record_button_when_available() {
+        use ControlId::*;
+        let bar = markup_toolbar(
+            ToolbarKind::Overlay,
+            100,
+            Tool::Select,
+            &default_style(),
+            false,
+            false,
+            TextTools::Off,
+            RecordAction::Available,
+        );
+        assert_eq!(
+            ids(&bar),
+            [
+                Select,
+                Pen,
+                Highlighter,
+                Eraser,
+                Shapes,
+                Blur,
+                ScanText,
+                Undo,
+                Redo,
+                Copy,
+                Save,
+                Discard,
+                RecordSelection,
+            ]
+        );
+        let discard = bar
+            .controls
+            .iter()
+            .find(|c| c.id == Discard)
+            .expect("discard button");
+        let btn = bar
+            .controls
+            .iter()
+            .find(|c| c.id == RecordSelection)
+            .expect("record button");
+        assert_eq!(btn.tooltip, "Start recording");
+        assert_eq!(btn.icon, '\u{E7C8}');
+        assert_eq!(btn.state, ControlState::Normal);
+        assert_eq!(btn.rect.width(), 96);
+        assert!(btn.rect.left - discard.rect.right > 4);
+        assert_eq!(access_keys(RecordSelection), Some("V"));
+        assert_ne!(access_keys(RecordSelection), access_keys(Redo));
+    }
+
+    #[test]
+    fn overlay_markup_toolbar_omits_record_button_when_hidden() {
+        use ControlId::*;
+        let overlay = markup_toolbar(
+            ToolbarKind::Overlay,
+            100,
+            Tool::Select,
+            &default_style(),
+            false,
+            false,
+            TextTools::Off,
+            RecordAction::Hidden,
+        );
+        assert!(!ids(&overlay).contains(&RecordSelection));
+        assert_eq!(
+            ids(&overlay),
+            [
+                Select,
+                Pen,
+                Highlighter,
+                Eraser,
+                Shapes,
+                Blur,
+                ScanText,
+                Undo,
+                Redo,
+                Copy,
+                Save,
+                Discard,
+            ]
+        );
+        // Editor toolbar never includes RecordSelection even if Available is passed.
+        let editor = markup_toolbar(
+            ToolbarKind::Editor,
+            100,
+            Tool::Select,
+            &default_style(),
+            false,
+            false,
+            TextTools::Off,
+            RecordAction::Available,
+        );
+        assert!(!ids(&editor).contains(&RecordSelection));
+    }
 }

@@ -88,7 +88,7 @@ pub fn picker_format() -> impl Strategy<Value = PickerCopyFormat> {
 
 pub fn screenshots() -> impl Strategy<Value = Screenshots> {
     (
-        (any::<[bool; 8]>(), picker_format()),
+        (any::<[bool; 10]>(), picker_format()),
         (magnifier_mode(), any::<bool>(), any::<u8>()),
         prop_oneof![
             Just(ModeName::Rectangle),
@@ -114,6 +114,8 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                         copied_toast,
                         auto_copy_edits,
                         picker_copy_on_click,
+                        unified_overlay,
+                        magnetic_edges,
                     ],
                     picker_copy_format,
                 ),
@@ -144,6 +146,8 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 magnifier_hint_shown,
                 start_tool,
                 last_tool,
+                unified_overlay,
+                magnetic_edges,
             },
         )
 }

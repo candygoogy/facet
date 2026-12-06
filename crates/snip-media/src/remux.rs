@@ -203,7 +203,11 @@ fn keep_key_flag_on_idr_only(s: &IMFSample) -> Result<(), MediaError> {
         if buf.Lock(&mut p, None, Some(&mut len)).is_err() {
             return Ok(());
         }
-        let first = first_slice_type(std::slice::from_raw_parts(p, len as usize));
+        let first = if !p.is_null() && len > 0 {
+            first_slice_type(std::slice::from_raw_parts(p, len as usize))
+        } else {
+            None
+        };
         buf.Unlock().map_err(mf("Unlock"))?;
         if first.is_some_and(|t| t != IDR_SLICE) {
             s.SetUINT32(&MFSampleExtension_CleanPoint, 0)
@@ -235,13 +239,14 @@ pub(crate) fn first_slice_type(data: &[u8]) -> Option<u8> {
             }
         }
     } else {
-        let mut i = 0;
+        let mut i = 0usize;
         while let Some(l) = data.get(i..i + 4) {
             let t = data.get(i + 4)? & 0x1f;
             if is_slice(t) {
                 return Some(t);
             }
-            i += 4 + u32::from_be_bytes([l[0], l[1], l[2], l[3]]) as usize;
+            let nal_len = u32::from_be_bytes([l[0], l[1], l[2], l[3]]) as usize;
+            i = i.checked_add(4)?.checked_add(nal_len)?;
         }
     }
     None
@@ -263,5 +268,8 @@ mod tests {
         let lengths = [0, 0, 0, 2, 9, 0x10, 0, 0, 0, 2, 0x65, 0x88];
         assert_eq!(first_slice_type(&lengths), Some(5));
         assert_eq!(first_slice_type(&[0, 0, 0, 1, 9, 0x10]), None);
+        // Malformed huge NAL length must not overflow or loop.
+        let malformed = [0xff, 0xff, 0xff, 0xff, 9, 0x10, 0, 0, 0, 2, 0x65, 0x88];
+        assert_eq!(first_slice_type(&malformed), None);
     }
 }

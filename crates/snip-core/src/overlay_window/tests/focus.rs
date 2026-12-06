@@ -265,3 +265,411 @@ fn esc_says_whether_it_came_from_the_hook_or_the_window() {
     );
     settle_frames(&mut overlay);
 }
+
+/// An unfocused overlay promotes itself to focused when `promote_to_focused` runs (or when
+/// the cursor-trap detector fires), clearing the trap so it never triggers again.
+#[test]
+fn cursor_trap_promotes_unfocused_overlay_to_focused_and_stops_firing() {
+    // Direct promotion: Unfocused -> Focused, cursor_trap cleared.
+    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_some()
+    );
+    overlay.state.borrow_mut().promote_to_focused();
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_none()
+    );
+    // Calling promote_to_focused again once already focused is a no-op.
+    overlay.state.borrow_mut().promote_to_focused();
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // Triggered via pinned raw deltas on an unfocused overlay: promotes cleanly and stops.
+    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+    let t0 = Instant::now();
+    let center = Point { x: 640, y: 360 };
+    for i in 0..5 {
+        overlay.state.borrow_mut().on_cursor_trap_raw_delta(
+            10,
+            0,
+            center,
+            t0 + Duration::from_millis(i * 20),
+        );
+    }
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_none()
+    );
+    // Subsequent trap-like moves and raw deltas do nothing now that it is focused.
+    for i in 0..5 {
+        overlay.state.borrow_mut().on_cursor_trap_raw_delta(
+            20,
+            0,
+            center,
+            t0 + Duration::from_millis(120 + i * 10),
+        );
+    }
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    assert!(overlay.is_open());
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // Triggered via rapid snap-back moves in `on_move`: promotes cleanly and clears the trap.
+    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+    for p in [
+        Point { x: 640, y: 360 },
+        Point { x: 665, y: 360 },
+        Point { x: 640, y: 360 },
+        Point { x: 670, y: 360 },
+        Point { x: 640, y: 360 },
+        Point { x: 668, y: 360 },
+        Point { x: 640, y: 360 },
+    ] {
+        overlay.state.borrow_mut().on_move(p, false);
+    }
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_none()
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // Focused overlays never allocate a cursor-trap detector.
+    let mut overlay = overlay_for_focus(Activation::Focused, true);
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_none()
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn promote_to_focused_notifies_key_routing_sync() {
+    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+    let changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&changes);
+    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
+
+    // Unfocused -> Focused via cursor-trap breakout must notify Core immediately.
+    overlay.state.borrow_mut().promote_to_focused();
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
+    assert_eq!(*changes.borrow(), vec![Activation::Focused]);
+
+    // Focused -> Unfocused via watch_step (full-screen game reclaims focus) must also notify.
+    overlay.state.borrow_mut().full_screen_check = || true;
+    overlay.state.borrow_mut().focus_moved(GAME, true);
+    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
+    assert_eq!(
+        *changes.borrow(),
+        vec![Activation::Focused, Activation::Unfocused]
+    );
+
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+    let monitor_bounds = rect(0, 0, 1280, 720);
+
+    // 1. Screenshot overlay: refused foreground falls back to instant full-monitor capture
+    //    instead of soft-locking with lost keys or disabled cursor trap.
+    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+    let changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&changes);
+    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
+    overlay.state.borrow_mut().take_foreground = |_| false;
+
+    overlay.state.borrow_mut().promote_to_focused();
+    assert!(!overlay.is_open());
+    assert!(changes.borrow().is_empty());
+    let (result, _) = overlay
+        .take_result()
+        .expect("screenshot fallback must deliver Copy result");
+    assert!(matches!(
+        result,
+        OverlayResult::Copy(Region::Rect(r), None) if r == monitor_bounds
+    ));
+    settle_frames(&mut overlay);
+
+    // 2. Video overlay: refused foreground keeps Unfocused with re-armed CursorTrap and
+    //    working hook Esc instead of capturing a screenshot.
+    let (mut overlay, layout) = hidden_overlay(monitor_bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.owns_window = |w| w == OURS || w == SNIP;
+        state.full_screen_check = || false;
+        state.take_foreground = |_| false;
+    }
+    overlay.set_video(true, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    let video_changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
+    let vlog = Rc::clone(&video_changes);
+    overlay.set_on_activation_change(move |a| vlog.borrow_mut().push(a));
+
+    overlay.state.borrow_mut().promote_to_focused();
+    assert!(overlay.is_open());
+    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_some()
+    );
+    assert_eq!(*video_changes.borrow(), vec![Activation::Unfocused]);
+    overlay.on_hook_key(snip_win::OverlayKey {
+        vk: VK_ESCAPE.0,
+        ctrl: false,
+        shift: false,
+        alt: false,
+    });
+    assert!(!overlay.is_open());
+    settle_frames(&mut overlay);
+
+    // 3. Text extractor overlay: refused foreground keeps Unfocused + CursorTrap + Esc.
+    let (mut overlay, layout) = hidden_overlay(monitor_bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.owns_window = |w| w == OURS || w == SNIP;
+        state.full_screen_check = || false;
+        state.take_foreground = |_| false;
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_extractor(
+            frozen,
+            ExtractorOptions {
+                auto_copy: false,
+                remove_line_breaks: true,
+            },
+            Activation::Unfocused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().promote_to_focused();
+    assert!(overlay.is_open());
+    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_some()
+    );
+    overlay.on_hook_key(snip_win::OverlayKey {
+        vk: VK_ESCAPE.0,
+        ctrl: false,
+        shift: false,
+        alt: false,
+    });
+    assert!(!overlay.is_open());
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn watch_step_fallback_to_unfocused_arms_cursor_trap_and_syncs_routing() {
+    let mut overlay = overlay_for_focus(Activation::Focused, true);
+    let changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&changes);
+    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_none()
+    );
+
+    // Full-screen game reclaims focus -> KeysFromHook downgrades to Unfocused, arms
+    // CursorTrap, and notifies Core to turn key routing on.
+    overlay.state.borrow_mut().full_screen_check = || true;
+    overlay.state.borrow_mut().focus_moved(GAME, true);
+    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .cursor_trap
+            .is_some()
+    );
+    assert_eq!(*changes.borrow(), vec![Activation::Unfocused]);
+
+    // The newly armed cursor trap can break back out to Focused and notify Core again.
+    let t0 = Instant::now();
+    let center = Point { x: 640, y: 360 };
+    for i in 0..5 {
+        overlay.state.borrow_mut().on_cursor_trap_raw_delta(
+            10,
+            0,
+            center,
+            t0 + Duration::from_millis(i * 20),
+        );
+    }
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    assert_eq!(
+        *changes.borrow(),
+        vec![Activation::Unfocused, Activation::Focused]
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn opening_focused_releases_cursor_clip_while_unfocused_does_not() {
+    thread_local! {
+        static CLIPS_FREED: Cell<u32> = const { Cell::new(0) };
+    }
+    fn count_free_clip() {
+        CLIPS_FREED.set(CLIPS_FREED.get() + 1);
+    }
+
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.state.borrow_mut().free_clip = count_free_clip;
+
+    CLIPS_FREED.set(0);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert_eq!(
+        CLIPS_FREED.get(),
+        0,
+        "unfocused overlay must not clear ClipCursor"
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    CLIPS_FREED.set(0);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Focused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert_eq!(
+        CLIPS_FREED.get(),
+        1,
+        "focused overlay must explicitly clear ClipCursor on open"
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn capture_changed_and_cancel_mode_clear_active_press() {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_CAPTURECHANGED};
+
+    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+    let hwnd = overlay.state.borrow().windows[0].hwnd;
+
+    // Start a selection drag, then simulate Windows/game stealing capture (WM_CAPTURECHANGED).
+    overlay.state.borrow_mut().on_down(Point { x: 200, y: 200 });
+    assert_eq!(
+        overlay.state.borrow().session.as_ref().unwrap().press,
+        Some(Press::Selection)
+    );
+    overlay
+        .state
+        .borrow_mut()
+        .handle_message(hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+    assert_eq!(
+        overlay.state.borrow().session.as_ref().unwrap().press,
+        None,
+        "WM_CAPTURECHANGED must clear active press so drag state never sticks"
+    );
+
+    // Start another drag, then simulate WM_CANCELMODE.
+    overlay.state.borrow_mut().on_down(Point { x: 220, y: 220 });
+    assert_eq!(
+        overlay.state.borrow().session.as_ref().unwrap().press,
+        Some(Press::Selection)
+    );
+    overlay
+        .state
+        .borrow_mut()
+        .handle_message(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+    assert_eq!(
+        overlay.state.borrow().session.as_ref().unwrap().press,
+        None,
+        "WM_CANCELMODE must clear active press so drag state never sticks"
+    );
+
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}

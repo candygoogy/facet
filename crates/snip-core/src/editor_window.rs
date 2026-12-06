@@ -79,14 +79,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HTCLIENT,
-    IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic,
-    KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    IsIconic, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, SW_RESTORE, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WM_APP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
     WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -314,6 +314,7 @@ struct WordsShown {
     /// Where the read part's top-left lies, in picture pixels.
     origin: Point,
     selected: Option<(WordIndex, WordIndex)>,
+    hovered: Option<WordIndex>,
 }
 
 /// Where a drag of the crop rectangle started.
@@ -469,6 +470,9 @@ struct State {
     /// The toolbar (or chip) a tooltip showed on, while the pointer stays over it: another
     /// button's there shows at once, without the hover time, as WinUI's do.
     tip_warm: Option<Rect>,
+    /// Cached Windows mouse hover delay (`SPI_GETMOUSEHOVERTIME`), refreshed on
+    /// `WM_SETTINGCHANGE` so hovering buttons does not invoke `SystemParametersInfoW`.
+    hover_time_ms: u32,
     tracking_leave: bool,
     last: Option<Shown>,
     /// Window pixels to paint at the next frame; `whole` paints everything.
@@ -814,6 +818,7 @@ impl Editor {
             painted: None,
             tooltip: None,
             tip_warm: None,
+            hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
             resting: None,
             tracking_leave: false,
             last: None,
@@ -1555,6 +1560,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {
+                self.hover_time_ms = snip_win::mouse_hover_time().as_millis() as u32;
                 if snip_win::is_theme_change(msg, lp.0) {
                     self.theme_changed();
                 }
@@ -1612,6 +1618,7 @@ impl State {
                     k.bar.hover(None);
                 }
                 self.scan.shared.chip_hover = None;
+                self.scan.shared.hover(&self.text, None);
                 self.hide_tooltip();
                 self.magnifier = None;
                 Some(LRESULT(0))
@@ -1967,6 +1974,13 @@ impl State {
         self.scan.shared.chip_hover = (!self.over_controls(p))
             .then(|| self.chip_at(p).and_then(|(_, b)| b))
             .flatten();
+        let word_at = (self.markup.scan_text_on()
+            && self.crop.is_none()
+            && !self.over_controls(p)
+            && self.chip_at(p).is_none()
+            && self.on_picture(p))
+        .then(|| self.picture_at(p));
+        self.scan.shared.hover(&self.text, word_at);
         let on = self
             .markup
             .shown_toolbar()
@@ -1989,9 +2003,8 @@ impl State {
                 // A tooltip showed on this bar: the next one replaces it at once.
                 self.show_tooltip();
             } else if on.is_some() {
-                let ms = snip_win::mouse_hover_time().as_millis() as u32;
                 // SAFETY: our window and timer.
-                unsafe { SetTimer(Some(self.hwnd), TOOLTIP_TIMER, ms, None) };
+                unsafe { SetTimer(Some(self.hwnd), TOOLTIP_TIMER, self.hover_time_ms, None) };
             }
         }
         let picking = self.markup.tools.tool() == Tool::ColorPicker;
@@ -2604,6 +2617,7 @@ impl State {
                     words: Arc::clone(text),
                     lines: Arc::clone(lines),
                     selected: self.scan.shared.selected,
+                    hovered: self.scan.shared.hovered,
                     origin,
                 })
             }
@@ -3768,26 +3782,46 @@ impl State {
     }
 
     fn set_cursor(&self) {
-        let mut p = POINT::default();
-        // SAFETY: `p` is a live local; our window.
-        let pos = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p)
-                .ok()
-                .map(|()| ScreenToClient(self.hwnd, &mut p))
-        };
-        let here = Point { x: p.x, y: p.y };
         let shape = if self.pan_drag.is_some() {
             IDC_SIZEALL
         } else if let Some(d) = self.crop_drag {
             cursor_of(d.handle)
-        } else if pos.is_some()
-            && !self.over_controls(here)
-            && let Some(on) = self.crop_on_screen()
-            && let Some(h) = crop_handle_at(on, here, self.px(8.0))
-        {
-            cursor_of(h)
-        } else {
+        } else if self.crop.is_none() && !self.markup.scan_text_on() {
             IDC_ARROW
+        } else if self.markup.scan_text_on() && self.crop.is_none() && self.markup.selecting_text()
+        {
+            IDC_IBEAM
+        } else {
+            let mut p = POINT::default();
+            // SAFETY: `p` is a live local; our window.
+            let pos = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p)
+                    .ok()
+                    .map(|()| ScreenToClient(self.hwnd, &mut p))
+            };
+            let here = Point { x: p.x, y: p.y };
+            if pos.is_some()
+                && !self.over_controls(here)
+                && let Some(on) = self.crop_on_screen()
+                && let Some(h) = crop_handle_at(on, here, self.px(8.0))
+            {
+                cursor_of(h)
+            } else if pos.is_some()
+                && self.markup.scan_text_on()
+                && self.crop.is_none()
+                && !self.over_controls(here)
+                && self.chip_at(here).is_none()
+                && self.on_picture(here)
+                && self
+                    .scan
+                    .shared
+                    .word_under(&self.text, self.picture_at(here))
+                    .is_some()
+            {
+                IDC_IBEAM
+            } else {
+                IDC_ARROW
+            }
         };
         // SAFETY: a system cursor.
         unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
@@ -4158,6 +4192,7 @@ impl State {
                 lines: lines.id(),
                 origin,
                 selected: self.scan.shared.selected,
+                hovered: self.scan.shared.hovered,
             }),
             chips: self.chips_print(),
             picker: self
@@ -4194,7 +4229,7 @@ impl State {
         {
             let place = self.words_view(origin);
             return lines
-                .changed(a.selected, b.selected)
+                .changed_with_hover(a.selected, b.selected, a.hovered, b.hovered)
                 .into_iter()
                 .filter_map(|band| {
                     grow(place.to_target(band), TEXT_LAYER_REACH_PX).intersect(&canvas)

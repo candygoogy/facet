@@ -113,7 +113,7 @@ fn with_selected<T>(
     selection.on_pointer(Pointer::Move(Point { x: 400, y: 300 }));
     let outcome = selection.on_pointer(Pointer::Up(Point { x: 400, y: 300 }));
     assert!(matches!(outcome, Outcome::Selected(_)), "{outcome:?}");
-    let bar = capture_bar(&monitor, Mode::Rectangle, true, false, false);
+    let bar = capture_bar(&monitor, Mode::Rectangle, true, false, false, false);
     let strip = selection_strip(
         &monitor,
         Rect {
@@ -219,7 +219,7 @@ fn with_no_windows<T>(
     };
     let layout = Layout::new(vec![monitor.clone()]).unwrap();
     let selection = Selection::new(Mode::Window, layout, Vec::new(), 8);
-    let bar = capture_bar(&monitor, Mode::Window, true, false, false);
+    let bar = capture_bar(&monitor, Mode::Window, true, false, false, false);
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
     let view = OverlayView {
@@ -288,7 +288,7 @@ fn overlay_no_windows_picture() {
     };
     let layout = Layout::new(vec![monitor.clone()]).unwrap();
     let selection = Selection::new(Mode::Window, layout, Vec::new(), 8);
-    let bar = capture_bar(&monitor, Mode::Window, true, false, false);
+    let bar = capture_bar(&monitor, Mode::Window, true, false, false, false);
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
     let mut t = r.offscreen(Size { w: 800, h: 600 }).unwrap();
@@ -433,6 +433,7 @@ fn bar_on_desktop_with(
         quick_markup,
         video_available,
         false,
+        false,
     );
     change(&mut bar);
     let tips = bar_key_tips(&bar, bounds);
@@ -521,7 +522,7 @@ fn key_tips_stand_under_their_controls() {
         hdr: false,
     };
     let centre = |r: Rect| (r.left + r.right) / 2;
-    let bar = capture_bar(&monitor, Mode::Rectangle, false, true, false);
+    let bar = capture_bar(&monitor, Mode::Rectangle, false, true, false, false);
     let tips = bar_key_tips(&bar, bounds);
     let keys: Vec<_> = tips.tips.iter().map(|t| (t.keys, t.id)).collect();
     assert_eq!(
@@ -545,7 +546,7 @@ fn key_tips_stand_under_their_controls() {
         assert_eq!(t.rect.top, bar.rect.bottom - 8 + 12, "{}", t.keys);
         assert_eq!((t.rect.width(), t.rect.height()), (40, 40), "{}", t.keys);
     }
-    let video = capture_bar(&monitor, Mode::Rectangle, false, true, true);
+    let video = capture_bar(&monitor, Mode::Rectangle, false, true, true, false);
     let tips = bar_key_tips(&video, bounds);
     let keys: Vec<_> = tips.tips.iter().map(|t| (t.keys, t.id)).collect();
     assert_eq!(
@@ -579,7 +580,7 @@ fn bar_over_the_selection_picture() {
     selection.on_pointer(Pointer::Down(Point { x: 0, y: 0 }));
     selection.on_pointer(Pointer::Move(Point { x: 400, y: 300 }));
     selection.on_pointer(Pointer::Up(Point { x: 400, y: 300 }));
-    let bar = capture_bar(&monitor, Mode::Rectangle, false, false, false);
+    let bar = capture_bar(&monitor, Mode::Rectangle, false, false, false, false);
     assert!(
         bar.rect.left < 400 && bar.rect.right > 400,
         "{:?}",
@@ -633,7 +634,7 @@ fn misclick_picture(dark: bool) -> Bitmap {
     selection.on_pointer(Pointer::Down(Point { x: 100, y: 100 }));
     selection.on_pointer(Pointer::Move(Point { x: 400, y: 300 }));
     selection.on_pointer(Pointer::Up(Point { x: 400, y: 300 }));
-    let bar = capture_bar(&monitor, Mode::Rectangle, true, false, false);
+    let bar = capture_bar(&monitor, Mode::Rectangle, true, false, false, false);
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
     let width = hint_text_width(&r, START_OVER_HINT, 100).unwrap();
@@ -772,7 +773,7 @@ fn scene(left: i32, top: i32, scale_percent: u32, mode: Mode) -> (Monitor, Layou
         hdr: false,
     };
     let layout = Layout::new(vec![monitor.clone()]).unwrap();
-    let bar = capture_bar(&monitor, mode, false, false, false);
+    let bar = capture_bar(&monitor, mode, false, false, false, false);
     (monitor, layout, bar)
 }
 
@@ -993,7 +994,7 @@ fn with_extractor<T>(
     selection.on_pointer(Pointer::Down(Point { x: 100, y: 100 }));
     selection.on_pointer(Pointer::Move(Point { x: 400, y: 300 }));
     selection.on_pointer(Pointer::Up(Point { x: 400, y: 300 }));
-    let bar = snip_render::extractor_bar(&monitor, true, true, false);
+    let bar = snip_render::extractor_bar(&monitor, true, true, false, false);
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
     let view = OverlayView {
@@ -1314,7 +1315,7 @@ fn with_toolbar<T>(
     selection.on_pointer(Pointer::Down(from));
     selection.on_pointer(Pointer::Move(to));
     selection.on_pointer(Pointer::Up(to));
-    let bar = capture_bar(&monitor, Mode::Rectangle, true, false, false);
+    let bar = capture_bar(&monitor, Mode::Rectangle, true, false, false, false);
     let toolbar = snip_render::markup_toolbar(
         snip_render::ToolbarKind::Overlay,
         150,
@@ -1323,6 +1324,7 @@ fn with_toolbar<T>(
         false,
         false,
         snip_render::TextTools::On,
+        snip_render::RecordAction::Hidden,
     );
     let sel = Rect {
         left: from.x,

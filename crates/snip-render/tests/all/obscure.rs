@@ -799,6 +799,7 @@ fn view<'a>(
             chips: None,
             extractor: None,
             scan_glow: None,
+            snap_guides: None,
         },
     }
 }
@@ -815,7 +816,7 @@ fn screen_equals_flatten() {
         scale_percent: 100,
         hdr: false,
     };
-    let bar = capture_bar(&m, Mode::Rectangle, true, false, false);
+    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let sel = selection(Point { x: 40, y: 60 }, Point { x: 360, y: 260 });
     let d = drawing();
     let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
@@ -868,7 +869,7 @@ fn a_part_repainted_over_blurs_matches_the_whole() {
         scale_percent: 100,
         hdr: false,
     };
-    let bar = capture_bar(&m, Mode::Rectangle, true, false, false);
+    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let sel = selection(Point { x: 40, y: 60 }, Point { x: 360, y: 260 });
     let before = drawing();
     let mut after = before.clone();

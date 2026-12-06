@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use xtask::{licences, regsnap};
 
-const USAGE: &str = "usage: cargo xtask check | licences | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--out <file>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
+const USAGE: &str = "usage: cargo xtask check | licences | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N] [--out <file>] [--dir <folder>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
                      | demo [--only <take,...>] [--out <folder>] [--dir <folder>] [--help]";

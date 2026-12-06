@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, FocusHandle, FontWeight, HighlightStyle, Hsla,
+    AnyElement, Context, ElementId, FocusHandle, FontWeight, HighlightStyle,
     InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Render,
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
     Window, div, px,
@@ -43,9 +43,8 @@ use crate::widgets::controls::{ButtonKind, PushButton};
 use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::{AppIcon, glyph};
 use crate::widgets::info_bar::{InfoBar, Severity};
-use crate::widgets::keycaps::{Keycaps, keys_of};
+use crate::widgets::keycaps::{Keycaps, keys_of_shortcut};
 use crate::widgets::motion::{Fold, kept};
-use crate::widgets::scene::glow;
 use crate::widgets::smooth_scroll::SmoothScroll;
 
 /// The page's title.
@@ -314,13 +313,13 @@ impl FirstRunPage {
 }
 
 /// A shortcut's keycaps, read by screen readers as "Win + Shift + S".
-fn caps(id: &'static str, shortcut: &str) -> AnyElement {
+fn caps(id: &'static str, keys: Vec<SharedString>, spoken: SharedString) -> AnyElement {
     div()
-        .id(SharedString::from(format!("keys-{id}")))
+        .id(ElementId::from((ElementId::from(id), "keys")))
         .role(Role::Label)
-        .aria_label(spaced(shortcut))
+        .aria_label(spoken)
         .mr(px(8.0))
-        .child(Keycaps::new(keys_of(shortcut)).id(SharedString::from(format!("caps-{id}"))))
+        .child(Keycaps::new(keys).id(ElementId::from((ElementId::from(id), "caps"))))
         .into_any_element()
 }
 
@@ -330,13 +329,18 @@ impl Render for FirstRunPage {
         // The entrance's time, while it runs.
         let now = cx.background_executor().now();
         let reduced = cx.reduce_motion();
-        let since = self
-            .entered
-            .get_or_insert_with(|| (!reduced).then_some(now))
-            .map(|at| now.saturating_duration_since(at))
-            .filter(|since| *since < drill::stagger_end());
+        let since = (!reduced)
+            .then(|| {
+                self.entered
+                    .get_or_insert(Some(now))
+                    .map(|at| now.saturating_duration_since(at))
+                    .filter(|since| *since < drill::stagger_end())
+            })
+            .flatten();
         if since.is_some() {
             window.request_animation_frame();
+        } else if reduced {
+            self.entered = Some(None);
         }
 
         let mut keys: Vec<AnyElement> = vec![section_header(KEYS, true, cx)];
@@ -344,15 +348,16 @@ impl Render for FirstRunPage {
             let Some((lookup, get, set)) = which.switch() else {
                 continue;
             };
-            let shortcut = which
-                .get(&self.choices)
-                .map(|s| s.to_string())
+            let shortcut = which.get(&self.choices);
+            let keycaps = shortcut.map(keys_of_shortcut).unwrap_or_default();
+            let spoken: SharedString = shortcut
+                .map(|s| spaced(&s.to_string()).into())
                 .unwrap_or_default();
             keys.push(
                 SettingsCard::new(lookup, which.title())
                     .icon(key_icon(which))
                     .description(key_description(which, &self.choices))
-                    .child(caps(lookup, &shortcut))
+                    .child(caps(lookup, keycaps, spoken))
                     .child(self.choice_switch(lookup, which.title(), get, set, cx))
                     .into_any_element(),
             );
@@ -361,7 +366,11 @@ impl Render for FirstRunPage {
             SettingsCard::new("shortcuts.take_print_screen", PRINT_SCREEN)
                 .icon(glyph::MONITOR)
                 .description(PRINT_SCREEN_DESCRIPTION)
-                .child(caps("print-screen", "PrtScn"))
+                .child(caps(
+                    "print-screen",
+                    vec![SharedString::new_static("PrtScn")],
+                    SharedString::new_static("PrtScn"),
+                ))
                 .child(self.choice_switch(
                     "shortcuts.take_print_screen",
                     // The settings window's name for it, the clearer one when heard.
@@ -416,13 +425,6 @@ impl Render for FirstRunPage {
             .bg(p.layer)
             .border_t_1()
             .border_color(p.layer_stroke)
-            // The settings window's page light, top right.
-            .child(glow(
-                500.0,
-                -25.0,
-                400.0,
-                Hsla::from(gpui::rgb(0x6b8cff)).opacity(if p.dark { 0.13 } else { 0.16 }),
-            ))
             .child(staggered(
                 div()
                     .relative()
@@ -434,7 +436,7 @@ impl Render for FirstRunPage {
                     .px(px(PAD_X))
                     .pt(px(28.0))
                     .pb(px(20.0))
-                    .child(AppIcon::new(48.0).lifted())
+                    .child(AppIcon::new(48.0))
                     .child(
                         div()
                             .flex()

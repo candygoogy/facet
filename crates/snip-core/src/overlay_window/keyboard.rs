@@ -36,7 +36,7 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
-        if !s.quick_markup
+        if !s.keeps_selection()
             || s.press.is_some()
             || s.focus.is_some()
             || s.picker.is_some()

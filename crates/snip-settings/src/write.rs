@@ -83,6 +83,10 @@ pub fn write_values(
         _ => return Err(WriteError::WouldNotRead),
     };
 
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(WriteError::Io)?;
+    }
+
     // The process and a count in the name: two writers never share a temporary file, even
     // two threads of one program when the lock was not had.
     static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -125,107 +129,127 @@ fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Every key of the settings file, by section.
-const KEYS: &[(&str, &[&str])] = &[
-    (
-        "general",
-        &["start_at_sign_in", "tray_icon", "first_run_done"],
-    ),
-    (
-        "shortcuts",
-        &[
-            "screenshot",
-            "record",
-            "text_extractor",
-            "take_screenshot_key",
-            "take_record_key",
-            "take_print_screen",
-            "print_screen_full_screen",
-            "take_text_key",
-            "always_win_shift_s",
-            "extra_screenshot",
-            "extra_record",
-        ],
-    ),
-    (
-        "screenshots",
-        &[
-            "quick_markup",
-            "mode",
-            "auto_save",
-            "folder",
-            "format",
-            "preview_seconds",
-            "preview",
-            "preview_errors",
-            "notification",
-            "sound",
-            "copied_toast",
-            "auto_copy_edits",
-            "picker_copy_on_click",
-            "picker_copy_format",
-            "selection_magnifier",
-            "magnifier_slow_pointer",
-            "magnifier_hint_shown",
-            "start_tool",
-            "last_tool",
-        ],
-    ),
-    (
-        "recording",
-        &[
-            "enabled",
-            "fps",
-            "system_sound",
-            "microphone",
-            "pointer",
-            "countdown",
-            "auto_save",
-            "folder",
-            "after_stop",
-        ],
-    ),
-    (
-        "text",
-        &[
-            "enabled",
-            "extractor_auto_copy",
-            "extractor_remove_line_breaks",
-        ],
-    ),
-];
+fn toml_bool(v: &bool) -> String {
+    if *v { "true" } else { "false" }.to_owned()
+}
+
+fn toml_u8(v: &u8) -> String {
+    v.to_string()
+}
+
+fn toml_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    out.push_str(s);
+    out.push('"');
+    out
+}
+
+fn toml_string(s: &str) -> String {
+    toml::Value::String(s.to_owned()).to_string()
+}
+
+fn toml_shortcut(s: &crate::Shortcut) -> String {
+    format!("\"{s}\"")
+}
+
+macro_rules! diff_fields {
+    ($edits:expr, $section:literal, $old:expr, $new:expr; $($field:ident => $fmt:expr),* $(,)?) => {
+        $(
+            if $old.$field != $new.$field {
+                $edits.push(Edit::Set {
+                    section: $section,
+                    key: stringify!($field),
+                    value: ($fmt)(&$new.$field),
+                });
+            }
+        )*
+    };
+}
+
+macro_rules! diff_opt_shortcuts {
+    ($edits:expr, $section:literal, $old:expr, $new:expr; $($field:ident),* $(,)?) => {
+        $(
+            if $old.$field != $new.$field {
+                $edits.push(match $new.$field {
+                    Some(v) => Edit::Set {
+                        section: $section,
+                        key: stringify!($field),
+                        value: toml_shortcut(&v),
+                    },
+                    None => Edit::Remove {
+                        section: $section,
+                        key: stringify!($field),
+                    },
+                });
+            }
+        )*
+    };
+}
 
 /// The keys whose values differ between `old` and `new`, as edits: a key that is set in
 /// `new` is a `Set`, an optional key that is none in `new` but not in `old` a `Remove`.
 pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
-    let (Ok(old), Ok(new)) = (toml::Table::try_from(old), toml::Table::try_from(new)) else {
-        return Vec::new();
-    };
-    let value_of = |table: &toml::Table, section: &str, key: &str| {
-        table
-            .get(section)
-            .and_then(toml::Value::as_table)
-            .and_then(|t| t.get(key))
-            .cloned()
-    };
     let mut edits = Vec::new();
-    for &(section, keys) in KEYS {
-        for &key in keys {
-            let was = value_of(&old, section, key);
-            let now = value_of(&new, section, key);
-            if was == now {
-                continue;
-            }
-            edits.push(match now {
-                Some(value) => Edit::Set {
-                    section,
-                    key,
-                    value: value.to_string(),
-                },
-                None => Edit::Remove { section, key },
-            });
-        }
-    }
+    diff_fields!(edits, "general", old.general, new.general;
+        start_at_sign_in => toml_bool,
+        tray_icon => toml_bool,
+        first_run_done => toml_bool,
+    );
+    diff_fields!(edits, "shortcuts", old.shortcuts, new.shortcuts;
+        screenshot => toml_shortcut,
+        record => toml_shortcut,
+        text_extractor => toml_shortcut,
+        take_screenshot_key => toml_bool,
+        take_record_key => toml_bool,
+        take_print_screen => toml_bool,
+        print_screen_full_screen => toml_bool,
+        take_text_key => toml_bool,
+        always_win_shift_s => toml_bool,
+    );
+    diff_opt_shortcuts!(edits, "shortcuts", old.shortcuts, new.shortcuts;
+        extra_screenshot,
+        extra_record,
+    );
+    diff_fields!(edits, "screenshots", old.screenshots, new.screenshots;
+        quick_markup => toml_bool,
+        mode => |v: &crate::ModeName| toml_quoted(v.as_str()),
+        auto_save => toml_bool,
+        folder => toml_string,
+        format => |v: &crate::ImageFormat| toml_quoted(v.as_str()),
+        preview_seconds => toml_u8,
+        preview => toml_bool,
+        preview_errors => toml_bool,
+        notification => |v: &crate::Notification| toml_quoted(v.as_str()),
+        sound => toml_bool,
+        copied_toast => toml_bool,
+        auto_copy_edits => toml_bool,
+        picker_copy_on_click => toml_bool,
+        picker_copy_format => |v: &crate::PickerCopyFormat| toml_quoted(v.as_str()),
+        selection_magnifier => |v: &crate::MagnifierMode| toml_quoted(v.as_str()),
+        magnifier_slow_pointer => toml_bool,
+        magnifier_hint_shown => toml_u8,
+        start_tool => |v: &crate::StartTool| toml_quoted(v.as_str()),
+        last_tool => |v: &crate::ToolName| toml_quoted(v.as_str()),
+        unified_overlay => toml_bool,
+        magnetic_edges => toml_bool,
+    );
+    diff_fields!(edits, "recording", old.recording, new.recording;
+        enabled => toml_bool,
+        fps => toml_u8,
+        system_sound => toml_bool,
+        microphone => toml_bool,
+        pointer => toml_bool,
+        countdown => toml_bool,
+        auto_save => toml_bool,
+        folder => toml_string,
+        after_stop => |v: &crate::AfterStop| toml_quoted(v.as_str()),
+    );
+    diff_fields!(edits, "text", old.text, new.text;
+        enabled => toml_bool,
+        extractor_auto_copy => toml_bool,
+        extractor_remove_line_breaks => toml_bool,
+    );
     edits
 }
 
@@ -391,26 +415,124 @@ mod tests {
         });
     }
 
-    /// `KEYS` must name every key the schema writes, or `edits_between` would miss one.
     #[test]
-    fn the_key_list_covers_the_schema() {
-        let mut all = Settings::default();
-        let key: crate::Shortcut = "Ctrl+F1".parse().expect("a shortcut");
-        all.shortcuts.extra_screenshot = Some(key);
-        all.shortcuts.extra_record = Some(key);
-        let table = toml::Table::try_from(&all).expect("table");
-        assert_eq!(table.len(), KEYS.len());
+    fn creates_missing_parent_directory_only_when_write_is_valid() {
+        let dir = scratch("missing-parent");
+        let missing = dir.join("nested").join("Facet");
+        let file = missing.join("settings.toml");
+        // An invalid write does not create the missing directory.
+        let r = write_values(&file, &[set("recording", "fps", "24")], |_| true);
+        assert!(matches!(r, Err(WriteError::WouldNotRead)));
+        assert!(!missing.exists());
+        // A valid write creates it and writes the settings atomically.
+        let got = write_values(&file, &[set("general", "tray_icon", "true")], |s| {
+            s.general.tray_icon
+        })
+        .expect("created with parent");
+        assert!(got.general.tray_icon);
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "[general]\ntray_icon = true\n"
+        );
+    }
+
+    /// `edits_between` must cover every key in the schema and match TOML serialization
+    /// byte for byte, including optional shortcut removal and escaped strings.
+    #[test]
+    fn edits_between_covers_every_key_and_matches_toml_table() {
+        let old = Settings::default();
+        let mut new = Settings::default();
+        new.general.start_at_sign_in = !old.general.start_at_sign_in;
+        new.general.tray_icon = !old.general.tray_icon;
+        new.general.first_run_done = !old.general.first_run_done;
+        let alt_key: crate::Shortcut = "Ctrl+Alt+F10".parse().expect("a shortcut");
+        new.shortcuts.screenshot = alt_key;
+        new.shortcuts.record = alt_key;
+        new.shortcuts.text_extractor = alt_key;
+        new.shortcuts.take_screenshot_key = !old.shortcuts.take_screenshot_key;
+        new.shortcuts.take_record_key = !old.shortcuts.take_record_key;
+        new.shortcuts.take_print_screen = !old.shortcuts.take_print_screen;
+        new.shortcuts.print_screen_full_screen = !old.shortcuts.print_screen_full_screen;
+        new.shortcuts.take_text_key = !old.shortcuts.take_text_key;
+        new.shortcuts.always_win_shift_s = !old.shortcuts.always_win_shift_s;
+        new.shortcuts.extra_screenshot = Some(alt_key);
+        new.shortcuts.extra_record = Some(alt_key);
+        new.screenshots.quick_markup = !old.screenshots.quick_markup;
+        new.screenshots.mode = ModeName::FullScreen;
+        new.screenshots.auto_save = !old.screenshots.auto_save;
+        new.screenshots.folder = r#"D:\Snips\"Quoted""#.to_owned();
+        new.screenshots.format = crate::ImageFormat::Jpg;
+        new.screenshots.preview_seconds = 12;
+        new.screenshots.preview = !old.screenshots.preview;
+        new.screenshots.preview_errors = !old.screenshots.preview_errors;
+        new.screenshots.notification = crate::Notification::Card;
+        new.screenshots.sound = !old.screenshots.sound;
+        new.screenshots.copied_toast = !old.screenshots.copied_toast;
+        new.screenshots.auto_copy_edits = !old.screenshots.auto_copy_edits;
+        new.screenshots.picker_copy_on_click = !old.screenshots.picker_copy_on_click;
+        new.screenshots.picker_copy_format = crate::PickerCopyFormat::Rgb;
+        new.screenshots.selection_magnifier = crate::MagnifierMode::Auto;
+        new.screenshots.magnifier_slow_pointer = !old.screenshots.magnifier_slow_pointer;
+        new.screenshots.magnifier_hint_shown = 3;
+        new.screenshots.start_tool = crate::StartTool::Pen;
+        new.screenshots.last_tool = crate::ToolName::Blur;
+        new.screenshots.unified_overlay = !old.screenshots.unified_overlay;
+        new.screenshots.magnetic_edges = !old.screenshots.magnetic_edges;
+        new.recording.enabled = !old.recording.enabled;
+        new.recording.fps = 30;
+        new.recording.system_sound = !old.recording.system_sound;
+        new.recording.microphone = !old.recording.microphone;
+        new.recording.pointer = !old.recording.pointer;
+        new.recording.countdown = !old.recording.countdown;
+        new.recording.auto_save = !old.recording.auto_save;
+        new.recording.folder = r"D:\Videos\Rec".to_owned();
+        new.recording.after_stop = crate::AfterStop::Notify;
+        new.text.enabled = !old.text.enabled;
+        new.text.extractor_auto_copy = !old.text.extractor_auto_copy;
+        new.text.extractor_remove_line_breaks = !old.text.extractor_remove_line_breaks;
+
+        let table = toml::Table::try_from(&new).expect("table");
+        let edits = edits_between(&old, &new);
+        let total_keys: usize = table
+            .values()
+            .map(|v| v.as_table().expect("section table").len())
+            .sum();
+        assert_eq!(edits.len(), total_keys);
         for (section, keys) in &table {
-            let listed = KEYS
-                .iter()
-                .find(|(s, _)| s == section)
-                .expect("section listed")
-                .1;
             let inner = keys.as_table().expect("section table");
-            for k in inner.keys() {
-                assert!(listed.contains(&k.as_str()), "{section}.{k} not listed");
+            for (key, value) in inner {
+                let want_val = value.to_string();
+                assert!(
+                    edits.iter().any(|e| match e {
+                        Edit::Set {
+                            section: s,
+                            key: k,
+                            value: v,
+                        } => *s == section && *k == key && *v == want_val,
+                        Edit::Remove { .. } => false,
+                    }),
+                    "missing or mismatched edit for {section}.{key}: want {want_val}"
+                );
             }
-            assert_eq!(inner.len(), listed.len(), "{section}");
         }
+        // Removing optional shortcuts produces Remove edits.
+        let mut cleared = new.clone();
+        cleared.shortcuts.extra_screenshot = None;
+        cleared.shortcuts.extra_record = None;
+        assert_eq!(
+            edits_between(&new, &cleared),
+            vec![
+                Edit::Remove {
+                    section: "shortcuts",
+                    key: "extra_screenshot",
+                },
+                Edit::Remove {
+                    section: "shortcuts",
+                    key: "extra_record",
+                },
+            ]
+        );
+        // Identical settings produce no edits.
+        assert!(edits_between(&new, &new).is_empty());
     }
 }

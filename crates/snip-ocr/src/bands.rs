@@ -52,7 +52,10 @@ pub(crate) fn plan_bands(size: Size, count: usize, overlap: u32) -> Vec<Tile> {
     if n < 2 {
         return vec![rows(0, size.h)];
     }
-    let height = (size.h + (n - 1) * overlap).div_ceil(n);
+    let height = (u64::from(size.h) + u64::from(n - 1) * u64::from(overlap)).div_ceil(u64::from(n));
+    let Ok(height) = u32::try_from(height) else {
+        return vec![rows(0, size.h)];
+    };
     if height < 2 * overlap || height >= size.h {
         return vec![rows(0, size.h)];
     }
@@ -101,6 +104,7 @@ pub(crate) fn merge_bands(parts: Vec<(Tile, Recognised)>) -> Recognised {
         let lines: Vec<Line> = found
             .lines
             .into_iter()
+            .filter(|l| !l.words.is_empty())
             .map(|line| Line {
                 words: line
                     .words

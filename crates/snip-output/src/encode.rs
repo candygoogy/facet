@@ -32,6 +32,22 @@ pub(crate) fn is_valid(b: &Bitmap) -> bool {
     b.size.w > 0 && b.size.h > 0 && expected == Some(b.bgra.len())
 }
 
+/// True when every BGRA pixel in `bgra` has alpha 255.
+///
+/// Checks 512-pixel blocks with a contiguous 64-bit bitwise AND so the inner loop
+/// auto-vectorises cleanly while still stopping early on pictures with transparency.
+pub(crate) fn is_opaque(bgra: &[u8]) -> bool {
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    bgra.chunks(2048).all(|chunk| {
+        let (pairs, rem) = chunk.as_chunks::<8>();
+        let mut acc = ALPHA_MASK;
+        for pair in pairs {
+            acc &= u64::from_le_bytes(*pair);
+        }
+        acc == ALPHA_MASK && rem.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
+    })
+}
+
 /// One premultiplied BGRA pixel with straight alpha. Fully transparent pixels become all zero.
 pub(crate) fn unpremultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
     match a {
@@ -66,28 +82,38 @@ fn png_bytes(b: &Bitmap) -> Option<Vec<u8>> {
     if !is_valid(b) {
         return None;
     }
-    let w = b.size.w as usize;
-    // Converted as RGB a row at a time until a row has a pixel that is not opaque; a freeform
-    // cut's transparent corners end it in the first row.
-    let mut px = vec![0; b.bgra.len() / 4 * 3];
-    let opaque = b
-        .bgra
-        .chunks(w * 4)
-        .zip(px.chunks_mut(w * 3))
-        .all(|(row, rgb)| to_rgb(row, rgb));
-    let colour = if opaque {
+    let colour = if is_opaque(&b.bgra) {
         png::ColorType::Rgb
     } else {
-        px = Vec::with_capacity(b.bgra.len());
-        to_rgba(&b.bgra, &mut px);
         png::ColorType::Rgba
     };
-    let mut out = Vec::new();
+    let w = b.size.w as usize;
+    let band_bgra = w.checked_mul(4)?.checked_mul(BAND_ROWS)?;
+    let channels = if colour == png::ColorType::Rgb { 3 } else { 4 };
+    let band_out = w
+        .checked_mul(channels)?
+        .checked_mul(BAND_ROWS.min(b.size.h as usize))?;
+    let mut out = Vec::with_capacity((b.bgra.len() / 16).min(2 * 1024 * 1024));
     let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
     encoder.set_color(colour);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(&px).ok()?;
+    let mut stream = writer.stream_writer_with_size(CHUNK_BYTES).ok()?;
+    let mut px = vec![0u8; band_out];
+    if colour == png::ColorType::Rgb {
+        for band in b.bgra.chunks(band_bgra) {
+            let slice = &mut px[..band.len() / 4 * 3];
+            let _ = to_rgb(band, slice);
+            stream.write_all(slice).ok()?;
+        }
+    } else {
+        for band in b.bgra.chunks(band_bgra) {
+            let slice = &mut px[..band.len()];
+            to_rgba(band, slice);
+            stream.write_all(slice).ok()?;
+        }
+    }
+    stream.finish().ok()?;
     writer.finish().ok()?;
     Some(out)
 }
@@ -95,13 +121,22 @@ fn png_bytes(b: &Bitmap) -> Option<Vec<u8>> {
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgb`, three bytes each, and tells
 /// whether every one was opaque. When one was not, `rgb` holds wrong colours for it.
 fn to_rgb(bgra: &[u8], rgb: &mut [u8]) -> bool {
-    // Alpha is ANDed rather than tested per pixel, so the loop has no branch.
-    let mut alpha = 255;
-    for (to, &[b, g, r, a]) in rgb
+    // 4 pixels per step (16 BGRA bytes -> 12 RGB bytes) lets LLVM use wide loads/shuffles;
+    // alpha is ANDed rather than tested per pixel, so the inner loop has no branch.
+    let mut alpha = 255u8;
+    let (src4, src_rem) = bgra.as_chunks::<16>();
+    let (dst4, dst_rem) = rgb.as_chunks_mut::<12>();
+    for (to, s) in dst4.iter_mut().zip(src4) {
+        alpha &= s[3] & s[7] & s[11] & s[15];
+        *to = [
+            s[2], s[1], s[0], s[6], s[5], s[4], s[10], s[9], s[8], s[14], s[13], s[12],
+        ];
+    }
+    for (to, &[b, g, r, a]) in dst_rem
         .as_chunks_mut::<3>()
         .0
         .iter_mut()
-        .zip(bgra.as_chunks::<4>().0)
+        .zip(src_rem.as_chunks::<4>().0)
     {
         alpha &= a;
         *to = [r, g, b];
@@ -109,17 +144,41 @@ fn to_rgb(bgra: &[u8], rgb: &mut [u8]) -> bool {
     alpha == 255
 }
 
-/// Appends the premultiplied BGRA pixels of `bgra` to `rgba` with straight alpha.
-fn to_rgba(bgra: &[u8], rgba: &mut Vec<u8>) {
-    for px in bgra.as_chunks::<4>().0 {
-        let [b, g, r, a] = unpremultiply(*px);
-        rgba.extend_from_slice(&[r, g, b, a]);
+/// Writes the premultiplied BGRA pixels of `bgra` into `rgba` with straight alpha.
+fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
+    if is_opaque(bgra) {
+        let (src4, src_rem) = bgra.as_chunks::<16>();
+        let (dst4, dst_rem) = rgba.as_chunks_mut::<16>();
+        for (to, s) in dst4.iter_mut().zip(src4) {
+            *to = [
+                s[2], s[1], s[0], 255, s[6], s[5], s[4], 255, s[10], s[9], s[8], 255, s[14], s[13],
+                s[12], 255,
+            ];
+        }
+        for (to, &[b, g, r, _]) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_rem.as_chunks::<4>().0)
+        {
+            *to = [r, g, b, 255];
+        }
+        return;
+    }
+    for (to, &px) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(bgra.as_chunks::<4>().0)
+    {
+        let [b, g, r, a] = unpremultiply(px);
+        *to = [r, g, b, a];
     }
 }
 
-/// Rows converted and handed to the encoder at a time by [`encode_png_fast`]; between two
-/// bands it asks whether to stop.
-const BAND_ROWS: usize = 16;
+/// Rows converted and handed to the encoder at a time by [`encode_png`] and
+/// [`encode_png_fast`]; between two bands [`encode_png_fast`] asks whether to stop.
+const BAND_ROWS: usize = 64;
 /// Bytes of compressed data per IDAT chunk in [`encode_png_fast`].
 const CHUNK_BYTES: usize = 256 * 1024;
 
@@ -165,29 +224,44 @@ impl From<std::io::Error> for Halt {
 
 /// [`encode_png_fast`] with the colour type chosen: `Rgb` or `Rgba`.
 fn fast_png(b: &Bitmap, colour: png::ColorType, stop: &impl Fn() -> bool) -> Result<Vec<u8>, Halt> {
-    let band_bytes = b.size.w as usize * 4 * BAND_ROWS;
-    let mut out = Vec::new();
+    let w = b.size.w as usize;
+    let band_bgra = w
+        .checked_mul(4)
+        .and_then(|n| n.checked_mul(BAND_ROWS))
+        .ok_or(Halt::Nothing)?;
+    let channels = if colour == png::ColorType::Rgb { 3 } else { 4 };
+    let band_out = w
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(BAND_ROWS.min(b.size.h as usize)))
+        .ok_or(Halt::Nothing)?;
+    let mut out = Vec::with_capacity((b.bgra.len() / 16).min(2 * 1024 * 1024));
     let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
     encoder.set_color(colour);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header()?;
     let mut stream = writer.stream_writer_with_size(CHUNK_BYTES)?;
-    let mut px = Vec::with_capacity(band_bytes);
-    for band in b.bgra.chunks(band_bytes) {
-        if stop() {
-            return Err(Halt::Nothing);
-        }
-        px.clear();
-        if colour == png::ColorType::Rgb {
-            px.resize(band.len() / 4 * 3, 0);
-            if !to_rgb(band, &mut px) {
+    let mut px = vec![0u8; band_out];
+    if colour == png::ColorType::Rgb {
+        for band in b.bgra.chunks(band_bgra) {
+            if stop() {
+                return Err(Halt::Nothing);
+            }
+            let slice = &mut px[..band.len() / 4 * 3];
+            if !to_rgb(band, slice) {
                 return Err(Halt::NotOpaque);
             }
-        } else {
-            to_rgba(band, &mut px);
+            stream.write_all(slice)?;
         }
-        stream.write_all(&px)?;
+    } else {
+        for band in b.bgra.chunks(band_bgra) {
+            if stop() {
+                return Err(Halt::Nothing);
+            }
+            let slice = &mut px[..band.len()];
+            to_rgba(band, slice);
+            stream.write_all(slice)?;
+        }
     }
     stream.finish()?;
     writer.finish()?;
@@ -246,23 +320,56 @@ fn failed() -> Error {
     E_FAIL.into()
 }
 
-fn jpg_bytes(b: &Bitmap, quality: u8) -> WinResult<Vec<u8>> {
-    let (w, h) = (b.size.w, b.size.h);
-    let stride = w.checked_mul(3).ok_or_else(failed)?;
+/// Writes premultiplied BGRA pixels of `bgra` composited over white into `bgr` (3 bytes each).
+fn bgra_to_bgr_over_white(bgra: &[u8], bgr: &mut [u8]) {
+    if is_opaque(bgra) {
+        let (src4, src_rem) = bgra.as_chunks::<16>();
+        let (dst4, dst_rem) = bgr.as_chunks_mut::<12>();
+        for (to, s) in dst4.iter_mut().zip(src4) {
+            *to = [
+                s[0], s[1], s[2], s[4], s[5], s[6], s[8], s[9], s[10], s[12], s[13], s[14],
+            ];
+        }
+        for (to, &[b, g, r, _]) in dst_rem
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(src_rem.as_chunks::<4>().0)
+        {
+            *to = [b, g, r];
+        }
+        return;
+    }
     // Premultiplied colour over white: c + (255 - a).
-    let mut bgr = Vec::with_capacity(w as usize * h as usize * 3);
-    for &[pb, pg, pr, pa] in b.bgra.as_chunks::<4>().0 {
+    for (to, &[pb, pg, pr, pa]) in bgr
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(bgra.as_chunks::<4>().0)
+    {
         let white = 255 - pa;
-        bgr.extend_from_slice(&[
+        *to = [
             pb.saturating_add(white),
             pg.saturating_add(white),
             pr.saturating_add(white),
-        ]);
+        ];
     }
-    // `WritePixels` takes the length as a `u32`.
-    if u32::try_from(bgr.len()).is_err() {
+}
+
+fn jpg_bytes(b: &Bitmap, quality: u8) -> WinResult<Vec<u8>> {
+    let (w, h) = (b.size.w, b.size.h);
+    let stride = w.checked_mul(3).ok_or_else(failed)?;
+    let row_bgra = (w as usize).checked_mul(4).ok_or_else(failed)?;
+    let band_rows = BAND_ROWS.min(h as usize);
+    let band_bgra = row_bgra.checked_mul(band_rows).ok_or_else(failed)?;
+    let band_bgr_bytes = (stride as usize)
+        .checked_mul(band_rows)
+        .ok_or_else(failed)?;
+    // `WritePixels` takes the buffer length as a `u32`.
+    if u32::try_from(band_bgr_bytes).is_err() {
         return Err(failed());
     }
+    let mut bgr = vec![0u8; band_bgr_bytes];
 
     let _com = Com::init(COINIT_MULTITHREADED)?;
     // SAFETY: COM is initialised on this thread for the whole function (`_com`). Every
@@ -306,7 +413,12 @@ fn jpg_bytes(b: &Bitmap, quality: u8) -> WinResult<Vec<u8>> {
         if format != GUID_WICPixelFormat24bppBGR {
             return Err(failed());
         }
-        frame.WritePixels(h, stride, &bgr)?;
+        for band in b.bgra.chunks(band_bgra) {
+            let rows = u32::try_from(band.len() / row_bgra).map_err(|_| failed())?;
+            let out_len = band.len() / 4 * 3;
+            bgra_to_bgr_over_white(band, &mut bgr[..out_len]);
+            frame.WritePixels(rows, stride, &bgr[..out_len])?;
+        }
         frame.Commit()?;
         encoder.Commit()?;
         stream_bytes(&stream)
@@ -543,5 +655,69 @@ pub(crate) mod tests {
         let black = decoded.pixel(27, 8).unwrap();
         assert!(white[..3].iter().all(|c| *c >= 245), "left half {white:?}");
         assert!(black[..3].iter().all(|c| *c <= 10), "right half {black:?}");
+    }
+
+    #[test]
+    fn multi_band_jpg_round_trips() {
+        // Taller than BAND_ROWS so WIC receives several WritePixels bands.
+        let (w, h) = (64u32, BAND_ROWS as u32 * 3 + 5);
+        let mut b = Bitmap::new(Size { w, h });
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y * w + x) * 4) as usize;
+                let px = if y < BAND_ROWS as u32 {
+                    [0, 0, 0, 0] // transparent -> white
+                } else if y < BAND_ROWS as u32 * 2 {
+                    [20, 40, 220, 255] // opaque red
+                } else {
+                    [220, 40, 20, 255] // opaque blue
+                };
+                b.bgra[at..at + 4].copy_from_slice(&px);
+            }
+        }
+        let bytes = encode_jpg(&b, 95);
+        let decoded = crate::encode::decode_with_wic(&bytes).unwrap();
+        assert_eq!(decoded.size, b.size);
+        let top = decoded.pixel(32, 4).unwrap();
+        let mid = decoded.pixel(32, BAND_ROWS as u32 + 8).unwrap();
+        let bot = decoded.pixel(32, BAND_ROWS as u32 * 2 + 8).unwrap();
+        assert!(top[..3].iter().all(|&c| c >= 245), "top {top:?}");
+        assert!(mid[2] >= 200 && mid[0] <= 40, "mid {mid:?}");
+        assert!(bot[0] >= 200 && bot[2] <= 40, "bot {bot:?}");
+    }
+
+    #[test]
+    fn empty_malformed_and_one_by_one_bitmaps_are_handled() {
+        let empty = Bitmap::new(Size { w: 0, h: 0 });
+        assert!(encode_png(&empty).is_empty());
+        assert!(encode_png_fast(&empty, || false).is_none());
+        assert!(encode_jpg(&empty, 90).is_empty());
+
+        let bad = Bitmap {
+            size: Size { w: 4, h: 4 },
+            bgra: vec![0; 12],
+        };
+        assert!(encode_png(&bad).is_empty());
+        assert!(encode_png_fast(&bad, || false).is_none());
+        assert!(encode_jpg(&bad, 90).is_empty());
+
+        for (px, want_colour) in [
+            ([10, 20, 30, 255], png::ColorType::Rgb),
+            ([0, 0, 0, 0], png::ColorType::Rgba),
+            ([10, 20, 30, 51], png::ColorType::Rgba),
+        ] {
+            let one = Bitmap {
+                size: Size { w: 1, h: 1 },
+                bgra: px.to_vec(),
+            };
+            for bytes in [encode_png(&one), encode_png_fast(&one, || false).unwrap()] {
+                assert_eq!(colour_of(&bytes), want_colour);
+                assert_eq!(decode_png(&bytes).as_ref(), Some(&one));
+            }
+            let jpg = encode_jpg(&one, 95);
+            assert_eq!(jpg.get(..2), Some(&[0xFF, 0xD8][..]));
+            let dec = crate::encode::decode_with_wic(&jpg).unwrap();
+            assert_eq!(dec.size, one.size);
+        }
     }
 }

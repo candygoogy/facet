@@ -10,7 +10,7 @@
 use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -190,10 +190,19 @@ fn parse_drop_files(block: &[u8]) -> Option<Vec<PathBuf>> {
     (!paths.is_empty()).then_some(paths)
 }
 
-/// The clipboard format id of "Preferred DropEffect".
+/// The clipboard format id of "Preferred DropEffect" (cached once registered).
 fn drop_effect_format() -> u32 {
+    static ID: AtomicU32 = AtomicU32::new(0);
+    let cached = ID.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
     // SAFETY: a static NUL-terminated name; registering an existing name returns its id.
-    unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) }
+    let id = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+    if id != 0 {
+        ID.store(id, Ordering::Relaxed);
+    }
+    id
 }
 
 // ---------- The owner thread ----------
@@ -472,10 +481,19 @@ fn create_owner_window() -> Result<HWND, WinError> {
     .map_err(|e| win("CreateWindowExW", &e))
 }
 
-/// The clipboard format id of "PNG".
+/// The clipboard format id of "PNG" (cached once registered).
 fn png_format() -> u32 {
+    static ID: AtomicU32 = AtomicU32::new(0);
+    let cached = ID.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
     // SAFETY: a static NUL-terminated name; registering an existing name returns its id.
-    unsafe { RegisterClipboardFormatW(w!("PNG")) }
+    let id = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if id != 0 {
+        ID.store(id, Ordering::Relaxed);
+    }
+    id
 }
 
 /// The owner window's procedure. Runs on the owner thread only.
@@ -542,40 +560,63 @@ fn render_all(hwnd: HWND) {
 
 /// Empties the clipboard, taking ownership, and places `content`. Runs on the owner thread.
 fn place(hwnd: HWND, content: Content) -> Result<(), ClipError> {
-    if let Content::Image(b) = &content
-        && !is_valid(b)
-    {
-        return Err(WinError::new("copy_image: empty or malformed bitmap", E_INVALIDARG.0).into());
-    }
-    let _open = open_clipboard(Some(hwnd))?;
-    // SAFETY: the clipboard is open on this thread with our window. Emptying it sends us
-    // WM_DESTROYCLIPBOARD, which drops an older pending PNG.
-    unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
+    // Prepare the global memory block(s) before opening and emptying the clipboard so the
+    // system-wide clipboard lock is held only for the fast metadata swap, and an allocation
+    // failure never wipes what the user already had on the clipboard.
     match content {
         Content::Image(b) => {
+            if !is_valid(&b) {
+                return Err(
+                    WinError::new("copy_image: empty or malformed bitmap", E_INVALIDARG.0).into(),
+                );
+            }
             let len = dibv5_len(b.size)
                 .ok_or_else(|| WinError::new("copy_image: bitmap too large", E_INVALIDARG.0))?;
             let memory = global_with(len, |out| write_dibv5(&b, out))?;
+            let open = open_clipboard(Some(hwnd))?;
+            // SAFETY: the clipboard is open on this thread with our window. Emptying it sends us
+            // WM_DESTROYCLIPBOARD, which drops an older pending PNG.
+            unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
             put(u32::from(CF_DIBV5.0), memory)?;
             put_delayed(png_format())?;
+            // Release the clipboard before spawning the background PNG encoder so pasting
+            // programs see the bitmap immediately; `WM_RENDERFORMAT` runs on this same thread's
+            // message loop after `place` returns.
+            drop(open);
             PENDING.set(Some(PendingPng::start(b)));
         }
         Content::Text(s) => {
-            let units: Vec<u16> = s.encode_utf16().chain([0]).collect();
-            let memory = global_with(units.len() * 2, |out| {
-                for (pair, unit) in out.as_chunks_mut::<2>().0.iter_mut().zip(&units) {
+            let bytes = s
+                .encode_utf16()
+                .count()
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| WinError::new("copy_text: text too large", E_INVALIDARG.0))?;
+            let memory = global_with(bytes, |out| {
+                for (pair, unit) in out
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(s.encode_utf16().chain([0]))
+                {
                     *pair = unit.to_le_bytes();
                 }
             })?;
+            let _open = open_clipboard(Some(hwnd))?;
+            // SAFETY: the clipboard is open on this thread with our window.
+            unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
             put(u32::from(CF_UNICODETEXT.0), memory)?;
         }
         Content::Files(paths) => {
             let list = drop_files_block(&paths);
-            let memory = global_with(list.len(), |out| out.copy_from_slice(&list))?;
-            put(u32::from(CF_HDROP.0), memory)?;
-            let effect = DROPEFFECT_COPY.0.to_le_bytes();
-            let memory = global_with(effect.len(), |out| out.copy_from_slice(&effect))?;
-            put(drop_effect_format(), memory)?;
+            let files = global_with(list.len(), |out| out.copy_from_slice(&list))?;
+            let effect_bytes = DROPEFFECT_COPY.0.to_le_bytes();
+            let effect = global_with(effect_bytes.len(), |out| out.copy_from_slice(&effect_bytes))?;
+            let _open = open_clipboard(Some(hwnd))?;
+            // SAFETY: the clipboard is open on this thread with our window.
+            unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
+            put(u32::from(CF_HDROP.0), files)?;
+            put(drop_effect_format(), effect)?;
         }
     }
     Ok(())
@@ -607,17 +648,34 @@ fn open_clipboard(owner: Option<HWND>) -> Result<Opened, ClipError> {
     Err(ClipError::Busy)
 }
 
+/// A movable global memory block freed on drop unless handed to the clipboard via [`put`].
+struct OwnedGlobal(HGLOBAL);
+
+impl Drop for OwnedGlobal {
+    fn drop(&mut self) {
+        // SAFETY: `OwnedGlobal` owns this block until `into_raw` releases ownership.
+        let _ = unsafe { GlobalFree(Some(self.0)) };
+    }
+}
+
+impl OwnedGlobal {
+    fn into_raw(self) -> HGLOBAL {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+}
+
 /// Movable global memory of `len` bytes, filled by `fill`, as SetClipboardData wants it.
-fn global_with(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<HGLOBAL, WinError> {
-    // SAFETY: plain allocation; freed below on failure or owned by the clipboard on success.
-    let memory =
-        unsafe { GlobalAlloc(GMEM_MOVEABLE, len.max(1)) }.map_err(|e| win("GlobalAlloc", &e))?;
+fn global_with(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<OwnedGlobal, WinError> {
+    // SAFETY: plain allocation; freed on drop unless `put` hands it to the clipboard.
+    let memory = OwnedGlobal(
+        unsafe { GlobalAlloc(GMEM_MOVEABLE, len.max(1)) }.map_err(|e| win("GlobalAlloc", &e))?,
+    );
     // SAFETY: `memory` was just allocated and is not locked.
-    let data = unsafe { GlobalLock(memory) }.cast::<u8>();
+    let data = unsafe { GlobalLock(memory.0) }.cast::<u8>();
     if data.is_null() {
         let e = windows::core::Error::from_thread();
-        // SAFETY: nobody else knows of `memory` yet.
-        let _ = unsafe { GlobalFree(Some(memory)) };
         return Err(win("GlobalLock", &e));
     }
     // SAFETY: the locked block holds at least `len` bytes and only this slice refers to it
@@ -625,19 +683,19 @@ fn global_with(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<HGLOBAL, WinE
     fill(unsafe { std::slice::from_raw_parts_mut(data, len) });
     // SAFETY: matches the lock above. It reports a "failure" with no error code when the
     // lock count reaches zero, which is the expected case, so the result is ignored.
-    let _ = unsafe { GlobalUnlock(memory) };
+    let _ = unsafe { GlobalUnlock(memory.0) };
     Ok(memory)
 }
 
 /// SetClipboardData with `memory`; frees it if the clipboard did not take it.
-fn put(format: u32, memory: HGLOBAL) -> Result<(), WinError> {
+fn put(format: u32, memory: OwnedGlobal) -> Result<(), WinError> {
+    let raw = memory.0;
     // SAFETY: the clipboard is open on this thread (or we are answering WM_RENDERFORMAT), and
-    // `memory` is an unlocked movable block. On success the system owns it.
-    if let Err(e) = unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) } {
-        // SAFETY: the clipboard did not take `memory`, so it is still ours.
-        let _ = unsafe { GlobalFree(Some(memory)) };
-        return Err(win("SetClipboardData", &e));
-    }
+    // `raw` is an unlocked movable block. On success the system owns it; on failure `memory`
+    // drops and frees it.
+    unsafe { SetClipboardData(format, Some(HANDLE(raw.0))) }
+        .map_err(|e| win("SetClipboardData", &e))?;
+    let _ = memory.into_raw();
     Ok(())
 }
 
@@ -748,16 +806,38 @@ fn write_dibv5(b: &Bitmap, out: &mut [u8]) {
         .chunks_exact_mut(stride)
         .zip(b.bgra.chunks_exact(stride).rev())
     {
-        // Most rows of a screenshot are opaque, where straight and premultiplied alpha agree.
-        if src.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
-            dst.copy_from_slice(src);
-            continue;
+        copy_row_straight(src, dst);
+    }
+}
+
+/// Copies one premultiplied BGRA row into `dst` as straight-alpha BGRA in a single pass for
+/// opaque blocks (testing alpha while copying), fixing up only blocks with transparency.
+fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    for (s_block, d_block) in src.chunks(1024).zip(dst.chunks_mut(1024)) {
+        let (s8, s_rem) = s_block.as_chunks::<8>();
+        let (d8, d_rem) = d_block.as_chunks_mut::<8>();
+        let mut acc = ALPHA_MASK;
+        for (d, s) in d8.iter_mut().zip(s8) {
+            acc &= u64::from_le_bytes(*s);
+            *d = *s;
         }
-        for (d, s) in dst
+        if acc != ALPHA_MASK {
+            for (d, s) in d8
+                .as_flattened_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(s8.as_flattened().as_chunks::<4>().0)
+            {
+                *d = unpremultiply(*s);
+            }
+        }
+        for (d, s) in d_rem
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(src.as_chunks::<4>().0)
+            .zip(s_rem.as_chunks::<4>().0)
         {
             *d = unpremultiply(*s);
         }
@@ -785,6 +865,7 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
         return None;
     }
     let mut offset = header;
+    let mut has_alpha_mask = false;
     match compression {
         BI_RGB => {}
         BI_BITFIELDS => {
@@ -795,15 +876,17 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
             }
             if header == 40 {
                 offset += 12;
+            } else if header >= 56 && read_u32(b, 52) == Some(ALPHA_MASK) {
+                has_alpha_mask = true;
             }
         }
         _ => return None,
     }
     offset = offset.checked_add(colours.checked_mul(4)?)?;
     let h = height.unsigned_abs();
-    let stride = w as usize * 4;
+    let stride = (w as usize).checked_mul(4)?;
     let data = b.get(offset..)?.get(..stride.checked_mul(h as usize)?)?;
-    let alpha_used = data.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+    let alpha_used = has_alpha_mask || data.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
     let mut bgra = Vec::with_capacity(data.len());
     let mut push_row = |row: &[u8]| {
         for &[pb, pg, pr, pa] in row.as_chunks::<4>().0 {
@@ -936,5 +1019,29 @@ mod tests {
         drop(request);
         assert!(matches!(rx.try_recv(), Ok(Err(ClipError::Win(_)))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn all_transparent_and_one_by_one_dibv5_round_trip() {
+        let transparent = Bitmap::new(Size { w: 4, h: 4 });
+        assert_eq!(
+            decode_dib(&dibv5(&transparent)).as_ref(),
+            Some(&transparent)
+        );
+
+        let one_opaque = Bitmap {
+            size: Size { w: 1, h: 1 },
+            bgra: vec![12, 34, 56, 255],
+        };
+        assert_eq!(decode_dib(&dibv5(&one_opaque)).as_ref(), Some(&one_opaque));
+
+        let one_transparent = Bitmap {
+            size: Size { w: 1, h: 1 },
+            bgra: vec![0, 0, 0, 0],
+        };
+        assert_eq!(
+            decode_dib(&dibv5(&one_transparent)).as_ref(),
+            Some(&one_transparent)
+        );
     }
 }

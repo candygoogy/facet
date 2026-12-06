@@ -35,6 +35,9 @@ pub fn access_keys(id: ControlId) -> Option<&'static str> {
         ControlId::Photo | ControlId::Video => Some("S"),
         // `LiveAnnotationButton/AccessKey`.
         ControlId::QuickMarkup => Some("Q"),
+        // `OverlayTextExtractorButton/AccessKey`: two-letter `TE` stays prefix-free with
+        // Scan text's `TC`, `TQ`, `TY` when both bars show together.
+        ControlId::ToolTextExtractor => Some("TE"),
         // `MoreToolsButton/AccessKey`.
         ControlId::MoreTools => Some("M"),
         // `Close`.
@@ -51,6 +54,7 @@ pub fn access_keys(id: ControlId) -> Option<&'static str> {
         ControlId::RedactOptions => Some("TY"),
         ControlId::Undo => Some("U"),
         ControlId::Redo => Some("R"),
+        ControlId::RecordSelection => Some("V"),
         ControlId::Copy => Some("C"),
         _ => None,
     }
@@ -196,5 +200,64 @@ pub fn paint_key_tips(
             rect: t.rect,
         };
         paint_tooltip_with(p, &tip, dark, t.scale_percent, opacity, backdrop);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use snip_draw::{Tool, default_style};
+    use snip_geometry::{Mode, Monitor, MonitorId, Rect};
+
+    use super::*;
+    use crate::controls::{RecordAction, TextTools, ToolbarKind, capture_bar, markup_toolbar};
+
+    #[test]
+    fn capture_bar_and_overlay_toolbar_access_keys_are_prefix_free() {
+        let m = Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            scale_percent: 100,
+            hdr: false,
+        };
+        let cap = capture_bar(&m, Mode::Rectangle, true, true, false, true);
+        let tb = markup_toolbar(
+            ToolbarKind::Overlay,
+            100,
+            Tool::Select,
+            &default_style(),
+            true,
+            true,
+            TextTools::On,
+            RecordAction::Available,
+        );
+        let tips = bar_key_tips(&cap, m.bounds).join(bar_key_tips(&tb, m.bounds));
+        for (i, a) in tips.tips.iter().enumerate() {
+            for (j, b) in tips.tips.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                assert!(
+                    !b.keys.starts_with(a.keys),
+                    "access key collision: {:?} ({}) shadows {:?} ({})",
+                    a.id,
+                    a.keys,
+                    b.id,
+                    b.keys
+                );
+            }
+        }
+        assert_eq!(tips.find("T"), KeyMatch::Starts);
+        assert_eq!(
+            tips.find("TE"),
+            KeyMatch::Acts(ControlId::ToolTextExtractor)
+        );
+        assert_eq!(tips.find("TC"), KeyMatch::Acts(ControlId::CopyAllText));
+        assert_eq!(tips.find("TQ"), KeyMatch::Acts(ControlId::QuickRedact));
+        assert_eq!(tips.find("TY"), KeyMatch::Acts(ControlId::RedactOptions));
     }
 }

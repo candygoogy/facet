@@ -20,6 +20,8 @@ pub(crate) struct ScanState {
     pub(crate) origin: Option<Point>,
     /// The words selected, first and last in reading order.
     pub(crate) selected: Option<(WordIndex, WordIndex)>,
+    /// The word under the pointer, if any.
+    pub(crate) hovered: Option<WordIndex>,
     /// Where the press that selects words went down, in the read picture's pixels.
     pub(crate) from: Option<PointF>,
     /// Changes whenever the words or their selection may have: the highlights repaint.
@@ -99,6 +101,27 @@ impl ScanState {
         true
     }
 
+    /// The recognised word under `at` (the drawing's coordinates), or `None` without a ready
+    /// scan or outside every word.
+    pub(crate) fn word_under(&self, text: &TextActions, at: PointF) -> Option<WordIndex> {
+        let (TextState::Ready { text, .. }, Some(origin)) = (text.state(), self.origin) else {
+            return None;
+        };
+        word_at(text, part_point(at, origin))
+    }
+
+    /// Updates which recognised word lies under the pointer (`at`, in the drawing's
+    /// coordinates; `None` when not hovering text). Whether the hovered word changed.
+    pub(crate) fn hover(&mut self, text: &TextActions, at: Option<PointF>) -> bool {
+        let next = at.and_then(|p| self.word_under(text, p));
+        if next == self.hovered {
+            return false;
+        }
+        self.hovered = next;
+        self.revision += 1;
+        true
+    }
+
     /// A press (`start`) or a drag to `at` in Scan text mode: the press selects the word
     /// under it (none off the words); the drag selects the words from the press's to
     /// `at`'s, in reading order. Whether the selection changed.
@@ -114,7 +137,12 @@ impl ScanState {
             let Some(from) = self.from else { return false };
             select_range(text, from, at)
         };
-        self.select(selected)
+        let hover_cleared = self.hovered.take().is_some();
+        let changed = self.select(selected);
+        if hover_cleared && !changed {
+            self.revision += 1;
+        }
+        changed || hover_cleared
     }
 
     /// Ctrl+A in Scan text mode: every word is selected. Whether the selection changed.
@@ -170,10 +198,15 @@ impl ScanState {
             let selected = self
                 .selected
                 .is_some_and(|(first, last)| first <= word && word <= last);
+            let hover_cleared = self.hovered.take().is_some();
             if !selected {
                 self.selected = Some((word, word));
                 self.revision += 1;
+            } else if hover_cleared {
+                self.revision += 1;
             }
+        } else if self.hovered.take().is_some() {
+            self.revision += 1;
         }
         self.menu_at = Some(at);
         Some(on_redaction)
@@ -184,6 +217,7 @@ impl ScanState {
     /// or not (`scan_text_on`).
     pub(crate) fn scan_done(&mut self, text: &TextActions, scan_text_on: bool) -> AfterScan {
         self.selected = None;
+        self.hovered = None;
         self.revision += 1;
         self.chip_hover = None;
         if std::mem::take(&mut self.redact_when_ready)

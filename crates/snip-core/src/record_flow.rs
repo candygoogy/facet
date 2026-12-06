@@ -434,7 +434,10 @@ impl Recorder {
         data_dir: &Path,
         session: &str,
         selection: RecordSelection,
+        from_start_bar: bool,
+        bar_reveal_delay_ms: u32,
     ) -> Result<(), RecordRefusal> {
+        let started = Instant::now();
         if !settings.recording_offered() {
             return Err(RecordRefusal::Off);
         }
@@ -463,7 +466,7 @@ impl Recorder {
         let thumbnail_path = data_dir
             .join("notifications")
             .join(format!("{session}-clip-{}.png", self.thumbnails));
-        let job = RecordJob {
+        let mut job = RecordJob {
             target,
             fps: r.fps,
             system_sound: r.system_sound,
@@ -475,6 +478,8 @@ impl Recorder {
             // Snipping Tool's way: the helper opens a clip the user stops in its clip window
             // itself, at once, and says so in its report.
             review: r.after_stop == AfterStop::Review,
+            from_start_bar,
+            bar_reveal_delay_ms,
         };
         if let Err(e) = snip_ipc::validate(&job, &folder, data_dir) {
             warn!(?e, "record: the job does not pass its checks");
@@ -503,6 +508,8 @@ impl Recorder {
             })?;
             info!("record: facet-video.exe started");
         }
+        let prep_ms = started.elapsed().as_millis() as u32;
+        job.bar_reveal_delay_ms = job.bar_reveal_delay_ms.saturating_sub(prep_ms);
         self.area = Some(match &job.target {
             Target::Zone { rect, .. } => (*rect).into(),
             Target::Window { bounds, .. } => (*bounds).into(),
@@ -1433,7 +1440,10 @@ mod tests {
             monitors: vec![r(0, 0, 1920, 1080)],
         };
         let data = dir.join("data");
-        assert_eq!(a.recorder.start(&settings, &data, "s", selection), Ok(()));
+        assert_eq!(
+            a.recorder.start(&settings, &data, "s", selection, true, 0),
+            Ok(())
+        );
         assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
         assert_eq!(a.starts(), 1);
         // Closing the overlay after Start leaves the recording's helper alone.
@@ -1486,7 +1496,10 @@ mod tests {
             monitors: vec![r(0, 0, 1920, 1080)],
         };
         let data = dir.join("data");
-        assert_eq!(a.recorder.start(&settings, &data, "s", selection), Ok(()));
+        assert_eq!(
+            a.recorder.start(&settings, &data, "s", selection, true, 0),
+            Ok(())
+        );
         let VideoRequest::Start { job: first } = a.next_request() else {
             panic!("no job sent");
         };

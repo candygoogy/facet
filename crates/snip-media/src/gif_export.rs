@@ -112,7 +112,14 @@ pub fn export_gif(
     let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
     let result = (|| {
         let file = std::fs::File::create(&temp).map_err(disk)?;
-        let done = encode(src, range, opts, 1, BufWriter::new(file), &progress)?;
+        let done = encode(
+            src,
+            range,
+            opts,
+            1,
+            BufWriter::with_capacity(64 * 1024, file),
+            &progress,
+        )?;
         let file = done.sink.into_inner().map_err(|e| disk(e.into_error()))?;
         file.sync_all().map_err(disk)?;
         drop(file);
@@ -196,6 +203,8 @@ struct Done<W> {
 
 /// A frame for the quantisers: order, BGRA pixels, delay.
 type Job = (usize, Vec<u8>, u16);
+/// Recycled BGRA frame pixel buffers shared between the scaler and quantisers.
+type BufferPool = Mutex<Vec<Vec<u8>>>;
 /// A frame for the writer: order, the finished frame (`None`: the frame before it again, for a
 /// source picture shown by several GIF frames), delay.
 type Made = (usize, Option<gif::Frame<'static>>, u16);
@@ -234,7 +243,7 @@ fn encode<W: Write + Send>(
         })
         .saturating_sub(first);
     let count = range
-        .map_or(u64::MAX, |r| r.last - r.first + 1)
+        .map_or(u64::MAX, |r| (r.last - r.first).saturating_add(1))
         .min(in_clip);
     let picks: Vec<u64> = gif_frames(count, fps, gif_fps, opts.max_seconds)
         .into_iter()
@@ -254,12 +263,14 @@ fn encode<W: Write + Send>(
     let (job_tx, job_rx) = sync_channel::<Job>(workers * 2);
     let job_rx = Arc::new(Mutex::new(job_rx));
     let (done_tx, done_rx) = sync_channel::<Made>(workers * 2);
+    let max_pool = workers * 2 + RING;
+    let buf_pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::with_capacity(max_pool)));
 
     std::thread::scope(|s| {
         let pool: Vec<_> = (0..workers)
             .map(|_| {
-                let (rx, tx) = (Arc::clone(&job_rx), done_tx.clone());
-                s.spawn(move || quantise(&rx, &tx, w16, h16, stop))
+                let (rx, tx, bufs) = (Arc::clone(&job_rx), done_tx.clone(), Arc::clone(&buf_pool));
+                s.spawn(move || quantise(&rx, &tx, &bufs, max_pool, w16, h16, stop))
             })
             .collect();
         // Only the threads (and the decoder, until it ends) hold the channels' other ends:
@@ -273,7 +284,7 @@ fn encode<W: Write + Send>(
             &picks,
             &delays,
             every,
-            (&job_tx, &done_tx),
+            (&job_tx, &done_tx, &buf_pool),
             progress,
         );
         drop((job_tx, done_tx));
@@ -319,7 +330,7 @@ fn decode(
     picks: &[u64],
     delays: &[u16],
     every: usize,
-    (jobs, made): (&SyncSender<Job>, &SyncSender<Made>),
+    (jobs, made, buf_pool): (&SyncSender<Job>, &SyncSender<Made>, &BufferPool),
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<(usize, usize), MediaError> {
     let stopped = || MediaError::Encoder("the GIF encoder stopped".into());
@@ -368,7 +379,7 @@ fn decode(
             // At most RING - 1 left in flight, so the next slot is free.
             while in_flight.len() >= RING {
                 if let Some((slot, seq, delay)) = in_flight.pop_front() {
-                    let px = scaler.collect(slot)?;
+                    let px = scaler.collect(slot, buf_pool)?;
                     jobs.send((seq, px, delay)).map_err(|_| stopped())?;
                 }
             }
@@ -376,7 +387,7 @@ fn decode(
         sent += 1;
     }
     while let Some((slot, seq, delay)) = in_flight.pop_front() {
-        let px = scaler.collect(slot)?;
+        let px = scaler.collect(slot, buf_pool)?;
         jobs.send((seq, px, delay)).map_err(|_| stopped())?;
     }
     Ok((frames, sent))
@@ -386,6 +397,8 @@ fn decode(
 fn quantise(
     jobs: &Mutex<Receiver<Job>>,
     done: &SyncSender<Made>,
+    buf_pool: &BufferPool,
+    max_pool: usize,
     w: u16,
     h: u16,
     stop: &AtomicBool,
@@ -401,18 +414,107 @@ fn quantise(
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        for p in px.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
-            p[3] = 255;
+        let mut frame = if let Some(exact) = exact_palette_from_bgra(w, h, &px) {
+            exact
+        } else {
+            for p in px.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+            // `px` holds exactly w * h pixels (the scaler's output) and the speed is in 1..=30,
+            // the two conditions `from_rgba_speed` checks.
+            gif::Frame::from_rgba_speed(w, h, &mut px, QUANT_SPEED)
+        };
+        // Recycle the pixel buffer right after quantisation (before LZW) to avoid reallocating
+        // and zero-filling megabytes per frame.
+        if let Ok(mut pool) = buf_pool.lock()
+            && pool.len() < max_pool
+        {
+            pool.push(px);
         }
-        // `px` holds exactly w * h pixels (the scaler's output) and the speed is in 1..=30,
-        // the two conditions `from_rgba_speed` checks.
-        let mut frame = gif::Frame::from_rgba_speed(w, h, &mut px, QUANT_SPEED);
         frame.make_lzw_pre_encoded();
         if done.send((seq, Some(frame), delay)).is_err() {
             return;
         }
     }
+}
+
+/// Fast exact-palette quantiser for opaque BGRA frames with at most 256 distinct RGB colours.
+/// Avoids BGRA-to-RGBA swapping and `gif::Frame::from_rgba_speed`'s `BTreeSet`/`BTreeMap`
+/// passes. Probes the first 4,096 pixels on the stack so frames with >256 colours bail out
+/// with zero heap allocations and fall back to NeuQuant.
+fn exact_palette_from_bgra(w: u16, h: u16, px: &[u8]) -> Option<gif::Frame<'static>> {
+    const TABLE_SIZE: usize = 512;
+    const TABLE_MASK: usize = TABLE_SIZE - 1;
+    const HEAD_CAP: usize = 4096;
+
+    let pixels = px.as_chunks::<4>().0;
+    let total = usize::from(w) * usize::from(h);
+    if total == 0 || pixels.len() != total {
+        return None;
+    }
+
+    let mut keys = [0u32; TABLE_SIZE];
+    let mut vals = [0u8; TABLE_SIZE];
+    let mut palette = [0u8; 256 * 3];
+    let mut palette_len = 0usize;
+    let mut last_key = 0u32;
+    let mut last_idx = 0u8;
+
+    let mut lookup = |p: &[u8; 4]| -> Option<u8> {
+        // Non-zero top byte distinguishes valid entries from empty (0) slots.
+        let key = u32::from_le_bytes([p[0], p[1], p[2], 1]);
+        if key == last_key {
+            return Some(last_idx);
+        }
+        let mut slot = ((key.wrapping_mul(0x9e37_79b1)) >> 23) as usize & TABLE_MASK;
+        loop {
+            let k = keys[slot];
+            if k == key {
+                let idx = vals[slot];
+                last_key = key;
+                last_idx = idx;
+                return Some(idx);
+            }
+            if k == 0 {
+                if palette_len == 256 {
+                    return None;
+                }
+                let idx = palette_len as u8;
+                let off = palette_len * 3;
+                palette[off] = p[2];
+                palette[off + 1] = p[1];
+                palette[off + 2] = p[0];
+                palette_len += 1;
+                keys[slot] = key;
+                vals[slot] = idx;
+                last_key = key;
+                last_idx = idx;
+                return Some(idx);
+            }
+            slot = (slot + 1) & TABLE_MASK;
+        }
+    };
+
+    let head_len = total.min(HEAD_CAP);
+    let mut head = [0u8; HEAD_CAP];
+    for (dst, p) in head[..head_len].iter_mut().zip(&pixels[..head_len]) {
+        *dst = lookup(p)?;
+    }
+
+    let mut indices = Vec::with_capacity(total);
+    indices.extend_from_slice(&head[..head_len]);
+    for p in &pixels[head_len..] {
+        indices.push(lookup(p)?);
+    }
+
+    Some(gif::Frame::from_palette_pixels(
+        w,
+        h,
+        indices,
+        palette[..palette_len * 3].to_vec(),
+        None,
+    ))
 }
 
 /// Counts the bytes written through it.
@@ -464,13 +566,15 @@ fn write_frames<W: Write>(
         }
         held.insert(seq, (f, delay));
         while let Some((f, delay)) = held.remove(&next) {
-            let mut f = match f.or_else(|| previous.clone()) {
-                Some(f) => f,
-                None => return Err(MediaError::Encoder("a GIF repeat came first".into())),
+            let frame = match f {
+                Some(f) => previous.insert(f),
+                None => match previous.as_mut() {
+                    Some(p) => p,
+                    None => return Err(MediaError::Encoder("a GIF repeat came first".into())),
+                },
             };
-            f.delay = delay;
-            enc.write_lzw_pre_encoded_frame(&f).map_err(fail)?;
-            previous = Some(f);
+            frame.delay = delay;
+            enc.write_lzw_pre_encoded_frame(frame).map_err(fail)?;
             next += 1;
         }
     }
@@ -869,13 +973,19 @@ impl Scaler {
 
     /// The picture `submit` put in staging texture `slot`, as BGRA rows of `out.w * 4` bytes
     /// (waits for the graphics card if the copy is not done yet).
-    fn collect(&mut self, slot: usize) -> Result<Vec<u8>, MediaError> {
+    fn collect(&mut self, slot: usize, buf_pool: &BufferPool) -> Result<Vec<u8>, MediaError> {
         let staging = self
             .staging
             .get(slot)
             .ok_or(MediaError::Unsupported("no staging slot"))?;
         let row = self.out.w as usize * 4;
-        let mut out = vec![0u8; row * self.out.h as usize];
+        let needed = row * self.out.h as usize;
+        let mut out = buf_pool
+            .lock()
+            .ok()
+            .and_then(|mut p| p.pop())
+            .filter(|b| b.len() == needed)
+            .unwrap_or_else(|| vec![0u8; needed]);
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: the staging texture is live, `out` sized; while mapped, each of the `out.h`
         // rows read lies within the mapping (`RowPitch` apart, `row` bytes each, row <= pitch).
@@ -884,14 +994,19 @@ impl Scaler {
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
                 .map_err(|e| dev_err("Map", &e))?;
             let pitch = m.RowPitch as usize;
-            if pitch >= row {
-                for (y, dst) in out.chunks_exact_mut(row).enumerate() {
-                    let src = m.pData.cast::<u8>().add(y * pitch);
-                    std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), row);
+            let ok = !m.pData.is_null() && pitch >= row;
+            if ok {
+                if pitch == row {
+                    std::ptr::copy_nonoverlapping(m.pData.cast::<u8>(), out.as_mut_ptr(), needed);
+                } else {
+                    for (y, dst) in out.chunks_exact_mut(row).enumerate() {
+                        let src = m.pData.cast::<u8>().add(y * pitch);
+                        std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), row);
+                    }
                 }
             }
             self.ctx.Unmap(staging, 0);
-            if pitch < row {
+            if !ok {
                 return Err(MediaError::Unsupported("staging rows too short"));
             }
         }
@@ -959,7 +1074,10 @@ impl Scaler {
                     pitch = video.stride.unwrap_or(full.w as i32);
                 }
             }
-            let ok = pitch > 0 && len >= needed(pitch as usize);
+            let ok = !p.is_null()
+                && pitch > 0
+                && (pitch as usize) >= full.w as usize
+                && len >= needed(pitch as usize);
             if ok {
                 self.ctx
                     .UpdateSubresource(&tex, 0, None, p.cast(), pitch as u32, 0);
@@ -986,5 +1104,38 @@ fn gpu_surface(s: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
         b.GetResource(&ID3D11Texture2D::IID, &mut p).ok()?;
         let t = ID3D11Texture2D::from_raw(p);
         Some((t, b.GetSubresourceIndex().ok()?))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_palette_round_trips_up_to_256_colours_and_bails_at_257() {
+        // 256 distinct colours across >4096 pixels (tests both head stack buffer and Vec tail).
+        let (w, h) = (100u16, 60u16);
+        let mut bgra = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for i in 0..(usize::from(w) * usize::from(h)) {
+            let c = (i % 256) as u8;
+            // Distinct B, G, R, arbitrary alpha (must be treated as opaque).
+            bgra.extend_from_slice(&[c, c.wrapping_mul(3), 255 - c, 0]);
+        }
+        let frame = exact_palette_from_bgra(w, h, &bgra).expect("256 colours fit exactly");
+        let palette = frame.palette.as_deref().unwrap();
+        assert_eq!(palette.len(), 256 * 3);
+        assert_eq!(frame.transparent, None);
+        assert_eq!(frame.buffer.len(), usize::from(w) * usize::from(h));
+        for (i, &idx) in frame.buffer.iter().enumerate() {
+            let p = &bgra[i * 4..i * 4 + 4];
+            let rgb = &palette[usize::from(idx) * 3..usize::from(idx) * 3 + 3];
+            assert_eq!(rgb, [p[2], p[1], p[0]], "pixel {i}");
+        }
+
+        // Adding a 257th distinct colour causes immediate bail-out to NeuQuant.
+        let last = bgra.len() - 4;
+        bgra[last..].copy_from_slice(&[1, 1, 1, 255]);
+        assert!(exact_palette_from_bgra(w, h, &bgra).is_none());
     }
 }

@@ -65,6 +65,9 @@ impl State {
     /// beside a selection becomes the Start bar (or Quick markup's, back on Snip).
     pub(super) fn switch_video(&mut self, video: bool) {
         let available = self.video_available;
+        if self.unified_overlay {
+            return;
+        }
         let Some(s) = &mut self.session else { return };
         if s.video == video || !available {
             self.redraw();
@@ -82,18 +85,33 @@ impl State {
             .map(|w| w.monitor.clone())
             .or_else(|| self.layout.monitors().first().cloned());
         if let Some(monitor) = monitor {
-            s.bar = capture_bar(&monitor, mode, s.quick_markup, available, video);
+            s.bar = capture_bar(
+                &monitor,
+                mode,
+                s.quick_markup,
+                available,
+                video,
+                self.text.enabled(),
+            );
         }
         s.markup.set_video(video);
+        s.markup.set_record_action(super::record_action_for(
+            self.unified_overlay,
+            available,
+            video,
+            s.extractor.is_some(),
+            mode,
+        ));
         s.markup.toolbar = None;
         s.markup.close_flyout();
+        s.magnetic.end_drag();
         if mode != s.selection.mode() {
             let outcome = s.selection.set_mode(mode);
             self.apply(outcome);
             return;
         }
         if let Some(bounds) = s.selection.region().map(region_bounds)
-            && (video || s.quick_markup)
+            && (video || s.keeps_selection())
         {
             s.markup.place_toolbar(&self.layout, bounds);
         }
@@ -125,9 +143,17 @@ impl State {
             monitors,
         );
         let Some(selection) = picked else {
+            if s.video && s.unified_overlay {
+                let _ = s.selection.clear();
+            }
             self.show_toast(ToastKind::Note, Cow::Borrowed(SELECT_BIGGER), ToastOn::Bar);
             return;
         };
+        let from_start_bar = s.video && !s.unified_overlay;
+        let morph_target = (!from_start_bar && s.markup.shown_toolbar().is_some()).then(|| {
+            s.markup
+                .record_bar_target(&self.layout, region_bounds(&region))
+        });
         if old_exclusion_asked(std::env::var(POPUP_BISECT_VAR).ok().as_deref()) {
             tracing::info!("record: {POPUP_BISECT_VAR}=exclude: the overlay left out of captures");
             self.record_fades = true;
@@ -135,7 +161,12 @@ impl State {
                 tracing::warn!("record: the overlay cannot be left out of captures");
             }
         }
-        self.finish(OverlayResult::Record(selection));
+        self.record_from_start_bar = from_start_bar;
+        self.finish_record_handoff(
+            OverlayResult::Record(selection),
+            from_start_bar,
+            morph_target,
+        );
     }
 
     /// A sound switch of the Start bar (`id`) was clicked: it turns over, the job made at
@@ -161,7 +192,7 @@ impl State {
         match id {
             ControlId::Photo => self.switch_video(false),
             ControlId::Video => self.switch_video(true),
-            ControlId::RecStart => self.start_recording(),
+            ControlId::RecStart | ControlId::RecordSelection => self.start_recording(),
             ControlId::RecSystemSound | ControlId::RecMicrophone => self.toggle_record_sound(id),
             _ => return false,
         }

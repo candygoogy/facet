@@ -10,9 +10,15 @@ use snip_text::{Recognised, Word, WordIndex};
 use crate::draw::ViewTransform;
 use crate::painter::Painter;
 
-/// The accent's opacity over a word, and over the selected words, 0 to 255.
+/// The accent's opacity over a word, over a hovered word, and over the selected words,
+/// 0 to 255.
 // TODO(F8 observe): Snipping Tool's text highlight; snip's own strengths.
 const WORD_ALPHA: u8 = 0x40;
+/// Lighter resting accent tint over each recognised word in Text extractor mode: its lines
+/// are already cut out undimmed, and this signals selectability on dark backgrounds too.
+const EXTRACTOR_WORD_ALPHA: u8 = 0x22;
+/// Accent tint over the unselected word under the pointer.
+const HOVER_ALPHA: u8 = 0x60;
 const SELECTED_ALPHA: u8 = 0x99;
 /// Corner radius of a highlight, in target pixels.
 const RADIUS_PX: f32 = 2.0;
@@ -71,11 +77,29 @@ impl WordLines {
     /// picture pixels: the bounds of each run of neighbouring lines whose selected words
     /// differ. Other lines look the same under both. Empty when nothing differs.
     pub fn changed(&self, a: Option<WordRange>, b: Option<WordRange>) -> Vec<RectF> {
+        self.changed_with_hover(a, b, None, None)
+    }
+
+    /// Where the highlights differ between `(a, hovered_a)` and `(b, hovered_b)`, in picture
+    /// pixels: the bounds of each run of neighbouring lines whose selected words or hovered
+    /// unselected word differ. Other lines look the same under both. Empty when nothing
+    /// differs.
+    pub fn changed_with_hover(
+        &self,
+        a: Option<WordRange>,
+        b: Option<WordRange>,
+        hovered_a: Option<WordIndex>,
+        hovered_b: Option<WordIndex>,
+    ) -> Vec<RectF> {
         let mut out: Vec<RectF> = Vec::new();
         let mut last: Option<usize> = None;
         for (i, &(count, bounds)) in self.lines.iter().enumerate() {
             let Some(bounds) = bounds else { continue };
-            if span(a, i, count) == span(b, i, count) {
+            let span_a = span(a, i, count);
+            let span_b = span(b, i, count);
+            let hover_a = unselected_hover_on_line(hovered_a, span_a, i, count);
+            let hover_b = unselected_hover_on_line(hovered_b, span_b, i, count);
+            if span_a == span_b && hover_a == hover_b {
                 continue;
             }
             match out.last_mut() {
@@ -100,6 +124,8 @@ pub struct Highlights {
     pub lines: Arc<WordLines>,
     /// The selected words, first and last, inclusive.
     pub selected: Option<WordRange>,
+    /// The word under the pointer, if any.
+    pub hovered: Option<WordIndex>,
     /// Where the read picture's top-left lies, in the target's coordinates before its view
     /// (desktop pixels on the overlay, picture pixels in the editor).
     pub origin: Point,
@@ -110,6 +136,7 @@ impl PartialEq for Highlights {
         Arc::ptr_eq(&self.words, &other.words)
             && Arc::ptr_eq(&self.lines, &other.lines)
             && self.selected == other.selected
+            && self.hovered == other.hovered
             && self.origin == other.origin
     }
 }
@@ -143,6 +170,18 @@ fn span(range: Option<WordRange>, line: usize, count: usize) -> (usize, usize) {
     if start == end { (0, 0) } else { (start, end) }
 }
 
+/// The hovered word index on `line` when `hovered` lies on `line`, is in bounds (`< count`),
+/// and is outside the selected `span`.
+fn unselected_hover_on_line(
+    hovered: Option<WordIndex>,
+    span: (usize, usize),
+    line: usize,
+    count: usize,
+) -> Option<usize> {
+    let w = hovered?;
+    (w.line == line && w.word < count && !(w.word >= span.0 && w.word < span.1)).then_some(w.word)
+}
+
 /// The union of the rectangles of `words`, or `None` without any.
 fn union_of(words: &[Word]) -> Option<RectF> {
     words.iter().map(|w| w.rect).reduce(|a, b| a.union(&b))
@@ -165,7 +204,7 @@ pub fn paint_text_layer(
     view: ViewTransform,
     accent: [u8; 4],
 ) {
-    paint_text_highlights(p, r, lines, selected, view, accent, true, 1.0);
+    paint_text_highlights(p, r, lines, selected, None, view, accent, true, 1.0);
 }
 
 /// [`paint_text_layer`] at `opacity` (0.0 to 1.0), while the highlights fade in or out: no
@@ -178,12 +217,14 @@ pub fn paint_text_layer_faded(
     opacity: f32,
 ) {
     paint_text_highlights(
-        p, &h.words, &h.lines, h.selected, view, accent, true, opacity,
+        p, &h.words, &h.lines, h.selected, h.hovered, view, accent, true, opacity,
     );
 }
 
-/// [`paint_text_layer`] at `opacity`, the faint highlight over each word left out without
-/// `faint` (the Text extractor's lines show undimmed instead): only the selection's bands.
+/// [`paint_text_layer`] at `opacity`: with `faint` (Scan text), each unselected word gets
+/// [`WORD_ALPHA`]; without `faint` (Text extractor, whose lines are already cut out undimmed),
+/// each unselected word gets the lighter [`EXTRACTOR_WORD_ALPHA`]. Any unselected word equal
+/// to `hovered` gets [`HOVER_ALPHA`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the highlights' full description"
@@ -193,6 +234,7 @@ pub(crate) fn paint_text_highlights(
     r: &Recognised,
     lines: &WordLines,
     selected: Option<WordRange>,
+    hovered: Option<WordIndex>,
     view: ViewTransform,
     accent: [u8; 4],
     faint: bool,
@@ -203,7 +245,13 @@ pub(crate) fn paint_text_highlights(
         return;
     }
     let faded = |alpha: u8| (f32::from(alpha) * opacity).round() as u8;
-    let (word_alpha, selected_alpha) = (faded(WORD_ALPHA), faded(SELECTED_ALPHA));
+    let base_alpha = faded(if faint {
+        WORD_ALPHA
+    } else {
+        EXTRACTOR_WORD_ALPHA
+    });
+    let hover_alpha = faded(HOVER_ALPHA);
+    let selected_alpha = faded(SELECTED_ALPHA);
     let Some(shown) = p.area_shown() else {
         return;
     };
@@ -229,23 +277,31 @@ pub(crate) fn paint_text_highlights(
         bottom: a.y.max(z.y) + edge,
     };
     let [b, g, red, _] = accent;
-    // The lines that reach the area, with their words inside the selection.
+    // The lines that reach the area, with their line index and words inside the selection.
     let visible = || {
         r.lines
             .iter()
             .zip(&lines.lines)
             .enumerate()
             .filter(|(_, (_, (_, bounds)))| bounds.is_some_and(|l| meets(&l, &area)))
-            .map(|(i, (l, _))| (span(selected, i, l.words.len()), l.words.as_slice()))
+            .map(|(i, (l, _))| (i, span(selected, i, l.words.len()), l.words.as_slice()))
     };
-    for ((start, end), words) in visible().filter(|_| faint) {
-        for (i, w) in words.iter().enumerate() {
-            if (i < start || i >= end) && meets(&w.rect, &area) {
-                p.fill_round_rect(view.rect(w.rect), RADIUS_PX, [b, g, red, word_alpha]);
+    for (line_idx, (start, end), words) in visible() {
+        for (word_idx, w) in words.iter().enumerate() {
+            if (word_idx < start || word_idx >= end) && meets(&w.rect, &area) {
+                let is_hovered = hovered
+                    == Some(WordIndex {
+                        line: line_idx,
+                        word: word_idx,
+                    });
+                let alpha = if is_hovered { hover_alpha } else { base_alpha };
+                if alpha > 0 {
+                    p.fill_round_rect(view.rect(w.rect), RADIUS_PX, [b, g, red, alpha]);
+                }
             }
         }
     }
-    for ((start, end), words) in visible() {
+    for (_, (start, end), words) in visible() {
         if let Some(band) = words.get(start..end).and_then(union_of)
             && meets(&band, &area)
         {

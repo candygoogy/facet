@@ -6,39 +6,92 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible,
+    EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows::core::BOOL;
+
+/// State passed into the `EnumWindows` callback.
+struct CollectState {
+    virtual_screen: Option<Rect>,
+    windows: Vec<WindowInfo>,
+}
 
 /// The top-level windows that are visible, not cloaked (such as windows on other virtual
 /// desktops) and not minimised, front to back. Bounds are the visible frame without the
 /// shadow, in physical pixels when the process is per-monitor DPI aware.
 pub fn window_snapshot() -> Vec<WindowInfo> {
-    let mut handles: Vec<HWND> = Vec::new();
-    // SAFETY: the callback only pushes to `handles`, which outlives the call. A failed
+    let mut state = CollectState {
+        virtual_screen: virtual_screen_bounds(),
+        windows: Vec::with_capacity(32),
+    };
+    // SAFETY: the callback only accesses `state`, which outlives the call. A failed
     // enumeration leaves what was collected so far.
-    let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut handles) as isize)) };
-    handles.into_iter().filter_map(describe).collect()
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut state) as isize)) };
+    state.windows
+}
+
+fn virtual_screen_bounds() -> Option<Rect> {
+    // SAFETY: plain read-only system metrics queries.
+    let (left, top, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(Rect {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    })
+}
+
+fn rect_on_virtual_screen(rect: Rect, virtual_screen: Option<Rect>) -> bool {
+    !rect.is_empty() && virtual_screen.is_none_or(|vs| rect.intersect(&vs).is_some())
 }
 
 unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: `data` is the `&mut Vec<HWND>` that `window_snapshot` passed, alive during the
-    // enumeration and used by nothing else meanwhile.
-    let handles = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
-    handles.push(h);
+    // SAFETY: plain read-only queries; skip invisible/minimised windows early before
+    // making any DWM RPC or title calls.
+    if !unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } {
+        return BOOL(1);
+    }
+    // SAFETY: `data` is the `&mut CollectState` that `window_snapshot` passed, alive during
+    // the enumeration and used by nothing else meanwhile.
+    let state = unsafe { &mut *(data.0 as *mut CollectState) };
+    if let Some(info) = describe(h, state.virtual_screen) {
+        state.windows.push(info);
+    }
     BOOL(1)
 }
 
 /// The window's entry, or `None` if it should not be offered. A window closed since the
 /// enumeration makes the calls fail and is left out.
-fn describe(h: HWND) -> Option<WindowInfo> {
-    // SAFETY: plain queries; a stale handle only makes them fail.
-    let shown = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
-    if !shown || is_cloaked(h) {
+fn describe(h: HWND, virtual_screen: Option<Rect>) -> Option<WindowInfo> {
+    let mut raw = RECT::default();
+    // SAFETY: `raw` is a valid out pointer; fast win32k read that lets us skip DWM RPCs
+    // and title queries for dead, zero-area, and wholly off-screen helper windows.
+    unsafe { GetWindowRect(h, &mut raw) }.ok()?;
+    let raw_bounds = Rect {
+        left: raw.left,
+        top: raw.top,
+        right: raw.right,
+        bottom: raw.bottom,
+    };
+    if !rect_on_virtual_screen(raw_bounds, virtual_screen) {
         return None;
     }
-    let bounds = frame_bounds(h)?;
-    if bounds.is_empty() {
+    if is_cloaked(h) {
+        return None;
+    }
+    let bounds = frame_bounds(h, raw_bounds);
+    if !rect_on_virtual_screen(bounds, virtual_screen) {
         return None;
     }
     Some(WindowInfo {
@@ -62,7 +115,7 @@ fn is_cloaked(h: HWND) -> bool {
     read.is_ok() && cloaked != 0
 }
 
-fn frame_bounds(h: HWND) -> Option<Rect> {
+fn frame_bounds(h: HWND, fallback: Rect) -> Rect {
     let mut r = RECT::default();
     // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is given.
     let dwm = unsafe {
@@ -73,24 +126,78 @@ fn frame_bounds(h: HWND) -> Option<Rect> {
             size_of::<RECT>() as u32,
         )
     };
-    if dwm.is_err() {
-        // SAFETY: `r` is a valid out pointer.
-        unsafe { GetWindowRect(h, &mut r) }.ok()?;
+    if dwm.is_ok() {
+        Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    } else {
+        fallback
     }
-    Some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    })
 }
 
 fn title(h: HWND) -> String {
-    // SAFETY: plain query.
-    let len = unsafe { GetWindowTextLengthW(h) };
-    let mut buf = vec![0u16; usize::try_from(len).unwrap_or(0) + 1];
-    // SAFETY: the buffer is valid for its length, which the call is given.
+    let mut buf = [0u16; 256];
+    // SAFETY: the stack buffer is valid for its slice length, which the call is given.
+    // Reading directly into a 256-code-unit stack buffer avoids a second Win32 call
+    // (`GetWindowTextLengthW`) for almost every window.
     let copied = unsafe { GetWindowTextW(h, &mut buf) };
-    let end = usize::try_from(copied).unwrap_or(0).min(buf.len());
-    String::from_utf16_lossy(&buf[..end])
+    if copied <= 0 {
+        return String::new();
+    }
+    let end = (copied as usize).min(buf.len());
+    if end < buf.len() - 1 {
+        return String::from_utf16_lossy(&buf[..end]);
+    }
+    // SAFETY: plain query; only reached when the title may have been truncated at 255 units.
+    let len = unsafe { GetWindowTextLengthW(h) };
+    if len <= 0 {
+        return String::from_utf16_lossy(&buf[..end]);
+    }
+    let needed = len as usize + 1;
+    if needed <= buf.len() {
+        return String::from_utf16_lossy(&buf[..end]);
+    }
+    let mut big = vec![0u16; needed];
+    // SAFETY: the buffer is valid for its length, which the call is given.
+    let copied = unsafe { GetWindowTextW(h, &mut big) };
+    let end = usize::try_from(copied).unwrap_or(0).min(big.len());
+    String::from_utf16_lossy(&big[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn rect_on_virtual_screen_rejects_empty_and_wholly_offscreen_windows() {
+        let vs = Some(rect(0, 0, 3840, 2160));
+        assert!(!rect_on_virtual_screen(rect(10, 10, 10, 100), vs));
+        assert!(!rect_on_virtual_screen(rect(10, 10, 100, 10), vs));
+        assert!(!rect_on_virtual_screen(
+            rect(-32000, -32000, -31800, -31900),
+            vs
+        ));
+        assert!(!rect_on_virtual_screen(rect(3840, 0, 4000, 100), vs));
+        // Partially off-screen windows are kept.
+        assert!(rect_on_virtual_screen(rect(-100, 0, 10, 100), vs));
+        assert!(rect_on_virtual_screen(rect(100, 100, 500, 500), vs));
+        // Without a virtual screen metric, only non-empty is required.
+        assert!(rect_on_virtual_screen(
+            rect(-32000, -32000, -31800, -31900),
+            None
+        ));
+        assert!(!rect_on_virtual_screen(rect(0, 0, 0, 0), None));
+    }
 }

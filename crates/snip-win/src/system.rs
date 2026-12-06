@@ -31,6 +31,7 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
     OpenInputDesktop, UOI_NAME,
@@ -56,15 +57,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
-    GetCursorInfo, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_MESSAGE, IsIconic, MSG, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETMOUSEHOVERTIME,
-    SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    GetClipCursor, GetCursorInfo, GetForegroundWindow, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, RegisterClassW,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETMOUSEHOVERTIME, SW_RESTORE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, w};
 
-use crate::{RegistryStore, Store, WinError};
+use crate::WinError;
 
 /// Windows' default accent colour, #0078D4, as BGRA. Used when the accent cannot be read.
 const DEFAULT_ACCENT: [u8; 4] = [0xD4, 0x78, 0x00, 0xFF];
@@ -162,27 +163,36 @@ pub fn process_created_unix_us() -> Option<u128> {
     Some(u128::from(ticks.checked_sub(UNIX_EPOCH_100NS)? / 10))
 }
 
+/// Reads a `REG_DWORD` value from `HKCU\...\Themes\Personalize` in one call with no heap
+/// allocations.
+fn read_personalize_dword(name: PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: static NUL-terminated wide strings; `value` holds `size` (4) bytes and
+    // `RRF_RT_REG_DWORD` ensures Windows writes a 4-byte DWORD on success.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    (status == ERROR_SUCCESS && size == size_of::<u32>() as u32).then_some(value)
+}
+
 /// True when Windows' app mode is dark. False when it cannot be read.
 pub fn is_dark_mode() -> bool {
-    RegistryStore
-        .read(
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            "AppsUseLightTheme",
-        )
-        .as_deref()
-        == Some("0")
+    read_personalize_dword(w!("AppsUseLightTheme")) == Some(0)
 }
 
 /// Windows' "Transparency effects" setting (Personalisation > Colours). True when it cannot
 /// be read, as that is Windows' default.
 pub fn transparency_effects_enabled() -> bool {
-    RegistryStore
-        .read(
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            "EnableTransparency",
-        )
-        .as_deref()
-        != Some("0")
+    read_personalize_dword(w!("EnableTransparency")) != Some(0)
 }
 
 /// Windows' battery saver (energy saver) is on (`SYSTEM_POWER_STATUS::SystemStatusFlag`).
@@ -557,7 +567,19 @@ pub fn desktop_is_interactive() -> bool {
     };
     // SAFETY: `desk` came from OpenInputDesktop and is not used afterwards.
     let _ = unsafe { CloseDesktop(desk) };
-    read.is_ok() && until_nul(&name).eq_ignore_ascii_case("Default")
+    read.is_ok() && wide_eq_ignore_ascii_case(&name, b"Default")
+}
+
+/// Compares a NUL-terminated (or slice-bounded) UTF-16 buffer against an ASCII byte string
+/// case-insensitively without heap allocation.
+fn wide_eq_ignore_ascii_case(wide: &[u16], ascii: &[u8]) -> bool {
+    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let slice = &wide[..end];
+    slice.len() == ascii.len()
+        && slice
+            .iter()
+            .zip(ascii)
+            .all(|(&w, &a)| u8::try_from(w).is_ok_and(|b| b.eq_ignore_ascii_case(&a)))
 }
 
 /// What `SHQueryUserNotificationState` reports, by the name of its `QUNS_*` value.
@@ -647,6 +669,8 @@ pub struct FullScreenCheck {
     pub covers_monitor: bool,
     /// The pointer is hidden (`GetCursorInfo` flags without `CURSOR_SHOWING`).
     pub pointer_hidden: bool,
+    /// The pointer is confined by `GetClipCursor` to a small box inside the monitor.
+    pub pointer_clipped: bool,
     /// The bounds of the monitor holding the foreground window (the nearest one), physical
     /// pixels; `None` without a foreground window or when it cannot be read.
     pub monitor: Option<Rect>,
@@ -660,6 +684,12 @@ impl FullScreenCheck {
         is_full_screen_app(self.state, self.covers_monitor)
     }
 
+    /// Whether the pointer is held by the foreground app: either hidden or clipped to a
+    /// tight box inside its monitor.
+    pub fn pointer_locked(&self) -> bool {
+        self.pointer_hidden || self.pointer_clipped
+    }
+
     /// Whether a full-screen game holds the pointer: a full-screen program is in front and
     /// the pointer is hidden, so nothing could be selected on an overlay.
     pub fn is_game(&self) -> bool {
@@ -671,6 +701,36 @@ impl FullScreenCheck {
     pub fn game_monitor(&self) -> Option<Rect> {
         self.monitor.filter(|_| self.is_game())
     }
+}
+
+/// Whether a cursor-clip rectangle traps the pointer inside `monitor` (a 1x1 center pin
+/// or a small FPS clip box), rather than confining it to the whole monitor, the virtual
+/// desktop, or an empty rectangle.
+fn clip_traps_pointer(clip: Rect, monitor: Rect) -> bool {
+    clip.width() > 0
+        && clip.height() > 0
+        && clip.width() < monitor.width() / 2
+        && clip.height() < monitor.height() / 2
+}
+
+/// Whether `GetClipCursor` currently pins the pointer to a tight box inside `monitor`.
+/// False when there is no monitor or `GetClipCursor` fails.
+fn pointer_clipped(monitor: Option<Rect>) -> bool {
+    let Some(monitor) = monitor else {
+        return false;
+    };
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid, live `RECT` out-parameter for `GetClipCursor`.
+    if unsafe { GetClipCursor(&mut rect) }.is_err() {
+        return false;
+    }
+    let clip = Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    clip_traps_pointer(clip, monitor)
 }
 
 /// Whether a full-screen program is in front, whether it holds the pointer, and on which
@@ -710,6 +770,7 @@ pub fn full_screen_game_monitor() -> FullScreenCheck {
         state,
         covers_monitor,
         pointer_hidden: pointer_hidden(),
+        pointer_clipped: pointer_clipped(monitor),
         monitor,
     }
 }
@@ -836,6 +897,9 @@ const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
 /// meant for a program's frame loop; "Pro Audio" (High, 23 to 26) would sit above nearly
 /// everything for a UI thread that also handles input, and "Capture" is for media capture.
 pub const MMCSS_TASK: &str = "Games";
+/// Static UTF-16 form of [`MMCSS_TASK`] so [`raise_priority`] avoids a heap allocation on
+/// the overlay's open path.
+const MMCSS_TASK_WIDE: PCWSTR = w!("Games");
 
 /// The process's priority class and the calling thread's priority, raised for a while
 /// (see [`raise_priority`]) and put back as they were when dropped, the thread's MMCSS
@@ -896,9 +960,8 @@ pub fn raise_priority() -> PriorityBoost {
         let thread = (was != THREAD_PRIORITY_ERROR_RETURN && was < THREAD_PRIORITY_HIGHEST.0)
             .then_some(THREAD_PRIORITY(was))
             .filter(|_| SetThreadPriority(thread_handle, THREAD_PRIORITY_HIGHEST).is_ok());
-        let task = wide(MMCSS_TASK);
         let mut index = 0u32;
-        let joined = AvSetMmThreadCharacteristicsW(PCWSTR(task.as_ptr()), &mut index)
+        let joined = AvSetMmThreadCharacteristicsW(MMCSS_TASK_WIDE, &mut index)
             .map_err(|e| WinError::from_win("AvSetMmThreadCharacteristicsW", &e));
         let mmcss_high = joined
             .as_ref()
@@ -1083,6 +1146,7 @@ mod tests {
             state,
             covers_monitor,
             pointer_hidden,
+            pointer_clipped: false,
             monitor: None,
         };
         let busy = NotificationState::Busy;
@@ -1090,12 +1154,21 @@ mod tests {
         // Battlefield 6's menu, 2026-11-22: busy, covering, its pointer showing.
         assert!(check(busy, true, false).is_full_screen_app());
         assert!(!check(busy, true, false).is_game());
+        assert!(!check(busy, true, false).pointer_locked());
         assert!(check(busy, true, true).is_game());
+        assert!(check(busy, true, true).pointer_locked());
         assert!(check(exclusive, false, true).is_game());
         assert!(!check(exclusive, false, false).is_game());
         // A maximised window with the pointer hidden (a video playing) is neither.
         assert!(!check(busy, false, true).is_full_screen_app());
         assert!(!check(busy, false, true).is_game());
+        // A clipped visible pointer is locked without marking the check as hidden-pointer game.
+        let clipped = FullScreenCheck {
+            pointer_clipped: true,
+            ..check(busy, true, false)
+        };
+        assert!(clipped.pointer_locked());
+        assert!(!clipped.is_game());
     }
 
     #[test]
@@ -1105,6 +1178,7 @@ mod tests {
             state: NotificationState::RunningD3dFullScreen,
             covers_monitor: false,
             pointer_hidden: true,
+            pointer_clipped: false,
             monitor: None,
         };
         assert!(exclusive.is_game());
@@ -1113,6 +1187,7 @@ mod tests {
             state: NotificationState::Busy,
             covers_monitor: true,
             pointer_hidden: true,
+            pointer_clipped: false,
             monitor: Some(m),
         };
         assert_eq!(busy.game_monitor(), Some(m));
@@ -1121,6 +1196,34 @@ mod tests {
             ..busy
         };
         assert_eq!(f11.game_monitor(), None);
+    }
+
+    #[test]
+    fn clip_traps_pointer_detects_center_pin() {
+        let monitor = rect(0, 0, 3840, 2160);
+        let pin = rect(1920, 1080, 1921, 1081);
+        assert!(clip_traps_pointer(pin, monitor));
+    }
+
+    #[test]
+    fn clip_traps_pointer_detects_small_fps_box() {
+        let monitor = rect(0, 0, 1920, 1080);
+        let box_rect = rect(928, 508, 992, 572);
+        assert!(clip_traps_pointer(box_rect, monitor));
+    }
+
+    #[test]
+    fn clip_traps_pointer_ignores_full_monitor_clip() {
+        let monitor = rect(2560, 0, 6400, 2160);
+        assert!(!clip_traps_pointer(monitor, monitor));
+    }
+
+    #[test]
+    fn clip_traps_pointer_ignores_virtual_desktop_and_empty() {
+        let monitor = rect(0, 0, 3840, 2160);
+        assert!(!clip_traps_pointer(rect(0, 0, 7680, 2160), monitor));
+        assert!(!clip_traps_pointer(rect(0, 0, 0, 0), monitor));
+        assert!(!clip_traps_pointer(rect(100, 100, 50, 50), monitor));
     }
 
     #[test]
@@ -1143,5 +1246,21 @@ mod tests {
             "QUNS_RUNNING_D3D_FULL_SCREEN"
         );
         assert_eq!(name(QUERY_USER_NOTIFICATION_STATE(99)), "QUNS(99)");
+    }
+
+    #[test]
+    fn wide_eq_ignore_ascii_case_matches_nul_terminated_desktop_names() {
+        let w = |s: &str| {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>()
+        };
+        assert!(wide_eq_ignore_ascii_case(&w("Default"), b"Default"));
+        assert!(wide_eq_ignore_ascii_case(&w("default"), b"Default"));
+        assert!(wide_eq_ignore_ascii_case(&w("DEFAULT"), b"Default"));
+        assert!(!wide_eq_ignore_ascii_case(&w("Winlogon"), b"Default"));
+        assert!(!wide_eq_ignore_ascii_case(&w("Default2"), b"Default"));
+        assert!(!wide_eq_ignore_ascii_case(&w("Def"), b"Default"));
+        assert!(!wide_eq_ignore_ascii_case(&[0x0144, 0], b"D"));
     }
 }

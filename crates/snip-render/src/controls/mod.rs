@@ -89,12 +89,14 @@ pub use marks_motion::{
 pub use menu::{BarResponse, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
-    Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, LENS, LOUPE, MENU, MORPH, Morph, Motion,
-    Presence, QUICK_LEAVE, TIP, TOOLBAR_SLIDE_DIP, flyout_opening, quick_leave, same_flyout,
+    Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, LENS, LOUPE, MARKS_EXIT_MS, MENU, MORPH,
+    Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph, TIP, TOOLBAR_SLIDE_DIP,
+    flyout_opening, quick_leave, same_flyout,
 };
 pub use paint::bar_appearing;
 pub(crate) use paint::{
     LABEL_SHADOW_PX, label_rect, paint_bar_moving, paint_main_bar, paint_passing_label,
+    paint_record_morph,
 };
 pub use paint::{paint_bar, paint_bar_with, paint_command_row};
 pub use record_bar::{
@@ -104,8 +106,8 @@ pub use record_bar::{
     paint_record_bar, paint_time_slot, record_bar, start_bar, start_size, time_slot_repaint_ms,
 };
 pub use record_bar::{
-    SLOT_GLIDE_MS, glide_slot_px, record_bar_with_slot, record_slot_px, slot_fit_key,
-    slot_glide_share, start_bar_with_slot, start_slot_px,
+    SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
+    slot_fit_key, slot_glide_share, start_bar_with_slot, start_slot_px,
 };
 pub use slider::Slider;
 pub(crate) use text_layer::paint_text_highlights;
@@ -113,7 +115,7 @@ pub use text_layer::{
     Highlights, TEXT_LAYER_REACH_PX, WordLines, WordRange, paint_text_layer, paint_text_layer_faded,
 };
 pub use timeline_bar::{TimelineBar, TimelineView, paint_timeline_bar, timeline_bar};
-pub use toolbar::{TextTools, ToolbarKind, crop_toolbar, markup_toolbar};
+pub use toolbar::{RecordAction, TextTools, ToolbarKind, crop_toolbar, markup_toolbar};
 pub(crate) use tooltip::paint_hint_with;
 pub use tooltip::{
     START_OVER_AGAIN_HINT, START_OVER_HINT, Tooltip, hint_beside, hint_text_width, paint_tooltip,
@@ -229,7 +231,9 @@ pub enum ControlId {
     MoreTools,
     /// "Colour picker", in the More tools menu.
     ToolColorPicker,
-    /// Back from the colour picker's bar to the capture bar.
+    /// "Text extractor", on the capture bar: enters Text extractor mode on the open overlay.
+    ToolTextExtractor,
+    /// Back to the capture bar from the colour picker or Text extractor.
     Back,
     /// The colour picker's format drop-down; it opens the format menu.
     ColorFormat,
@@ -280,6 +284,8 @@ pub enum ControlId {
     QrCopy(u8),
     /// An item of the text menu, the right-click menu over recognised text.
     TextMenu(TextMenuItem),
+    /// "Start recording" on the standing overlay markup toolbar (combined capture mode).
+    RecordSelection,
     /// "Start" on the Start bar under a recording zone: starts the recording.
     RecStart,
     /// The record bar's elapsed time: not a button (always disabled), painted by
@@ -288,6 +294,9 @@ pub enum ControlId {
     /// The Start bar's zone size, in physical pixels: not a button (always disabled), in
     /// the place of the record bar's time.
     RecZoneSize(Size),
+    /// Combined capture mode's non-interactive red-dot "Record" badge on the capture bar
+    /// when opened via Win+Shift+R (selecting an area starts recording immediately).
+    InstantRecordBadge,
     /// "Pause recording" / "Resume recording", on the record bar.
     RecPause,
     /// "Stop recording", on the record bar.

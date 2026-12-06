@@ -43,23 +43,46 @@ pub fn find_sensitive(r: &Recognised, kinds: &[Sensitive]) -> Vec<Found> {
     if !want_email && !want_phone {
         return found;
     }
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut hits: Vec<(usize, usize, Sensitive)> = Vec::new();
     for line in &r.lines {
-        let (text, spans) = joined(&line.words);
-        let emails = email_matches(&text);
-        let mut hits: Vec<(usize, usize, Sensitive)> = Vec::new();
+        if line.words.is_empty() {
+            continue;
+        }
+        let has_at = line.words.iter().any(|w| w.text.as_bytes().contains(&b'@'));
+        let enough_digits = want_phone && {
+            let mut digits = 0usize;
+            line.words.iter().any(|w| {
+                digits += w.text.bytes().filter(u8::is_ascii_digit).count();
+                digits >= 8
+            })
+        };
+        if !(want_email && has_at) && !enough_digits {
+            continue;
+        }
+        join_into(&line.words, &mut text, &mut spans);
+        let emails = if has_at {
+            email_matches(&text)
+        } else {
+            Vec::new()
+        };
+        hits.clear();
         if want_email {
             hits.extend(emails.iter().map(|&(s, e)| (s, e, Sensitive::Email)));
         }
-        if want_phone {
+        if enough_digits {
             hits.extend(
-                matches(&PHONE, &text)
+                phone_candidates(&text)
                     .filter(|&(s, e)| !emails.iter().any(|&(es, ee)| s < ee && e > es))
                     .filter(|&(s, e)| is_phone(&text, s, e))
                     .map(|(s, e)| (s, e, Sensitive::Phone)),
             );
         }
-        hits.sort_by_key(|h| h.0);
-        for (s, e, kind) in hits {
+        if hits.len() > 1 {
+            hits.sort_by_key(|h| h.0);
+        }
+        for &(s, e, kind) in &hits {
             let rects = line
                 .words
                 .iter()
@@ -84,6 +107,8 @@ const EMAIL_PATTERN: &str =
 
 /// Something that may be a phone number: digits, spaces, dots, hyphens and brackets,
 /// starting with a digit, a bracket or `+` and ending with a digit. [`is_phone`] decides.
+/// Matched directly in O(n) by [`phone_candidates`].
+#[cfg(test)]
 const PHONE_PATTERN: &str = r"\+?[(0-9][0-9 ().\-]*[0-9]";
 
 /// A date in one of the usual digit orders.
@@ -91,17 +116,54 @@ const DATE_PATTERN: &str =
     r"^(?:[0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{2,4}|[0-9]{4}[./-][0-9]{1,2}[./-][0-9]{1,2})$";
 
 static EMAIL: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(EMAIL_PATTERN).ok());
-static PHONE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(PHONE_PATTERN).ok());
 static DATE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(DATE_PATTERN).ok());
 
-/// The byte ranges of `re`'s matches in `text`; none when the pattern failed to build.
-fn matches<'a>(
-    re: &'a LazyLock<Option<Regex>>,
-    text: &'a str,
-) -> impl Iterator<Item = (usize, usize)> + 'a {
-    re.as_ref()
-        .into_iter()
-        .flat_map(move |re| re.find_iter(text).map(|m| (m.start(), m.end())))
+/// Linear-time byte scanner equivalent to `\+?[(0-9][0-9 ().\-]*[0-9]`: finds non-overlapping
+/// leftmost-longest phone candidates without regex NFA simulation.
+fn phone_candidates(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            let b = bytes[i];
+            let (plus, body_start) = if b == b'+' {
+                if bytes
+                    .get(i + 1)
+                    .is_some_and(|&c| c == b'(' || c.is_ascii_digit())
+                {
+                    (true, i + 2)
+                } else {
+                    i += 1;
+                    continue;
+                }
+            } else if b == b'(' || b.is_ascii_digit() {
+                (false, i + 1)
+            } else {
+                i += 1;
+                continue;
+            };
+            let mut j = body_start;
+            while j < bytes.len()
+                && matches!(bytes[j], b'0'..=b'9' | b' ' | b'(' | b')' | b'.' | b'-')
+            {
+                j += 1;
+            }
+            let min_end = if plus { i + 3 } else { i + 2 };
+            let mut end = j;
+            while end >= min_end && !bytes[end - 1].is_ascii_digit() {
+                end -= 1;
+            }
+            if end >= min_end {
+                let start = i;
+                i = end;
+                return Some((start, end));
+            }
+            // `bytes[min_end - 1..j]` has no ASCII digit and `bytes[j]` ends any run, so no
+            // valid match can start inside `i..j`.
+            i = j;
+        }
+        None
+    })
 }
 
 /// `text` with every byte of each non-ASCII letter replaced by `_`: same length, same byte
@@ -133,6 +195,9 @@ fn ascii_words(text: &str) -> Cow<'_, str> {
 /// a match whose local part holds one starts after the last one, and one with nothing left
 /// before the `@` is no match: the search goes on after its `@`.
 fn email_matches(text: &str) -> Vec<(usize, usize)> {
+    if !text.as_bytes().contains(&b'@') {
+        return Vec::new();
+    }
     let Some(re) = EMAIL.as_ref() else {
         return Vec::new();
     };
@@ -161,10 +226,14 @@ fn email_matches(text: &str) -> Vec<(usize, usize)> {
     found
 }
 
-/// The words joined by one space, and each word's byte range in that text.
-fn joined(words: &[Word]) -> (String, Vec<(usize, usize)>) {
-    let mut text = String::new();
-    let mut spans = Vec::with_capacity(words.len());
+/// Joins `words` by one space into `text` and writes each word's byte range into `spans`.
+fn join_into(words: &[Word], text: &mut String, spans: &mut Vec<(usize, usize)>) {
+    text.clear();
+    spans.clear();
+    let needed: usize =
+        words.iter().map(|w| w.text.len()).sum::<usize>() + words.len().saturating_sub(1);
+    text.reserve(needed.saturating_sub(text.capacity()));
+    spans.reserve(words.len().saturating_sub(spans.capacity()));
     for (i, w) in words.iter().enumerate() {
         if i > 0 {
             text.push(' ');
@@ -173,7 +242,6 @@ fn joined(words: &[Word]) -> (String, Vec<(usize, usize)>) {
         text.push_str(&w.text);
         spans.push((start, text.len()));
     }
-    (text, spans)
 }
 
 /// True when the phone candidate `text[s..e]` passes the digit-count, date and neighbour
@@ -188,9 +256,6 @@ fn is_phone(text: &str, s: usize, e: usize) -> bool {
     if touches(before) || touches(after) {
         return false;
     }
-    if DATE.as_ref().is_some_and(|d| d.is_match(candidate)) {
-        return false;
-    }
     let (plus, body) = match candidate.strip_prefix('+') {
         Some(rest) => (true, rest),
         None => (false, candidate),
@@ -200,8 +265,16 @@ fn is_phone(text: &str, s: usize, e: usize) -> bool {
         .filter(|g| !g.is_empty());
     let first = groups.next().map_or(0, str::len);
     let total = first + groups.map(str::len).sum::<usize>();
-    if body.chars().all(|c| c.is_ascii_digit()) {
+    if total < 8 {
+        return false;
+    }
+    if body.bytes().all(|b| b.is_ascii_digit()) {
         return (9..=15).contains(&total);
+    }
+    // `DATE_PATTERN` starts with a digit and matches at most 8 digits, so check it only when
+    // a non-plus candidate has exactly 8 digits.
+    if !plus && total == 8 && DATE.as_ref().is_some_and(|d| d.is_match(candidate)) {
+        return false;
     }
     let national = if plus && first <= 3 {
         total - first
@@ -333,6 +406,53 @@ mod tests {
         ];
         for (text, want) in cases {
             assert_eq!(email_matches(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn cjk_rtl_and_unicode_around_sensitive_text() {
+        // CJK and Arabic words next to emails and phones separated by spaces still match,
+        // while directly attached letters block phone numbers as expected.
+        let r = split("連絡先 anna@example.com 電話 +81 3 5555 0142");
+        let found = find_sensitive(&r, BOTH);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].kind, Sensitive::Email);
+        assert_eq!(found[1].kind, Sensitive::Phone);
+
+        let rtl = split("البريد user@example.org الهاتف +971 50 555 0142");
+        let found = find_sensitive(&rtl, BOTH);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].kind, Sensitive::Email);
+        assert_eq!(found[1].kind, Sensitive::Phone);
+
+        // Attached non-ASCII letter blocks a phone match.
+        assert!(find_sensitive(&split("電話090-5555-0142"), BOTH).is_empty());
+    }
+
+    #[test]
+    fn phone_scanner_matches_regex_reference_on_edge_cases() {
+        let re = Regex::new(PHONE_PATTERN).unwrap();
+        for text in [
+            "",
+            "+",
+            "+5",
+            "+(5)",
+            "+(5-",
+            "++55",
+            "5+67",
+            "+ 56",
+            "+5+67",
+            "((5",
+            "((",
+            "(5",
+            "+39 090 555 0142 and (090) 555-0142",
+            "a 5 - + ( ) . 99 b +5-6 c 1234567890",
+            "日本語 +81 3 5555 0142 (123) 456-7890",
+        ] {
+            let got: Vec<(usize, usize)> = phone_candidates(text).collect();
+            let want: Vec<(usize, usize)> =
+                re.find_iter(text).map(|m| (m.start(), m.end())).collect();
+            assert_eq!(got, want, "{text:?}");
         }
     }
 }

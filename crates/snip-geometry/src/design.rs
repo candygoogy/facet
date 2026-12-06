@@ -138,6 +138,8 @@ pub mod motion {
     /// Fluent's "normal": something that moves or changes size (a field growing to its
     /// label, a block moving, a page light cross-fading).
     pub const NORMAL_MS: u64 = 250;
+    /// How long a folding block takes to close, a little quicker than it opens.
+    pub const FOLD_CLOSE_MS: u64 = 200;
     /// The one looping pulse (the recording dot, the listening dot): opacity from 1 down to
     /// [`PULSE_LOW`] and back over this, easing in and out.
     pub const PULSE_MS: u64 = 1_600;
@@ -153,4 +155,45 @@ pub mod motion {
     /// Fluent's accelerate curve (`cubic-bezier(0.7, 0, 1, 0.5)`), for what leaves or
     /// closes.
     pub const ACCELERATE: [f32; 4] = [0.7, 0.0, 1.0, 0.5];
+    /// Gentle start, soft landing (`cubic-bezier(0.2, 0, 0.1, 1)`): folds, pages, gliding
+    /// selection and bar morphs.
+    pub const OPEN: [f32; 4] = [0.2, 0.0, 0.1, 1.0];
+    /// Even ease in and out (`cubic-bezier(0.33, 0, 0.67, 1)`): heights or positions closing
+    /// or moving with layout.
+    pub const MOVE: [f32; 4] = [0.33, 0.0, 0.67, 1.0];
+    /// Purpose alias for [`DECELERATE`]: menus and toasts appearing.
+    pub const APPEAR: [f32; 4] = DECELERATE;
+    /// Purpose alias for [`ACCELERATE`]: slides and reveals leaving.
+    pub const LEAVE: [f32; 4] = ACCELERATE;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::motion;
+
+    #[test]
+    fn shared_motion_vocabulary_matches_design_table() {
+        assert_eq!(motion::FOLD_CLOSE_MS, 200);
+        assert_eq!(motion::OPEN, [0.2, 0.0, 0.1, 1.0]);
+        assert_eq!(motion::MOVE, [0.33, 0.0, 0.67, 1.0]);
+        assert_eq!(motion::APPEAR, motion::DECELERATE);
+        assert_eq!(motion::LEAVE, motion::ACCELERATE);
+        for curve in [
+            motion::DECELERATE,
+            motion::ACCELERATE,
+            motion::OPEN,
+            motion::MOVE,
+            motion::APPEAR,
+            motion::LEAVE,
+        ] {
+            assert!(
+                (0.0..=1.0).contains(&curve[0]),
+                "x1 out of range: {curve:?}"
+            );
+            assert!(
+                (0.0..=1.0).contains(&curve[2]),
+                "x2 out of range: {curve:?}"
+            );
+        }
+    }
 }

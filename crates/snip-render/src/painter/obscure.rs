@@ -85,6 +85,8 @@ const FEATHER_STOPS: u16 = 9;
 pub(crate) struct Scratch {
     free: Vec<ID2D1Bitmap1>,
     effects: Option<Effects>,
+    /// Constant 9-stop smoothstep gradient collection for [`Painter::feather_band`].
+    feather_stops: Option<ID2D1GradientStopCollection>,
     /// Blur results kept between frames, most recently used last ([`Painter::keep_blur`]).
     results: Vec<Kept>,
     /// How many blur results were made: for tests that check they are kept.
@@ -291,7 +293,7 @@ fn crop(fx: &Effects, under: &ID2D1Image, at: Point, input: Rect) -> windows::co
         &fx.crop,
         D2D1_CROP_PROP_RECT.0,
         D2D1_PROPERTY_TYPE_VECTOR4,
-        &floats(&r),
+        &floats4(&r),
     )
 }
 
@@ -350,7 +352,23 @@ fn pixelated(
 ) -> windows::core::Result<Option<Obscured>> {
     crop(fx, under, at, input)?;
     let g = grid(rect, out, n);
-    let ones = vec![1.0f32; n as usize];
+    let mut ones_stack = [0u8; 64 * 4];
+    let ones_heap: Vec<u8>;
+    let ones_bytes: &[u8] = if (n as usize) <= 64 {
+        let one = 1.0f32.to_ne_bytes();
+        for chunk in ones_stack[..(n as usize) * 4].as_chunks_mut::<4>().0 {
+            *chunk = one;
+        }
+        &ones_stack[..(n as usize) * 4]
+    } else {
+        let one = 1.0f32.to_ne_bytes();
+        let mut v = Vec::with_capacity((n as usize) * 4);
+        for _ in 0..n as usize {
+            v.extend_from_slice(&one);
+        }
+        ones_heap = v;
+        &ones_heap
+    };
     // With an even side the window centred on a pixel falls between pixels: half a pixel
     // on, it lands on pixels again, `(n - 1) / 2` before the pixel and `n / 2` after.
     let shift = if n % 2 == 0 { 0.5 } else { 0.0 };
@@ -374,14 +392,14 @@ fn pixelated(
             e,
             D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX.0,
             D2D1_PROPERTY_TYPE_UNKNOWN,
-            &floats(&ones),
+            ones_bytes,
         )?;
         set_float(e, D2D1_CONVOLVEMATRIX_PROP_DIVISOR.0, n as f32)?;
         set(
             e,
             D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET.0,
             D2D1_PROPERTY_TYPE_VECTOR2,
-            &floats(&offset),
+            &floats2(&offset),
         )?;
     }
     // SAFETY: plain calls on live effects of one device.
@@ -492,10 +510,8 @@ fn draw_image(ctx: &ID2D1DeviceContext, image: &ID2D1Image, at: Point, origin: P
 impl Painter<'_> {
     /// Draws a blur's result, clipped to what it shows.
     pub(crate) fn draw_obscured(&mut self, o: &Obscured) {
-        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
-        // SAFETY: `m` is a live local of the right type.
-        unsafe { self.target.res.ctx.GetTransform(&mut m) };
-        let one_to_one = (m.M11 - 1.0).abs() < 1e-6 && (m.M22 - 1.0).abs() < 1e-6;
+        let m = self.transform;
+        let one_to_one = (m[0] - 1.0).abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6;
         let mode: D2D1_INTERPOLATION_MODE = if o.blocks || one_to_one {
             D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
         } else {
@@ -550,12 +566,20 @@ impl Painter<'_> {
         }
         let ctx = self.target.res.ctx.clone();
         let rt: &ID2D1RenderTarget = &ctx;
-        let stops = feather_stops();
-        // SAFETY: plain calls on live objects of this device between BeginDraw and EndDraw;
-        // the stops outlive the call that copies them.
+        let collection: ID2D1GradientStopCollection =
+            if let Some(c) = &self.target.res.scratch.feather_stops {
+                c.clone()
+            } else {
+                let stops = feather_stops();
+                // SAFETY: plain call on a live device context; `stops` outlives the call.
+                let made = unsafe {
+                    rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
+                };
+                self.target.res.scratch.feather_stops = Some(made.clone());
+                made
+            };
+        // SAFETY: plain calls on live objects of this device between BeginDraw and EndDraw.
         unsafe {
-            let collection: ID2D1GradientStopCollection =
-                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
             let mut transform = D2D1_BRUSH_PROPERTIES {
                 opacity: 1.0,
                 ..Default::default()
@@ -734,40 +758,34 @@ impl Painter<'_> {
                 return false;
             }
         };
-        let mut old = D2D1_BRUSH_PROPERTIES::default().transform;
-        // SAFETY: `old` is a live local of the right type.
-        unsafe { ctx.GetTransform(&mut old) };
+        let old = self.transform;
         let clips = std::mem::take(&mut self.clips);
-        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
-        m.M11 = 1.0;
-        m.M22 = 1.0;
         // SAFETY: the clips pushed by `Painter::clip` are popped (and pushed again after),
         // as a context changing targets must not carry them; `bitmap` is a target bitmap
         // of this device that nothing else draws into.
         unsafe {
-            for _ in &clips {
+            for _ in clips.iter() {
                 ctx.PopAxisAlignedClip();
             }
             ctx.SetTarget(bitmap);
-            let mut at = m;
-            at.M31 = -origin.x as f32;
-            at.M32 = -origin.y as f32;
-            ctx.SetTransform(&at);
-            ctx.Clear(None);
         }
+        self.set_transform([1.0, 0.0, 0.0, 1.0, -origin.x as f32, -origin.y as f32]);
+        // SAFETY: `bitmap` is the active target between BeginDraw and EndDraw.
+        unsafe { ctx.Clear(None) };
         paint(self);
         // SAFETY: as above: the old target, clips and transform come back.
+        unsafe { ctx.SetTarget(&before) };
+        self.set_transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        // SAFETY: re-pushing the saved clips in target coordinates.
         unsafe {
-            ctx.SetTarget(&before);
-            ctx.SetTransform(&m);
-            for c in &clips {
+            for c in clips.iter() {
                 ctx.PushAxisAlignedClip(
-                    &rect(*c),
+                    &rect(c),
                     windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
                 );
             }
-            ctx.SetTransform(&old);
         }
+        self.set_transform(old);
         self.clips = clips;
         true
     }
@@ -858,15 +876,15 @@ impl Painter<'_> {
     /// (its bitmap back to the scratch bitmaps).
     pub(crate) fn keep_blur(&mut self, key: u64, under: Option<ID2D1Bitmap1>, result: Obscured) {
         let results = &mut self.target.res.scratch.results;
-        let mut gone: Vec<Kept> = Vec::new();
+        let mut gone: [Option<Kept>; 2] = [None, None];
         if let Some(i) = results.iter().position(|k| k.key == key) {
-            gone.push(results.remove(i));
+            gone[0] = Some(results.remove(i));
         }
         results.push(Kept { key, under, result });
         if results.len() > KEEP_RESULTS {
-            gone.push(results.remove(0));
+            gone[1] = Some(results.remove(0));
         }
-        for k in gone {
+        for k in gone.into_iter().flatten() {
             k.result.release(self);
         }
     }
@@ -914,22 +932,20 @@ pub(crate) fn feather_alpha(t: f32) -> f32 {
 }
 
 /// [`feather_alpha`] as gradient stops, white with that opacity.
-fn feather_stops() -> Vec<D2D1_GRADIENT_STOP> {
+fn feather_stops() -> [D2D1_GRADIENT_STOP; FEATHER_STOPS as usize] {
     let last = f32::from(FEATHER_STOPS - 1);
-    (0..FEATHER_STOPS)
-        .map(|i| {
-            let t = f32::from(i) / last;
-            D2D1_GRADIENT_STOP {
-                position: t,
-                color: D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: feather_alpha(t),
-                },
-            }
-        })
-        .collect()
+    std::array::from_fn(|i| {
+        let t = i as f32 / last;
+        D2D1_GRADIENT_STOP {
+            position: t,
+            color: D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: feather_alpha(t),
+            },
+        }
+    })
 }
 
 fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
@@ -990,13 +1006,33 @@ fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
         &fx.opaque,
         D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0,
         D2D1_PROPERTY_TYPE_MATRIX_5X4,
-        &floats(&opaque),
+        &floats20(&opaque),
     )?;
     Ok(fx)
 }
 
-fn floats(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+fn floats2(values: &[f32; 2]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *dst = v.to_ne_bytes();
+    }
+    out
+}
+
+fn floats4(values: &[f32; 4]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *dst = v.to_ne_bytes();
+    }
+    out
+}
+
+fn floats20(values: &[f32; 20]) -> [u8; 80] {
+    let mut out = [0u8; 80];
+    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *dst = v.to_ne_bytes();
+    }
+    out
 }
 
 /// Sets property `index` (an effect's own, or a system property such as

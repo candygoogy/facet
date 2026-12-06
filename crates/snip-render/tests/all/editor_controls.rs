@@ -8,10 +8,10 @@ use crate::common::rect;
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
-    Backend, Bar, ColorFormat, ControlId, ControlState, FlyoutKind, Motion, Renderer, TextTools,
-    ToolbarKind, assert_picture, command_row, command_row_dividers, command_row_min_width,
-    crop_toolbar, flyout, markup_toolbar, paint_canvas, paint_command_row, paint_crop,
-    paint_flyout, paint_picture_edge,
+    Backend, Bar, ColorFormat, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
+    TextTools, ToolbarKind, assert_picture, command_row, command_row_dividers,
+    command_row_min_width, crop_toolbar, flyout, markup_toolbar, paint_canvas, paint_command_row,
+    paint_crop, paint_flyout, paint_picture_edge,
 };
 
 fn editor_bar(scale: u32) -> Bar {
@@ -23,6 +23,7 @@ fn editor_bar(scale: u32) -> Bar {
         true,
         false,
         TextTools::Hidden,
+        RecordAction::Hidden,
     )
 }
 
@@ -581,6 +582,7 @@ fn editor_picker_picture(dark: bool, copied: bool) -> (Bitmap, Bar) {
         true,
         false,
         TextTools::Hidden,
+        RecordAction::Hidden,
     );
     let row = command_row(&bar, size.w as i32);
     let colour = [0x2c, 0xc8, 0x07, 0xff];
@@ -711,6 +713,7 @@ fn text_row(scale: u32, width: i32) -> Bar {
         true,
         false,
         TextTools::On,
+        RecordAction::Hidden,
     );
     command_row(&bar, width)
 }

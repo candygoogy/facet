@@ -9,16 +9,16 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, FocusHandle, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement as _, Styled, Toggled, Window, div, linear_color_stop,
-    linear_gradient, px,
+    StatefulInteractiveElement as _, Styled, Toggled, Window, div, px,
 };
 use gpui_base::motion::Easing;
 use gpui_base::{Transition, transition};
 
 use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
+use crate::widgets::DebugSelector;
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
-    FAST, NORMAL, accelerate, decelerate, faded, glide, hover_fade, hover_state, mix, set_hover,
+    FAST, NORMAL, accelerate, decelerate, faded, hover_fade, hover_state, mix, set_hover, settle,
 };
 
 /// What a click does.
@@ -95,17 +95,30 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// How long the knob takes to cross, grow and stretch: the motion table's 167 ms on
-/// decelerate, as the tray menu's switch.
+/// How long the knob takes to cross, grow and stretch: the motion table's 167 ms on `open`.
 const KNOB: Duration = FAST;
+
+/// The tactile knob's `(width, height, centre_x)` inside the track for travel `t` (0 off,
+/// 1 on), hover swell `grow` (0..1) and press stretch `stretch` (0..1).
+fn knob_geometry(t: f32, grow: f32, stretch: f32) -> (f32, f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    let grow = grow.clamp(0.0, 1.0);
+    let stretch = stretch.clamp(0.0, 1.0);
+    // WinUI tactile knob: 12 px off, 14 px on, swells under pointer, stretches wider on press.
+    let height = lerp(12.0, 14.0, t) + 1.5 * grow;
+    let width = height + 3.0 * stretch;
+    // Keep the stretched knob inside the track bounds (from left 9 to right 29).
+    let centre_x = lerp(9.0 + 1.5 * stretch, 29.0 - 1.5 * stretch, t);
+    (width, height, centre_x)
+}
 
 /// A greyed switch's strength.
 const DISABLED_OPACITY: f32 = 0.4;
 
-/// The knob's two gradient stops `t` of the way across (0 off, 1 on): the off knob's colour
-/// blends into the lit knob's as it travels, rather than switching halfway.
-fn knob_fill(off: Hsla, on: [Hsla; 2], t: f32) -> [Hsla; 2] {
-    [mix(off, on[0], t), mix(off, on[1], t)]
+/// The knob's colour `t` of the way across (0 off, 1 on): the off knob's colour blends
+/// smoothly into the on-accent knob's as it travels, rather than switching halfway.
+fn knob_colour(off: Hsla, on: Hsla, t: f32) -> Hsla {
+    mix(off, on, t.clamp(0.0, 1.0))
 }
 
 /// How much a control's greyed look shows: 0 live, 1 greyed, fading over 167 ms
@@ -134,7 +147,7 @@ pub struct Toggle {
     disabled: bool,
     label: SharedString,
     inert: bool,
-    selector: Option<SharedString>,
+    selector: Option<DebugSelector>,
     on_change: Option<ChangeHandler>,
 }
 
@@ -173,7 +186,13 @@ impl Toggle {
     /// Found by tests under `selector` (on the track, where a click toggles), its knob under
     /// `selector` and ".knob".
     pub fn test_selector(mut self, selector: impl Into<SharedString>) -> Toggle {
-        self.selector = Some(selector.into());
+        self.selector = Some(DebugSelector::Text(selector.into()));
+        self
+    }
+
+    /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
+    pub(crate) fn setting_selector(mut self, key: &'static str) -> Toggle {
+        self.selector = Some(DebugSelector::setting(key));
         self
     }
 
@@ -187,51 +206,71 @@ impl Toggle {
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
-        let focus = keyed_focus(&self.id, window, cx);
-        let hover = hover_state(&self.id, window, cx);
-        let hovered = *hover.read(cx) && !self.disabled;
-        let pressed_state =
-            window.use_keyed_state(ElementId::from((self.id.clone(), "pressed")), cx, |_, _| {
-                false
-            });
-        let pressed = *pressed_state.read(cx) && !self.disabled;
         let checked = self.checked;
+        let disabled = self.disabled;
+        // An inert switch only shows its state; the row around it takes the input.
+        let live = !disabled && !self.inert;
         let t: f32 = transition(
             ElementId::from((self.id.clone(), "knob")),
             if checked { 1.0_f32 } else { 0.0 },
-            glide(KNOB),
+            settle(KNOB),
             window,
             cx,
-        );
-        let grow: f32 = transition(
-            ElementId::from((self.id.clone(), "grow")),
-            if hovered || pressed { 1.0_f32 } else { 0.0 },
-            glide(KNOB),
-            window,
-            cx,
-        );
-        let stretch: f32 = transition(
-            ElementId::from((self.id.clone(), "stretch")),
-            if pressed { 1.0_f32 } else { 0.0 },
-            glide(KNOB),
-            window,
-            cx,
-        );
-        // WinUI tactile knob: 12 px off, 14 px on, swells under pointer, stretches wider on press.
-        let knob_h = lerp(12.0, 14.0, t) + 1.5 * grow;
-        let knob_w = knob_h + 3.0 * stretch;
-        // Keep the stretched knob inside the track bounds (from left 9 to right 29).
-        let centre = lerp(9.0 + 1.5 * stretch, 29.0 - 1.5 * stretch, t);
+        )
+        .clamp(0.0, 1.0);
+        let (focus, hover, pressed_state, hovered, pressed, grow, stretch, show_ring) =
+            if self.inert {
+                (None, None, None, false, false, 0.0_f32, 0.0_f32, false)
+            } else {
+                let focus = keyed_focus(&self.id, window, cx);
+                let hover = hover_state(&self.id, window, cx);
+                let pressed_state = window.use_keyed_state(
+                    ElementId::from((self.id.clone(), "pressed")),
+                    cx,
+                    |_, _| false,
+                );
+                // If disabled mid-press or mid-hover, clear sticky state so re-enabling starts clean.
+                if !live {
+                    if *pressed_state.read(cx) {
+                        pressed_state.update(cx, |v, _| *v = false);
+                    }
+                    if *hover.read(cx) {
+                        hover.update(cx, |v, _| *v = false);
+                    }
+                }
+                let hovered = live && *hover.read(cx);
+                let pressed = live && *pressed_state.read(cx);
+                let grow: f32 = transition(
+                    ElementId::from((self.id.clone(), "grow")),
+                    if hovered || pressed { 1.0_f32 } else { 0.0 },
+                    settle(KNOB),
+                    window,
+                    cx,
+                );
+                let stretch: f32 = transition(
+                    ElementId::from((self.id.clone(), "stretch")),
+                    if pressed { 1.0_f32 } else { 0.0 },
+                    settle(KNOB),
+                    window,
+                    cx,
+                );
+                let show_ring = shows_focus(&focus, window);
+                (
+                    Some(focus.tab_stop(true)),
+                    Some(hover),
+                    Some(pressed_state),
+                    hovered,
+                    pressed,
+                    grow,
+                    stretch,
+                    show_ring,
+                )
+            };
+        let (knob_w, knob_h, centre) = knob_geometry(t, grow, stretch);
         let inner_h = TRACK_H - 2.0;
-        let show_ring = shows_focus(&focus, window);
-        let [knob_top, knob_bottom] = knob_fill(p.toggle_off, p.knob, t.clamp(0.0, 1.0));
-        let knob = linear_gradient(
-            180.0,
-            linear_color_stop(knob_top, 0.0),
-            linear_color_stop(knob_bottom, 1.0),
-        );
-        // Its shadow comes with the light.
-        let knob_shadow = Hsla::black().opacity(0.35 * t.clamp(0.0, 1.0));
+        // Authentic WinUI 3 ToggleSwitch: flat solid accent track (hover/pressed tints) and
+        // flat solid on-accent knob blending smoothly from the off-state knob colour.
+        let knob_fill = knob_colour(p.toggle_off, p.on_accent, t);
         // "On" and "Off" cross-fade (83 ms); greyed fades in and out (167 ms).
         let on_label = faded(
             &self.id,
@@ -241,18 +280,24 @@ impl RenderOnce for Toggle {
             cx,
         )
         .clamp(0.0, 1.0);
-        let grey = greyed(&self.id, self.disabled, window, cx);
+        let grey = greyed(&self.id, disabled, window, cx);
         let label_colour = mix(p.text, p.text_disabled, grey);
-        let track_on = linear_gradient(
-            180.0,
-            linear_color_stop(p.track_on[0], 0.0),
-            linear_color_stop(p.track_on[1], 1.0),
-        );
+        let track_off = if pressed {
+            p.subtle_pressed
+        } else if hovered {
+            p.subtle_hover
+        } else {
+            p.toggle_off_fill
+        };
+        let track_on = if pressed {
+            p.accent_pressed
+        } else if hovered {
+            p.accent_hover
+        } else {
+            p.accent
+        };
         let on_change = self.on_change.clone();
-        let knob_selector = self.selector.as_ref().map(|s| format!("{s}.knob"));
-        let disabled = self.disabled;
-        // An inert switch only shows its state; the row around it takes the input.
-        let live = !disabled && !self.inert;
+        let knob_selector = self.selector.clone();
 
         let track = div()
             .id(self.id.clone())
@@ -263,7 +308,7 @@ impl RenderOnce for Toggle {
             .rounded(px(TRACK_H / 2.0))
             .border_1()
             .border_color(p.toggle_off.opacity(1.0 - t))
-            .bg(p.toggle_off_fill)
+            .bg(track_off)
             .role(Role::Switch)
             .aria_label(self.label.clone())
             .aria_toggled(if checked {
@@ -271,38 +316,54 @@ impl RenderOnce for Toggle {
             } else {
                 Toggled::False
             })
-            .when(live, |this| {
-                this.cursor_pointer()
-                    .track_focus(&focus.clone().tab_stop(true))
+            .when_some(focus.filter(|_| live), |this, focus| {
+                this.cursor_pointer().track_focus(&focus)
             })
             .when(grey > 0.0, |this| {
                 this.opacity(1.0 - (1.0 - DISABLED_OPACITY) * grey)
             })
-            .when_some(self.selector.clone(), |this, s| {
-                this.debug_selector(move || s.to_string())
+            .when_some(self.selector, |this, s| {
+                this.debug_selector(move || s.format())
             })
-            .on_hover(set_hover(hover))
-            .when(live, |this| {
-                let p_down = pressed_state.clone();
-                let p_up = pressed_state.clone();
-                let p_out = pressed_state.clone();
+            .when_some(hover.filter(|_| live), |this, hover| {
+                this.on_hover(set_hover(hover))
+            })
+            .when_some(pressed_state.as_ref().filter(|_| live), |this, ps| {
+                let p_down = ps.clone();
+                let p_up = ps.clone();
+                let p_out = ps.clone();
                 this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    p_down.update(cx, |v, _| *v = true);
-                    window.refresh();
+                    if !*p_down.read(cx) {
+                        p_down.update(cx, |v, _| *v = true);
+                        window.refresh();
+                    }
                 })
                 .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                    p_up.update(cx, |v, _| *v = false);
-                    window.refresh();
+                    if *p_up.read(cx) {
+                        p_up.update(cx, |v, _| *v = false);
+                        window.refresh();
+                    }
                 })
                 .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                    p_out.update(cx, |v, _| *v = false);
-                    window.refresh();
+                    if *p_out.read(cx) {
+                        p_out.update(cx, |v, _| *v = false);
+                        window.refresh();
+                    }
                 })
             })
             .when_some(on_change.filter(|_| live), |this, f| {
-                this.on_click(move |_, window, cx| f(!checked, window, cx))
+                let p_click = pressed_state.clone();
+                this.on_click(move |_, window, cx| {
+                    if let Some(p_click) = &p_click
+                        && *p_click.read(cx)
+                    {
+                        p_click.update(cx, |v, _| *v = false);
+                        window.refresh();
+                    }
+                    f(!checked, window, cx)
+                })
             })
-            // The lit track fades in over the outline as the knob crosses.
+            // The flat WinUI 3 accent track fades in over the outline as the knob crosses.
             .child(
                 div()
                     .absolute()
@@ -312,11 +373,6 @@ impl RenderOnce for Toggle {
                     .h(px(TRACK_H))
                     .rounded(px(TRACK_H / 2.0))
                     .bg(track_on)
-                    .shadow(vec![
-                        BoxShadow::new(px(0.0), px(1.0), Hsla::black().opacity(0.18))
-                            .blur_radius(px(1.0))
-                            .inset(),
-                    ])
                     .opacity(t),
             )
             .child(
@@ -327,12 +383,9 @@ impl RenderOnce for Toggle {
                     .w(px(knob_w))
                     .h(px(knob_h))
                     .rounded(px(knob_h / 2.0))
-                    .bg(knob)
-                    .when_some(knob_selector, |this, s| this.debug_selector(move || s))
-                    .when(t > 0.0, |this| {
-                        this.shadow(vec![
-                            BoxShadow::new(px(0.0), px(1.0), knob_shadow).blur_radius(px(2.0)),
-                        ])
+                    .bg(knob_fill)
+                    .when_some(knob_selector, |this, s| {
+                        this.debug_selector(move || s.format_with(".knob"))
                     }),
             )
             .when(show_ring, |this| this.child(focus_ring(TRACK_H / 2.0, &p)));
@@ -388,7 +441,7 @@ pub struct PushButton {
     kind: ButtonKind,
     disabled: bool,
     accessible: Option<SharedString>,
-    selector: Option<SharedString>,
+    selector: Option<DebugSelector>,
     focus: Option<FocusHandle>,
     min_width: Option<f32>,
     swap: Option<Swap>,
@@ -513,7 +566,23 @@ impl PushButton {
 
     /// Found by tests under `selector`.
     pub fn test_selector(mut self, selector: impl Into<SharedString>) -> PushButton {
-        self.selector = Some(selector.into());
+        self.selector = Some(DebugSelector::Text(selector.into()));
+        self
+    }
+
+    /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
+    pub(crate) fn setting_selector(mut self, key: &'static str) -> PushButton {
+        self.selector = Some(DebugSelector::setting(key));
+        self
+    }
+
+    /// Setting test selector (`setting-<key><suffix>`), formatted lazily inside `debug_selector`.
+    pub(crate) fn setting_selector_suffix(
+        mut self,
+        key: &'static str,
+        suffix: &'static str,
+    ) -> PushButton {
+        self.selector = Some(DebugSelector::setting_suffix(key, suffix));
         self
     }
 
@@ -542,17 +611,20 @@ impl PushButton {
 impl RenderOnce for PushButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
-        let focus = match self.focus.clone() {
-            Some(handle) => handle,
-            None => keyed_focus(&self.id, window, cx),
-        };
-        let show_ring = shows_focus(&focus, window);
         let disabled = self.disabled;
         // An inert button only shows itself; it takes no input and is not announced.
         let inert = self.inert;
         let live = !disabled && !inert;
         let icon_only = self.label.is_none();
         let name = self.accessible_name();
+        let focus = live.then(|| {
+            match self.focus {
+                Some(handle) => handle,
+                None => keyed_focus(&self.id, window, cx),
+            }
+            .tab_stop(true)
+        });
+        let show_ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
         // A swap runs 250 ms linearly; its two halves take their own curves (swap_alphas).
         let swapped = self.swap.as_ref().map(|swap| {
             let v: f32 = transition(
@@ -574,24 +646,37 @@ impl RenderOnce for PushButton {
         };
         let radius = RADIUS_CONTROL;
         // Every kind's hover fades in and out (the accent's as a veil over its gradient, as
-        // home's New and the welcome's Done); a press shows at once.
-        let (hover, lit) = hover_fade(&self.id, window, cx);
-        let hovered = *hover.read(cx) && !disabled;
-        let lit_fill = match self.kind {
-            ButtonKind::Subtle => p.subtle_hover,
-            _ => p.ctrl_hover,
+        // home's New and the welcome's Done); a press shows at once. Only run the transition
+        // this button kind actually renders.
+        let (hover, lit, fill) = if inert {
+            let rest = match self.kind {
+                ButtonKind::Subtle => p.subtle_hover.opacity(0.0),
+                _ => p.ctrl,
+            };
+            (None, 0.0_f32, rest)
+        } else if self.kind == ButtonKind::Accent {
+            let (hover, lit) = hover_fade(&self.id, window, cx);
+            (Some(hover), lit, p.ctrl)
+        } else {
+            let hover = hover_state(&self.id, window, cx);
+            let hovered = *hover.read(cx) && !disabled;
+            let lit_fill = match self.kind {
+                ButtonKind::Subtle => p.subtle_hover,
+                _ => p.ctrl_hover,
+            };
+            let rest = match self.kind {
+                ButtonKind::Subtle => lit_fill.opacity(0.0),
+                _ => p.ctrl,
+            };
+            let fill = faded(
+                &self.id,
+                "button-fill",
+                if hovered { lit_fill } else { rest },
+                window,
+                cx,
+            );
+            (Some(hover), 0.0_f32, fill)
         };
-        let rest = match self.kind {
-            ButtonKind::Subtle => lit_fill.opacity(0.0),
-            _ => p.ctrl,
-        };
-        let fill = faded(
-            &self.id,
-            "button-fill",
-            if hovered { lit_fill } else { rest },
-            window,
-            cx,
-        );
         let veil = accent_veil(&p);
         let veiled = self.kind == ButtonKind::Accent && !disabled && lit > 0.0;
         div()
@@ -620,8 +705,8 @@ impl RenderOnce for PushButton {
                 this.role(Role::Button)
                     .when_some(name, |this, n| this.aria_label(n))
             })
-            .when_some(self.selector.clone(), |this, s| {
-                this.debug_selector(move || s.to_string())
+            .when_some(self.selector, |this, s| {
+                this.debug_selector(move || s.format())
             })
             .map(|this| match self.kind {
                 ButtonKind::Standard => this
@@ -664,10 +749,9 @@ impl RenderOnce for PushButton {
                     .border_color(gpui::transparent_black())
                     .when(live, |this| this.active(|s| s.bg(p.subtle_pressed))),
             })
-            .when(!inert, |this| this.on_hover(set_hover(hover)))
-            .when(live, |this| {
-                this.cursor_pointer()
-                    .track_focus(&focus.clone().tab_stop(true))
+            .when_some(hover, |this, hover| this.on_hover(set_hover(hover)))
+            .when_some(focus, |this, focus| {
+                this.cursor_pointer().track_focus(&focus)
             })
             .when_some(self.on_click.filter(|_| live), |this, f| {
                 this.on_click(move |e, window, cx| f(e, window, cx))
@@ -715,20 +799,226 @@ impl RenderOnce for PushButton {
 
 #[cfg(test)]
 mod tests {
-    use gpui::Hsla;
+    use gpui::{
+        AppContext as _, Context, Hsla, IntoElement, Modifiers, MouseButton, Render,
+        TestAppContext, VisualTestContext, Window, div, prelude::*,
+    };
+    use gpui_component::Root;
 
-    use super::{PushButton, SWAP_OUT, knob_fill, swap_alphas};
+    use super::{
+        PushButton, SWAP_OUT, TRACK_H, TRACK_W, Toggle, knob_colour, knob_geometry, swap_alphas,
+    };
+
+    #[test]
+    fn knob_geometry_swells_on_hover_stretches_on_press_within_track() {
+        for t in [0.0_f32, 1.0] {
+            let (w_rest, h_rest, c_rest) = knob_geometry(t, 0.0, 0.0);
+            let (w_hover, h_hover, c_hover) = knob_geometry(t, 1.0, 0.0);
+            let (w_press, h_press, c_press) = knob_geometry(t, 1.0, 1.0);
+
+            assert!(h_hover > h_rest, "t={t}: hover swells height");
+            assert!(w_hover > w_rest, "t={t}: hover swells width");
+            assert!(
+                (h_press - h_hover).abs() < 1e-5,
+                "t={t}: press keeps height"
+            );
+            assert!(w_press > w_hover, "t={t}: press stretches width");
+
+            for (label, w, h, c) in [
+                ("rest", w_rest, h_rest, c_rest),
+                ("hover", w_hover, h_hover, c_hover),
+                ("press", w_press, h_press, c_press),
+            ] {
+                let left = c - w / 2.0;
+                let right = c + w / 2.0;
+                assert!(
+                    left >= 1.0 && right <= TRACK_W - 1.0,
+                    "t={t} {label}: [{left}, {right}] out of [1.0, {}]",
+                    TRACK_W - 1.0
+                );
+                assert!(
+                    h > 0.0 && h < TRACK_H - 2.0,
+                    "t={t} {label}: height {h} out of inner track {}",
+                    TRACK_H - 2.0
+                );
+            }
+        }
+    }
+
+    struct ToggleHost {
+        checked: bool,
+        disabled: bool,
+        inert: bool,
+    }
+
+    impl Render for ToggleHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let host = cx.entity();
+            let toggle = Toggle::new("sw", "Test switch")
+                .checked(self.checked)
+                .disabled(self.disabled)
+                .test_selector("sw")
+                .on_change(move |on, _, cx| {
+                    host.update(cx, |this, cx| {
+                        this.checked = on;
+                        cx.notify();
+                    });
+                });
+            let toggle = if self.inert { toggle.inert() } else { toggle };
+            div().p_4().child(toggle)
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn toggle_press_and_click_toggle_cleanly(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let mut host_entity = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| ToggleHost {
+                checked: false,
+                disabled: false,
+                inert: false,
+            });
+            host_entity = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        draw(cx);
+        let track = cx
+            .debug_bounds("sw")
+            .unwrap_or_else(|| panic!("switch track rendered"));
+        cx.simulate_mouse_move(track.center(), None, Modifiers::default());
+        draw(cx);
+        cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::default());
+        draw(cx);
+        cx.simulate_mouse_up(track.center(), MouseButton::Left, Modifiers::default());
+        draw(cx);
+        if let Some(host) = &host_entity {
+            assert!(cx.read(|cx| host.read(cx).checked));
+        }
+    }
+
+    #[gpui::test]
+    fn toggle_disabled_mid_press_clears_sticky_stretch(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut host_entity = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| ToggleHost {
+                checked: false,
+                disabled: false,
+                inert: false,
+            });
+            host_entity = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        draw(cx);
+        let rest_w = f32::from(
+            cx.debug_bounds("sw.knob")
+                .unwrap_or_else(|| panic!("knob rendered"))
+                .size
+                .width,
+        );
+        let track = cx
+            .debug_bounds("sw")
+            .unwrap_or_else(|| panic!("switch track rendered"));
+        cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::default());
+        draw(cx);
+        let pressed_w = f32::from(
+            cx.debug_bounds("sw.knob")
+                .unwrap_or_else(|| panic!("knob rendered"))
+                .size
+                .width,
+        );
+        assert!(
+            pressed_w > rest_w,
+            "pressed knob stretches: {pressed_w} > {rest_w}"
+        );
+
+        // Disable while pressed (mouse-up never reaches the disabled toggle), then re-enable.
+        let host = host_entity.unwrap_or_else(|| panic!("host entity"));
+        host.update(cx, |this, cx| {
+            this.disabled = true;
+            cx.notify();
+        });
+        draw(cx);
+        host.update(cx, |this, cx| {
+            this.disabled = false;
+            cx.notify();
+        });
+        draw(cx);
+        let after_w = f32::from(
+            cx.debug_bounds("sw.knob")
+                .unwrap_or_else(|| panic!("knob rendered"))
+                .size
+                .width,
+        );
+        assert!(
+            (after_w - rest_w).abs() < 0.01,
+            "knob returns to rest width ({rest_w}), not sticky pressed ({after_w})"
+        );
+    }
+
+    #[gpui::test]
+    fn inert_toggle_ignores_hover_and_clicks(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut host_entity = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| ToggleHost {
+                checked: false,
+                disabled: false,
+                inert: true,
+            });
+            host_entity = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        draw(cx);
+        let rest_w = f32::from(
+            cx.debug_bounds("sw.knob")
+                .unwrap_or_else(|| panic!("knob rendered"))
+                .size
+                .width,
+        );
+        let track = cx
+            .debug_bounds("sw")
+            .unwrap_or_else(|| panic!("switch track rendered"));
+        cx.simulate_mouse_move(track.center(), None, Modifiers::default());
+        draw(cx);
+        let hovered_w = f32::from(
+            cx.debug_bounds("sw.knob")
+                .unwrap_or_else(|| panic!("knob rendered"))
+                .size
+                .width,
+        );
+        assert!(
+            (hovered_w - rest_w).abs() < 0.01,
+            "inert knob does not swell on hover: {hovered_w} vs {rest_w}"
+        );
+        cx.simulate_click(track.center(), Modifiers::default());
+        draw(cx);
+        if let Some(host) = &host_entity {
+            assert!(!cx.read(|cx| host.read(cx).checked));
+        }
+    }
 
     #[test]
     fn the_knob_colour_blends_with_its_travel() {
         let off = Hsla::black();
-        let on = [Hsla::white(), Hsla::white()];
-        assert_eq!(knob_fill(off, on, 0.0), [off, off]);
-        assert_eq!(knob_fill(off, on, 1.0), on);
+        let on = Hsla::white();
+        assert_eq!(knob_colour(off, on, 0.0), off);
+        assert_eq!(knob_colour(off, on, 1.0), on);
         // A quarter of the way across, a quarter lit (no jump at halfway).
-        let quarter = knob_fill(off, on, 0.25)[0].to_rgb();
+        let quarter = knob_colour(off, on, 0.25).to_rgb();
         assert!((quarter.r - 0.25).abs() < 0.01, "{quarter:?}");
-        let three_quarters = knob_fill(off, on, 0.75)[1].to_rgb();
+        let three_quarters = knob_colour(off, on, 0.75).to_rgb();
         assert!((three_quarters.g - 0.75).abs() < 0.01, "{three_quarters:?}");
     }
 

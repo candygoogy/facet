@@ -23,13 +23,13 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity,
-    FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use snip_geometry::design::menu::SLIDE;
 use snip_ipc::Always;
-use snip_settings::{Settings, Shortcut};
+use snip_settings::{Key, Settings, Shortcut};
 use snip_win::screenclip::DEFAULT_APPS_PAGE;
 use tracing::warn;
 
@@ -39,10 +39,10 @@ use crate::theme::{Palette, TypeRamp as _, palette};
 use crate::widgets::card::{
     CARD_GAP, CardGroup, SettingsCard, SummaryCard, section_header, summary_tile,
 };
-use crate::widgets::controls::{ButtonKind, PushButton, focus_ring, shows_focus};
+use crate::widgets::controls::{ButtonKind, PushButton, focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
 use crate::widgets::info_bar::{InfoBar, Severity};
-use crate::widgets::keycaps::{Keycaps, ListeningField, keys_of};
+use crate::widgets::keycaps::{Keycaps, ListeningField, keys_of, keys_of_shortcut};
 use crate::widgets::motion::{
     Fold, InlineReveal, REVEAL, faded, glide, hover_state, kept, set_hover,
 };
@@ -166,6 +166,57 @@ impl Which {
         }
     }
 
+    /// Accessible label of the clickable keycaps button.
+    fn change_label(self) -> &'static str {
+        match self {
+            Which::Screenshot => "Change the Screenshot shortcut",
+            Which::Record => "Change the Recording shortcut",
+            Which::TextExtractor => "Change the Text extractor shortcut",
+            Which::ExtraScreenshot => "Change the Extra screenshot shortcut",
+            Which::ExtraRecord => "Change the Extra recording shortcut",
+        }
+    }
+
+    /// Default shortcut for this slot, matching [`Settings::default`].
+    const fn default_shortcut(self) -> Option<Shortcut> {
+        const fn win_shift(letter: char) -> Shortcut {
+            Shortcut {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                win: true,
+                key: Key::Letter(letter),
+            }
+        }
+        match self {
+            Which::Screenshot => Some(win_shift('S')),
+            Which::Record => Some(win_shift('R')),
+            Which::TextExtractor => Some(win_shift('T')),
+            Which::ExtraScreenshot | Which::ExtraRecord => None,
+        }
+    }
+
+    /// Tooltip and accessible label for the Reset button.
+    const fn reset_tip(self) -> &'static str {
+        match self {
+            Which::Screenshot => "Reset to Win + Shift + S",
+            Which::Record => "Reset to Win + Shift + R",
+            Which::TextExtractor => "Reset to Win + Shift + T",
+            Which::ExtraScreenshot | Which::ExtraRecord => "Reset to None",
+        }
+    }
+
+    /// Static prefix for the drop-in animation id when this shortcut changes.
+    const fn caps_in_id(self) -> &'static str {
+        match self {
+            Which::Screenshot => "caps-in-shortcuts.screenshot",
+            Which::Record => "caps-in-shortcuts.record",
+            Which::TextExtractor => "caps-in-shortcuts.text_extractor",
+            Which::ExtraScreenshot => "caps-in-shortcuts.extra_screenshot",
+            Which::ExtraRecord => "caps-in-shortcuts.extra_record",
+        }
+    }
+
     fn from_name(name: &str) -> Option<Which> {
         Which::ALL.into_iter().find(|w| w.name() == name)
     }
@@ -224,13 +275,16 @@ impl Which {
     pub(crate) fn description(self, s: &Settings) -> &'static str {
         match self {
             Which::Screenshot => "Opens the screenshot overlay. Off leaves it to Windows",
+            Which::Record if s.screenshots.unified_overlay => {
+                "Records as soon as you select an area. Off leaves it to Windows"
+            }
             Which::Record => "Starts a screen recording. Off leaves it to Windows",
             Which::TextExtractor if !s.text.enabled => {
                 "Left to Windows while text recognition is off"
             }
             Which::TextExtractor => "Copies the text in an area. Off leaves it to Windows",
-            Which::ExtraScreenshot => "A second key of your own for a screenshot",
-            Which::ExtraRecord => "A second key of your own for a screen recording",
+            Which::ExtraScreenshot => "Optional second shortcut for screenshots",
+            Which::ExtraRecord => "Optional second shortcut for screen recordings",
         }
     }
 }
@@ -424,7 +478,7 @@ pub(crate) fn spaced(text: &str) -> String {
 
 /// The keys a shortcut's caps show; none for no shortcut.
 fn caps_of(value: Option<Shortcut>) -> Vec<SharedString> {
-    value.map(|v| keys_of(&v.to_string())).unwrap_or_default()
+    value.map(keys_of_shortcut).unwrap_or_default()
 }
 
 /// The modifier keys held so far while listening (the recorder's `Win+Shift+`).
@@ -433,11 +487,6 @@ fn held_of(state: &RecorderState) -> Vec<SharedString> {
         RecorderState::Listening { preview } => keys_of(preview),
         _ => Vec::new(),
     }
-}
-
-/// `value` as Windows writes a shortcut, or "None".
-fn words_of(value: Option<Shortcut>) -> String {
-    value.map_or_else(|| "None".to_owned(), |v| spaced(&v.to_string()))
 }
 
 /// The lines about keys that don't work: those Core could not register, and those two
@@ -472,50 +521,47 @@ enum KeyState {
 /// The screenshot key's state and its line.
 fn key_status(m: &Model) -> (KeyState, &'static str) {
     let s = m.settings();
-    let key = s.shortcuts.screenshot.to_string();
+    let shortcut = s.shortcuts.screenshot;
     if m.core_down {
         return (KeyState::Warn, NOT_RUNNING);
     }
     if !s.shortcuts.take_screenshot_key {
         // Windows then opens the key's link, which "Always use this tool" sends to Facet.
         let line = if s.shortcuts.always_win_shift_s {
-            "Off, but Windows still sends it to Facet: Always use this tool is on"
+            "Still opens Facet via Always use this tool"
         } else {
-            "Left to Windows while its switch below is off"
+            "Left to Windows (switch below is off)"
         };
         return (KeyState::Warn, line);
     }
     if m.setup_done == Some(false) {
         return (KeyState::Warn, KEY_AFTER_SETUP);
     }
-    if m.failed.contains(&key) {
-        return (
-            KeyState::Warn,
-            "Couldn\u{2019}t be set up: another program may be using it",
-        );
+    if !m.failed.is_empty() {
+        let key = shortcut.to_string();
+        if m.failed.contains(&key) {
+            return (KeyState::Warn, "Unavailable: another app may be using it");
+        }
     }
     // The screenshot key always goes through the hook: one that is down (its watchdog puts
     // it back) is not "Active".
     if m.paused == Some(false) && m.hook_alive == Some(false) {
-        return (
-            KeyState::Warn,
-            "Not working right now: Facet is setting the keys up again",
-        );
+        return (KeyState::Warn, "Reconnecting keyboard shortcuts\u{2026}");
     }
     match m.paused {
         None => (KeyState::Asking, "Checking\u{2026}"),
         Some(true) => (
             KeyState::Warn,
-            "Paused until you resume in General or Facet restarts",
+            "Paused until resumed in General or Facet restarts",
         ),
         Some(false)
-            if key == "Win+Shift+S"
+            if Some(shortcut) == Which::Screenshot.default_shortcut()
                 && s.shortcuts.always_win_shift_s
                 && matches!(m.always, Some(Always::On)) =>
         {
             (
                 KeyState::Active,
-                "Active everywhere, also over administrator windows",
+                "Active everywhere, including administrator windows",
             )
         }
         Some(false) => (
@@ -525,76 +571,140 @@ fn key_status(m: &Model) -> (KeyState, &'static str) {
     }
 }
 
-/// The summary card: "Your screenshot key", where it stands, and its keys as big caps.
-fn summary(m: &Model, cx: &App) -> AnyElement {
+/// The summary card: "Screenshot shortcut", where it stands, its clickable big keycaps
+/// (rebind inline, cancel, reset to default), and the switch that takes it over from Windows.
+fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let p = palette(cx);
+    let s = m.settings();
+    let which = Which::Screenshot;
+    let rec_state = m.recording_state(which);
+    let recording = rec_state.is_some();
     let (state, line) = key_status(m);
     let dot = match state {
-        KeyState::Active => Some((p.ok, p.ok_soft)),
-        KeyState::Warn => Some((p.warn, p.warn.opacity(if p.dark { 0.10 } else { 0.18 }))),
+        KeyState::Active => Some(p.ok),
+        KeyState::Warn => Some(p.warn),
         KeyState::Asking => None,
     };
-    let status = div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .debug_selector(|| setting_selector("shortcuts.status"))
-        .when_some(dot, |this, (dot, ring)| {
-            this.child(
-                div()
-                    .flex_none()
-                    .size(px(7.0))
-                    .rounded(px(3.5))
-                    .bg(dot)
-                    .shadow(vec![
-                        BoxShadow::new(px(0.0), px(0.0), ring).spread_radius(px(3.0)),
-                    ]),
-            )
-        })
-        .child(div().truncate().child(line));
-    // A state that arrives fades in; the first "Checking…" is simply there.
-    let status = if state == KeyState::Asking {
-        status.into_any_element()
-    } else {
-        status
-            .with_animation(
-                SharedString::from(format!("key-status-{line}")),
-                Animation::new(FADE_IN).with_easing(crate::widgets::motion::decelerate_at),
-                |this, t| this.opacity(t),
-            )
-            .into_any_element()
+    let status: AnyElement = match rec_state {
+        Some(RecorderState::Rejected(why)) => div()
+            .debug_selector(|| setting_selector("shortcuts.status"))
+            .child(*why)
+            .into_any_element(),
+        Some(_) => div()
+            .debug_selector(|| setting_selector("shortcuts.status"))
+            .child("Press a shortcut (Esc cancels)")
+            .into_any_element(),
+        None => {
+            let row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .debug_selector(|| setting_selector("shortcuts.status"))
+                .when_some(dot, |this, dot| {
+                    this.child(div().flex_none().size(px(8.0)).rounded(px(4.0)).bg(dot))
+                })
+                .child(div().truncate().child(line));
+            if state == KeyState::Asking {
+                row.into_any_element()
+            } else {
+                row.with_animation(
+                    ElementId::from((ElementId::from("key-status"), line)),
+                    Animation::new(FADE_IN).with_easing(crate::widgets::motion::decelerate_at),
+                    |this, t| this.opacity(t),
+                )
+                .into_any_element()
+            }
+        }
     };
-    let s = m.settings();
+    let value = which.get(s);
+    let default = which.default_shortcut();
     let off = !s.shortcuts.take_screenshot_key || m.paused == Some(true);
-    let summary_glow = match state {
-        KeyState::Active => p.ok,
-        KeyState::Warn => p.warn,
-        KeyState::Asking => p.accent,
-    };
-    SummaryCard::new("shortcuts.summary", "Your screenshot key")
-        .lead(summary_tile(glyph::KEYBOARD, 0xa98bff, 0x5b3fd6))
-        .lead_glow(summary_glow)
-        .description(status)
-        .child({
-            let caps = Keycaps::new(caps_of(Some(s.shortcuts.screenshot)))
-                .id("shortcuts.summary.caps")
-                .big()
-                .dim(off);
-            if m.keys_changed.contains(&Which::Screenshot) {
-                // A new screenshot key drops into place here too.
+    let inner: Option<AnyElement> = match rec_state {
+        Some(st) => Some(ListeningField::new(held_of(st)).into_any_element()),
+        None => {
+            let caps = div()
+                .debug_selector(move || setting_selector(&format!("{}.caps", which.key())))
+                .child(
+                    Keycaps::new(caps_of(value))
+                        .id("shortcuts.summary.caps")
+                        .big()
+                        .dim(off),
+                );
+            Some(if m.keys_changed.contains(&which) {
                 div()
                     .relative()
                     .child(caps)
                     .with_animation(
-                        SharedString::from(format!("summary-caps-in-{}", m.keys_changes)),
+                        ("summary-caps-in", m.keys_changes as usize),
                         Animation::new(KEYS_IN).with_easing(crate::widgets::motion::decelerate_at),
                         |this, t| this.top(px(-SLIDE * (1.0 - t))).opacity(t),
                     )
                     .into_any_element()
             } else {
                 caps.into_any_element()
-            }
+            })
+        }
+    };
+    let stop = model.clone();
+    let cancel = PushButton::new(ElementId::from((ElementId::from(which.key()), "cancel")))
+        .kind(ButtonKind::Subtle)
+        .icon(glyph::CANCEL)
+        .accessible_label("Cancel")
+        .when(recording, |b| {
+            b.setting_selector_suffix(which.key(), ".cancel")
         })
+        .on_click(move |_, _, cx| stop.update(cx, |m, cx| m.stop_recording(cx)));
+    let differs = !recording && value != default;
+    let tip = which.reset_tip();
+    let reset_model = model.clone();
+    let reset = div()
+        .id(ElementId::from((ElementId::from(which.key()), "reset-tip")))
+        .tooltip(crate::widgets::tooltip::tip(tip))
+        .tooltip_show_delay(crate::widgets::tooltip::tip_delay())
+        .child(
+            PushButton::new(ElementId::from((ElementId::from(which.key()), "reset")))
+                .kind(ButtonKind::Subtle)
+                .icon(glyph::UNDO)
+                .accessible_label(tip)
+                .when(differs, |b| {
+                    b.setting_selector_suffix(which.key(), ".reset")
+                })
+                .on_click(move |_, _, cx| {
+                    reset_model.update(cx, |m, cx| m.reset_shortcut(which, cx));
+                }),
+        );
+    let take_model = model.clone();
+    let take_on = s.shortcuts.take_screenshot_key;
+    SummaryCard::new("shortcuts.summary", "Screenshot shortcut")
+        .lead(summary_tile(glyph::KEYBOARD, cx))
+        .description(status)
+        .child(KeysButton {
+            which,
+            model: model.clone(),
+            listening: recording,
+            inner,
+        })
+        .child(InlineReveal::new(
+            ElementId::from((ElementId::from(which.key()), "cancel-slot")),
+            recording,
+            cancel,
+        ))
+        .child(InlineReveal::new(
+            ElementId::from((ElementId::from(which.key()), "reset-slot")),
+            differs,
+            reset,
+        ))
+        .child(switch(
+            "shortcuts.take_screenshot_key",
+            which.title(),
+            take_on,
+            false,
+            move |v, cx| {
+                take_model.update(cx, |m, cx| {
+                    m.set(move |s| s.shortcuts.take_screenshot_key = v, cx)
+                });
+            },
+        ))
         .into_any_element()
 }
 
@@ -633,16 +743,6 @@ impl RenderOnce for Problems {
             .max_height(160.0)
             .gap(CARD_GAP)
     }
-}
-
-/// A focus handle kept for the element `id` across frames.
-fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHandle {
-    window
-        .use_keyed_state(ElementId::from((id.clone(), "focus")), cx, |_, cx| {
-            cx.focus_handle()
-        })
-        .read(cx)
-        .clone()
 }
 
 /// A shortcut's caps (or its listening field) as one button: a click starts recording, or
@@ -685,10 +785,9 @@ impl RenderOnce for KeysButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let which = self.which;
-        let id = ElementId::Name(format!("{}.keys", which.key()).into());
+        let id = ElementId::from((ElementId::from(which.key()), "keys"));
         let focus = keyed_focus(&id, window, cx);
         let ring = shows_focus(&focus, window);
-        let selector = setting_selector(&format!("{}.keys", which.key()));
         let model = self.model;
         // The caps and the listening field hand over with a fade: whichever came last
         // fades in where the other was.
@@ -701,10 +800,11 @@ impl RenderOnce for KeysButton {
         );
         let shown = if self.listening { v } else { 1.0 - v }.clamp(0.0, 1.0);
         let hover = hover_state(&id, window, cx);
+        let hovered = *hover.read(cx);
         let fill = faded(
             &id,
             "keys-fill",
-            if *hover.read(cx) {
+            if hovered {
                 p.subtle_hover
             } else {
                 p.subtle_hover.opacity(0.0)
@@ -712,19 +812,18 @@ impl RenderOnce for KeysButton {
             window,
             cx,
         );
-        // The "Set shortcut" button lights under the pointer as push buttons do (83 ms).
-        let set_fill = faded(
-            &id,
-            "set-fill",
-            if *hover.read(cx) {
-                p.ctrl_hover
-            } else {
-                p.ctrl
-            },
-            window,
-            cx,
-        );
-        let inner = self.inner.unwrap_or_else(|| set_shortcut(set_fill, &p));
+        // The "Set shortcut" button lights under the pointer as push buttons do (83 ms);
+        // skip its transition when the button displays keycaps or the listening field.
+        let inner = self.inner.unwrap_or_else(|| {
+            let set_fill = faded(
+                &id,
+                "set-fill",
+                if hovered { p.ctrl_hover } else { p.ctrl },
+                window,
+                cx,
+            );
+            set_shortcut(set_fill, &p)
+        });
         let inner = if shown < 1.0 {
             div().opacity(shown).child(inner).into_any_element()
         } else {
@@ -740,12 +839,12 @@ impl RenderOnce for KeysButton {
             .rounded(px(8.0))
             .cursor_pointer()
             .role(Role::Button)
-            .aria_label(SharedString::from(format!("Change the {}", which.title())))
+            .aria_label(which.change_label())
             .track_focus(&focus.tab_stop(true))
             .bg(fill)
             .on_hover(set_hover(hover))
             .active(|s| s.bg(p.subtle_pressed))
-            .debug_selector(move || selector)
+            .debug_selector(move || setting_selector(&format!("{}.keys", which.key())))
             .on_click(move |_, _, cx| {
                 model.update(cx, |m, cx| m.toggle_recording(which, cx));
             })
@@ -756,39 +855,31 @@ impl RenderOnce for KeysButton {
 
 /// A shortcut's card: its keys (click to record), Reset once they differ from the default,
 /// and the switch that takes the key from Windows.
-fn shortcut_card(
-    model: &Entity<Model>,
-    m: &Model,
-    which: Which,
-    defaults: &Settings,
-) -> AnyElement {
+fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which) -> AnyElement {
     let s = m.settings();
     let state = m.recording_state(which);
     let description: SharedString = match state {
         Some(RecorderState::Rejected(why)) => (*why).into(),
-        Some(_) if which.optional() => {
-            "Press the new shortcut. Esc cancels, Backspace removes it".into()
-        }
-        Some(_) => "Press the new shortcut. Esc cancels".into(),
+        Some(_) if which.optional() => "Press a shortcut (Esc cancels, Backspace clears)".into(),
+        Some(_) => "Press a shortcut (Esc cancels)".into(),
         None => which.description(s).into(),
     };
     let value = which.get(s);
-    let default = which.get(defaults);
+    let default = which.default_shortcut();
     let take = which.switch().map(|(key, get, set)| (key, get(s), set));
     let left_to_windows =
         take.is_some_and(|(_, on, _)| !on) || (which == Which::TextExtractor && !s.text.enabled);
 
     let inner: Option<AnyElement> = match state {
         Some(state) => Some(ListeningField::new(held_of(state)).into_any_element()),
-        // An unset optional shortcut, or the screenshot key, which the summary card above
-        // already shows (S4: the keys once): a standard "Set shortcut" button.
-        None if value.is_none() || which == Which::Screenshot => None,
+        // An unset optional shortcut shows a standard "Set shortcut" button.
+        None if value.is_none() => None,
         None => {
             let caps = div()
                 .debug_selector(move || setting_selector(&format!("{}.caps", which.key())))
                 .child(
                     Keycaps::new(caps_of(value))
-                        .id(ElementId::Name(format!("{}.caps", which.key()).into()))
+                        .id(ElementId::from((ElementId::from(which.key()), "caps")))
                         .dim(left_to_windows),
                 );
             Some(if m.keys_changed.contains(&which) {
@@ -797,7 +888,7 @@ fn shortcut_card(
                     .relative()
                     .child(caps)
                     .with_animation(
-                        SharedString::from(format!("caps-in-{}-{}", which.key(), m.keys_changes)),
+                        (which.caps_in_id(), m.keys_changes as usize),
                         Animation::new(KEYS_IN).with_easing(crate::widgets::motion::decelerate_at),
                         |this, t| this.top(px(-SLIDE * (1.0 - t))).opacity(t),
                     )
@@ -812,36 +903,36 @@ fn shortcut_card(
     let stop = model.clone();
     // ✕ while it listens, Reset (↶) once the keys differ from the default: each unfolds
     // beside the keys as it comes and folds away as it goes.
-    let cancel = PushButton::new(SharedString::from(format!("{}.cancel", which.key())))
+    let cancel = PushButton::new(ElementId::from((ElementId::from(which.key()), "cancel")))
         .kind(ButtonKind::Subtle)
         .icon(glyph::CANCEL)
         .accessible_label("Cancel")
         .when(recording, |b| {
-            b.test_selector(setting_selector(&format!("{}.cancel", which.key())))
+            b.setting_selector_suffix(which.key(), ".cancel")
         })
         .on_click(move |_, _, cx| stop.update(cx, |m, cx| m.stop_recording(cx)));
     let differs = !recording && value != default;
-    let tip: SharedString = format!("Reset to {}", words_of(default)).into();
+    let tip = which.reset_tip();
     let reset = model.clone();
     let reset = div()
-        .id(SharedString::from(format!("{}.reset-tip", which.key())))
+        .id(ElementId::from((ElementId::from(which.key()), "reset-tip")))
         .tooltip(crate::widgets::tooltip::tip(tip))
         .tooltip_show_delay(crate::widgets::tooltip::tip_delay())
         .child(
-            PushButton::new(SharedString::from(format!("{}.reset", which.key())))
+            PushButton::new(ElementId::from((ElementId::from(which.key()), "reset")))
                 .kind(ButtonKind::Subtle)
                 .icon(glyph::UNDO)
-                .accessible_label(format!("Reset to {}", words_of(default)))
+                .accessible_label(tip)
                 // Found only while it is there, not while it folds away.
                 .when(differs, |b| {
-                    b.test_selector(setting_selector(&format!("{}.reset", which.key())))
+                    b.setting_selector_suffix(which.key(), ".reset")
                 })
                 .on_click(move |_, _, cx| {
                     reset.update(cx, |m, cx| m.reset_shortcut(which, cx));
                 }),
         );
     let mut card = SettingsCard::new(
-        SharedString::from(format!("{}.card", which.key())),
+        ElementId::from((ElementId::from(which.key()), "card")),
         which.title(),
     )
     .icon(which.icon())
@@ -853,12 +944,12 @@ fn shortcut_card(
         inner,
     })
     .child(InlineReveal::new(
-        SharedString::from(format!("{}.cancel-slot", which.key())),
+        ElementId::from((ElementId::from(which.key()), "cancel-slot")),
         recording,
         cancel,
     ))
     .child(InlineReveal::new(
-        SharedString::from(format!("{}.reset-slot", which.key())),
+        ElementId::from((ElementId::from(which.key()), "reset-slot")),
         differs,
         reset,
     ));
@@ -875,7 +966,7 @@ fn shortcut_card(
 /// the user, a button to Default apps.
 fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
     let title = "Always use this tool for Win+Shift+S";
-    let explain = "Win+Shift+S opens Facet also over administrator windows";
+    let explain = "Open Facet with Win+Shift+S over administrator windows";
     let on = m.settings().shortcuts.always_win_shift_s;
     // Until first run is done Core changes no Windows setting: the switch waits for the
     // setup, and no step in Windows is asked for meanwhile.
@@ -917,9 +1008,7 @@ fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
                         PushButton::new("default-apps")
                             .label("Open Default apps")
                             .trailing(glyph::OPEN_OUT)
-                            .when(needs_step, |b| {
-                                b.test_selector(setting_selector("shortcuts.default_apps"))
-                            })
+                            .when(needs_step, |b| b.setting_selector("shortcuts.default_apps"))
                             .on_click(|_, _, cx| {
                                 open_off_thread(DEFAULT_APPS_PAGE, "Default apps", cx);
                             }),
@@ -996,7 +1085,6 @@ impl RenderOnce for ResetAll {
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let s = m.settings();
-    let defaults = Settings::default();
     let mut out = Vec::new();
 
     out.push(
@@ -1005,11 +1093,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         }
         .into_any_element(),
     );
-    out.push(summary(m, cx));
+    out.push(summary(model, m, cx));
 
-    out.push(section_header("Keys Facet takes over", false, cx));
-    for which in Which::shown(s) {
-        out.push(shortcut_card(model, m, which, &defaults));
+    out.push(section_header("Other shortcuts", false, cx));
+    for which in Which::shown(s).filter(|w| *w != Which::Screenshot) {
+        out.push(shortcut_card(model, m, which));
     }
 
     out.push(section_header("Print screen key", false, cx));
@@ -1039,7 +1127,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     cx,
                 )
                 .dependent()
-                .description("Off: PrtScn opens the overlay, as it does in Windows"),
+                .description("Off opens the overlay instead"),
                 s.shortcuts.take_print_screen,
             )
             .into_any_element(),
@@ -1048,7 +1136,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     out.push(section_header("Administrator windows", false, cx));
     out.push(always_card(model, m));
 
-    let changed = Which::shown(s).any(|w| w.get(s) != w.get(&defaults));
+    let changed = Which::shown(s).any(|w| w.get(s) != w.default_shortcut());
     out.push(
         ResetAll {
             model: model.clone(),
@@ -1084,5 +1172,20 @@ mod tests {
         s.shortcuts.extra_screenshot = Some(s.shortcuts.record);
         Which::ExtraScreenshot.set(&mut s, None);
         assert_eq!(s.shortcuts.extra_screenshot, None);
+    }
+
+    #[test]
+    fn static_shortcut_metadata_matches_settings_defaults() {
+        let defaults = Settings::default();
+        for w in Which::ALL {
+            let def = w.get(&defaults);
+            assert_eq!(w.default_shortcut(), def, "{w:?}");
+            let want_tip = match def {
+                Some(s) => format!("Reset to {}", spaced(&s.to_string())),
+                None => "Reset to None".to_owned(),
+            };
+            assert_eq!(w.reset_tip(), want_tip, "{w:?}");
+            assert_eq!(w.change_label(), format!("Change the {}", w.title()));
+        }
     }
 }

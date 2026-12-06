@@ -9,7 +9,12 @@ const MARKER: &str = "[REDACTED]";
 /// All the text: words joined by one space, lines by `"\r\n"`. A run of words on one line
 /// whose centres lie under a `redacted` rectangle becomes one `"[REDACTED]"`.
 pub fn all_text(r: &Recognised, redacted: &[RectF]) -> String {
-    join_lines(r.lines.iter().map(|l| l.words.as_slice()), redacted)
+    let cap: usize = r
+        .lines
+        .iter()
+        .map(|l| l.words.iter().map(|w| w.text.len() + 1).sum::<usize>() + 2)
+        .sum();
+    join_lines_with_capacity(r.lines.iter().map(|l| l.words.as_slice()), redacted, cap)
 }
 
 /// `text` as one line, for the Text extractor's "Remove line breaks": the
@@ -31,7 +36,15 @@ pub(crate) fn join_lines<'a>(
     lines: impl IntoIterator<Item = &'a [Word]>,
     redacted: &[RectF],
 ) -> String {
-    let mut out = String::new();
+    join_lines_with_capacity(lines, redacted, 0)
+}
+
+fn join_lines_with_capacity<'a>(
+    lines: impl IntoIterator<Item = &'a [Word]>,
+    redacted: &[RectF],
+    capacity: usize,
+) -> String {
+    let mut out = String::with_capacity(capacity);
     for (i, words) in lines.into_iter().enumerate() {
         if i > 0 {
             out.push_str("\r\n");

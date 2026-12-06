@@ -498,7 +498,7 @@ pub fn freeze_with(
     layout: &Layout,
     methods: &[Method],
 ) -> Result<Frozen, CaptureError> {
-    let mut frozen = freeze_methods(device, layout, methods, true, None)?;
+    let mut frozen = freeze_methods(device, layout, methods, CleanPolicy::Defer, None)?;
     frozen.settle();
     Ok(frozen)
 }
@@ -521,7 +521,48 @@ pub fn freeze_quick(
     layout: &Layout,
     warm: Option<WarmDuplication>,
 ) -> Result<Frozen, CaptureError> {
-    freeze_methods(device, layout, &Method::ALL, true, warm)
+    freeze_quick_with_defer(device, layout, warm, true)
+}
+
+/// Like [`freeze_quick`], with `defer_clean` controlling whether a picture that may hold
+/// the pointer is replaced by a later live-screen capture (Graphics Capture / screen copy,
+/// on the worker or inline). Pass `false` over a full-screen game so Desktop Duplication's
+/// immediate frame is kept final: never overwritten after focus changes, never toggling
+/// `WDA_EXCLUDEFROMCAPTURE`, and never blocking [`Frozen::settle`] for [`CLEAN_WAIT`].
+pub fn freeze_quick_with_defer(
+    device: &ID3D11Device,
+    layout: &Layout,
+    warm: Option<WarmDuplication>,
+    defer_clean: bool,
+) -> Result<Frozen, CaptureError> {
+    let policy = if defer_clean {
+        CleanPolicy::Defer
+    } else {
+        CleanPolicy::KeepImmediate
+    };
+    freeze_methods(device, layout, &Method::ALL, policy, warm)
+}
+
+/// How [`freeze_methods`] handles a captured picture that may hold the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanPolicy {
+    /// Fetch a pointer-free picture with the next method (on the worker when allowed, else
+    /// inline).
+    Defer,
+    /// Keep the first captured picture as final: no worker job (`clean_pending() == false`)
+    /// and no later method tried just to scrub the pointer.
+    KeepImmediate,
+}
+
+/// What [`freeze_methods`] does with a captured frame that may hold the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerAction {
+    /// Keep this picture as final (`Clean::NotNeeded`).
+    KeepFinal,
+    /// Keep this picture for now and queue a deferred live-screen worker job for `rest`.
+    DeferToWorker,
+    /// Keep as fallback and continue synchronously to the next method in `rest`.
+    TryNextSync,
 }
 
 /// Whether a picture from `method` that may hold the pointer is kept for now while the
@@ -531,11 +572,24 @@ fn defers(method: Method, rest: &[Method], allowed: bool) -> bool {
     allowed && method == Method::Duplication && rest.contains(&Method::GraphicsCapture)
 }
 
+fn pointer_action(
+    method: Method,
+    rest: &[Method],
+    policy: CleanPolicy,
+    multithread_ok: bool,
+) -> PointerAction {
+    match policy {
+        CleanPolicy::KeepImmediate => PointerAction::KeepFinal,
+        CleanPolicy::Defer if defers(method, rest, multithread_ok) => PointerAction::DeferToWorker,
+        CleanPolicy::Defer => PointerAction::TryNextSync,
+    }
+}
+
 fn freeze_methods(
     device: &ID3D11Device,
     layout: &Layout,
     methods: &[Method],
-    defer: bool,
+    policy: CleanPolicy,
     warm: Option<WarmDuplication>,
 ) -> Result<Frozen, CaptureError> {
     // SAFETY: a plain getter on a valid device.
@@ -550,13 +604,22 @@ fn freeze_methods(
         .filter(|w| w.device == *device)
         .map(|w| w.sessions)
         .unwrap_or_default();
-    let outputs = adapter_outputs(device);
+    let mut outputs: Option<Vec<(HMONITOR, IDXGIOutput)>> = None;
+    let find_output = |outputs: &mut Option<Vec<(HMONITOR, IDXGIOutput)>>,
+                       handle: HMONITOR|
+     -> Option<IDXGIOutput> {
+        let list = outputs.get_or_insert_with(|| adapter_outputs(device));
+        list.iter()
+            .find(|(h, _)| *h == handle)
+            .map(|(_, o)| o.clone())
+    };
     let live = snip_win::cursor_state().filter(|c| c.drawn());
     // The worker shares the immediate context, which only a protected device allows.
-    let defer = defer && multithread_protected(device);
+    let multithread_ok = policy == CleanPolicy::Defer && multithread_protected(device);
     // Graphics Capture run here, when the worker does not take it.
     let mut cache = WgcCache::default();
     let mut monitors = Vec::with_capacity(layout.monitors().len());
+    let wants_duplication = methods.contains(&Method::Duplication);
     for m in layout.monitors() {
         let started = Instant::now();
         let mut timing = FreezeTiming::default();
@@ -564,10 +627,17 @@ fn freeze_methods(
             return Err(CaptureError::NoDisplay);
         }
         let screen = screen_of(m.bounds)?;
-        let output = outputs
-            .iter()
-            .find(|(handle, _)| *handle == screen.handle)
-            .map(|(_, o)| o);
+        let mut made_ahead = wants_duplication
+            .then(|| warm.take(screen.handle.0 as isize, m.bounds))
+            .flatten();
+        // A warm session was created on `device`'s own adapter, so we skip enumerating DXGI
+        // outputs unless no warm session is available (or the warm session fails below).
+        let mut output = if wants_duplication && made_ahead.is_none() {
+            find_output(&mut outputs, screen.handle)
+        } else {
+            None
+        };
+        let on_device_adapter = made_ahead.is_some() || output.is_some();
         let drawn_here =
             live.is_some_and(|c| m.bounds.contains(snip_geometry::Point { x: c.x, y: c.y }));
         let mut first_error = None;
@@ -577,21 +647,45 @@ fn freeze_methods(
         // one without it, as a capture with the pointer beats no capture.
         let mut with_pointer = None;
         let mut clean = Clean::NotNeeded;
-        let order = methods_for(methods, output.is_some());
-        for (index, &method) in order.iter().enumerate() {
+        let order = methods_for(methods, on_device_adapter);
+        for (index, &method) in order.as_slice().iter().enumerate() {
             let step = Instant::now();
-            let shot = match (method, output) {
-                (Method::Duplication, Some(o)) => {
-                    let made_ahead = warm.take(screen.handle.0 as isize, m.bounds);
-                    duplicate_warm(&gpu, made_ahead, o, &screen, m.bounds, &mut timing)
+            let shot = match method {
+                Method::Duplication => {
+                    if let Some(session) = made_ahead.take() {
+                        match first_frame(&gpu, &session, &screen, m.bounds, &mut timing) {
+                            Ok(shot) => {
+                                timing.warm = true;
+                                Ok(shot)
+                            }
+                            // Access lost (a mode change, the lock screen) or anything else:
+                            // a process may have one session per monitor, so this one ends
+                            // before the next is made.
+                            Err(_) => {
+                                timing.warm_failed = true;
+                                drop(session);
+                                let fallback = output
+                                    .take()
+                                    .or_else(|| find_output(&mut outputs, screen.handle));
+                                match fallback {
+                                    Some(o) => duplicate(&gpu, &o, &screen, m.bounds, &mut timing),
+                                    None => Err(CaptureError::Unsupported),
+                                }
+                            }
+                        }
+                    } else {
+                        match output.as_ref() {
+                            Some(o) => duplicate(&gpu, o, &screen, m.bounds, &mut timing),
+                            None => Err(CaptureError::Unsupported),
+                        }
+                    }
                 }
-                (Method::Duplication, None) => Err(CaptureError::Unsupported),
-                (Method::GraphicsCapture, _) => {
+                Method::GraphicsCapture => {
                     let shot = graphics_capture(&gpu, &screen, m.bounds, m.hdr, &mut cache);
                     add(&mut timing.graphics_capture, step.elapsed());
                     shot
                 }
-                (Method::ScreenCopy, _) => {
+                Method::ScreenCopy => {
                     let shot = screen_copy(&gpu, m.bounds);
                     add(&mut timing.screen_copy, step.elapsed());
                     shot
@@ -606,32 +700,44 @@ fn freeze_methods(
                     if holds_pointer(shot.pointer.as_ref(), shot.cursor_drawn, drawn_here) {
                         // Snipping Tool never shows the pointer: the next method, which
                         // leaves it out, takes this monitor; on the worker, when it can,
-                        // while this picture is shown.
-                        let rest = &order[index + 1..];
-                        if defers(method, rest, defer) {
-                            let slot = CleanSlot::new();
-                            let job = Job {
-                                device: device.clone(),
-                                context: context.clone(),
-                                monitor: screen.handle.0 as isize,
-                                monitor_name: screen.device,
-                                bounds: m.bounds,
-                                hdr: m.hdr,
-                                drawn_here,
-                                methods: rest.to_vec(),
-                                slot: Arc::downgrade(&slot),
-                            };
-                            if clean::queue(job) {
-                                clean = Clean::Pending {
-                                    slot,
-                                    since: Instant::now(),
-                                };
+                        // while this picture is shown. Over full-screen games (`KeepImmediate`),
+                        // keep Desktop Duplication's immediate frame final so a later live
+                        // capture never overwrites it or stalls instant capture.
+                        let rest = &order.as_slice()[index + 1..];
+                        match pointer_action(method, rest, policy, multithread_ok) {
+                            PointerAction::KeepFinal => {
                                 with_pointer = Some((method, shot));
                                 break;
                             }
+                            PointerAction::DeferToWorker => {
+                                let slot = CleanSlot::new();
+                                let job = Job {
+                                    device: device.clone(),
+                                    context: context.clone(),
+                                    monitor: screen.handle.0 as isize,
+                                    monitor_name: screen.device,
+                                    bounds: m.bounds,
+                                    hdr: m.hdr,
+                                    drawn_here,
+                                    methods: rest.to_vec(),
+                                    slot: Arc::downgrade(&slot),
+                                };
+                                if clean::queue(job) {
+                                    clean = Clean::Pending {
+                                        slot,
+                                        since: Instant::now(),
+                                    };
+                                    with_pointer = Some((method, shot));
+                                    break;
+                                }
+                                with_pointer.get_or_insert((method, shot));
+                                continue;
+                            }
+                            PointerAction::TryNextSync => {
+                                with_pointer.get_or_insert((method, shot));
+                                continue;
+                            }
                         }
-                        with_pointer.get_or_insert((method, shot));
-                        continue;
                     }
                     kept = Some((method, shot));
                     break;
@@ -670,17 +776,32 @@ fn freeze_methods(
     })
 }
 
+/// Stack-allocated list of up to 3 distinct capture methods to try for one monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MethodList {
+    items: [Method; 3],
+    len: usize,
+}
+
+impl MethodList {
+    fn as_slice(&self) -> &[Method] {
+        &self.items[..self.len]
+    }
+}
+
 /// The methods to try for one monitor: `allowed` in order without repeats, leaving out
 /// Desktop Duplication when another adapter drives the monitor.
-fn methods_for(allowed: &[Method], on_device_adapter: bool) -> Vec<Method> {
-    let mut out = Vec::with_capacity(allowed.len());
+fn methods_for(allowed: &[Method], on_device_adapter: bool) -> MethodList {
+    let mut items = [Method::Duplication; 3];
+    let mut len = 0usize;
     for &m in allowed {
         let skip = m == Method::Duplication && !on_device_adapter;
-        if !skip && !out.contains(&m) {
-            out.push(m);
+        if !skip && !items[..len].contains(&m) {
+            items[len] = m;
+            len += 1;
         }
     }
-    out
+    MethodList { items, len }
 }
 
 /// One monitor's frozen picture.
@@ -850,33 +971,6 @@ pub(crate) fn adapter_outputs(device: &ID3D11Device) -> Vec<(HMONITOR, IDXGIOutp
 // ---------------------------------------------------------------------------------------------
 // Desktop Duplication
 
-/// Freezes one monitor with `made_ahead`, a session made before the capture, if there is
-/// one; if it fails, it ends and [`duplicate`] makes a new one, as without it.
-fn duplicate_warm(
-    gpu: &Gpu<'_>,
-    made_ahead: Option<IDXGIOutputDuplication>,
-    output: &IDXGIOutput,
-    screen: &Screen,
-    bounds: Rect,
-    timing: &mut FreezeTiming,
-) -> Result<Shot, CaptureError> {
-    if let Some(session) = made_ahead {
-        match first_frame(gpu, &session, screen, bounds, timing) {
-            Ok(shot) => {
-                timing.warm = true;
-                return Ok(shot);
-            }
-            // Access lost (a mode change, the lock screen) or anything else: a process may
-            // have one session per monitor, so this one ends before the next is made.
-            Err(_) => {
-                timing.warm_failed = true;
-                drop(session);
-            }
-        }
-    }
-    duplicate(gpu, output, screen, bounds, timing)
-}
-
 /// Freezes one monitor with a Desktop Duplication session made for this call. Access lost
 /// (a mode change, for example) gets one more try with a new session.
 fn duplicate(
@@ -939,8 +1033,12 @@ fn first_frame(
     loop {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
+        let wait_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(100) as u32;
         // SAFETY: both out pointers are valid for the call.
-        match unsafe { session.AcquireNextFrame(100, &mut info, &mut resource) } {
+        match unsafe { session.AcquireNextFrame(wait_ms, &mut info, &mut resource) } {
             Ok(()) => {
                 let held = HeldFrame(session);
                 pointer.take_frame(&info);
@@ -1279,7 +1377,10 @@ fn blit(gpu: &Gpu<'_>, screen: HDC, bounds: Rect) -> Result<Shot, CaptureError> 
             let shot = copied
                 .map_err(|e| capture_error("BitBlt", &e))
                 .and_then(|()| {
-                    let len = (w as usize) * (h as usize) * 4;
+                    let len = (w as usize)
+                        .checked_mul(h as usize)
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or(CaptureError::Unsupported)?;
                     if bits.is_null() {
                         return Err(CaptureError::Unsupported);
                     }
@@ -1366,15 +1467,33 @@ fn keep(
             bottom: h,
             back: 1,
         };
-        let halves = gpu.read(src, &area, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-        let table = HalfToSrgb8::new(sdr_white_nits(screen));
-        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-        for (s, d) in halves
-            .chunks_exact(w as usize * 8)
-            .zip(bgra.chunks_exact_mut(w as usize * 4))
-        {
-            table.convert_row(s, d);
-        }
+        let Some(staged) = gpu.stage(src, &area, DXGI_FORMAT_R16G16B16A16_FLOAT)? else {
+            return Err(CaptureError::Unsupported);
+        };
+        // Waited for here, not in Map: on the worker, a Map that waits would hold the
+        // protected context's lock, and the UI thread's drawing with it, until the copy is done.
+        gpu.wait()?;
+        let table = HalfToSrgb8::for_white_level(sdr_white_nits(screen));
+        let dst_row = (w as usize)
+            .checked_mul(4)
+            .ok_or(CaptureError::Unsupported)?;
+        let total_bytes = dst_row
+            .checked_mul(h as usize)
+            .ok_or(CaptureError::Unsupported)?;
+        let src_row = (w as usize)
+            .checked_mul(8)
+            .ok_or(CaptureError::Unsupported)?;
+        let bgra = staged
+            .map_rows(true, |data, pitch| {
+                let mut bgra = vec![0u8; total_bytes];
+                for (y, d) in bgra.chunks_exact_mut(dst_row).enumerate() {
+                    if let Some(s) = data.get(y * pitch..y * pitch + src_row) {
+                        table.convert_row(s, d);
+                    }
+                }
+                bgra
+            })?
+            .ok_or(CaptureError::Unsupported)?;
         let texture = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, Some(&bgra))?;
         Ok(Shot {
             texture,
@@ -1483,13 +1602,21 @@ fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
     None
 }
 
-/// Two NUL-terminated device names, compared without case.
+/// Two NUL-terminated device names, compared without ASCII case and without allocating.
 fn same_name(a: &[u16], b: &[u16]) -> bool {
-    let text = |s: &[u16]| {
+    fn trim(s: &[u16]) -> &[u16] {
         let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-        String::from_utf16_lossy(&s[..end])
+        &s[..end]
+    }
+    let fold = |c: u16| {
+        if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) {
+            c + 32
+        } else {
+            c
+        }
     };
-    text(a).eq_ignore_ascii_case(&text(b))
+    let (a, b) = (trim(a), trim(b));
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| fold(x) == fold(y))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1578,7 +1705,8 @@ impl Gpu<'_> {
             self.context.End(&query);
             self.context.Flush();
         }
-        let deadline = Instant::now() + GPU_WAIT;
+        let started = Instant::now();
+        let deadline = started + GPU_WAIT;
         loop {
             let mut done = windows::core::BOOL(0);
             // SAFETY: an event query writes one BOOL, the size given.
@@ -1594,40 +1722,19 @@ impl Gpu<'_> {
             if done.as_bool() {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(CaptureError::Win(WinError::new(
                     "freeze: graphics card wait",
                     DXGI_ERROR_WAIT_TIMEOUT.0,
                 )));
             }
-            std::thread::yield_now();
-        }
-    }
-
-    /// The pixels of `area` of `src` as packed rows, read through a staging texture. Waits
-    /// for the graphics card.
-    fn read(
-        &self,
-        src: &ID3D11Texture2D,
-        area: &D3D11_BOX,
-        format: DXGI_FORMAT,
-    ) -> Result<Vec<u8>, CaptureError> {
-        let Some(staged) = self.stage(src, area, format)? else {
-            return Ok(Vec::new());
-        };
-        // Waited for here, not in Map: on the worker, a Map that waits would hold the
-        // protected context's lock, and the UI thread's drawing with it, until the copy is done.
-        self.wait()?;
-        let packed = staged.map_rows(true, |data, pitch| {
-            let mut out = Vec::with_capacity(staged.row * staged.rows);
-            for y in 0..staged.rows {
-                if let Some(line) = data.get(y * pitch..y * pitch + staged.row) {
-                    out.extend_from_slice(line);
-                }
+            if now.saturating_duration_since(started) < Duration::from_millis(2) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            out
-        })?;
-        packed.ok_or(CaptureError::Unsupported)
+        }
     }
 
     /// Has the graphics card copy `area` of `src` into a new staging texture, for
@@ -1854,13 +1961,54 @@ mod tests {
 
     #[test]
     fn methods_keep_the_given_order_without_repeats() {
-        assert_eq!(methods_for(&Method::ALL, true), vec![D, G, S]);
-        assert_eq!(methods_for(&[S, G, S, G], true), vec![S, G]);
+        assert_eq!(methods_for(&Method::ALL, true).as_slice(), &[D, G, S]);
+        assert_eq!(methods_for(&[S, G, S, G], true).as_slice(), &[S, G]);
     }
 
     #[test]
     fn duplication_is_skipped_on_another_adapter() {
-        assert_eq!(methods_for(&Method::ALL, false), vec![G, S]);
-        assert!(methods_for(&[D], false).is_empty());
+        assert_eq!(methods_for(&Method::ALL, false).as_slice(), &[G, S]);
+        assert!(methods_for(&[D], false).as_slice().is_empty());
+    }
+
+    #[test]
+    fn full_screen_game_freeze_disables_deferred_clean_capture() {
+        // When defer_clean is false (full-screen game), Desktop Duplication's immediate frame
+        // is kept final regardless of multithread protection or remaining methods: no worker
+        // job (clean_pending stays false) and no synchronous WGC/ScreenCopy retry.
+        assert_eq!(
+            pointer_action(D, &[G, S], CleanPolicy::KeepImmediate, true),
+            PointerAction::KeepFinal
+        );
+        assert_eq!(
+            pointer_action(D, &[G, S], CleanPolicy::KeepImmediate, false),
+            PointerAction::KeepFinal
+        );
+        assert_eq!(
+            pointer_action(G, &[S], CleanPolicy::KeepImmediate, true),
+            PointerAction::KeepFinal
+        );
+        // Normal desktop captures still defer Desktop Duplication to the worker when allowed
+        // and fall back synchronously otherwise.
+        assert_eq!(
+            pointer_action(D, &[G, S], CleanPolicy::Defer, true),
+            PointerAction::DeferToWorker
+        );
+        assert_eq!(
+            pointer_action(D, &[G, S], CleanPolicy::Defer, false),
+            PointerAction::TryNextSync
+        );
+        assert_eq!(
+            pointer_action(D, &[S], CleanPolicy::Defer, true),
+            PointerAction::TryNextSync
+        );
+    }
+
+    #[test]
+    fn same_name_compares_nul_terminated_utf16_ascii_case_insensitively() {
+        let u16s = |s: &str| s.encode_utf16().chain([0, 99, 100]).collect::<Vec<u16>>();
+        assert!(same_name(&u16s(r"\\.\DISPLAY1"), &u16s(r"\\.\display1")));
+        assert!(!same_name(&u16s(r"\\.\DISPLAY1"), &u16s(r"\\.\DISPLAY2")));
+        assert!(!same_name(&u16s(r"\\.\DISPLAY1"), &u16s(r"\\.\DISPLAY10")));
     }
 }

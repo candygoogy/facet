@@ -47,10 +47,28 @@ impl Job {
             _ => Cow::Borrowed(&*self.picture),
         };
         let transparent = |px: &[u8; 4]| px[3] == 0;
-        if part.bgra.as_chunks::<4>().0.iter().any(transparent) {
-            for px in part.to_mut().bgra.as_chunks_mut::<4>().0 {
-                if transparent(px) {
-                    *px = [0xff; 4];
+        match &mut part {
+            Cow::Owned(owned) => {
+                // Already owned from cropping: whiten transparent pixels in a single pass.
+                for px in owned.bgra.as_chunks_mut::<4>().0 {
+                    if transparent(px) {
+                        *px = [0xff; 4];
+                    }
+                }
+            }
+            Cow::Borrowed(borrowed) => {
+                if let Some(first) = borrowed
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .position(transparent)
+                {
+                    for px in &mut part.to_mut().bgra.as_chunks_mut::<4>().0[first..] {
+                        if transparent(px) {
+                            *px = [0xff; 4];
+                        }
+                    }
                 }
             }
         }

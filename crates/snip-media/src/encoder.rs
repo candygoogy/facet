@@ -728,6 +728,10 @@ impl VideoWriter {
             let buf = MFCreateMemoryBuffer(len).map_err(mf("MFCreateMemoryBuffer"))?;
             let mut p = std::ptr::null_mut();
             buf.Lock(&mut p, None, None).map_err(mf("Lock"))?;
+            if p.is_null() {
+                let _ = buf.Unlock();
+                return Err(MediaError::Audio("sound buffer pointer was null".into()));
+            }
             let out = std::slice::from_raw_parts_mut(p, bytes);
             for (o, v) in out.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
                 let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
@@ -865,22 +869,32 @@ impl VideoWriter {
                     ctx.CopyResource(&staging, &nv12);
                     ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
                         .map_err(d3d("Map NV12"))?;
-                    let buf = MFCreateMemoryBuffer(bytes as u32);
-                    let copied = buf.and_then(|buf| {
-                        let mut p = std::ptr::null_mut();
-                        buf.Lock(&mut p, None, None)?;
-                        let src = m.pData as *const u8;
-                        for row in 0..h + h / 2 {
-                            std::ptr::copy_nonoverlapping(
-                                src.add(row * m.RowPitch as usize),
-                                p.add(row * w),
-                                w,
-                            );
-                        }
-                        buf.Unlock()?;
-                        buf.SetCurrentLength(bytes as u32)?;
-                        Ok(buf)
-                    });
+                    let pitch = m.RowPitch as usize;
+                    let copied = if m.pData.is_null() || pitch < w {
+                        Err(windows::core::Error::from(
+                            windows::Win32::Foundation::E_UNEXPECTED,
+                        ))
+                    } else {
+                        MFCreateMemoryBuffer(bytes as u32).and_then(|buf| {
+                            let mut p = std::ptr::null_mut();
+                            buf.Lock(&mut p, None, None)?;
+                            let src = m.pData as *const u8;
+                            if pitch == w {
+                                std::ptr::copy_nonoverlapping(src, p, bytes);
+                            } else {
+                                for row in 0..h + h / 2 {
+                                    std::ptr::copy_nonoverlapping(
+                                        src.add(row * pitch),
+                                        p.add(row * w),
+                                        w,
+                                    );
+                                }
+                            }
+                            buf.Unlock()?;
+                            buf.SetCurrentLength(bytes as u32)?;
+                            Ok(buf)
+                        })
+                    };
                     ctx.Unmap(&staging, 0);
                     let buf = copied.map_err(mf("NV12 read-back"))?;
                     let s = MFCreateSample().map_err(mf("MFCreateSample"))?;

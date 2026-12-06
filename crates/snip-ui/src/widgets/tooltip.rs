@@ -12,6 +12,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -24,10 +25,27 @@ use gpui::{
 use crate::theme::{FONT_SMALL, RADIUS_INNER, TypeRamp as _, palette};
 use crate::widgets::motion::FAST;
 
+/// Cached `SPI_GETMOUSEHOVERTIME` in milliseconds (`0` = not read yet).
+static TIP_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads Windows' mouse hover time (`SPI_GETMOUSEHOVERTIME`) and updates the cached delay.
+/// Called lazily on first read and whenever a window is activated or system settings change.
+pub(crate) fn refresh_tip_delay() -> Duration {
+    let delay = snip_win::mouse_hover_time();
+    let ms = u64::try_from(delay.as_millis()).unwrap_or(400).max(1);
+    TIP_DELAY_MS.store(ms, Ordering::Relaxed);
+    Duration::from_millis(ms)
+}
+
 /// How long the pointer rests before the name shows: Windows' mouse hover time, as the
-/// renderer's windows wait.
+/// renderer's windows wait. Cached to avoid a Win32 syscall on every render frame.
 pub fn tip_delay() -> Duration {
-    snip_win::mouse_hover_time()
+    let cached = TIP_DELAY_MS.load(Ordering::Relaxed);
+    if cached != 0 {
+        Duration::from_millis(cached)
+    } else {
+        refresh_tip_delay()
+    }
 }
 
 /// How long a tooltip takes to come and to go: the renderer's 167 ms (`TIP`), linear.
@@ -118,9 +136,10 @@ impl Last {
         let Some(gone_at) = self.gone_at else {
             return Some(self.opacity);
         };
-        let left =
-            1.0 - now.saturating_duration_since(gone_at).as_secs_f32() / TIP_FADE.as_secs_f32();
-        (left > 0.0).then_some(self.opacity * left)
+        let left = (1.0
+            - now.saturating_duration_since(gone_at).as_secs_f32() / TIP_FADE.as_secs_f32())
+        .clamp(0.0, 1.0);
+        (left > 0.0).then_some((self.opacity * left).clamp(0.0, 1.0))
     }
 }
 

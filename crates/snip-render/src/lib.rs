@@ -53,20 +53,20 @@ pub use controls::{
     CopyFade, CopyFades, Entrance, ExtractorGlow, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, Flyout,
     FlyoutKind, GLOW_FADE, GLOW_TURN_DEG_PER_MS, GLOW_WIDEST_DIP, Highlights, KeyMatch, KeyTip,
     KeyTips, LENS, LENS_SIDE_DIP, LENS_ZOOM, LOUPE, Lens, LensLook, LensMotion, LensView, LensZoom,
-    MAGNIFIER_CELLS, MAGNIFIER_FLIP, MARKS_FADE, MARKS_GROW, MENU, MORPH, Magnifier,
+    MAGNIFIER_CELLS, MAGNIFIER_FLIP, MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MENU, MORPH, Magnifier,
     MagnifierGlide, MagnifierView, MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE,
-    Readout, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SelectionMotion, Slider,
-    Spring, TEXT_LAYER_REACH_PX, TIP, TextMenuItem, TextTools, ToolbarKind, Tooltip, WordLines,
-    WordRange, ZOOM_SLIDER_END, access_keys, bar_appearing, bar_key_tips, capture_bar,
-    cells_around, chip_tooltip, color_picker_bar, command_row, command_row_dividers,
-    command_row_min_height, command_row_min_width, confirms_copy, conic_colour, crop_marks_reach,
-    crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow, flyout, flyout_offset,
-    flyout_opening, format_hex, format_rgb, glow_colour, hint_beside, hint_text_width, lens,
-    magnifier, markup_toolbar, paint_bar, paint_bar_with, paint_canvas, paint_chip,
-    paint_chip_with, paint_command_row, paint_crop, paint_flyout, paint_flyout_with,
-    paint_key_tips, paint_magnifier, paint_picture_edge, paint_text_layer, paint_text_layer_faded,
-    paint_tooltip, paint_tooltip_with, place_qr_row, place_toolbar, position_text, qr_chip,
-    quick_leave, selection_strip, text_menu, tooltip_above, tooltip_for,
+    RECORD_MORPH_MS, Readout, RecordAction, RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT,
+    SelectionAnimations, SelectionMotion, Slider, Spring, TEXT_LAYER_REACH_PX, TIP, TextMenuItem,
+    TextTools, ToolbarKind, Tooltip, WordLines, WordRange, ZOOM_SLIDER_END, access_keys,
+    bar_appearing, bar_key_tips, capture_bar, cells_around, chip_tooltip, color_picker_bar,
+    command_row, command_row_dividers, command_row_min_height, command_row_min_width,
+    confirms_copy, conic_colour, crop_marks_reach, crop_toolbar, editor_picker_bar, extractor_bar,
+    extractor_glow, flyout, flyout_offset, flyout_opening, format_hex, format_rgb, glow_colour,
+    hint_beside, hint_text_width, lens, magnifier, markup_toolbar, paint_bar, paint_bar_with,
+    paint_canvas, paint_chip, paint_chip_with, paint_command_row, paint_crop, paint_flyout,
+    paint_flyout_with, paint_key_tips, paint_magnifier, paint_picture_edge, paint_text_layer,
+    paint_text_layer_faded, paint_tooltip, paint_tooltip_with, place_qr_row, place_toolbar,
+    position_text, qr_chip, quick_leave, selection_strip, text_menu, tooltip_above, tooltip_for,
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
@@ -90,8 +90,8 @@ pub use controls::{
 pub use controls::{DialogContent, content_dialog, paint_content_dialog};
 pub use controls::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
 pub use controls::{
-    SLOT_GLIDE_MS, glide_slot_px, record_bar_with_slot, record_slot_px, slot_fit_key,
-    slot_glide_share, start_bar_with_slot, start_slot_px,
+    SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
+    slot_fit_key, slot_glide_share, start_bar_with_slot, start_slot_px,
 };
 pub use controls::{
     TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
@@ -99,15 +99,16 @@ pub use controls::{
 };
 pub use draw::{Backing, ViewTransform, paint_document, paint_selection_frame};
 pub use easing::{
-    CubicCurve, CubicPiece, accelerate, cubic_bezier, decelerate, decelerate_inverse, snipping_dim,
-    snipping_dim_curve, snipping_reveal,
+    CubicCurve, CubicPiece, accelerate, cubic_bezier, decelerate, decelerate_inverse, move_curve,
+    open, open_inverse, snipping_dim, snipping_dim_curve, snipping_reveal,
 };
 pub use flatten::{Flattening, flatten, flatten_image, flatten_parts, start_flatten_image};
 pub use overlay::{
     Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, MarkupView,
-    OverlayView, TOOLBAR_GAP_DIP, TextView, changed_parts, dim_alpha, dim_bands, footprint,
-    motion_hash, paint_marks, paint_marks_parts, paint_overlay, paint_picture, prepare_chips,
-    prepare_flyout, prepare_overlay, prepare_toast, scan_motion_hash, size_label_at, warm_up,
+    OverlayView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts, dim_alpha, dim_bands,
+    footprint, motion_hash, paint_marks, paint_marks_parts, paint_overlay, paint_picture,
+    prepare_chips, prepare_flyout, prepare_overlay, prepare_toast, scan_motion_hash, size_label_at,
+    warm_up,
 };
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 #[cfg(feature = "test-support")]

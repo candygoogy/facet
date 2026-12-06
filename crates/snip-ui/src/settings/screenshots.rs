@@ -51,9 +51,10 @@ const PICKER_FORMATS: [(PickerCopyFormat, &str); 3] = [
 
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
-    let s = m.settings().clone();
+    let s = m.settings();
     let sh = &s.screenshots;
     let ctrl_lens = sh.selection_magnifier == MagnifierMode::Ctrl;
+    let record_key = super::spaced(&s.shortcuts.record.to_string());
 
     let capture = vec![
         switch_card(
@@ -66,7 +67,21 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             cx,
         )
         .icon(glyph::EDIT)
-        .description("Draw on the selection before it is taken. The capture bar has it too")
+        .description("Annotate the selection before capturing")
+        .into_any_element(),
+        switch_card(
+            model,
+            "screenshots.unified_overlay",
+            "Combined capture mode",
+            |s| s.screenshots.unified_overlay,
+            |s, v| s.screenshots.unified_overlay = v,
+            false,
+            cx,
+        )
+        .icon(glyph::CAMERA)
+        .description(format!(
+            "Select an area first, then copy, mark up, scan text or record it. {record_key} records as soon as you select an area."
+        ))
         .into_any_element(),
         SettingsCard::new("screenshots.mode.card", "Snipping area")
             .icon(glyph::SELECT_AREA)
@@ -90,7 +105,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     "Magnifier while selecting",
                 )
                 .icon(glyph::ZOOM)
-                .description("Hold Ctrl to look closer at the pixels around the corner")
+                .description("Zoom in on pixels around the selection corner")
                 .child(select_control(
                     model,
                     "screenshots.selection_magnifier",
@@ -115,13 +130,25 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     cx,
                 )
                 .dependent()
-                .description("The pointer moves at a quarter of its speed while you hold Ctrl"),
+                .description("Move the pointer at quarter speed while holding Ctrl"),
                 ctrl_lens,
             )
             .into_any_element(),
+        switch_card(
+            model,
+            "screenshots.magnetic_edges",
+            "Land edges on borders",
+            |s| s.screenshots.magnetic_edges,
+            |s, v| s.screenshots.magnetic_edges = v,
+            false,
+            cx,
+        )
+        .icon(glyph::SELECT_AREA)
+        .description("Snap edges to nearby borders; hold Ctrl to place by hand")
+        .into_any_element(),
         SettingsCard::new("screenshots.start_tool.card", "Start with")
             .icon(glyph::SLIDERS)
-            .description("The first tool of a screenshot and of the editor")
+            .description("Default tool in quick mark-up and the editor")
             .child(select_control(
                 model,
                 "screenshots.start_tool",
@@ -148,7 +175,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .icon(glyph::SAVE)
-            .description("To the folder above, as well as copied"),
+            .description("Save to the folder above as well as copying"),
         )
         .row_if(
             SettingsCard::new("screenshots.format.card", "File format")
@@ -181,7 +208,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .icon(glyph::EYEDROPPER)
-            .description("A click on a pixel copies its colour at once"),
+            .description("Click any pixel to copy its colour immediately"),
         )
         .row_if(
             SettingsCard::new(
@@ -190,7 +217,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .dependent()
             .disabled(!sh.picker_copy_on_click)
-            .description("The format a click copies the colour in")
+            .description("Format copied on click")
             .child(select_control(
                 model,
                 "screenshots.picker_copy_format",
@@ -222,10 +249,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             cx,
         )
         .icon(glyph::BELL)
-        .description(
-            "At the top of the screen when a screenshot, text or a colour is copied, also \
-             after Alt+PrtScn",
-        )
+        .description("Brief banner when a screenshot, text or colour is copied")
         .into_any_element(),
     );
     out.push(
@@ -239,7 +263,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             cx,
         )
         .icon(glyph::VOLUME)
-        .description("Windows\u{2019} notification sound when a screenshot is copied")
+        .description("Play Windows\u{2019} notification sound on copy")
         .into_any_element(),
     );
     out.push(section_header("Editor", false, cx));
@@ -254,7 +278,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             cx,
         )
         .icon(glyph::COPY)
-        .description("Edits to your screenshot are automatically copied to your clipboard")
+        .description("Copy edited screenshots to the clipboard automatically")
         .into_any_element(),
     );
     out.push(picker.into_any_element());
@@ -263,19 +287,24 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
 /// The folder as a title: its last two parts, `Pictures › Screenshots`.
 fn folder_title(path: &str) -> String {
-    let parts: Vec<String> = Path::new(path)
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    let tail = parts.len().saturating_sub(2);
-    match parts.get(tail..) {
-        Some(last) if !last.is_empty() => last.join(" \u{203a} "),
-        _ => path.to_owned(),
+    let mut prev2 = None;
+    let mut prev1 = None;
+    for c in Path::new(path).components() {
+        if let Component::Normal(n) = c {
+            prev2 = prev1;
+            prev1 = Some(n);
+        }
     }
-    .replace(" > ", " \u{203a} ")
+    let raw = match (prev2, prev1) {
+        (Some(a), Some(b)) => format!("{} \u{203a} {}", a.to_string_lossy(), b.to_string_lossy()),
+        (None, Some(b)) => b.to_string_lossy().into_owned(),
+        _ => path.to_owned(),
+    };
+    if raw.contains(" > ") {
+        raw.replace(" > ", " \u{203a} ")
+    } else {
+        raw
+    }
 }
 
 /// The summary card for where screenshots go.
@@ -292,9 +321,9 @@ fn folder_summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
         .find(|(f, _)| *f == sh.format)
         .map_or("PNG", |(_, name)| name);
     let line: SharedString = if sh.auto_save {
-        format!("Each screenshot is saved here as {format}, as well as copied").into()
+        format!("Saved here as {format}, as well as copied").into()
     } else {
-        "Automatic save is off: screenshots are only copied".into()
+        "Auto-save is off: screenshots are only copied".into()
     };
     folder_card(
         model,
@@ -341,21 +370,11 @@ pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard, cx: &App) -> 
     } = card;
     let browse = model.clone();
     SummaryCard::new(
-        ElementId::Name(format!("{key}.summary").into()),
+        ElementId::from((ElementId::from(key), "summary")),
         folder_title(&path),
     )
-    // The page's colours: the Screenshots folder's amber, the Recording folder's red.
-    .lead(if key.starts_with("recording") {
-        summary_tile(glyph::FOLDER, 0xff8a8a, 0xd9404f)
-    } else {
-        summary_tile(glyph::FOLDER, 0xffd45e, 0xf0a020)
-    })
-    .lead_glow(if key.starts_with("recording") {
-        gpui::rgb(0xff6b6b).into()
-    } else {
-        gpui::rgb(0xf5b83d).into()
-    })
-    .test_selector(setting_selector(&format!("{key}.summary")))
+    .lead(summary_tile(glyph::FOLDER, cx))
+    .setting_selector_suffix(key, ".summary")
     .description(
         div()
             .flex()
@@ -374,7 +393,7 @@ pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard, cx: &App) -> 
         // `AutoSaveLocationButton`.
         PushButton::new("folder-change")
             .label("Change")
-            .test_selector(setting_selector(key))
+            .setting_selector(key)
             .on_click(move |_, _, cx| choose_folder(&browse, set, cx)),
     )
     .child(folder_more(model, key, custom, PathBuf::from(path), clear))
@@ -465,7 +484,7 @@ pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
         .width(SELECT_WIDTH)
         .selected(selected)
         .disabled(disabled)
-        .test_selector(setting_selector(key))
+        .setting_selector(key)
         .when_some(placeholder, |this, p| this.placeholder(p))
         .items(items)
         .into_any_element()

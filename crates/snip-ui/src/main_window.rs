@@ -413,6 +413,11 @@ impl MainWindow {
         let Some(glide) = &self.glide else {
             return;
         };
+        if cx.reduce_motion() {
+            apply(glide.to, glide.hwnd, window, cx);
+            self.glide = None;
+            return;
+        }
         let since = now.saturating_duration_since(glide.since);
         let t = (since.as_secs_f32() / RESIZE.as_secs_f32()).min(1.0);
         let done = t >= 1.0 || (!GLIDE_SIZE && since >= VIEW_OUT);
@@ -500,13 +505,17 @@ impl Render for MainWindow {
         let now = cx.background_executor().now();
         self.step_glide(now, window, cx);
         // Where the views are in the turn: the one that comes, and the one left while it goes.
-        let poses = self.turn.as_ref().and_then(|turn| {
-            let since = now.saturating_duration_since(turn.since);
-            (since < VIEW_IN).then(|| {
-                let out = drill::leaving(turn.drill, since).map(|pose| (turn.from, pose));
-                (drill::entering(turn.drill, since), out)
+        let poses = (!cx.reduce_motion())
+            .then(|| {
+                self.turn.as_ref().and_then(|turn| {
+                    let since = now.saturating_duration_since(turn.since);
+                    (since < VIEW_IN).then(|| {
+                        let out = drill::leaving(turn.drill, since).map(|pose| (turn.from, pose));
+                        (drill::entering(turn.drill, since), out)
+                    })
+                })
             })
-        });
+            .flatten();
         if poses.is_some() {
             window.request_animation_frame();
         } else {

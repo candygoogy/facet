@@ -45,7 +45,7 @@ pub const REVEAL: Duration = NORMAL;
 /// jumping and lands without a long creep.
 pub const FOLD_OPEN: Duration = NORMAL;
 /// How long a block takes to fold away, on [`move_curve`]: a little quicker than it opens.
-pub const FOLD_CLOSE: Duration = Duration::from_millis(200);
+pub const FOLD_CLOSE: Duration = Duration::from_millis(table::FOLD_CLOSE_MS);
 
 /// How a folding block moves towards `shown`: [`FOLD_OPEN`] on [`open`] as it unfolds,
 /// [`FOLD_CLOSE`] on [`move_curve`] as it folds away. A turn mid-way continues from where it
@@ -69,23 +69,15 @@ pub fn fold_opacity(v: f32) -> f32 {
 /// under way within a frame or two (10 % at ~22 ms of 250) and a soft landing, where
 /// [`decelerate`] jumps a third of the way in its first frame and creeps at the end.
 pub fn open() -> Easing {
-    Easing::CubicBezier {
-        x1: 0.2,
-        y1: 0.0,
-        x2: 0.1,
-        y2: 1.0,
-    }
+    let [x1, y1, x2, y2] = table::OPEN;
+    Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
 /// What moves or leaves while the page moves with it (a fold closing, a page going):
 /// `cubic-bezier(0.33, 0, 0.67, 1)`, an even ease in and out.
 pub fn move_curve() -> Easing {
-    Easing::CubicBezier {
-        x1: 0.33,
-        y1: 0.0,
-        x2: 0.67,
-        y2: 1.0,
-    }
+    let [x1, y1, x2, y2] = table::MOVE;
+    Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
 /// How a value moves to a new target over `span`, as the renderer moves things: on
@@ -414,5 +406,29 @@ impl RenderOnce for Fold {
                     .opacity(fold_opacity(v))
                     .child(child),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bezier_points(easing: Easing) -> Option<[f32; 4]> {
+        match easing {
+            Easing::CubicBezier { x1, y1, x2, y2 } => Some([x1, y1, x2, y2]),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn ui_motion_reads_shared_design_table() {
+        assert_eq!(FOLD_CLOSE, Duration::from_millis(table::FOLD_CLOSE_MS));
+        assert_eq!(bezier_points(open()), Some(table::OPEN));
+        assert_eq!(bezier_points(move_curve()), Some(table::MOVE));
+        assert_eq!(open_at(0.0), 0.0);
+        assert_eq!(open_at(1.0), 1.0);
+        assert_eq!(move_at(0.0), 0.0);
+        assert_eq!(move_at(1.0), 1.0);
+        assert!((move_at(0.5) - 0.5).abs() < 1e-3, "{}", move_at(0.5));
     }
 }

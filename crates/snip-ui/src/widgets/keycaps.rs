@@ -76,11 +76,86 @@ fn cap(label: SharedString, size: CapSize, p: &Palette) -> gpui::Div {
         .child(label)
 }
 
+const LETTERS: [&str; 26] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T", "U", "V", "W", "X", "Y", "Z",
+];
+const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const F_KEYS: [&str; 24] = [
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
+    "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+];
+
+fn static_cap_str(k: &str) -> Option<&'static str> {
+    match k {
+        "Win" => Some("Win"),
+        "Ctrl" => Some("Ctrl"),
+        "Alt" => Some("Alt"),
+        "Shift" => Some("Shift"),
+        "PrtScn" => Some("PrtScn"),
+        _ => {
+            let bytes = k.as_bytes();
+            if bytes.len() == 1 {
+                let b = bytes[0];
+                if b.is_ascii_uppercase() {
+                    return Some(LETTERS[usize::from(b - b'A')]);
+                }
+                if b.is_ascii_digit() {
+                    return Some(DIGITS[usize::from(b - b'0')]);
+                }
+            } else if let Some(rest) = k.strip_prefix('F')
+                && !rest.starts_with('0')
+                && let Ok(n) = rest.parse::<usize>()
+                && (1..=24).contains(&n)
+            {
+                return Some(F_KEYS[n - 1]);
+            }
+            None
+        }
+    }
+}
+
+fn key_cap_label(key: snip_settings::Key) -> SharedString {
+    match key {
+        snip_settings::Key::Letter(c) if c.is_ascii_uppercase() => {
+            SharedString::new_static(LETTERS[usize::from(c as u8 - b'A')])
+        }
+        snip_settings::Key::Digit(d) if d <= 9 => SharedString::new_static(DIGITS[usize::from(d)]),
+        snip_settings::Key::F(n) if (1..=24).contains(&n) => {
+            SharedString::new_static(F_KEYS[usize::from(n - 1)])
+        }
+        snip_settings::Key::PrintScreen => SharedString::new_static("PrtScn"),
+        other => SharedString::from(other.to_string()),
+    }
+}
+
+/// The keys of a shortcut, one per cap, using static labels without intermediate formatting.
+pub fn keys_of_shortcut(shortcut: snip_settings::Shortcut) -> Vec<SharedString> {
+    let mut out = Vec::with_capacity(5);
+    if shortcut.win {
+        out.push(SharedString::new_static("Win"));
+    }
+    if shortcut.ctrl {
+        out.push(SharedString::new_static("Ctrl"));
+    }
+    if shortcut.alt {
+        out.push(SharedString::new_static("Alt"));
+    }
+    if shortcut.shift {
+        out.push(SharedString::new_static("Shift"));
+    }
+    out.push(key_cap_label(shortcut.key));
+    out
+}
+
 /// The keys of a shortcut's text (`Win+Shift+S`), one per cap.
 pub fn keys_of(text: &str) -> Vec<SharedString> {
     text.split('+')
         .filter(|k| !k.is_empty())
-        .map(|k| SharedString::from(k.to_owned()))
+        .map(|k| match static_cap_str(k) {
+            Some(s) => SharedString::new_static(s),
+            None => SharedString::from(k.to_owned()),
+        })
         .collect()
 }
 
@@ -218,11 +293,9 @@ impl RenderOnce for ListeningField {
             .px(px(10.0))
             .rounded(px(crate::theme::RADIUS_CONTROL))
             .border_1()
-            .border_color(p.accent)
-            .bg(p.accent_soft)
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(0.0), p.accent_soft).spread_radius(px(3.0)),
-            ])
+            .border_color(p.ctrl_stroke)
+            .bg(p.ctrl)
+            .shadow(vec![BoxShadow::new(px(0.0), px(-2.0), p.accent).inset()])
             .type_caption()
             .text_color(p.text_secondary)
             .child(dot)
@@ -243,5 +316,25 @@ impl RenderOnce for ListeningField {
                     }))
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_of_shortcut_matches_text_parsing() {
+        for text in [
+            "Win+Shift+S",
+            "Ctrl+Alt+F10",
+            "Ctrl+Alt+Shift+0",
+            "Win+Ctrl+F24",
+            "PrtScn",
+            "F1",
+        ] {
+            let s: snip_settings::Shortcut = text.parse().expect("valid shortcut");
+            assert_eq!(keys_of_shortcut(s), keys_of(text), "{text}");
+        }
     }
 }

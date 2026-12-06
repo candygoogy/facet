@@ -34,7 +34,7 @@ use snip_render::window::transient::{self, Frame, Host, Placement};
 use snip_render::{
     Appear, BAR, Backdrop, Bar, BarAnimations, ControlId, ControlState, Handover, MicMeter,
     Presence, RecMic, RecordBarState, RecordBarView, Renderer, StartBarState, Surface, TIP,
-    TOOLBAR_SLIDE_DIP, Tooltip, paint_mic_cell, paint_record_bar, paint_time_slot,
+    TOOLBAR_SLIDE_DIP, Tooltip, decelerate, paint_mic_cell, paint_record_bar, paint_time_slot,
     paint_tooltip_with, record_bar_with_slot, record_slot_px, slot_fit_key, start_bar,
     start_slot_px, time_slot_repaint_ms, tooltip_for,
 };
@@ -70,6 +70,21 @@ const NAME: PCWSTR = w!("Recording toolbar");
 const WIDEST_MS: u64 = 36_000_000;
 /// Room around a tooltip for its shadow, in DIPs.
 const TIP_REACH_DIP: f32 = 16.0;
+/// Duration of the brief in-place opacity cross-fade (`0.0 -> 1.0`) when a pre-warmed
+/// counting record bar takes over from the overlay's morphed toolbar pill.
+const MORPH_HANDOVER_MS: f32 = 36.0;
+
+/// Pending morph-aligned reveal: pre-warms the hidden window at `alpha = 0.0` (click-through)
+/// and paints once onto the visible flip-model swap chain so DWM already holds the rendered
+/// counting bar before revealing, then cross-fades `0.0 -> 1.0` in place with zero slide.
+#[derive(Debug, Clone, Copy)]
+enum MorphReveal {
+    /// Waiting until `at`; `primed` becomes `true` once the window has shown at `alpha = 0.0`
+    /// and completed its visible-swap-chain paint.
+    Waiting { at: Instant, primed: bool },
+    /// Cross-fading `alpha: 0.0 -> 1.0` in place since `since`.
+    Fading { since: Instant },
+}
 /// The greyed microphone's reasons (`RecMic::Unavailable`).
 pub const MIC_BLOCKED: &str = "We don\u{2019}t have access to your microphone.";
 /// The reason when there is no microphone.
@@ -534,6 +549,9 @@ pub struct ControlBar {
     /// The front window has been painted whole since it showed: a change of windows can
     /// begin.
     settled: bool,
+    /// Pending morph-aligned reveal: pre-warmed at `alpha = 0.0` while the overlay finishes
+    /// morphing its standing mark-up toolbar, then cross-faded in place.
+    morph_reveal: Option<MorphReveal>,
 }
 
 /// Shows `hwnd`, at the top of the topmost windows, or directly under `under`.
@@ -638,6 +656,7 @@ impl ControlBar {
             fit_px: slot_px,
             slot_key: slot_fit_key(state.elapsed_ms, state.paused),
             settled: false,
+            morph_reveal: None,
         })
     }
 
@@ -656,6 +675,65 @@ impl ControlBar {
         self.slot_px = start_slot_px(start.size, self.scale_percent);
         self.counting = true;
         self.layout(now);
+    }
+
+    /// Enters directly as the counting-down record bar (combined capture mode, where the
+    /// overlay showed no Start bar): fades in and slides out from the selection's side on
+    /// [`BAR`], with Pause disabled until the count ends ([`ControlBar::show`] at time 0
+    /// starts the clock).
+    pub fn enter_counting(&mut self, now: Instant) {
+        self.cancel_morph_reveal(false);
+        self.since = now;
+        self.changed = false;
+        self.counting = true;
+        self.presence.set(true, now);
+        self.layout(now);
+        self.stale = true;
+    }
+
+    /// Pre-warms the window invisibly (`alpha = 0.0`, click-through) and paints its visible
+    /// flip-model swap chain ahead of time while the overlay morphs its standing mark-up
+    /// toolbar into this bar's exact rectangle, then cross-fades smoothly into place at
+    /// `now + delay` with zero blank first-show frame.
+    pub fn enter_counting_after(&mut self, delay: Duration, now: Instant) {
+        if delay.is_zero() || !self.animate {
+            self.enter_counting(now);
+            return;
+        }
+        if self.away {
+            self.cancel_morph_reveal(true);
+            self.since = now;
+            self.changed = false;
+            self.counting = true;
+            self.presence = Presence::shown_at_once(BAR, self.animate);
+            self.layout(now);
+            self.stale = true;
+            return;
+        }
+        self.since = now;
+        self.changed = false;
+        self.counting = true;
+        self.morph_reveal = Some(MorphReveal::Waiting {
+            at: now + delay,
+            primed: false,
+        });
+        self.layout(now);
+        self.stale = true;
+    }
+
+    /// Clears any pending morph reveal, restoring click-through and optionally hiding a
+    /// pre-warmed window that has not become visible yet.
+    fn cancel_morph_reveal(&mut self, hide_if_unrevealed: bool) {
+        if let Some(state) = self.morph_reveal.take()
+            && matches!(state, MorphReveal::Waiting { .. })
+        {
+            transient::set_click_through(self.hwnd(), false);
+            if hide_if_unrevealed && self.shown && !self.presence.shown() {
+                self.front().host.hide();
+                self.shown = false;
+                self.placed.alpha = 0;
+            }
+        }
     }
 
     /// The Start bar `start` where this bar is, in the window's coordinates.
@@ -707,37 +785,41 @@ impl ControlBar {
         !self.broken && self.device == renderer.device().as_raw() as usize
     }
 
-    /// It enters from `now` (unless it is in already: [`ControlBar::take_over`]); the
-    /// recording's clock for the dot starts now, the countdown being over.
+    /// It enters from `now` (unless it is in already: [`ControlBar::take_over`], or a
+    /// morph-aligned reveal is already in flight); the recording's clock for the dot starts
+    /// now, the countdown being over.
     pub fn show(&mut self, now: Instant) {
         self.since = now;
         self.changed = false;
-        self.presence.set(true, now);
         self.set_counting(false, now);
+        if self.morph_reveal.is_none() {
+            self.presence.set(true, now);
+        }
         self.stale = true;
     }
 
     /// It leaves from `now`.
     pub fn leave(&mut self, now: Instant) {
+        self.cancel_morph_reveal(true);
         self.presence.set(false, now);
         self.tip_presence.set(false, now);
         self.pressed = None;
         self.give_back();
     }
 
-    /// Whether its window shows (its first frame is on screen).
+    /// Whether its window shows (its first visible frame is on screen).
     pub fn on_screen(&self) -> bool {
-        self.shown
+        self.shown && !matches!(self.morph_reveal, Some(MorphReveal::Waiting { .. }))
     }
 
     /// Whether it has entered (or is on its way in) since it was made.
     pub fn entered(&self) -> bool {
-        self.presence.shown()
+        self.presence.shown() || self.morph_reveal.is_some()
     }
 
     /// Whether it has left.
     pub fn gone(&self, now: Instant) -> bool {
-        !self.presence.shown() && !self.presence.running(now)
+        !self.presence.shown() && !self.presence.running(now) && self.morph_reveal.is_none()
     }
 
     /// Out (`true`) from `now` while the recorded window is minimised, else back: it
@@ -745,9 +827,22 @@ impl ControlBar {
     pub fn set_away(&mut self, away: bool, now: Instant) {
         if away != self.away {
             self.away = away;
+            let was_waiting =
+                away && matches!(self.morph_reveal, Some(MorphReveal::Waiting { .. }));
+            if away {
+                self.cancel_morph_reveal(true);
+            }
             self.stale = true;
-            let gone = self.gone(now);
-            turn_here(&mut self.here, away, gone, self.animate, now);
+            if was_waiting {
+                // Pre-warming invisibly for a morph reveal: snap `here` out without playing a
+                // fade from invisible, and mark logical `presence` shown so restoring the
+                // recorded window brings the counting bar into view.
+                self.here = Presence::new(BAR, self.animate);
+                self.presence = Presence::shown_at_once(BAR, self.animate);
+            } else {
+                let gone = self.gone(now);
+                turn_here(&mut self.here, away, gone, self.animate, now);
+            }
             if away {
                 self.release_press();
                 self.rest = None;
@@ -1276,6 +1371,12 @@ impl ControlBar {
     /// repaint; one more to hide it or its tooltip once gone: [`fade_due`]); otherwise
     /// [`ControlBar::next_due`] says when it wakes.
     pub fn needs_frame(&self, now: Instant) -> bool {
+        if let Some(MorphReveal::Waiting { at, primed }) = self.morph_reveal {
+            return !primed || self.stale || now >= at;
+        }
+        if matches!(self.morph_reveal, Some(MorphReveal::Fading { .. })) {
+            return true;
+        }
         // Made during the countdown, it waits hidden for its entrance without frames.
         let on = self.presence.shown() || self.presence.running(now);
         let tip_on_screen = self.tip.as_ref().is_some_and(|(_, l)| l.shown());
@@ -1292,9 +1393,12 @@ impl ControlBar {
                     || self.tip_due(now))
     }
 
-    /// When it next needs a frame while still: the clock's next change, the microphone's
-    /// level line, or the tooltip.
+    /// When it next needs a frame while still: the pending morph reveal, the clock's next
+    /// change, the microphone's level line, or the tooltip.
     pub fn next_due(&self) -> Option<Instant> {
+        if let Some(MorphReveal::Waiting { at, .. }) = self.morph_reveal {
+            return Some(at);
+        }
         if self.away || !self.presence.shown() {
             return None;
         }
@@ -1334,6 +1438,60 @@ impl ControlBar {
         elapsed_ms: u64,
         mic_peak: f32,
     ) -> Result<(), WinError> {
+        if let Some(MorphReveal::Waiting { at, primed }) = self.morph_reveal {
+            if now < at {
+                if !self.shown {
+                    // Frame 1: paint and show invisibly (`alpha = 0.0`, click-through) so the
+                    // window is already live in DWM while the overlay finishes morphing.
+                    self.state.elapsed_ms = elapsed_ms;
+                    self.anims.update(&self.bar, None, now);
+                    self.paint(now, 0, None)?;
+                    let hwnd = self.hwnd();
+                    transient::set_click_through(hwnd, true);
+                    transient::set_opacity(hwnd, 0.0);
+                    transient::move_to(hwnd, self.origin.x, self.origin.y);
+                    (self.show_window)(hwnd, None);
+                    self.shown = true;
+                    self.settled = false;
+                    self.placed = Placement {
+                        alpha: 0,
+                        y: self.origin.y,
+                    };
+                    self.stale = true;
+                    return Ok(());
+                }
+                if !primed || self.stale {
+                    // Frame 2 (or any state/theme refresh while waiting): paint onto the
+                    // now-visible flip-model swap chain while still at `alpha = 0.0`,
+                    // eliminating any blank acrylic frame on reveal.
+                    self.state.elapsed_ms = elapsed_ms;
+                    self.stale = false;
+                    self.anims.update(&self.bar, None, now);
+                    self.paint(now, 0, None)?;
+                    self.settled = true;
+                    self.morph_reveal = Some(MorphReveal::Waiting { at, primed: true });
+                }
+                return Ok(());
+            }
+            transient::set_click_through(self.hwnd(), false);
+            self.presence = Presence::shown_at_once(BAR, self.animate);
+            self.morph_reveal = self.animate.then_some(MorphReveal::Fading { since: now });
+            if !self.shown || !primed {
+                self.stale = true;
+            }
+        }
+        let handover_alpha = match self.morph_reveal {
+            Some(MorphReveal::Fading { since }) => {
+                let elapsed = now.saturating_duration_since(since).as_secs_f32() * 1000.0;
+                if elapsed >= MORPH_HANDOVER_MS || !self.animate {
+                    self.morph_reveal = None;
+                    1.0
+                } else {
+                    decelerate(elapsed / MORPH_HANDOVER_MS).clamp(0.0, 1.0)
+                }
+            }
+            _ => 1.0,
+        };
         self.state.elapsed_ms = elapsed_ms;
         let on = self.meter_on();
         self.meter.update(on, mic_peak, now, self.animate);
@@ -1356,8 +1514,8 @@ impl ControlBar {
             self.tip = None;
             return Ok(());
         };
-        let (opacity, slide) = (opacity * here_opacity, slide * here_slide);
-        let at_rest = appear.is_none() && here.is_none();
+        let (opacity, slide) = (opacity * here_opacity * handover_alpha, slide * here_slide);
+        let at_rest = appear.is_none() && here.is_none() && self.morph_reveal.is_none();
         // The time may have gained a digit.
         self.fit_slot(false);
         if !at_rest {
@@ -2197,5 +2355,162 @@ mod tests {
         assert_eq!(rec_mic(MicState::Missing), RecMic::Unavailable(MIC_MISSING));
         assert_eq!(action_of(ControlId::RecTime), None);
         assert_eq!(action_of(ControlId::RecStop), Some(BarAction::Stop));
+    }
+
+    #[test]
+    fn enter_counting_after_prewarms_invisibly_then_cross_fades_in_place() {
+        use snip_render::Backend;
+        let Ok(renderer) = Renderer::new(Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let zone = Rect {
+            left: 100,
+            top: 100,
+            right: 1380,
+            bottom: 820,
+        };
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let state = RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: rec_mic(MicState::Off),
+        };
+        let look = Look {
+            dark: false,
+            accent: [215, 120, 0, 255],
+            animate: true,
+        };
+        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
+            panic!("no record bar");
+        };
+        bar.show_window = |_, _| {};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        bar.enter_counting_after(Duration::from_millis(195), t0);
+        assert!(bar.entered());
+        assert!(!bar.on_screen(), "hidden while pre-warming");
+        assert!(bar.needs_frame(t0), "needs frame 1 to show invisibly");
+
+        // Frame 1: shows window at alpha 0.0, asks for one more visible-swap-chain paint.
+        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert!(bar.shown);
+        assert_eq!(bar.placed.alpha, 0);
+        assert!(!bar.on_screen());
+        assert!(bar.needs_frame(at(4)), "needs frame 2 to prime swap chain");
+
+        // Frame 2: primes visible swap chain while still alpha 0.0, then goes quiet until reveal.
+        assert!(bar.frame(&renderer, at(4), 0, 0.0).is_ok());
+        assert_eq!(bar.placed.alpha, 0);
+        assert!(bar.settled);
+        assert!(!bar.needs_frame(at(100)), "quiet while waiting for reveal");
+        assert!(bar.needs_frame(at(195)), "wakes at reveal time");
+
+        // At reveal: transitions into in-place cross-fade without sliding or blanking.
+        assert!(bar.frame(&renderer, at(195), 0, 0.0).is_ok());
+        assert!(bar.on_screen());
+        assert!(bar.needs_frame(at(210)));
+        assert!(bar.frame(&renderer, at(210), 0, 0.0).is_ok());
+        assert!(bar.placed.alpha > 0 && bar.placed.alpha < 255);
+        assert_eq!(
+            bar.placed.y, bar.origin.y,
+            "no vertical slide during handover"
+        );
+
+        // Past handover duration: fully opaque and settled in place.
+        assert!(bar.frame(&renderer, at(240), 0, 0.0).is_ok());
+        assert_eq!(bar.placed.alpha, 255);
+        assert_eq!(bar.placed.y, bar.origin.y);
+        assert!(bar.morph_reveal.is_none());
+    }
+
+    #[test]
+    fn morph_reveal_handles_away_restore_leave_and_early_show() {
+        use snip_render::Backend;
+        let Ok(renderer) = Renderer::new(Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let zone = Rect {
+            left: 100,
+            top: 100,
+            right: 1380,
+            bottom: 820,
+        };
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let state = RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: rec_mic(MicState::Off),
+        };
+        let look = Look {
+            dark: false,
+            accent: [215, 120, 0, 255],
+            animate: true,
+        };
+        let make = || {
+            let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
+                panic!("no record bar");
+            };
+            bar.show_window = |_, _| {};
+            bar
+        };
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // 1. Minimising during MorphReveal::Waiting hides the unrevealed window, then restoring
+        //    during the countdown brings the counting bar into view.
+        let mut bar = make();
+        bar.enter_counting_after(Duration::from_millis(195), t0);
+        assert!(!bar.gone(t0), "not gone while waiting to reveal");
+        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert!(bar.shown);
+        bar.set_away(true, at(50));
+        assert!(!bar.shown, "pre-warmed window hidden when away");
+        assert!(bar.morph_reveal.is_none());
+        assert!(bar.frame(&renderer, at(60), 0, 0.0).is_ok());
+        assert!(!bar.shown);
+        bar.set_away(false, at(100));
+        assert!(bar.needs_frame(at(100)));
+        assert!(bar.frame(&renderer, at(100), 0, 0.0).is_ok());
+        assert!(
+            bar.on_screen(),
+            "restoring the window shows the counting bar"
+        );
+
+        // 2. Cancelling (leave) during MorphReveal::Waiting hides cleanly and reports gone.
+        let mut bar = make();
+        bar.enter_counting_after(Duration::from_millis(195), t0);
+        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert!(bar.shown);
+        bar.leave(at(40));
+        assert!(!bar.shown);
+        assert!(bar.gone(at(40)));
+
+        // 3. Countdown off + fast prepare: show() during MorphReveal::Waiting enables Pause
+        //    without cutting short the morph reveal delay.
+        let mut bar = make();
+        bar.enter_counting_after(Duration::from_millis(195), t0);
+        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert!(bar.frame(&renderer, at(4), 0, 0.0).is_ok());
+        bar.show(at(100));
+        assert!(!bar.counting, "Pause enabled once recording starts");
+        assert!(!bar.on_screen(), "still waiting for morph reveal");
+        assert!(bar.needs_frame(at(100)), "repaints pre-warmed swap chain");
+        assert!(bar.frame(&renderer, at(100), 0, 0.0).is_ok());
+        assert!(!bar.on_screen());
+        assert!(bar.frame(&renderer, at(195), 0, 0.0).is_ok());
+        assert!(bar.on_screen(), "reveals in place at morph completion");
     }
 }

@@ -412,7 +412,7 @@ fn second_trigger_while_open_is_ignored() {
         windows: true,
         store: Box::new(MemoryStore::default()),
         system_changes: false,
-        freeze: Box::new(|device, layout, _warm| {
+        freeze: Box::new(|device, layout, _warm, _defer_clean| {
             Frozen::from_pictures(device, layout, &pictures(layout))
         }),
         tray: Box::new(|_, _| Err(snip_win::WinError::new("tray: none in this test", 1))),

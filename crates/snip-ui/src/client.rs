@@ -262,7 +262,12 @@ pub struct SettingsStore {
 impl SettingsStore {
     /// The user's settings file ([`settings_path`]), told to this session's Core.
     pub fn load() -> SettingsStore {
-        Self::open(settings_path(), Box::new(CoreClient::new()))
+        Self::load_with(Box::new(CoreClient::new()))
+    }
+
+    /// The user's settings file ([`settings_path`]), told to an existing `core` client.
+    pub(crate) fn load_with(core: Box<dyn Tell>) -> SettingsStore {
+        Self::open(settings_path(), core)
     }
 
     /// The settings file at `path`, with `core` told of each change. A missing file reads as
@@ -284,7 +289,12 @@ impl SettingsStore {
     /// The store of a file read ahead, told to this session's Core: as [`SettingsStore::load`]
     /// at the time of the read.
     pub fn from_read(ahead: SettingsRead) -> SettingsStore {
-        Self::with(ahead.path, ahead.settings, Box::new(CoreClient::new()))
+        Self::from_read_with(ahead, Box::new(CoreClient::new()))
+    }
+
+    /// The store of a file read ahead, told to an existing `core` client.
+    pub(crate) fn from_read_with(ahead: SettingsRead, core: Box<dyn Tell>) -> SettingsStore {
+        Self::with(ahead.path, ahead.settings, core)
     }
 
     fn with(

@@ -9,9 +9,10 @@ use crate::common::{centre, ids, inside, rect};
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, PointF, Rect, RectF, Size};
 use snip_render::{
-    Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, Renderer, TextMenuItem, TextTools,
-    ToolbarKind, ViewTransform, WordLines, assert_picture, chip_tooltip, flyout, markup_toolbar,
-    paint_bar, paint_chip, paint_flyout, paint_text_layer, qr_chip, text_menu, tooltip_for,
+    Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
+    TextMenuItem, TextTools, ToolbarKind, ViewTransform, WordLines, assert_picture, chip_tooltip,
+    flyout, markup_toolbar, paint_bar, paint_chip, paint_flyout, paint_text_layer, qr_chip,
+    text_menu, tooltip_for,
 };
 use snip_text::{Line, QrKind, Recognised, Word, WordIndex, qr_label};
 
@@ -28,7 +29,16 @@ fn theme_accent(dark: bool) -> [u8; 4] {
 }
 
 fn toolbar(kind: ToolbarKind, text: TextTools) -> Bar {
-    markup_toolbar(kind, 100, Tool::Pen, &default_style(), true, true, text)
+    markup_toolbar(
+        kind,
+        100,
+        Tool::Pen,
+        &default_style(),
+        true,
+        true,
+        text,
+        RecordAction::Hidden,
+    )
 }
 
 fn control_rect(bar: &Bar, id: ControlId) -> Rect {
@@ -495,6 +505,7 @@ fn redact_flyout_picture() -> snip_geometry::Bitmap {
             true,
             false,
             TextTools::On,
+            RecordAction::Hidden,
         )
         .translate(x, 8);
         let mut f = flyout(
@@ -528,7 +539,7 @@ fn redact_flyout_picture_test() {
 fn the_text_extractor_bar_has_its_two_switches_copy_all_text_and_close() {
     use ControlId::*;
     let m = crate::common::monitor(rect(0, 0, 1920, 1080), 100);
-    let bar = snip_render::extractor_bar(&m, true, false, false);
+    let bar = snip_render::extractor_bar(&m, true, false, false, false);
     assert_eq!(
         ids(&bar),
         [
@@ -549,7 +560,7 @@ fn the_text_extractor_bar_has_its_two_switches_copy_all_text_and_close() {
     assert_eq!(state(&bar, ExtractorRemoveLineBreaks), ControlState::Normal);
     // "Copy all text" waits for words.
     assert_eq!(state(&bar, CopyAllText), ControlState::Disabled);
-    let words = snip_render::extractor_bar(&m, false, true, true);
+    let words = snip_render::extractor_bar(&m, false, true, true, false);
     assert_eq!(state(&words, CopyAllText), ControlState::Normal);
     assert_eq!(state(&words, ExtractorAutoCopy), ControlState::Normal);
     assert_eq!(

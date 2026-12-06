@@ -155,6 +155,7 @@ fn full_bar() -> Bar {
         true,
         false,
         false,
+        false,
     )
 }
 
@@ -222,6 +223,7 @@ fn more_tools_tooltip_and_video() {
         true,
         true,
         true,
+        false,
     );
     assert!(!video.controls.iter().any(|c| c.id == ControlId::MoreTools));
 }
@@ -312,7 +314,7 @@ fn bar_picture(bar: &Bar, size: Size, dark: bool) -> Bitmap {
 fn colour_picker_pictures() {
     let size = Size { w: 400, h: 180 };
     let m = monitor(rect(0, 0, 400, 180), 100);
-    let mut more = capture_bar(&m, Mode::Rectangle, true, false, false);
+    let mut more = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     more.click(centre(button(&more, ControlId::MoreTools)));
     more.hover(Some(centre(more.menu.items[0].rect)));
     let mut picker = color_picker_bar(&m, PICKED, ColorFormat::Hex, false);

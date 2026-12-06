@@ -36,6 +36,8 @@ fn job() -> RecordJob {
         out_path: PathBuf::from(FOLDER).join("Recording 1.mp4"),
         thumbnail_path: PathBuf::from(DATA).join("thumb.png"),
         review: true,
+        from_start_bar: true,
+        bar_reveal_delay_ms: 0,
     }
 }
 

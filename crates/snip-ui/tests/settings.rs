@@ -8,7 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -58,10 +58,12 @@ impl FakeCore {
     fn with_state(always: Always, failed_shortcuts: Vec<String>, first_run_done: bool) -> FakeCore {
         let pipe = random_name();
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let paused = Arc::new(AtomicBool::new(false));
         let log = Arc::clone(&seen);
+        let is_paused = Arc::clone(&paused);
         let server = Server::listen(&pipe, move |r| match r {
             Request::Status => Reply::Status {
-                paused: false,
+                paused: is_paused.load(Ordering::Relaxed),
                 recording: false,
                 hook_alive: true,
                 version: "test".into(),
@@ -70,6 +72,11 @@ impl FakeCore {
                 first_run_done,
             },
             other => {
+                match other {
+                    Request::Pause => is_paused.store(true, Ordering::Relaxed),
+                    Request::Resume => is_paused.store(false, Ordering::Relaxed),
+                    _ => {}
+                }
                 log.lock().unwrap().push(other);
                 Reply::Ok
             }
@@ -469,15 +476,20 @@ fn the_general_page_holds_the_notifications(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1000.0), px(1400.0)));
     draw(cx);
     assert!(shown(cx, Page::General));
-    let pause = cx
-        .debug_bounds(leak(setting_selector("general.pause")))
-        .expect("the pause switch");
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.pause")))
+            .is_none(),
+        "no redundant lower pause switch on General"
+    );
+    let tray = cx
+        .debug_bounds(leak(setting_selector("general.tray_icon")))
+        .expect("the tray switch on General");
     let preview = cx
         .debug_bounds(leak(setting_selector("screenshots.preview")))
         .expect("the preview switch on General");
     assert!(
-        pause.center().y < preview.center().y,
-        "after the pause switch"
+        tray.center().y < preview.center().y,
+        "after the General switches"
     );
 
     click(cx, &setting_selector("screenshots.preview"));
@@ -803,8 +815,8 @@ fn the_summary_text_starts_at_72(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The screenshot key shows once, on the summary card; its row offers "Set shortcut",
-/// and the other keys keep their caps on their rows.
+/// The screenshot key shows once, directly editable on the summary card (no duplicate
+/// row below), and the other keys keep their caps on their rows.
 #[gpui::test]
 fn the_screenshot_keys_show_once(cx: &mut TestAppContext) {
     let core = FakeCore::start();
@@ -812,7 +824,11 @@ fn the_screenshot_keys_show_once(cx: &mut TestAppContext) {
     let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
     assert!(
         cx.debug_bounds(leak(setting_selector("shortcuts.screenshot.caps")))
-            .is_none()
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.screenshot.keys")))
+            .is_some()
     );
     assert!(
         cx.debug_bounds(leak(setting_selector("shortcuts.text_extractor.caps")))
@@ -991,8 +1007,8 @@ fn the_pause_switch_takes_cores_first_answer_without_a_fade(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A switch's knob crosses on the renderer's curve (decelerate over 167 ms, as the tray
-/// menu's switch): well under way after 20 ms, at rest at 167 ms.
+/// A switch's knob crosses on the `open` curve over 167 ms: under way after 20 ms without
+/// an initial snap, and at rest at 167 ms.
 #[gpui::test]
 fn a_switch_knob_crosses_on_the_renderers_curve(cx: &mut TestAppContext) {
     let core = FakeCore::start();
@@ -1016,7 +1032,10 @@ fn a_switch_knob_crosses_on_the_renderers_curve(cx: &mut TestAppContext) {
 
     assert!(on - off > 10.0, "the knob crosses ({off} to {on})");
     let travel = (early - off) / (on - off);
-    assert!(travel > 0.35, "past 35 % after 20 ms: {travel}");
+    assert!(
+        travel > 0.10 && travel < 0.30,
+        "gentle start (10–30 %) after 20 ms: {travel}"
+    );
     assert!(
         (at_167 - on).abs() < 0.01,
         "at rest at 167 ms: {at_167} vs {on}"
@@ -1086,5 +1105,204 @@ fn a_picked_list_fades_out(cx: &mut TestAppContext) {
     draw(cx);
     draw(cx);
     assert!(cx.debug_bounds(list).is_none(), "gone once it has faded");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Combined capture mode and Land edges on borders default off and write their `[screenshots]`
+/// keys when toggled.
+#[gpui::test]
+fn combined_capture_mode_and_magnetic_edges_write_their_keys(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("combined-magnetic", None);
+    let cx = open_tall(cx, &core, &path, Page::Screenshots);
+
+    click(cx, &setting_selector("screenshots.unified_overlay"));
+    assert!(read(&path).screenshots.unified_overlay);
+    assert!(!read(&path).screenshots.magnetic_edges);
+
+    click(cx, &setting_selector("screenshots.magnetic_edges"));
+    let s = read(&path);
+    assert!(s.screenshots.unified_overlay);
+    assert!(s.screenshots.magnetic_edges);
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("unified_overlay = true\n"), "{text}");
+    assert!(text.contains("magnetic_edges = true\n"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// General opens with a single summary card whose action pauses and resumes shortcuts across
+/// connecting, running, paused, and Core-down states (with no redundant lower pause card).
+#[gpui::test]
+fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("general-summary", None);
+    cx.update(gpui_component::init);
+    let link = core.link();
+    let store = core.store(&path);
+    let handle = cx.add_window(|window, cx| {
+        let settings =
+            cx.new(|cx| SettingsWindow::new(link, store, Some(Page::General), window, cx));
+        Root::new(settings, window, cx)
+    });
+    let cx = &mut VisualTestContext::from_window(handle.into(), cx);
+    // First synchronous frame before background tasks run: connecting state, Pause disabled.
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.summary.connecting")))
+            .is_some(),
+        "connecting state before Core answers"
+    );
+    let pause_bounds = cx
+        .debug_bounds(leak(setting_selector("general.summary.pause")))
+        .expect("summary Pause button while connecting");
+    cx.simulate_click(pause_bounds.center(), Modifiers::default());
+    assert!(
+        core.seen().is_empty(),
+        "Pause button is disabled while connecting"
+    );
+
+    // Resize and let background tasks settle: Core has answered -> running state.
+    cx.simulate_resize(size(px(1000.0), px(700.0)));
+    draw(cx);
+    let card = cx
+        .debug_bounds(leak(setting_selector("general.summary")))
+        .expect("General summary card");
+    let title = cx
+        .debug_bounds(leak(setting_selector("general.summary") + "-title"))
+        .expect("General summary title");
+    assert_eq!(f32::from(title.left() - card.left()), 72.0);
+    let start_row = cx
+        .debug_bounds(leak(setting_selector("general.start_at_sign_in")))
+        .expect("Start at sign-in switch");
+    assert!(
+        card.bottom() < start_row.top(),
+        "summary card sits above the first row"
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.pause")))
+            .is_none(),
+        "redundant lower pause row is removed"
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.summary.running")))
+            .is_some(),
+        "running state when Core answered"
+    );
+
+    click(cx, &setting_selector("general.summary.pause"));
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.summary.paused")))
+            .is_some(),
+        "paused state after clicking Pause shortcuts"
+    );
+    assert!(core.seen().contains(&Request::Pause));
+
+    click(cx, &setting_selector("general.summary.pause"));
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.summary.running")))
+            .is_some(),
+        "running state after clicking Resume shortcuts"
+    );
+    assert!(core.seen().contains(&Request::Resume));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When Core is unreachable, General's summary card shows the down state and disables the
+/// Pause shortcuts button.
+#[gpui::test]
+fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppContext) {
+    struct DeadCore(AtomicU32);
+    impl CoreLink for DeadCore {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if matches!(request, Request::Pause | Request::Resume) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(IpcError::NoServer)
+        }
+        fn start_if_needed(&self) -> bool {
+            false
+        }
+    }
+    struct Quiet;
+    impl snip_ui::client::Tell for Quiet {
+        fn tell(&self, _: Request) {}
+    }
+
+    let (dir, path) = scratch("general-summary-down", None);
+    let dead = Arc::new(DeadCore(AtomicU32::new(0)));
+    let link: Arc<dyn CoreLink> = Arc::clone(&dead) as Arc<dyn CoreLink>;
+    let store = SettingsStore::open(Some(path), Box::new(Quiet));
+    cx.update(gpui_component::init);
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let settings =
+            cx.new(|cx| SettingsWindow::new(link, store, Some(Page::General), window, cx));
+        Root::new(settings, window, cx)
+    });
+    cx.simulate_resize(size(px(1000.0), px(700.0)));
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.summary.down")))
+            .is_some(),
+        "down state when Core cannot be reached"
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.pause")))
+            .is_none(),
+        "no redundant lower pause row"
+    );
+    click(cx, &setting_selector("general.summary.pause"));
+    assert_eq!(
+        dead.0.load(Ordering::Relaxed),
+        0,
+        "Pause button stays disabled while Core is down"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Text recognition opens with a summary card that reflects the enabled switch and keeps
+/// the Windows language settings action.
+#[gpui::test]
+fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("text-summary", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Text));
+
+    let card = cx
+        .debug_bounds(leak(setting_selector("text.summary")))
+        .expect("Text summary card");
+    let title = cx
+        .debug_bounds(leak(setting_selector("text.summary") + "-title"))
+        .expect("Text summary title");
+    assert_eq!(f32::from(title.left() - card.left()), 72.0);
+    let toggle = cx
+        .debug_bounds(leak(setting_selector("text.enabled")))
+        .expect("Text recognition switch");
+    assert!(
+        card.bottom() < toggle.top(),
+        "summary card sits above the Text recognition switch"
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("text.languages")))
+            .is_some(),
+        "Windows language settings button"
+    );
+    assert!(
+        cx.debug_bounds(leak(setting_selector("text.summary.on")))
+            .is_some(),
+        "on state by default"
+    );
+
+    click(cx, &setting_selector("text.enabled"));
+    assert!(!read(&path).text.enabled);
+    assert!(
+        cx.debug_bounds(leak(setting_selector("text.summary.off")))
+            .is_some(),
+        "off state after toggling Text recognition off"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

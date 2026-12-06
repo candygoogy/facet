@@ -33,6 +33,7 @@ fn request() -> impl Strategy<Value = Request> {
         Just(Request::SettingsChanged),
         any::<bool>().prop_map(|on| Request::Screenclip { on }),
         Just(Request::Status),
+        Just(Request::FirstNotification),
     ]
 }
 

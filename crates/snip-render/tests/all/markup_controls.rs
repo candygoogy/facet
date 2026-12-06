@@ -8,10 +8,10 @@ use crate::common::{ids, inside, rect};
 use snip_draw::{BlurToolLook, PALETTE, ShapeKind, Tool, default_style};
 use snip_geometry::{Mode, Monitor, MonitorId, Point, Rect, Size};
 use snip_render::{
-    Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, Renderer, START_OVER_HINT,
-    TextTools, ToolbarKind, assert_picture, capture_bar, crop_toolbar, flyout, flyout_offset,
-    hint_beside, hint_text_width, markup_toolbar, paint_bar, paint_flyout, paint_tooltip,
-    tooltip_above, tooltip_for,
+    Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
+    START_OVER_HINT, TextTools, ToolbarKind, assert_picture, capture_bar, crop_toolbar, flyout,
+    flyout_offset, hint_beside, hint_text_width, markup_toolbar, paint_bar, paint_flyout,
+    paint_tooltip, tooltip_above, tooltip_for,
 };
 
 use snip_render::{Backdrop, Behind, paint_flyout_with, paint_tooltip_with};
@@ -29,6 +29,7 @@ fn toolbar(kind: ToolbarKind, tool: Tool, undo: bool, redo: bool) -> Bar {
         undo,
         redo,
         TextTools::Hidden,
+        RecordAction::Hidden,
     )
 }
 
@@ -414,7 +415,7 @@ fn tooltip_texts_match_the_reference() {
         scale_percent: 100,
         hdr: false,
     };
-    let cap = capture_bar(&m, Mode::Rectangle, true, false, false);
+    let cap = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let big = rect(-5000, -5000, 5000, 5000);
     let text = |bar: &Bar, id| tooltip_for(bar, id, big).unwrap().text;
     assert_eq!(text(&cap, ControlId::ModeMenu), "Snipping area");
@@ -479,6 +480,7 @@ fn controls_picture(dark: bool, scale: u32) -> snip_geometry::Bitmap {
         true,
         false,
         TextTools::Hidden,
+        RecordAction::Hidden,
     )
     .translate(px(8), px(8));
     let ed = markup_toolbar(
@@ -489,6 +491,7 @@ fn controls_picture(dark: bool, scale: u32) -> snip_geometry::Bitmap {
         true,
         true,
         TextTools::Hidden,
+        RecordAction::Hidden,
     )
     .translate(px(8), px(80));
     let pen = flyout(
@@ -550,6 +553,7 @@ fn blur_flyout_picture(dark: bool, look: BlurToolLook) -> snip_geometry::Bitmap 
         true,
         false,
         TextTools::Hidden,
+        RecordAction::Hidden,
     )
     .translate(8, 8);
     let f = flyout(
@@ -710,6 +714,7 @@ fn buttons_with_a_flyout_show_a_chevron() {
                     true,
                     true,
                     TextTools::Hidden,
+                    RecordAction::Hidden,
                 )
                 .translate(8, 8)
             } else {
@@ -927,6 +932,7 @@ fn focused_toolbar_picture(dark: bool, focus: Option<ControlId>) -> snip_geometr
         true,
         false,
         TextTools::Off,
+        RecordAction::Hidden,
     )
     .translate(16, 16);
     let mut p = t.begin().unwrap();

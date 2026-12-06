@@ -111,3 +111,60 @@ fn alt_down_still_opens_the_mode_drop_down() {
     assert!(menu_open(&overlay));
     assert_eq!(tips(&overlay), None);
 }
+
+/// With text recognition enabled, Alt shows TE for Text extractor (prefix-free with Scan
+/// text's TC/TQ/TY) and Alt, T, E opens sub-mode Text extractor (with Back) from the capture
+/// bar; TC remains reachable when Scan text is on.
+#[test]
+fn alt_te_access_key_opens_text_extractor_without_shadowing_scan_text_keys() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    overlay.set_text(true, TextSink::new(|_| {}));
+    overlay.set_video(true, false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    end_fades(&mut overlay);
+    settle_frames(&mut overlay);
+
+    alt_tap(&overlay);
+    assert_eq!(tips(&overlay), Some(vec!["A", "S", "Q", "TE", "M", "X"]));
+    assert!(key(&overlay, u16::from(b'T'), NO_MODS));
+    assert_eq!(tips(&overlay), Some(vec!["TE"]));
+    assert!(key(&overlay, u16::from(b'E'), NO_MODS));
+    assert_eq!(tips(&overlay), None);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.extractor.is_some());
+        assert!(s.return_to_snip.is_some());
+        assert!(s.bar.controls.iter().any(|c| c.id == ControlId::Back));
+    }
+    // Esc returns to Snip mode; Alt+T then E directly also opens Text extractor.
+    assert!(key(&overlay, VK_ESCAPE.0, NO_MODS));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .extractor
+            .is_none()
+    );
+    assert!(key(&overlay, u16::from(b'T'), ALT));
+    assert_eq!(tips(&overlay), Some(vec!["TE"]));
+    assert!(key(&overlay, u16::from(b'E'), NO_MODS));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .extractor
+            .is_some()
+    );
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}

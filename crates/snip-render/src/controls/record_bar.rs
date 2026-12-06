@@ -392,6 +392,26 @@ pub fn record_bar_with_slot(
     )
 }
 
+/// The record bar as it looks while counting down: fitted to `00:00` (`elapsed_ms = 0`,
+/// not paused) with Pause disabled, matching [`ControlBar::enter_counting`] to the pixel.
+pub fn record_bar_counting(
+    zone: Rect,
+    area: Rect,
+    scale_percent: u32,
+    state: &RecordBarState,
+) -> Bar {
+    let slot = record_slot_px(0, false, scale_percent);
+    let mut bar = record_bar_with_slot(zone, area, scale_percent, state, slot);
+    if let Some(c) = bar
+        .controls
+        .iter_mut()
+        .find(|c| c.id == ControlId::RecPause)
+    {
+        c.state = ControlState::Disabled;
+    }
+    bar
+}
+
 /// The Start bar of a recording zone ("Recording toolbar"): the zone's size
 /// ([`ControlId::RecZoneSize`], never a button, its slot fitted to it: [`start_slot_px`]);
 /// the system sound and microphone switches as on the record bar; Close ("Cancel
@@ -573,6 +593,32 @@ pub fn paint_record_bar(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
         return;
     }
     paint_insides(p, view);
+}
+
+/// Paints only the record bar's controls and time slot (no background surface), for use
+/// inside a morphing acrylic pill during the overlay-to-recording hand-off.
+pub(crate) fn paint_record_bar_insides(
+    p: &mut Painter<'_>,
+    bar: &Bar,
+    state: &RecordBarState,
+    dark: bool,
+    accent: [u8; 4],
+) {
+    let view = RecordBarView {
+        bar,
+        state,
+        since_ms: 0,
+        changed: false,
+        dark,
+        accent,
+        surface: Surface::Solid,
+        focus: None,
+        motion: &Motion::SETTLED,
+        animate: false,
+        handover: None,
+        mic_level: 0.0,
+    };
+    paint_insides(p, &view);
 }
 
 /// The record bar of `view` over its surface: its buttons and the time slot.
@@ -1022,6 +1068,31 @@ pub(crate) fn paint_zone_size(
         slot_text_rect(slot, scale_percent),
     );
     p.text(&text, rect, &style, t.icon);
+}
+
+/// The non-interactive red-dot "Record" badge shown on the capture bar when Win+Shift+R
+/// opens instant-record mode in combined capture mode.
+pub(crate) fn paint_instant_record_badge(
+    p: &mut Painter<'_>,
+    slot: RectF,
+    scale_percent: u32,
+    t: &Theme,
+) {
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    let mark = slot_mark_rect(slot, scale_percent);
+    let centre = snip_geometry::PointF {
+        x: (mark.left + mark.right) / 2.0,
+        y: ((slot.top + slot.bottom) / 2.0).round(),
+    };
+    let halo = px(DOT_DIP / 2.0 + HALO_DIP);
+    p.fill_ellipse(centre, halo, halo, fade(t.critical, HALO_ALPHA));
+    let d = px(DOT_DIP / 2.0);
+    p.fill_ellipse(centre, d, d, t.critical);
+    let (style, rect) = (
+        slot_text_style(scale_percent),
+        slot_text_rect(slot, scale_percent),
+    );
+    p.text(super::capture_bar::RECORD_LABEL, rect, &style, t.icon);
 }
 
 /// The column of the front slot's mark (the dot, the pause mark, the zone glyph).

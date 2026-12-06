@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::marks_motion::SelectionMotion;
+use super::record_bar::RecordBarState;
 use super::text_layer::Highlights;
 use super::{
     Bar, Chip, Control, ControlId, ControlState, CopyFade, CopyFades, Flyout, KeyTips, Menu,
@@ -23,7 +24,9 @@ use snip_geometry::design::motion as table;
 use snip_geometry::{Rect, RectF};
 
 use super::looks::Inks;
-use crate::easing::{accelerate, cubic_bezier, decelerate, decelerate_inverse, snipping_reveal};
+use crate::easing::{
+    accelerate, cubic_bezier, decelerate, decelerate_inverse, open, open_inverse, snipping_reveal,
+};
 
 /// How long the mode menu takes to be revealed from its top ([`snipping_reveal`]).
 const MENU_OPEN: Duration = Duration::from_millis(table::LIST_MS);
@@ -335,9 +338,13 @@ impl Presence {
             let mut done = true;
             for i in 0..3 {
                 let (length, curve) = self.category.open[i];
+                let f = self.from.get(i);
+                if (1.0 - f).abs() == 0.0 {
+                    done &= length.is_zero() || elapsed >= length;
+                    continue;
+                }
                 let t = progress(elapsed, length, true, curve);
                 done &= t >= 1.0;
-                let f = self.from.get(i);
                 a.set(i, f + (1.0 - f) * t);
             }
             done
@@ -346,9 +353,13 @@ impl Presence {
             for i in 0..3 {
                 if let Some(to) = self.category.close_to[i] {
                     let (length, curve) = self.category.close[i];
+                    let f = self.from.get(i);
+                    if (to - f).abs() == 0.0 {
+                        done &= length.is_zero() || elapsed >= length;
+                        continue;
+                    }
                     let t = progress(elapsed, length, true, curve);
                     done &= t >= 1.0;
-                    let f = self.from.get(i);
                     a.set(i, f + (to - f) * t);
                 }
             }
@@ -547,6 +558,34 @@ pub struct Blend {
     pub t: f32,
 }
 
+/// How long the standing mark-up toolbar takes to morph into the counting record bar during
+/// combined capture mode's recording hand-off (Fluent ease-out).
+pub const RECORD_MORPH_MS: u64 = 220;
+/// How long the selection outline, brackets and pills take to fade out into the arriving
+/// accent recording border during a recording hand-off.
+pub const MARKS_EXIT_MS: u64 = 167;
+
+/// The standing mark-up toolbar morphing into the counting record bar during combined capture
+/// mode's recording hand-off.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordMorph {
+    /// The standing mark-up toolbar where it stood when Record was pressed.
+    pub from: Arc<Bar>,
+    /// The target counting record bar laid out at its exact screen rectangle.
+    pub to: Arc<Bar>,
+    /// The record bar's initial counting-down state (`00:00`, sound and mic switches).
+    pub state: RecordBarState,
+    /// Eased progress (`decelerate`), 0.0 at `from` to 1.0 at `to`.
+    pub t: f32,
+}
+
+impl RecordMorph {
+    /// Interpolated panel bounds at `self.t` (clamped to `0.0..=1.0`, NaN as `0.0`).
+    pub fn panel(&self) -> RectF {
+        lerp_rect(self.from.rect, self.to.rect, self.t)
+    }
+}
+
 /// The bars' animations at one moment, ready to paint. [`Motion::SETTLED`] paints
 /// everything in its final state. Ghosts are shared, not copied, from frame to frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -632,6 +671,12 @@ pub struct Motion {
     pub ink_fades: Vec<(ControlId, [u8; 4], f32)>,
     /// The selection's marks while they move ([`crate::SelectionAnimations`]).
     pub marks: SelectionMotion,
+    /// Combined capture mode's standing mark-up toolbar morphing into the counting record bar
+    /// during a recording hand-off (`view.exiting`).
+    pub record_morph: Option<RecordMorph>,
+    /// Opacity (`0.0..=1.0`) of the selection's frame/brackets fading out into the arriving
+    /// accent recording border during a recording hand-off (`view.exiting`).
+    pub exiting_marks_fade: Option<f32>,
 }
 
 impl Motion {
@@ -667,6 +712,8 @@ impl Motion {
         flyout_thumb: None,
         ink_fades: Vec::new(),
         marks: SelectionMotion::SETTLED,
+        record_morph: None,
+        exiting_marks_fade: None,
     };
 
     /// The glyph `id` had and how far its change is, while its glyph cross-fades.
@@ -761,7 +808,7 @@ fn same_strip(a: &Bar, b: &Bar) -> bool {
 
 /// How long the capture bar takes to change between its Photo and Video layouts: its panel
 /// closes up or widens, the buttons that stay glide to their places and the switch's raised
-/// pill glides to the side chosen, over the motion table's 250 ms on [`decelerate`], as the
+/// pill glides to the side chosen, over the motion table's 250 ms on [`open`], as the
 /// thumb of the windows' segmented control slides. The buttons that come and go blend in or
 /// out over [`STATE_BLEND`] meanwhile.
 pub const MORPH: Duration = Duration::from_millis(table::NORMAL_MS);
@@ -799,6 +846,7 @@ pub struct Morph {
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
     a + (b - a) * t
 }
 
@@ -944,8 +992,8 @@ impl BarAnimations {
             Some((from, since)) if !relaid(from, new) => {
                 let elapsed = now.saturating_duration_since(*since);
                 if elapsed < MORPH {
-                    let reached = progress(elapsed, MORPH, true, decelerate);
-                    let back = MORPH.mul_f32(decelerate_inverse(1.0 - reached));
+                    let reached = progress(elapsed, MORPH, true, open);
+                    let back = MORPH.mul_f32(open_inverse(1.0 - reached));
                     now.checked_sub(back).unwrap_or(now)
                 } else {
                     now
@@ -960,7 +1008,7 @@ impl BarAnimations {
     fn morph(&self, now: Instant) -> Option<Morph> {
         let (from, since) = self.morph.as_ref()?;
         let elapsed = now.saturating_duration_since(*since);
-        let t = progress(elapsed, MORPH, self.enabled, decelerate);
+        let t = progress(elapsed, MORPH, self.enabled, open);
         (t < 1.0).then(|| Morph {
             from: Arc::clone(from),
             t,
@@ -1215,6 +1263,7 @@ impl BarAnimations {
             )
         };
         let menu = self.menu.live(now);
+        let flyout = self.flyout.live(now);
         let blends = self
             .looks
             .iter()
@@ -1231,8 +1280,8 @@ impl BarAnimations {
             menu_fade: menu.map(|a| a.opacity).filter(|o| *o < 1.0),
             menu_ghost: self.menu.ghost(now),
             blends,
-            flyout_reveal: self.flyout.live(now).map(|a| a.opacity),
-            flyout_slide: self.flyout.live(now).map(|a| a.slide),
+            flyout_reveal: flyout.map(|a| a.opacity),
+            flyout_slide: flyout.map(|a| a.slide),
             flyout_ghost: self.flyout.ghost(now),
             toolbar_entrance: self.toolbar.live(now).map(Entrance::from),
             toolbar_ghost: self.toolbar.ghost(now).map(|(b, a)| (b, a.into())),
@@ -1267,6 +1316,8 @@ impl BarAnimations {
             flyout_thumb: None,
             ink_fades: self.inks.fades(now),
             marks: SelectionMotion::SETTLED,
+            record_morph: None,
+            exiting_marks_fade: None,
         }
     }
 
@@ -1327,7 +1378,7 @@ mod tests {
             scale_percent: 100,
             hdr: false,
         };
-        capture_bar(&m, Mode::Rectangle, false, false, false)
+        capture_bar(&m, Mode::Rectangle, false, false, false, false)
     }
 
     /// Animations that have shown `bar` since a second before `now`: its entrance is over.
@@ -1368,8 +1419,8 @@ mod tests {
     #[test]
     fn the_capture_bar_morphs_between_its_photo_and_video_layouts() {
         let now = Instant::now();
-        let photo = capture_bar(&monitor(), Mode::Rectangle, false, true, false);
-        let video = capture_bar(&monitor(), Mode::Rectangle, false, true, true);
+        let photo = capture_bar(&monitor(), Mode::Rectangle, false, true, false, false);
+        let video = capture_bar(&monitor(), Mode::Rectangle, false, true, true, false);
         assert!(video.rect.width() < photo.rect.width());
         let mut a = settled(&photo, now);
         a.update(&video, None, now);
@@ -1379,7 +1430,7 @@ mod tests {
         assert_eq!(start.panel(&video), RectF::from(photo.rect));
         let photo_side = rect_of(&photo, ControlId::Photo).map(RectF::from);
         assert_eq!(start.pill(&video), photo_side);
-        // ...is most of the way there halfway (decelerate), both still moving...
+        // ...is most of the way there halfway (open), both still moving...
         let half = at(MORPH.as_millis() as u64 / 2).unwrap();
         let w = half.panel(&video).right - half.panel(&video).left;
         assert!(
@@ -1438,6 +1489,7 @@ mod tests {
             false,
             false,
             super::super::TextTools::Hidden,
+            super::super::RecordAction::Hidden,
         );
         let selection = Rect {
             left: 100,
@@ -2099,6 +2151,7 @@ mod tests {
             lines: Arc::new(super::super::WordLines::of(&words)),
             words: Arc::new(words),
             selected: None,
+            hovered: None,
             origin: Point { x: 10, y: 10 },
         }
     }
@@ -2200,5 +2253,29 @@ mod tests {
         assert_eq!(quick_leave(QUICK_LEAVE, true), None);
         // At once with Windows' "Animation effects" off.
         assert_eq!(quick_leave(Duration::ZERO, false), None);
+    }
+
+    #[test]
+    fn record_morph_panel_clamps_out_of_range_and_nan() {
+        let from = Arc::new(bar());
+        let to = Arc::new(bar().translate(40, 20));
+        let state = RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: super::super::RecMic::Off,
+        };
+        let panel_at = |t: f32| {
+            RecordMorph {
+                from: Arc::clone(&from),
+                to: Arc::clone(&to),
+                state,
+                t,
+            }
+            .panel()
+        };
+        assert_eq!(panel_at(-0.5), RectF::from(from.rect));
+        assert_eq!(panel_at(f32::NAN), RectF::from(from.rect));
+        assert_eq!(panel_at(1.5), RectF::from(to.rect));
     }
 }

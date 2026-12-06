@@ -65,7 +65,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                         value
                             .parse::<f64>()
                             .ok()
-                            .filter(|h| *h > 0.0)
+                            .filter(|h| h.is_finite() && *h > 0.0)
                             .ok_or_else(|| format!("--hours takes a number above 0\n\n{USAGE}"))?;
                         hours = true;
                         o.harness.extend([flag.clone(), value.clone()]);
@@ -139,6 +139,8 @@ mod tests {
         assert!(parse(&args(&["--active", "--passive", "--hours", "1"])).is_err());
         assert!(parse(&args(&["--active"])).is_err());
         assert!(parse(&args(&["--active", "--hours", "0"])).is_err());
+        assert!(parse(&args(&["--active", "--hours", "inf"])).is_err());
+        assert!(parse(&args(&["--active", "--hours", "NaN"])).is_err());
         assert!(parse(&args(&["--active", "--hours", "1", "--seconds", "3"])).is_err());
         assert!(parse(&args(&["--help"])).unwrap().help);
     }

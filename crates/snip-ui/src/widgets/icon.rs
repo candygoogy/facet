@@ -1,18 +1,13 @@
-//! Icons: Windows 11's own glyphs (Segoe Fluent Icons) for cards and buttons, the colour
-//! tiles of the settings window's navigation, and snip's app icon, drawn as vectors, so
-//! nothing is decoded when a window opens and they stay sharp at
-//! every scale.
+//! Icons: Windows 11's own glyphs (Segoe Fluent Icons) for navigation, cards and buttons,
+//! and snip's app icon, drawn as vectors, so nothing is decoded when a window opens and they
+//! stay sharp at every scale.
 
 use gpui::{
-    Div, FontWeight, Hsla, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _,
-    div, linear_color_stop, linear_gradient, px, svg,
+    Div, Hsla, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _, div,
+    linear_color_stop, linear_gradient, px, svg,
 };
 
-use crate::theme::{FONT_DISPLAY, FONT_ICONS};
-
-/// The corners of a navigation tile at 24 px, scaled with its size: an icon, not a control,
-/// so it keeps its own rounder shape.
-const TILE_RADIUS: f32 = 6.0;
+use crate::theme::FONT_ICONS;
 
 /// Segoe Fluent Icons' code points used by snip's windows.
 pub mod glyph {
@@ -116,52 +111,41 @@ pub fn glyph(code: &'static str, size: f32) -> Div {
         .child(SharedString::new_static(code))
 }
 
-/// The tile of a settings page in the navigation: each page its own hue, snip's tile family.
+/// A settings page's navigation icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tile {
-    /// General: grey-blue, a gear.
+    /// General.
     General,
-    /// Shortcuts: violet, a keyboard.
+    /// Shortcuts.
     Shortcuts,
-    /// Screenshots: blue, the capture corners.
+    /// Screenshots.
     Screenshots,
-    /// Recording: red, a video camera.
+    /// Recording.
     Recording,
-    /// Text recognition: orange, "Aa".
+    /// Text recognition.
     Text,
-    /// About: green, an "i".
+    /// About.
     About,
 }
 
-/// The `n-gen` mark: a gear of eight spokes.
-const GEAR: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5.2" fill="none" stroke="#fff" stroke-width="1.8"/><g stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M12 4.6v1.6M12 17.8v1.6M4.6 12h1.6M17.8 12h1.6M6.8 6.8l1.1 1.1M16.1 16.1l1.1 1.1M6.8 17.2l1.1-1.1M16.1 7.9l1.1-1.1"/></g><circle cx="12" cy="12" r="1.8" fill="#fff"/></svg>"##;
-/// `n-key`: a keyboard.
-const KEYS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4.5" y="7.5" width="15" height="9.5" rx="2" fill="none" stroke="#fff" stroke-width="1.6"/><g fill="#fff"><rect x="7" y="10" width="1.8" height="1.6" rx=".4"/><rect x="10.1" y="10" width="1.8" height="1.6" rx=".4"/><rect x="13.2" y="10" width="1.8" height="1.6" rx=".4"/><rect x="8.5" y="13.2" width="7" height="1.6" rx=".6"/></g></svg>"##;
-/// `n-shot`: the four corners of a selection around a square.
-const CORNERS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10V6h4M14 6h4v4M18 14v4h-4M10 18H6v-4"/></g><rect x="10" y="10" width="4" height="4" rx="1" fill="#fff"/></svg>"##;
-/// The `t-rec` tile: a video camera with its lens.
-const CAMERA: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4.2" y="7.4" width="11" height="9.2" rx="2.2" fill="none" stroke="#fff" stroke-width="1.8"/><path d="M15.2 10.6l4.2-2.3v7.4l-4.2-2.3z" fill="#fff" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/><circle cx="9.7" cy="12" r="1.7" fill="#fff"/></svg>"##;
-/// `n-about`: an "i".
-const INFO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="8" r="1.4" fill="#fff"/><rect x="10.9" y="10.6" width="2.2" height="7" rx="1.1" fill="#fff"/></svg>"##;
 /// The app icon's mark (the `snip` symbol, 48 units): heavier corners, a centre.
 const APP_MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><g fill="none" stroke="#fff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V12h8"/><path d="M28 12h8v8"/><path d="M36 28v8h-8"/><path d="M20 36h-8v-8"/></g><rect x="19" y="19" width="10" height="10" rx="2.5" fill="#fff" fill-opacity=".92"/></svg>"##;
 
 impl Tile {
-    /// The gradient, top-left to bottom-right.
-    fn colours(self) -> (u32, u32) {
+    /// WinUI 3 Segoe Fluent Icons glyph for this settings page.
+    pub fn glyph(self) -> &'static str {
         match self {
-            Tile::General => (0x8e9bb3, 0x4b5874),
-            Tile::Shortcuts => (0xa98bff, 0x5b3fd6),
-            Tile::Screenshots => (0x4cc2ff, 0x0067c0),
-            Tile::Recording => (0xff8a8a, 0xd9404f),
-            Tile::Text => (0xffb35c, 0xe8590c),
-            Tile::About => (0x5ee0b8, 0x0b8f73),
+            Tile::General => glyph::SETTINGS,
+            Tile::Shortcuts => glyph::KEYBOARD,
+            Tile::Screenshots => glyph::CAMERA,
+            Tile::Recording => glyph::VIDEO,
+            Tile::Text => glyph::FONT,
+            Tile::About => glyph::INFO,
         }
     }
 }
 
-/// A rounded square in a diagonal gradient with the light from above (the `#is`
-/// gloss), holding `mark`.
+/// A rounded square in a diagonal gradient for the app icon.
 fn tile_base(size: f32, radius: f32, (from, to): (u32, u32)) -> Div {
     let from: Hsla = gpui::rgb(from).into();
     let to: Hsla = gpui::rgb(to).into();
@@ -188,7 +172,7 @@ fn tile_base(size: f32, radius: f32, (from, to): (u32, u32)) -> Div {
         )
 }
 
-/// A white mark centred on a tile.
+/// A white mark centred on the app icon.
 fn mark(data: &'static [u8], size: f32) -> impl IntoElement {
     div()
         .absolute()
@@ -199,70 +183,16 @@ fn mark(data: &'static [u8], size: f32) -> impl IntoElement {
         .child(svg().data(data).size(px(size)).text_color(Hsla::white()))
 }
 
-/// The colour tile of a navigation item, `size` px square (24 in the navigation).
-#[derive(IntoElement)]
-pub struct NavTile {
-    tile: Tile,
-    size: f32,
-}
-
-impl NavTile {
-    /// `tile` at `size` px.
-    pub fn new(tile: Tile, size: f32) -> NavTile {
-        NavTile { tile, size }
-    }
-}
-
-impl RenderOnce for NavTile {
-    fn render(self, _: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
-        let size = self.size;
-        let base = tile_base(size, size * TILE_RADIUS / 24.0, self.tile.colours());
-        match self.tile {
-            Tile::General => base.child(mark(GEAR, size)),
-            Tile::Shortcuts => base.child(mark(KEYS, size)),
-            Tile::Screenshots => base.child(mark(CORNERS, size)),
-            Tile::Recording => base.child(mark(CAMERA, size)),
-            Tile::About => base.child(mark(INFO, size)),
-            // Text in an SVG needs its fonts; the real font draws "Aa" sharper anyway.
-            Tile::Text => base.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_DISPLAY)
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(size * 11.0 / 24.0))
-                    .line_height(px(size))
-                    .text_color(Hsla::white())
-                    .child("Aa"),
-            ),
-        }
-    }
-}
-
-/// snip's app icon, `size` px square, as `assets/snip.ico` shows it, with its soft blue
-/// shadow when `lifted`.
+/// snip's app icon, `size` px square, as `assets/snip.ico` shows it.
 #[derive(IntoElement)]
 pub struct AppIcon {
     size: f32,
-    lifted: bool,
 }
 
 impl AppIcon {
     /// The icon at `size` px.
     pub fn new(size: f32) -> AppIcon {
-        AppIcon {
-            size,
-            lifted: false,
-        }
-    }
-
-    /// With a soft shadow beneath, as on About's card.
-    pub fn lifted(mut self) -> AppIcon {
-        self.lifted = true;
-        self
+        AppIcon { size }
     }
 }
 
@@ -272,8 +202,6 @@ impl RenderOnce for AppIcon {
         // The symbol's square is 44 of 48 units, rounded 11.
         let inner = s * 44.0 / 48.0;
         let radius = s * 11.0 / 48.0;
-        let shadow = gpui::BoxShadow::new(px(0.0), px(s / 8.0), gpui::rgba(0x0050b44d).into())
-            .blur_radius(px(s * 18.0 / 64.0));
         div()
             .flex_none()
             .size(px(s))
@@ -282,7 +210,6 @@ impl RenderOnce for AppIcon {
             .justify_center()
             .child(
                 tile_base(inner, radius, (0x4cc2ff, 0x0067c0))
-                    .when_lifted(self.lifted, shadow)
                     // The rim: a faint white line just inside the edge.
                     .child(
                         div()
@@ -294,20 +221,5 @@ impl RenderOnce for AppIcon {
                     )
                     .child(mark(APP_MARK, inner * 48.0 / 44.0)),
             )
-    }
-}
-
-/// A shadow only when asked.
-trait WhenLifted {
-    fn when_lifted(self, lifted: bool, shadow: gpui::BoxShadow) -> Self;
-}
-
-impl WhenLifted for Div {
-    fn when_lifted(self, lifted: bool, shadow: gpui::BoxShadow) -> Div {
-        if lifted {
-            self.shadow(vec![shadow])
-        } else {
-            self
-        }
     }
 }

@@ -12,19 +12,25 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use snip_geometry::{Layout, Mode, Rect, dip_to_px};
+use snip_geometry::{Layout, Mode, Rect, Selection, dip_to_px};
 use snip_render::{
     Bar, BarToast, ControlId, ControlState, ExtractorView, MarkupView, Motion, NO_WINDOWS_TEXT,
-    OverlayView, ToastAnchor, ToastKind, ToastMessage, ToastText, bar_toast, extractor_glow,
-    lasting_toast_clock, measure_toast_text, prepare_toast, toast_gone, toast_leaves, toast_moving,
-    toast_side,
+    OverlayView, ToastAnchor, ToastKind, ToastMessage, ToastText, bar_toast, extractor_bar,
+    extractor_glow, lasting_toast_clock, measure_toast_text, prepare_toast, toast_gone,
+    toast_leaves, toast_moving, toast_side,
 };
 use snip_text::without_line_breaks;
 
 use tracing::{info, warn};
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
-use super::{DIM, EXTRACT_TIMER, OverlayResult, Session, State, region_bounds};
+use super::access_keys::AccessKeys;
+use super::{
+    DIM, EXTRACT_TIMER, HANDLE_REACH_DIP, OverlayResult, Scan, Session, StartedOver, State, Tip,
+    region_bounds, release_looks,
+};
+use crate::markup::{Markup, text_tools_for};
 use crate::scan_state::AfterScan;
 use crate::text_actions::{DRAG_TO_SELECT, TextActions, TextState, message_text, status_kind};
 
@@ -61,6 +67,17 @@ pub(super) enum Found {
     Text,
     /// None, or the recognition failed: its status ([`snip_text::NO_TEXT`] or why).
     Status(String),
+}
+
+/// What Snip mode held before entering Text extractor from the capture bar, kept for Back
+/// and Esc ([`State::open_extractor`], [`State::close_extractor`]).
+pub(super) struct ReturnToSnip {
+    pub(super) capture_bar: Bar,
+    pub(super) selection: Selection,
+    pub(super) markup: Markup,
+    pub(super) quick_markup: bool,
+    pub(super) words: Option<(TextState, Scan)>,
+    pub(super) start_over: Option<StartedOver>,
 }
 
 /// The Text extractor's state after a drag.
@@ -379,6 +396,188 @@ pub(super) fn extraction_moving(s: &Session, now: Instant) -> bool {
 }
 
 impl State {
+    /// Opens Text extractor mode from the Snip capture bar: saves the current capture bar,
+    /// selection and markup state for Back/Esc, switches to a fresh Rectangle drag with
+    /// `extractor_bar(..., can_return = true)` using the remembered `[text]` extractor
+    /// switches.
+    pub(super) fn open_extractor(&mut self) {
+        if !self.text.enabled() {
+            return;
+        }
+        let Some(s) = &mut self.session else { return };
+        if s.extractor.is_some() || s.picker.is_some() || s.video || s.press.is_some() {
+            return;
+        }
+        s.markup.close_flyout();
+        let mut capture_bar = s.bar.clone();
+        release_looks(&mut capture_bar);
+        capture_bar.hover(None);
+        capture_bar.close_menu();
+        let monitor = self.layout.nearest(centre_of(capture_bar.rect)).clone();
+        let reach = dip_to_px(HANDLE_REACH_DIP, monitor.scale_percent);
+        let words = if s.scan.words {
+            Some((self.text.take(), std::mem::take(&mut s.scan)))
+        } else {
+            self.text.cancel();
+            s.scan = Scan::default();
+            None
+        };
+        let fresh_selection =
+            Selection::new(Mode::Rectangle, self.layout.clone(), Vec::new(), reach);
+        let mut fresh_markup = Markup::new(self.layout.virtual_bounds(), self.markup_style);
+        fresh_markup.set_text_tools(text_tools_for(self.text.enabled()));
+        let saved_selection = std::mem::replace(&mut s.selection, fresh_selection);
+        let saved_markup = std::mem::replace(&mut s.markup, fresh_markup);
+        let saved_quick_markup = std::mem::replace(&mut s.quick_markup, false);
+        let saved_start_over = s.start_over.take();
+        s.return_to_snip = Some(ReturnToSnip {
+            capture_bar,
+            selection: saved_selection,
+            markup: saved_markup,
+            quick_markup: saved_quick_markup,
+            words,
+            start_over: saved_start_over,
+        });
+        let options = self.extractor_options;
+        s.extractor = Some(options);
+        s.extraction = Extraction::default();
+        s.magnetic.end_drag();
+        s.nudged_until = None;
+        s.bar = extractor_bar(
+            &monitor,
+            options.auto_copy,
+            options.remove_line_breaks,
+            false,
+            true,
+        );
+        s.toast = None;
+        s.copied.clear();
+        s.focus = None;
+        s.flyout_focus = None;
+        s.tip = Tip::default();
+        s.access = AccessKeys::default();
+        s.ink = None;
+        s.markup_at = None;
+        s.highlight_shown = None;
+        self.hide_hint();
+        self.arm_tip(None);
+        self.arm_extract_timer(Instant::now());
+        for w in &mut self.windows {
+            w.forget_marks();
+        }
+        let pointer = (self.pointer_now)();
+        if let Some(s) = &mut self.session {
+            s.bar.hover(pointer);
+        }
+        self.redraw();
+    }
+
+    /// Back, or Esc when idle in sub-mode Text extractor: clears any extractor scan, words,
+    /// glow and toast, and restores the saved Snip capture bar, selection and markup state.
+    pub(super) fn close_extractor(&mut self) {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.return_to_snip.is_none())
+        {
+            return;
+        }
+        self.cancel_scan();
+        let Some(s) = &mut self.session else { return };
+        let Some(ret) = s.return_to_snip.take() else {
+            return;
+        };
+        s.extractor = None;
+        s.extraction = Extraction::default();
+        s.magnetic.end_drag();
+        s.nudged_until = None;
+        s.bar = ret.capture_bar;
+        s.selection = ret.selection;
+        s.markup = ret.markup;
+        s.quick_markup = ret.quick_markup;
+        s.start_over = ret.start_over;
+        match ret.words {
+            Some((state, mut scan)) => {
+                scan.shared.revision = scan.shared.revision.max(s.scan.shared.revision) + 1;
+                s.scan = scan;
+                self.text.restore(state);
+            }
+            None => {
+                s.scan = Scan::default();
+                s.markup.set_scanning(false);
+                s.markup.set_scan_text(false);
+            }
+        }
+        s.toast = None;
+        s.copied.clear();
+        s.focus = None;
+        s.flyout_focus = None;
+        s.tip = Tip::default();
+        s.access = AccessKeys::default();
+        if s.press.take().is_some() {
+            // SAFETY: plain call; releasing a capture we do not hold does nothing.
+            let _ = unsafe { ReleaseCapture() };
+        }
+        s.drag = None;
+        s.ink = None;
+        s.markup_at = None;
+        s.highlight_shown = None;
+        self.hide_hint();
+        self.arm_tip(None);
+        self.reset_latches();
+        self.arm_extract_timer(Instant::now());
+        for w in &mut self.windows {
+            w.forget_marks();
+        }
+        let pointer = (self.pointer_now)();
+        if let Some(s) = &mut self.session {
+            s.bar.hover(pointer);
+            s.markup.hover(pointer);
+        }
+        self.redraw();
+    }
+
+    /// Esc in sub-mode Text extractor while an extraction, glow or words are active: clears
+    /// them and returns `true` so the next Esc returns to Snip mode. Returns `false` when
+    /// already idle.
+    pub(super) fn clear_active_extraction(&mut self) -> bool {
+        let active = self.session.as_ref().is_some_and(|s| {
+            s.selection.region().is_some()
+                || s.selection.dragging_rect().is_some()
+                || s.extraction.shown
+                || s.extraction.glow.is_some()
+                || s.extraction.pending.is_some()
+                || s.scan.reading.is_some()
+                || matches!(
+                    self.text.state(),
+                    TextState::Running { .. } | TextState::Ready { .. }
+                )
+        });
+        if !active {
+            return false;
+        }
+        self.cancel_scan();
+        let Some(s) = &mut self.session else {
+            return true;
+        };
+        s.markup.set_scanning(false);
+        s.markup.set_scan_text(false);
+        let _ = s.selection.clear();
+        s.extraction = Extraction::default();
+        s.magnetic.end_drag();
+        set_state(&mut s.bar, ControlId::CopyAllText, ControlState::Disabled);
+        s.toast = None;
+        if s.press.take().is_some() {
+            // SAFETY: plain call; releasing a capture we do not hold does nothing.
+            let _ = unsafe { ReleaseCapture() };
+        }
+        s.drag = None;
+        self.reset_latches();
+        self.arm_extract_timer(Instant::now());
+        self.redraw();
+        true
+    }
+
     /// The extractor's rectangle was dragged: it glows while its text is recognised,
     /// without QR codes, as Scan text reads a selection. "Copy all text" waits for the words.
     pub(super) fn extract(&mut self) {
@@ -538,7 +737,7 @@ impl State {
         }
         // What the notice says now, if anything: a window hiding itself from screenshots
         // first, for as long as the overlay shows; then Window mode with none to pick.
-        let wanted = if s.picker.is_some() || popup {
+        let wanted = if s.picker.is_some() || s.extractor.is_some() || popup {
             None
         } else if let Some(hidden) = &s.hidden {
             Some(hidden)
@@ -695,6 +894,7 @@ impl State {
             }
             _ => return,
         };
+        self.extractor_options = *o;
         self.extractor_changed = Some(*o);
         let state = if on {
             ControlState::Checked

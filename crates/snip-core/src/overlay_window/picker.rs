@@ -19,6 +19,7 @@ impl State {
             return;
         };
         s.markup.close_flyout();
+        s.magnetic.end_drag();
         let mut capture_bar = s.bar.clone();
         release_looks(&mut capture_bar);
         capture_bar.hover(None);

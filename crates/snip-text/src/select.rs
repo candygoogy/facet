@@ -32,10 +32,17 @@ pub fn word_at(r: &Recognised, p: PointF) -> Option<WordIndex> {
 
 /// The word nearest `p` (distance 0 inside a word); the first in reading order on a tie.
 fn nearest(r: &Recognised, p: PointF) -> Option<WordIndex> {
-    indexed(r)
-        .map(|(i, w)| (i, distance_sq(&w.rect, p)))
-        .reduce(|best, cur| if cur.1 < best.1 { cur } else { best })
-        .map(|(i, _)| i)
+    let mut best: Option<(WordIndex, f32)> = None;
+    for (i, w) in indexed(r) {
+        let d = distance_sq(&w.rect, p);
+        if d == 0.0 {
+            return Some(i);
+        }
+        if best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((i, d));
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 /// The words from the one nearest `from` to the one nearest `to`, inclusive, the first in
@@ -48,8 +55,22 @@ pub fn select_range(r: &Recognised, from: PointF, to: PointF) -> Option<(WordInd
 
 /// The first and the last word. `None` when there are no words.
 pub fn select_all(r: &Recognised) -> Option<(WordIndex, WordIndex)> {
-    let first = indexed(r).next()?.0;
-    let last = indexed(r).last()?.0;
+    let first = r
+        .lines
+        .iter()
+        .enumerate()
+        .find(|(_, l)| !l.words.is_empty())
+        .map(|(line, _)| WordIndex { line, word: 0 })?;
+    let last = r
+        .lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, l)| !l.words.is_empty())
+        .map(|(line, l)| WordIndex {
+            line,
+            word: l.words.len() - 1,
+        })?;
     Some((first, last))
 }
 
@@ -138,6 +159,11 @@ mod tests {
     fn select_all_spans_every_word() {
         assert_eq!(select_all(&two_lines()), Some((at(0, 0), at(1, 2))));
         assert_eq!(select_all(&Recognised::default()), None);
+        // Empty leading and trailing lines are skipped cleanly.
+        let padded = Recognised {
+            lines: vec![line(&[]), line(&["only"]), line(&[])],
+        };
+        assert_eq!(select_all(&padded), Some((at(1, 0), at(1, 0))));
     }
 
     #[test]

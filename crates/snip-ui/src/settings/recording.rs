@@ -48,9 +48,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             // `SettingTitle_AutoSaveRecordingsLocation`; with auto-save off, as the
             // Screenshots page says it.
             line: if r.auto_save {
-                "Screen recordings are saved to".into()
+                "Screen recordings save here".into()
             } else {
-                "Automatic save is off: screen recordings are only copied".into()
+                "Auto-save is off: recordings are only copied".into()
             },
             set: |s, folder| s.recording.folder = folder,
             clear: |s| s.recording.folder.clear(),
@@ -69,10 +69,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     )
     .icon(glyph::SAVE)
-    .description(
-        "To the folder above, not copied. Off copies each one to the clipboard and keeps it a \
-         day",
-    );
+    .description("Save to the folder above; off copies to the clipboard for 24 hours");
 
     let enabled = switch_card(
         model,
@@ -85,7 +82,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     )
     .icon(glyph::VIDEO)
     .description(format!(
-        "Off hides recording everywhere and leaves {record_key} to Windows"
+        "Off hides recording and leaves {record_key} to Windows"
     ));
 
     // `RecordingWithSystemAudioByDefault`, `RecordingWithMicrophoneByDefault`.
@@ -99,7 +96,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     )
     .icon(glyph::VOLUME)
-    .description("Included by default when a screen recording starts");
+    .description("Record system audio by default");
     let microphone = switch_card(
         model,
         "recording.microphone",
@@ -110,12 +107,12 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     )
     .icon(glyph::MICROPHONE)
-    .description("Included by default when a screen recording starts");
+    .description("Record microphone audio by default");
 
     let frame_rate = SettingsCard::new("recording.fps.card", "Frame rate")
         .icon(glyph::SPEED)
         .disabled(off)
-        .description("60 moves more smoothly; 30 makes smaller files")
+        .description("60 fps is smoother; 30 fps makes smaller files")
         .child(select_control(
             model,
             "recording.fps",
@@ -148,15 +145,15 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     )
     .icon(glyph::STOPWATCH)
-    .description("3-2-1 before recording: time to get ready after Start");
+    .description("Show a 3-2-1 countdown before recording starts");
     let after_stop = SettingsCard::new("recording.after_stop.card", "After a recording")
         .icon(glyph::PLAY)
         .disabled(off)
         .description(if r.after_stop == AfterStop::Notify {
             // The notice is the preview set on the General page.
-            "When you stop it; the notification follows General \u{203a} Notifications"
+            "Follows General \u{203a} Notifications"
         } else {
-            "When you stop it; one that stops by itself still says why"
+            "Open for review when you stop recording"
         })
         .child(select_control(
             model,

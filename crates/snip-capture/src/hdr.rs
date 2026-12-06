@@ -5,6 +5,8 @@
 //! so that level is what becomes white here. Brighter values are clipped, each channel on its
 //! own, and values below 0 (colours outside sRGB) become 0.
 
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
 /// scRGB 1.0 in nits.
 const SCRGB_ONE_NITS: f32 = 80.0;
 
@@ -70,38 +72,73 @@ fn half_to_f32(h: u16) -> f32 {
 
 /// [`scrgb_to_srgb8`] for every half-float value at once, for converting whole frames fast.
 pub(crate) struct HalfToSrgb8 {
-    colour: Vec<u8>,
-    alpha: Vec<u8>,
+    colour: Box<[u8; 65_536]>,
+    alpha: &'static [u8; 65_536],
+}
+
+fn alpha_table() -> &'static [u8; 65_536] {
+    static ALPHA: OnceLock<Box<[u8; 65_536]>> = OnceLock::new();
+    ALPHA.get_or_init(|| {
+        let v: Vec<u8> = (0..=u16::MAX).map(|h| alpha8(half_to_f32(h))).collect();
+        // SAFETY-FREE: `0..=u16::MAX` has length 65_536.
+        v.into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!())
+    })
 }
 
 impl HalfToSrgb8 {
+    /// The tables for one SDR white level, cached for the most recent white level so
+    /// repeated HDR freezes do not recompute 65,536 sRGB curves.
+    pub(crate) fn for_white_level(sdr_white_nits: f32) -> Arc<Self> {
+        static CACHE: Mutex<Option<(u32, Arc<HalfToSrgb8>)>> = Mutex::new(None);
+        let key = white_scale(sdr_white_nits).to_bits();
+        {
+            let guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((cached_key, table)) = guard.as_ref()
+                && *cached_key == key
+            {
+                return Arc::clone(table);
+            }
+        }
+        let table = Arc::new(HalfToSrgb8::new(sdr_white_nits));
+        let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some((key, Arc::clone(&table)));
+        table
+    }
+
     /// The tables for one SDR white level.
     pub(crate) fn new(sdr_white_nits: f32) -> Self {
         let white = white_scale(sdr_white_nits);
-        let colour = (0..=u16::MAX)
+        let v: Vec<u8> = (0..=u16::MAX)
             .map(|h| encode(half_to_f32(h) / white))
             .collect();
-        let alpha = (0..=u16::MAX).map(|h| alpha8(half_to_f32(h))).collect();
-        HalfToSrgb8 { colour, alpha }
+        let colour: Box<[u8; 65_536]> = v
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        HalfToSrgb8 {
+            colour,
+            alpha: alpha_table(),
+        }
     }
 
     /// Converts one row: `src` holds `R16G16B16A16_FLOAT` pixels as little-endian bytes,
     /// `dst` receives BGRA8 pixels. Stops at the shorter of the two.
     pub(crate) fn convert_row(&self, src: &[u8], dst: &mut [u8]) {
-        let half = |px: &[u8; 8], i: usize| usize::from(u16::from_le_bytes([px[i], px[i + 1]]));
+        let colour = &*self.colour;
+        let alpha = self.alpha;
         for (s, d) in src
             .as_chunks::<8>()
             .0
             .iter()
             .zip(dst.as_chunks_mut::<4>().0.iter_mut())
         {
-            let at = |i: usize, table: &[u8]| table.get(half(s, i)).copied().unwrap_or(0);
-            *d = [
-                at(4, &self.colour),
-                at(2, &self.colour),
-                at(0, &self.colour),
-                at(6, &self.alpha),
-            ];
+            let r = usize::from(u16::from_le_bytes([s[0], s[1]]));
+            let g = usize::from(u16::from_le_bytes([s[2], s[3]]));
+            let b = usize::from(u16::from_le_bytes([s[4], s[5]]));
+            let a = usize::from(u16::from_le_bytes([s[6], s[7]]));
+            *d = [colour[b], colour[g], colour[r], alpha[a]];
         }
     }
 }
@@ -162,5 +199,14 @@ mod tests {
             );
             assert_eq!(*px, [f[2], f[1], f[0], f[3]], "pixel {i}");
         }
+    }
+
+    #[test]
+    fn table_cache_reuses_same_white_level_and_updates_on_change() {
+        let a = HalfToSrgb8::for_white_level(200.0);
+        let b = HalfToSrgb8::for_white_level(200.0);
+        assert!(Arc::ptr_eq(&a, &b));
+        let c = HalfToSrgb8::for_white_level(240.0);
+        assert!(!Arc::ptr_eq(&a, &c));
     }
 }

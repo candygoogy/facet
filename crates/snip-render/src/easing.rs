@@ -1,5 +1,6 @@
-//! Easing curves: Windows 11's Fluent motion, [`decelerate`] for what enters or opens and
-//! [`accelerate`] for what leaves or closes, and the curves measured on Snipping Tool's
+//! Easing curves: Windows 11's Fluent motion, [`decelerate`] for what enters or opens,
+//! [`accelerate`] for what leaves or closes, [`open`] and [`move_curve`] for settling
+//! positional/size morphs and layout motion, and the curves measured on Snipping Tool's
 //! overlay, [`snipping_dim`] and [`snipping_reveal`].
 
 /// The cubic Bézier easing curve from (0, 0) to (1, 1) with control points (`x1`, `y1`) and
@@ -27,13 +28,34 @@ pub fn decelerate(t: f32) -> f32 {
 /// The inverse of [`decelerate`]: the time at which it reaches `v`.
 pub fn decelerate_inverse(v: f32) -> f32 {
     // A Bézier easing curve's inverse swaps the coordinates of its control points.
-    cubic_bezier(0.0, 0.0, 1.0, 0.0, v)
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::DECELERATE;
+    cubic_bezier(y1, x1, y2, x2, v)
 }
 
 /// Fluent's accelerate curve, `cubic-bezier(0.7, 0, 1, 0.5)`: slow at first, then
 /// leaving quickly. For things leaving or closing.
 pub fn accelerate(t: f32) -> f32 {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::ACCELERATE;
+    cubic_bezier(x1, y1, x2, y2, t)
+}
+
+/// Gentle start, soft landing (`cubic-bezier(0.2, 0, 0.1, 1)`): for folds, pages, gliding
+/// selection and bar morphs.
+pub fn open(t: f32) -> f32 {
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
+    cubic_bezier(x1, y1, x2, y2, t)
+}
+
+/// The inverse of [`open`]: the time at which it reaches `v`.
+pub fn open_inverse(v: f32) -> f32 {
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
+    cubic_bezier(y1, x1, y2, x2, v)
+}
+
+/// Even ease in and out (`cubic-bezier(0.33, 0, 0.67, 1)`): for heights or positions closing
+/// or moving with layout.
+pub fn move_curve(t: f32) -> f32 {
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::MOVE;
     cubic_bezier(x1, y1, x2, y2, t)
 }
 
@@ -271,10 +293,13 @@ mod tests {
 
     type Curve = fn(f32) -> f32;
 
-    const CURVES: [(&str, Curve); 5] = [
+    const CURVES: [(&str, Curve); 8] = [
         ("decelerate", decelerate),
         ("accelerate", accelerate),
         ("decelerate_inverse", decelerate_inverse),
+        ("open", open),
+        ("open_inverse", open_inverse),
+        ("move_curve", move_curve),
         ("snipping_dim", snipping_dim),
         ("snipping_reveal", snipping_reveal),
     ];
@@ -383,6 +408,44 @@ mod tests {
         for i in 0..=100 {
             let t = i as f32 / 100.0;
             let back = decelerate_inverse(decelerate(t));
+            assert!((back - t).abs() < 2e-3, "{t} -> {back}");
+        }
+    }
+
+    #[test]
+    fn open_and_move_curves_match_endpoints_and_monotonicity() {
+        assert_eq!(open(0.0), 0.0);
+        assert_eq!(open(1.0), 1.0);
+        assert_eq!(move_curve(0.0), 0.0);
+        assert_eq!(move_curve(1.0), 1.0);
+        assert!(
+            (open(0.088) - 0.10).abs() < 0.015,
+            "open(0.088) = {}",
+            open(0.088)
+        );
+        assert!(
+            (move_curve(0.5) - 0.50).abs() < 1e-3,
+            "move_curve(0.5) = {}",
+            move_curve(0.5)
+        );
+        for (name, curve) in [("open", open as Curve), ("move_curve", move_curve as Curve)] {
+            let mut prev = curve(0.0);
+            for i in 1..=100 {
+                let v = curve(i as f32 / 100.0);
+                assert!(
+                    v > prev,
+                    "{name} not strictly rising at {i}/100: {prev} -> {v}"
+                );
+                prev = v;
+            }
+        }
+    }
+
+    #[test]
+    fn open_inverse_undoes_open() {
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            let back = open_inverse(open(t));
             assert!((back - t).abs() < 2e-3, "{t} -> {back}");
         }
     }

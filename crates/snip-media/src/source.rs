@@ -39,7 +39,6 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
     MonitorFromPoint, MonitorFromWindow,
 };
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -49,7 +48,7 @@ use windows::core::{IInspectable, Interface};
 
 use crate::convert::{Converter, shader_view, target_view, texture_desc};
 use crate::device::{GraphicsDevice, MediaError, SourceFrame, dev_err};
-use crate::timeline::{TICKS_PER_SECOND, Ticks};
+use crate::timeline::Ticks;
 
 /// Frames handed out before a texture is drawn into again: a frame's texture stays as it is
 /// while the next `RING - 1` frames are made. Copy it to keep it longer.
@@ -326,14 +325,7 @@ fn colours_of(h: HMONITOR) -> Colours {
 
 /// Now, in the clock of Graphics Capture's `SystemRelativeTime` (QPC, 100 ns).
 fn now_ticks() -> Ticks {
-    let (mut count, mut freq) = (0i64, 0i64);
-    // SAFETY: both pointers are valid; the calls cannot fail on Windows XP or later.
-    let ok = unsafe { QueryPerformanceCounter(&mut count) }.is_ok()
-        && unsafe { QueryPerformanceFrequency(&mut freq) }.is_ok();
-    if !ok || freq <= 0 {
-        return 0;
-    }
-    (i128::from(count) * i128::from(TICKS_PER_SECOND) / i128::from(freq)) as Ticks
+    crate::audio::now()
 }
 
 fn size_of_rect(r: Rect) -> Size {
@@ -445,8 +437,46 @@ impl Source {
             pool_size,
         )
         .map_err(err("Direct3D11CaptureFramePool"))?;
-        // The free-threaded pool and the item raise their events on Windows' own threads; both
-        // only wake `next`, and one pending wake is enough.
+        let session = match pool.CreateCaptureSession(&item) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = pool.Close();
+                return Err(dev_err("CreateCaptureSession", &e));
+            }
+        };
+        // Refused on older Windows; the capture still works, with the border or pointer.
+        if session.SetIsBorderRequired(false).is_err() {
+            tracing::warn!("the capture border cannot be turned off");
+        }
+        if session.SetIsCursorCaptureEnabled(pointer).is_err() {
+            tracing::warn!("the pointer setting was refused (asked {pointer})");
+        }
+        // SAFETY: a plain getter on a live device.
+        let context = match unsafe { d3d.GetImmediateContext() } {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = session.Close();
+                let _ = pool.Close();
+                return Err(dev_err("GetImmediateContext", &e));
+            }
+        };
+        let ring = match (0..RING)
+            .map(|_| {
+                let t = frame_texture(&d3d, video)?;
+                let v = target_view(&d3d, &t)?;
+                Ok((t, v))
+            })
+            .collect::<Result<Vec<_>, MediaError>>()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = session.Close();
+                let _ = pool.Close();
+                return Err(e);
+            }
+        };
+        // Register events only once all fallible D3D setup has succeeded so Source's Drop
+        // always unregisters tokens and closes session/pool on any later failure.
         let (wake, woken) = mpsc::sync_channel::<()>(1);
         let frame_wake = wake.clone();
         let interrupt_wake = wake.clone();
@@ -469,30 +499,6 @@ impl Source {
                 }),
             )
             .ok();
-        let session = match pool.CreateCaptureSession(&item) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = pool.Close();
-                return Err(dev_err("CreateCaptureSession", &e));
-            }
-        };
-        // Refused on older Windows; the capture still works, with the border or pointer.
-        if session.SetIsBorderRequired(false).is_err() {
-            tracing::warn!("the capture border cannot be turned off");
-        }
-        if session.SetIsCursorCaptureEnabled(pointer).is_err() {
-            tracing::warn!("the pointer setting was refused (asked {pointer})");
-        }
-        // SAFETY: a plain getter on a live device.
-        let context =
-            unsafe { d3d.GetImmediateContext() }.map_err(|e| dev_err("GetImmediateContext", &e))?;
-        let ring = (0..RING)
-            .map(|_| {
-                let t = frame_texture(&d3d, video)?;
-                let v = target_view(&d3d, &t)?;
-                Ok((t, v))
-            })
-            .collect::<Result<Vec<_>, MediaError>>()?;
         let watch = Watch::new(matches!(kind, Kind::Window { .. }));
         let source = Source {
             pool,

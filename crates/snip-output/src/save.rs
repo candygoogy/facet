@@ -1,6 +1,7 @@
 //! Writing a picture to a file, and the Save as dialog.
 
 use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -90,10 +91,19 @@ fn save(
 }
 
 /// A name in `folder` that no other save of this process uses at the same time.
+///
+/// Long file names (or names carrying a separator) fall back to a short temporary name so
+/// saving near Windows' 260-character path limit does not fail on the temporary file when the
+/// target path itself fits.
 fn temporary_path(folder: &Path, name: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    folder.join(format!("~{name}.{}-{n}.facet-tmp", std::process::id()))
+    let pid = std::process::id();
+    if name.len() <= 64 && !name.contains(['\\', '/']) {
+        folder.join(format!("~{name}.{pid}-{n}.facet-tmp"))
+    } else {
+        folder.join(format!("~{pid}-{n}.facet-tmp"))
+    }
 }
 
 /// Writes `bytes` to a file that must not exist yet, and flushes it to the disk.
@@ -121,7 +131,7 @@ pub fn save_as_dialog_in(
     folder: Option<&Path>,
 ) -> Option<(PathBuf, ImageFormat)> {
     let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
-    let folder_name = folder.map(|f| wide(&f.to_string_lossy()));
+    let folder_name = folder.map(wide_path);
     let png_name = wide("PNG file");
     let png_spec = wide("*.png");
     let jpg_name = wide("JPEG file");
@@ -198,7 +208,7 @@ fn save_one_type(
     extension: &str,
 ) -> Option<PathBuf> {
     let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
-    let folder_name = wide(&folder.to_string_lossy());
+    let folder_name = wide_path(folder);
     let type_name = wide(type_name);
     let spec = wide(spec);
     let extension = wide(extension);
@@ -240,20 +250,26 @@ fn save_one_type(
     }
 }
 
-/// The format a file extension names.
 /// The picture format a file's extension names (`.png`, `.jpg`, `.jpeg`, any case).
 pub fn format_of(path: &Path) -> Option<ImageFormat> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some(ImageFormat::Png),
-        "jpg" | "jpeg" => Some(ImageFormat::Jpg),
-        _ => None,
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some(ImageFormat::Png)
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some(ImageFormat::Jpg)
+    } else {
+        None
     }
 }
 
 /// `s` as a NUL-terminated UTF-16 string.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+/// `p` as a NUL-terminated UTF-16 string without lossy UTF-8 conversion.
+fn wide_path(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain([0]).collect()
 }
 
 #[cfg(test)]
@@ -335,5 +351,40 @@ mod tests {
             );
             assert_eq!(files, [name], "{format:?}");
         }
+    }
+
+    #[test]
+    fn format_of_matches_case_insensitively() {
+        assert_eq!(format_of(Path::new("a.png")), Some(ImageFormat::Png));
+        assert_eq!(format_of(Path::new("a.PNG")), Some(ImageFormat::Png));
+        assert_eq!(format_of(Path::new("a.jpg")), Some(ImageFormat::Jpg));
+        assert_eq!(format_of(Path::new("a.JPEG")), Some(ImageFormat::Jpg));
+        assert_eq!(format_of(Path::new("a.bmp")), None);
+        assert_eq!(format_of(Path::new("no_ext")), None);
+    }
+
+    #[test]
+    fn long_file_name_uses_a_short_temporary_name_and_empty_bitmap_fails_cleanly() {
+        let dir = fresh_dir("long-name");
+        let long = format!("{}.png", "a".repeat(120));
+        let temp = temporary_path(&dir, &long);
+        let temp_name = temp.file_name().unwrap().to_str().unwrap();
+        assert!(temp_name.len() < 40, "{temp_name}");
+        assert!(temp_name.ends_with(".facet-tmp"));
+        let outcome = auto_save(&pattern(4, 4), &dir, &long, ImageFormat::Png);
+        assert!(matches!(outcome, SaveOutcome::Saved(_)), "{outcome:?}");
+
+        let empty = Bitmap::new(snip_geometry::Size { w: 0, h: 0 });
+        let outcome = auto_save(&empty, &dir, "empty.png", ImageFormat::Png);
+        assert!(
+            matches!(
+                outcome,
+                SaveOutcome::NeedsOtherFolder {
+                    kind: SaveFailure::Other,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
     }
 }

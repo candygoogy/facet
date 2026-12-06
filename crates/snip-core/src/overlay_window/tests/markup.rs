@@ -395,3 +395,150 @@ fn the_tool_last_chosen_starts_the_next_capture_and_the_next_editor() {
     .unwrap();
     assert_eq!(editor.tool(), snip_draw::Tool::Pen);
 }
+
+#[test]
+fn unified_overlay_keeps_selection_open_even_with_quick_markup_off() {
+    // Rectangle mode: releasing with Quick mark-up off stays open with handles and toolbar
+    // (including Start recording), and drawing carries through when Copy is clicked.
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_video(true, false);
+    overlay.set_unified_overlay(true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+    assert!(overlay.is_open());
+    assert!(overlay.take_result().is_none());
+    let (region, strip, _) = selection_and_strip(&overlay);
+    assert_eq!(region, Some(Region::Rect(rect(200, 200, 801, 601))));
+    assert_eq!(strip, Some(rect(200, 200, 801, 601)));
+    let _ = toolbar_button(&overlay, ControlId::RecordSelection);
+    // Drawing works and goes out on Copy even though quick_markup is false.
+    click_button(&mut overlay, ControlId::Pen);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(500, 300), true);
+    overlay.state.borrow_mut().on_up(at(500, 300));
+    settle_frames(&mut overlay);
+    click_button(&mut overlay, ControlId::Copy);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Copy(Region::Rect(r), Some(d)), _))
+            if r == rect(200, 200, 801, 601) && d.objects().count() == 1
+    ));
+
+    // Window mode: clicking a window stays open with toolbar and Start recording.
+    let window = WindowInfo {
+        id: 0x42,
+        bounds: rect(100, 80, 700, 500),
+        title: "pattern".to_owned(),
+    };
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, vec![window.clone()], Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 300), false);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_up(at(300, 300));
+    settle_frames(&mut overlay);
+    assert!(overlay.is_open());
+    assert!(overlay.take_result().is_none());
+    let _ = toolbar_button(&overlay, ControlId::RecordSelection);
+    overlay.cancel(CloseReason::DisplayChanged);
+    let _ = overlay.take_result();
+    settle_frames(&mut overlay);
+
+    // Full-screen mode: clicking a monitor stays open with toolbar and Start recording.
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::FullScreen, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_up(at(300, 300));
+    settle_frames(&mut overlay);
+    assert!(overlay.is_open());
+    assert!(overlay.take_result().is_none());
+    let (region, strip, _) = selection_and_strip(&overlay);
+    assert_eq!(region, Some(Region::Rect(rect(0, 0, 1280, 720))));
+    assert_eq!(strip, Some(rect(0, 0, 1280, 720)));
+    let _ = toolbar_button(&overlay, ControlId::RecordSelection);
+    overlay.cancel(CloseReason::DisplayChanged);
+    let _ = overlay.take_result();
+    settle_frames(&mut overlay);
+
+    // With unified_overlay off (default), Quick mark-up off still copies immediately on release.
+    overlay.set_unified_overlay(false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Copy(Region::Rect(r), None), _)) if r == rect(200, 200, 801, 601)
+    ));
+}
+
+#[test]
+fn unified_overlay_allows_scan_text_then_copy_or_record_without_switching_modes() {
+    let make = || {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.text = TextActions::with_submit(true, keep_job);
+            state.text_sink = Some(TextSink::new(|_| {}));
+        }
+        overlay.set_video(true, false);
+        overlay.set_unified_overlay(true);
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show(frozen, Vec::new(), Mode::Rectangle, false)
+            .unwrap();
+        settle_frames(&mut overlay);
+        overlay.state.borrow_mut().on_down(at(200, 200));
+        overlay.state.borrow_mut().on_move(at(800, 600), true);
+        overlay.state.borrow_mut().on_up(at(800, 600));
+        settle_frames(&mut overlay);
+        take_jobs();
+        let job = scan(&mut overlay);
+        answer(&mut overlay, &job, hello_world());
+        settle_frames(&mut overlay);
+        // Select and copy "Hello" while staying on the standing selection.
+        overlay.state.borrow_mut().on_down(at(215, 220));
+        overlay.state.borrow_mut().on_up(at(220, 220));
+        assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+        assert!(overlay.is_open());
+        assert_eq!(copied_on_click(), vec!["Hello".to_owned()]);
+        overlay
+    };
+
+    // After scanning and copying words, clicking Copy copies the screenshot directly.
+    let mut for_copy = make();
+    click_button(&mut for_copy, ControlId::Copy);
+    assert!(matches!(
+        for_copy.take_result(),
+        Some((OverlayResult::Copy(Region::Rect(r), None), _)) if r == rect(200, 200, 801, 601)
+    ));
+
+    // After scanning and copying words, clicking RecordSelection records that exact zone
+    // without switching to the Record side first.
+    let mut for_record = make();
+    assert!(!for_record.on_record_side());
+    click_button(&mut for_record, ControlId::RecordSelection);
+    assert!(matches!(
+        for_record.take_result(),
+        Some((
+            OverlayResult::Record(crate::record_flow::RecordSelection::Zone { zone, .. }),
+            _,
+        )) if zone == rect(200, 200, 801, 601)
+    ));
+}

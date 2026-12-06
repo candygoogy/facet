@@ -130,7 +130,6 @@ impl RenderOnce for FacetMenuButton {
         }
         let open = slot.read(cx).open;
         let bounds_cell = Rc::clone(&slot.read(cx).trigger_bounds);
-        let trigger_focus = slot.read(cx).trigger_focus.clone();
         self.button.open = open;
 
         let slot_click = slot.clone();
@@ -198,7 +197,6 @@ impl RenderOnce for FacetMenuButton {
             })
             .flatten();
 
-        let _ = trigger_focus;
         div()
             .flex_none()
             .child(trigger)
@@ -239,23 +237,13 @@ impl RenderOnce for MenuButton {
             });
         let focus = self
             .focus
-            .clone()
-            .unwrap_or_else(|| slot.read(cx).trigger_focus.clone());
+            .unwrap_or_else(|| slot.read(cx).trigger_focus.clone())
+            .tab_stop(true);
         let ring = shows_focus(&focus, window);
         let hover = hover_state(&id, window, cx);
+        let hovered = *hover.read(cx);
         let open = self.open;
         let standard = self.kind == MenuButtonKind::Standard;
-        let standard_fill = faded(
-            &id,
-            "button-fill",
-            if *hover.read(cx) || self.open {
-                p.ctrl_hover
-            } else {
-                p.ctrl
-            },
-            window,
-            cx,
-        );
         let (radius, text, hover_fill, pressed, lit_fill): (f32, Hsla, Hsla, Hsla, Hsla) =
             match self.kind {
                 MenuButtonKind::Subtle => (
@@ -283,20 +271,35 @@ impl RenderOnce for MenuButton {
                     )
                 }
             };
-        // Open, hovered and at rest blend into one another (83 ms), as the standard kind's.
-        let quiet_fill = faded(
-            &id,
-            "quiet-fill",
-            if open {
-                lit_fill
-            } else if *hover.read(cx) {
-                hover_fill
-            } else {
-                hover_fill.opacity(0.0)
-            },
-            window,
-            cx,
-        );
+        // Open, hovered and at rest blend into one another (83 ms). Only run the transition
+        // this button kind renders.
+        let fill = if standard {
+            faded(
+                &id,
+                "button-fill",
+                if hovered || open {
+                    p.ctrl_hover
+                } else {
+                    p.ctrl
+                },
+                window,
+                cx,
+            )
+        } else {
+            faded(
+                &id,
+                "quiet-fill",
+                if open {
+                    lit_fill
+                } else if hovered {
+                    hover_fill
+                } else {
+                    hover_fill.opacity(0.0)
+                },
+                window,
+                cx,
+            )
+        };
         self.base
             .relative()
             .flex()
@@ -320,7 +323,7 @@ impl RenderOnce for MenuButton {
                 this.tooltip(tip(self.name.clone()))
                     .tooltip_show_delay(tip_delay())
             })
-            .track_focus(&focus.tab_stop(true))
+            .track_focus(&focus)
             .on_hover(set_hover(hover))
             .when(standard, |this| {
                 this.border_1().border_color(p.ctrl_stroke).shadow(vec![
@@ -329,10 +332,8 @@ impl RenderOnce for MenuButton {
                 ])
             })
             .map(|this| {
-                if standard {
-                    this.bg(standard_fill)
-                } else if quiet_fill.a > 0.0 {
-                    this.bg(quiet_fill)
+                if standard || fill.a > 0.0 {
+                    this.bg(fill)
                 } else {
                     this
                 }

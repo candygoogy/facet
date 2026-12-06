@@ -16,6 +16,9 @@ use super::{Bar, Control, ControlId, ControlState, Menu, TextMenuItem};
 const TOP_DIP: f32 = 16.0;
 /// Width of the mode drop-down button (icon and chevron), in DIPs.
 pub(crate) const DROPDOWN_DIP: f32 = 56.0;
+/// Width of the non-interactive red-dot "Record" badge shown on the capture bar when
+/// Win+Shift+R opens instant-record mode in combined capture mode, in DIPs.
+const INSTANT_RECORD_BADGE_DIP: f32 = 90.0;
 /// The chevron on the drop-down button: ChevronDown.
 pub(crate) const CHEVRON: char = '\u{E70D}';
 
@@ -98,6 +101,8 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::MoreTools => ("More tools", '\u{F0E2}'),
         // `ColorPickerAuxMode/Label`; Eyedropper.
         ControlId::ToolColorPicker => ("Colour picker", '\u{EF3C}'),
+        // `OverlayTextExtractorButton`; TextSelect, as Scan text.
+        ControlId::ToolTextExtractor => ("Text extractor", '\u{F683}'),
         // `Overlay/BackButton/ToolTipService/ToolTip`; Back.
         ControlId::Back => ("Back to main screen capture controls", '\u{E72B}'),
         // `ColorPicker/FormatDropdown/ToolTip`; the button shows the format's name.
@@ -147,12 +152,17 @@ fn face(id: ControlId) -> (&'static str, char) {
             TextMenuItem::RedactText => ("Redact text", '\u{ED1A}'),
             TextMenuItem::RemoveRedaction => ("Remove redaction", '\u{E890}'),
         },
+        // Combined capture mode: starts recording the standing selection. Record glyph
+        // (matching `RecStart`), labelled "Record" ([`RECORD_LABEL`]).
+        ControlId::RecordSelection => ("Start recording", '\u{E7C8}'),
         // Recording. `StartRecordingButtonToolTip`; Record. The
         // button's own label, "Start" (`StartLabel`), is [`START_LABEL`].
         ControlId::RecStart => ("Start recording", '\u{E7C8}'),
         // Not buttons: the elapsed time, painted by `paint_record_bar`, and the zone's
         // size on the Start bar.
         ControlId::RecTime | ControlId::RecZoneSize(_) => ("", '\u{0}'),
+        // Combined capture mode instant-record badge on the capture bar (not a button).
+        ControlId::InstantRecordBadge => ("Select an area to record immediately", '\u{0}'),
         // `PauseRecordingButtonLabel`; Pause. `record_bar` gives the paused face.
         ControlId::RecPause => ("Pause recording", PAUSE_GLYPH),
         // `StopRecordingButtonToolTip`; StopSolid. An accent button as Start, its label
@@ -197,6 +207,8 @@ fn face(id: ControlId) -> (&'static str, char) {
 pub(crate) const PAUSE_GLYPH: char = '\u{E769}';
 /// The label on the Start button (`StartLabel`); its tooltip is the control's.
 pub(crate) const START_LABEL: &str = "Start";
+/// The label on the standing overlay toolbar's Record button in combined capture mode.
+pub(crate) const RECORD_LABEL: &str = "Record";
 /// The mode drop-down's tooltip on the video side (`RecordingModeDropdown` tooltip).
 const RECORDING_AREA: &str = "Recording area";
 /// Close's tooltip on the video side and on the Start bar
@@ -232,20 +244,21 @@ fn checked_if(on: bool) -> ControlState {
 /// its mode menu closed.
 ///
 /// Groups, split by dividers: the mode drop-down; the photo and video switch (only with
-/// `video_available`); Quick markup; Close. The menu lists the four modes with `mode`
-/// checked. Quick markup is checked when on, and the selected side of the switch is
-/// checked. While video is selected, Freeform is
-/// disabled and Quick markup and More tools leave the bar, which closes up: recording has
-/// neither; the drop-down's tooltip is "Recording area" and Close's "Cancel
-/// recording (Esc)".
+/// `video_available`); Quick markup and, with `text_available`, Text extractor; More tools;
+/// Close. The menu lists the four modes with `mode` checked. Quick markup is checked when
+/// on, and the selected side of the switch is checked. While video is selected, Freeform is
+/// disabled and Quick markup, Text extractor and More tools leave the bar, which closes up:
+/// recording has none of them; the drop-down's tooltip is "Recording area" and Close's
+/// "Cancel recording (Esc)".
 pub fn capture_bar(
     monitor: &Monitor,
     mode: Mode,
     quick_markup: bool,
     video_available: bool,
     video_selected: bool,
+    text_available: bool,
 ) -> Bar {
-    let video = video_available && video_selected;
+    let video = video_selected;
     let normal_or_disabled = |id| {
         if video && id == ControlId::ModeFreeform {
             ControlState::Disabled
@@ -278,13 +291,20 @@ pub fn capture_bar(
         },
         track: true,
     };
-    let markup = group(if video {
+    let tools = group(if video {
         Vec::new()
     } else {
-        vec![(
+        let mut buttons = vec![(
             control(ControlId::QuickMarkup, checked_if(quick_markup)),
             BUTTON_DIP,
-        )]
+        )];
+        if text_available {
+            buttons.push((
+                control(ControlId::ToolTextExtractor, ControlState::Normal),
+                BUTTON_DIP,
+            ));
+        }
+        buttons
     });
     // The colour picker is reached through More tools, as in Snipping Tool; not
     // while video is selected (recording has no colour picker).
@@ -302,6 +322,14 @@ pub fn capture_bar(
         close.tooltip = CANCEL_RECORDING;
         mode_menu.tooltip = RECORDING_AREA;
     }
+    let badge = group(if video && !video_available {
+        vec![(
+            control(ControlId::InstantRecordBadge, ControlState::Disabled),
+            INSTANT_RECORD_BADGE_DIP,
+        )]
+    } else {
+        Vec::new()
+    });
     let dropdown = group(vec![(mode_menu, DROPDOWN_DIP)]);
     let close = group(vec![(close, BUTTON_DIP)]);
 
@@ -310,7 +338,7 @@ pub fn capture_bar(
     let centre_x = b.left + (b.right - b.left) / 2;
     let top = b.top + dip_to_px(TOP_DIP, scale);
     let (rect, controls) = row(
-        vec![dropdown, switch, markup, more, close],
+        vec![badge, dropdown, switch, tools, more, close],
         scale,
         centre_x,
         top,
@@ -349,16 +377,17 @@ fn more_tools_menu(button: Rect, bar: Rect, bounds: Rect, scale: u32) -> Menu {
     )
 }
 
-/// The Text extractor's capture bar where the capture bar is on `monitor`: its
-/// two switches, "Automatically copy text" (`auto_copy`) and "Remove line breaks"
-/// (`remove_line_breaks`), each checked when on; "Copy all text", which can be used only
-/// with `words` found; Close. No mode drop-down (a rectangle only), no Quick markup, no
-/// More tools, and no menu.
+/// The Text extractor's capture bar where the capture bar is on `monitor`: Back (only
+/// when `can_return`, entered from the Snip capture bar); its two switches, "Automatically
+/// copy text" (`auto_copy`) and "Remove line breaks" (`remove_line_breaks`), each checked
+/// when on; "Copy all text", which can be used only with `words` found; Close. No mode
+/// drop-down (a rectangle only), no Quick markup, no More tools, and no menu.
 pub fn extractor_bar(
     monitor: &Monitor,
     auto_copy: bool,
     remove_line_breaks: bool,
     words: bool,
+    can_return: bool,
 ) -> Bar {
     let group = |controls| Group {
         controls,
@@ -369,29 +398,34 @@ pub fn extractor_bar(
     } else {
         ControlState::Disabled
     };
-    let groups = vec![
-        group(vec![
-            (
-                control(ControlId::ExtractorAutoCopy, checked_if(auto_copy)),
-                BUTTON_DIP,
-            ),
-            (
-                control(
-                    ControlId::ExtractorRemoveLineBreaks,
-                    checked_if(remove_line_breaks),
-                ),
-                BUTTON_DIP,
-            ),
-        ]),
-        group(vec![(
-            control(ControlId::CopyAllText, copy_all),
+    let mut groups = Vec::new();
+    if can_return {
+        groups.push(group(vec![(
+            control(ControlId::Back, ControlState::Normal),
             BUTTON_DIP,
-        )]),
-        group(vec![(
-            control(ControlId::Close, ControlState::Normal),
+        )]));
+    }
+    groups.push(group(vec![
+        (
+            control(ControlId::ExtractorAutoCopy, checked_if(auto_copy)),
             BUTTON_DIP,
-        )]),
-    ];
+        ),
+        (
+            control(
+                ControlId::ExtractorRemoveLineBreaks,
+                checked_if(remove_line_breaks),
+            ),
+            BUTTON_DIP,
+        ),
+    ]));
+    groups.push(group(vec![(
+        control(ControlId::CopyAllText, copy_all),
+        BUTTON_DIP,
+    )]));
+    groups.push(group(vec![(
+        control(ControlId::Close, ControlState::Normal),
+        BUTTON_DIP,
+    )]));
     let b = monitor.bounds;
     let scale = monitor.scale_percent;
     let centre_x = b.left + (b.right - b.left) / 2;
@@ -535,4 +569,102 @@ pub fn selection_strip(monitor: &Monitor, selection: Rect) -> Bar {
         ink: Vec::new(),
     };
     bar.translate(at.x - rect.left, at.y - rect.top)
+}
+
+#[cfg(test)]
+mod tests {
+    use snip_geometry::{Mode, Monitor, MonitorId, Rect};
+
+    use super::{capture_bar, extractor_bar};
+    use crate::controls::{ControlId, ControlState, access_keys};
+
+    fn monitor() -> Monitor {
+        Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            scale_percent: 100,
+            hdr: false,
+        }
+    }
+
+    fn ids(bar: &crate::controls::Bar) -> Vec<ControlId> {
+        bar.controls.iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn capture_bar_shows_text_extractor_when_text_enabled_and_photo() {
+        use ControlId::*;
+        let bar = capture_bar(&monitor(), Mode::Rectangle, true, true, false, true);
+        assert_eq!(
+            ids(&bar),
+            [
+                ModeMenu,
+                Photo,
+                Video,
+                QuickMarkup,
+                ToolTextExtractor,
+                MoreTools,
+                Close,
+            ]
+        );
+        let btn = bar
+            .controls
+            .iter()
+            .find(|c| c.id == ToolTextExtractor)
+            .expect("text extractor button");
+        assert_eq!(btn.tooltip, "Text extractor");
+        assert_eq!(btn.icon, '\u{F683}');
+        assert_eq!(btn.state, ControlState::Normal);
+        assert_eq!(access_keys(ToolTextExtractor), Some("TE"));
+    }
+
+    #[test]
+    fn capture_bar_hides_text_extractor_in_video_or_when_text_off() {
+        use ControlId::*;
+        let text_off = capture_bar(&monitor(), Mode::Rectangle, true, true, false, false);
+        assert_eq!(
+            ids(&text_off),
+            [ModeMenu, Photo, Video, QuickMarkup, MoreTools, Close]
+        );
+        let video = capture_bar(&monitor(), Mode::Rectangle, true, true, true, true);
+        assert_eq!(ids(&video), [ModeMenu, Photo, Video, Close]);
+    }
+
+    #[test]
+    fn extractor_bar_shows_back_only_when_can_return() {
+        use ControlId::*;
+        let direct = extractor_bar(&monitor(), false, true, false, false);
+        assert_eq!(
+            ids(&direct),
+            [
+                ExtractorAutoCopy,
+                ExtractorRemoveLineBreaks,
+                CopyAllText,
+                Close,
+            ]
+        );
+        let submode = extractor_bar(&monitor(), false, true, false, true);
+        assert_eq!(
+            ids(&submode),
+            [
+                Back,
+                ExtractorAutoCopy,
+                ExtractorRemoveLineBreaks,
+                CopyAllText,
+                Close,
+            ]
+        );
+        let back = submode
+            .controls
+            .iter()
+            .find(|c| c.id == Back)
+            .expect("back button");
+        assert_eq!(back.tooltip, "Back to main screen capture controls");
+        assert_eq!(back.state, ControlState::Normal);
+    }
 }

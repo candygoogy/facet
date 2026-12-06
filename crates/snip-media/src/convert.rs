@@ -56,6 +56,7 @@ pub(crate) fn white_scale(sdr_white_nits: f32) -> f32 {
 /// The draw's shaders and states on one device.
 pub(crate) struct Converter {
     context: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
@@ -97,9 +98,11 @@ impl Converter {
         // SAFETY: a plain getter on a live device.
         let context =
             unsafe { d.GetImmediateContext() }.map_err(|e| dev_err("GetImmediateContext", &e))?;
+        let multithread = context.cast::<ID3D11Multithread>().ok();
         let missing = || MediaError::Unsupported("Direct3D returned no object");
         Ok(Converter {
             context,
+            multithread,
             vs: vs.ok_or_else(missing)?,
             ps: ps.ok_or_else(missing)?,
             sampler: sampler.ok_or_else(missing)?,
@@ -144,11 +147,11 @@ impl Converter {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        let guard = self.context.cast::<ID3D11Multithread>().ok();
+        let guard = self.multithread.as_ref();
         // SAFETY: every object is live and made on this device; the constant data is a
         // `Params` of the buffer's size; the views are unbound again before the guard ends.
         unsafe {
-            if let Some(g) = &guard {
+            if let Some(g) = guard {
                 g.Enter();
             }
             let c = &self.context;
@@ -169,7 +172,7 @@ impl Converter {
             c.Draw(3, 0);
             c.OMSetRenderTargets(Some(&[None]), None);
             c.PSSetShaderResources(0, Some(&[None]));
-            if let Some(g) = &guard {
+            if let Some(g) = guard {
                 g.Leave();
             }
         }

@@ -622,6 +622,6 @@ mod tests {
             scale_percent: 100,
             hdr: false,
         };
-        super::super::capture_bar(&m, Mode::Rectangle, false, false, false)
+        super::super::capture_bar(&m, Mode::Rectangle, false, false, false, false)
     }
 }

@@ -12,16 +12,19 @@ use std::rc::Rc;
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use snip_capture::{CleanPicture, Frozen, Readback};
+use snip_capture::{CleanPicture, Frozen, Readback, start_read};
 use snip_draw::{Document, Effect, Style, default_style};
-use snip_geometry::{Handle, Outcome, WindowInfo, add_part, dip_to_px};
-use snip_geometry::{Layout, Mode, Monitor, Point, Pointer, Rect, Region, Selection, Size};
+use snip_geometry::{
+    Bitmap, Handle, MIN_DRAG_PX, Outcome, SAMPLE_LEN_DIP, SnapGate, WindowInfo, add_part,
+    dip_to_px, luma_bgra, snap_edges, snap_start_point,
+};
+use snip_geometry::{Layout, Mode, Monitor, Point, PointF, Pointer, Rect, Region, Selection, Size};
 use snip_render::{
     Backdrop, Backend, Bar, BarAnimations, BarResponse, Chip, ColorFormat, CompositorClock,
     ControlId, ControlState, CopiedCheck, FlyoutLooks, Footprint, Image, Layers, LensMotion,
-    LensZoom, MarkupView, MenuKey, Motion, OverlayView, PictureLayer, Presence, Renderer,
-    START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, TIP, Target, Tooltip, capture_bar,
-    extractor_bar, prepare_flyout, prepare_overlay, warm_up,
+    LensZoom, MarkupView, MenuKey, Motion, OverlayView, PictureLayer, Presence, RecordAction,
+    Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SnapGuides, TIP, Target,
+    Tooltip, capture_bar, extractor_bar, prepare_flyout, prepare_overlay, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat};
 use snip_text::QR_TEXT_COPIED;
@@ -41,19 +44,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR, HTCLIENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW,
+    ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR,
+    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW,
     RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WindowFromPoint,
+    WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -71,6 +75,7 @@ use crate::win_input::{
     MK_LBUTTON, client_point, copy_text_now, ctrl_held, key_down, open_address_now,
 };
 
+mod cursor_trap;
 mod extractor;
 mod fade;
 mod keyboard;
@@ -477,6 +482,10 @@ struct Window {
     /// `QueryPerformanceCounter` ticks, and what the vblank guard did with that signal.
     signal_qpc: Option<i64>,
     guard_look: Option<GuardLook>,
+    /// Visual tree properties changed (`set_dim`/`set_marks`) and still need a compositor
+    /// commit; coalesced with the next `paint_windows` commit so `State::show` commits once
+    /// before showing instead of twice.
+    commit_pending: bool,
 }
 
 /// A late-latched frame of a drag, waiting for its time.
@@ -719,6 +728,375 @@ struct Tip {
     warm: Option<Rect>,
 }
 
+/// Lazily read CPU pixels of the frozen desktop for magnetic edge snapping.
+#[derive(Default)]
+enum MagneticPixels {
+    /// Not started: stays idle when magnetic edges are off or before the first drag.
+    #[default]
+    Idle,
+    /// GPU read-back in flight, started lazily on the first drag press.
+    Reading(Readback),
+    /// Pixels ready in CPU memory, anchored at `MagneticState::origin`.
+    Ready(Bitmap),
+    /// Read-back failed; window-rect snapping continues without retrying.
+    Failed,
+}
+
+/// Why [`State::magnetic_snap_point`] is being evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapTrigger {
+    /// A real pointer move during drag/resize: updates speed history and obeys the speed gate.
+    Move,
+    /// Modifier state changed mid-drag without moving the pointer (e.g. Ctrl pressed/released):
+    /// does not inject a synthetic move sample into [`SnapGate`].
+    Recheck,
+    /// Mouse button released: ignores speed, still respects Ctrl and arrow-nudge bypasses.
+    Release,
+}
+/// Duration of the brief luminous lock-in pulse when a magnetic snap edge newly lands.
+const SNAP_PULSE_MS: f32 = 120.0;
+/// Acquire reach when hovering before a drag to catch start corners/edges, in DIPs.
+const START_SNAP_REACH_DIP: f32 = 5.0;
+/// Sticky release reach once locked onto a start corner/edge while hovering, in DIPs.
+const START_SNAP_RELEASE_DIP: f32 = 7.0;
+/// Acquire reach during a drag or handle resize, in DIPs (slightly less aggressive than
+/// `SNAP_REACH_DIP` so stray UI lines do not grab mid-drag).
+const DRAG_SNAP_REACH_DIP: f32 = 5.0;
+/// Sticky release reach once locked onto an edge during a drag or handle resize, in DIPs.
+const DRAG_SNAP_RELEASE_DIP: f32 = 6.5;
+/// Hover pointer speed above which pre-drag snapping stays disengaged so normal sweeps across
+/// the screen never catch on edges, in DIPs per second.
+const HOVER_SNAP_SPEED_DIP_PER_S: f32 = 450.0;
+/// Distance the pointer must move away from a detented corner before that corner can trigger
+/// the one-shot magnetic detent again, in DIPs.
+const DETENT_REARM_DIP: f32 = 12.0;
+/// Minimum interval between one-shot corner detents so closely packed corners never ping-pong.
+const DETENT_COOLDOWN: Duration = Duration::from_millis(200);
+/// Exponential smoothing time constant while gliding the viewfinder target between nearby
+/// corners/edges, in seconds (~50 ms to settle at 240 Hz).
+const HOVER_GLIDE_TAU_S: f32 = 0.016;
+/// Duration of the pre-drag L-corner viewfinder's smooth close-in fade, in seconds.
+const HOVER_FADE_IN_S: f32 = 0.085;
+/// Duration of the pre-drag L-corner viewfinder's smooth dissolve out, in seconds.
+const HOVER_FADE_OUT_S: f32 = 0.105;
+/// Duration of a dragged edge's luminous snap glow fade-in, in seconds.
+const DRAG_FADE_IN_S: f32 = 0.065;
+/// Duration of a dragged edge's luminous snap glow dissolve-out, in seconds.
+const DRAG_FADE_OUT_S: f32 = 0.090;
+
+/// Smooth 240 Hz animation state for the pre-drag magnetic corner viewfinder (native
+/// hardware cursor stays untouched and 0-latency at all times).
+struct HoverVisual {
+    /// Smoothly gliding viewfinder position in virtual-desktop subpixels.
+    pos: PointF,
+    /// Last stepped timestamp for frame-rate-independent smoothing.
+    last_step: Instant,
+    /// Viewfinder visibility (`0.0` hidden .. `1.0` fully closed-in and opaque).
+    presence: f32,
+    /// Last locked point-mode guides (kept while dissolving out on release).
+    ghost: SnapGuides,
+    /// True while dissolving out after breaking free from the snap.
+    releasing: bool,
+}
+
+/// Smooth 240 Hz fade state for active drag/resize magnetic edge guides.
+struct DragVisual {
+    /// Last stepped timestamp.
+    last_step: Instant,
+    /// Luminous edge glow visibility (`0.0` hidden .. `1.0` full).
+    presence: f32,
+    /// Last snapped drag guides (kept briefly while dissolving out on unsnap).
+    ghost: SnapGuides,
+    /// True while dissolving out after unsnapping mid-drag.
+    releasing: bool,
+}
+
+/// Per-session state for opt-in magnetic edge snapping (`[screenshots] magnetic_edges`).
+#[derive(Default)]
+struct MagneticState {
+    gate: SnapGate,
+    /// Separate hover speed gate so fast cursor sweeps before clicking never catch on edges.
+    hover_gate: SnapGate,
+    pixels: MagneticPixels,
+    origin: Point,
+    /// Desktop window rectangles cached once for this session so mouse moves do not allocate.
+    window_rects: Vec<Rect>,
+    guides: Option<SnapGuides>,
+    /// Active smooth hover viewfinder state for pre-drag start-corner snapping.
+    hover_visual: Option<HoverVisual>,
+    /// Active smooth fade state for drag/resize edge snapping.
+    drag_visual: Option<DragVisual>,
+    /// Corner most recently pulled onto by the one-shot magnetic detent: never fires again for
+    /// this corner until the pointer leaves past [`DETENT_REARM_DIP`], so moving away is free.
+    detented_corner: Option<Point>,
+    /// Timestamp of the last one-shot detent pull (prevents ping-pong on adjacent corners).
+    last_detent: Option<Instant>,
+    /// Expected synthetic `WM_MOUSEMOVE` coordinate from our own `move_cursor` call so it is
+    /// not counted as user pointer speed.
+    synthetic_move: Option<Point>,
+    /// When a snapped axis last newly landed, driving the brief lock-in pulse.
+    pulse_since: Option<Instant>,
+    /// Last snapped `(x, y)` coordinates, so only a new lock triggers a pulse.
+    last_snapped: (Option<i32>, Option<i32>),
+    /// Last raw pointer position processed during a drag, so `catch_up_pointer` does not
+    /// treat a snapped corner as a new mouse move.
+    last_raw: Option<Point>,
+}
+
+impl MagneticState {
+    fn for_windows(windows: &[WindowInfo], layout: &Layout) -> Self {
+        let mut window_rects: Vec<Rect> = windows.iter().map(|w| w.bounds).collect();
+        window_rects.extend(layout.monitors().iter().map(|m| m.bounds));
+        Self {
+            window_rects,
+            ..Self::default()
+        }
+    }
+
+    fn start_pixels(&mut self, frozen: &Frozen, bounds: Rect) {
+        if !matches!(self.pixels, MagneticPixels::Idle) {
+            return;
+        }
+        self.origin = Point {
+            x: bounds.left,
+            y: bounds.top,
+        };
+        self.pixels = match start_read(frozen, &Region::Rect(bounds)) {
+            Ok(readback) => MagneticPixels::Reading(readback),
+            Err(e) => {
+                warn!("magnetic edges: cannot read frozen screen back: {e}");
+                MagneticPixels::Failed
+            }
+        };
+    }
+
+    fn invalidate_pixels(&mut self) {
+        if matches!(
+            self.pixels,
+            MagneticPixels::Reading(_) | MagneticPixels::Ready(_)
+        ) {
+            self.pixels = MagneticPixels::Idle;
+        }
+    }
+
+    fn poll_pixels(&mut self, wait: bool) {
+        if let MagneticPixels::Reading(readback) = &mut self.pixels {
+            let outcome = if wait {
+                readback.wait().map(Some)
+            } else {
+                readback.poll()
+            };
+            match outcome {
+                Ok(Some(picture)) => self.pixels = MagneticPixels::Ready(picture.bitmap),
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("magnetic edges: pixel read-back failed: {e}");
+                    self.pixels = MagneticPixels::Failed;
+                }
+            }
+        }
+    }
+
+    fn ready_bitmap(&self) -> Option<&Bitmap> {
+        match &self.pixels {
+            MagneticPixels::Ready(b) => Some(b),
+            MagneticPixels::Idle | MagneticPixels::Reading(_) | MagneticPixels::Failed => None,
+        }
+    }
+
+    fn end_drag(&mut self) {
+        self.gate.end_drag();
+        self.guides = None;
+        self.hover_visual = None;
+        self.drag_visual = None;
+        self.synthetic_move = None;
+        self.pulse_since = None;
+        self.last_snapped = (None, None);
+        self.last_raw = None;
+    }
+
+    /// Advances smooth 240 Hz animations for both the pre-drag corner viewfinder and active
+    /// drag-edge glow at `now`. Returns `true` while still animating and needing another
+    /// compositor frame.
+    fn step_visuals(&mut self, now: Instant, animations: bool) -> bool {
+        let mut moving = false;
+
+        if let Some(vis) = &mut self.hover_visual {
+            let dt = now
+                .saturating_duration_since(vis.last_step)
+                .as_secs_f32()
+                .min(0.05);
+            vis.last_step = now;
+            if !animations {
+                if vis.releasing {
+                    self.hover_visual = None;
+                } else {
+                    vis.pos = PointF {
+                        x: vis.ghost.corner.x as f32,
+                        y: vis.ghost.corner.y as f32,
+                    };
+                    vis.presence = 1.0;
+                }
+            } else if vis.releasing {
+                vis.presence = (vis.presence - dt / HOVER_FADE_OUT_S).max(0.0);
+                if vis.presence <= 0.002 {
+                    self.hover_visual = None;
+                } else {
+                    moving = true;
+                }
+            } else {
+                let target_x = vis.ghost.corner.x as f32;
+                let target_y = vis.ghost.corner.y as f32;
+                let k = 1.0 - (-dt / HOVER_GLIDE_TAU_S).exp();
+                // Glide locked axes smoothly between neighboring targets; keep any unlocked
+                // axis tracking the pointer 1:1 with zero lag.
+                if vis.ghost.x.is_some() {
+                    vis.pos.x += (target_x - vis.pos.x) * k;
+                } else {
+                    vis.pos.x = target_x;
+                }
+                if vis.ghost.y.is_some() {
+                    vis.pos.y += (target_y - vis.pos.y) * k;
+                } else {
+                    vis.pos.y = target_y;
+                }
+                vis.presence = (vis.presence + dt / HOVER_FADE_IN_S).min(1.0);
+                let dx = target_x - vis.pos.x;
+                let dy = target_y - vis.pos.y;
+                let settled = dx * dx + dy * dy <= 0.15 * 0.15 && vis.presence >= 0.998;
+                if settled {
+                    vis.pos = PointF {
+                        x: target_x,
+                        y: target_y,
+                    };
+                    vis.presence = 1.0;
+                } else {
+                    moving = true;
+                }
+            }
+        }
+
+        if let Some(vis) = &mut self.drag_visual {
+            let dt = now
+                .saturating_duration_since(vis.last_step)
+                .as_secs_f32()
+                .min(0.05);
+            vis.last_step = now;
+            if !animations {
+                if vis.releasing {
+                    self.drag_visual = None;
+                } else {
+                    vis.presence = 1.0;
+                }
+            } else if vis.releasing {
+                vis.presence = (vis.presence - dt / DRAG_FADE_OUT_S).max(0.0);
+                if vis.presence <= 0.002 {
+                    self.drag_visual = None;
+                } else {
+                    moving = true;
+                }
+            } else {
+                vis.presence = (vis.presence + dt / DRAG_FADE_IN_S).min(1.0);
+                if vis.presence < 0.998 {
+                    moving = true;
+                } else {
+                    vis.presence = 1.0;
+                }
+            }
+        }
+
+        moving
+    }
+
+    /// Builds the render-ready [`SnapGuides`] snapshot at `now`.
+    fn view_guides(
+        &self,
+        now: Instant,
+        raw_pointer: Option<Point>,
+        animations: bool,
+    ) -> Option<SnapGuides> {
+        let pulse = self.pulse_u8(now, animations);
+        if let Some(vis) = &self.drag_visual {
+            let eased = if animations {
+                snip_render::decelerate(vis.presence)
+            } else {
+                vis.presence
+            };
+            let fade = (eased * 255.0).round().clamp(0.0, 255.0) as u8;
+            return (fade > 0).then_some(SnapGuides {
+                pulse,
+                fade,
+                pos_qpx: None,
+                dir: [0, 0],
+                tether: None,
+                ..vis.ghost
+            });
+        }
+        if let Some(g) = self.guides
+            && !g.is_point()
+        {
+            return Some(SnapGuides {
+                pulse,
+                fade: 255,
+                pos_qpx: None,
+                dir: [0, 0],
+                tether: None,
+                ..g
+            });
+        }
+        if let Some(vis) = &self.hover_visual {
+            let eased = if animations {
+                snip_render::decelerate(vis.presence)
+            } else {
+                vis.presence
+            };
+            let fade = (eased * 255.0).round().clamp(0.0, 255.0) as u8;
+            let pos_qpx = Some([
+                (vis.pos.x * 4.0).round() as i32,
+                (vis.pos.y * 4.0).round() as i32,
+            ]);
+            let tether = (!vis.releasing).then_some(raw_pointer).flatten();
+            return (fade > 0).then_some(SnapGuides {
+                pulse,
+                fade,
+                pos_qpx,
+                tether,
+                ..vis.ghost
+            });
+        }
+        self.guides.map(|g| SnapGuides {
+            pulse,
+            fade: 255,
+            pos_qpx: None,
+            tether: None,
+            ..g
+        })
+    }
+
+    /// Quantized lock-in pulse strength (`0..=255`) at `now`.
+    fn pulse_u8(&self, now: Instant, animations: bool) -> u8 {
+        if !animations
+            || (self.guides.is_none() && self.hover_visual.is_none() && self.drag_visual.is_none())
+        {
+            return 0;
+        }
+        let Some(since) = self.pulse_since else {
+            return 0;
+        };
+        let elapsed_ms = now.saturating_duration_since(since).as_secs_f32() * 1000.0;
+        if elapsed_ms >= SNAP_PULSE_MS {
+            return 0;
+        }
+        let rem = 1.0 - elapsed_ms / SNAP_PULSE_MS;
+        (rem * rem * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+
+    /// Whether the lock-in pulse is still animating at `now`.
+    fn pulse_running(&self, now: Instant, animations: bool) -> bool {
+        self.pulse_u8(now, animations) > 0
+    }
+}
+
 struct Session {
     /// The frozen screen, until it goes to the caller with the result.
     frozen: Option<Frozen>,
@@ -735,6 +1113,8 @@ struct Session {
     /// The lens while selecting: it grows out of its pixel and back, and zooms
     /// ([`snip_render::LensMotion`]).
     lens: LensMotion,
+    /// Opt-in magnetic edge snapping state (lazy pixels, speed/nudge gate, guides).
+    magnetic: MagneticState,
     /// Whether the pointer is slow enough for it ([`loupe::Pace`]), and when it rests.
     loupe_pace: loupe::Pace,
     /// Ctrl, as the lens reads it.
@@ -771,6 +1151,9 @@ struct Session {
     /// a rectangle only, no Quick markup, and the selection's text is recognised
     /// when its drag ends.
     extractor: Option<ExtractorOptions>,
+    /// What Snip mode held before entering Text extractor from the capture bar, kept for
+    /// Back and Esc (`None` when opened directly via Win+Shift+T or in Snip mode).
+    return_to_snip: Option<extractor::ReturnToSnip>,
     /// The Text extractor's glow, what its scan found, its words shown.
     extraction: Extraction,
     /// A message's toast beside its bar, while it shows.
@@ -796,6 +1179,9 @@ struct Session {
     /// The open flyout's item with the keyboard focus ([`toolbar_keys`]).
     flyout_focus: Option<ControlId>,
     quick_markup: bool,
+    /// Combined capture mode (`[screenshots] unified_overlay`): keeps a screenshot
+    /// selection standing with its toolbar even when Quick mark-up is off.
+    unified_overlay: bool,
     /// On the capture bar's Record side: the Start bar instead of Quick
     /// markup's toolbar, and a selection that is recorded, not copied.
     video: bool,
@@ -856,6 +1242,39 @@ struct Session {
     /// After that dismissal brought the overlay in front, while the shell hands the
     /// foreground back; ended by [`shell::HANDOVER_GRACE`] or the user's first press or key.
     handover: Option<Handover>,
+    /// While opened [`Activation::Unfocused`]: detects a foreground game trapping the cursor
+    /// at the screen's centre so the overlay can break out and take focus.
+    cursor_trap: Option<cursor_trap::CursorTrap>,
+    /// Last virtual-desktop pointer position seen on this session, used as a fallback if a
+    /// press ends without `WM_LBUTTONUP` (`WM_CAPTURECHANGED` / `WM_CANCELMODE`).
+    last_pointer: Option<Point>,
+    /// True when the desktop window list was deferred off the frame-1 critical path
+    /// (`mode != Mode::Window && !magnetic_edges`) and will be snapshotted lazily if the user
+    /// switches to Window mode.
+    windows_deferred: bool,
+}
+
+impl Session {
+    /// Whether a finished screenshot selection stays standing with handles and the markup
+    /// toolbar: Quick mark-up is on, or combined capture mode is on outside Text extractor.
+    pub(super) fn keeps_selection(&self) -> bool {
+        self.quick_markup || (self.unified_overlay && self.extractor.is_none())
+    }
+}
+
+/// Whether the standing overlay toolbar includes "Start recording".
+pub(super) fn record_action_for(
+    unified_overlay: bool,
+    video_available: bool,
+    video: bool,
+    extractor: bool,
+    mode: Mode,
+) -> RecordAction {
+    if unified_overlay && video_available && !video && !extractor && mode != Mode::Freeform {
+        RecordAction::Available
+    } else {
+        RecordAction::Hidden
+    }
 }
 
 /// Where the dim of an open overlay is.
@@ -876,23 +1295,79 @@ struct Exit {
     session: Session,
     /// The dim's opacity when the overlay closed, which the fade starts from.
     from: f32,
-    /// The Text extractor's glow is held until then, without the bars, before the fade
-    /// starts ([`State::finish_held`]).
+    /// Held until this deadline (Text extractor's glow, or the recording hand-off waiting for
+    /// `facet-video.exe` to paint its border and countdown) before the dim fade starts.
     held: Option<Instant>,
-    /// While held: its bar, and when it began to fade out ([`snip_render::QUICK_LEAVE`])
-    /// as the "Text copied" toast comes in. `None` with Windows' "Animation effects" off:
-    /// it goes at once.
+    /// Earliest moment [`State::release_record_hold`] may start the dim fade, so leaving
+    /// bars finish their 83 ms glide without popping mid-flight.
+    min_hold: Option<Instant>,
+    /// True when `held` is waiting on the recording helper's hand-off rather than the Text
+    /// extractor's glow.
+    record_handoff: bool,
+    /// While held: the capture bar fading out ([`snip_render::QUICK_LEAVE`]).
     leaving: Option<(std::sync::Arc<Bar>, Instant)>,
+    /// While held for a combined-mode recording hand-off: the standing mark-up toolbar
+    /// morphing into the counting record bar's exact screen rectangle.
+    record_morph: Option<RecordMorphExit>,
+    /// While held for a recording hand-off: when the selection frame (outline, brackets and
+    /// side pills) began fading out into the arriving accent recording border.
+    marks_exit: Option<Instant>,
+}
+
+/// The standing mark-up toolbar morphing into the counting record bar during exit.
+struct RecordMorphExit {
+    from: std::sync::Arc<Bar>,
+    to: std::sync::Arc<Bar>,
+    state: snip_render::RecordBarState,
+    since: Instant,
 }
 
 impl Exit {
-    /// The Text extractor's bar as it fades out at `now` while the glow holds the windows,
-    /// and its opacity; `None` once gone, without a hold, or without animations.
+    /// The capture bar as it fades out at `now` while held, and its opacity; `None` once
+    /// gone, without a hold, or without animations.
     fn leaving_at(&self, now: Instant) -> Option<(std::sync::Arc<Bar>, f32)> {
         self.held?;
         let (bar, since) = self.leaving.as_ref()?;
         let opacity = snip_render::quick_leave(now.saturating_duration_since(*since), true)?;
         Some((std::sync::Arc::clone(bar), opacity))
+    }
+
+    /// The standing mark-up toolbar morphing into the counting record bar at `now`, plus
+    /// whether the morph is still in flight (`true`) or settled at `t = 1.0` awaiting hold
+    /// release (`false`).
+    fn record_morph_at(&self, now: Instant) -> (Option<snip_render::RecordMorph>, bool) {
+        if self.held.is_none() {
+            return (None, false);
+        }
+        let Some(m) = self.record_morph.as_ref() else {
+            return (None, false);
+        };
+        let elapsed = now.saturating_duration_since(m.since).as_secs_f32() * 1000.0;
+        let raw = (elapsed / snip_render::RECORD_MORPH_MS as f32).clamp(0.0, 1.0);
+        let t = snip_render::decelerate(raw);
+        let moving = raw < 1.0;
+        (
+            Some(snip_render::RecordMorph {
+                from: std::sync::Arc::clone(&m.from),
+                to: std::sync::Arc::clone(&m.to),
+                state: m.state,
+                t,
+            }),
+            moving,
+        )
+    }
+
+    /// The selection frame's fade-out opacity (`1.0 -> 0.0`) at `now` while held during a
+    /// recording hand-off, `None` once faded out or without a hold.
+    fn exiting_marks_fade_at(&self, now: Instant) -> Option<f32> {
+        self.held?;
+        let since = self.marks_exit?;
+        let elapsed = now.saturating_duration_since(since).as_secs_f32() * 1000.0;
+        let raw = elapsed / snip_render::MARKS_EXIT_MS as f32;
+        if raw >= 1.0 {
+            return None;
+        }
+        Some((1.0 - snip_render::decelerate(raw)).clamp(0.0, 1.0))
     }
 }
 
@@ -972,6 +1447,15 @@ struct State {
     owns_window: fn(isize) -> bool,
     /// Whether a full-screen program is in front ([`full_screen_now`]; tests replace it).
     full_screen_check: fn() -> bool,
+    /// Takes the foreground for one of the overlay's windows ([`snip_win::take_foreground`];
+    /// tests replace it so nothing touches the live desktop).
+    take_foreground: fn(isize) -> bool,
+    /// Releases any active cursor clip rectangle ([`release_cursor_clip`]; tests replace it).
+    free_clip: fn(),
+    /// Called whenever an open session's [`Activation`] changes (`Unfocused` <-> `Focused`),
+    /// so Core can re-sync the keyboard hook's routing immediately. Must not re-enter the
+    /// overlay.
+    on_activation_change: Option<Box<dyn Fn(Activation)>>,
     /// How [`State::warm_up`] shows and hides a window ([`place_window`]; tests replace it,
     /// so that nothing shows).
     place: fn(HWND, Rect, SET_WINDOW_POS_FLAGS) -> bool,
@@ -1055,6 +1539,12 @@ struct State {
     picker_copy_format: PickerCopyFormat,
     /// When the magnifier while selecting shows (`[screenshots] selection_magnifier`).
     selection_magnifier: MagnifierMode,
+    /// Combined capture mode (`[screenshots] unified_overlay`): keeps the standing selection
+    /// and toolbar (with Start recording) even when Quick mark-up is off.
+    unified_overlay: bool,
+    /// Whether selection edges snap magnetically to window and image borders
+    /// (`[screenshots] magnetic_edges`). Off by default.
+    magnetic_edges: bool,
     /// The lens's zoom as last chosen with Ctrl+wheel: kept while Facet runs, not written.
     lens_zoom: LensZoom,
     /// How many times the hint about Ctrl has shown (`[screenshots]
@@ -1082,6 +1572,12 @@ struct State {
     /// countdown the overlay hides at once, so no frame of the recording holds its dim
     /// ([`fade::fades_out`]).
     record_fades: bool,
+    /// Whether the most recent `OverlayResult::Record` was started from the dedicated Record
+    /// Start bar (`true`) or from combined capture mode (`false`).
+    record_from_start_bar: bool,
+    /// Milliseconds `facet-video.exe` should wait before revealing its settled record bar
+    /// while the overlay finishes morphing its standing mark-up toolbar into that exact rect.
+    record_bar_reveal_delay_ms: u32,
     /// The key being handled came from the keyboard hook ([`Overlay::on_hook_key`]).
     key_from_hook: bool,
     /// What last closed the overlay without a capture, also when something outside did
@@ -1095,6 +1591,10 @@ struct State {
     /// The toggle changed on the picker's bar since Core last asked: its new state, for
     /// Core to write to the settings.
     copy_on_click_changed: Option<bool>,
+    /// The Text extractor's switches from the settings (`[text] extractor_auto_copy`,
+    /// `extractor_remove_line_breaks`), used when Text extractor is opened from the capture
+    /// bar.
+    extractor_options: ExtractorOptions,
     /// A Text extractor switch changed on its bar since Core last asked: both as they are
     /// now, for Core to write to the settings.
     extractor_changed: Option<ExtractorOptions>,
@@ -1120,6 +1620,37 @@ struct State {
     text_sink: Option<TextSink>,
     /// Tests: the pixels the last frame of a marks layer painted and presented.
     marks_px: u64,
+    /// Cached Windows appearance settings populated during warm-up / first show and
+    /// invalidated on `WM_SETTINGCHANGE`, `WM_DWMCOLORIZATIONCOLORCHANGED`, `WM_THEMECHANGED`,
+    /// or `WM_POWERBROADCAST`, keeping WinRT `UISettings::new()` and registry reads off the
+    /// hotkey → overlay show critical path.
+    system_look: Option<SystemLook>,
+    /// Snapshot of visible desktop windows for lazy Window-mode switches; tests replace it.
+    snapshot_windows: fn() -> Vec<WindowInfo>,
+}
+
+/// Cached Windows look & interaction settings shared across captures until a system broadcast
+/// invalidates them. Energy saver is checked live (~1 µs) so battery-saver flips apply at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SystemLook {
+    dark: bool,
+    accent: [u8; 4],
+    transparency_effects: bool,
+    animations: bool,
+    hover_time: Duration,
+}
+
+impl SystemLook {
+    fn query() -> SystemLook {
+        let dark = snip_win::is_dark_mode();
+        SystemLook {
+            dark,
+            accent: snip_win::accent_color_for_theme(dark),
+            transparency_effects: snip_win::transparency_effects_enabled(),
+            animations: snip_win::animations_enabled(),
+            hover_time: snip_win::mouse_hover_time(),
+        }
+    }
 }
 
 /// How a turn of the app's loop that paints a frame came: when its wait returned, and the
@@ -1181,6 +1712,9 @@ impl Overlay {
             foreground: foreground_window,
             owns_window: window_of_this_process,
             full_screen_check: full_screen_now,
+            take_foreground: snip_win::take_foreground,
+            free_clip: release_cursor_clip,
+            on_activation_change: None,
             place: place_window,
             shown_check: window_shown,
             has_shown: false,
@@ -1206,6 +1740,8 @@ impl Overlay {
             picker_format: ColorFormat::Hex,
             picker_copy_on_click: false,
             selection_magnifier: MagnifierMode::Ctrl,
+            unified_overlay: false,
+            magnetic_edges: false,
             lens_zoom: LensZoom::X6,
             magnifier_hint_shown: 0,
             magnifier_hint_changed: None,
@@ -1217,12 +1753,18 @@ impl Overlay {
             video_available: false,
             video_next: false,
             record_fades: true,
+            record_from_start_bar: true,
+            record_bar_reveal_delay_ms: 0,
             key_from_hook: false,
             cancelled_by: None,
             video_last: false,
             picker_copy_format: PickerCopyFormat::Last,
             picker_last_copied: ColorFormat::Hex,
             copy_on_click_changed: None,
+            extractor_options: ExtractorOptions {
+                auto_copy: false,
+                remove_line_breaks: true,
+            },
             extractor_changed: None,
             record_sound: (true, false),
             record_sound_changed: None,
@@ -1232,6 +1774,8 @@ impl Overlay {
             text: TextActions::new(false),
             text_sink: None,
             marks_px: 0,
+            system_look: None,
+            snapshot_windows: snip_capture::window_snapshot,
         }));
         let overlay = Overlay { state };
         overlay
@@ -1270,9 +1814,69 @@ impl Overlay {
         quick_markup: bool,
         activation: Activation,
     ) -> Result<(), WinError> {
+        self.show_inner(
+            frozen,
+            windows,
+            mode,
+            quick_markup,
+            activation,
+            false,
+            false,
+        )
+    }
+
+    /// Like [`Overlay::show_with`] when the caller already verified
+    /// [`snip_win::desktop_is_interactive`] on this turn (avoids a duplicate kernel desktop
+    /// open/close on the hotkey → overlay show path).
+    pub(crate) fn show_with_checked(
+        &mut self,
+        frozen: Frozen,
+        windows: Vec<WindowInfo>,
+        mode: Mode,
+        quick_markup: bool,
+        activation: Activation,
+    ) -> Result<(), WinError> {
+        self.show_inner(frozen, windows, mode, quick_markup, activation, true, false)
+    }
+
+    /// Like [`Overlay::show_with_checked`], deferring `window_snapshot()` until the user
+    /// switches to `Mode::Window` (used when `mode != Mode::Window && !magnetic_edges` so
+    /// frame 1 never waits on `EnumWindows` and DWM queries).
+    pub(crate) fn show_with_lazy_windows(
+        &mut self,
+        frozen: Frozen,
+        mode: Mode,
+        quick_markup: bool,
+        activation: Activation,
+    ) -> Result<(), WinError> {
+        self.show_inner(
+            frozen,
+            Vec::new(),
+            mode,
+            quick_markup,
+            activation,
+            true,
+            true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal show entry unifying desktop-check and lazy-window flags"
+    )]
+    fn show_inner(
+        &mut self,
+        frozen: Frozen,
+        windows: Vec<WindowInfo>,
+        mode: Mode,
+        quick_markup: bool,
+        activation: Activation,
+        desktop_checked: bool,
+        windows_deferred: bool,
+    ) -> Result<(), WinError> {
         let ptr = self.state_ptr();
         let mut state = self.state.borrow_mut();
-        if !(state.desktop_check)() || state.session.is_some() {
+        if (!desktop_checked && !(state.desktop_check)()) || state.session.is_some() {
             return Ok(());
         }
         state.end_exit(false);
@@ -1280,7 +1884,15 @@ impl Overlay {
         if state.needs_windows(frozen.layout()) {
             state.rebuild(frozen.layout().clone(), ptr)?;
         }
-        let shown = state.show(frozen, windows, mode, quick_markup, activation, None);
+        let shown = state.show(
+            frozen,
+            windows,
+            mode,
+            quick_markup,
+            activation,
+            None,
+            windows_deferred,
+        );
         if shown.is_err() {
             state.close();
         }
@@ -1298,15 +1910,37 @@ impl Overlay {
         options: ExtractorOptions,
         activation: Activation,
     ) -> Result<(), WinError> {
+        self.show_extractor_inner(frozen, options, activation, false)
+    }
+
+    /// Like [`Overlay::show_extractor`] when the caller already verified
+    /// [`snip_win::desktop_is_interactive`] on this turn.
+    pub(crate) fn show_extractor_checked(
+        &mut self,
+        frozen: Frozen,
+        options: ExtractorOptions,
+        activation: Activation,
+    ) -> Result<(), WinError> {
+        self.show_extractor_inner(frozen, options, activation, true)
+    }
+
+    fn show_extractor_inner(
+        &mut self,
+        frozen: Frozen,
+        options: ExtractorOptions,
+        activation: Activation,
+        desktop_checked: bool,
+    ) -> Result<(), WinError> {
         let ptr = self.state_ptr();
         let mut state = self.state.borrow_mut();
-        if !(state.desktop_check)() || state.session.is_some() {
+        if (!desktop_checked && !(state.desktop_check)()) || state.session.is_some() {
             return Ok(());
         }
         state.end_exit(false);
         if state.needs_windows(frozen.layout()) {
             state.rebuild(frozen.layout().clone(), ptr)?;
         }
+        state.extractor_options = options;
         let shown = state.show(
             frozen,
             Vec::new(),
@@ -1314,6 +1948,7 @@ impl Overlay {
             false,
             activation,
             Some(options),
+            false,
         );
         if shown.is_err() {
             state.close();
@@ -1340,6 +1975,54 @@ impl Overlay {
         self.state
             .try_borrow()
             .is_ok_and(|s| s.session.as_ref().is_some_and(|s| s.video))
+    }
+
+    /// Whether a standing selection in combined capture mode can start recording now: lets
+    /// Core pre-warm `facet-video.exe` so clicking Record hands off without a cold-start gap.
+    pub fn can_record_selection(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|s| {
+            s.session.as_ref().is_some_and(|s| {
+                s.unified_overlay
+                    && !s.video
+                    && s.extractor.is_none()
+                    && s.selection.region().is_some()
+                    && s.selection.mode() != Mode::Freeform
+            })
+        })
+    }
+
+    /// Whether the last `OverlayResult::Record` came from the dedicated Record Start bar
+    /// (`true`) or from combined capture mode (`false`).
+    pub fn take_record_from_start_bar(&mut self) -> bool {
+        self.state.try_borrow_mut().map_or(true, |mut s| {
+            std::mem::replace(&mut s.record_from_start_bar, true)
+        })
+    }
+
+    /// How long `facet-video.exe` should delay revealing its settled record bar so it lands
+    /// pixel-for-pixel as the overlay finishes morphing its standing mark-up toolbar.
+    pub fn take_record_bar_reveal_delay_ms(&mut self) -> u32 {
+        self.state
+            .try_borrow_mut()
+            .map_or(0, |mut s| std::mem::take(&mut s.record_bar_reveal_delay_ms))
+    }
+
+    /// Signals that `facet-video.exe` has shown its recording chrome, releasing any active
+    /// recording hand-off hold so the overlay dim lifts smoothly underneath the live
+    /// recording border.
+    pub fn release_record_hold(&mut self) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.release_record_hold();
+        }
+    }
+
+    /// Aborts an active recording hand-off hold immediately when recording fails to start,
+    /// skipping the minimum hold duration so the overlay does not finish morphing into a
+    /// fake counting Record bar.
+    pub fn cancel_record_hold(&mut self) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.cancel_record_hold();
+        }
     }
 
     /// Whether the overlay is open. Not while it fades out after closing: a new capture can
@@ -1395,6 +2078,13 @@ impl Overlay {
     /// How the open overlay was shown; `None` when it is closed.
     pub fn activation(&self) -> Option<Activation> {
         self.state.borrow().session.as_ref().map(|s| s.activation)
+    }
+
+    /// Registers a callback invoked whenever an open session's [`Activation`] changes
+    /// (`Unfocused` <-> `Focused`), e.g. on cursor-trap breakout or focus fallback.
+    /// The callback must not re-enter the overlay.
+    pub fn set_on_activation_change(&mut self, on_change: impl Fn(Activation) + 'static) {
+        self.state.borrow_mut().on_activation_change = Some(Box::new(on_change));
     }
 
     /// Whether the open overlay's arrows move a rectangle: its keyboard selection runs, or
@@ -1485,6 +2175,19 @@ impl Overlay {
         self.state.borrow_mut().selection_magnifier = mode;
     }
 
+    /// Combined capture mode, from the settings (`[screenshots] unified_overlay`), for the
+    /// next capture: keeps a screenshot selection standing with its toolbar and "Start
+    /// recording" even when Quick mark-up is off.
+    pub fn set_unified_overlay(&mut self, enabled: bool) {
+        self.state.borrow_mut().unified_overlay = enabled;
+    }
+
+    /// Whether selection edges snap magnetically to nearby window and high-contrast image
+    /// borders (`[screenshots] magnetic_edges`), for the next capture. Off by default.
+    pub fn set_magnetic_edges(&mut self, enabled: bool) {
+        self.state.borrow_mut().magnetic_edges = enabled;
+    }
+
     /// Whether Ctrl's lens slows the pointer to a quarter, from the settings
     /// (`[screenshots] magnifier_slow_pointer`), for the next capture.
     pub fn set_magnifier_slow_pointer(&mut self, on: bool) {
@@ -1504,13 +2207,20 @@ impl Overlay {
     }
 
     /// Text recognition, from the settings (`[text] enabled`): with `enabled` the next
-    /// capture's toolbar has "Scan text"; without it the text tools are hidden and no scan
-    /// starts. Recognition results go to `sink`, for Core to hand to
-    /// [`Overlay::text_done`].
+    /// capture's capture bar has "Text extractor" and its toolbar has "Scan text"; without
+    /// it the text tools are hidden and no scan starts. Recognition results go to `sink`,
+    /// for Core to hand to [`Overlay::text_done`].
     pub fn set_text(&mut self, enabled: bool, sink: TextSink) {
         let mut s = self.state.borrow_mut();
         s.text.set_enabled(enabled);
         s.text_sink = Some(sink);
+    }
+
+    /// The Text extractor's switches, from the settings (`[text] extractor_auto_copy`,
+    /// `extractor_remove_line_breaks`), used when Text extractor is opened from the capture
+    /// bar.
+    pub fn set_extractor_options(&mut self, options: ExtractorOptions) {
+        self.state.borrow_mut().extractor_options = options;
     }
 
     /// A recognition's result, delivered through the sink of [`Overlay::set_text`]: kept
@@ -1662,14 +2372,21 @@ impl Overlay {
     /// taken) even when no move message came: the frame reads the pointer then and shows it
     /// if it moved, so under load the frames no longer wait for late messages. An unmoved pointer presents nothing.
     pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+        let mut waits = Vec::new();
+        self.push_frame_waits(&mut waits).then_some(waits)
+    }
+
+    /// Appends unique frame wait handles for this overlay into `waits`, returning `true` when
+    /// the overlay wants frame turns (even if `waits` receives no handles, e.g. unpaced
+    /// targets). Lets the main loop reuse one `Vec<HANDLE>` across 240 Hz frames.
+    pub(crate) fn push_frame_waits(&self, waits: &mut Vec<HANDLE>) -> bool {
         let state = self.state.borrow();
         let frame_driven = state.frame_driven();
         let watching = state.watching();
         let polling = state.catches_up();
         if !state.animating() && !watching && !polling {
-            return None;
+            return false;
         }
-        let mut waits: Vec<HANDLE> = Vec::new();
         let mut latched = false;
         for w in &state.windows {
             let held = frame_driven && w.latch.is_some();
@@ -1681,19 +2398,23 @@ impl Overlay {
             // A signal taken with no frame since will not come again until one is presented:
             // such a window (an animation whose last turn had nothing new for it) waits for
             // the compositor's next frame instead of the loop's time limit.
-            let found = if w.signal_taken {
-                snip_render::window::transient::request_frame()
-            } else {
-                w.pacer().frame_waitable().into_iter().collect()
-            };
-            for h in found {
-                // A wait may not list a handle twice.
-                if !waits.contains(&h) {
-                    waits.push(h);
+            if w.signal_taken {
+                for h in snip_render::window::transient::request_frame() {
+                    if !waits.contains(&h) {
+                        waits.push(h);
+                    }
                 }
+            } else if let Some(h) = w.pacer().frame_waitable()
+                && !waits.contains(&h)
+            {
+                // A wait may not list a handle twice.
+                waits.push(h);
             }
         }
-        if latched && let Some(timer) = &state.latch.timer {
+        if latched
+            && let Some(timer) = &state.latch.timer
+            && !waits.contains(&timer.handle())
+        {
             waits.push(timer.handle());
         }
         // The pointer moves in Window mode: it is read again at the compositor's next frame.
@@ -1704,7 +2425,7 @@ impl Overlay {
                 }
             }
         }
-        Some(waits)
+        true
     }
 
     /// Paints the next animation frame of each window that can show one: the window whose
@@ -1814,6 +2535,12 @@ fn cursor_pos() -> Option<Point> {
     // SAFETY: `p` is a live local.
     unsafe { GetCursorPos(&mut p) }.ok()?;
     Some(Point { x: p.x, y: p.y })
+}
+
+/// Releases any active `ClipCursor` confinement rectangle.
+fn release_cursor_clip() {
+    // SAFETY: plain call; passing `None` frees any cursor clip rectangle.
+    let _ = unsafe { ClipCursor(None) };
 }
 
 /// Gives `hwnd` the `WS_EX_NOACTIVATE` style, or takes it away: a window with it is not
@@ -1966,6 +2693,7 @@ impl State {
                 vblank: VblankClock::default(),
                 signal_qpc: None,
                 guard_look: None,
+                commit_pending: false,
             });
         }
         self.built_on = self.renderer.generation();
@@ -2019,6 +2747,7 @@ impl State {
         }
         self.capture_excluded = false;
         self.has_shown = false;
+        self.system_look = None;
     }
 
     /// Whether a show over `layout` must make the windows first, cold: another layout,
@@ -2056,12 +2785,12 @@ impl State {
     fn warm_up(&mut self, how: WarmShow) -> WarmedUp {
         let started = Instant::now();
         // What a show asks Windows: the first UISettings costs 2.4 to 3.1 ms, the next ones
-        // 1 µs (review A); MMCSS and the priorities are joined and left at once.
-        let dark = snip_win::is_dark_mode();
-        let _ = snip_win::accent_color_for_theme(dark);
-        let _ = snip_win::acrylic_allowed();
-        let _ = snip_win::animations_enabled();
-        let _ = snip_win::mouse_hover_time();
+        // 1 µs (review A); MMCSS and the priorities are joined and left at once. Caching the
+        // queried look keeps subsequent captures from repeating WinRT/registry/SPI queries
+        // until a Windows broadcast invalidates it.
+        let look = SystemLook::query();
+        self.system_look = Some(look);
+        let _ = snip_win::energy_saver_on();
         drop(snip_win::raise_priority());
         if let Some(p) = self.renderer.gpu_priority() {
             let _ = self.renderer.set_gpu_priority(p);
@@ -2148,6 +2877,10 @@ impl State {
         Ok(placed.len())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal session initializer carrying frozen frame, mode, activation and options"
+    )]
     fn show(
         &mut self,
         mut frozen: Frozen,
@@ -2156,6 +2889,7 @@ impl State {
         quick_markup: bool,
         activation: Activation,
         extractor: Option<ExtractorOptions>,
+        windows_deferred: bool,
     ) -> Result<(), WinError> {
         let started = Instant::now();
         self.show_steps = None;
@@ -2196,21 +2930,29 @@ impl State {
         // The bar is on the monitor under the pointer.
         let video = extractor.is_none()
             && self.video_available
-            && (self.video_next || (record::REMEMBER_RECORD_SIDE && self.video_last));
+            && (self.video_next
+                || (!self.unified_overlay && record::REMEMBER_RECORD_SIDE && self.video_last));
         let mode = if video {
             record::record_mode(mode)
         } else {
             mode
         };
         let bar = match extractor {
-            Some(o) => extractor_bar(&monitor, o.auto_copy, o.remove_line_breaks, false),
-            None => capture_bar(&monitor, mode, quick_markup, self.video_available, video),
+            Some(o) => extractor_bar(&monitor, o.auto_copy, o.remove_line_breaks, false, false),
+            None => capture_bar(
+                &monitor,
+                mode,
+                quick_markup,
+                self.video_available && !self.unified_overlay,
+                video,
+                self.text.enabled(),
+            ),
         };
         let reach = dip_to_px(HANDLE_REACH_DIP, monitor.scale_percent);
-        let animating = self
-            .animations_override
-            .unwrap_or_else(snip_win::animations_enabled);
-        let dark = snip_win::is_dark_mode();
+        let look = *self.system_look.get_or_insert_with(SystemLook::query);
+        let animating = self.animations_override.unwrap_or(look.animations);
+        let dark = look.dark;
+        let transparency = look.transparency_effects && !snip_win::energy_saver_on();
         let now = Instant::now();
         let bar_window = self
             .windows
@@ -2248,9 +2990,21 @@ impl State {
             markup.start_from(&self.tools);
         }
         markup.set_text_tools(text_tools_for(self.text.enabled()));
+        markup.set_record_action(record_action_for(
+            self.unified_overlay,
+            self.video_available,
+            video,
+            extractor.is_some(),
+            mode,
+        ));
         markup.set_video(video);
         markup.set_record_sound(self.record_sound.0, self.record_sound.1);
         self.video_last = video;
+        let magnetic = if self.magnetic_edges {
+            MagneticState::for_windows(&windows, &self.layout)
+        } else {
+            MagneticState::default()
+        };
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
             frozen: Some(frozen),
@@ -2260,6 +3014,7 @@ impl State {
             tip: Tip::default(),
             access: AccessKeys::default(),
             lens: LensMotion::new(self.lens_zoom, animating),
+            magnetic,
             loupe_pace: loupe::Pace::default(),
             ctrl: loupe::CtrlHold::opened((self.ctrl_now)(), Instant::now()),
             nudged_until: None,
@@ -2276,6 +3031,7 @@ impl State {
             start_over: None,
             scan: Scan::default(),
             extractor,
+            return_to_snip: None,
             extraction: Extraction::default(),
             toast: None,
             copied: CopiedCheck::default(),
@@ -2283,10 +3039,11 @@ impl State {
             hidden: None,
             hidden_scan: None,
             popup_open: false,
-            hover_time: snip_win::mouse_hover_time(),
+            hover_time: look.hover_time,
             focus: None,
             flyout_focus: None,
             quick_markup,
+            unified_overlay: self.unified_overlay,
             video,
             press: None,
             markup_at: None,
@@ -2309,8 +3066,8 @@ impl State {
             marks_motion: SelectionAnimations::new(animating),
             flyout_looks: FlyoutLooks::new(animating),
             dark,
-            accent: snip_win::accent_color_for_theme(dark),
-            transparency: snip_win::acrylic_allowed(),
+            accent: look.accent,
+            transparency,
             activation,
             shown_over: 0,
             had_focus: false,
@@ -2318,17 +3075,21 @@ impl State {
             gpu_priority_before,
             shell: ShellCheck::Idle,
             handover: None,
+            cursor_trap: (activation == Activation::Unfocused).then(cursor_trap::CursorTrap::new),
+            last_pointer: cursor,
+            windows_deferred,
         });
         // The dim waits to rise, or is there at once when it does not. The marks (the
         // capture bar) are there at once, as Snipping Tool's bar: they do not
         // ride the dim's entrance, only its exit. Until a frame of this capture's is
         // presented on the shown window they are held at 0: the layer still holds the last
         // capture's frame, its selection and bars, which the window would show as it
-        // appears ([`Window::veiled`]).
+        // appears ([`Window::veiled`]). `commit_pending` coalesces these property updates
+        // with `paint_hidden()`'s single `Commit()` per window.
         for w in &mut self.windows {
             w.stack.set_dim(if animating { 0.0 } else { 1.0 })?;
             w.stack.set_marks(0.0)?;
-            w.stack.commit()?;
+            w.commit_pending = true;
             w.veiled = true;
             w.unveil_tries = 0;
             w.unveil_waited = Duration::ZERO;
@@ -2382,7 +3143,12 @@ impl State {
         // Over a full-screen program the focus stays with it: taking it would minimise it.
         let had_focus = focus_window
             .filter(|_| !unfocused && !self.test_mode)
-            .is_some_and(|hwnd| snip_win::take_foreground(hwnd.0 as isize));
+            .is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
+        if !unfocused {
+            // Free any cursor clip rectangle left by a full-screen game even if it has not
+            // processed WM_ACTIVATE(WA_INACTIVE) on this frame yet.
+            (self.free_clip)();
+        }
         if let Some(s) = self.session.as_mut() {
             s.had_focus = had_focus;
             s.shown_over = (self.foreground)();
@@ -2412,7 +3178,8 @@ impl State {
             unsafe { SetTimer(Some(first.hwnd), WATCH_TIMER, WATCH_EVERY_MS, None) };
         }
         // The selection learns where the pointer is: Window mode lights up the window under
-        // it, Full screen mode selects its monitor at once.
+        // it, Full screen mode selects its monitor at once. `Outcome::Redraw` needs no extra
+        // `redraw()` here because `self.paint()` paints the first visible frame immediately.
         let mut outcome = Outcome::Redraw;
         if let (Some(p), Some(s)) = (cursor, self.session.as_mut()) {
             outcome = s.selection.on_pointer(Pointer::Move(p));
@@ -2420,7 +3187,9 @@ impl State {
                 outcome = s.selection.set_mode(Mode::FullScreen);
             }
         }
-        self.apply(outcome);
+        if outcome != Outcome::Redraw {
+            self.apply(outcome);
+        }
         self.has_shown = true;
         if self.session.is_some() {
             self.paint()?;
@@ -2467,8 +3236,14 @@ impl State {
                 "overlay: shown, step by step"
             );
             self.show_steps = Some(steps);
-            // Raw input for the slow pointer, once the first frame is up.
-            self.start_slow_pointer();
+            // Raw input once the first frame is up: `RIDEV_INPUTSINK` while unfocused to
+            // catch a foreground game pinning the cursor, otherwise foreground-only for the
+            // slow pointer.
+            if unfocused {
+                self.start_cursor_trap_raw_input();
+            } else {
+                self.start_slow_pointer();
+            }
             self.scan_hidden();
         }
         Ok(())
@@ -2649,11 +3424,11 @@ impl State {
                 Err(e) => info!("overlay: cannot show the pointer-free picture: {e}"),
             }
         }
-        if replaced
-            && let Some(s) = self.session.as_mut()
-            && let (Some(picker), Some(frozen)) = (s.picker.as_mut(), s.frozen.as_ref())
-        {
-            picker.reread(frozen, &self.layout);
+        if replaced && let Some(s) = self.session.as_mut() {
+            s.magnetic.invalidate_pixels();
+            if let (Some(picker), Some(frozen)) = (s.picker.as_mut(), s.frozen.as_ref()) {
+                picker.reread(frozen, &self.layout);
+            }
         }
         if replaced {
             self.redraw();
@@ -2847,10 +3622,7 @@ impl State {
                     had_focus,
                     "overlay: not in front; its keys come from the keyboard hook"
                 );
-                if let Some(s) = self.session.as_mut() {
-                    s.activation = Activation::Unfocused;
-                    s.shown_over = foreground;
-                }
+                self.fallback_to_unfocused(foreground);
             }
             WatchStep::Close(reason) => self.cancel(reason),
             WatchStep::FocusLeft => {
@@ -2863,15 +3635,22 @@ impl State {
                     .filter(|_| !self.test_mode)
                     .map(|h| snip_win::try_foreground(h.target));
                 let retaken = tried.is_some_and(|t| t.ours);
-                if let Some(s) = self.session.as_mut() {
-                    if retaken {
-                        s.activation = Activation::Focused;
-                        s.had_focus = true;
-                    } else {
-                        // Still drawn on top: its keys come from the hook over that window.
-                        s.activation = Activation::Unfocused;
-                        s.shown_over = foreground;
+                if retaken {
+                    if !self.test_mode {
+                        for w in &self.windows {
+                            set_no_activate(w.hwnd, false);
+                        }
                     }
+                    if let Some(s) = self.session.as_mut() {
+                        s.had_focus = true;
+                        s.cursor_trap = None;
+                    }
+                    self.raw_input.remove();
+                    self.start_slow_pointer();
+                    self.set_activation(Activation::Focused);
+                } else {
+                    // Still drawn on top: its keys come from the hook over that window.
+                    self.fallback_to_unfocused(foreground);
                 }
                 info!(
                     foreground,
@@ -2887,6 +3666,181 @@ impl State {
                 );
             }
         }
+    }
+
+    /// Notifies Core (`on_activation_change`) so the keyboard hook's routing stays in sync.
+    fn notify_activation(&self, activation: Activation) {
+        if let Some(cb) = self.on_activation_change.as_ref() {
+            cb(activation);
+        }
+    }
+
+    /// Updates the open session's activation if it differs from `next` and notifies Core.
+    fn set_activation(&mut self, next: Activation) {
+        let changed = self.session.as_mut().is_some_and(|s| {
+            let diff = s.activation != next;
+            s.activation = next;
+            diff
+        });
+        if changed {
+            self.notify_activation(next);
+        }
+    }
+
+    /// Downgrades an open session to [`Activation::Unfocused`] over `foreground`: keeps
+    /// `WS_EX_NOACTIVATE` consistent, arms [`cursor_trap::CursorTrap`] and `RIDEV_INPUTSINK`
+    /// raw input, and notifies Core to sync key routing.
+    fn fallback_to_unfocused(&mut self, foreground: isize) {
+        // Release any active slow-pointer ClipCursor before switching raw input away from
+        // foreground-only mode.
+        self.suspend_slow();
+        if !self.test_mode {
+            for w in &self.windows {
+                set_no_activate(w.hwnd, true);
+            }
+        }
+        if let Some(s) = self.session.as_mut() {
+            s.shown_over = foreground;
+            if s.cursor_trap.is_none() {
+                s.cursor_trap = Some(cursor_trap::CursorTrap::new());
+            }
+        }
+        self.start_cursor_trap_raw_input();
+        self.set_activation(Activation::Unfocused);
+    }
+
+    /// Registers background raw mouse input (`RIDEV_INPUTSINK`) on the bar/primary overlay
+    /// window so [`cursor_trap::CursorTrap::on_raw_delta`] observes real mouse motion even
+    /// while a foreground game holds focus and pins the cursor.
+    fn start_cursor_trap_raw_input(&mut self) {
+        if self.test_mode {
+            return;
+        }
+        let target = self
+            .session
+            .as_ref()
+            .and_then(|s| self.windows.get(s.bar_window))
+            .or_else(|| self.windows.first())
+            .map(|w| w.hwnd);
+        if let Some(hwnd) = target {
+            self.raw_input.register_input_sink(hwnd);
+        }
+    }
+
+    /// Handles `WM_INPUT`: feeds the cursor-trap detector while `RIDEV_INPUTSINK` is active
+    /// (skipping monitor-edge stops so dragging into a screen border never false-triggers),
+    /// otherwise hands the report to the slow pointer.
+    fn on_raw_input_message(&mut self, lp: LPARAM) {
+        if self.raw_input.input_sink() {
+            let Some(m) = slow_pointer::read_raw(lp) else {
+                return;
+            };
+            if m.absolute || (m.dx == 0 && m.dy == 0) {
+                return;
+            }
+            let Some(pos) = (self.pointer_now)() else {
+                return;
+            };
+            let ahead = Point {
+                x: pos.x + m.dx.signum(),
+                y: pos.y + m.dy.signum(),
+            };
+            if self.layout.monitor_at(ahead).is_none() {
+                return;
+            }
+            self.on_cursor_trap_raw_delta(m.dx, m.dy, pos, Instant::now());
+        } else {
+            self.on_raw_input(lp);
+        }
+    }
+
+    /// Feeds a relative raw mouse report into the unfocused cursor-trap detector and
+    /// promotes the overlay to focused if a foreground game is pinning the pointer.
+    fn on_cursor_trap_raw_delta(&mut self, dx: i32, dy: i32, pos: Point, now: Instant) {
+        let triggered = self
+            .session
+            .as_mut()
+            .filter(|s| s.activation == Activation::Unfocused)
+            .and_then(|s| s.cursor_trap.as_mut())
+            .is_some_and(|trap| trap.on_raw_delta(dx, dy, pos, now));
+        if triggered {
+            self.promote_to_focused();
+        }
+    }
+
+    /// Breaks out of a foreground game's cursor lock: clears `WS_EX_NOACTIVATE`, releases any
+    /// `ClipCursor`, and attempts to take the foreground.
+    ///
+    /// - If taking the foreground succeeds: commits [`Activation::Focused`] with
+    ///   `had_focus = true`, disables [`cursor_trap::CursorTrap`], switches raw input back to
+    ///   foreground-only (if the slow pointer wants it), and notifies Core to sync key routing.
+    /// - If Windows refuses the foreground (e.g. an elevated game or stubborn foreground lock):
+    ///   for a screenshot overlay, captures the trapped monitor at once so the user still gets
+    ///   their screenshot instead of being soft-locked; for video / Text extractor, restores
+    ///   `WS_EX_NOACTIVATE`, stays [`Activation::Unfocused`] with a fresh cursor trap,
+    ///   `RIDEV_INPUTSINK`, and synced key routing so `Esc` always works.
+    pub(super) fn promote_to_focused(&mut self) {
+        let Some((bar_window, is_screenshot)) = self
+            .session
+            .as_ref()
+            .filter(|s| s.activation == Activation::Unfocused)
+            .map(|s| (s.bar_window, !s.video && s.extractor.is_none()))
+        else {
+            return;
+        };
+        if !self.test_mode {
+            for w in &self.windows {
+                set_no_activate(w.hwnd, false);
+            }
+        }
+        (self.free_clip)();
+        let focus_window = self
+            .windows
+            .get(bar_window)
+            .or_else(|| self.windows.first())
+            .map(|w| w.hwnd);
+        let took = focus_window.is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
+        if took {
+            if let Some(s) = self.session.as_mut() {
+                s.cursor_trap = None;
+                s.had_focus = true;
+            }
+            self.raw_input.remove();
+            self.start_slow_pointer();
+            self.set_activation(Activation::Focused);
+            self.cursor_set.set(None);
+            self.set_cursor();
+            info!("overlay: pointer trapped by foreground app; taking focus");
+            return;
+        }
+        if !self.test_mode {
+            for w in &self.windows {
+                set_no_activate(w.hwnd, true);
+            }
+        }
+        if is_screenshot {
+            let bounds = (self.pointer_now)()
+                .and_then(|p| self.layout.monitor_at(p))
+                .map(|m| m.bounds)
+                .or_else(|| {
+                    self.windows
+                        .get(bar_window)
+                        .or_else(|| self.windows.first())
+                        .map(|w| w.monitor.bounds)
+                });
+            if let Some(bounds) = bounds {
+                info!("overlay: pointer trapped and foreground refused; capturing monitor at once");
+                self.finish(OverlayResult::Copy(Region::Rect(bounds), None));
+                return;
+            }
+        }
+        if let Some(s) = self.session.as_mut() {
+            s.cursor_trap = Some(cursor_trap::CursorTrap::new());
+            s.had_focus = false;
+        }
+        self.start_cursor_trap_raw_input();
+        self.notify_activation(Activation::Unfocused);
+        warn!("overlay: pointer trapped and foreground refused; staying unfocused with hook keys");
     }
 
     /// A tick of the shell surface's dismissal (see the `shell` module). The first one
@@ -2905,6 +3859,7 @@ impl State {
             return;
         };
         let now = Instant::now();
+        let mut notify_activation: Option<Activation> = None;
         let mut d = match s.shell {
             ShellCheck::Idle => {
                 stop();
@@ -2924,6 +3879,12 @@ impl State {
                     }
                     s.shell = ShellCheck::Idle;
                     stop();
+                    if !ours {
+                        // Refused the foreground over a non-shell window (e.g. an elevated
+                        // app or game): hand keys to the hook right away instead of waiting
+                        // for the next WATCH_TIMER tick.
+                        self.focus_moved(foreground, true);
+                    }
                     return;
                 };
                 info!(
@@ -2933,7 +3894,10 @@ impl State {
                 );
                 // Its keys come from the hook until it is in front ([`watch_step`]'s
                 // KeysFromHook, at once).
-                s.activation = Activation::Unfocused;
+                if s.activation != Activation::Unfocused {
+                    s.activation = Activation::Unfocused;
+                    notify_activation = Some(Activation::Unfocused);
+                }
                 s.shown_over = foreground;
                 ShellDismiss {
                     surface,
@@ -3005,8 +3969,12 @@ impl State {
         let last = d.last_try;
         match step {
             DismissStep::Done => {
-                s.activation = Activation::Focused;
+                if s.activation != Activation::Focused {
+                    s.activation = Activation::Focused;
+                    notify_activation = Some(Activation::Focused);
+                }
                 s.had_focus = true;
+                s.cursor_trap = None;
                 s.shell = ShellCheck::Idle;
                 s.handover = Some(Handover {
                     target: d.target,
@@ -3058,6 +4026,9 @@ impl State {
                 }
                 s.shell = ShellCheck::Running(d);
             }
+        }
+        if let Some(activation) = notify_activation {
+            self.notify_activation(activation);
         }
     }
 
@@ -3142,7 +4113,15 @@ impl State {
             }
             return;
         }
-        if s.selection.pointer() == Some(p) || (hover_waits && over_controls(s, p)) {
+        let still = if self.magnetic_edges
+            && s.press == Some(Press::Selection)
+            && s.selection.mode() == Mode::Rectangle
+        {
+            s.magnetic.last_raw == Some(p)
+        } else {
+            s.selection.pointer() == Some(p)
+        };
+        if still || (hover_waits && over_controls(s, p)) {
             // Still: for the drag's log, to tell a pointer held still from a stall.
             if let Some(drag) = &mut s.drag
                 && s.press == Some(Press::Selection)
@@ -3151,8 +4130,17 @@ impl State {
             }
             return;
         }
-        let outcome = s.selection.on_pointer(Pointer::Move(p));
-        self.apply(outcome);
+        let (effective, guides_changed) = if s.press == Some(Press::Selection) {
+            self.magnetic_snap_point(p, SnapTrigger::Move)
+        } else {
+            (p, false)
+        };
+        let Some(s) = &mut self.session else { return };
+        let outcome = s.selection.on_pointer(Pointer::Move(effective));
+        match outcome {
+            Outcome::None if guides_changed => self.redraw(),
+            other => self.apply(other),
+        }
     }
 
     /// A message to one of the windows; then the slow pointer starts or ends as the
@@ -3177,17 +4165,39 @@ impl State {
                 }
                 return Some(LRESULT(0));
             }
-            // First: while slow, the pointer moves only as this is handled. Windows answers
-            // it too (it cleans up after the input).
+            // First: while slow, the pointer moves only as this is handled; while unfocused,
+            // raw deltas detect a foreground game pinning the cursor. Windows answers it too
+            // (it cleans up after the input).
             WM_INPUT => {
-                self.on_raw_input(lp);
+                self.on_raw_input_message(lp);
                 return None;
             }
             // The slow pointer lets go for good in this Ctrl hold: the focus went, a mode
             // was cancelled (a dialog, a system menu), or the monitors' scale changed.
-            WM_KILLFOCUS | WM_CANCELMODE | WM_DPICHANGED => {
+            WM_KILLFOCUS | WM_DPICHANGED => {
                 self.suspend_slow();
                 self.hide_key_tips();
+                return None;
+            }
+            WM_CANCELMODE => {
+                self.suspend_slow();
+                self.hide_key_tips();
+                if self.session.as_ref().is_some_and(|s| s.press.is_some()) {
+                    let at = self.lost_release_point();
+                    self.on_lost_release(at);
+                }
+                return None;
+            }
+            WM_CAPTURECHANGED => {
+                // Capture moved away from this window while a press/drag was active: end it
+                // cleanly so the drag or button visual never sticks. Normal WM_LBUTTONUP
+                // clears `s.press` before calling ReleaseCapture, so this is a no-op there.
+                if lp.0 != hwnd.0 as isize
+                    && self.session.as_ref().is_some_and(|s| s.press.is_some())
+                {
+                    let at = self.lost_release_point();
+                    self.on_lost_release(at);
+                }
                 return None;
             }
             WM_CLOSE => {
@@ -3201,6 +4211,13 @@ impl State {
                 }
                 self.redraw();
                 return Some(LRESULT(0));
+            }
+            WM_SETTINGCHANGE
+            | WM_DWMCOLORIZATIONCOLORCHANGED
+            | WM_THEMECHANGED
+            | WM_POWERBROADCAST => {
+                self.system_look = None;
+                return None;
             }
             WM_DISPLAYCHANGE => {
                 self.suspend_slow();
@@ -3371,6 +4388,10 @@ impl State {
     /// when the overlay is closed or the shape could not be loaded.
     fn set_cursor(&self) -> Option<Shape> {
         let shape = self.shape_here()?;
+        self.apply_cursor(shape)
+    }
+
+    fn apply_cursor(&self, shape: Shape) -> Option<Shape> {
         let cursor = system_cursor(shape)?;
         // SAFETY: a shared system cursor; plain call.
         unsafe {
@@ -3383,6 +4404,33 @@ impl State {
     /// The pointer's shape for where it is now, `None` when the overlay is closed.
     fn shape_here(&self) -> Option<Shape> {
         self.shape_at(cursor_pos())
+    }
+
+    /// Whether Scan text's (or Text extractor's) recognised words are currently shown and
+    /// interactive on the overlay.
+    fn words_interactive(&self, s: &Session) -> bool {
+        s.picker.is_none()
+            && s.markup.scan_text_on()
+            && (s.extractor.is_none() || s.extraction.shown)
+    }
+
+    /// The recognised word under `p` (virtual-desktop pixels) when words are interactive and
+    /// `p` is inside the selection, not over any control or QR chip.
+    fn word_at_pointer(&self, s: &Session, p: Point) -> Option<snip_text::WordIndex> {
+        if !self.words_interactive(s) || over_controls(s, p) || chip_at(s, p).is_some() {
+            return None;
+        }
+        let bounds = s.selection.region().map(region_bounds)?;
+        if !bounds.contains(p) {
+            return None;
+        }
+        s.scan.shared.word_under(
+            &self.text,
+            PointF {
+                x: p.x as f32,
+                y: p.y as f32,
+            },
+        )
     }
 
     /// The pointer's shape at `p` (`None`: unknown), `None` when the overlay is closed.
@@ -3401,6 +4449,12 @@ impl State {
         let handle = handle.filter(|h| {
             !(*h == Handle::Body && (s.markup.drawing_tool() || selects_text || locked))
         });
+        if handle.is_none() && !on_controls {
+            let dragging_text = self.words_interactive(s) && s.markup.selecting_text();
+            if dragging_text || p.is_some_and(|p| self.word_at_pointer(s, p).is_some()) {
+                return Some(Shape::IBeam);
+            }
+        }
         let starts = p.is_some_and(|p| !on_controls && press_starts_selection(s, p));
         Some(pointer_shape(on_controls, handle, starts))
     }
@@ -3416,17 +4470,17 @@ impl State {
         if s.press.is_some() {
             return;
         }
-        if self
-            .shape_here()
-            .is_some_and(|shape| self.cursor_set.get() == Some(shape))
-        {
+        let Some(p) = cursor_pos() else { return };
+        let Some(shape) = self.shape_at(Some(p)) else {
+            return;
+        };
+        if self.cursor_set.get() == Some(shape) {
             return;
         }
-        let Some(p) = cursor_pos() else { return };
         // SAFETY: a plain query.
         let under = unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) };
         if self.windows.iter().any(|w| w.hwnd == under) {
-            self.set_cursor();
+            self.apply_cursor(shape);
         }
     }
 
@@ -3443,6 +4497,18 @@ impl State {
         // the lens with the next move; a Ctrl held then shows it at once.
         self.sync_ctrl();
         let now = Instant::now();
+        if self
+            .session
+            .as_mut()
+            .filter(|s| s.activation == Activation::Unfocused)
+            .and_then(|s| s.cursor_trap.as_mut())
+            .is_some_and(|trap| trap.on_move(p, now))
+        {
+            self.promote_to_focused();
+            if self.session.is_none() {
+                return;
+            }
+        }
         self.move_at = Some(now);
         let read = (!button_down && self.hovering())
             .then(|| (self.pointer_now)())
@@ -3506,6 +4572,7 @@ impl State {
         };
         let lens_before = self.lens_at();
         let Some(s) = &mut self.session else { return };
+        s.last_pointer = Some(p);
         if s.press.is_some() && !button_down {
             // The release went elsewhere (the capture was lost, or the button came up over
             // another window): without this, the drag would follow the pointer with no button
@@ -3562,13 +4629,42 @@ impl State {
             s.scan.chip_over = chip_over;
             hover_changed = true;
         }
+        let word_at = (s.press.is_none()
+            && s.picker.is_none()
+            && s.markup.scan_text_on()
+            && (s.extractor.is_none() || s.extraction.shown)
+            && !over_controls(s, p)
+            && chip_over.is_none()
+            && s.selection
+                .region()
+                .map(region_bounds)
+                .is_some_and(|b| b.contains(p)))
+        .then_some(PointF {
+            x: p.x as f32,
+            y: p.y as f32,
+        });
+        hover_changed |= s.scan.shared.hover(&self.text, word_at);
         let to_selection = match s.press {
             Some(Press::Selection) => true,
             Some(Press::Controls | Press::Swallowed | Press::Markup | Press::Chip(_)) => false,
             None => !over_controls(s, p),
         };
+        let (effective, guides_changed) = if to_selection && s.press == Some(Press::Selection) {
+            self.magnetic_snap_point(p, SnapTrigger::Move)
+        } else if s.press.is_none() {
+            let allow = to_selection
+                && s.picker.is_none()
+                && !holds_back(s, p)
+                && s.selection.mode() == Mode::Rectangle
+                && (s.selection.region().is_none() || s.selection.press_restarts(p));
+            (p, self.magnetic_snap_hover(p, allow))
+        } else {
+            (p, false)
+        };
+        hover_changed |= guides_changed;
+        let Some(s) = &mut self.session else { return };
         let outcome = if to_selection {
-            s.selection.on_pointer(Pointer::Move(p))
+            s.selection.on_pointer(Pointer::Move(effective))
         } else {
             Outcome::None
         };
@@ -3617,6 +4713,7 @@ impl State {
             shift: self.mouse_shift,
         };
         let Some(s) = &mut self.session else { return };
+        s.last_pointer = Some(p);
         // Anything done after a start-over keeps it: Ctrl+Z no longer brings it back.
         s.start_over = None;
         if s.bar.menu_open() && !over_capture_bar(s, p) {
@@ -3702,9 +4799,30 @@ impl State {
             }
             return;
         }
+        let fresh_drag = s.selection.mode() == Mode::Rectangle
+            && (s.selection.region().is_none() || s.selection.press_restarts(p));
         s.press = Some(Press::Selection);
         s.drag = Some(DragFrames::starting());
-        let outcome = s.selection.on_pointer(Pointer::Down(p));
+        let start_pt = if self.magnetic_edges && s.selection.mode() == Mode::Rectangle {
+            if fresh_drag {
+                self.magnetic_snap_start(p)
+            } else {
+                s.magnetic.gate.begin_drag(p, Instant::now());
+                s.magnetic.guides = None;
+                s.magnetic.hover_visual = None;
+                s.magnetic.drag_visual = None;
+                s.magnetic.last_raw = Some(p);
+                if let Some(frozen) = s.frozen.as_ref() {
+                    s.magnetic
+                        .start_pixels(frozen, self.layout.virtual_bounds());
+                }
+                p
+            }
+        } else {
+            p
+        };
+        let Some(s) = &mut self.session else { return };
+        let outcome = s.selection.on_pointer(Pointer::Down(start_pt));
         self.start_loupe_pace(p);
         self.reset_latches();
         self.latch.margin.begin_drag();
@@ -3778,10 +4896,13 @@ impl State {
                 // A nudge's lens ends with the drag: on the selection that stands, the lens
                 // shows only for the arrows' own moves of it.
                 s.nudged_until = None;
+                let (effective, _) = self.magnetic_snap_point(p, SnapTrigger::Release);
+                let Some(s) = &mut self.session else { return };
+                s.magnetic.end_drag();
                 s.markup
-                    .route_pointer(&s.selection, p, PointerKind::Up, mods);
+                    .route_pointer(&s.selection, effective, PointerKind::Up, mods);
                 log_drag(s.drag.take(), &self.latch);
-                let outcome = s.selection.on_pointer(Pointer::Up(p));
+                let outcome = s.selection.on_pointer(Pointer::Up(effective));
                 self.reset_latches();
                 self.drag_ended();
                 self.apply(outcome);
@@ -3796,6 +4917,592 @@ impl State {
                 }
             }
             Some(Press::Swallowed) | None => {}
+        }
+    }
+
+    /// Records an arrow-key nudge to `to`: suppresses magnetic snapping until the pointer
+    /// moves at least [`snip_geometry::NUDGE_RELEASE_DIP`], and clears any visible guides.
+    pub(super) fn magnetic_nudged(&mut self, to: Point) {
+        if !self.magnetic_edges {
+            return;
+        }
+        let had_guides = if let Some(s) = &mut self.session {
+            s.magnetic.gate.on_nudge(to);
+            s.magnetic.last_raw = Some(to);
+            s.magnetic.drag_visual = None;
+            s.magnetic.hover_visual = None;
+            s.magnetic.guides.take().is_some()
+        } else {
+            false
+        };
+        if had_guides {
+            self.redraw();
+        }
+    }
+
+    /// Applies opt-in magnetic edge snapping to a selection drag or handle-resize pointer
+    /// event at `raw`. Returns `(effective_point, guides_changed)`.
+    ///
+    /// Does nothing when `magnetic_edges` is off or outside `Mode::Rectangle`.
+    fn magnetic_snap_point(&mut self, raw: Point, trigger: SnapTrigger) -> (Point, bool) {
+        if !self.magnetic_edges {
+            return (raw, false);
+        }
+        let on_release = trigger == SnapTrigger::Release;
+        let now = Instant::now();
+        let scale = self.layout.nearest(raw).scale_percent;
+        let bounds = self.layout.virtual_bounds();
+        let ctrl_now = (self.ctrl_now)();
+        let test_mode = self.test_mode;
+        let Some(s) = &mut self.session else {
+            return (raw, false);
+        };
+        if s.selection.mode() != Mode::Rectangle {
+            let changed = s.magnetic.guides.take().is_some();
+            return (raw, changed);
+        }
+        s.magnetic.last_raw = Some(raw);
+        let ctrl_held = ctrl_now || s.ctrl.held();
+        match trigger {
+            SnapTrigger::Move => s.magnetic.gate.record_move(raw, scale, now),
+            SnapTrigger::Recheck | SnapTrigger::Release => {
+                s.magnetic.gate.release_nudge_if_moved(raw, scale);
+            }
+        }
+        if !s.magnetic.gate.allows_snap(ctrl_held, on_release, now) {
+            let had_guides = s.magnetic.guides.take().is_some();
+            s.magnetic.last_snapped = (None, None);
+            if ctrl_held || on_release || !s.animations {
+                let had_vis = s.magnetic.drag_visual.take().is_some();
+                return (raw, had_guides || had_vis);
+            }
+            if let Some(vis) = &mut s.magnetic.drag_visual {
+                vis.releasing = true;
+                return (raw, true);
+            }
+            return (raw, had_guides);
+        }
+        let reach_px = dip_to_px(DRAG_SNAP_REACH_DIP, scale).max(1);
+        let release_px = dip_to_px(DRAG_SNAP_RELEASE_DIP, scale).max(reach_px);
+        let sample_len_px = dip_to_px(SAMPLE_LEN_DIP, scale).max(1);
+        let dragging_anchor = s.selection.dragging_anchor();
+        let adjusting = s.selection.adjusting_state();
+
+        let (anchor, moving, x_span, y_span, moves_x, moves_y, guide_anchor, guide_corner_base) =
+            if let Some(anchor) = dragging_anchor {
+                let min = MIN_DRAG_PX.unsigned_abs();
+                if anchor.x.abs_diff(raw.x) < min || anchor.y.abs_diff(raw.y) < min {
+                    let keep_start_point = s.magnetic.guides.is_some_and(SnapGuides::is_point);
+                    let changed = if keep_start_point {
+                        false
+                    } else {
+                        s.magnetic.guides.take().is_some()
+                    };
+                    return (raw, changed);
+                }
+                let x_span = (anchor.y.min(raw.y), anchor.y.max(raw.y));
+                let y_span = (anchor.x.min(raw.x), anchor.x.max(raw.x));
+                (anchor, raw, x_span, y_span, true, true, anchor, raw)
+            } else if let Some((handle, start, original)) = adjusting {
+                if handle == Handle::Body {
+                    let changed = s.magnetic.guides.take().is_some();
+                    return (raw, changed);
+                }
+                let dx = raw.x.saturating_sub(start.x);
+                let dy = raw.y.saturating_sub(start.y);
+                let moves_w = matches!(handle, Handle::W | Handle::NW | Handle::SW);
+                let moves_e = matches!(handle, Handle::E | Handle::NE | Handle::SE);
+                let moves_n = matches!(handle, Handle::N | Handle::NW | Handle::NE);
+                let moves_s = matches!(handle, Handle::S | Handle::SW | Handle::SE);
+                let orig_r = original.right.saturating_sub(1);
+                let orig_b = original.bottom.saturating_sub(1);
+                let mx = if moves_w {
+                    original.left.saturating_add(dx)
+                } else if moves_e {
+                    orig_r.saturating_add(dx)
+                } else {
+                    raw.x.clamp(original.left, orig_r)
+                };
+                let my = if moves_n {
+                    original.top.saturating_add(dy)
+                } else if moves_s {
+                    orig_b.saturating_add(dy)
+                } else {
+                    raw.y.clamp(original.top, orig_b)
+                };
+                let ax = if moves_w { orig_r } else { original.left };
+                let ay = if moves_n { orig_b } else { original.top };
+                let x_span = if moves_n || moves_s {
+                    (ay.min(my), ay.max(my))
+                } else {
+                    (original.top, orig_b)
+                };
+                let y_span = if moves_w || moves_e {
+                    (ax.min(mx), ax.max(mx))
+                } else {
+                    (original.left, orig_r)
+                };
+                // For pure side-handle resizes (N/S or W/E), span the visual snap guide from one
+                // corner of the snapped side to the other rather than stopping at the pointer's
+                // mid-edge grab coordinate.
+                let guide_corner_base = Point {
+                    x: if moves_w || moves_e { mx } else { orig_r },
+                    y: if moves_n || moves_s { my } else { orig_b },
+                };
+                (
+                    Point { x: ax, y: ay },
+                    Point { x: mx, y: my },
+                    x_span,
+                    y_span,
+                    moves_w || moves_e,
+                    moves_n || moves_s,
+                    Point { x: ax, y: ay },
+                    guide_corner_base,
+                )
+            } else {
+                let changed = s.magnetic.guides.take().is_some();
+                return (raw, changed);
+            };
+
+        let min = MIN_DRAG_PX.unsigned_abs();
+        let prev_drag = s.magnetic.guides.filter(|g| !g.is_point());
+        let keep_x = prev_drag
+            .and_then(|g| g.x)
+            .filter(|&x| moves_x && x.abs_diff(moving.x) <= release_px.unsigned_abs())
+            .filter(|x| dragging_anchor.is_none() || x.abs_diff(anchor.x) >= min);
+        let keep_y = prev_drag
+            .and_then(|g| g.y)
+            .filter(|&y| moves_y && y.abs_diff(moving.y) <= release_px.unsigned_abs())
+            .filter(|y| dragging_anchor.is_none() || y.abs_diff(anchor.y) >= min);
+
+        let (fresh_x, fresh_y) = if keep_x.is_some() && keep_y.is_some() {
+            (None, None)
+        } else {
+            // Ensure pixel read-back is started lazily if not yet initiated.
+            if let Some(frozen) = s.frozen.as_ref() {
+                s.magnetic.start_pixels(frozen, bounds);
+            }
+            s.magnetic.poll_pixels(on_release || test_mode);
+            let origin = s.magnetic.origin;
+            let bitmap = s.magnetic.ready_bitmap();
+            let result = snap_edges(
+                anchor,
+                moving,
+                x_span,
+                y_span,
+                reach_px,
+                sample_len_px,
+                &s.magnetic.window_rects,
+                |x, y| {
+                    let b = bitmap?;
+                    let lx = u32::try_from(x.checked_sub(origin.x)?).ok()?;
+                    let ly = u32::try_from(y.checked_sub(origin.y)?).ok()?;
+                    b.pixel(lx, ly).map(luma_bgra)
+                },
+            );
+            (result.x, result.y)
+        };
+        let sx = keep_x.or_else(|| {
+            moves_x
+                .then_some(fresh_x)
+                .flatten()
+                .filter(|x| dragging_anchor.is_none() || x.abs_diff(anchor.x) >= min)
+        });
+        let sy = keep_y.or_else(|| {
+            moves_y
+                .then_some(fresh_y)
+                .flatten()
+                .filter(|y| dragging_anchor.is_none() || y.abs_diff(anchor.y) >= min)
+        });
+
+        let effective = if dragging_anchor.is_some() {
+            Point {
+                x: sx.unwrap_or(raw.x),
+                y: sy.unwrap_or(raw.y),
+            }
+        } else if let Some((handle, start, original)) = adjusting {
+            let moves_w = matches!(handle, Handle::W | Handle::NW | Handle::SW);
+            let moves_n = matches!(handle, Handle::N | Handle::NW | Handle::NE);
+            let ex = match sx {
+                Some(x) if moves_w => start.x.saturating_add(x.saturating_sub(original.left)),
+                Some(x) => start
+                    .x
+                    .saturating_add(x.saturating_sub(original.right.saturating_sub(1))),
+                None => raw.x,
+            };
+            let ey = match sy {
+                Some(y) if moves_n => start.y.saturating_add(y.saturating_sub(original.top)),
+                Some(y) => start
+                    .y
+                    .saturating_add(y.saturating_sub(original.bottom.saturating_sub(1))),
+                None => raw.y,
+            };
+            Point { x: ex, y: ey }
+        } else {
+            raw
+        };
+
+        let new_guides = (!on_release && (sx.is_some() || sy.is_some())).then_some(SnapGuides {
+            corner: Point {
+                x: sx.unwrap_or(guide_corner_base.x),
+                y: sy.unwrap_or(guide_corner_base.y),
+            },
+            anchor: guide_anchor,
+            x: sx,
+            y: sy,
+            pulse: 0,
+            fade: 255,
+            pos_qpx: None,
+            dir: [0, 0],
+            tether: None,
+        });
+        let snapped_now = new_guides.map_or((None, None), |g| (g.x, g.y));
+        let newly_locked = (snapped_now.0.is_some() && snapped_now.0 != s.magnetic.last_snapped.0)
+            || (snapped_now.1.is_some() && snapped_now.1 != s.magnetic.last_snapped.1);
+        if newly_locked {
+            s.magnetic.pulse_since = Some(now);
+        } else if new_guides.is_none() {
+            s.magnetic.pulse_since = None;
+        }
+        s.magnetic.last_snapped = snapped_now;
+        let mut changed = s.magnetic.guides != new_guides || newly_locked;
+        s.magnetic.guides = new_guides;
+
+        if let Some(g) = new_guides {
+            match &mut s.magnetic.drag_visual {
+                Some(vis) => {
+                    vis.ghost = g;
+                    vis.releasing = false;
+                }
+                None => {
+                    s.magnetic.drag_visual = Some(DragVisual {
+                        last_step: now,
+                        presence: if s.animations { 0.0 } else { 1.0 },
+                        ghost: g,
+                        releasing: false,
+                    });
+                    changed = true;
+                }
+            }
+        } else if on_release || !s.animations {
+            changed |= s.magnetic.drag_visual.take().is_some();
+        } else if let Some(vis) = &mut s.magnetic.drag_visual {
+            vis.releasing = true;
+            changed = true;
+        }
+        (effective, changed)
+    }
+
+    /// Updates the pre-drag start-corner snap viewfinder while hovering before clicking down.
+    /// The native hardware cursor is never hidden; the viewfinder smoothly closes onto the
+    /// detected corner/edge and dissolves out when moving away.
+    fn magnetic_snap_hover(&mut self, raw: Point, allow: bool) -> bool {
+        if !self.magnetic_edges {
+            return false;
+        }
+        let now = Instant::now();
+        let scale = self.layout.nearest(raw).scale_percent;
+        let bounds = self.layout.virtual_bounds();
+        let ctrl_now = (self.ctrl_now)();
+        let move_cursor = self.move_cursor;
+        let test_mode = self.test_mode;
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let ctrl_held = ctrl_now || s.ctrl.held();
+        if !allow || ctrl_held {
+            let changed =
+                s.magnetic.guides.take().is_some() | s.magnetic.hover_visual.take().is_some();
+            if changed {
+                s.magnetic.pulse_since = None;
+                s.magnetic.last_snapped = (None, None);
+            }
+            s.magnetic.synthetic_move = None;
+            s.magnetic.hover_gate.end_drag();
+            return changed;
+        }
+        let is_synthetic = s.magnetic.synthetic_move.take() == Some(raw);
+        if !is_synthetic {
+            s.magnetic.hover_gate.record_move(raw, scale, now);
+        }
+        let rearm_px = dip_to_px(DETENT_REARM_DIP, scale).max(1);
+        if let Some(dc) = s.magnetic.detented_corner
+            && (dc.x.abs_diff(raw.x) > rearm_px.unsigned_abs()
+                || dc.y.abs_diff(raw.y) > rearm_px.unsigned_abs())
+        {
+            s.magnetic.detented_corner = None;
+        }
+        let fast = !is_synthetic
+            && s.magnetic
+                .hover_gate
+                .speed_dip_per_s(now)
+                .is_some_and(|v| v > HOVER_SNAP_SPEED_DIP_PER_S);
+        if fast {
+            let had_lock = s.magnetic.guides.take().is_some();
+            s.magnetic.last_snapped = (None, None);
+            if let Some(vis) = &mut s.magnetic.hover_visual {
+                vis.releasing = true;
+                return true;
+            }
+            return had_lock;
+        }
+
+        if let Some(frozen) = s.frozen.as_ref() {
+            s.magnetic.start_pixels(frozen, bounds);
+        }
+        s.magnetic.poll_pixels(test_mode);
+        let acquire_px = dip_to_px(START_SNAP_REACH_DIP, scale).max(1);
+        let release_px = dip_to_px(START_SNAP_RELEASE_DIP, scale).max(acquire_px);
+        let sample_len_px = dip_to_px(SAMPLE_LEN_DIP, scale).max(1);
+        let prev_hover = s.magnetic.guides.filter(|g| g.is_point());
+        let keep_x = prev_hover
+            .and_then(|g| g.x.map(|x| (x, g.dir[0])))
+            .filter(|&(x, _)| x.abs_diff(raw.x) <= release_px.unsigned_abs());
+        let keep_y = prev_hover
+            .and_then(|g| g.y.map(|y| (y, g.dir[1])))
+            .filter(|&(y, _)| y.abs_diff(raw.y) <= release_px.unsigned_abs());
+
+        let (sx, sy, dir_x, dir_y) = if let (Some((x, dx)), Some((y, dy))) = (keep_x, keep_y) {
+            (Some(x), Some(y), dx, dy)
+        } else {
+            let probe = Point {
+                x: keep_x.map_or(raw.x, |(x, _)| x),
+                y: keep_y.map_or(raw.y, |(y, _)| y),
+            };
+            let origin = s.magnetic.origin;
+            let bitmap = s.magnetic.ready_bitmap();
+            let result = snap_start_point(
+                probe,
+                acquire_px,
+                sample_len_px,
+                &s.magnetic.window_rects,
+                |x, y| {
+                    let b = bitmap?;
+                    let lx = u32::try_from(x.checked_sub(origin.x)?).ok()?;
+                    let ly = u32::try_from(y.checked_sub(origin.y)?).ok()?;
+                    b.pixel(lx, ly).map(luma_bgra)
+                },
+            );
+            let (sx, dir_x) = match keep_x {
+                Some((x, dx)) => (Some(x), if dx != 0 { dx } else { result.dir_x }),
+                None => (result.x, result.dir_x),
+            };
+            let (sy, dir_y) = match keep_y {
+                Some((y, dy)) => (Some(y), if dy != 0 { dy } else { result.dir_y }),
+                None => (result.y, result.dir_y),
+            };
+            (sx, sy, dir_x, dir_y)
+        };
+        let snapped_pt = Point {
+            x: sx.unwrap_or(raw.x),
+            y: sy.unwrap_or(raw.y),
+        };
+        let new_guides = (sx.is_some() || sy.is_some()).then_some(SnapGuides {
+            corner: snapped_pt,
+            anchor: snapped_pt,
+            x: sx,
+            y: sy,
+            pulse: 0,
+            fade: 255,
+            pos_qpx: None,
+            dir: [dir_x, dir_y],
+            tether: None,
+        });
+        let snapped_now = (sx, sy);
+        let newly_locked = (snapped_now.0.is_some() && snapped_now.0 != s.magnetic.last_snapped.0)
+            || (snapped_now.1.is_some() && snapped_now.1 != s.magnetic.last_snapped.1);
+        if newly_locked {
+            s.magnetic.pulse_since = Some(now);
+        }
+        s.magnetic.last_snapped = snapped_now;
+
+        let mut changed = s.magnetic.guides != new_guides || newly_locked;
+        s.magnetic.guides = new_guides;
+
+        // One-shot magnetic corner detent: when aiming slowly into a true 2-axis corner, pull
+        // the real hardware crosshair onto that exact corner pixel ONCE so clicking nails it
+        // cleanly. Never fires a second time for the same corner until the pointer moves past
+        // `DETENT_REARM_DIP` away, so moving off the corner stays 100% free with zero fighting.
+        let mut detent_to: Option<Point> = None;
+        if sx.is_some()
+            && sy.is_some()
+            && snapped_pt != raw
+            && s.activation == Activation::Focused
+            && s.magnetic.detented_corner != Some(snapped_pt)
+            && s.magnetic
+                .last_detent
+                .is_none_or(|t| now.saturating_duration_since(t) >= DETENT_COOLDOWN)
+            && snapped_pt.x.abs_diff(raw.x) <= acquire_px.unsigned_abs()
+            && snapped_pt.y.abs_diff(raw.y) <= acquire_px.unsigned_abs()
+        {
+            s.magnetic.detented_corner = Some(snapped_pt);
+            s.magnetic.last_detent = Some(now);
+            s.magnetic.synthetic_move = Some(snapped_pt);
+            s.magnetic.hover_gate.begin_drag(snapped_pt, now);
+            s.last_pointer = Some(snapped_pt);
+            detent_to = Some(snapped_pt);
+        }
+
+        if let Some(g) = new_guides {
+            match &mut s.magnetic.hover_visual {
+                Some(vis) => {
+                    vis.ghost = g;
+                    vis.releasing = false;
+                    changed = true;
+                }
+                None => {
+                    s.magnetic.hover_visual = Some(HoverVisual {
+                        pos: PointF {
+                            x: snapped_pt.x as f32,
+                            y: snapped_pt.y as f32,
+                        },
+                        last_step: now,
+                        presence: if s.animations { 0.0 } else { 1.0 },
+                        ghost: g,
+                        releasing: false,
+                    });
+                    changed = true;
+                }
+            }
+        } else if let Some(vis) = &mut s.magnetic.hover_visual {
+            if s.animations {
+                vis.releasing = true;
+                changed = true;
+            } else {
+                s.magnetic.hover_visual = None;
+                changed = true;
+            }
+        }
+        if let Some(pt) = detent_to {
+            move_cursor(pt);
+            self.slow.gain.forget();
+        }
+        changed
+    }
+
+    /// Snaps the initial mouse-down anchor of a fresh rectangle selection when magnetic edges
+    /// are enabled and Ctrl is not held, initializing drag gate state for the ensuing drag.
+    fn magnetic_snap_start(&mut self, raw: Point) -> Point {
+        let scale = self.layout.nearest(raw).scale_percent;
+        let bounds = self.layout.virtual_bounds();
+        let ctrl_now = (self.ctrl_now)();
+        let Some(s) = &mut self.session else {
+            return raw;
+        };
+        s.magnetic.hover_visual = None;
+        s.magnetic.drag_visual = None;
+        s.magnetic.synthetic_move = None;
+        s.magnetic.hover_gate.end_drag();
+        if let Some(frozen) = s.frozen.as_ref() {
+            s.magnetic.start_pixels(frozen, bounds);
+        }
+        let ctrl_held = ctrl_now || s.ctrl.held();
+        let snapped_pt = if ctrl_held {
+            s.magnetic.guides = None;
+            s.magnetic.pulse_since = None;
+            s.magnetic.last_snapped = (None, None);
+            raw
+        } else {
+            // Wait for pixel read-back (already finished if the pointer hovered first).
+            s.magnetic.poll_pixels(true);
+            let acquire_px = dip_to_px(START_SNAP_REACH_DIP, scale).max(1);
+            let release_px = dip_to_px(START_SNAP_RELEASE_DIP, scale).max(acquire_px);
+            let sample_len_px = dip_to_px(SAMPLE_LEN_DIP, scale).max(1);
+            let prev_hover = s.magnetic.guides.filter(|g| g.is_point());
+            let keep_x = prev_hover
+                .and_then(|g| g.x.map(|x| (x, g.dir[0])))
+                .filter(|&(x, _)| x.abs_diff(raw.x) <= release_px.unsigned_abs());
+            let keep_y = prev_hover
+                .and_then(|g| g.y.map(|y| (y, g.dir[1])))
+                .filter(|&(y, _)| y.abs_diff(raw.y) <= release_px.unsigned_abs());
+            let (sx, sy, dir_x, dir_y) = if let (Some((x, dx)), Some((y, dy))) = (keep_x, keep_y) {
+                (Some(x), Some(y), dx, dy)
+            } else {
+                let probe = Point {
+                    x: keep_x.map_or(raw.x, |(x, _)| x),
+                    y: keep_y.map_or(raw.y, |(y, _)| y),
+                };
+                let origin = s.magnetic.origin;
+                let bitmap = s.magnetic.ready_bitmap();
+                let result = snap_start_point(
+                    probe,
+                    acquire_px,
+                    sample_len_px,
+                    &s.magnetic.window_rects,
+                    |x, y| {
+                        let b = bitmap?;
+                        let lx = u32::try_from(x.checked_sub(origin.x)?).ok()?;
+                        let ly = u32::try_from(y.checked_sub(origin.y)?).ok()?;
+                        b.pixel(lx, ly).map(luma_bgra)
+                    },
+                );
+                let (sx, dir_x) = match keep_x {
+                    Some((x, dx)) => (Some(x), if dx != 0 { dx } else { result.dir_x }),
+                    None => (result.x, result.dir_x),
+                };
+                let (sy, dir_y) = match keep_y {
+                    Some((y, dy)) => (Some(y), if dy != 0 { dy } else { result.dir_y }),
+                    None => (result.y, result.dir_y),
+                };
+                (sx, sy, dir_x, dir_y)
+            };
+            let pt = Point {
+                x: sx.unwrap_or(raw.x),
+                y: sy.unwrap_or(raw.y),
+            };
+            s.magnetic.guides = (sx.is_some() || sy.is_some()).then_some(SnapGuides {
+                corner: pt,
+                anchor: pt,
+                x: sx,
+                y: sy,
+                pulse: 0,
+                fade: 255,
+                pos_qpx: None,
+                dir: [dir_x, dir_y],
+                tether: None,
+            });
+            s.magnetic.last_snapped = (sx, sy);
+            pt
+        };
+        s.magnetic.gate.begin_drag(snapped_pt, Instant::now());
+        s.magnetic.last_raw = Some(raw);
+        snapped_pt
+    }
+
+    /// Re-evaluates magnetic snapping at the last raw drag point (e.g. when Ctrl is pressed
+    /// or released mid-drag or while hovering without moving the mouse), so the selection edge
+    /// or start-corner preview releases from or lands on a border immediately.
+    pub(super) fn refresh_magnetic_drag(&mut self) {
+        if !self.magnetic_edges {
+            return;
+        }
+        let (dragging, last_pointer) = match self.session.as_ref() {
+            Some(s) if s.picker.is_none() && s.selection.mode() == Mode::Rectangle => (
+                (s.press == Some(Press::Selection))
+                    .then_some(s.magnetic.last_raw)
+                    .flatten(),
+                (s.press.is_none()).then_some(s.last_pointer).flatten(),
+            ),
+            _ => return,
+        };
+        if let Some(raw) = dragging {
+            let (effective, guides_changed) = self.magnetic_snap_point(raw, SnapTrigger::Recheck);
+            let Some(s) = &mut self.session else { return };
+            let outcome = s.selection.on_pointer(Pointer::Move(effective));
+            match outcome {
+                Outcome::None if guides_changed => self.redraw(),
+                other => self.apply(other),
+            }
+        } else if let Some(p) = last_pointer {
+            let allow = self.session.as_ref().is_some_and(|s| {
+                s.picker.is_none()
+                    && !over_controls(s, p)
+                    && !holds_back(s, p)
+                    && (s.selection.region().is_none() || s.selection.press_restarts(p))
+            });
+            if self.magnetic_snap_hover(p, allow) {
+                self.redraw();
+            }
         }
     }
 
@@ -3856,7 +5563,7 @@ impl State {
         // TODO: observe whether Snipping Tool does the same.
         let starts_over = matches!(s.selection.mode(), Mode::Rectangle | Mode::Freeform)
             && s.selection.region().is_some();
-        if starts_over && s.quick_markup && has_work(s) && !s.armed {
+        if starts_over && s.keeps_selection() && has_work(s) && !s.armed {
             s.start_over = None;
             self.feedback(p, START_OVER_AGAIN_HINT, "right-click");
             return;
@@ -3895,6 +5602,8 @@ impl State {
             None => s.markup.clear_drawing(),
         };
         if s.press.take().is_some() {
+            s.nudged_until = None;
+            s.magnetic.end_drag();
             s.markup.lost_release(p);
             log_drag(s.drag.take(), &self.latch);
             flush_trace(&mut s.trace);
@@ -3918,10 +5627,19 @@ impl State {
         }
     }
 
+    /// Best known virtual-desktop pointer position when a press ends without `WM_LBUTTONUP`
+    /// (`WM_CAPTURECHANGED` / `WM_CANCELMODE`).
+    fn lost_release_point(&self) -> Point {
+        (self.pointer_now)()
+            .or_else(|| self.session.as_ref().and_then(|s| s.last_pointer))
+            .unwrap_or(Point { x: 0, y: 0 })
+    }
+
     /// Ends a press whose release never came, with the pointer at `p`: a drag of the selection
     /// ends there, as if released, and so does a stroke; a press on a control clicks nothing.
     fn on_lost_release(&mut self, p: Point) {
         let Some(s) = &mut self.session else { return };
+        s.ink = None;
         let press = s.press.take();
         if press.is_some() {
             flush_trace(&mut s.trace);
@@ -3943,6 +5661,8 @@ impl State {
                 self.drawn(effect, true);
             }
             Some(Press::Selection) => {
+                s.nudged_until = None;
+                s.magnetic.end_drag();
                 s.markup.lost_release(p);
                 log_drag(s.drag.take(), &self.latch);
                 let outcome = s.selection.on_pointer(Pointer::Up(p));
@@ -4052,10 +5772,20 @@ impl State {
                 } else if s.markup.close_flyout() {
                     self.redraw();
                 } else if !self.end_keyboard_selection(false) {
-                    // Keyboard selection takes the first Esc; the next closes. On a standing
-                    // selection, moved by the arrows or not, the first closes.
-                    let hook = self.key_from_hook;
-                    self.cancel_by(Cancel::Escape { hook });
+                    if self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.return_to_snip.is_some())
+                    {
+                        if !self.clear_active_extraction() {
+                            self.close_extractor();
+                        }
+                    } else {
+                        // Keyboard selection takes the first Esc; the next closes. On a standing
+                        // selection, moved by the arrows or not, the first closes.
+                        let hook = self.key_from_hook;
+                        self.cancel_by(Cancel::Escape { hook });
+                    }
                 }
             }
             v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
@@ -4255,7 +5985,7 @@ impl State {
             let painted = self.paint_windows(
                 Taker::Frame,
                 |w| w.stale,
-                |t, shown, taken| {
+                |t, shown, taken, _| {
                     if taken {
                         Go::Taken
                     } else if t.frame_ready() {
@@ -4357,7 +6087,33 @@ impl State {
             // The menu already made `mode` the bar's.
             s.markup.toolbar = None;
             s.markup.close_flyout();
-            let outcome = s.selection.set_mode(mode);
+            s.magnetic.end_drag();
+            s.markup.set_record_action(record_action_for(
+                self.unified_overlay,
+                self.video_available,
+                s.video,
+                s.extractor.is_some(),
+                mode,
+            ));
+            let outcome = if mode == Mode::Window && s.windows_deferred {
+                s.windows_deferred = false;
+                let windows: Vec<WindowInfo> = (self.snapshot_windows)()
+                    .into_iter()
+                    .filter(|info| {
+                        self.windows
+                            .iter()
+                            .all(|w| w.hwnd.0 as usize as u64 != info.id)
+                    })
+                    .collect();
+                let reach = dip_to_px(HANDLE_REACH_DIP, s.bar.scale_percent);
+                s.selection = Selection::new(Mode::Window, self.layout.clone(), windows, reach);
+                if let Some(p) = s.last_pointer.or_else(self.pointer_now) {
+                    let _ = s.selection.on_pointer(Pointer::Move(p));
+                }
+                Outcome::Redraw
+            } else {
+                s.selection.set_mode(mode)
+            };
             self.apply(outcome);
             return;
         }
@@ -4368,7 +6124,14 @@ impl State {
         match id {
             ControlId::QuickMarkup => self.toggle_quick_markup(),
             ControlId::ToolColorPicker => self.open_picker(),
-            ControlId::Back => self.close_picker(),
+            ControlId::ToolTextExtractor => self.open_extractor(),
+            ControlId::Back => {
+                if s.picker.is_some() {
+                    self.close_picker();
+                } else if s.return_to_snip.is_some() {
+                    self.close_extractor();
+                }
+            }
             ControlId::FormatHex | ControlId::FormatRgb => {
                 if let (Some(p), Some(format)) = (s.picker.as_mut(), ColorFormat::of(id)) {
                     p.format = format;
@@ -4424,6 +6187,7 @@ impl State {
     fn toggle_quick_markup(&mut self) {
         self.cancel_scan();
         let Some(s) = &mut self.session else { return };
+        s.markup.set_scanning(false);
         s.markup.set_scan_text(false);
         s.quick_markup = !s.quick_markup;
         if let Some(c) = s
@@ -4507,17 +6271,29 @@ impl State {
                     self.extract();
                     return;
                 }
-                // The Record side: the Start bar comes where Quick markup's toolbar goes.
+                // The Record side: in combined capture mode (Win+Shift+R), selecting an area
+                // starts recording immediately; in classic mode, show the Start bar.
                 if s.video {
+                    if s.unified_overlay {
+                        self.start_recording();
+                        return;
+                    }
                     s.markup.place_toolbar(&self.layout, region_bounds(&region));
                     self.redraw();
                     return;
                 }
-                if !s.quick_markup {
+                if !s.keeps_selection() {
                     let drawing = capture_drawing(s);
                     self.finish(OverlayResult::Copy(region, drawing));
                     return;
                 }
+                s.markup.set_record_action(record_action_for(
+                    self.unified_overlay,
+                    self.video_available,
+                    s.video,
+                    s.extractor.is_some(),
+                    s.selection.mode(),
+                ));
                 let bounds = region_bounds(&region);
                 s.markup.place_toolbar(&self.layout, bounds);
                 self.redraw();
@@ -4559,7 +6335,7 @@ fn capture_drawing(s: &mut Session) -> Option<Document> {
         s.ink = None;
         let _ = s.markup.finish_drag();
     }
-    if s.quick_markup {
+    if s.keeps_selection() {
         s.markup.result()
     } else {
         None
@@ -4637,6 +6413,8 @@ enum Shape {
     Arrow,
     /// Windows' precision-select cross (`IDC_CROSS`), where a press starts a selection.
     Cross,
+    /// Windows' text-select I-beam (`IDC_IBEAM`), over a recognised word or while dragging text.
+    IBeam,
     SizeNs,
     SizeWe,
     SizeNesw,
@@ -4650,6 +6428,7 @@ impl Shape {
         match self {
             Shape::Arrow => "arrow",
             Shape::Cross => "cross",
+            Shape::IBeam => "ibeam",
             Shape::SizeNs => "size-ns",
             Shape::SizeWe => "size-we",
             Shape::SizeNesw => "size-nesw",
@@ -4685,6 +6464,7 @@ fn system_cursor(shape: Shape) -> Option<HCURSOR> {
     let id = match shape {
         Shape::Arrow => IDC_ARROW,
         Shape::Cross => IDC_CROSS,
+        Shape::IBeam => IDC_IBEAM,
         Shape::SizeNs => IDC_SIZENS,
         Shape::SizeWe => IDC_SIZEWE,
         Shape::SizeNesw => IDC_SIZENESW,

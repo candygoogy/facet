@@ -17,21 +17,21 @@
 //! most [`MAX_CONNECTIONS`] at once, with overlapped I/O, so every wait has a deadline and
 //! [`Server::stop`] ends it.
 
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tracing::{error, warn};
 use windows::Win32::Foundation::{
-    E_FAIL, ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
-    ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_EVENT,
-    WAIT_OBJECT_0,
+    E_FAIL, ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_NAME, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_EVENT, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -86,7 +86,7 @@ pub fn pipe_name(session_id: u32, user_sid: &str) -> String {
 /// This process's session, and its user's SID as text (`S-1-5-21-…`), for [`pipe_name`].
 pub fn own_session_and_user() -> Result<(u32, String), IpcError> {
     let me = Identity::current()?;
-    Ok((me.session, me.user))
+    Ok((me.session, me.user.clone()))
 }
 
 /// The pipe of this session's Core: [`pipe_name`] of this session and user. For a Core whose
@@ -137,7 +137,18 @@ struct Identity {
 }
 
 impl Identity {
-    fn current() -> Result<Identity, IpcError> {
+    /// Cached identity for this process: session, user SID and integrity level do not change
+    /// during the process's lifetime.
+    fn current() -> Result<&'static Identity, IpcError> {
+        static SELF_ID: OnceLock<Identity> = OnceLock::new();
+        if let Some(id) = SELF_ID.get() {
+            return Ok(id);
+        }
+        let id = Identity::query_current()?;
+        Ok(SELF_ID.get_or_init(|| id))
+    }
+
+    fn query_current() -> Result<Identity, IpcError> {
         let mut session = 0u32;
         // SAFETY: plain calls; `session` is a live local.
         unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
@@ -231,52 +242,70 @@ fn process_token(process: HANDLE) -> Result<OwnedHandle, IpcError> {
     Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
 }
 
-/// One `class` of information about `token`, in u64 words: the structures hold pointers and
-/// must be aligned for one.
-fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>, IpcError> {
+/// Calls `f` with a pointer-aligned buffer filled by `GetTokenInformation` for `class`.
+/// Uses an in-place stack buffer for the typical <= 128-byte response (one syscall, no heap
+/// allocation), falling back to a heap `Vec<u64>` when larger. Because `GetTokenInformation`
+/// writes self-referential pointers (`Sid`) into the buffer, the buffer never moves before
+/// `f` returns.
+fn with_token_info<R>(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+    f: impl FnOnce(*const u64) -> Result<R, IpcError>,
+) -> Result<R, IpcError> {
+    let mut stack = [0u64; 16];
     let mut len = 0u32;
-    // SAFETY: a size query with no buffer; `len` is a live local. It fails by design.
-    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut len) };
+    let cap = size_of_val(&stack) as u32;
+    // SAFETY: `stack` is pointer-aligned, holds `cap` bytes, stays at the same address
+    // through `f`, and outlives both calls.
+    match unsafe {
+        GetTokenInformation(token, class, Some(stack.as_mut_ptr().cast()), cap, &mut len)
+    } {
+        Ok(()) => return f(stack.as_ptr()),
+        Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+        Err(e) => return Err(windows_error(&e)),
+    }
     if len == 0 || len > 1024 {
         return Err(IpcError::Windows(E_FAIL.0));
     }
     let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-    // SAFETY: `buf` holds at least `len` bytes and outlives the call.
+    // SAFETY: `buf` holds at least `len` bytes and outlives both calls.
     unsafe { GetTokenInformation(token, class, Some(buf.as_mut_ptr().cast()), len, &mut len) }
         .map_err(|e| windows_error(&e))?;
-    Ok(buf)
+    f(buf.as_ptr())
 }
 
 /// The SID, as text, of the user `token` belongs to.
 fn token_user(token: HANDLE) -> Result<String, IpcError> {
-    let buf = token_info(token, TokenUser)?;
-    // SAFETY: GetTokenInformation filled `buf`, aligned for a pointer, with a TOKEN_USER;
-    // its SID points into `buf`, which lives until the end of this function.
-    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut text = PWSTR::null();
-    // SAFETY: `sid` is a valid SID; `text` receives a string allocated with LocalAlloc.
-    unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(|e| windows_error(&e))?;
-    // SAFETY: `text` is the NUL-terminated string Windows just made.
-    let user = unsafe { text.to_string() };
-    // SAFETY: `text` came from LocalAlloc and is not used again.
-    let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-    user.map_err(|_| IpcError::Windows(E_FAIL.0))
+    with_token_info(token, TokenUser, |ptr| {
+        // SAFETY: GetTokenInformation filled the aligned buffer at `ptr` with a TOKEN_USER;
+        // its SID points into that unmoved buffer, which lives until this closure returns.
+        let sid = unsafe { (*ptr.cast::<TOKEN_USER>()).User.Sid };
+        let mut text = PWSTR::null();
+        // SAFETY: `sid` is a valid SID; `text` receives a string allocated with LocalAlloc.
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(|e| windows_error(&e))?;
+        // SAFETY: `text` is the NUL-terminated string Windows just made.
+        let user = unsafe { text.to_string() };
+        // SAFETY: `text` came from LocalAlloc and is not used again.
+        let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+        user.map_err(|_| IpcError::Windows(E_FAIL.0))
+    })
 }
 
 /// The integrity level of `token`: the last sub-authority of its label's SID.
 fn token_integrity(token: HANDLE) -> Result<u32, IpcError> {
-    let buf = token_info(token, TokenIntegrityLevel)?;
-    // SAFETY: GetTokenInformation filled `buf`, aligned for a pointer, with a
-    // TOKEN_MANDATORY_LABEL; its SID points into `buf`, which lives until the end of this
-    // function. The sub-authority read is within the count the SID gives.
-    unsafe {
-        let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-        let count = *GetSidSubAuthorityCount(sid);
-        if count == 0 {
-            return Err(IpcError::Windows(E_FAIL.0));
+    with_token_info(token, TokenIntegrityLevel, |ptr| {
+        // SAFETY: GetTokenInformation filled the aligned buffer at `ptr` with a
+        // TOKEN_MANDATORY_LABEL; its SID points into that unmoved buffer, which lives until
+        // this closure returns. The sub-authority read is within the count the SID gives.
+        unsafe {
+            let sid = (*ptr.cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let count = *GetSidSubAuthorityCount(sid);
+            if count == 0 {
+                return Err(IpcError::Windows(E_FAIL.0));
+            }
+            Ok(*GetSidSubAuthority(sid, u32::from(count) - 1))
         }
-        Ok(*GetSidSubAuthority(sid, u32::from(count) - 1))
-    }
+    })
 }
 
 /// The pipe's security descriptor: full access for one user, nothing for anyone else, and
@@ -359,15 +388,25 @@ fn finish(
     deadline: Option<Instant>,
     stop: Option<HANDLE>,
 ) -> Wait {
-    if let Err(e) = started
-        && e.code() != ERROR_IO_PENDING.to_hresult()
-    {
-        return Wait::Failed(e.code());
+    match started {
+        Ok(()) => {
+            let mut moved = 0u32;
+            // SAFETY: the overlapped call completed synchronously; `ov` holds its result,
+            // so no `WaitForMultipleObjects` syscall is needed.
+            return match unsafe { GetOverlappedResult(h, ov, &mut moved, false) } {
+                Ok(()) => Wait::Done(moved),
+                Err(e) => Wait::Failed(e.code()),
+            };
+        }
+        Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => return Wait::Failed(e.code()),
+        Err(_) => {}
     }
-    let mut handles = vec![ov.hEvent];
-    handles.extend(stop);
-    // SAFETY: the handles are live events: the operation's and the server's stop event.
-    let woke = unsafe { WaitForMultipleObjects(&handles, false, wait_ms(deadline)) };
+    let (handles, count) = match stop {
+        Some(s) => ([ov.hEvent, s], 2),
+        None => ([ov.hEvent, HANDLE::default()], 1),
+    };
+    // SAFETY: the handles are live events: the operation's and (when given) the server's stop event.
+    let woke = unsafe { WaitForMultipleObjects(&handles[..count], false, wait_ms(deadline)) };
     let mut moved = 0u32;
     if woke == WAIT_OBJECT_0 {
         // SAFETY: `ov` is the operation's own, which has completed.
@@ -422,12 +461,17 @@ impl Conn {
         finish(self.h(), &mut ov, started, deadline, stop)
     }
 
-    fn write_all(&self, mut data: &[u8], deadline: Instant) -> Result<(), IpcError> {
+    fn write_all(
+        &self,
+        mut data: &[u8],
+        deadline: Instant,
+        stop: Option<HANDLE>,
+    ) -> Result<(), IpcError> {
         while !data.is_empty() {
             let mut ov = self.overlapped();
             // SAFETY: as in `read`: `data` and `ov` outlive the operation.
             let started = unsafe { WriteFile(self.h(), Some(data), None, Some(&mut ov)) };
-            match finish(self.h(), &mut ov, started, Some(deadline), None) {
+            match finish(self.h(), &mut ov, started, Some(deadline), stop) {
                 Wait::Done(n) if n > 0 => data = data.get(n as usize..).unwrap_or_default(),
                 Wait::TimedOut => return Err(IpcError::Timeout),
                 _ => return Err(IpcError::Truncated),
@@ -521,14 +565,17 @@ fn send_with_as<P: Protocol>(
         return Err(IpcError::NoServer);
     };
     before(server);
-    conn.write_all(&encode_message(r), deadline)?;
+    conn.write_all(&encode_message(r), deadline, None)?;
     let mut reader = Reader {
         conn: &conn,
         deadline,
         stop: None,
         timed_out: false,
     };
-    let body = read_frame(&mut reader);
+    let body = {
+        let mut buffered = BufReader::with_capacity(512, &mut reader);
+        read_frame(&mut buffered)
+    };
     let body = body.map_err(|e| {
         if reader.timed_out {
             IpcError::Timeout
@@ -769,7 +816,7 @@ impl Server {
         name: &str,
         handle: impl Fn(P::Request) -> P::Reply + Send + Sync + 'static,
     ) -> Result<Server, IpcError> {
-        let me = Identity::current()?;
+        let me = Identity::current()?.clone();
         let shared = Arc::new(Shared {
             name: HSTRING::from(name),
             descriptor: Descriptor::for_user(&me.user)?,
@@ -925,7 +972,11 @@ fn serve(shared: &Shared, pipe: OwnedHandle) {
         stop,
         timed_out: false,
     };
-    let body = match read_frame(&mut reader) {
+    let frame = {
+        let mut buffered = BufReader::with_capacity(512, &mut reader);
+        read_frame(&mut buffered)
+    };
+    let body = match frame {
         Ok(body) => body,
         Err(e) if reader.timed_out => {
             shared
@@ -954,7 +1005,7 @@ fn serve(shared: &Shared, pipe: OwnedHandle) {
             return;
         }
     };
-    if let Err(e) = conn.write_all(&reply, Instant::now() + REQUEST_TIME) {
+    if let Err(e) = conn.write_all(&reply, Instant::now() + REQUEST_TIME, stop) {
         warn!(error = ?e, "pipe: the reply could not be sent");
         return;
     }

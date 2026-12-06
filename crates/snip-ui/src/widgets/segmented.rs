@@ -96,6 +96,13 @@ impl Segmented {
     }
 }
 
+/// Cached measured label widths for a [`Segmented`] instance at one display scale factor,
+/// avoiding per-frame DirectWrite shaping calls for static segment labels.
+struct LabelWidthCache {
+    scale_bits: u32,
+    entries: Vec<(&'static str, f32)>,
+}
+
 /// The width of `label` in the segments' type, plus a pixel so it never wraps.
 fn label_width(label: &'static str, window: &Window) -> f32 {
     text_width(label, TEXT, FontWeight::SEMIBOLD, window) + 1.0
@@ -104,9 +111,26 @@ fn label_width(label: &'static str, window: &Window) -> f32 {
 /// Test lookup of the raised thumb (`VisualTestContext::debug_bounds`).
 pub const THUMB_SELECTOR: &str = "segmented-thumb";
 
-/// A key for one of the control's moving values.
-fn key(id: &ElementId, what: String) -> ElementId {
+/// A key for one of the control's moving values (zero-allocation tuple id).
+fn key_part(id: &ElementId, what: &'static str) -> ElementId {
     ElementId::from((id.clone(), what))
+}
+
+/// A key for one indexed segment's moving value (zero-allocation for up to 8 segments).
+fn key_ix(id: &ElementId, prefix: &'static str, ix: usize) -> ElementId {
+    const W_IDS: [&str; 8] = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"];
+    const SEG_IDS: [&str; 8] = [
+        "seg0", "seg1", "seg2", "seg3", "seg4", "seg5", "seg6", "seg7",
+    ];
+    let static_key = match prefix {
+        "w" => W_IDS.get(ix).copied(),
+        "seg" => SEG_IDS.get(ix).copied(),
+        _ => None,
+    };
+    let part: SharedString = static_key
+        .map(SharedString::new_static)
+        .unwrap_or_else(|| SharedString::from(format!("{prefix}{ix}")));
+    ElementId::from((id.clone(), part))
 }
 
 impl RenderOnce for Segmented {
@@ -118,7 +142,8 @@ impl RenderOnce for Segmented {
                 cx.focus_handle()
             })
             .read(cx)
-            .clone();
+            .clone()
+            .tab_stop(true);
         let ring = shows_focus(&focus, window);
         let count = self.segments.len();
         let selected = self.selected.min(count.saturating_sub(1));
@@ -126,14 +151,45 @@ impl RenderOnce for Segmented {
         let raised = p.chip;
         let lift = p.chip_shadow;
 
+        // Measure each segment's label once per scale factor and cache across frames.
+        let scale_bits = window.scale_factor().to_bits();
+        let width_cache =
+            window.use_keyed_state(ElementId::from((id.clone(), "label-widths")), cx, |_, _| {
+                LabelWidthCache {
+                    scale_bits: 0,
+                    entries: Vec::new(),
+                }
+            });
+        let cache_hit = {
+            let c = width_cache.read(cx);
+            c.scale_bits == scale_bits
+                && c.entries.len() == count
+                && c.entries
+                    .iter()
+                    .zip(&self.segments)
+                    .all(|((cached_label, _), seg)| *cached_label == seg.label)
+        };
+        if !cache_hit {
+            let measured: Vec<(&'static str, f32)> = self
+                .segments
+                .iter()
+                .map(|s| (s.label, label_width(s.label, window)))
+                .collect();
+            width_cache.update(cx, |c, _| {
+                c.scale_bits = scale_bits;
+                c.entries = measured;
+            });
+        }
+
         // Each segment's width now, and how far its name shows; and where each comes to rest.
         let mut widths = Vec::with_capacity(count);
         let mut ends = Vec::with_capacity(count);
         let mut opens = Vec::with_capacity(count);
-        for (ix, s) in self.segments.iter().enumerate() {
-            let full = CLOSED + ICON_GAP + label_width(s.label, window);
+        for ix in 0..count {
+            let text_w = width_cache.read(cx).entries[ix].1;
+            let full = CLOSED + ICON_GAP + text_w;
             let end = if ix == selected { full } else { CLOSED };
-            let w: f32 = transition(key(&id, format!("w{ix}")), end, settle(MOVE), window, cx);
+            let w: f32 = transition(key_ix(&id, "w", ix), end, settle(MOVE), window, cx);
             widths.push(w);
             ends.push(end);
             opens.push(((w - CLOSED) / (full - CLOSED)).clamp(0.0, 1.0));
@@ -144,14 +200,14 @@ impl RenderOnce for Segmented {
         // edge would start its glide again, trailing and landing a whole glide later).
         let left: f32 = ends[..selected].iter().map(|w| w + GAP).sum();
         let right = left + ends.get(selected).copied().unwrap_or(CLOSED);
-        let mut edge = |what: &str, target: f32| -> f32 {
-            transition(key(&id, what.to_owned()), target, settle(MOVE), window, cx)
+        let mut edge = |what: &'static str, target: f32| -> f32 {
+            transition(key_part(&id, what), target, settle(MOVE), window, cx)
         };
         let fill_l = edge("l", left);
         let fill_r = edge("r", right);
 
         let hovers: Vec<_> = (0..count)
-            .map(|ix| hover_fade(&key(&id, format!("seg{ix}")), window, cx))
+            .map(|ix| hover_fade(&key_ix(&id, "seg", ix), window, cx))
             .collect();
 
         div()
@@ -166,7 +222,7 @@ impl RenderOnce for Segmented {
             .bg(p.quiet)
             .role(Role::RadioGroup)
             .aria_label(self.name)
-            .track_focus(&focus.clone().tab_stop(true))
+            .track_focus(&focus)
             .when_some(on_select.clone(), |this, f| {
                 this.on_key_down(move |e: &KeyDownEvent, window, cx| {
                     let to = match e.keystroke.key.as_str() {
@@ -189,7 +245,7 @@ impl RenderOnce for Segmented {
                     .absolute()
                     .top(px(INSET))
                     .left(px(INSET + fill_l))
-                    .w(px(fill_r - fill_l))
+                    .w(px((fill_r - fill_l).max(0.0)))
                     .h(px(SEG_H))
                     .rounded(px(crate::theme::RADIUS_INNER))
                     .bg(raised)

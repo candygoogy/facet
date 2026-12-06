@@ -1,5 +1,6 @@
 //! Painting into a target, in physical pixels.
 
+use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
@@ -20,8 +21,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_LINE_JOIN_MITER_OR_BEVEL, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1BitmapBrush1,
-    ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1RenderTarget,
-    ID2D1StrokeStyle,
+    ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -112,9 +113,13 @@ const PASSING: usize = 4;
 const GEOMETRIES: usize = 16;
 /// The mitre limit of [`Painter::polyline_dashed`]'s joins, in half widths of the line.
 pub(crate) const DASHED_MITER_LIMIT: f32 = 10.0;
-/// How many dashed stroke styles a [`FormatCache`] keeps: a freeform outline painted by
+/// How many dashed stroke styles a [`SharedFormats`] keeps: a freeform outline painted by
 /// parts asks for a new dash offset at most frames.
 const DASH_STYLES: usize = 16;
+/// How many two-stop vertical gradient brushes a target keeps for [`Painter::fill_round_rect_vertical`].
+const VGRADS: usize = 8;
+/// Marks the geometries of [`Painter::clip_round_rect`] among those a renderer keeps.
+const CLIP_RR_GEOMETRY: u32 = 0x636c_7272;
 
 /// What a text layout was made for: its text, style, fit and box.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +139,9 @@ pub(crate) type GeometryKey = [u32; 8];
 /// its colours change slowly enough round the rectangle's edge to look smooth.
 pub(crate) const CONIC_SIDE: u32 = 256;
 
+/// What a two-stop vertical gradient brush is made for: top and bottom colours.
+type VGradKey = ([u8; 4], [u8; 4]);
+
 /// What a dash tile is made for: dash and gap in pixels, and colour.
 type DashKey = ([u32; 2], [u8; 4]);
 
@@ -147,8 +155,8 @@ struct DashBrushes {
 
 thread_local! {
     /// The formats and layouts [`measure_width`] measures with, on this thread.
-    static MEASURING: std::cell::RefCell<Option<FormatCache>> =
-        const { std::cell::RefCell::new(None) };
+    static MEASURING: RefCell<Option<SharedFormats>> =
+        const { RefCell::new(None) };
 }
 
 /// The width in pixels of `s` on one line in `style`, as [`Painter::text_width`] measures
@@ -165,7 +173,7 @@ pub(crate) fn measure_width(s: &str, style: &TextStyle) -> Option<f32> {
                 )
             }
             .ok()?;
-            *cache = Some(FormatCache::new(dwrite));
+            *cache = Some(SharedFormats::new(dwrite));
         }
         let layout = cache
             .as_mut()?
@@ -178,10 +186,13 @@ pub(crate) fn measure_width(s: &str, style: &TextStyle) -> Option<f32> {
     })
 }
 
-/// Text formats, text layouts, dash styles and tiles and geometries made so far by one
-/// target, so each is made once.
-pub(crate) struct FormatCache {
+/// Device-independent DirectWrite formats/layouts and Direct2D stroke styles/geometries
+/// shared across all targets of one [`crate::Renderer`], so `warm_up` populates frame 1 of
+/// real overlay windows and multi-monitor windows share layouts.
+pub(crate) struct SharedFormats {
     dwrite: IDWriteFactory,
+    /// Cached check for [`ICON_FONT`] availability, avoiding repeated `GetSystemFontCollection`.
+    icon_font_installed: Option<bool>,
     formats: Vec<(TextStyle, IDWriteTextFormat)>,
     /// Formats for [`Painter::text_lines`], which wrap and trim with an ellipsis.
     fitted: Vec<((TextStyle, Fit), IDWriteTextFormat)>,
@@ -192,72 +203,22 @@ pub(crate) struct FormatCache {
     /// Text laid out for [`Painter::text_passing`], the most recently used last: kept
     /// apart, so a value passing by each frame never pushes out a bar's label.
     passing: Vec<(LayoutKey, IDWriteTextLayout)>,
-    /// Dash tiles for [`Painter::stroke_rect_dashed`]: dash and gap in pixels, colour.
-    dash_tiles: Vec<(DashKey, DashBrushes)>,
     /// Geometries of [`Painter::geometry`], the most recently used last.
     geometries: Vec<(GeometryKey, ID2D1Geometry)>,
-    /// The Text extractor's conic gradient as a bitmap brush ([`FormatCache::conic`]).
-    conic: Option<ID2D1BitmapBrush1>,
 }
 
-impl FormatCache {
-    pub(crate) fn new(dwrite: IDWriteFactory) -> FormatCache {
-        FormatCache {
+impl SharedFormats {
+    pub(crate) fn new(dwrite: IDWriteFactory) -> SharedFormats {
+        SharedFormats {
             dwrite,
+            icon_font_installed: None,
             formats: Vec::new(),
             fitted: Vec::new(),
             dashed: Vec::new(),
             layouts: Vec::new(),
             passing: Vec::new(),
-            dash_tiles: Vec::new(),
             geometries: Vec::new(),
-            conic: None,
         }
-    }
-
-    /// The Text extractor's conic gradient ([`crate::controls::conic_pixels`]) as a brush:
-    /// a [`CONIC_SIDE`]-pixel square, clamped at its edges and sampled smoothly. Made once,
-    /// the first time the glow shows on this target.
-    pub(crate) fn conic(
-        &mut self,
-        ctx: &ID2D1DeviceContext,
-    ) -> Result<ID2D1BitmapBrush1, WinError> {
-        if let Some(b) = &self.conic {
-            return Ok(b.clone());
-        }
-        let pixels = crate::controls::conic_pixels(CONIC_SIDE);
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-            ..Default::default()
-        };
-        let brush = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-        };
-        // SAFETY: `pixels` holds `CONIC_SIDE` rows of `CONIC_SIDE` pixels, as the pitch says;
-        // the properties outlive the calls.
-        let made = unsafe {
-            ctx.CreateBitmap(
-                D2D_SIZE_U {
-                    width: CONIC_SIDE,
-                    height: CONIC_SIDE,
-                },
-                Some(pixels.as_ptr().cast()),
-                CONIC_SIDE * 4,
-                &props,
-            )
-            .and_then(|bitmap| ctx.CreateBitmapBrush(&bitmap, Some(&brush), None))
-        }
-        .map_err(win("render: conic brush"))?;
-        self.conic = Some(made.clone());
-        Ok(made)
     }
 
     /// The layout of `s` in `style` in a box of `max_w` by `max_h` pixels: on one line
@@ -284,18 +245,32 @@ impl FormatCache {
         if let Some(i) = found {
             // The most recently used last, so passing values push out each other, not the
             // labels a frame uses again and again.
-            let entry = list.remove(i);
-            let layout = entry.1.clone();
-            list.push(entry);
-            return Ok(layout);
+            let last = list.len() - 1;
+            if i != last {
+                let entry = list.remove(i);
+                list.push(entry);
+            }
+            return Ok(list[last].1.clone());
         }
         let format = match fit {
             None => self.get(style)?,
             Some((lines, height)) => self.get_fitted(style, lines, f32::from_bits(height))?,
         };
-        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut stack_wide = [0u16; 64];
+        let heap_wide: Vec<u16>;
+        let wide: &[u16] = if s.len() <= stack_wide.len() {
+            let mut n = 0;
+            for u in s.encode_utf16() {
+                stack_wide[n] = u;
+                n += 1;
+            }
+            &stack_wide[..n]
+        } else {
+            heap_wide = s.encode_utf16().collect();
+            &heap_wide
+        };
         // SAFETY: `wide` and `format` outlive the call that reads them.
-        let layout = unsafe { self.dwrite.CreateTextLayout(&wide, &format, max_w, max_h) }
+        let layout = unsafe { self.dwrite.CreateTextLayout(wide, &format, max_w, max_h) }
             .map_err(win("render: CreateTextLayout"))?;
         let list = if passing {
             &mut self.passing
@@ -315,66 +290,6 @@ impl FormatCache {
         Ok(layout)
     }
 
-    /// The brushes repeating `dash` pixels of `bgra` then `gap` clear ones, across and
-    /// down; both start with the dash at 0.
-    fn dash_tiles(
-        &mut self,
-        ctx: &ID2D1DeviceContext,
-        dash: u32,
-        gap: u32,
-        bgra: [u8; 4],
-    ) -> Result<DashBrushes, WinError> {
-        let key = ([dash, gap], bgra);
-        if let Some((_, b)) = self.dash_tiles.iter().find(|(k, _)| *k == key) {
-            return Ok(b.clone());
-        }
-        let [b, g, r, a] = bgra;
-        let pre = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
-        let on = [pre(b), pre(g), pre(r), a];
-        let period = dash + gap;
-        let pixels: Vec<u8> = (0..period)
-            .flat_map(|i| if i < dash { on } else { [0; 4] })
-            .collect();
-        let tile = |w: u32, h: u32| -> Result<ID2D1BitmapBrush1, WinError> {
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                ..Default::default()
-            };
-            let brush = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                extendModeX: D2D1_EXTEND_MODE_WRAP,
-                extendModeY: D2D1_EXTEND_MODE_WRAP,
-                interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            };
-            // SAFETY: `pixels` holds `w * h` pixels (one row across, or a column of
-            // one-pixel rows down), as the pitch says; the properties outlive the calls.
-            unsafe {
-                ctx.CreateBitmap(
-                    D2D_SIZE_U {
-                        width: w,
-                        height: h,
-                    },
-                    Some(pixels.as_ptr().cast()),
-                    w * 4,
-                    &props,
-                )
-                .and_then(|bitmap| ctx.CreateBitmapBrush(&bitmap, Some(&brush), None))
-            }
-            .map_err(win("render: dash tile"))
-        };
-        let made = DashBrushes {
-            across: tile(period, 1)?,
-            down: tile(1, period)?,
-        };
-        self.dash_tiles.push((key, made.clone()));
-        Ok(made)
-    }
-
     /// The geometry of `key`, made by `make` when it is not kept.
     fn geometry(
         &mut self,
@@ -383,10 +298,12 @@ impl FormatCache {
         make: impl FnOnce(&ID2D1Factory1) -> windows::core::Result<ID2D1Geometry>,
     ) -> Result<ID2D1Geometry, WinError> {
         if let Some(i) = self.geometries.iter().position(|(k, _)| *k == key) {
-            let entry = self.geometries.remove(i);
-            let g = entry.1.clone();
-            self.geometries.push(entry);
-            return Ok(g);
+            let last = self.geometries.len() - 1;
+            if i != last {
+                let entry = self.geometries.remove(i);
+                self.geometries.push(entry);
+            }
+            return Ok(self.geometries[last].1.clone());
         }
         let made = make(factory).map_err(win("render: geometry"))?;
         if self.geometries.len() >= GEOMETRIES {
@@ -489,13 +406,13 @@ impl FormatCache {
     }
 
     /// A new one-line format of `style`, centred vertically, not wrapped or trimmed.
-    fn create(&self, style: &TextStyle) -> Result<IDWriteTextFormat, WinError> {
+    fn create(&mut self, style: &TextStyle) -> Result<IDWriteTextFormat, WinError> {
         let align: DWRITE_TEXT_ALIGNMENT = match style.align {
             TextAlign::Start => DWRITE_TEXT_ALIGNMENT_LEADING,
             TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
             TextAlign::End => DWRITE_TEXT_ALIGNMENT_TRAILING,
         };
-        let family = if style.family == ICON_FONT && !self.installed(ICON_FONT) {
+        let family = if style.family == ICON_FONT && !self.icon_font_installed() {
             HSTRING::from(ICON_FONT_FALLBACK)
         } else {
             HSTRING::from(style.family)
@@ -523,6 +440,15 @@ impl FormatCache {
         Ok(format)
     }
 
+    fn icon_font_installed(&mut self) -> bool {
+        if let Some(installed) = self.icon_font_installed {
+            return installed;
+        }
+        let installed = self.installed(ICON_FONT);
+        self.icon_font_installed = Some(installed);
+        installed
+    }
+
     /// Whether the font family `name` is installed.
     fn installed(&self, name: &str) -> bool {
         let name = HSTRING::from(name);
@@ -538,6 +464,209 @@ impl FormatCache {
                 })
         };
         found.is_ok() && exists.as_bool()
+    }
+}
+
+/// Device-independent cache (shared across the renderer) plus device-dependent brushes
+/// made so far by one target, so each is made once.
+pub(crate) struct FormatCache {
+    shared: Rc<RefCell<SharedFormats>>,
+    /// Dash tiles for [`Painter::stroke_rect_dashed`]: dash and gap in pixels, colour.
+    dash_tiles: Vec<(DashKey, DashBrushes)>,
+    /// The Text extractor's conic gradient as a bitmap brush ([`FormatCache::conic`]).
+    conic: Option<ID2D1BitmapBrush1>,
+    /// Cached two-stop linear gradient brushes for [`Painter::fill_round_rect_vertical`].
+    vgrads: Vec<(VGradKey, ID2D1LinearGradientBrush)>,
+}
+
+impl FormatCache {
+    pub(crate) fn new(shared: Rc<RefCell<SharedFormats>>) -> FormatCache {
+        FormatCache {
+            shared,
+            dash_tiles: Vec::new(),
+            conic: None,
+            vgrads: Vec::new(),
+        }
+    }
+
+    /// The Text extractor's conic gradient ([`crate::controls::conic_pixels`]) as a brush:
+    /// a [`CONIC_SIDE`]-pixel square, clamped at its edges and sampled smoothly. Made once,
+    /// the first time the glow shows on this target.
+    pub(crate) fn conic(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+    ) -> Result<ID2D1BitmapBrush1, WinError> {
+        if let Some(b) = &self.conic {
+            return Ok(b.clone());
+        }
+        let pixels = crate::controls::conic_pixels(CONIC_SIDE);
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let brush = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        };
+        // SAFETY: `pixels` holds `CONIC_SIDE` rows of `CONIC_SIDE` pixels, as the pitch says;
+        // the properties outlive the calls.
+        let made = unsafe {
+            ctx.CreateBitmap(
+                D2D_SIZE_U {
+                    width: CONIC_SIDE,
+                    height: CONIC_SIDE,
+                },
+                Some(pixels.as_ptr().cast()),
+                CONIC_SIDE * 4,
+                &props,
+            )
+            .and_then(|bitmap| ctx.CreateBitmapBrush(&bitmap, Some(&brush), None))
+        }
+        .map_err(win("render: conic brush"))?;
+        self.conic = Some(made.clone());
+        Ok(made)
+    }
+
+    fn layout(
+        &mut self,
+        s: &str,
+        style: &TextStyle,
+        fit: Option<Fit>,
+        max: (f32, f32),
+        passing: bool,
+    ) -> Result<IDWriteTextLayout, WinError> {
+        self.shared.borrow_mut().layout(s, style, fit, max, passing)
+    }
+
+    /// Cached two-stop linear gradient brush for `(top, bottom)`.
+    fn vgrad(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        top: [u8; 4],
+        bottom: [u8; 4],
+    ) -> windows::core::Result<ID2D1LinearGradientBrush> {
+        let key = (top, bottom);
+        if let Some(i) = self.vgrads.iter().position(|(k, _)| *k == key) {
+            let last = self.vgrads.len() - 1;
+            if i != last {
+                let entry = self.vgrads.remove(i);
+                self.vgrads.push(entry);
+            }
+            return Ok(self.vgrads[last].1.clone());
+        }
+        let rt: &ID2D1RenderTarget = ctx;
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: color(top),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: color(bottom),
+            },
+        ];
+        // SAFETY: live device context; `stops` outlive `CreateGradientStopCollection`.
+        let brush = unsafe {
+            let collection =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: vec2!(0.0, 0.0),
+                    endPoint: vec2!(0.0, 1.0),
+                },
+                None,
+                &collection,
+            )?
+        };
+        if self.vgrads.len() >= VGRADS {
+            self.vgrads.remove(0);
+        }
+        self.vgrads.push((key, brush.clone()));
+        Ok(brush)
+    }
+
+    /// The brushes repeating `dash` pixels of `bgra` then `gap` clear ones, across and
+    /// down; both start with the dash at 0.
+    fn dash_tiles(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        dash: u32,
+        gap: u32,
+        bgra: [u8; 4],
+    ) -> Result<DashBrushes, WinError> {
+        let key = ([dash, gap], bgra);
+        if let Some((_, b)) = self.dash_tiles.iter().find(|(k, _)| *k == key) {
+            return Ok(b.clone());
+        }
+        let [b, g, r, a] = bgra;
+        let pre = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+        let on = [pre(b), pre(g), pre(r), a];
+        let period = dash + gap;
+        let pixels: Vec<u8> = (0..period)
+            .flat_map(|i| if i < dash { on } else { [0; 4] })
+            .collect();
+        let tile = |w: u32, h: u32| -> Result<ID2D1BitmapBrush1, WinError> {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            let brush = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_WRAP,
+                extendModeY: D2D1_EXTEND_MODE_WRAP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            };
+            // SAFETY: `pixels` holds `w * h` pixels (one row across, or a column of
+            // one-pixel rows down), as the pitch says; the properties outlive the calls.
+            unsafe {
+                ctx.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    Some(pixels.as_ptr().cast()),
+                    w * 4,
+                    &props,
+                )
+                .and_then(|bitmap| ctx.CreateBitmapBrush(&bitmap, Some(&brush), None))
+            }
+            .map_err(win("render: dash tile"))
+        };
+        let made = DashBrushes {
+            across: tile(period, 1)?,
+            down: tile(1, period)?,
+        };
+        self.dash_tiles.push((key, made.clone()));
+        Ok(made)
+    }
+
+    fn geometry(
+        &mut self,
+        factory: &ID2D1Factory1,
+        key: GeometryKey,
+        make: impl FnOnce(&ID2D1Factory1) -> windows::core::Result<ID2D1Geometry>,
+    ) -> Result<ID2D1Geometry, WinError> {
+        self.shared.borrow_mut().geometry(factory, key, make)
+    }
+
+    fn dashed(
+        &mut self,
+        factory: &ID2D1Factory1,
+        dashes: Dashes,
+    ) -> Result<ID2D1StrokeStyle, WinError> {
+        self.shared.borrow_mut().dashed(factory, dashes)
     }
 }
 
@@ -572,6 +701,69 @@ fn ellipse(center: PointF, rx: f32, ry: f32) -> D2D1_ELLIPSE {
     }
 }
 
+/// Appends `points` to an open figure on `sink` using a stack buffer (no heap allocation).
+///
+/// # Safety
+/// `sink` must have an open figure (between `BeginFigure` and `EndFigure`).
+pub(crate) unsafe fn add_lines_chunked(sink: &ID2D1GeometrySink, points: &[PointF]) {
+    let mut buf = [vec2!(0.0, 0.0); 64];
+    for chunk in points.chunks(buf.len()) {
+        for (dst, p) in buf.iter_mut().zip(chunk) {
+            *dst = vec2!(p.x, p.y);
+        }
+        // SAFETY: caller ensures `sink` has an open figure; `buf` outlives `AddLines`.
+        unsafe { sink.AddLines(&buf[..chunk.len()]) };
+    }
+}
+
+/// Stack-backed clip stack so normal frames (depth <= 8) never heap-allocate.
+#[derive(Default)]
+pub(crate) struct ClipStack {
+    inline: [RectF; 8],
+    len: usize,
+    overflow: Vec<RectF>,
+}
+
+impl ClipStack {
+    #[inline]
+    fn push(&mut self, r: RectF) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = r;
+            self.len += 1;
+        } else {
+            self.overflow.push(r);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if !self.overflow.is_empty() {
+            self.overflow.pop();
+        } else if self.len > 0 {
+            self.len -= 1;
+        }
+    }
+
+    #[inline]
+    fn last(&self) -> Option<RectF> {
+        if let Some(&r) = self.overflow.last() {
+            Some(r)
+        } else if self.len > 0 {
+            Some(self.inline[self.len - 1])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = RectF> + '_ {
+        self.inline[..self.len]
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().copied())
+    }
+}
+
 /// Paints into a [`Target`] between [`Target::begin`] and [`Painter::finish`].
 ///
 /// Coordinates are physical pixels; pixel `(x, y)` covers `x..x+1`, `y..y+1`, so a crisp
@@ -586,7 +778,10 @@ pub struct Painter<'a> {
     open: bool,
     /// The clips of [`Painter::clip`] in force, in target pixels, each inside the one
     /// before: the last one counts.
-    clips: Vec<RectF>,
+    clips: ClipStack,
+    /// Current 2D affine transform `[M11, M12, M21, M22, M31, M32]` mirrored from `ctx`,
+    /// avoiding COM `GetTransform` calls on every visibility/clip query.
+    transform: [f32; 6],
     /// Layers pushed by [`Painter::opacity`] and [`Painter::clip_round_rect`] now: a blur
     /// cannot be made inside one.
     layers: u32,
@@ -601,11 +796,14 @@ impl<'a> Painter<'a> {
         // SAFETY: the context has a target bitmap; EndDraw follows in `end`.
         unsafe { target.res.ctx.BeginDraw() };
         let surface = target.surface_area();
-        let mut clips = Vec::new();
+        let mut clips = ClipStack::default();
+        let mut transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         if let Some(area) = surface {
             // A surface's pixels may lie anywhere in what the context paints into, among
             // other surfaces' (DirectComposition's atlas): painting is moved there and kept
             // to them, the clip as the outermost of [`Painter::clip`]'s.
+            transform[4] = area.left;
+            transform[5] = area.top;
             let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
             m.M11 = 1.0;
             m.M22 = 1.0;
@@ -626,9 +824,24 @@ impl<'a> Painter<'a> {
             error: None,
             open: true,
             clips,
+            transform,
             layers: 0,
             surface: surface.is_some(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn set_transform(&mut self, t: [f32; 6]) {
+        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
+        m.M11 = t[0];
+        m.M12 = t[1];
+        m.M21 = t[2];
+        m.M22 = t[3];
+        m.M31 = t[4];
+        m.M32 = t[5];
+        self.transform = t;
+        // SAFETY: plain values into a live context.
+        unsafe { self.target.res.ctx.SetTransform(&m) };
     }
 
     /// Ends painting. Returns the first error of this painting, if any.
@@ -645,6 +858,7 @@ impl<'a> Painter<'a> {
             let mut none = D2D1_BRUSH_PROPERTIES::default().transform;
             none.M11 = 1.0;
             none.M22 = 1.0;
+            self.transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
             // SAFETY: pops the clip pushed in `new` (every other clip was popped by the call
             // that pushed it); the transform goes back to none for the next painting.
             unsafe {
@@ -671,7 +885,12 @@ impl<'a> Painter<'a> {
         self.error.get_or_insert(e);
     }
 
-    fn set_color(&self, bgra: [u8; 4]) {
+    #[inline]
+    fn set_color(&mut self, bgra: [u8; 4]) {
+        if self.target.res.last_color == Some(bgra) {
+            return;
+        }
+        self.target.res.last_color = Some(bgra);
         // SAFETY: a plain value into a live brush.
         unsafe { self.target.res.brush.SetColor(&color(bgra)) };
     }
@@ -809,36 +1028,66 @@ impl<'a> Painter<'a> {
         if !self.visible(r) {
             return;
         }
+        let res = &mut self.target.res;
+        let brush = match res.formats.vgrad(&res.ctx, top, bottom) {
+            Ok(b) => b,
+            Err(e) => return self.fail(win("render: gradient")(e)),
+        };
+        // SAFETY: plain values into a live brush of this device between BeginDraw and EndDraw.
+        unsafe {
+            brush.SetStartPoint(vec2!(r.left, r.top));
+            brush.SetEndPoint(vec2!(r.left, r.bottom));
+            res.ctx.FillRoundedRectangle(&rounded(r, radius), &brush);
+        }
+    }
+
+    /// Fills `r` with a linear gradient running from `start` to `end` through `stops`
+    /// (`(position, [b, g, r, a])`, positions 0.0 to 1.0).
+    pub(crate) fn fill_rect_gradient(
+        &mut self,
+        r: RectF,
+        start: PointF,
+        end: PointF,
+        stops: &[(f32, [u8; 4])],
+    ) {
+        if stops.is_empty() || !self.visible(r) {
+            return;
+        }
         let ctx = self.target.res.ctx.clone();
         let rt: &ID2D1RenderTarget = &ctx;
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: color(top),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: color(bottom),
-            },
-        ];
+        let to_stop = |&(position, bgra): &(f32, [u8; 4])| D2D1_GRADIENT_STOP {
+            position,
+            color: color(bgra),
+        };
+        let mut stack = [D2D1_GRADIENT_STOP::default(); 8];
+        let heap: Vec<D2D1_GRADIENT_STOP>;
+        let d2d_stops: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack.len() {
+            for (dst, s) in stack.iter_mut().zip(stops) {
+                *dst = to_stop(s);
+            }
+            &stack[..stops.len()]
+        } else {
+            heap = stops.iter().map(to_stop).collect();
+            &heap
+        };
         // SAFETY: plain calls on live objects of this device between BeginDraw and EndDraw;
-        // the stops outlive the call that copies them.
+        // `d2d_stops` outlives `CreateGradientStopCollection` which copies them.
         let drawn = unsafe {
             (|| -> windows::core::Result<()> {
                 let collection = rt.CreateGradientStopCollection(
-                    &stops,
+                    d2d_stops,
                     D2D1_GAMMA_2_2,
                     D2D1_EXTEND_MODE_CLAMP,
                 )?;
                 let brush = rt.CreateLinearGradientBrush(
                     &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: vec2!(r.left, r.top),
-                        endPoint: vec2!(r.left, r.bottom),
+                        startPoint: vec2!(start.x, start.y),
+                        endPoint: vec2!(end.x, end.y),
                     },
                     None,
                     &collection,
                 )?;
-                ctx.FillRoundedRectangle(&rounded(r, radius), &brush);
+                ctx.FillRectangle(&rect(r), &brush);
                 Ok(())
             })()
         };
@@ -926,6 +1175,70 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Builds a closed `ID2D1PathGeometry` holding one figure for each slice in `lines` with
+    /// at least two points, so callers can stroke the same geometry multiple times (e.g. dark
+    /// halo then white stroke) without building it twice. Returns `None` if no slice has >= 2
+    /// points or on factory error (reported by [`Painter::finish`]).
+    pub(crate) fn build_polylines(
+        &mut self,
+        lines: &[&[PointF]],
+        closed: bool,
+    ) -> Option<ID2D1PathGeometry> {
+        if !lines.iter().any(|points| points.len() >= 2) {
+            return None;
+        }
+        let end = if closed {
+            D2D1_FIGURE_END_CLOSED
+        } else {
+            D2D1_FIGURE_END_OPEN
+        };
+        // SAFETY: the geometry is filled and closed before it is returned; each stack chunk
+        // outlives the `AddLines` call that reads it.
+        let made = unsafe {
+            self.target
+                .res
+                .factory
+                .CreatePathGeometry()
+                .and_then(|geometry| {
+                    let sink = geometry.Open()?;
+                    for points in lines {
+                        if let [first, rest @ ..] = *points
+                            && !rest.is_empty()
+                        {
+                            sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_HOLLOW);
+                            add_lines_chunked(&sink, rest);
+                            sink.EndFigure(end);
+                        }
+                    }
+                    sink.Close()?;
+                    Ok(geometry)
+                })
+        };
+        match made {
+            Ok(g) => Some(g.into()),
+            Err(e) => {
+                self.fail(win("render: polyline")(e));
+                None
+            }
+        }
+    }
+
+    /// Strokes a previously built [`ID2D1PathGeometry`] with round caps and joins.
+    pub(crate) fn stroke_path_round(
+        &mut self,
+        geometry: &ID2D1PathGeometry,
+        width: f32,
+        bgra: [u8; 4],
+    ) {
+        self.set_color(bgra);
+        let res = &self.target.res;
+        // SAFETY: drawing a closed geometry of this factory between BeginDraw and EndDraw.
+        unsafe {
+            res.ctx
+                .DrawGeometry(geometry, &res.brush, width, &res.round)
+        };
+    }
+
     /// Strokes one geometry with a figure for each of `lines` that has two points or more.
     fn stroke_path(
         &mut self,
@@ -935,41 +1248,13 @@ impl<'a> Painter<'a> {
         closed: bool,
         style: &ID2D1StrokeStyle,
     ) {
-        let figures: Vec<_> = lines
-            .iter()
-            .filter(|points| points.len() >= 2)
-            .map(|points| points.iter().map(|p| vec2!(p.x, p.y)).collect::<Vec<_>>())
-            .collect();
-        if figures.is_empty() {
+        let Some(geometry) = self.build_polylines(lines, closed) else {
             return;
-        }
+        };
         self.set_color(bgra);
-        let end = if closed {
-            D2D1_FIGURE_END_CLOSED
-        } else {
-            D2D1_FIGURE_END_OPEN
-        };
         let res = &self.target.res;
-        // SAFETY: the geometry is filled and closed before it is drawn; `figures` outlives
-        // the calls that read it.
-        let drawn = unsafe {
-            res.factory.CreatePathGeometry().and_then(|geometry| {
-                let sink = geometry.Open()?;
-                for figure in &figures {
-                    if let [first, rest @ ..] = figure.as_slice() {
-                        sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLines(rest);
-                        sink.EndFigure(end);
-                    }
-                }
-                sink.Close()?;
-                res.ctx.DrawGeometry(&geometry, &res.brush, width, style);
-                Ok(())
-            })
-        };
-        if let Err(e) = drawn {
-            self.fail(win("render: polyline")(e));
-        }
+        // SAFETY: drawing a closed geometry of this factory between BeginDraw and EndDraw.
+        unsafe { res.ctx.DrawGeometry(&geometry, &res.brush, width, style) };
     }
 
     /// Fills the ellipse at `center` with radii `rx`, `ry`.
@@ -1048,7 +1333,6 @@ impl<'a> Painter<'a> {
             vec2!(outer.right, outer.bottom),
             vec2!(outer.left, outer.bottom),
         ];
-        let hole: Vec<_> = hole.iter().map(|p| vec2!(p.x, p.y)).collect();
         let res = &self.target.res;
         // SAFETY: the geometry is filled and closed before it is drawn; the point arrays
         // outlive the calls that read them.
@@ -1059,11 +1343,11 @@ impl<'a> Painter<'a> {
                 sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
                 sink.AddLines(&corners[1..]);
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                if let [first, rest @ ..] = hole.as_slice()
+                if let [first, rest @ ..] = hole
                     && rest.len() >= 2
                 {
-                    sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLines(rest);
+                    sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
+                    add_lines_chunked(&sink, rest);
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 }
                 sink.Close()?;
@@ -1080,40 +1364,36 @@ impl<'a> Painter<'a> {
     /// Paints with `f`, with every coordinate moved by `dx`, `dy`: for example to paint in
     /// virtual-desktop coordinates into a window whose top-left is at `(-dx, -dy)`.
     pub fn translate(&mut self, dx: f32, dy: f32, f: impl FnOnce(&mut Painter<'a>)) {
-        // `windows` 0.62 does not re-export the transform's type (`windows_numerics`), so it
-        // is reached through a struct that holds one.
-        let mut old = D2D1_BRUSH_PROPERTIES::default().transform;
-        // SAFETY: `old` is a live local of the right type.
-        unsafe { self.target.res.ctx.GetTransform(&mut old) };
-        let mut moved = old;
-        moved.M31 += dx * old.M11 + dy * old.M21;
-        moved.M32 += dx * old.M12 + dy * old.M22;
-        // SAFETY: plain values; the old transform is put back after `f`.
-        unsafe { self.target.res.ctx.SetTransform(&moved) };
+        let old = self.transform;
+        let moved = [
+            old[0],
+            old[1],
+            old[2],
+            old[3],
+            old[4] + dx * old[0] + dy * old[2],
+            old[5] + dx * old[1] + dy * old[3],
+        ];
+        self.set_transform(moved);
         f(self);
-        // SAFETY: as above.
-        unsafe { self.target.res.ctx.SetTransform(&old) };
+        self.set_transform(old);
     }
 
     /// Paints with `f`, with every coordinate scaled by `scale` and then moved by `dx`,
     /// `dy`: a point `q` lands at `q * scale + (dx, dy)` in the coordinates before. Line
     /// widths scale too.
     pub fn scaled(&mut self, scale: f32, dx: f32, dy: f32, f: impl FnOnce(&mut Painter<'a>)) {
-        let mut old = D2D1_BRUSH_PROPERTIES::default().transform;
-        // SAFETY: `old` is a live local of the right type.
-        unsafe { self.target.res.ctx.GetTransform(&mut old) };
-        let mut m = old;
-        m.M11 = scale * old.M11;
-        m.M12 = scale * old.M12;
-        m.M21 = scale * old.M21;
-        m.M22 = scale * old.M22;
-        m.M31 = old.M31 + dx * old.M11 + dy * old.M21;
-        m.M32 = old.M32 + dx * old.M12 + dy * old.M22;
-        // SAFETY: plain values; the old transform is put back after `f`.
-        unsafe { self.target.res.ctx.SetTransform(&m) };
+        let old = self.transform;
+        let m = [
+            scale * old[0],
+            scale * old[1],
+            scale * old[2],
+            scale * old[3],
+            old[4] + dx * old[0] + dy * old[2],
+            old[5] + dx * old[1] + dy * old[3],
+        ];
+        self.set_transform(m);
         f(self);
-        // SAFETY: as above.
-        unsafe { self.target.res.ctx.SetTransform(&old) };
+        self.set_transform(old);
     }
 
     /// Paints with `f`, with every coordinate turned by `angle` radians (clockwise on
@@ -1122,47 +1402,44 @@ impl<'a> Painter<'a> {
     /// `stroke_ellipse`, `line`): clipping, text, bitmaps and the culling that skips work
     /// outside the clip assume a painter that only moves and scales.
     pub(crate) fn rotated(&mut self, angle: f32, centre: PointF, f: impl FnOnce(&mut Painter<'a>)) {
-        let mut old = D2D1_BRUSH_PROPERTIES::default().transform;
-        // SAFETY: `old` is a live local of the right type.
-        unsafe { self.target.res.ctx.GetTransform(&mut old) };
+        let old = self.transform;
         // The turn R about `centre`, applied before `old` (row vectors: R * old).
         let (sin, cos) = angle.sin_cos();
         let (r11, r12, r21, r22) = (cos, sin, -sin, cos);
         let r31 = centre.x - centre.x * cos + centre.y * sin;
         let r32 = centre.y - centre.x * sin - centre.y * cos;
-        let mut m = old;
-        m.M11 = r11 * old.M11 + r12 * old.M21;
-        m.M12 = r11 * old.M12 + r12 * old.M22;
-        m.M21 = r21 * old.M11 + r22 * old.M21;
-        m.M22 = r21 * old.M12 + r22 * old.M22;
-        m.M31 = r31 * old.M11 + r32 * old.M21 + old.M31;
-        m.M32 = r31 * old.M12 + r32 * old.M22 + old.M32;
-        // SAFETY: plain values; the old transform is put back after `f`.
-        unsafe { self.target.res.ctx.SetTransform(&m) };
+        let m = [
+            r11 * old[0] + r12 * old[2],
+            r11 * old[1] + r12 * old[3],
+            r21 * old[0] + r22 * old[2],
+            r21 * old[1] + r22 * old[3],
+            r31 * old[0] + r32 * old[2] + old[4],
+            r31 * old[1] + r32 * old[3] + old[5],
+        ];
+        self.set_transform(m);
         f(self);
-        // SAFETY: as above.
-        unsafe { self.target.res.ctx.SetTransform(&old) };
+        self.set_transform(old);
     }
 
     /// Fills the polygon through `points` (closed, smooth edges). Fewer than three points
     /// fill nothing.
     pub fn fill_polygon(&mut self, points: &[PointF], bgra: [u8; 4]) {
-        if points.len() < 3 {
+        let [first, rest @ ..] = points else {
+            return;
+        };
+        if rest.len() < 2 {
             return;
         }
-        let figure: Vec<_> = points.iter().map(|p| vec2!(p.x, p.y)).collect();
         self.set_color(bgra);
         let res = &self.target.res;
-        // SAFETY: the geometry is closed before it is filled; `figure` outlives the calls
-        // that read it.
+        // SAFETY: the geometry is closed before it is filled; each stack chunk outlives
+        // the `AddLines` call that reads it.
         let drawn = unsafe {
             res.factory.CreatePathGeometry().and_then(|geometry| {
                 let sink = geometry.Open()?;
-                if let [first, rest @ ..] = figure.as_slice() {
-                    sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLines(rest);
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                }
+                sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
+                add_lines_chunked(&sink, rest);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink.Close()?;
                 res.ctx
                     .FillGeometry(&geometry, &res.brush, None::<&ID2D1Brush>);
@@ -1370,12 +1647,11 @@ impl<'a> Painter<'a> {
     /// `r`, given in the painter's coordinates now, in target pixels. Painters only move
     /// and scale here (a turn, [`Painter::rotated`], never reaches this), so it stays a
     /// rectangle.
+    #[inline]
     fn to_target(&self, r: RectF) -> RectF {
-        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
-        // SAFETY: `m` is a live local of the right type.
-        unsafe { self.target.res.ctx.GetTransform(&mut m) };
-        let (x0, x1) = (r.left * m.M11 + m.M31, r.right * m.M11 + m.M31);
-        let (y0, y1) = (r.top * m.M22 + m.M32, r.bottom * m.M22 + m.M32);
+        let t = self.transform;
+        let (x0, x1) = (r.left * t[0] + t[4], r.right * t[0] + t[4]);
+        let (y0, y1) = (r.top * t[3] + t[5], r.bottom * t[3] + t[5]);
         RectF {
             left: x0.min(x1),
             top: y0.min(y1),
@@ -1470,21 +1746,19 @@ impl<'a> Painter<'a> {
     /// [`Painter::clip`], or else the whole target, rounded outwards. `None` when empty.
     pub(crate) fn area_shown(&self) -> Option<Rect> {
         let s = self.target.size();
-        let t = self.clips.last().copied().unwrap_or(RectF {
+        let t = self.clips.last().unwrap_or(RectF {
             left: 0.0,
             top: 0.0,
             right: s.w as f32,
             bottom: s.h as f32,
         });
-        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
-        // SAFETY: `m` is a live local of the right type.
-        unsafe { self.target.res.ctx.GetTransform(&mut m) };
-        if m.M11.abs() < f32::EPSILON || m.M22.abs() < f32::EPSILON {
+        let m = self.transform;
+        if m[0].abs() < f32::EPSILON || m[3].abs() < f32::EPSILON {
             return None;
         }
         // Painters only move and scale, so the inverse is per axis.
-        let (x0, x1) = ((t.left - m.M31) / m.M11, (t.right - m.M31) / m.M11);
-        let (y0, y1) = ((t.top - m.M32) / m.M22, (t.bottom - m.M32) / m.M22);
+        let (x0, x1) = ((t.left - m[4]) / m[0], (t.right - m[4]) / m[0]);
+        let (y0, y1) = ((t.top - m[5]) / m[3], (t.bottom - m[5]) / m[3]);
         let r = Rect {
             left: x0.min(x1).floor() as i32,
             top: y0.min(y1).floor() as i32,
@@ -1509,20 +1783,22 @@ impl<'a> Painter<'a> {
     /// `radius`, with smooth edges. Should the clip shape fail, `f` paints unclipped and
     /// [`Painter::finish`] reports it.
     pub fn clip_round_rect(&mut self, r: RectF, radius: f32, f: impl FnOnce(&mut Painter<'a>)) {
-        // SAFETY: a plain value into a live factory.
-        let shape = unsafe {
-            self.target
-                .res
-                .factory
-                .CreateRoundedRectangleGeometry(&rounded(r, radius))
-        };
-        let shape: windows::Win32::Graphics::Direct2D::ID2D1Geometry = match shape {
-            Ok(s) => s.into(),
-            Err(e) => {
-                self.fail(win("render: CreateRoundedRectangleGeometry")(e));
-                f(self);
-                return;
-            }
+        let key = [
+            CLIP_RR_GEOMETRY,
+            r.left.to_bits(),
+            r.top.to_bits(),
+            r.right.to_bits(),
+            r.bottom.to_bits(),
+            radius.to_bits(),
+            0,
+            0,
+        ];
+        let Some(shape) = self.geometry(key, |factory| {
+            // SAFETY: a plain value into a live factory.
+            unsafe { factory.CreateRoundedRectangleGeometry(&rounded(r, radius)) }.map(Into::into)
+        }) else {
+            f(self);
+            return;
         };
         let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: rect(r),
@@ -1645,7 +1921,7 @@ mod tests {
             }
         }
         assert_eq!(raw(&mut p, "Copy", 40.0), copy);
-        assert!(p.target.res.formats.layouts.len() <= LAYOUTS);
+        assert!(p.target.res.formats.shared.borrow().layouts.len() <= LAYOUTS);
         p.finish().unwrap();
     }
 
@@ -1666,14 +1942,40 @@ mod tests {
             p.text_passing(&format!("{i} x {i}"), r, &STYLE, [0xff; 4]);
             p.text_passing(&format!("{i}, {i}"), r, &STYLE, [0xff; 4]);
         }
-        let formats = &p.target.res.formats;
-        assert_eq!(formats.passing.len(), PASSING);
-        assert_eq!(formats.layouts.len(), 1);
+        {
+            let shared = p.target.res.formats.shared.borrow();
+            assert_eq!(shared.passing.len(), PASSING);
+            assert_eq!(shared.layouts.len(), 1);
+        }
         assert_eq!(
             p.text_layout("Copy", &STYLE, 40.0, 20.0).unwrap().as_raw(),
             copy
         );
         p.finish().unwrap();
+    }
+
+    #[test]
+    fn text_layouts_are_shared_across_targets_of_one_renderer() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut warm = r.offscreen(Size { w: 8, h: 8 }).unwrap();
+        let first = {
+            let mut p = warm.begin().unwrap();
+            let raw = p
+                .text_layout("Shared", &STYLE, 60.0, 20.0)
+                .unwrap()
+                .as_raw();
+            p.finish().unwrap();
+            raw
+        };
+        drop(warm);
+        let mut real = r.offscreen(Size { w: 8, h: 8 }).unwrap();
+        let mut p = real.begin().unwrap();
+        let second = p
+            .text_layout("Shared", &STYLE, 60.0, 20.0)
+            .unwrap()
+            .as_raw();
+        p.finish().unwrap();
+        assert_eq!(first, second);
     }
 
     #[test]

@@ -87,6 +87,7 @@ struct Frame {
     /// words selected and the revision of both.
     words: Option<(Arc<Recognised>, Arc<WordLines>, Point)>,
     selected: Option<(WordIndex, WordIndex)>,
+    hovered: Option<WordIndex>,
     text_revision: u64,
     /// The highlights' and the chips' fades in, and what went and still fades out.
     words_fade: Option<f32>,
@@ -96,6 +97,10 @@ struct Frame {
     /// The lens while selecting, and the size label's fade as it steps aside.
     lens: Option<LensView>,
     label_fade: Option<f32>,
+    snap_guides: Option<snip_render::SnapGuides>,
+    exiting: bool,
+    record_morph: Option<snip_render::RecordMorph>,
+    exiting_marks_fade: Option<f32>,
 }
 
 impl Frame {
@@ -103,7 +108,7 @@ impl Frame {
         let layout = Layout::new(vec![monitor()]).unwrap();
         Frame {
             selection: Selection::new(mode, layout, windows, 10),
-            bar: capture_bar(&monitor(), mode, true, false, false),
+            bar: capture_bar(&monitor(), mode, true, false, false, false),
             strip: None,
             focus: None,
             label: None,
@@ -121,6 +126,7 @@ impl Frame {
             outline: None,
             words: None,
             selected: None,
+            hovered: None,
             text_revision: 0,
             words_fade: None,
             words_ghost: None,
@@ -128,6 +134,10 @@ impl Frame {
             chips_ghost: None,
             lens: None,
             label_fade: None,
+            snap_guides: None,
+            exiting: false,
+            record_morph: None,
+            exiting_marks_fade: None,
         }
     }
 
@@ -180,11 +190,13 @@ impl Frame {
                 chips_ghost: self.chips_ghost.clone(),
                 flyout_blends: self.flyout_blends.clone(),
                 knobs: self.knobs.clone(),
+                record_morph: self.record_morph.clone(),
+                exiting_marks_fade: self.exiting_marks_fade,
                 ..Motion::SETTLED
             },
             backdrop,
             transparency: true,
-            exiting: false,
+            exiting: self.exiting,
             markup: MarkupView {
                 drawing: Some(DrawingView {
                     doc: &self.doc,
@@ -209,6 +221,7 @@ impl Frame {
                     words,
                     lines,
                     selected: self.selected,
+                    hovered: self.hovered,
                     origin: *origin,
                     revision: self.text_revision,
                 }),
@@ -218,6 +231,7 @@ impl Frame {
                     outline: self.outline,
                 }),
                 extractor: None,
+                snap_guides: self.snap_guides,
             },
         }
     }
@@ -510,6 +524,7 @@ fn highlights_fading_in_and_out_repaint_only_round_their_words() {
         words,
         lines,
         selected: shown.selected,
+        hovered: shown.hovered,
         origin,
     });
     let fade_out = |o: f32| Frame {
@@ -539,6 +554,24 @@ fn highlights_fading_in_and_out_repaint_only_round_their_words() {
             assert!(r.intersect(&round) == Some(*r), "{r:?} outside {round:?}");
         }
     }
+}
+
+#[test]
+fn hovering_a_word_repaints_only_the_affected_line() {
+    let base = with_words();
+    let mut hover_line_0 = base.clone();
+    hover_line_0.hovered = Some(WordIndex { line: 0, word: 0 });
+    hover_line_0.text_revision = 1;
+    let mut hover_line_2 = base.clone();
+    hover_line_2.hovered = Some(WordIndex { line: 2, word: 0 });
+    hover_line_2.text_revision = 2;
+
+    let first = check(&base, &hover_line_0);
+    assert_eq!(parts(&first).len(), 1, "{first:?}");
+    let moved = check(&hover_line_0, &hover_line_2);
+    assert_eq!(parts(&moved).len(), 2, "{moved:?}");
+    let left = check(&hover_line_2, &base);
+    assert_eq!(parts(&left).len(), 1, "{left:?}");
 }
 
 /// The QR chips fading in and out as a toast or a tooltip does ([`TIP`]): each frame
@@ -1236,7 +1269,7 @@ fn time_a_pointer_move_whole_and_by_parts() {
         hdr: false,
     };
     let layout = Layout::new(vec![mon.clone()]).unwrap();
-    let bar = capture_bar(&mon, Mode::Rectangle, true, false, false);
+    let bar = capture_bar(&mon, Mode::Rectangle, true, false, false, false);
     for backend in [Backend::Software, Backend::Hardware] {
         let r = Renderer::new(backend).unwrap();
         let mut picture = Bitmap::new(Size { w, h });
@@ -1322,4 +1355,219 @@ fn time_a_pointer_move_whole_and_by_parts() {
             );
         }
     }
+}
+
+#[test]
+fn magnetic_snap_guides_and_lock_pulse_paint_identically_by_parts() {
+    use snip_render::SnapGuides;
+
+    // 1. Fresh drag (!handles): snapping, pulsing down, and releasing match full repaints.
+    let dragging = Frame::new(Mode::Rectangle, Vec::new())
+        .pointer(&[Pointer::Down(at(200, 180)), Pointer::Move(at(520, 420))]);
+    let mut snapped_peak = dragging.clone();
+    snapped_peak.snap_guides = Some(SnapGuides {
+        corner: at(520, 420),
+        anchor: at(200, 180),
+        x: Some(520),
+        y: Some(420),
+        pulse: 255,
+        fade: 255,
+        pos_qpx: None,
+        dir: [0, 0],
+        tether: None,
+    });
+    let mut snapped_settled = snapped_peak.clone();
+    snapped_settled.snap_guides = Some(SnapGuides {
+        pulse: 0,
+        ..snapped_peak.snap_guides.unwrap()
+    });
+    for pair in [&dragging, &snapped_peak, &snapped_settled, &dragging].windows(2) {
+        let changed = check(pair[0], pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+    }
+
+    // 2. Standing selection with handles: luminous edge under brackets + feathered tails.
+    let selected = dragging.pointer(&[Pointer::Up(at(520, 420))]);
+    let mut selected_snapped = selected.clone();
+    selected_snapped.snap_guides = snapped_settled.snap_guides;
+    let changed = check(&selected, &selected_snapped);
+    assert!(covered(&changed) > 0, "{changed:?}");
+    let back = check(&selected_snapped, &selected);
+    assert!(covered(&back) > 0, "{back:?}");
+
+    // 3. Pre-drag start-corner snap reticle (no selection yet, corner == anchor).
+    let idle = Frame::new(Mode::Rectangle, Vec::new());
+    let mut start_corner_peak = idle.clone();
+    start_corner_peak.snap_guides = Some(SnapGuides {
+        corner: at(200, 180),
+        anchor: at(200, 180),
+        x: Some(200),
+        y: Some(180),
+        pulse: 255,
+        fade: 255,
+        pos_qpx: Some([200 * 4 + 2, 180 * 4 - 1]),
+        dir: [1, 1],
+        tether: Some(at(206, 185)),
+    });
+    let mut start_corner_settled = start_corner_peak.clone();
+    start_corner_settled.snap_guides = Some(SnapGuides {
+        pulse: 0,
+        pos_qpx: Some([200 * 4, 180 * 4]),
+        tether: None,
+        ..start_corner_peak.snap_guides.unwrap()
+    });
+    let mut start_edge_only = idle.clone();
+    start_edge_only.snap_guides = Some(SnapGuides {
+        corner: at(200, 220),
+        anchor: at(200, 220),
+        x: Some(200),
+        y: None,
+        pulse: 0,
+        fade: 180,
+        pos_qpx: Some([200 * 4, 220 * 4]),
+        dir: [1, 0],
+        tether: Some(at(205, 220)),
+    });
+    for pair in [
+        &idle,
+        &start_corner_peak,
+        &start_corner_settled,
+        &start_edge_only,
+        &idle,
+    ]
+    .windows(2)
+    {
+        let changed = check(pair[0], pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+    }
+}
+
+#[test]
+fn record_morph_and_exiting_marks_fade_paint_identically_by_parts() {
+    use snip_render::{RecMic, RecordAction, RecordBarState, RecordMorph, TextTools, ToolbarKind};
+
+    let zone = Rect {
+        left: 160,
+        top: 120,
+        right: 680,
+        bottom: 420,
+    };
+    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(zone.left, zone.top)),
+        Pointer::Move(at(zone.right - 1, zone.bottom - 1)),
+        Pointer::Up(at(zone.right - 1, zone.bottom - 1)),
+    ]);
+    let from = snip_render::markup_toolbar(
+        ToolbarKind::Overlay,
+        125,
+        snip_draw::Tool::Select,
+        &snip_draw::default_style(),
+        false,
+        false,
+        TextTools::Off,
+        RecordAction::Available,
+    );
+    let from_pos = snip_render::place_toolbar(zone, from.rect.size(), MONITOR, 10);
+    let from = Arc::new(from.translate(from_pos.x, from_pos.y));
+    let state = RecordBarState {
+        paused: false,
+        elapsed_ms: 0,
+        system_sound: true,
+        mic: RecMic::Off,
+    };
+    let to = Arc::new(snip_render::record_bar_counting(zone, MONITOR, 125, &state));
+
+    let frame_at = |t: f32, marks: Option<f32>| Frame {
+        exiting: true,
+        record_morph: Some(RecordMorph {
+            from: Arc::clone(&from),
+            to: Arc::clone(&to),
+            state,
+            t,
+        }),
+        exiting_marks_fade: marks,
+        ..selected.clone()
+    };
+    let cleared = Frame {
+        exiting: true,
+        record_morph: None,
+        exiting_marks_fade: None,
+        ..selected.clone()
+    };
+
+    let seq = [
+        frame_at(0.0, Some(1.0)),
+        frame_at(0.45, Some(0.55)),
+        frame_at(1.0, None),
+        cleared,
+    ];
+    for pair in seq.windows(2) {
+        let changed = check(&pair[0], &pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+    }
+}
+
+#[test]
+fn snapped_corner_bracket_fades_with_guides_fade() {
+    use snip_render::SnapGuides;
+
+    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(100, 100)),
+        Pointer::Move(at(340, 280)),
+        Pointer::Up(at(340, 280)),
+    ]);
+    let guides_at = |fade: u8| SnapGuides {
+        corner: at(340, 280),
+        anchor: at(100, 100),
+        x: Some(340),
+        y: Some(280),
+        pulse: 0,
+        fade,
+        pos_qpx: None,
+        dir: [0, 0],
+        tether: None,
+    };
+    let mut fade_zero = selected.clone();
+    fade_zero.snap_guides = Some(guides_at(0));
+    let mut fade_half = selected.clone();
+    fade_half.snap_guides = Some(guides_at(128));
+    let mut fade_full = selected.clone();
+    fade_full.snap_guides = Some(guides_at(255));
+
+    // Partial repaint matches full repaint across fade dissolve-out on a handled selection.
+    for pair in [&fade_full, &fade_half, &fade_zero, &selected].windows(2) {
+        let _ = check(pair[0], pair[1]);
+    }
+    // At fade == 0, the rendered picture must match having no snap guides pixel-for-pixel.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let frozen = r.image(&pattern()).unwrap();
+    let paint = |f: &Frame| {
+        let mut target = r.offscreen(MONITOR.size()).unwrap();
+        let backdrop = Backdrop::new(0.4);
+        let mut p = target.begin().unwrap();
+        let view = f.view(&backdrop);
+        paint_marks(&mut p, &frozen, &view);
+        p.finish().unwrap();
+        target.read_back().unwrap()
+    };
+    let pic_none = paint(&selected);
+    let pic_zero = paint(&fade_zero);
+    let pic_half = paint(&fade_half);
+    let pic_full = paint(&fade_full);
+    assert_eq!(
+        pic_zero.bgra, pic_none.bgra,
+        "fade == 0 must paint no snap accent"
+    );
+    // Sample a pixel on the SE corner bracket arm: half fade must differ from both full and none.
+    let px_none = pic_none.pixel(339, 279).unwrap();
+    let px_half = pic_half.pixel(339, 279).unwrap();
+    let px_full = pic_full.pixel(339, 279).unwrap();
+    assert_ne!(
+        px_half, px_full,
+        "half fade bracket should not pop at full accent"
+    );
+    assert_ne!(
+        px_half, px_none,
+        "half fade bracket should still carry partial accent"
+    );
 }

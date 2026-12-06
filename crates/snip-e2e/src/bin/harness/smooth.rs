@@ -730,6 +730,8 @@ enum Judge {
     },
     /// Late frames inside bursts, and the latency of the Window-mode highlight.
     Windows {
+        /// The starting state before `expected[0]` (0: no extra window, k: window k).
+        initial: usize,
         /// When the pointer entered each state (0: no extra window, k: window k).
         expected: Vec<(i64, usize)>,
         strip_x: u32,
@@ -1427,7 +1429,8 @@ impl Run<'_> {
                         .map_or(0, |k| k + 1)
                 };
                 let mut expected: Vec<(i64, usize)> = Vec::new();
-                let mut last_state = state(a.0);
+                let initial = state(a.0);
+                let mut last_state = initial;
                 for &(t, x, _) in &played.moves {
                     let s = state(x);
                     if s != last_state {
@@ -1436,6 +1439,7 @@ impl Run<'_> {
                     }
                 }
                 out.judge = Judge::Windows {
+                    initial,
                     expected,
                     strip_x: 0,
                     strip_w: geo.p.width(),
@@ -1459,6 +1463,7 @@ fn markup_button(monitor: &snip_geometry::Monitor, bounds: Rect, id: ControlId) 
         false,
         // Text is on by default (these settings leave `[text]` out): Scan text shows.
         snip_render::TextTools::Off,
+        snip_render::RecordAction::Hidden,
     );
     let at = snip_render::place_toolbar(
         bounds,
@@ -1745,30 +1750,27 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
             }
         }
         Judge::Windows {
+            initial,
             expected,
             strip_x,
             strip_w,
         } => {
             let tol = geo.px(8.0);
-            let shown: Vec<(f64, Option<usize>)> = frames
+            let mut targets = Vec::with_capacity(geo.parts.len() + 1);
+            targets.push((*strip_x as i32, (*strip_x + *strip_w) as i32));
+            targets.extend(geo.parts.iter().map(|w| (w.left, w.right)));
+            let shown: Vec<(f64, Option<(i32, i32)>)> = frames
                 .iter()
                 .zip(times)
                 .map(|(f, &t)| {
-                    let state = longest(&f.runs).and_then(|r| {
-                        let (s, e) = ((strip_x + r.0) as i32, (strip_x + r.1) as i32);
-                        if (e - s) as f64 >= 0.95 * f64::from(*strip_w) {
-                            return Some(0);
-                        }
-                        geo.parts
-                            .iter()
-                            .position(|w| (s - w.left).abs() <= tol && (e - w.right).abs() <= tol)
-                            .map(|k| k + 1)
-                    });
-                    (t, state)
+                    let span = longest(&f.runs)
+                        .map(|r| ((*strip_x + r.0) as i32, (*strip_x + r.1) as i32));
+                    (t, span)
                 })
                 .collect();
             let exp: Vec<(f64, usize)> = expected.iter().map(|&(t, s)| (ms(t), s)).collect();
-            let Transitions { values, missed } = an::transition_latency(&exp, &shown);
+            let Transitions { values, missed } =
+                an::transition_response_latency(&exp, &targets, &shown, *initial, tol);
             details.push(format!(
                 "{} highlight changes, {missed} not shown before the next",
                 exp.len()
@@ -2083,9 +2085,7 @@ pub(crate) fn smooth(args: &Args) -> Result<bool, String> {
     };
     // SNIP_E2E_KEEP=1 keeps the folder (snip's log, its frame trace) to be read, as for the
     // end-to-end cases; whoever sets it deletes the folder afterwards.
-    if std::env::var_os("SNIP_E2E_KEEP").is_none() {
-        let _ = std::fs::remove_dir_all(&args.dir);
-    }
+    super::remove_scratch(&args.dir);
     let (mut text, passed) = match result {
         Ok(r) => r,
         Err(e) => {

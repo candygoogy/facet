@@ -106,8 +106,8 @@ impl FromStr for Shortcut {
             text: text.to_owned(),
             reason: reason.to_owned(),
         };
-        let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
-        let key_text = parts.pop().unwrap_or_default();
+        let mut parts = text.split('+').map(str::trim);
+        let key_text = parts.next_back().unwrap_or_default();
         let mut shortcut = Shortcut {
             ctrl: false,
             alt: false,
@@ -116,12 +116,16 @@ impl FromStr for Shortcut {
             key: parse_key(key_text).ok_or_else(|| fail("unknown key"))?,
         };
         for part in parts {
-            let slot = match part.to_ascii_lowercase().as_str() {
-                "ctrl" => &mut shortcut.ctrl,
-                "alt" => &mut shortcut.alt,
-                "shift" => &mut shortcut.shift,
-                "win" => &mut shortcut.win,
-                _ => return Err(fail("unknown modifier")),
+            let slot = if part.eq_ignore_ascii_case("ctrl") {
+                &mut shortcut.ctrl
+            } else if part.eq_ignore_ascii_case("alt") {
+                &mut shortcut.alt
+            } else if part.eq_ignore_ascii_case("shift") {
+                &mut shortcut.shift
+            } else if part.eq_ignore_ascii_case("win") {
+                &mut shortcut.win
+            } else {
+                return Err(fail("unknown modifier"));
             };
             if *slot {
                 return Err(fail("modifier given twice"));

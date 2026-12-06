@@ -70,8 +70,9 @@ fn overlap(a: RectF, b: RectF) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-/// The distance from `p` to the segment from `a` to `b`.
-pub fn distance_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
+/// Squared distance from `p` to the segment from `a` to `b`.
+#[inline]
+fn distance_sq_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let len2 = dx * dx + dy * dy;
     let t = if len2 < f32::EPSILON {
@@ -80,19 +81,29 @@ pub fn distance_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
         (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
     };
     let (cx, cy) = (a.x + t * dx, a.y + t * dy);
-    ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt()
+    let (ex, ey) = (p.x - cx, p.y - cy);
+    ex * ex + ey * ey
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+pub fn distance_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
+    distance_sq_to_segment(p, a, b).sqrt()
 }
 
 fn hits(o: &Object, p: PointF, tolerance: f32) -> bool {
     match o {
         Object::Stroke(s) => {
             let reach = s.width / 2.0 + tolerance;
+            if reach < 0.0 {
+                return false;
+            }
+            let reach_sq = reach * reach;
             match s.points.as_slice() {
                 [] => false,
-                [only] => distance_to_segment(p, *only, *only) <= reach,
+                [only] => distance_sq_to_segment(p, *only, *only) <= reach_sq,
                 points => points
                     .windows(2)
-                    .any(|w| distance_to_segment(p, w[0], w[1]) <= reach),
+                    .any(|w| distance_sq_to_segment(p, w[0], w[1]) <= reach_sq),
             }
         }
         // A turned rectangle or oval is hit where the point turned back hits it upright.
@@ -100,23 +111,29 @@ fn hits(o: &Object, p: PointF, tolerance: f32) -> bool {
             shape_hit(s, rotate_about(p, s.centre(), -s.angle), tolerance)
         }
         Object::Shape(s) => shape_hit(s, p, tolerance),
-        Object::Redaction(r) => inside(r.rect, p),
+        Object::Redaction(r) => inside(upright(r.rect), p),
         Object::Blur(b) => inside(upright(b.rect).grow(tolerance), p),
     }
 }
 
 fn shape_hit(s: &Shape, p: PointF, tolerance: f32) -> bool {
     let reach = s.width / 2.0 + tolerance;
+    let reach_sq = if reach >= 0.0 { reach * reach } else { -1.0 };
+    let tol_sq = if tolerance >= 0.0 {
+        tolerance * tolerance
+    } else {
+        -1.0
+    };
     let r = around([s.a, s.b]);
     match s.kind {
-        ShapeKind::Line => distance_to_segment(p, s.a, s.b) <= reach,
+        ShapeKind::Line => distance_sq_to_segment(p, s.a, s.b) <= reach_sq,
         ShapeKind::Arrow => {
             let [tip, l, rr] = arrow_head(s.a, s.b, s.width);
-            distance_to_segment(p, s.a, s.b) <= reach
+            distance_sq_to_segment(p, s.a, s.b) <= reach_sq
                 || in_triangle(p, tip, l, rr)
                 || [(tip, l), (l, rr), (rr, tip)]
                     .iter()
-                    .any(|&(u, v)| distance_to_segment(p, u, v) <= tolerance)
+                    .any(|&(u, v)| distance_sq_to_segment(p, u, v) <= tol_sq)
         }
         ShapeKind::Rectangle => {
             let corners = [
@@ -138,14 +155,16 @@ fn shape_hit(s: &Shape, p: PointF, tolerance: f32) -> bool {
                 },
             ];
             (s.fill.is_some() && inside(r, p))
-                || (0..4).any(|i| distance_to_segment(p, corners[i], corners[(i + 1) % 4]) <= reach)
+                || (0..4).any(|i| {
+                    distance_sq_to_segment(p, corners[i], corners[(i + 1) % 4]) <= reach_sq
+                })
         }
         ShapeKind::Oval => {
             let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
             let (rx, ry) = ((r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0);
             if rx < f32::EPSILON || ry < f32::EPSILON {
                 // A flat oval is a line.
-                return distance_to_segment(
+                return distance_sq_to_segment(
                     p,
                     PointF {
                         x: r.left,
@@ -155,7 +174,7 @@ fn shape_hit(s: &Shape, p: PointF, tolerance: f32) -> bool {
                         x: r.right,
                         y: r.bottom,
                     },
-                ) <= reach;
+                ) <= reach_sq;
             }
             let (dx, dy) = (p.x - cx, p.y - cy);
             let f = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
@@ -441,5 +460,29 @@ mod tests {
         assert_eq!((b.left, b.top, b.right, b.bottom), (8.0, 8.0, 52.0, 12.0));
         let a = bounds(&shape(ShapeKind::Arrow, p(0.0, 0.0), p(100.0, 0.0), None));
         assert!(a.top <= -8.0 && a.bottom >= 8.0);
+    }
+
+    #[test]
+    fn negative_tolerance_does_not_false_hit_and_inverted_redaction_hits() {
+        let stroke = Object::Stroke(Stroke {
+            points: vec![p(0.0, 10.0), p(20.0, 10.0)],
+            color: RED,
+            width: 2.0,
+            highlighter: false,
+        });
+        let (d, _) = doc_with(vec![stroke]);
+        assert_eq!(hit_test(&d, p(10.0, 10.0), -5.0), None);
+
+        let inverted = Object::Redaction(Redaction {
+            rect: RectF {
+                left: 50.0,
+                top: 40.0,
+                right: 10.0,
+                bottom: 20.0,
+            },
+        });
+        let (d2, ids) = doc_with(vec![inverted]);
+        assert_eq!(hit_test(&d2, p(30.0, 30.0), 0.0), Some(ids[0]));
+        assert_eq!(hit_test(&d2, p(5.0, 30.0), 0.0), None);
     }
 }

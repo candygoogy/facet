@@ -4,12 +4,11 @@
 //!
 //! - [`card`]: [`card::SettingsCard`] (one setting's row), [`card::CardGroup`] (rows joined,
 //!   dependent ones indented), [`card::section_header`], [`card::SummaryCard`] (a page's
-//!   lead card, lit by its page's hue);
+//!   lead card);
 //! - [`controls`]: [`controls::Toggle`] (the tactile switch), [`controls::PushButton`]
 //!   (standard, accent, subtle), [`controls::focus_ring`];
-//! - [`icon`]: Segoe Fluent Icons' [`icon::glyph`]s, the navigation's colour
-//!   [`icon::NavTile`]s and snip's [`icon::AppIcon`];
-//! - [`nav`]: [`nav::NavItem`] and the sliding [`nav::NavPill`];
+//! - [`icon`]: Segoe Fluent Icons' [`icon::glyph`]s and snip's [`icon::AppIcon`];
+//! - [`nav`]: [`nav::NavItem`], [`nav::NavSelection`] and the stretching [`nav::NavPill`];
 //! - [`keycaps`]: a shortcut as [`keycaps::Keycaps`] (settings, home, welcome), and the
 //!   [`keycaps::ListeningField`] they turn into while a new one is pressed;
 //! - [`drill`]: the drill in and out between Home and Settings, and the stagger of what comes;
@@ -33,7 +32,51 @@ pub mod shortcut_recorder;
 pub mod smooth_scroll;
 pub mod tooltip;
 
-// The home and welcome windows' own (polish part b).
+// Home and Welcome widgets.
 pub mod info_bar;
 pub mod scene;
 pub mod segmented;
+
+use gpui::SharedString;
+
+/// Deferred test selector carried by widgets so release builds never format selector
+/// strings (`debug_selector` skips its closure in release).
+#[derive(Clone)]
+pub(crate) enum DebugSelector {
+    /// An already-built selector string.
+    Text(SharedString),
+    /// `prefix` + `body` (for example `"setting-"` + `"general.tray_icon"`).
+    Prefixed(&'static str, &'static str),
+    /// `prefix` + `body` + `suffix` (for example `"setting-"` + key + `".cancel"`).
+    PrefixedSuffixed(&'static str, &'static str, &'static str),
+}
+
+impl DebugSelector {
+    pub(crate) fn setting(key: &'static str) -> Self {
+        Self::Prefixed("setting-", key)
+    }
+
+    pub(crate) fn setting_suffix(key: &'static str, suffix: &'static str) -> Self {
+        Self::PrefixedSuffixed("setting-", key, suffix)
+    }
+
+    pub(crate) fn format(&self) -> String {
+        self.format_with("")
+    }
+
+    pub(crate) fn format_with(&self, extra: &str) -> String {
+        match self {
+            Self::Text(s) => {
+                if extra.is_empty() {
+                    s.to_string()
+                } else {
+                    format!("{s}{extra}")
+                }
+            }
+            Self::Prefixed(prefix, body) => format!("{prefix}{body}{extra}"),
+            Self::PrefixedSuffixed(prefix, body, suffix) => {
+                format!("{prefix}{body}{suffix}{extra}")
+            }
+        }
+    }
+}

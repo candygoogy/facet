@@ -82,25 +82,44 @@ pub fn qr_copy_text(text: &str, kind: QrKind) -> String {
 /// are removed, and the ends are trimmed.
 pub fn qr_label(text: &str) -> String {
     let mut line = String::with_capacity(text.len().min(4 * LABEL_MAX));
+    let mut chars = 0usize;
+    let mut cut_len = 0usize;
     let mut space = false;
+    let mut overflow = false;
     for c in text.chars() {
         if c.is_whitespace() {
             space = !line.is_empty();
         } else if !c.is_control() {
             if space {
+                if chars == LABEL_MAX {
+                    overflow = true;
+                    break;
+                }
                 line.push(' ');
+                chars += 1;
+                if chars == LABEL_MAX - 1 {
+                    cut_len = line.len();
+                }
                 space = false;
             }
+            if chars == LABEL_MAX {
+                overflow = true;
+                break;
+            }
             line.push(c);
+            chars += 1;
+            if chars == LABEL_MAX - 1 {
+                cut_len = line.len();
+            }
         }
     }
-    if line.chars().count() <= LABEL_MAX {
+    if !overflow {
         return line;
     }
-    let mut cut: String = line.chars().take(LABEL_MAX - 1).collect();
-    cut.truncate(cut.trim_end().len());
-    cut.push('…');
-    cut
+    line.truncate(cut_len);
+    line.truncate(line.trim_end().len());
+    line.push('…');
+    line
 }
 
 /// The labels of a QR chip's buttons.
@@ -185,5 +204,21 @@ mod tests {
         assert_eq!(qr_label("Short\r\ntext"), "Short text");
         let exactly_60 = "x".repeat(60);
         assert_eq!(qr_label(&exactly_60), exactly_60, "not cut at 60");
+        // Boundary cases around 59/60/61 characters and trailing spaces.
+        assert_eq!(qr_label(&format!("{}   ", "x".repeat(59))), "x".repeat(59));
+        assert_eq!(
+            qr_label(&format!("{} y", "x".repeat(59))),
+            format!("{}…", "x".repeat(59))
+        );
+        assert_eq!(
+            qr_label(&format!("{} y", "x".repeat(58))),
+            format!("{} y", "x".repeat(58))
+        );
+        assert_eq!(
+            qr_label(&format!("{} yz", "x".repeat(58))),
+            format!("{}…", "x".repeat(58))
+        );
+        assert_eq!(qr_label(&"あ".repeat(61)), format!("{}…", "あ".repeat(59)));
+        assert_eq!(qr_label(&format!("{}\u{7}", "x".repeat(60))), exactly_60);
     }
 }

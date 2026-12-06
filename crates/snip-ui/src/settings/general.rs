@@ -1,15 +1,21 @@
-//! General: start at sign-in, the tray icon and the pause switch, then Notifications: the
-//! preview after a capture or a recording and its style. Those keys live under
-//! `[screenshots]` in the settings file, but a saved recording's notice follows them too.
+//! General: live status and Pause/Resume summary card, start at sign-in and the tray icon,
+//! then Notifications: the preview after a capture or a recording and its style. Those keys
+//! live under `[screenshots]` in the settings file, but a saved recording's notice follows
+//! them too.
 
-use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, div, px,
+};
 use snip_settings::Notification;
 
 use super::screenshots::select_control;
 use super::{Model, setting_selector, switch_card};
 use crate::home::{NOT_RUNNING, PAUSE};
-use crate::widgets::card::{CardGroup, SettingsCard, section_header};
-use crate::widgets::controls::{PushButton, Toggle};
+use crate::theme::palette;
+use crate::widgets::card::{CardGroup, SettingsCard, SummaryCard, section_header, summary_tile};
+use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
 
 /// The start-at-sign-in switch's title.
@@ -18,7 +24,7 @@ pub(crate) const START_AT_SIGN_IN: &str = "Start at sign-in";
 pub(crate) const START_AT_SIGN_IN_DESCRIPTION: &str = "So the shortcuts work from the start";
 /// The line while Task Manager's Startup apps has Facet turned off.
 pub(crate) const START_AT_SIGN_IN_OFF_IN_WINDOWS: &str =
-    "Turned off in Task Manager\u{2019}s Startup apps: turn Facet on there too";
+    "Disabled in Task Manager\u{2019}s Startup apps";
 
 /// How long the corner preview stays; a value written by hand that the list lacks still
 /// shows (as the drop-down's placeholder).
@@ -47,8 +53,7 @@ pub(super) const NOTIFICATION_SETTINGS: &str = "ms-settings:notifications";
 pub const PRIORITY_DESCRIPTION: &str = "Add Facet to Windows\u{2019} priority notifications";
 /// The line while Windows has had no notification from Facet, so doesn't list it yet: the
 /// button sends one first.
-pub const PRIORITY_DESCRIPTION_FIRST: &str =
-    "Windows lists Facet after its first notification, so the button sends one first";
+pub const PRIORITY_DESCRIPTION_FIRST: &str = "Sends a first notification so Windows lists Facet";
 
 /// What shows after a capture or a recording.
 const NOTIFICATIONS: [(Notification, &str); 2] = [
@@ -56,39 +61,96 @@ const NOTIFICATIONS: [(Notification, &str); 2] = [
     (Notification::Card, "Card in the corner"),
 ];
 
+/// Facet's status for the General summary card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeneralState {
+    /// Core answered and shortcuts are active.
+    Active,
+    /// Core is down or shortcuts are paused.
+    Warn,
+    /// Waiting for Core's first answer.
+    Asking,
+}
+
+/// Title, subtitle, visual state and test-selector tag for General's summary card.
+fn summary_status(
+    core_down: bool,
+    answered: bool,
+    paused: Option<bool>,
+) -> (&'static str, &'static str, GeneralState, &'static str) {
+    if core_down {
+        (
+            "Facet isn\u{2019}t running",
+            NOT_RUNNING,
+            GeneralState::Warn,
+            "down",
+        )
+    } else if !answered {
+        (
+            "Connecting\u{2026}",
+            "Checking Facet\u{2019}s status",
+            GeneralState::Asking,
+            "connecting",
+        )
+    } else if paused == Some(true) {
+        (
+            "Shortcuts are paused",
+            "Shortcuts stay off until you resume or Facet restarts",
+            GeneralState::Warn,
+            "paused",
+        )
+    } else {
+        (
+            "Facet is running",
+            "Shortcuts are active",
+            GeneralState::Active,
+            "running",
+        )
+    }
+}
+
+/// The summary card opening General: Facet's live status and a Pause / Resume action.
+fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
+    let p = palette(cx);
+    let (title, subtitle, state, tag) = summary_status(m.core_down, m.answered, m.paused);
+    let dot = match state {
+        GeneralState::Active => Some(p.ok),
+        GeneralState::Warn => Some(p.warn),
+        GeneralState::Asking => None,
+    };
+    let status = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .debug_selector(move || setting_selector(&format!("general.summary.{tag}")))
+        .when_some(dot, |this, dot| {
+            this.child(div().flex_none().size(px(8.0)).rounded(px(4.0)).bg(dot))
+        })
+        .child(div().flex_1().min_w_0().truncate().child(subtitle));
+
+    let is_paused = m.paused == Some(true);
+    let action_model = model.clone();
+    let action = PushButton::new("general.summary.pause")
+        .icon(if is_paused { glyph::PLAY } else { glyph::PAUSE })
+        .label(if is_paused { "Resume shortcuts" } else { PAUSE })
+        .disabled(m.paused.is_none())
+        .setting_selector("general.summary.pause")
+        .on_click(move |_, _, cx| {
+            action_model.update(cx, |m, cx| m.set_paused(!is_paused, cx));
+        });
+
+    SummaryCard::new("general.summary", title)
+        .lead(summary_tile(glyph::SETTINGS, cx))
+        .setting_selector("general.summary")
+        .description(status)
+        .child(action)
+        .into_any_element()
+}
+
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
-    let core_down = m.core_down;
-    let paused = m.paused;
-    let answered = m.answered;
-    let pause = {
-        let model = model.clone();
-        SettingsCard::new("general.pause.card", PAUSE)
-            .icon(glyph::PAUSE)
-            .description(if core_down {
-                NOT_RUNNING
-            } else {
-                "Facet\u{2019}s shortcuts are off until you turn this off or Facet restarts"
-            })
-            .child(
-                // Until Core first answers, a stand-in of its own shows (greyed, off): the
-                // answer then draws the switch's first frame, which takes its state without a
-                // fade. Later changes fade as usual.
-                Toggle::new(
-                    if answered {
-                        "general.pause"
-                    } else {
-                        "general.pause.waiting"
-                    },
-                    PAUSE,
-                )
-                .checked(paused.unwrap_or(false))
-                .disabled(paused.is_none())
-                .test_selector(setting_selector("general.pause"))
-                .on_change(move |on, _, cx| model.update(cx, |m, cx| m.set_paused(on, cx))),
-            )
-    };
     vec![
+        summary(model, m, cx),
         switch_card(
             model,
             "general.start_at_sign_in",
@@ -101,9 +163,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .icon(glyph::POWER)
         .description(
             // Task Manager's Startup apps can turn the Run entry off behind Facet's back.
-            if m.settings().general.start_at_sign_in
-                && snip_win::windows_records::startup_off_in_windows()
-            {
+            if m.settings().general.start_at_sign_in && m.startup_off == Some(true) {
                 START_AT_SIGN_IN_OFF_IN_WINDOWS
             } else {
                 START_AT_SIGN_IN_DESCRIPTION
@@ -120,9 +180,8 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             cx,
         )
         .icon(glyph::TASKBAR)
-        .description("Facet\u{2019}s icon and menu in the notification area of the taskbar")
+        .description("Show Facet in the taskbar notification area")
         .into_any_element(),
-        pause.into_any_element(),
         section_header("Notifications", false, cx),
         notifications(model, cx),
     ]
@@ -148,9 +207,9 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
     let previews = sh.preview || sh.preview_errors;
     let card_style = sh.notification == Notification::Card;
     let style_line = if card_style {
-        "Facet\u{2019}s card in the corner of the screen"
+        "Facet\u{2019}s corner card"
     } else {
-        "A notification stays in Windows\u{2019} notification centre"
+        "Stays in Windows\u{2019} notification centre"
     };
     CardGroup::new()
         .row(
@@ -178,10 +237,7 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
                 cx,
             )
             .dependent()
-            .description(
-                "Not copied or saved, all black, or a recording with a problem; even with the \
-                 preview off",
-            ),
+            .description("Also for failed captures and recordings"),
         )
         .row_if(
             SettingsCard::new("screenshots.notification.card", "Preview style")
@@ -217,7 +273,7 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
                     .label("Open Windows settings")
                     .trailing(glyph::OPEN_OUT)
                     .disabled(!previews)
-                    .test_selector(setting_selector("screenshots.notification_priority"))
+                    .setting_selector("screenshots.notification_priority")
                     .on_click({
                         let model = model.clone();
                         move |_, _, cx| {
@@ -232,7 +288,7 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
             SettingsCard::new("screenshots.preview_seconds.card", "Preview time")
                 .dependent()
                 .disabled(!(previews && card_style))
-                .description("How long the card in the corner stays")
+                .description("How long the corner card stays")
                 .child(select_control(
                     model,
                     "screenshots.preview_seconds",
@@ -247,4 +303,50 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
             previews && card_style,
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GeneralState, summary_status};
+    use crate::home::NOT_RUNNING;
+
+    #[test]
+    fn summary_status_covers_connecting_running_paused_and_down() {
+        assert_eq!(
+            summary_status(false, false, None),
+            (
+                "Connecting\u{2026}",
+                "Checking Facet\u{2019}s status",
+                GeneralState::Asking,
+                "connecting"
+            )
+        );
+        assert_eq!(
+            summary_status(false, true, Some(false)),
+            (
+                "Facet is running",
+                "Shortcuts are active",
+                GeneralState::Active,
+                "running"
+            )
+        );
+        assert_eq!(
+            summary_status(false, true, Some(true)),
+            (
+                "Shortcuts are paused",
+                "Shortcuts stay off until you resume or Facet restarts",
+                GeneralState::Warn,
+                "paused"
+            )
+        );
+        assert_eq!(
+            summary_status(true, false, None),
+            (
+                "Facet isn\u{2019}t running",
+                NOT_RUNNING,
+                GeneralState::Warn,
+                "down"
+            )
+        );
+    }
 }

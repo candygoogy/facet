@@ -372,3 +372,322 @@ fn a_scan_glows_only_when_slow_and_fades_out_at_its_end() {
     e.scan_ended(end, false);
     assert_eq!(e.scan, None);
 }
+
+/// A hidden Snip overlay with text recognition enabled and `options` configured for
+/// sub-mode Text extractor.
+fn snip_with_text(mode: Mode, quick_markup: bool, options: ExtractorOptions) -> Overlay {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.text = TextActions::with_submit(true, keep_job);
+        state.text_sink = Some(TextSink::new(|_| {}));
+    }
+    overlay.set_extractor_options(options);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), mode, quick_markup)
+        .unwrap();
+    settle_frames(&mut overlay);
+    take_jobs();
+    overlay
+}
+
+fn bar_ids(overlay: &Overlay) -> Vec<ControlId> {
+    let state = overlay.state.borrow();
+    let bar = &state.session.as_ref().unwrap().bar;
+    bar.controls.iter().map(|c| c.id).collect()
+}
+
+#[test]
+fn clicking_text_extractor_on_capture_bar_enters_extractor_and_back_returns_to_snip() {
+    use ControlId::*;
+    let mut overlay = snip_with_text(
+        Mode::Rectangle,
+        true,
+        ExtractorOptions {
+            auto_copy: false,
+            remove_line_breaks: true,
+        },
+    );
+    assert_eq!(
+        bar_ids(&overlay),
+        [ModeMenu, QuickMarkup, ToolTextExtractor, MoreTools, Close]
+    );
+    // Make a Snip selection first so we verify Back restores it cleanly.
+    overlay.state.borrow_mut().on_down(at(100, 100));
+    overlay.state.borrow_mut().on_move(at(500, 400), true);
+    overlay.state.borrow_mut().on_up(at(500, 400));
+    settle_frames(&mut overlay);
+    assert!(selection_and_strip(&overlay).0.is_some());
+    assert!(selection_and_strip(&overlay).1.is_some());
+
+    // Click Text extractor on the capture bar: switches to extractor bar with Back.
+    click_bar(&mut overlay, ToolTextExtractor);
+    assert!(overlay.is_open());
+    assert_eq!(
+        bar_ids(&overlay),
+        [
+            Back,
+            ExtractorAutoCopy,
+            ExtractorRemoveLineBreaks,
+            CopyAllText,
+            Close
+        ]
+    );
+    assert_eq!(
+        bar_state(&overlay, ExtractorAutoCopy),
+        Some(ControlState::Normal)
+    );
+    assert_eq!(
+        bar_state(&overlay, ExtractorRemoveLineBreaks),
+        Some(ControlState::Checked)
+    );
+    assert_eq!(
+        bar_state(&overlay, CopyAllText),
+        Some(ControlState::Disabled)
+    );
+    assert_eq!(selection_and_strip(&overlay).0, None);
+    assert_eq!(selection_and_strip(&overlay).1, None);
+
+    // Drag a region in sub-mode extractor, detect text, copy it, toggle a switch.
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    let shows = released_now(&overlay);
+    answer(&mut overlay, &job, two_lines());
+    due(&overlay, shows);
+    assert!(words_shown(&overlay));
+    assert_eq!(bar_state(&overlay, CopyAllText), Some(ControlState::Normal));
+    click_bar(&mut overlay, CopyAllText);
+    assert_eq!(copied_on_click(), vec!["Hello world Bye".to_owned()]);
+    click_bar(&mut overlay, ExtractorRemoveLineBreaks);
+    assert_eq!(
+        overlay.take_extractor_change(),
+        Some(ExtractorOptions {
+            auto_copy: false,
+            remove_line_breaks: false,
+        })
+    );
+
+    // Click Back: returns to Snip mode with its capture bar, selection and toolbar intact,
+    // and no leaked extractor words, glow or toast.
+    click_bar(&mut overlay, Back);
+    assert!(overlay.is_open());
+    assert_eq!(
+        bar_ids(&overlay),
+        [ModeMenu, QuickMarkup, ToolTextExtractor, MoreTools, Close]
+    );
+    assert!(selection_and_strip(&overlay).0.is_some());
+    assert!(selection_and_strip(&overlay).1.is_some());
+    assert!(!words_shown(&overlay));
+    assert!(!toast_shown(&overlay));
+    assert!(!scan_text_on(&overlay));
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.extractor.is_none());
+        assert!(s.return_to_snip.is_none());
+        assert!(s.extraction.glow.is_none());
+        assert!(s.quick_markup);
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn esc_in_submode_extractor_returns_to_snip_without_closing_overlay() {
+    use ControlId::*;
+    let mut overlay = snip_with_text(
+        Mode::Rectangle,
+        true,
+        ExtractorOptions {
+            auto_copy: false,
+            remove_line_breaks: true,
+        },
+    );
+    click_bar(&mut overlay, ToolTextExtractor);
+    assert_eq!(
+        bar_ids(&overlay),
+        [
+            Back,
+            ExtractorAutoCopy,
+            ExtractorRemoveLineBreaks,
+            CopyAllText,
+            Close
+        ]
+    );
+
+    // First, with an active extraction showing words: first Esc clears the extraction,
+    // staying in sub-mode extractor; second Esc returns to Snip without closing the overlay.
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    let shows = released_now(&overlay);
+    answer(&mut overlay, &job, two_lines());
+    due(&overlay, shows);
+    assert!(words_shown(&overlay));
+
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(overlay.is_open());
+    assert!(overlay.take_result().is_none());
+    assert!(!words_shown(&overlay));
+    assert_eq!(selection_and_strip(&overlay).0, None);
+    assert_eq!(
+        bar_state(&overlay, CopyAllText),
+        Some(ControlState::Disabled)
+    );
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .extractor
+            .is_some(),
+        "still in sub-mode extractor after clearing active words"
+    );
+
+    // Second Esc (now idle in sub-mode extractor) returns to Snip mode without closing.
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(overlay.is_open());
+    assert!(overlay.take_result().is_none());
+    assert_eq!(
+        bar_ids(&overlay),
+        [ModeMenu, QuickMarkup, ToolTextExtractor, MoreTools, Close]
+    );
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .extractor
+            .is_none()
+    );
+
+    // Re-enter and press Esc immediately while idle: returns to Snip in one press.
+    click_bar(&mut overlay, ToolTextExtractor);
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(overlay.is_open());
+    assert!(overlay.take_result().is_none());
+    assert_eq!(
+        bar_ids(&overlay),
+        [ModeMenu, QuickMarkup, ToolTextExtractor, MoreTools, Close]
+    );
+
+    // Now in Snip mode, Esc closes the overlay.
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Cancelled, _))
+    ));
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn esc_in_direct_win_shift_t_extractor_closes_overlay() {
+    let mut overlay = extractor(ExtractorOptions {
+        auto_copy: false,
+        remove_line_breaks: true,
+    });
+    assert!(!bar_ids(&overlay).contains(&ControlId::Back));
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(!overlay.is_open());
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Cancelled, _))
+    ));
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn esc_mid_drag_in_submode_extractor_clears_magnetic_guides_and_press() {
+    use ControlId::*;
+    let bounds = rect(0, 0, 1280, 720);
+    let win = WindowInfo {
+        id: 1,
+        bounds: rect(200, 200, 500, 400),
+        title: "Target".into(),
+    };
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    overlay.set_text(true, TextSink::new(|_| {}));
+    overlay.set_magnetic_edges(true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, vec![win], Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+
+    click_bar(&mut overlay, ToolTextExtractor);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(496, 396), true);
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .press
+            .is_some()
+    );
+    // First Esc mid-drag clears active drag, press state and any magnetic guides.
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.press.is_none());
+        assert!(s.magnetic.guides.is_none());
+        assert!(s.selection.dragging_rect().is_none());
+        assert!(s.extractor.is_some());
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn returning_from_extractor_clears_aborted_scan_text_scanning_state() {
+    use ControlId::*;
+    let mut overlay = snip_with_text(
+        Mode::Rectangle,
+        true,
+        ExtractorOptions {
+            auto_copy: false,
+            remove_line_breaks: true,
+        },
+    );
+
+    // Select a rectangle in Snip mode and start a Scan text operation that stays in flight
+    // (no words delivered yet).
+    {
+        let mut s = overlay.state.borrow_mut();
+        s.on_down(at(100, 100));
+        s.on_move(at(400, 300), true);
+        s.on_up(at(400, 300));
+    }
+    overlay.state.borrow_mut().press_toolbar(ScanText);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        let scan_btn = s
+            .markup
+            .shown_toolbar()
+            .and_then(|b| b.controls.iter().find(|c| c.id == ScanText))
+            .expect("ScanText button on toolbar while scanning");
+        assert_eq!(scan_btn.state, ControlState::Pressed);
+    }
+
+    // Enter Text extractor while the scan is in flight, then click Back.
+    click_bar(&mut overlay, ToolTextExtractor);
+    click_bar(&mut overlay, Back);
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref().unwrap();
+    assert!(!s.markup.scan_text_on());
+    let scan_btn = s
+        .markup
+        .shown_toolbar()
+        .and_then(|b| b.controls.iter().find(|c| c.id == ScanText))
+        .expect("ScanText button on restored toolbar");
+    assert_eq!(scan_btn.state, ControlState::Normal);
+    drop(state);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}

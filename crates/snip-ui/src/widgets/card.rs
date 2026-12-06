@@ -1,36 +1,34 @@
-//! Cards, as Windows 11 Settings lays out a page: one row per setting (68 px, a glyph, a
-//! title, a one-line description and the control on the right), 8 px corners and a 1 px
-//! light edge along the top; cards stand 4 px apart, or join into one group where settings
-//! depend on each other, the dependent ones hanging indented below their switch (and
-//! folding away under it where they mean nothing while it is off). Section
-//! headers name groups of cards. A [`SummaryCard`] opens a page with what matters most on
-//! it: a neutral card like the others, lit by a soft wash of the page's hue behind its icon
-//! and a short lit line along its top-left edge.
+//! Cards, as Windows 11 Settings (WinUI 3) lays out a page: one row per setting (68 px, a
+//! glyph, a title, a one-line description and the control on the right), 4 px corners
+//! (`ControlCornerRadius`) and a 1 px `CardStrokeColorDefault` border; cards stand 4 px apart,
+//! or join into one group where settings depend on each other, the dependent ones hanging
+//! indented below their switch (and folding away under it where they mean nothing while it is
+//! off). Section headers name groups of cards. A [`SummaryCard`] opens a page with what
+//! matters most on it: a clean flat card matching the others.
 
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, BoxShadow, ClickEvent, ElementId, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, linear_color_stop, linear_gradient,
-    px,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, ElementId, InteractiveElement as _,
+    IntoElement, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px,
 };
 use gpui_base::{Transition, transition};
 
-use crate::theme::{Palette, TypeRamp as _, palette};
+use crate::theme::{TypeRamp as _, palette};
+use crate::widgets::DebugSelector;
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::{glyph, glyph::CHEVRON_RIGHT};
 use crate::widgets::motion::{
     FAST, MeasuredHeight, decelerate, decelerate_at, faded, fold_glide, fold_opacity,
-    folded_height, hover_fade, measure_height, mix, set_hover,
+    folded_height, hover_state, measure_height, mix, set_hover,
 };
-use crate::widgets::scene::glow;
 
 /// The space between cards.
 pub const CARD_GAP: f32 = 4.0;
-/// A card's corners.
-pub const CARD_RADIUS: f32 = 8.0;
+/// A card's corners (WinUI 3 `ControlCornerRadius`).
+pub const CARD_RADIUS: f32 = 4.0;
 
 /// Where a row sits in a joined group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,7 +62,7 @@ pub struct SettingsCard {
     foot: f32,
     /// The description fades in as it appears (data that arrives: the languages).
     description_in: bool,
-    selector: Option<SharedString>,
+    selector: Option<DebugSelector>,
     on_click: Option<ClickHandler>,
 }
 
@@ -141,7 +139,13 @@ impl SettingsCard {
 
     /// Found by tests under `selector`.
     pub fn test_selector(mut self, selector: impl Into<SharedString>) -> SettingsCard {
-        self.selector = Some(selector.into());
+        self.selector = Some(DebugSelector::Text(selector.into()));
+        self
+    }
+
+    /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
+    pub(crate) fn setting_selector(mut self, key: &'static str) -> SettingsCard {
+        self.selector = Some(DebugSelector::setting(key));
         self
     }
 
@@ -174,29 +178,6 @@ impl ParentElement for SettingsCard {
     }
 }
 
-/// A card's surface shadows: the light edge on top (first or lone card) and a two-layer
-/// depth shadow below (last or lone card) that gently rises under the pointer (`lift` 0..1).
-fn card_shadows(p: &Palette, top: bool, bottom: bool, lift: f32) -> Vec<BoxShadow> {
-    let mut shadows = Vec::with_capacity(3);
-    if bottom {
-        let near = if p.dark { 0.30 } else { 0.045 } + (if p.dark { 0.12 } else { 0.02 }) * lift;
-        let far = if p.dark { 0.18 } else { 0.028 } + (if p.dark { 0.14 } else { 0.045 }) * lift;
-        shadows.push(
-            BoxShadow::new(px(0.0), px(1.0 + lift), Hsla::black().opacity(near))
-                .blur_radius(px(2.0 + 3.0 * lift)),
-        );
-        shadows.push(
-            BoxShadow::new(px(0.0), px(4.0 + 4.0 * lift), Hsla::black().opacity(far))
-                .blur_radius(px(10.0 + 10.0 * lift))
-                .spread_radius(px(-2.0)),
-        );
-    }
-    if top {
-        shadows.push(BoxShadow::new(px(0.0), px(1.0), p.card_hi).inset());
-    }
-    shadows
-}
-
 impl RenderOnce for SettingsCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
@@ -215,27 +196,29 @@ impl RenderOnce for SettingsCard {
         let joint = self.joint;
         let first = matches!(joint, Joint::Alone | Joint::First);
         let last = matches!(joint, Joint::Alone | Joint::Last);
-        let fill = if self.child { p.card_child } else { p.card };
+        let base_fill = if self.child { p.card_child } else { p.card };
         let link = self.on_click.is_some();
         // A live link card is a tab stop; its ring shows at once, as every focus ring.
         let focus = (link && !disabled).then(|| keyed_focus(&self.id, window, cx));
         let show_ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
         let name = self.title.clone();
-        let ring_selector = self
-            .selector
-            .as_ref()
-            .map(|s| SharedString::from(format!("{s}.focus")));
-        // The hover fill fades in and out; a press shows at once.
-        let (hover, lit) = hover_fade(&self.id, window, cx);
-        let hovered = *hover.read(cx) && !disabled;
-        let lift = if disabled { 0.0 } else { lit };
-        let fill = faded(
-            &self.id,
-            "card-fill",
-            if hovered { p.card_hover } else { fill },
-            window,
-            cx,
-        );
+        let ring_selector = show_ring.then(|| self.selector.clone()).flatten();
+        let guide_selector = self.child.then(|| self.selector.clone()).flatten();
+        // Authentic WinUI 3 SettingsCard: only clickable/link cards respond to hover.
+        let (hover, fill) = if link {
+            let hover = hover_state(&self.id, window, cx);
+            let hovered = *hover.read(cx) && !disabled;
+            let fill = faded(
+                &self.id,
+                "card-fill",
+                if hovered { p.card_hover } else { base_fill },
+                window,
+                cx,
+            );
+            (Some(hover), fill)
+        } else {
+            (None, base_fill)
+        };
         div()
             .id(self.id)
             .relative()
@@ -261,11 +244,10 @@ impl RenderOnce for SettingsCard {
             .when(!last && self.foot > 0.0, |this| {
                 this.rounded_b(px(CARD_RADIUS * self.foot))
             })
-            .shadow(card_shadows(&p, first, last, lift))
             .when_some(self.selector, |this, s| {
-                this.debug_selector(move || s.to_string())
+                this.debug_selector(move || s.format())
             })
-            .on_hover(set_hover(hover))
+            .when_some(hover, |this, hover| this.on_hover(set_hover(hover)))
             .when(!disabled && link, |this| {
                 this.active(|s| s.bg(p.card_pressed))
             })
@@ -277,6 +259,20 @@ impl RenderOnce for SettingsCard {
                 this.track_focus(&focus.tab_stop(true))
                     .role(Role::Button)
                     .aria_label(name)
+            })
+            .when(self.child, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(33.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(px(1.0))
+                        .bg(p.divider)
+                        .when_some(guide_selector, |this, s| {
+                            this.debug_selector(move || s.format_with(".guide"))
+                        }),
+                )
             })
             .when_some(self.icon, |this, code| {
                 this.child(glyph(code, 20.0).text_color(title))
@@ -321,7 +317,7 @@ impl RenderOnce for SettingsCard {
             .when(show_ring, |this| {
                 this.child(
                     focus_ring(CARD_RADIUS, &p).when_some(ring_selector, |this, s| {
-                        this.debug_selector(move || s.to_string())
+                        this.debug_selector(move || s.format_with(".focus"))
                     }),
                 )
             })
@@ -392,6 +388,27 @@ impl RenderOnce for CardGroup {
             }
         }
         let n = kept.len();
+        let any_moving = kept.iter().any(|(_, v, h)| h.is_some() && *v < 1.0);
+        if !any_moving {
+            let children = kept.into_iter().enumerate().map(|(i, (card, _, height))| {
+                let card = card.joint(match (i, n) {
+                    (_, 1) => Joint::Alone,
+                    (0, _) => Joint::First,
+                    (i, n) if i + 1 == n => Joint::Last,
+                    _ => Joint::Middle,
+                });
+                match height {
+                    Some(h) => div()
+                        .flex_none()
+                        .w_full()
+                        .on_children_prepainted(measure_height(h))
+                        .child(card)
+                        .into_any_element(),
+                    None => card.into_any_element(),
+                }
+            });
+            return div().flex().flex_col().w_full().children(children);
+        }
         let folds: Vec<(f32, f32)> = kept
             .iter()
             .map(|(_, v, h)| {
@@ -504,23 +521,23 @@ pub fn section_header(text: impl Into<SharedString>, first: bool, cx: &App) -> A
         .into_any_element()
 }
 
-/// The card that opens a page with what matters most on it: a picture or icon, a title, a
-/// line, and actions; framed by the facet edge and lit by a faint wash of the accent.
+/// The card that opens a page with what matters most on it: a clean WinUI 3 icon badge,
+/// a title, a status/description line, and actions.
 #[derive(IntoElement)]
 pub struct SummaryCard {
     id: ElementId,
     lead: Option<AnyElement>,
-    lead_glow: Option<Hsla>,
     title: SharedString,
     large: bool,
     description: Option<AnyElement>,
     actions: Vec<AnyElement>,
-    selector: Option<SharedString>,
+    selector: Option<DebugSelector>,
 }
 
-/// A summary card's lead: a 40-DIP tile in its page's colours (`top` to `bottom`), corners
-/// of 8, with a white 22-DIP glyph.
-pub fn summary_tile(code: &'static str, top: u32, bottom: u32) -> gpui::Div {
+/// A summary card's WinUI 3 lead icon badge: a flat 40-DIP accent-tinted rounded square
+/// with a crisp 20-DIP Segoe Fluent glyph in the user's Windows accent colour.
+pub fn summary_tile(code: &'static str, cx: &App) -> gpui::Div {
+    let p = palette(cx);
     div()
         .flex()
         .flex_none()
@@ -528,16 +545,10 @@ pub fn summary_tile(code: &'static str, top: u32, bottom: u32) -> gpui::Div {
         .justify_center()
         .size(px(40.0))
         .rounded(px(CARD_RADIUS))
-        .bg(linear_gradient(
-            140.0,
-            linear_color_stop(gpui::rgb(top), 0.0),
-            linear_color_stop(gpui::rgb(bottom), 1.0),
-        ))
-        .shadow(vec![
-            BoxShadow::new(px(0.0), px(1.0), Hsla::white().opacity(0.4)).inset(),
-            BoxShadow::new(px(0.0), px(2.0), Hsla::black().opacity(0.12)).blur_radius(px(6.0)),
-        ])
-        .child(glyph(code, 22.0).text_color(Hsla::white()))
+        .bg(p.accent_soft)
+        .border_1()
+        .border_color(p.card_stroke)
+        .child(glyph(code, 20.0).text_color(p.accent_text))
 }
 
 impl SummaryCard {
@@ -546,7 +557,6 @@ impl SummaryCard {
         SummaryCard {
             id: id.into(),
             lead: None,
-            lead_glow: None,
             title: title.into(),
             large: false,
             description: None,
@@ -557,19 +567,29 @@ impl SummaryCard {
 
     /// Found by tests under `selector`, its title under `selector` + `-title`.
     pub fn test_selector(mut self, selector: impl Into<SharedString>) -> SummaryCard {
-        self.selector = Some(selector.into());
+        self.selector = Some(DebugSelector::Text(selector.into()));
+        self
+    }
+
+    /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
+    pub(crate) fn setting_selector(mut self, key: &'static str) -> SummaryCard {
+        self.selector = Some(DebugSelector::setting(key));
+        self
+    }
+
+    /// Setting test selector (`setting-<key><suffix>`), formatted lazily inside `debug_selector`.
+    pub(crate) fn setting_selector_suffix(
+        mut self,
+        key: &'static str,
+        suffix: &'static str,
+    ) -> SummaryCard {
+        self.selector = Some(DebugSelector::setting_suffix(key, suffix));
         self
     }
 
     /// The picture at the left (an icon, a folder, keycaps).
     pub fn lead(mut self, lead: impl IntoElement) -> SummaryCard {
         self.lead = Some(lead.into_any_element());
-        self
-    }
-
-    /// A whisper-soft ambient glow in `colour` behind the left side of the summary card.
-    pub fn lead_glow(mut self, colour: Hsla) -> SummaryCard {
-        self.lead_glow = Some(colour);
         self
     }
 
@@ -597,12 +617,11 @@ impl RenderOnce for SummaryCard {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let r = CARD_RADIUS;
-        let hue = self.lead_glow.unwrap_or(p.accent);
-        let title_selector = self.selector.clone().map(|s| format!("{s}-title"));
+        let title_selector = self.selector.clone();
         div()
             .id(self.id)
             .when_some(self.selector, |this, s| {
-                this.debug_selector(move || s.to_string())
+                this.debug_selector(move || s.format())
             })
             .relative()
             .w_full()
@@ -612,28 +631,6 @@ impl RenderOnce for SummaryCard {
             .bg(p.card)
             .border_1()
             .border_color(p.card_stroke)
-            .shadow(vec![BoxShadow::new(px(0.0), px(1.0), p.card_hi).inset()])
-            // A soft wash of the page's hue behind the icon (a 260 x 240 blur).
-            .child(glow(
-                60.0,
-                20.0,
-                250.0,
-                hue.opacity(if p.dark { 0.10 } else { 0.12 }),
-            ))
-            // A short lit line along the top, from 8 % to 46 % of the width, fading out.
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(gpui::relative(0.08))
-                    .w(gpui::relative(0.38))
-                    .h(px(1.0))
-                    .bg(linear_gradient(
-                        90.0,
-                        linear_color_stop(hue.opacity(0.55), 0.0),
-                        linear_color_stop(hue.opacity(0.0), 1.0),
-                    )),
-            )
             .child(
                 div()
                     .relative()
@@ -653,7 +650,7 @@ impl RenderOnce for SummaryCard {
                             .child(
                                 div()
                                     .when_some(title_selector, |this, s| {
-                                        this.debug_selector(move || s)
+                                        this.debug_selector(move || s.format_with("-title"))
                                     })
                                     .map(|this| {
                                         if self.large {
@@ -696,7 +693,7 @@ mod tests {
     };
     use gpui_component::Root;
 
-    use super::{SettingsCard, foot_row, runs};
+    use super::{CARD_RADIUS, CardGroup, SettingsCard, foot_row, runs};
 
     /// Rows that move together make one run, clipped as one block; rows at rest between
     /// them split the runs.
@@ -777,21 +774,95 @@ mod tests {
         let rows = [
             (1.0, 61.0),
             (1.0, 61.0),
-            (0.02, 61.0),
-            (0.02, 82.0),
-            (0.02, 61.0),
+            (0.01, 61.0),
+            (0.01, 82.0),
+            (0.01, 61.0),
         ];
         let (at, foot) = foot_row(&rows).unwrap_or((0, 0.0));
         assert_eq!(at, 1);
         assert!(
-            (foot - (1.0 - (61.0 + 82.0 + 61.0) * 0.02 / 8.0)).abs() < 1e-4,
+            (foot - (1.0 - (61.0 + 82.0 + 61.0) * 0.01 / CARD_RADIUS)).abs() < 1e-4,
             "{foot}"
         );
         // One folding row as before; at rest, no foot anywhere.
-        let (at, foot) = foot_row(&[(1.0, 61.0), (1.0, 61.0), (0.05, 82.0)]).unwrap_or((0, 0.0));
+        let (at, foot) = foot_row(&[(1.0, 61.0), (1.0, 61.0), (0.02, 82.0)]).unwrap_or((0, 0.0));
         assert_eq!(at, 1);
-        assert!((foot - (1.0 - 82.0 * 0.05 / 8.0)).abs() < 1e-4, "{foot}");
+        assert!(
+            (foot - (1.0 - 82.0 * 0.02 / CARD_RADIUS)).abs() < 1e-4,
+            "{foot}"
+        );
         let rest = [(1.0, 61.0), (1.0, 61.0), (1.0, 61.0)];
         assert_eq!(foot_row(&rest).map_or(0.0, |(_, f)| f), 0.0);
+    }
+
+    /// A window holding a card group with a parent row and a folding dependent child row.
+    struct GroupHost {
+        shown: bool,
+    }
+
+    impl Render for GroupHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(gpui::px(500.0)).p_4().child(
+                CardGroup::new()
+                    .row(SettingsCard::new("parent", "Parent").test_selector("parent"))
+                    .row_if(
+                        SettingsCard::new("child", "Child")
+                            .dependent()
+                            .test_selector("child"),
+                        self.shown,
+                    ),
+            )
+        }
+    }
+
+    /// Dependent cards paint a 1 px hairline guide at 33 px from the inner left edge, spanning
+    /// the row height, and fold cleanly inside a `CardGroup`; parent cards paint no guide.
+    #[gpui::test]
+    fn dependent_card_renders_hairline_guide_in_group_and_fold(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let mut host_entity = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| GroupHost { shown: true });
+            host_entity = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("parent.guide").is_none(),
+            "parent row has no child guide"
+        );
+        let card = cx
+            .debug_bounds("child")
+            .unwrap_or_else(|| panic!("child card rendered"));
+        let guide = cx
+            .debug_bounds("child.guide")
+            .unwrap_or_else(|| panic!("child guide rendered"));
+        assert!(
+            (f32::from(guide.size.width) - 1.0).abs() < 0.01,
+            "{guide:?}"
+        );
+        // 1 px left border + 33 px offset.
+        let offset = f32::from(guide.origin.x - card.origin.x);
+        assert!((offset - 34.0).abs() <= 1.0, "offset={offset}");
+        assert!(f32::from(guide.size.height) >= 40.0, "{guide:?}");
+
+        // Toggling fold off and back on renders cleanly.
+        if let Some(host) = host_entity {
+            cx.update(|_, cx| {
+                host.update(cx, |h, cx| {
+                    h.shown = false;
+                    cx.notify();
+                })
+            });
+            draw(cx);
+            cx.update(|_, cx| {
+                host.update(cx, |h, cx| {
+                    h.shown = true;
+                    cx.notify();
+                })
+            });
+            draw(cx);
+            assert!(cx.debug_bounds("child.guide").is_some());
+        }
     }
 }

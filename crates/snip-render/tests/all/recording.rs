@@ -171,7 +171,7 @@ fn record_bar_controls_and_labels() {
 #[test]
 fn capture_bar_video_side_and_start() {
     let m = monitor(rect(0, 0, 1920, 1080), 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, true, true);
+    let bar = capture_bar(&m, Mode::Rectangle, true, true, true, false);
     use ControlId::*;
     // Quick markup and More tools leave the bar on the video side: recording has neither.
     assert_eq!(ids(&bar), [ModeMenu, Photo, Video, Close]);
@@ -179,7 +179,7 @@ fn capture_bar_video_side_and_start() {
         |bar: &snip_render::Bar, id| bar.controls.iter().find(|c| c.id == id).unwrap().tooltip;
     assert_eq!(tip(&bar, ModeMenu), "Recording area");
     assert_eq!(tip(&bar, Close), "Cancel recording (Esc)");
-    let photo = capture_bar(&m, Mode::Rectangle, true, true, false);
+    let photo = capture_bar(&m, Mode::Rectangle, true, true, false, false);
     assert_eq!(tip(&photo, ModeMenu), "Snipping area");
     assert_eq!(tip(&photo, Close), "Close (Esc)");
 
@@ -685,7 +685,7 @@ fn border_picture() {
 /// Start bar under it with Start hovered.
 fn video_side_picture(dark: bool) -> Bitmap {
     let m = monitor(rect(0, 0, 480, 300), 100);
-    let bar = capture_bar(&m, Mode::Rectangle, false, true, true);
+    let bar = capture_bar(&m, Mode::Rectangle, false, true, true, false);
     let selection = rect(140, 90, 440, 220);
     let state = StartBarState {
         size: selection.size(),
@@ -719,8 +719,8 @@ fn capture_bar_video_pictures() {
 /// gliding left, Quick markup and More tools half faded out, the pill on its way to Video.
 fn morph_picture(dark: bool) -> Bitmap {
     let m = monitor(rect(0, 0, 480, 100), 100);
-    let photo = capture_bar(&m, Mode::Rectangle, false, true, false);
-    let video = capture_bar(&m, Mode::Rectangle, false, true, true);
+    let photo = capture_bar(&m, Mode::Rectangle, false, true, false, false);
+    let video = capture_bar(&m, Mode::Rectangle, false, true, true, false);
     let now = std::time::Instant::now();
     let mut a = BarAnimations::new(true);
     a.bar_at_once(&photo);

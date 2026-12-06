@@ -13,14 +13,24 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SW_HIDE, SetTimer, Show
 
 use super::logging::{log_fade, log_highlight};
 use super::{
-    Cancel, Closing, DIM_TIME, EXIT_TIME, Exit, FADE_TIMER, Go, OverlayResult, Session, Stage,
-    State, TOOLTIP_TIMER, Taker, WATCH_TIMER,
+    Cancel, Closing, DIM_TIME, EXIT_TIME, EXTRACT_TIMER, Exit, FADE_TIMER, Go, HINT_TIMER,
+    LOUPE_TIMER, OverlayResult, SHELL_TIMER, Session, Stage, State, TOOLTIP_TIMER, Taker,
+    WATCH_TIMER,
 };
 use crate::frame_pacing::FramePacing;
 
 /// How long after a fade's curve ends its layers change or the windows hide: the
 /// compositor's frame at the end, with room.
 const FADE_MARGIN: Duration = Duration::from_millis(20);
+
+/// The longest the overlay holds its dim while waiting for `facet-video.exe` to paint and
+/// report its countdown border/bar during the recording hand-off (covers the 220 ms pill
+/// morph plus IPC slack).
+const RECORD_HANDOFF_MAX: Duration = Duration::from_millis(320);
+/// Milliseconds `facet-video.exe` waits before cross-fading its pre-warmed record bar into
+/// place during the 220 ms pill morph (~15 ms IPC + 195 ms delay = ~210 ms, landing right as
+/// the morph settles and finishing its 36 ms fade right as `end_hold` clears the overlay pill).
+const RECORD_BAR_REVEAL_DELAY_MS: u32 = 195;
 
 /// The longest the clearing of the marks at the exit's end waits for the graphics card
 /// ([`State::clear_marks`]).
@@ -43,7 +53,7 @@ impl State {
             self.result = Some((result, frozen));
         }
         if fade {
-            self.start_exit(session, None);
+            self.start_exit(session, None, None, false, false, None, false);
         } else {
             self.hide(session);
         }
@@ -64,7 +74,115 @@ impl State {
         if let Some(frozen) = session.frozen.take() {
             self.result = Some((result, frozen));
         }
-        self.start_exit(session, Some(until));
+        self.start_exit(session, Some(until), None, false, true, None, false);
+    }
+
+    /// Closes the overlay into a recording: when counting down with animations enabled, holds
+    /// the dim while:
+    /// - in combined capture mode with a standing mark-up toolbar (`morph_target` `Some`),
+    ///   morphing that toolbar's acrylic pill smoothly into the counting record bar over
+    ///   [`snip_render::RECORD_MORPH_MS`] (220 ms) while retracting/fading the selection frame
+    ///   over [`snip_render::MARKS_EXIT_MS`] (167 ms), and delaying `facet-video.exe`'s
+    ///   settled record bar by [`RECORD_BAR_REVEAL_DELAY_MS`] so it lands pixel-for-pixel;
+    /// - otherwise (dedicated Start bar or instant-record selection), retracting/fading the
+    ///   selection frame into the arriving accent border while fading out the capture bar.
+    ///
+    /// Without a countdown or animations, hides immediately as [`State::finish`].
+    pub(super) fn finish_record_handoff(
+        &mut self,
+        result: OverlayResult,
+        from_start_bar: bool,
+        morph_target: Option<(snip_render::Bar, snip_render::RecordBarState)>,
+    ) {
+        let should_hold = self
+            .session
+            .as_ref()
+            .is_some_and(|s| self.record_fades && s.animations);
+        if !should_hold {
+            self.record_bar_reveal_delay_ms = 0;
+            self.finish(result);
+            return;
+        }
+        let Some(mut session) = self.end_session() else {
+            self.record_bar_reveal_delay_ms = 0;
+            return;
+        };
+        if let Some(frozen) = session.frozen.take() {
+            self.result = Some((result, frozen));
+        }
+        let now = Instant::now();
+        let show_capture_bar = !super::misclick::bar_away(&session);
+        let morph = if !from_start_bar
+            && let Some(from) = session.markup.shown_toolbar()
+            && let Some((to, state)) = morph_target
+        {
+            Some(super::RecordMorphExit {
+                from: std::sync::Arc::new(from.clone()),
+                to: std::sync::Arc::new(to),
+                state,
+                since: now,
+            })
+        } else {
+            None
+        };
+        let min_duration = if morph.is_some() {
+            self.record_bar_reveal_delay_ms = RECORD_BAR_REVEAL_DELAY_MS;
+            Duration::from_millis(snip_render::RECORD_MORPH_MS)
+        } else {
+            self.record_bar_reveal_delay_ms = 0;
+            if from_start_bar {
+                snip_render::QUICK_LEAVE
+            } else {
+                Duration::from_millis(snip_render::MARKS_EXIT_MS)
+            }
+        };
+        self.start_exit(
+            session,
+            Some(now + RECORD_HANDOFF_MAX),
+            Some(now + min_duration),
+            true,
+            show_capture_bar,
+            morph,
+            true,
+        );
+    }
+
+    /// Releases an active recording hand-off hold once `facet-video.exe` has painted its
+    /// border and countdown, letting any leaving toolbar finish its
+    /// [`snip_render::QUICK_LEAVE`] glide first so nothing pops mid-flight.
+    pub(super) fn release_record_hold(&mut self) {
+        let Some(exit) = &mut self.exit else {
+            return;
+        };
+        if !exit.record_handoff || exit.held.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        match exit.min_hold {
+            Some(min) if now < min => {
+                exit.held = Some(min);
+                self.fade_end = None;
+                self.extend_fade(min);
+            }
+            _ => {
+                self.end_hold();
+            }
+        }
+    }
+
+    /// Aborts an active recording hand-off hold immediately when recording fails to start,
+    /// skipping `min_hold` so a failing recording does not finish morphing into a fake
+    /// counting Record bar.
+    pub(super) fn cancel_record_hold(&mut self) {
+        let Some(exit) = &mut self.exit else {
+            return;
+        };
+        if !exit.record_handoff || exit.held.is_none() {
+            return;
+        }
+        exit.min_hold = None;
+        exit.record_morph = None;
+        self.end_hold();
     }
 
     /// The Text extractor's glow has been held long enough after the overlay closed
@@ -114,12 +232,18 @@ impl State {
         let capture_bar = session
             .picker
             .as_ref()
-            .map_or(&session.bar, |p| &p.capture_bar);
+            .map(|p| &p.capture_bar)
+            .or_else(|| session.return_to_snip.as_ref().map(|r| &r.capture_bar))
+            .unwrap_or(&session.bar);
+        let quick_markup = session
+            .return_to_snip
+            .as_ref()
+            .map_or(session.quick_markup, |r| r.quick_markup);
         // The Text extractor's rectangle is not a choice the next capture starts with, nor
         // the Record side's mode (Freeform there becomes Rectangle): the Snip side keeps its
         // own.
-        if session.extractor.is_none() && !session.video {
-            self.last_choices = Some((capture_bar.mode, session.quick_markup));
+        if (session.extractor.is_none() || session.return_to_snip.is_some()) && !session.video {
+            self.last_choices = Some((capture_bar.mode, quick_markup));
         }
         if let Some(p) = &session.picker {
             self.picker_format = p.format;
@@ -142,6 +266,10 @@ impl State {
             unsafe {
                 let _ = KillTimer(Some(w.hwnd), WATCH_TIMER);
                 let _ = KillTimer(Some(w.hwnd), TOOLTIP_TIMER);
+                let _ = KillTimer(Some(w.hwnd), HINT_TIMER);
+                let _ = KillTimer(Some(w.hwnd), EXTRACT_TIMER);
+                let _ = KillTimer(Some(w.hwnd), LOUPE_TIMER);
+                let _ = KillTimer(Some(w.hwnd), SHELL_TIMER);
             }
         }
         // SAFETY: plain call; releasing a capture we do not hold does nothing.
@@ -195,17 +323,35 @@ impl State {
     /// over [`snip_render::QUICK_LEAVE`] (at once without "Animation effects") while the
     /// "Text copied" toast comes in, the glow keeps turning, and the fade starts only then
     /// ([`State::end_hold`]).
-    fn start_exit(&mut self, mut session: Session, held: Option<Instant>) {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal exit state initializer grouping hold deadlines and exit animations"
+    )]
+    fn start_exit(
+        &mut self,
+        mut session: Session,
+        held: Option<Instant>,
+        min_hold: Option<Instant>,
+        record_handoff: bool,
+        leave_bar: bool,
+        record_morph: Option<super::RecordMorphExit>,
+        fade_marks: bool,
+    ) {
         session.pacing = Some(FramePacing::default());
         let now = Instant::now();
         let from = over_opacity(session.stage, now);
-        let leaving = (held.is_some() && session.animations)
+        let leaving = (held.is_some() && leave_bar && session.animations)
             .then(|| (std::sync::Arc::new(session.bar.clone()), now));
+        let marks_exit = (held.is_some() && fade_marks && session.animations).then_some(now);
         self.exit = Some(Exit {
             session,
             from,
             held,
+            min_hold,
+            record_handoff,
             leaving,
+            record_morph,
+            marks_exit,
         });
         // A window that never gets its frame does not keep the overlay up.
         self.stop_fade_timer();
@@ -226,7 +372,7 @@ impl State {
         self.paint_windows(
             Taker::Exit,
             |_| true,
-            |t, _, taken| {
+            |t, _, taken, _| {
                 if taken {
                     Go::Taken
                 } else if t.frame_ready() {

@@ -87,6 +87,21 @@ pub struct RecordJob {
     /// place of Core's notice (`[recording] after_stop = "review"`). Absent: false.
     #[serde(default)]
     pub review: bool,
+    /// True when recording was started from the dedicated Record Start bar (so the helper
+    /// takes over that bar in place and swaps it into the record bar). False when started
+    /// directly from combined capture mode's standing mark-up toolbar or instant-record
+    /// selection (so no Start bar flashes). Absent: true.
+    #[serde(default = "default_true")]
+    pub from_start_bar: bool,
+    /// Milliseconds the helper waits before showing its record bar already settled in place
+    /// while the overlay finishes morphing its standing mark-up toolbar into the record bar's
+    /// exact rectangle. `0` (default) shows immediately.
+    #[serde(default)]
+    pub bar_reveal_delay_ms: u32,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Why a job is refused.
@@ -168,11 +183,11 @@ fn path_is_inside(path: &Path, folder: &Path, extension: &str) -> bool {
     {
         return false;
     }
-    // A `:` in the file name is an alternate data stream (`x:s.mp4`).
-    if path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().contains(':'))
-    {
+    // A `:` in any normal path component is an alternate data stream (`x:s.mp4`, `dir:ads\x.mp4`).
+    if path.components().any(|c| match c {
+        Component::Normal(s) => s.to_string_lossy().contains(':'),
+        _ => false,
+    }) {
         return false;
     }
     // Windows names ignore case; compare part by part.

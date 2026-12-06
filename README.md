@@ -6,24 +6,24 @@ A free, open-source replacement for Windows 11's Snipping Tool, written in Rust.
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart with Quick markup, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.1.2, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
+**Status:** version 0.1.3, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
 
 ## Why Facet
 
 What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool, with the same keys and the same quick editing, that doesn't make me wait. Where Snipping Tool falls short, I tried to do a little better.
 
 - Facet runs in the background with its renderer loaded and a hidden capture window for each monitor already made, so a key press only has to paint the frozen screen into them and show them. While you hold Win+Shift, it gets the screen copy ready for the S that usually follows.
-- On the PC below, Facet's capture screen is up 13.8 ms after Win+Shift+S, less than one frame at 60 Hz. Snipping Tool's takes 121 ms.
+- On the PC below, Facet's capture screen is up 10.2 ms after Win+Shift+S, less than one frame at 60 Hz. Snipping Tool's takes 121 ms.
 - The screen is frozen at the key press, so open menus and tooltips stay in the shot, and you can select inside the Start menu, Search and the notification centre.
 - Facet never goes online. It has no update check, telemetry or account, and the code is here to read ([Privacy](#privacy)).
 - Every Windows setting Facet changes is recorded with its old value and put back when you switch the feature off or uninstall. Snipping Tool stays installed and untouched.
 
 | Win+Shift+S until the capture screen shows | Median | 95% of presses under |
 |---|---|---|
-| **Facet 0.1.0** | **13.8 ms** | 15.1 ms |
+| **Facet 0.1.3** | **10.2 ms** | 13.1 ms |
 | Snipping Tool 11.2610.22.0 | 121 ms | 140 ms |
 
-Each tool was measured over 40 key presses with `cargo xtask bench`, which presses the key with `SendInput` and stops the clock when Desktop Duplication delivers the first frame showing the tool's dimmed screen. Both tools ran at normal priority on the same idle PC: AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300. (In Snipping Tool's run, only the measuring program itself was at below-normal priority.) After a selection, Facet's capture reaches the clipboard in 3.2 ms (median).
+Each tool was measured over 40 key presses with `cargo xtask bench`, which presses the key with `SendInput` and stops the clock when Desktop Duplication delivers the first frame showing the tool's dimmed screen. Both tools ran at normal priority on the same idle PC: AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300. (In Snipping Tool's run, only the measuring program itself was at below-normal priority.) After a selection, Facet's capture reaches the clipboard in 1.8 ms (median).
 
 Not in Facet yet: scrolling capture, pinning a capture to the screen, and languages other than English. Some of these may come, and ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues) (see [CONTRIBUTING.md](CONTRIBUTING.md)). A few things stay out for good, because Facet never goes online: no telemetry, no cloud upload or sharing, no AI services and no automatic updates.
 
@@ -72,7 +72,7 @@ The animations were filmed by `cargo xtask demo` over a made-up desktop it draws
 
 ### Screenshots
 
-Capture a rectangle, a window, a whole screen or a freeform shape. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing. The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
+Capture a rectangle, a window, a whole screen or a freeform shape. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing (Settings also offers opt-in border snapping and a combined capture mode that lets you select an area first, then copy, mark up, scan text or start recording it without switching modes). The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
 
 <p align="center">
   <picture>
@@ -100,7 +100,7 @@ Clicking the notification opens the capture in an editor window, which adds crop
 
 ### Text
 
-Text recognition uses the recogniser built into Windows, in the languages installed there. On a capture you can select words and copy them, cover every email address or every phone number with a switch, and open or copy what a QR code holds. The Text extractor needs no capture: drag a rectangle over some text and the words in it stay highlighted, as in Snipping Tool. Drag over the ones you want and press Ctrl+C, or use "Copy all text", with or without the line breaks. Turn on "Automatically copy text" on its bar and the rectangle's text goes straight to the clipboard instead. Facet remembers the switch.
+Text recognition uses the recogniser built into Windows, in the languages installed there. On a capture you can select words and copy them, cover every email address or every phone number with a switch, and open or copy what a QR code holds. The Text extractor needs no capture (open it with Win+Shift+T or the Text extractor button on the capture bar): drag a rectangle over some text and the words in it stay highlighted, as in Snipping Tool. Drag over the ones you want and press Ctrl+C, or use "Copy all text", with or without the line breaks. Turn on "Automatically copy text" on its bar and the rectangle's text goes straight to the clipboard instead. Facet remembers the switch.
 
 <p align="center">
   <img src="docs/images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Windows reads it, and with &quot;Automatically copy text&quot; on, a 'Text copied' notice appears.">

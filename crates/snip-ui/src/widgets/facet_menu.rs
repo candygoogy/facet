@@ -34,6 +34,7 @@ use gpui_base::{Transition, transition};
 use snip_geometry::design::menu as m;
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_CONTROL, TypeRamp as _, palette, text_width};
+use crate::widgets::DebugSelector;
 use crate::widgets::controls::{Toggle, focus_ring, shows_focus};
 use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
@@ -204,6 +205,8 @@ pub(crate) struct PopupSlot {
     pub(crate) scroll: ScrollHandle,
     /// Closes the popup when the window loses activation.
     pub(crate) deactivation: Option<Subscription>,
+    /// Cached measured text width for quiet selects: `(label, armed, scale_bits, text_width)`.
+    quiet_width: Option<(SharedString, bool, u32, f32)>,
 }
 
 impl PopupSlot {
@@ -219,6 +222,7 @@ impl PopupSlot {
             trigger_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             deactivation: None,
+            quiet_width: None,
         }
     }
 
@@ -440,7 +444,16 @@ fn render_row(
         hovered,
         focused,
     } = row;
-    let row_id = ElementId::from((id.clone(), format!("row-{ix}")));
+    const ROW_IDS: [&str; 16] = [
+        "row-0", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6", "row-7", "row-8", "row-9",
+        "row-10", "row-11", "row-12", "row-13", "row-14", "row-15",
+    ];
+    let row_key: SharedString = ROW_IDS
+        .get(ix)
+        .copied()
+        .map(SharedString::new_static)
+        .unwrap_or_else(|| SharedString::from(format!("row-{ix}")));
+    let row_id = ElementId::from((id.clone(), row_key));
     let disabled = item.disabled;
     let over = hovered && !disabled && !leaving;
     // At once under the pointer; fading out over 83 ms (decelerate) once it leaves.
@@ -450,7 +463,8 @@ fn render_row(
         Transition::new(if over { Duration::ZERO } else { HOVER_FADE }).easing(decelerate()),
         window,
         cx,
-    );
+    )
+    .clamp(0.0, 1.0);
     let ink = if disabled { p.text_disabled } else { p.text };
     let leading: Option<AnyElement> = match item.leading {
         MenuLeading::None => None,
@@ -777,7 +791,7 @@ pub struct FacetSelect {
     disabled: bool,
     armed: bool,
     dial_fraction: Option<f32>,
-    selector: Option<SharedString>,
+    selector: Option<DebugSelector>,
 }
 
 /// What a quiet field holds beside its label: its padding (10 at the left, 9 at the right),
@@ -853,7 +867,13 @@ impl FacetSelect {
 
     /// Test selector for `VisualTestContext::debug_bounds`.
     pub fn test_selector(mut self, selector: impl Into<SharedString>) -> FacetSelect {
-        self.selector = Some(selector.into());
+        self.selector = Some(DebugSelector::Text(selector.into()));
+        self
+    }
+
+    /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
+    pub(crate) fn setting_selector(mut self, key: &'static str) -> FacetSelect {
+        self.selector = Some(DebugSelector::setting(key));
         self
     }
 }
@@ -867,21 +887,26 @@ impl RenderOnce for FacetSelect {
                 PopupSlot::new(cx)
             });
         let open = slot.read(cx).open;
-        let trigger_focus = slot.read(cx).trigger_focus.clone();
+        let trigger_focus = slot.read(cx).trigger_focus.clone().tab_stop(true);
         let bounds_cell = Rc::clone(&slot.read(cx).trigger_bounds);
         let show_ring = shows_focus(&trigger_focus, window);
 
         let hover = hover_state(&id, window, cx);
         let hovered = (*hover.read(cx) || open) && !self.disabled;
         let armed = self.armed;
-        let armed_mix: f32 = transition(
-            ElementId::from((id.clone(), "armed-mix")),
-            if armed { 1.0_f32 } else { 0.0 },
-            Transition::new(FAST).easing(decelerate()),
-            window,
-            cx,
-        );
         let quiet = self.quiet;
+        let armed_mix: f32 = if quiet || armed {
+            transition(
+                ElementId::from((id.clone(), "armed-mix")),
+                if armed { 1.0_f32 } else { 0.0 },
+                Transition::new(FAST).easing(decelerate()),
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let (rest, lit, pressed) = if quiet {
             (p.quiet, p.quiet_hover, p.quiet_pressed)
         } else {
@@ -910,13 +935,32 @@ impl RenderOnce for FacetSelect {
             p.text
         };
         // The quiet field hugs its label; a new label's width is reached over 250 ms.
+        // Cache the DirectWrite measurement per `(label, armed, scale_factor)` on `slot`.
         let width = if quiet {
-            let weight = if armed {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
+            let scale_bits = window.scale_factor().to_bits();
+            let measured = match &slot.read(cx).quiet_width {
+                Some((cached_label, cached_armed, cached_scale, w))
+                    if *cached_label == label
+                        && *cached_armed == armed
+                        && *cached_scale == scale_bits =>
+                {
+                    *w
+                }
+                _ => {
+                    let weight = if armed {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    };
+                    let w = text_width(&label, 14.0, weight, window);
+                    let cached_label = label.clone();
+                    slot.update(cx, |s, _| {
+                        s.quiet_width = Some((cached_label, armed, scale_bits, w));
+                    });
+                    w
+                }
             };
-            let natural = QUIET_CHROME + text_width(&label, 14.0, weight, window);
+            let natural = QUIET_CHROME + measured;
             transition(
                 ElementId::from((id.clone(), "hug")),
                 natural,
@@ -928,7 +972,8 @@ impl RenderOnce for FacetSelect {
             self.width
         };
 
-        let list_selector = self.selector.clone().map(|s| format!("{s}-list"));
+        let shown = slot.read(cx).shown;
+        let list_selector = shown.then(|| self.selector.clone()).flatten();
         let selected_ix = self.selected;
         let slot_click = slot.clone();
         let slot_key = slot.clone();
@@ -975,11 +1020,11 @@ impl RenderOnce for FacetSelect {
             .aria_label(self.name)
             .aria_expanded(open)
             .when_some(self.selector, |this, s| {
-                this.debug_selector(move || s.to_string())
+                this.debug_selector(move || s.format())
             })
             .when(!disabled, |this| {
                 this.cursor_pointer()
-                    .track_focus(&trigger_focus.clone().tab_stop(true))
+                    .track_focus(&trigger_focus)
                     .on_hover(set_hover(hover))
                     .active(move |s| s.bg(pressed).pt(px(1.0)))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -1037,26 +1082,25 @@ impl RenderOnce for FacetSelect {
             )
             .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)));
 
-        let shown = slot.read(cx).shown;
-        let b = slot.read(cx).trigger_bounds.get();
-        let chosen = selected_ix.unwrap_or(0);
-        let list_w = f32::from(b.size.width).max(m::LIST_MIN_WIDTH);
-        let entries: Vec<MenuEntry> = self
-            .items
-            .into_iter()
-            .enumerate()
-            .map(|(ix, mut it)| {
-                it.selected = selected_ix == Some(ix);
-                MenuEntry::Item(it)
-            })
-            .collect();
-        let (tops, _) = measure_entries(&entries);
-        // The chosen row lies over the field, as much above it as below (36 over 32).
-        let row_top = tops.get(chosen).copied().unwrap_or(0.0);
-        let anchor_y = b.origin.y - px(m::PAD + row_top + (m::ROW - FIELD_H) / 2.0);
-        let anchor_pos = point(b.origin.x, anchor_y);
         let popup = shown
             .then(|| {
+                let b = slot.read(cx).trigger_bounds.get();
+                let chosen = selected_ix.unwrap_or(0);
+                let list_w = f32::from(b.size.width).max(m::LIST_MIN_WIDTH);
+                let entries: Vec<MenuEntry> = self
+                    .items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, mut it)| {
+                        it.selected = selected_ix == Some(ix);
+                        MenuEntry::Item(it)
+                    })
+                    .collect();
+                let (tops, _) = measure_entries(&entries);
+                // The chosen row lies over the field, as much above it as below (36 over 32).
+                let row_top = tops.get(chosen).copied().unwrap_or(0.0);
+                let anchor_y = b.origin.y - px(m::PAD + row_top + (m::ROW - FIELD_H) / 2.0);
+                let anchor_pos = point(b.origin.x, anchor_y);
                 render_surface(
                     &id,
                     &slot,
@@ -1066,29 +1110,31 @@ impl RenderOnce for FacetSelect {
                     window,
                     cx,
                 )
+                .map(|surface| {
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopLeft)
+                            .position(anchor_pos)
+                            // A field at the window's very top (Home's delay, 4 DIPs down) may
+                            // put its list at the top edge, so no sliver of it shows above.
+                            .snap_to_window_with_margin(Edges {
+                                top: px(0.0),
+                                right: px(8.0),
+                                bottom: px(8.0),
+                                left: px(8.0),
+                            })
+                            .child(
+                                div()
+                                    .when_some(list_selector, |this, s| {
+                                        this.debug_selector(move || s.format_with("-list"))
+                                    })
+                                    .child(surface),
+                            ),
+                    )
+                    .with_priority(1)
+                })
             })
-            .flatten()
-            .map(|surface| {
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopLeft)
-                        .position(anchor_pos)
-                        // A field at the window's very top (Home's delay, 4 DIPs down) may
-                        // put its list at the top edge, so no sliver of it shows above.
-                        .snap_to_window_with_margin(Edges {
-                            top: px(0.0),
-                            right: px(8.0),
-                            bottom: px(8.0),
-                            left: px(8.0),
-                        })
-                        .child(
-                            div()
-                                .when_some(list_selector, |this, s| this.debug_selector(move || s))
-                                .child(surface),
-                        ),
-                )
-                .with_priority(1)
-            });
+            .flatten();
 
         div()
             .flex_none()

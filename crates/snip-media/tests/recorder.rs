@@ -171,6 +171,8 @@ fn job(target: Target, files: &Files) -> RecordJob {
         out_path: files.clip.clone(),
         thumbnail_path: files.thumbnail.clone(),
         review: false,
+        from_start_bar: true,
+        bar_reveal_delay_ms: 0,
     }
 }
 

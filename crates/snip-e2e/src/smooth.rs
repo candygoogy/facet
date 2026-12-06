@@ -981,6 +981,105 @@ pub fn transition_latency(
     out
 }
 
+/// Latency of a Window-mode highlight whose bright span `(left, right)` either jumps at once
+/// (with animations off) or glides on a spring towards the hovered window's span.
+///
+/// `targets` holds each state's target horizontal span (state `0` is the whole monitor strip;
+/// states `1..` are the extra windows). `initial` is the state before `expected[0]`. A change
+/// at `t` from `prev` to `state` counts as shown at the first frame at or after `t` where the
+/// highlight either sits on `targets[state]` (within `tol`, or at least 95 % of the strip for
+/// state `0`) or has moved by more than `tol` closer to `targets[state]` from its furthest
+/// pre-response span without moving closer to `targets[prev]`, unless a later change responds
+/// first.
+pub fn transition_response_latency(
+    expected: &[(f64, usize)],
+    targets: &[(i32, i32)],
+    shown: &[(f64, Option<(i32, i32)>)],
+    initial: usize,
+    tol: i32,
+) -> Transitions {
+    let span_dist = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() + (a.1 - b.1).abs();
+    let at_state = |span: (i32, i32), state: usize| -> bool {
+        let Some(&target) = targets.get(state) else {
+            return false;
+        };
+        if state == 0 {
+            let full = target.1 - target.0;
+            full > 0 && f64::from(span.1 - span.0) >= 0.95 * f64::from(full)
+        } else {
+            (span.0 - target.0).abs() <= tol && (span.1 - target.1).abs() <= tol
+        }
+    };
+
+    let mut out = Transitions::default();
+    for (j, &(t, state)) in expected.iter().enumerate() {
+        let prev_state = if j == 0 { initial } else { expected[j - 1].1 };
+        let Some(&target) = targets.get(state) else {
+            out.missed += 1;
+            continue;
+        };
+        let Some(&prev_target) = targets.get(prev_state) else {
+            out.missed += 1;
+            continue;
+        };
+        // Where the highlight stood just before the pointer entered `state`.
+        let mut anchor = shown
+            .iter()
+            .rev()
+            .find_map(|&(ft, s)| (ft < t).then_some(s).flatten())
+            .unwrap_or(prev_target);
+        let mut last_span = anchor;
+        let later = &expected[j + 1..];
+        let mut found = None;
+        for &(ft, fs) in shown.iter().filter(|(ft, _)| *ft >= t) {
+            let Some(span) = fs else { continue };
+            let prev_dist_before = span_dist(last_span, prev_target);
+            let prev_dist_now = span_dist(span, prev_target);
+            let target_dist_anchor = span_dist(anchor, target);
+            let target_dist_now = span_dist(span, target);
+
+            let arrived = at_state(span, state);
+            let moved_towards_target =
+                target_dist_anchor - target_dist_now > tol && prev_dist_now >= prev_dist_before;
+            if arrived || moved_towards_target {
+                found = Some(ft);
+                break;
+            }
+            // A frame after a later change that sits on (or clearly moves towards) that later
+            // change's target means this change was skipped before the next took over.
+            let superseded = later.iter().enumerate().any(|(k, &(lt, ls))| {
+                if lt > ft || ls == state {
+                    return false;
+                }
+                if at_state(span, ls) {
+                    return true;
+                }
+                let Some(&later_target) = targets.get(ls) else {
+                    return false;
+                };
+                let later_prev = if k == 0 { state } else { later[k - 1].1 };
+                let Some(&later_prev_target) = targets.get(later_prev) else {
+                    return false;
+                };
+                span_dist(last_span, later_target) - span_dist(span, later_target) > tol
+                    && span_dist(span, later_prev_target) >= span_dist(last_span, later_prev_target)
+            });
+            if superseded {
+                break;
+            }
+            if target_dist_now > target_dist_anchor {
+                anchor = span;
+            }
+            last_span = span;
+        }
+        match found {
+            Some(ft) => out.values.push(ft - t),
+            None => out.missed += 1,
+        }
+    }
+    out
+}
+
 /// Days from 1970-01-01 to the given civil date (proleptic Gregorian).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -2548,6 +2647,56 @@ mod tests {
         let tr = transition_latency(&expected, &shown);
         assert_eq!(tr.missed, 1);
         assert_eq!(tr.values, vec![0.0, 8.0, 6.0]);
+    }
+
+    #[test]
+    fn transition_response_measures_first_glide_frame_and_catches_skips() {
+        // Desktop (0) and two windows (1, 2) on a 3840 px strip.
+        let targets = [(0, 3840), (400, 1000), (1200, 1800)];
+        let tol = 12;
+
+        // Glided slow sweep: pointer enters window 1 at t=100, exits to desktop at t=400.
+        // The spring kicks ~24 % on the first frame (+5 ms) and finishes settling 150 ms later.
+        let expected = [(100.0, 1), (400.0, 0)];
+        let shown = [
+            (96.0, Some((0, 3840))),
+            (101.0, Some((0, 3840))),
+            (105.0, Some((96, 3160))), // first glide frame towards window 1
+            (250.0, Some((400, 1002))), // tail still closing in on window 1
+            (398.0, Some((400, 1000))),
+            (402.0, Some((400, 999))), // residual 1 px tail away from desktop
+            (406.0, Some((300, 1680))), // first glide frame back towards desktop
+            (555.0, Some((0, 3840))),
+        ];
+        let tr = transition_response_latency(&expected, &targets, &shown, 0, tol);
+        assert_eq!(tr.missed, 0);
+        assert_eq!(tr.values, vec![5.0, 6.0]);
+
+        // Fast sweep: spring turns around mid-flight before reaching window 1, still responds
+        // promptly to both entering window 1 and returning to desktop.
+        let expected_fast = [(100.0, 1), (150.0, 0), (190.0, 2)];
+        let shown_fast = [
+            (98.0, Some((0, 3840))),
+            (105.0, Some((100, 3100))), // kicks inward towards window 1
+            (145.0, Some((320, 1500))), // still mid-flight towards window 1
+            (156.0, Some((240, 2100))), // turns outward towards desktop
+            (188.0, Some((80, 3300))),  // still mid-flight towards desktop
+            (196.0, Some((350, 2900))), // kicks inward towards window 2
+        ];
+        let tr = transition_response_latency(&expected_fast, &targets, &shown_fast, 0, tol);
+        assert_eq!(tr.missed, 0);
+        assert_eq!(tr.values, vec![5.0, 6.0, 6.0]);
+
+        // Skipped transition: highlight never leaves desktop for window 1, then enters window 2.
+        let shown_skip = [
+            (98.0, Some((0, 3840))),
+            (105.0, Some((0, 3840))),
+            (155.0, Some((0, 3840))), // desktop active after t=150 -> window 1 was missed
+            (196.0, Some((300, 3200))),
+        ];
+        let tr = transition_response_latency(&expected_fast, &targets, &shown_skip, 0, tol);
+        assert_eq!(tr.missed, 1);
+        assert_eq!(tr.values, vec![5.0, 6.0]);
     }
 
     #[test]

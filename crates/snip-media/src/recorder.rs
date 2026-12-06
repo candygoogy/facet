@@ -258,12 +258,14 @@ fn pump(
         let end = next.unwrap_or(until);
         if end > *pos {
             let from = *pos;
-            let samples = capture.read(end);
             *pos = end;
-            if !samples.is_empty()
-                && let Some(m) = st.media_time(from)
-            {
-                send(samples, m);
+            if let Some(m) = st.media_time(from) {
+                let samples = capture.read(end);
+                if !samples.is_empty() {
+                    send(samples, m);
+                }
+            } else {
+                capture.discard_until(end);
             }
         }
         match next {
@@ -302,7 +304,7 @@ fn sound_thread(
             match m {
                 ToSound::Start(at) => {
                     // Sound from before the start is thrown away.
-                    let _ = capture.read(at);
+                    capture.discard_until(at);
                     pos = at;
                     st = Some(Stamper::new(at));
                 }
@@ -320,7 +322,7 @@ fn sound_thread(
                 return;
             }
             // Armed: keep the captured sound from piling up.
-            let _ = capture.read(audio::now() - READ_BEHIND);
+            capture.discard_until(audio::now() - READ_BEHIND);
             continue;
         };
         let Some(mut at) = stop_at else {
@@ -898,12 +900,18 @@ impl WriterOut {
                 tracing::warn!("the first frame could not be read back: {e}");
                 return None;
             }
-            let len = m.RowPitch as usize * size.h as usize;
-            let bgra = std::slice::from_raw_parts(m.pData.cast::<u8>(), len).to_vec();
+            let pitch = m.RowPitch as usize;
+            let row_bytes = size.w as usize * 4;
+            let bgra = if !m.pData.is_null() && pitch >= row_bytes {
+                let len = pitch * size.h as usize;
+                Some(std::slice::from_raw_parts(m.pData.cast::<u8>(), len).to_vec())
+            } else {
+                None
+            };
             self.context.Unmap(staging, 0);
-            Some(Picture {
+            bgra.map(|bgra| Picture {
                 bgra,
-                stride: m.RowPitch as usize,
+                stride: pitch,
                 size: *size,
             })
         }
@@ -990,32 +998,37 @@ fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
     let (sw, sh) = (p.size.w as usize, p.size.h as usize);
     let (dw, dh) = (to.w as usize, to.h as usize);
     let mut out = Vec::with_capacity(dw * dh * 3);
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+    if sw == 0
+        || sh == 0
+        || dw == 0
+        || dh == 0
+        || p.stride < sw * 4
+        || p.bgra.len() < (sh - 1) * p.stride + sw * 4
+    {
         return out;
     }
     let span = |i: usize, n: usize, len: usize| {
         let a = i * len / n;
         (a, ((i + 1) * len / n).max(a + 1).min(len))
     };
+    let x_spans: Vec<(usize, usize)> = (0..dw).map(|x| span(x, dw, sw)).collect();
     let mut sums = vec![[0u32; 3]; dw];
     for y in 0..dh {
         let (y0, y1) = span(y, dh, sh);
-        sums.iter_mut().for_each(|s| *s = [0; 3]);
-        let mut counts = vec![0u32; dw];
+        sums.fill([0; 3]);
         for row in y0..y1 {
             let line = &p.bgra[row * p.stride..];
-            for (x, (s, c)) in sums.iter_mut().zip(counts.iter_mut()).enumerate() {
-                let (x0, x1) = span(x, dw, sw);
+            for (s, &(x0, x1)) in sums.iter_mut().zip(&x_spans) {
                 for px in line[x0 * 4..x1 * 4].as_chunks::<4>().0 {
                     s[0] += u32::from(px[2]);
                     s[1] += u32::from(px[1]);
                     s[2] += u32::from(px[0]);
                 }
-                *c += (x1 - x0) as u32;
             }
         }
-        for (s, c) in sums.iter().zip(&counts) {
-            let c = (*c).max(1);
+        let rows = (y1 - y0) as u32;
+        for (s, &(x0, x1)) in sums.iter().zip(&x_spans) {
+            let c = ((x1 - x0) as u32 * rows).max(1);
             out.extend(s.iter().map(|v| ((v + c / 2) / c) as u8));
         }
     }

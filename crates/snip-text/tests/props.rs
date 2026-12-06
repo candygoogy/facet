@@ -112,5 +112,28 @@ proptest! {
         let label = qr_label(&text);
         prop_assert!(label.chars().count() <= 60);
         prop_assert!(!label.chars().any(char::is_control));
+        // Matches the simple two-pass reference on arbitrary Unicode.
+        let mut ref_line = String::new();
+        let mut space = false;
+        for c in text.chars() {
+            if c.is_whitespace() {
+                space = !ref_line.is_empty();
+            } else if !c.is_control() {
+                if space {
+                    ref_line.push(' ');
+                    space = false;
+                }
+                ref_line.push(c);
+            }
+        }
+        let expected = if ref_line.chars().count() <= 60 {
+            ref_line
+        } else {
+            let mut cut: String = ref_line.chars().take(59).collect();
+            cut.truncate(cut.trim_end().len());
+            cut.push('…');
+            cut
+        };
+        prop_assert_eq!(label, expected);
     }
 }

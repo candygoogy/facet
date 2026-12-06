@@ -49,7 +49,24 @@ fn grey(b: &Bitmap) -> Option<Vec<u8>> {
     if pixels.checked_mul(4)? != b.bgra.len() {
         return None;
     }
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    let opaque = b.bgra.chunks(2048).all(|chunk| {
+        let (pairs, rem) = chunk.as_chunks::<8>();
+        let mut acc = ALPHA_MASK;
+        for pair in pairs {
+            acc &= u64::from_le_bytes(*pair);
+        }
+        acc == ALPHA_MASK && rem.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
+    });
+    if opaque {
+        return Some(b.bgra.as_chunks::<4>().0.iter().map(luma_opaque).collect());
+    }
     Some(b.bgra.as_chunks::<4>().0.iter().map(luma).collect())
+}
+
+/// The luma of an opaque BGRA pixel (BT.601 weights in 256ths).
+fn luma_opaque(&[b, g, r, _]: &[u8; 4]) -> u8 {
+    ((u32::from(r) * 77 + u32::from(g) * 150 + u32::from(b) * 29 + 128) >> 8) as u8
 }
 
 /// The luma of a premultiplied BGRA pixel laid over white.
@@ -94,5 +111,23 @@ fn bounds(corners: &[Point; 4], w: usize, h: usize) -> Rect {
         top: ys.into_iter().min().unwrap_or(0),
         right: xs.into_iter().max().unwrap_or(0),
         bottom: ys.into_iter().max().unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snip_geometry::Size;
+
+    #[test]
+    fn opaque_grey_matches_general_luma() {
+        let size = Size { w: 32, h: 32 };
+        let mut b = Bitmap::new(size);
+        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [(i * 7) as u8, (i * 13) as u8, (i * 29) as u8, 255];
+        }
+        let fast = grey(&b).unwrap();
+        let general: Vec<u8> = b.bgra.as_chunks::<4>().0.iter().map(luma).collect();
+        assert_eq!(fast, general);
     }
 }

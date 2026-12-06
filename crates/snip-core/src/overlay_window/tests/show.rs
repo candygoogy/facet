@@ -264,3 +264,103 @@ fn marks_whose_frame_is_late_wait_on_the_next_turns_then_come_anyway() {
     drop(state);
     overlay.state.borrow_mut().close();
 }
+
+#[test]
+fn lazy_windows_defers_snapshot_until_window_mode_and_filters_overlay_hwnds() {
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static OWN_ID: Cell<u64> = const { Cell::new(0) };
+    }
+    fn fake_snapshot() -> Vec<WindowInfo> {
+        CALLS.set(CALLS.get() + 1);
+        vec![
+            WindowInfo {
+                id: OWN_ID.get(),
+                bounds: rect(0, 0, 1280, 720),
+                title: "Facet overlay".into(),
+            },
+            WindowInfo {
+                id: 77,
+                bounds: rect(100, 100, 500, 400),
+                title: "Target app".into(),
+            },
+        ]
+    }
+
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let own_hwnd = overlay.state.borrow().windows[0].hwnd.0 as usize as u64;
+    CALLS.set(0);
+    OWN_ID.set(own_hwnd);
+    overlay.state.borrow_mut().snapshot_windows = fake_snapshot;
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 250, y: 250 });
+
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with_lazy_windows(frozen, Mode::Rectangle, false, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert_eq!(
+        CALLS.get(),
+        0,
+        "Rectangle mode with magnetic_edges off must not call window_snapshot on show"
+    );
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .windows_deferred
+    );
+
+    // Switching to Window mode populates the desktop windows once and excludes our own overlay.
+    overlay.state.borrow_mut().activate(ControlId::ModeWindow);
+    assert_eq!(CALLS.get(), 1);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(!s.windows_deferred);
+        assert_eq!(s.selection.windows().len(), 1);
+        assert_eq!(s.selection.windows()[0].id, 77);
+        assert_eq!(s.selection.hover_window().map(|w| w.id), Some(77));
+    }
+    overlay.state.borrow_mut().close();
+}
+
+#[test]
+fn system_look_cache_populates_on_show_and_invalidates_on_system_broadcasts() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let hwnd = overlay.state.borrow().windows[0].hwnd;
+    assert!(overlay.state.borrow().system_look.is_none());
+
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    assert!(overlay.state.borrow().system_look.is_some());
+
+    for msg in [
+        WM_SETTINGCHANGE,
+        WM_DWMCOLORIZATIONCOLORCHANGED,
+        WM_THEMECHANGED,
+        WM_POWERBROADCAST,
+    ] {
+        overlay.state.borrow_mut().system_look = Some(SystemLook {
+            dark: true,
+            accent: [0, 0, 0, 255],
+            transparency_effects: true,
+            animations: true,
+            hover_time: Duration::from_millis(400),
+        });
+        overlay
+            .state
+            .borrow_mut()
+            .handle(hwnd, msg, WPARAM(0), LPARAM(0));
+        assert!(
+            overlay.state.borrow().system_look.is_none(),
+            "message 0x{msg:x} must invalidate cached SystemLook"
+        );
+    }
+    overlay.state.borrow_mut().close();
+}
