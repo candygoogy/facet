@@ -13,17 +13,37 @@ A free, open-source replacement for Windows 11's Snipping Tool, written in Rust.
 What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool, with the same keys and the same quick editing, that doesn't make me wait. Where Snipping Tool falls short, I tried to do a little better.
 
 - Facet runs in the background with its renderer loaded and a hidden capture window for each monitor already made, so a key press only has to paint the frozen screen into them and show them. While you hold Win+Shift, it gets the screen copy ready for the S that usually follows.
-- On the PC below, Facet's capture screen is up 10.2 ms after Win+Shift+S, less than one frame at 60 Hz. Snipping Tool's takes 121 ms.
+- On the PC below, Facet's capture screen is up 10.2 ms after Win+Shift+S (~30× faster than Snipping Tool's 302 ms, and less than one frame at 60 Hz).
 - The screen is frozen at the key press, so open menus and tooltips stay in the shot, and you can select inside the Start menu, Search and the notification centre.
 - Facet never goes online. It has no update check, telemetry or account, and the code is here to read ([Privacy](#privacy)).
 - Every Windows setting Facet changes is recorded with its old value and put back when you switch the feature off or uninstall. Snipping Tool stays installed and untouched.
 
-| Win+Shift+S until the capture screen shows | Median | 95% of presses under |
-|---|---|---|
-| **Facet 0.1.3** | **10.2 ms** | 13.1 ms |
-| Snipping Tool 11.2610.22.0 | 121 ms | 140 ms |
+| Metric (4K, 240 Hz, idle PC) | **Facet 0.1.3** | Snipping Tool 11.2610.22.0 |
+|---|---:|---:|
+| **Win+Shift+S → capture screen visible** (warm, 40 presses) | **10.2 ms** *(p95 13.1 ms)* | 302 ms *(p95 321 ms)* |
+| **Win+Shift+S → capture screen visible** (after 15 s idle, 20 presses) | **10.1 ms** *(p95 13.7 ms)* | 318 ms *(p95 326 ms)* |
+| **Confirm selection → image on clipboard** (warm / after 15 s idle) | **1.8 ms** / **1.3 ms** *(p95 3.7 / 2.4 ms)* | 48.5 ms / 47.3 ms *(p95 49.7 / 48.8 ms)* |
+| **240 Hz drag & draw pacing** (`cargo xtask smooth`, 41 scenarios) | **0.36 ms** paint · **4.4 ms** gap p95 · **5.9 ms** input-to-screen | — |
 
-Each tool was measured over 40 key presses with `cargo xtask bench`, which presses the key with `SendInput` and stops the clock when Desktop Duplication delivers the first frame showing the tool's dimmed screen. Both tools ran at normal priority on the same idle PC: AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300. (In Snipping Tool's run, only the measuring program itself was at below-normal priority.) After a selection, Facet's capture reaches the clipboard in 1.8 ms (median).
+Both tools were measured with `cargo xtask bench`, which sends `Win+Shift+S` with `SendInput`, stops the open timer when Desktop Duplication delivers the first dimmed frame, then drags a rectangle and times until the capture lands on the clipboard. Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300), completing a capture on every press (40 warm runs and 20 runs with 15 s idle gaps, 0 missed; Snipping Tool in Rectangle mode with Quick markup off and auto-copy on; Facet 0.1.3 with idle GPU/Direct2D memory trim enabled by default).
+
+<details>
+<summary>More benchmarks: 4K export, peak memory and hot paths (0.1.2 → 0.1.3)</summary>
+
+Medians of 3× interleaved `--release` runs on the same PC (peak memory is process private memory delta during export):
+
+| Benchmark | 0.1.2 | **0.1.3** | Change |
+|---|---:|---:|---:|
+| **4K PNG save (transparent)** | 57.8 ms · 55.5 MiB | **45.6 ms** · **3.6 MiB** | **1.27×** faster · **−52.0 MiB** (15.5× less) |
+| **4K PNG save (opaque)** | 38.9 ms · 24.4 MiB | **35.5 ms** · **3.3 MiB** | **1.10×** faster · **−21.1 MiB** (7.3× less) |
+| **4K JPEG save (Q92)** | 23.5 ms · 26.7 MiB | **15.0 ms** · **3.6 MiB** | **1.57×** faster · **−23.1 MiB** (7.3× less) |
+| **Magnetic border snap** *(1080p full-reach pixel scan)* | *(new in 0.1.3)* | **1.25–4.89 µs** | ≤ 0.12% of a 240 Hz frame |
+| **Multi-tile OCR merge (4 tiles)** | 3.75 ms | **0.30 ms** | **12.5×** faster |
+| **Sensitive-data scan (120 lines, plain / mixed)** | 559 / 539 µs | **15.5 / 35.1 µs** | **36.1× / 15.4×** faster |
+| **Freeform selection close / mask** | 16.7 µs · 0.67 ms | **2.0 µs** · **0.41 ms** | **8.6× / 1.6×** faster |
+| **IPC request decode / Settings diff** | 511 ns · 7.61 µs | **136 ns** · **0.18 µs** | **3.8× / 43.5×** faster |
+
+</details>
 
 Not in Facet yet: scrolling capture, pinning a capture to the screen, and languages other than English. Some of these may come, and ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues) (see [CONTRIBUTING.md](CONTRIBUTING.md)). A few things stay out for good, because Facet never goes online: no telemetry, no cloud upload or sharing, no AI services and no automatic updates.
 
