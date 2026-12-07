@@ -28,8 +28,9 @@ use std::time::{Duration, Instant};
 use snip_geometry::Size;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
@@ -96,6 +97,31 @@ impl Player {
     /// Opens the clip at `path` on `device` and waits until its size and length are known.
     /// The first frame follows shortly from [`Player::frame`]; the player starts paused.
     pub fn open(path: &Path, device: &GraphicsDevice) -> Result<Player, MediaError> {
+        Player::open_with(path, device, false)
+    }
+
+    /// Opens the clip at `path` on an isolated [`GraphicsDevice::new()`] with shared ring
+    /// textures (`D3D11_RESOURCE_MISC_SHARED`) opened once onto `display_device`, eliminating
+    /// cross-thread D3D11/DXGI device-lock contention between `IMFMediaEngine` and UI
+    /// Direct2D. Falls back to `GraphicsDevice::on(display_device)` if cross-device texture
+    /// sharing is unavailable (e.g., WARP or mismatched adapter).
+    pub fn open_isolated(path: &Path, display_device: &ID3D11Device) -> Result<Player, MediaError> {
+        if let Ok(isolated) = GraphicsDevice::new()
+            && let Ok(mut player) = Player::open_with(path, &isolated, true)
+            && let Some(opened) = open_ring_on(&player.textures, display_device)
+        {
+            player.textures = opened;
+            return Ok(player);
+        }
+        let shared = GraphicsDevice::on(display_device)?;
+        Player::open_with(path, &shared, false)
+    }
+
+    fn open_with(
+        path: &Path,
+        device: &GraphicsDevice,
+        shared_textures: bool,
+    ) -> Result<Player, MediaError> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let queue = Queue {
@@ -107,6 +133,7 @@ impl Player {
             path: path.to_path_buf(),
             device: device.device().clone(),
             manager: Manager(device.manager().clone()),
+            shared_textures,
             queue: queue.clone(),
             rx,
             shared: shared.clone(),
@@ -421,6 +448,7 @@ struct Job {
     path: PathBuf,
     device: ID3D11Device,
     manager: Manager,
+    shared_textures: bool,
     queue: Queue,
     rx: Receiver<Msg>,
     shared: Arc<Mutex<Shared>>,
@@ -533,6 +561,9 @@ impl Drop for Engine {
 struct Worker {
     engine: Engine,
     ex: IMFMediaEngineEx,
+    context: ID3D11DeviceContext,
+    shared_textures: bool,
+    fence: Option<ID3D11Query>,
     rx: Receiver<Msg>,
     wake: Arc<Wake>,
     timer: Timer,
@@ -610,7 +641,23 @@ impl Worker {
             return Err(MediaError::Unsupported("the clip has no picture"));
         }
         let size = Size { w: vw, h: vh };
-        let textures = textures(&job.device, size)?;
+        let textures = textures(&job.device, size, job.shared_textures)?;
+        // SAFETY: plain getter on a live device.
+        let context = unsafe { job.device.GetImmediateContext() }
+            .map_err(|e| dev_err("GetImmediateContext(player)", &e))?;
+        let fence = if job.shared_textures {
+            let desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
+            };
+            let mut q = None;
+            // SAFETY: `job.device` is live and `desc`/`q` are valid for the call.
+            unsafe { job.device.CreateQuery(&desc, Some(&mut q)) }
+                .ok()
+                .and(q)
+        } else {
+            None
+        };
         let fps = clip_fps(&ex).unwrap_or_else(|| {
             tracing::warn!("player: the clip names no frame rate; assuming {FALLBACK_FPS}");
             FALLBACK_FPS
@@ -627,6 +674,9 @@ impl Worker {
         let mut w = Worker {
             engine,
             ex,
+            context,
+            shared_textures: job.shared_textures,
+            fence,
             rx: job.rx,
             wake,
             timer,
@@ -1244,6 +1294,39 @@ impl Worker {
             self.fail(format!("IMFMediaEngine::TransferVideoFrame: {e}"));
             return;
         }
+        if self.shared_textures {
+            // Wait on a GPU event query on the worker thread so `TransferVideoFrame`'s
+            // writes to the shared surface have retired before the UI device samples it.
+            if let Some(fence) = &self.fence {
+                // SAFETY: `fence` is a live `D3D11_QUERY_EVENT` on `self.context`'s device,
+                // and `done` is a valid 4-byte `BOOL` out buffer for `GetData`.
+                unsafe {
+                    self.context.End(fence);
+                    self.context.Flush();
+                    let mut done = 0i32;
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    while self
+                        .context
+                        .GetData(
+                            fence,
+                            Some((&raw mut done).cast()),
+                            std::mem::size_of::<i32>() as u32,
+                            0,
+                        )
+                        .is_ok()
+                        && done == 0
+                    {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            } else {
+                // SAFETY: plain call on the worker's live immediate context.
+                unsafe { self.context.Flush() };
+            }
+        }
         self.shown = frame;
         self.held
             .published(frame, self.engine_playing, landed_by_seek);
@@ -1306,9 +1389,24 @@ fn wait_for_metadata(rx: &Receiver<Msg>) -> Result<(), MediaError> {
     }
 }
 
+/// Opens all [`SLOTS`] shared ring textures onto `display_device`.
+fn open_ring_on(
+    src: &[ID3D11Texture2D; SLOTS],
+    display_device: &ID3D11Device,
+) -> Option<[ID3D11Texture2D; SLOTS]> {
+    let t0 = crate::recorder::open_texture_on(&src[0], display_device)?;
+    let t1 = crate::recorder::open_texture_on(&src[1], display_device)?;
+    let t2 = crate::recorder::open_texture_on(&src[2], display_device)?;
+    Some([t0, t1, t2])
+}
+
 /// The player's textures: BGRA, written by the engine, read by Direct2D.
-fn textures(device: &ID3D11Device, size: Size) -> Result<[ID3D11Texture2D; SLOTS], MediaError> {
-    let desc = D3D11_TEXTURE2D_DESC {
+fn textures(
+    device: &ID3D11Device,
+    size: Size,
+    shared: bool,
+) -> Result<[ID3D11Texture2D; SLOTS], MediaError> {
+    let mut desc = D3D11_TEXTURE2D_DESC {
         Width: size.w,
         Height: size.h,
         MipLevels: 1,
@@ -1321,13 +1419,24 @@ fn textures(device: &ID3D11Device, size: Size) -> Result<[ID3D11Texture2D; SLOTS
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
         CPUAccessFlags: 0,
-        MiscFlags: 0,
+        MiscFlags: if shared {
+            D3D11_RESOURCE_MISC_SHARED.0 as u32
+        } else {
+            0
+        },
     };
-    let make = || {
+    let mut make = || {
         let mut t = None;
         // SAFETY: `desc` is a valid description; the out pointer is valid for the call.
-        unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
-            .map_err(|e| dev_err("CreateTexture2D(player)", &e))?;
+        let r = unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) };
+        if r.is_err() && desc.MiscFlags != 0 {
+            desc.MiscFlags = 0;
+            // SAFETY: same live device and valid description without shared flag.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
+                .map_err(|e| dev_err("CreateTexture2D(player)", &e))?;
+        } else {
+            r.map_err(|e| dev_err("CreateTexture2D(player)", &e))?;
+        }
         t.ok_or(MediaError::Unsupported("no texture"))
     };
     Ok([make()?, make()?, make()?])

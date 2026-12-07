@@ -429,3 +429,21 @@ fn a_step_after_playing_and_pausing_shows_the_next_frame() {
         "(run, paused on, after the step, after a seek 5 on): {failed:?}"
     );
 }
+
+#[test]
+#[ignore = "media: needs the GPU's video engine"]
+fn open_isolated_delivers_frames_to_separate_display_device() {
+    let display = GraphicsDevice::new().unwrap();
+    let clip = make_clip(&display, true);
+    let mut p = Player::open_isolated(&clip.0, display.device()).unwrap();
+    p.set_muted(true);
+    let first = next_frame(&mut p);
+    assert_eq!(counter(&display, &first), Some(0));
+    seek_exact(&mut p, &display, 120);
+    seek_exact(&mut p, &display, 137);
+    seek_exact(&mut p, &display, 240);
+    p.play();
+    let advanced = pump(&mut p, &display, Duration::from_millis(300), Some(240));
+    p.pause();
+    assert!(advanced.is_some_and(|n| n > 240), "advanced: {advanced:?}");
+}

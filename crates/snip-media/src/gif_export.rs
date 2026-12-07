@@ -582,6 +582,75 @@ fn write_frames<W: Write>(
     Ok((sink.inner, header, next))
 }
 
+/// Decodes and downscales `frames` (frame indices at the clip's frame rate) from `path`
+/// into opaque BGRA bitmaps of height `height` (preserving aspect ratio) on an isolated
+/// D3D11 device (`GraphicsDevice::new()`), completely off the UI thread so trim-strip
+/// loading never creates a second `IMFMediaEngine` or contends with UI Direct2D.
+pub fn strip_thumbnails(
+    path: &Path,
+    frames: &[u64],
+    height: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<snip_geometry::Bitmap>, MediaError> {
+    if frames.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _mf = MfRuntime::start()?;
+    let device = GraphicsDevice::new()?;
+    let mut video = Video::open(path, &device)?;
+    let h = height.max(1);
+    let w = (u64::from(h) * u64::from(video.shown.w) / u64::from(video.shown.h.max(1)))
+        .clamp(1, 4096) as u32;
+    let out = Size { w, h };
+    let mut scaler = Scaler::new(device.device(), out)?;
+    let pool = BufferPool::new(Vec::new());
+    let mut result = Vec::with_capacity(frames.len());
+    let mut last_sample: Option<Decoded> = None;
+
+    for &frame_idx in frames {
+        if cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let target = crate::timeline::time_of(frame_idx, video.fps);
+        let need_seek = match &last_sample {
+            None => target > 0,
+            Some(s) => {
+                target < s.time || target.saturating_sub(s.end) > 2 * crate::TICKS_PER_SECOND
+            }
+        };
+        if need_seek {
+            video.seek(target);
+            last_sample = None;
+        }
+        let mut chosen: Option<Decoded> = last_sample.take();
+        while chosen.as_ref().is_none_or(|d| d.end <= target) {
+            if cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            match video.read()? {
+                Some(d) => chosen = Some(d),
+                None => break,
+            }
+        }
+        if let Some(d) = chosen {
+            scaler.submit(&d.sample, &video, 0)?;
+            let mut bgra = scaler.collect(0, &pool)?;
+            // `VideoProcessorBlt` to BGRA leaves alpha undefined/0 on some drivers; force
+            // opaque alpha for Direct2D `D2D1_ALPHA_MODE_PREMULTIPLIED` upload.
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            result.push(snip_geometry::Bitmap { size: out, bgra });
+            last_sample = Some(d);
+        } else if let Some(prev) = result.last() {
+            result.push(prev.clone());
+        } else {
+            return Err(MediaError::Unsupported("clip has no decodable frames"));
+        }
+    }
+    Ok(result)
+}
+
 /// A decoded picture.
 struct Decoded {
     sample: IMFSample,

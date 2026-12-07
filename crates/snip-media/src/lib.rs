@@ -22,11 +22,13 @@ mod trim;
 mod verify;
 
 pub use convert::hdr_to_sdr;
-pub use device::{GraphicsDevice, MediaError, SourceFrame};
+pub use device::{GraphicsDevice, MediaError, PrewarmedRecorder, SourceFrame};
 pub use encoder::{
     AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,
 };
-pub use gif_export::{GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif};
+pub use gif_export::{
+    GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif, strip_thumbnails,
+};
 pub use player::Player;
 pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
 pub use remux::{remux_to_plain, remux_unless};

@@ -8,12 +8,13 @@ use std::path::Path;
 
 use snip_geometry::Size;
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer2, IMFMediaType,
-    IMFSample, IMFSinkWriter, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer, IMF2DBuffer2,
+    IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
+    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_D3D_MANAGER, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
@@ -25,13 +26,13 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
 
-use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, video_type};
 use crate::remux::temporary_path;
 use crate::timeline::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, bitrate_bps, fps_from_ratio, frame_count,
     nearest_frame, time_of, valid_trim,
 };
+use crate::{GraphicsDevice, MediaError};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -118,7 +119,11 @@ fn encode(
     *hardware_failed = false;
     let _mf = MfRuntime::start()?;
     let url = HSTRING::from(src.as_os_str());
-    let mut video = VideoIn::open(&url)?;
+    // When hardware transcoding is requested, attach a fresh isolated `GraphicsDevice` to
+    // both `IMFSourceReader` and `IMFSinkWriter` so decoded NV12 GPU surfaces pass straight
+    // to the hardware H.264 encoder without 4K CPU NV12 allocation/memcpy churn.
+    let device = hardware.then(GraphicsDevice::new).and_then(Result::ok);
+    let mut video = VideoIn::open(&url, device.as_ref().map(GraphicsDevice::manager))?;
     let fps = video.fps;
     if !valid_trim(range, frame_count(video.duration, fps)) {
         return Err(MediaError::Unsupported(
@@ -137,11 +142,24 @@ fn encode(
     let (first, mut next) = video.start_at(range.first, t0)?;
     let size = video.out;
     let bitrate = video.bitrate.max(bitrate_bps(size, fps));
-    let mut out = Writer::create(out, size, fps, bitrate, audio.as_ref(), hardware)?;
+    let mut out = Writer::create(
+        out,
+        size,
+        fps,
+        bitrate,
+        audio.as_ref(),
+        hardware,
+        device.as_ref().map(GraphicsDevice::manager),
+    )?;
+    let gpu_passthrough = out.hardware && device.is_some();
 
     let result = (|| -> Result<(), MediaError> {
         // Each frame is written once the next one gives its duration.
-        let mut cur = Some((0, video.repack(&first)?, first.time + first.duration - t0));
+        let mut cur = Some((
+            0,
+            video.prepare_sample(&first, gpu_passthrough)?,
+            first.time + first.duration - t0,
+        ));
         while let Some((at, sample, end)) = cur.take() {
             let (following, continues) = match next.take() {
                 Some(f) if nearest_frame(f.time, fps) <= range.last => (Some(f), true),
@@ -163,7 +181,11 @@ fn encode(
                 return Err(MediaError::Cancelled);
             }
             if let Some(f) = following {
-                cur = Some((f.time - t0, video.repack(&f)?, f.time + f.duration - t0));
+                cur = Some((
+                    f.time - t0,
+                    video.prepare_sample(&f, gpu_passthrough)?,
+                    f.time + f.duration - t0,
+                ));
                 next = video.read()?;
             }
         }
@@ -201,8 +223,8 @@ struct VideoIn {
 }
 
 impl VideoIn {
-    fn open(url: &HSTRING) -> Result<VideoIn, MediaError> {
-        let reader = only_stream(url, VIDEO)?;
+    fn open(url: &HSTRING, manager: Option<&IMFDXGIDeviceManager>) -> Result<VideoIn, MediaError> {
+        let reader = only_stream_with(url, VIDEO, manager)?;
         // SAFETY: plain Media Foundation calls on objects this function owns.
         unsafe {
             let native = reader
@@ -330,6 +352,19 @@ impl VideoIn {
             let stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok().map(|v| v as i32);
             Ok((full, shown, stride))
         }
+    }
+
+    /// Returns a zero-copy GPU `IMFSample` when `gpu_passthrough` is enabled, the decoded
+    /// buffer is already a DXGI NV12 surface (`IMFDXGIBuffer`), and its dimensions match
+    /// `self.out` with no padding crop needed; otherwise falls back to CPU [`VideoIn::repack`].
+    fn prepare_sample(&self, f: &Frame, gpu_passthrough: bool) -> Result<IMFSample, MediaError> {
+        if gpu_passthrough
+            && f.layout.0 == self.out
+            && let Some(sample) = dxgi_sample_passthrough(&f.sample)
+        {
+            return Ok(sample);
+        }
+        self.repack(f)
     }
 
     /// `f` as a tight NV12 sample of the written size (the decoder's padding rows and columns
@@ -575,12 +610,60 @@ impl AudioIn {
     }
 }
 
+/// Wraps an already-DXGI `IMFSample`'s first buffer into a fresh `IMFSample` with zero GPU
+/// or CPU copy so `IMFSinkWriter::WriteSample` receives clean timestamps without mutating
+/// the reader's sample. Returns `None` when the sample does not hold an `IMFDXGIBuffer`.
+fn dxgi_sample_passthrough(src: &IMFSample) -> Option<IMFSample> {
+    // SAFETY: plain COM queries on a live decoded `IMFSample`.
+    unsafe {
+        if src.GetBufferCount().ok()? != 1 {
+            return None;
+        }
+        let buf = src.GetBufferByIndex(0).ok()?;
+        let _dxgi: IMFDXGIBuffer = buf.cast().ok()?;
+        if let Ok(b2) = buf.cast::<IMF2DBuffer>()
+            && let Ok(len) = b2.GetContiguousLength()
+            && len > 0
+        {
+            let _ = buf.SetCurrentLength(len);
+        }
+        let s = MFCreateSample().ok()?;
+        s.AddBuffer(&buf).ok()?;
+        Some(s)
+    }
+}
+
 /// A source reader giving only `stream`.
 fn only_stream(url: &HSTRING, stream: u32) -> Result<IMFSourceReader, MediaError> {
+    only_stream_with(url, stream, None)
+}
+
+/// A source reader giving only `stream`, optionally attached to a DXGI device manager so
+/// hardware decoders keep NV12 frames on the GPU.
+fn only_stream_with(
+    url: &HSTRING,
+    stream: u32,
+    manager: Option<&IMFDXGIDeviceManager>,
+) -> Result<IMFSourceReader, MediaError> {
+    let attrs = match manager {
+        Some(m) => {
+            let a = attributes(2)?;
+            // SAFETY: `a` and `m` are live Media Foundation objects; the caller keeps the
+            // owning `GraphicsDevice` alive for the reader's lifetime.
+            unsafe {
+                a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m)
+                    .map_err(mf("MF_SOURCE_READER_D3D_MANAGER"))?;
+                a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+                    .map_err(mf("MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS"))?;
+            }
+            Some(a)
+        }
+        None => None,
+    };
     // SAFETY: plain Media Foundation calls on objects this function owns.
     unsafe {
-        let r =
-            MFCreateSourceReaderFromURL(url, None).map_err(mf("MFCreateSourceReaderFromURL"))?;
+        let r = MFCreateSourceReaderFromURL(url, attrs.as_ref())
+            .map_err(mf("MFCreateSourceReaderFromURL"))?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .map_err(mf("SetStreamSelection"))?;
         r.SetStreamSelection(stream, true)
@@ -647,13 +730,14 @@ impl Writer {
         bitrate: u32,
         audio: Option<&AudioIn>,
         hardware: bool,
+        manager: Option<&IMFDXGIDeviceManager>,
     ) -> Result<Writer, MediaError> {
-        match Writer::open(path, size, fps, bitrate, audio, hardware) {
+        match Writer::open(path, size, fps, bitrate, audio, hardware, manager) {
             Ok(w) => Ok(w),
             Err(e) if hardware => {
                 tracing::warn!("trim: hardware encoding unavailable ({e}); using software");
                 let _ = std::fs::remove_file(path);
-                Writer::open(path, size, fps, bitrate, audio, false)
+                Writer::open(path, size, fps, bitrate, audio, false, None)
             }
             Err(e) => Err(e),
         }
@@ -666,8 +750,9 @@ impl Writer {
         bitrate: u32,
         audio: Option<&AudioIn>,
         hardware: bool,
+        manager: Option<&IMFDXGIDeviceManager>,
     ) -> Result<Writer, MediaError> {
-        let a = attributes(2)?;
+        let a = attributes(3)?;
         // SAFETY: plain attribute and sink writer calls on objects this function owns; the
         // strings and types outlive the calls.
         unsafe {
@@ -679,6 +764,9 @@ impl Writer {
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                 u32::from(hardware),
             ))?;
+            if hardware && let Some(m) = manager {
+                set(a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m))?;
+            }
             let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
                 .map_err(mf("MFCreateSinkWriterFromURL"))?;
 

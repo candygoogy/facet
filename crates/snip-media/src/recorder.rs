@@ -245,13 +245,31 @@ impl Stamper {
     }
 }
 
+/// Cap on recycled audio buffer capacity (in `f32` samples, ~256 KB) so an unusually long
+/// stall block is freed rather than held for the rest of the recording.
+const MAX_RECYCLED_AUDIO_CAP: usize = 65_536;
+
 /// Reads sound from the last read position `pos` up to `until`, cut at each pause and resume
 /// before `until`, and hands each kept block to `send` with its media time.
+#[cfg(test)]
 fn pump(
     capture: &mut AudioCapture,
     st: &mut Stamper,
     pos: &mut Ticks,
     until: Ticks,
+    send: &mut dyn FnMut(Vec<f32>, Ticks),
+) {
+    pump_with(capture, st, pos, until, &mut Vec::new, send);
+}
+
+/// Like [`pump`], reusing buffers returned by `take_buf` (`AudioCapture::read_into`) so
+/// steady-state recording performs zero heap allocations per audio tick.
+fn pump_with(
+    capture: &mut AudioCapture,
+    st: &mut Stamper,
+    pos: &mut Ticks,
+    until: Ticks,
+    take_buf: &mut dyn FnMut() -> Vec<f32>,
     send: &mut dyn FnMut(Vec<f32>, Ticks),
 ) {
     loop {
@@ -261,7 +279,8 @@ fn pump(
             let from = *pos;
             *pos = end;
             if let Some(m) = st.media_time(from) {
-                let samples = capture.read(end);
+                let mut samples = take_buf();
+                capture.read_into(end, &mut samples);
                 if !samples.is_empty() {
                     send(samples, m);
                 }
@@ -287,11 +306,13 @@ fn sound_thread(
     mut capture: AudioCapture,
     rx: Receiver<ToSound>,
     out: Sender<ToFrames>,
+    recycle: Receiver<Vec<f32>>,
     mic: Arc<Mutex<AudioSourceState>>,
 ) {
     let mut st: Option<Stamper> = None;
     let mut pos: Ticks = 0;
     let mut stop_at: Option<Ticks> = None;
+    let mut take_buf = || recycle.try_recv().unwrap_or_default();
     let mut send = |v: Vec<f32>, m: Ticks| {
         let _ = out.send(ToFrames::Sound(v, m));
     };
@@ -327,11 +348,12 @@ fn sound_thread(
             continue;
         };
         let Some(mut at) = stop_at else {
-            pump(
+            pump_with(
                 &mut capture,
                 s,
                 &mut pos,
                 audio::now() - READ_BEHIND,
+                &mut take_buf,
                 &mut send,
             );
             continue;
@@ -357,7 +379,7 @@ fn sound_thread(
             ms = waited_from.elapsed().as_millis() as u64,
             "recording stop: the last sound is in"
         );
-        pump(&mut capture, s, &mut pos, at, &mut send);
+        pump_with(&mut capture, s, &mut pos, at, &mut take_buf, &mut send);
         let _ = out.send(ToFrames::SoundDone(capture.lost_sound()));
         return;
     }
@@ -442,6 +464,8 @@ const DISCARD: u8 = 2;
 struct Ctx {
     rx: Receiver<ToFrames>,
     sound: Sender<ToSound>,
+    /// Returns consumed audio buffers to the sound thread for zero-allocation reuse.
+    audio_recycle: Option<Sender<Vec<f32>>>,
     free_bytes: Box<dyn Fn(&Path) -> u64 + Send>,
     path: PathBuf,
     fps: u8,
@@ -475,6 +499,7 @@ fn classify(e: &MediaError, free_low: bool, file_present: bool) -> StopReason {
 /// sound for the writer, a stop. `true` when told to discard.
 fn take_messages<O: Out>(
     rx: &Receiver<ToFrames>,
+    audio_recycle: Option<&Sender<Vec<f32>>>,
     st: &mut Stamper,
     out: &mut O,
     stop: &mut Option<(Ticks, StopReason)>,
@@ -494,6 +519,11 @@ fn take_messages<O: Out>(
                     && stop.is_none()
                 {
                     *stop = on_error(&e);
+                }
+                if let Some(pool) = audio_recycle
+                    && v.capacity() <= MAX_RECYCLED_AUDIO_CAP
+                {
+                    let _ = pool.send(v);
                 }
             }
             Ok(ToFrames::SoundDone(lost)) => *sound_done = Some(lost),
@@ -679,7 +709,15 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     }
 
     while stop.is_none() {
-        if take_messages(&ctx.rx, &mut st, out, &mut stop, &mut sound_done, &on_error) {
+        if take_messages(
+            &ctx.rx,
+            ctx.audio_recycle.as_ref(),
+            &mut st,
+            out,
+            &mut stop,
+            &mut sound_done,
+            &on_error,
+        ) {
             return Ok(Ended::Discarded);
         }
         if stop.is_some() {
@@ -695,7 +733,15 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         let event = feed.next(timeout_ms);
         // A pause, resume or stop asked while the source waited counts before this frame is
         // stamped.
-        if take_messages(&ctx.rx, &mut st, out, &mut stop, &mut sound_done, &on_error) {
+        if take_messages(
+            &ctx.rx,
+            ctx.audio_recycle.as_ref(),
+            &mut st,
+            out,
+            &mut stop,
+            &mut sound_done,
+            &on_error,
+        ) {
             return Ok(Ended::Discarded);
         }
         let wrote = match event {
@@ -981,7 +1027,10 @@ impl Out for WriterOut {
 /// `target`, or opens its legacy DXGI shared handle (`D3D11_RESOURCE_MISC_SHARED`) on
 /// `target` when the two devices are separate. Returns `None` if the texture is not shared
 /// or the target adapter refuses it.
-fn open_texture_on(texture: &ID3D11Texture2D, target: &ID3D11Device) -> Option<ID3D11Texture2D> {
+pub(crate) fn open_texture_on(
+    texture: &ID3D11Texture2D,
+    target: &ID3D11Device,
+) -> Option<ID3D11Texture2D> {
     // SAFETY: plain getter on a live texture.
     let src_device = unsafe { texture.GetDevice() }.ok()?;
     if src_device.as_raw() == target.as_raw() {
@@ -1455,6 +1504,7 @@ impl Recorder {
         let mic_level = MicLevel::default();
         let (system, microphone) = (job.system_sound, job.microphone);
         let endpoints = hooks.endpoints;
+        let (recycle_tx, recycle_rx) = mpsc::channel();
         let sound_thread = {
             let (out, mic) = (frames_tx.clone(), Arc::clone(&mic));
             let level = mic_level.clone();
@@ -1468,7 +1518,7 @@ impl Recorder {
                     .with_mic_level(level);
                     publish(&mic, capture.microphone_state());
                     let _ = sound_ready_tx.send(());
-                    sound_thread(capture, sound_rx, out, mic);
+                    sound_thread(capture, sound_rx, out, recycle_rx, mic);
                 })
                 .map_err(|e| MediaError::Audio(format!("sound thread: {e}")))?
         };
@@ -1478,6 +1528,7 @@ impl Recorder {
         let ctx = Ctx {
             rx: frames_rx,
             sound: sound_tx.clone(),
+            audio_recycle: Some(recycle_tx),
             free_bytes: hooks.free_bytes,
             path: job.out_path.clone(),
             fps: job.fps,
@@ -1801,6 +1852,7 @@ mod tests {
             ctx: Ctx {
                 rx,
                 sound: sound_tx,
+                audio_recycle: None,
                 free_bytes: Box::new(move |_| free),
                 // Never created: only asked whether it exists after a write error.
                 path: PathBuf::from(concat!(

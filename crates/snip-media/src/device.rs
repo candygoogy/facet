@@ -152,6 +152,37 @@ impl GraphicsDevice {
     }
 }
 
+/// An isolated [`GraphicsDevice`] paired with a process-wide Media Foundation startup token
+/// (`MFStartup`/`MFShutdown`), created ahead of a recording on a background thread so
+/// `Recorder::prepare` skips cold D3D11 + MF initialization while remaining completely
+/// decoupled from the UI thread's Direct2D renderer.
+pub struct PrewarmedRecorder {
+    device: GraphicsDevice,
+    // Declared after `device` so `IMFDXGIDeviceManager` releases before `MFShutdown`.
+    _mf: crate::encoder::MfRuntime,
+}
+
+// SAFETY: `GraphicsDevice` holds a multithread-protected `ID3D11Device` and a free-threaded
+// `IMFDXGIDeviceManager`; `MfRuntime` is a process-wide reference-counted `MFStartup`/
+// `MFShutdown` token. `PrewarmedRecorder` is moved once from the pre-warm thread to the
+// prepare thread and never accessed concurrently.
+unsafe impl Send for PrewarmedRecorder {}
+
+impl PrewarmedRecorder {
+    /// Initializes Media Foundation and creates a fresh isolated hardware (or WARP) D3D11
+    /// video device. Call on a worker thread, never on a single-threaded UI COM thread.
+    pub fn new() -> Result<PrewarmedRecorder, MediaError> {
+        let mf = crate::encoder::MfRuntime::start()?;
+        let device = GraphicsDevice::new()?;
+        Ok(PrewarmedRecorder { device, _mf: mf })
+    }
+
+    /// The pre-warmed isolated graphics device.
+    pub fn device(&self) -> &GraphicsDevice {
+        &self.device
+    }
+}
+
 /// One frame from a source: BGRA8 sRGB at the video size.
 #[derive(Debug, Clone)]
 pub struct SourceFrame {
@@ -176,5 +207,22 @@ mod tests {
             let flags = unsafe { g.device().GetCreationFlags() };
             assert!(flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0);
         }
+    }
+
+    #[test]
+    fn prewarmed_recorder_creates_isolated_video_device_across_threads() {
+        let ui = GraphicsDevice::new().expect("UI device");
+        let pre = std::thread::spawn(PrewarmedRecorder::new)
+            .join()
+            .expect("prewarm thread panicked")
+            .expect("PrewarmedRecorder::new");
+        assert_ne!(
+            ui.device().as_raw(),
+            pre.device().device().as_raw(),
+            "pre-warmed recorder device must be distinct from the UI renderer device"
+        );
+        // SAFETY: plain getter on a live device.
+        let flags = unsafe { pre.device().device().GetCreationFlags() };
+        assert!(flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0);
     }
 }
