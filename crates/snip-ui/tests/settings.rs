@@ -869,7 +869,33 @@ fn the_navigation_matches_winui_metrics_and_responsive_width(cx: &mut TestAppCon
         .expect("overlay nav pane opens on hamburger click");
     assert_eq!(f32::from(overlay.size.width), 280.0);
 
-    // Esc dismisses the overlay pane.
+    // Clicking the scrim directly over a visible switch on General closes the overlay pane
+    // WITHOUT bleeding through to toggle that switch.
+    assert!(!path.exists(), "no settings written before scrim click");
+    let tray_switch = cx
+        .debug_bounds(leak(setting_selector("general.tray_icon")))
+        .expect("tray icon switch behind scrim");
+    assert!(
+        f32::from(tray_switch.center().x) > 280.0,
+        "tray icon switch sits in the scrim region to the right of the 280-DIP overlay pane"
+    );
+    cx.simulate_click(tray_switch.center(), Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(200));
+    draw(cx);
+    assert!(
+        cx.debug_bounds(NAV_OVERLAY_SELECTOR).is_none(),
+        "clicking scrim dismisses overlay nav pane"
+    );
+    assert!(
+        !path.exists(),
+        "scrim click must not bleed through to toggle the switch behind it"
+    );
+
+    // Re-open, then Esc dismisses the overlay pane.
+    cx.simulate_click(ham.center(), Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(200));
+    draw(cx);
+    assert!(cx.debug_bounds(NAV_OVERLAY_SELECTOR).is_some());
     cx.simulate_keystrokes("escape");
     draw(cx);
     assert!(

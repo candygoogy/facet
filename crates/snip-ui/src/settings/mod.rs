@@ -1029,17 +1029,18 @@ impl SettingsWindow {
                         .id("settings-nav-scrim")
                         .absolute()
                         .inset_0()
-                        .when(self.pane_open, |this| {
-                            this.debug_selector(|| NAV_SCRIM_SELECTOR.into())
-                        })
                         .bg(Hsla::black().opacity(scrim_alpha))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_pane(cx);
-                            }),
-                        ),
+                        .when(self.pane_open, |this| {
+                            this.occlude()
+                                .debug_selector(|| NAV_SCRIM_SELECTOR.into())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_pane(cx);
+                                    }),
+                                )
+                        }),
                 )
                 .child(
                     v_flex()

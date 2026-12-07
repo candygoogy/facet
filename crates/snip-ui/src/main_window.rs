@@ -517,6 +517,17 @@ fn apply(area: Area, hwnd: Option<isize>, window: &mut Window, cx: &App) {
     }
 }
 
+/// Converts a window-resize glide's target width back to DIPs. Native Win32 glides store
+/// `Area` in physical client pixels (`(dip * scale).round()`), whereas headless test glides
+/// store DIPs directly.
+fn glide_target_dip_width(glide: &Glide, scale_factor: f32) -> f32 {
+    if glide.hwnd.is_some() {
+        glide.to.w / scale_factor.max(1.0)
+    } else {
+        glide.to.w
+    }
+}
+
 /// `el` laid out over the window (`width` x `height` DIPs) as `pose` draws it: its box grown
 /// or shrunk about the window's centre for the scale, at the pose's opacity.
 fn posed(el: Div, pose: Pose, width: f32, height: f32) -> Div {
@@ -550,16 +561,26 @@ impl Render for MainWindow {
         } else {
             self.turn = None;
         }
-        let viewport = window.bounds().size;
+        let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
         let body_height = (f32::from(viewport.height) - TITLE_BAR_HEIGHT).max(0.0);
+        // On real Windows windows `viewport_size()` is always the client DIP width (matching
+        // `Settings`); on GPUI's headless `TestPlatform`, `window.resize()` updates `bounds()`
+        // without firing a viewport resize event, so fall back to `bounds().size.width` there.
+        let layout_w = if crate::app::hwnd(window).is_some() {
+            width
+        } else {
+            f32::from(window.bounds().size.width)
+        };
         // While a window-size glide is still growing the window up to Settings' width, judge
-        // LeftMinimal against the final width so Settings doesn't flash collapsed during drill-in.
+        // LeftMinimal against the final DIP width so Settings doesn't flash collapsed during
+        // drill-in (nor falsely stay expanded at 125%–200% DPI when `g.to.w` is in physical px).
+        let scale = window.scale_factor();
         let effective_width = self
             .glide
             .as_ref()
             .filter(|_| self.view == View::Settings)
-            .map_or(width, |g| width.max(g.to.w));
+            .map_or(layout_w, |g| layout_w.max(glide_target_dip_width(g, scale)));
         if let Some(settings) = &self.settings {
             let override_w = if self.view == View::Settings {
                 Some(effective_width)
@@ -640,5 +661,53 @@ impl Render for MainWindow {
                     .child(current),
             )
             .child(tip_trail())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glide_target_dip_width_converts_physical_pixels_at_high_dpi() {
+        let now = Instant::now();
+        let native_150 = Glide {
+            from: Area {
+                x: 0.0,
+                y: 0.0,
+                w: 990.0,
+                h: 660.0,
+            },
+            to: Area {
+                x: 0.0,
+                y: 0.0,
+                w: 1050.0, // 700 DIP at 150 % DPI
+                h: 1050.0,
+            },
+            since: now,
+            hwnd: Some(1),
+        };
+        assert_eq!(glide_target_dip_width(&native_150, 1.5), 700.0);
+        assert!(is_nav_minimal(glide_target_dip_width(&native_150, 1.5)));
+
+        let native_200 = Glide {
+            to: Area {
+                w: 1400.0, // 700 DIP at 200 % DPI
+                ..native_150.to
+            },
+            ..native_150
+        };
+        assert_eq!(glide_target_dip_width(&native_200, 2.0), 700.0);
+        assert!(is_nav_minimal(glide_target_dip_width(&native_200, 2.0)));
+
+        let headless = Glide {
+            to: Area {
+                w: 1000.0, // DIPs directly when hwnd is None
+                ..native_150.to
+            },
+            hwnd: None,
+            ..native_150
+        };
+        assert_eq!(glide_target_dip_width(&headless, 2.0), 1000.0);
     }
 }
