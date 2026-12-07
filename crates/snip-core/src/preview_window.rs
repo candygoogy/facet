@@ -84,6 +84,9 @@ struct Inner {
     arrived: Option<Bitmap>,
     /// The content must be painted again, at the next frame.
     stale: bool,
+    /// Consecutive compositor ticks where painting was deferred waiting for the swap chain;
+    /// capped at [`MAX_FRAME_DEFERS`] so hidden/occluded windows never stall or spin at 240 Hz.
+    deferred: u8,
     /// In client coordinates.
     layout: PreviewLayout,
     note: PreviewNote,
@@ -361,6 +364,7 @@ impl Preview {
                 coming,
                 arrived: None,
                 stale: false,
+                deferred: 0,
                 layout,
                 note,
                 auto_save,
@@ -482,6 +486,7 @@ impl Preview {
                 coming: fresh.coming,
                 arrived: None,
                 stale: false,
+                deferred: 0,
                 layout: fresh.layout,
                 note: fresh.note,
                 auto_save: fresh.auto_save,
@@ -790,9 +795,26 @@ fn stay_ms(seconds: u8) -> u32 {
     u32::from(seconds) * 1000
 }
 
+/// Maximum consecutive compositor frames to defer painting while waiting for a waitable
+/// swap-chain signal before painting anyway so a hidden/occluded surface never stalls.
+const MAX_FRAME_DEFERS: u8 = 2;
+
+/// Decides whether a stale card frame should paint on this tick, capping defers at
+/// [`MAX_FRAME_DEFERS`].
+fn should_paint_frame(ready: bool, deferred: &mut u8) -> bool {
+    if ready || *deferred >= MAX_FRAME_DEFERS {
+        *deferred = 0;
+        true
+    } else {
+        *deferred = deferred.saturating_add(1);
+        false
+    }
+}
+
 /// Paints the card and shows it. A failure marks the window broken, so it is not kept.
 fn paint(inner: &mut Inner) -> Result<(), WinError> {
     inner.stale = false;
+    inner.deferred = 0;
     let painted = paint_card(inner);
     if painted.is_err() {
         inner.broken = true;
@@ -1166,7 +1188,7 @@ fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<Pr
             .as_mut()
             .and_then(Host::target_mut)
             .is_none_or(|t| t.frame_waitable().is_none() || t.frame_ready());
-        if ready && paint(inner).is_err() {
+        if should_paint_frame(ready, &mut inner.deferred) && paint(inner).is_err() {
             return Some(PreviewAction::Dismissed);
         }
     }
@@ -1314,5 +1336,19 @@ mod tests {
         // SAFETY: plain query of our own window.
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
         assert!(got.borrow().is_empty(), "the old card reports nothing");
+    }
+
+    #[test]
+    fn frame_defer_cap_prevents_stalling_on_unready_swap_chain() {
+        let mut deferred = 0;
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 1);
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 2);
+        assert!(should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 0);
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert!(should_paint_frame(true, &mut deferred));
+        assert_eq!(deferred, 0);
     }
 }

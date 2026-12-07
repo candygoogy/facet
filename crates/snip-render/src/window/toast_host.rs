@@ -248,6 +248,9 @@ pub struct Toast {
     placed_at: Instant,
     /// The content must be painted again, at the next frame.
     stale: bool,
+    /// Consecutive compositor ticks where painting was deferred waiting for the swap chain;
+    /// capped at [`MAX_FRAME_DEFERS`] so hidden/occluded windows never stall or spin at 240 Hz.
+    deferred: u8,
     /// Its entrance: from nothing when it showed, or going on, or coming back, when a
     /// newer toast took its place ([`replaced`]).
     enter: Phase,
@@ -266,6 +269,21 @@ pub struct Toast {
 /// How many entrance frames a toast keeps room for when it shows: its 250 ms at 500 Hz, so
 /// no frame allocates.
 const ENTRANCE_FRAMES: usize = 128;
+/// Maximum consecutive compositor frames to defer painting while waiting for a waitable
+/// swap-chain signal before painting anyway so a hidden/occluded surface never stalls.
+const MAX_FRAME_DEFERS: u8 = 2;
+
+/// Decides whether a stale transient frame should paint on this tick, capping defers at
+/// [`MAX_FRAME_DEFERS`].
+fn should_paint_frame(ready: bool, deferred: &mut u8) -> bool {
+    if ready || *deferred >= MAX_FRAME_DEFERS {
+        *deferred = 0;
+        true
+    } else {
+        *deferred = deferred.saturating_add(1);
+        false
+    }
+}
 
 /// Text widths already measured, by text and scale: measuring makes a Direct2D target.
 #[derive(Debug, Default)]
@@ -410,6 +428,7 @@ impl Toast {
             placed: at,
             placed_at: now,
             stale: false,
+            deferred: 0,
             enter: Phase::enter(&TOAST_MOTION, now),
             leave_at: now + hold,
             replacing: None,
@@ -586,7 +605,7 @@ impl Toast {
                 .as_mut()
                 .and_then(Host::target_mut)
                 .is_none_or(|t| t.frame_waitable().is_none() || t.frame_ready());
-            if ready && self.paint().is_err() {
+            if should_paint_frame(ready, &mut self.deferred) && self.paint().is_err() {
                 self.close();
                 return false;
             }
@@ -610,6 +629,7 @@ impl Toast {
     /// Paints the toast and shows it. A failure marks the window broken, so it is not kept.
     fn paint(&mut self) -> Result<(), WinError> {
         self.stale = false;
+        self.deferred = 0;
         let Some(target) = self.host.as_mut().and_then(Host::target_mut) else {
             return Ok(());
         };
@@ -893,5 +913,19 @@ mod tests {
         assert_eq!(at(Duration::ZERO), Some(REST));
         assert_eq!(at(HOLD - ms(1)), Some(REST));
         assert_eq!(at(HOLD), None);
+    }
+
+    #[test]
+    fn frame_defer_cap_prevents_stalling_on_unready_swap_chain() {
+        let mut deferred = 0;
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 1);
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 2);
+        assert!(should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 0);
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert!(should_paint_frame(true, &mut deferred));
+        assert_eq!(deferred, 0);
     }
 }
