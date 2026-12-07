@@ -20,7 +20,7 @@ use crate::widgets::controls::{
 use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface};
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{faded, hover_state, set_hover};
-use crate::widgets::tooltip::{tip, tip_delay};
+use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Builds a menu's entries whenever the menu is open.
 type EntriesBuilder = Rc<dyn Fn(&App) -> Vec<MenuEntry>>;
@@ -184,6 +184,7 @@ impl RenderOnce for FacetMenuButton {
                     self.width,
                     Opening::Command,
                     crate::widgets::facet_menu::MenuMetrics::Facet,
+                    false,
                     window,
                     cx,
                 )
@@ -310,6 +311,18 @@ impl RenderOnce for MenuButton {
             )
         };
         let show_std_bevel = standard && !is_pressed;
+        let chevron_y = if self.kind == MenuButtonKind::SplitAccent {
+            faded(
+                &id,
+                "split-chevron-y",
+                if is_pressed { 1.0_f32 } else { 0.0 },
+                window,
+                cx,
+            )
+        } else {
+            0.0
+        };
+        let delay = tip_delay_in(cx);
         let p_down = pressed_state.clone();
         let p_up = pressed_state.clone();
         let p_out = pressed_state.clone();
@@ -344,7 +357,7 @@ impl RenderOnce for MenuButton {
             // An icon-only button names itself after the pointer rests on it.
             .when(self.kind != MenuButtonKind::SplitAccent && !open, |this| {
                 this.tooltip(tip(self.name.clone()))
-                    .tooltip_show_delay(tip_delay())
+                    .tooltip_show_delay(delay)
             })
             .track_focus(&focus)
             .on_hover(set_hover(hover))
@@ -388,7 +401,10 @@ impl RenderOnce for MenuButton {
                     s.text_color(p.text_secondary)
                 }
             })
-            .child(glyph(self.glyph, self.glyph_size))
+            .child(
+                glyph(self.glyph, self.glyph_size)
+                    .when(chevron_y != 0.0, |this| this.relative().top(px(chevron_y))),
+            )
             .children(self.children)
             .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))
     }

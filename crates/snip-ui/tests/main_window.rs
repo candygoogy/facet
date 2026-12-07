@@ -394,53 +394,77 @@ fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
     assert_eq!(window_size(cx), chosen, "Settings as the user left it");
 }
 
-fn pose(opacity: f32, scale: f32) -> Pose {
-    Pose { opacity, scale }
+fn pose(opacity: f32, offset_y: f32) -> Pose {
+    Pose { opacity, offset_y }
 }
 
 fn close(a: Pose, b: Pose) -> bool {
-    (a.opacity - b.opacity).abs() < 1e-3 && (a.scale - b.scale).abs() < 1e-3
+    (a.opacity - b.opacity).abs() < 1e-3 && (a.offset_y - b.offset_y).abs() < 1e-3
 }
 
-/// The drill's poses at a few moments: going in, Settings grows from 0.96 as it fades in
-/// (250 ms on decelerate: most of the way there early) and Home grows on to 1.04 as it fades
-/// out (100 ms on accelerate: slow at first); coming back is the reverse. The stagger starts
-/// each item 20 ms after the one before, the eighth on together.
+/// The drill's poses, timings, and interruption continuity: zero layout-inset scale squeezing,
+/// finite-velocity launch on `open_at` (250 ms), brisk 90 ms accelerate dissolve, tight 14 ms
+/// cascade landing at 250 ms, and C0-continuous mid-flight reversal.
 #[test]
 fn the_drill_follows_fluent_timings() {
     let ms = Duration::from_millis;
     let start = drill::entering(Drill::In, ms(0));
-    assert!(close(start, pose(0.0, 0.96)), "{start:?}");
+    assert!(close(start, pose(0.0, 0.0)), "{start:?}");
+    // First 240 Hz frame (4 ms): finite initial slope avoids a violent 15-35 % jump.
+    let frame1 = drill::entering(Drill::In, ms(4));
+    assert!(
+        frame1.opacity > 0.0 && frame1.opacity < 0.05,
+        "smooth launch at 4 ms: {frame1:?}"
+    );
     let early = drill::entering(Drill::In, ms(62));
-    assert!(early.opacity > 0.5, "decelerate: {early:?}");
-    assert!(early.scale > 0.96 && early.scale < 1.0, "{early:?}");
+    assert!(
+        early.opacity > 0.5,
+        "open curve past half at 62 ms: {early:?}"
+    );
+    assert_eq!(
+        early.offset_y, 0.0,
+        "Settings shell stays flush with TitleBar"
+    );
     assert!(close(drill::entering(Drill::In, ms(250)), Pose::REST));
-    let going = drill::leaving(Drill::In, ms(50)).unwrap();
-    assert!(going.opacity > 0.5, "accelerate: {going:?}");
-    assert!(going.scale > 1.0 && going.scale < 1.04, "{going:?}");
-    assert_eq!(drill::leaving(Drill::In, ms(100)), None, "gone at 100 ms");
+
+    let going = drill::leaving(Drill::In, ms(45)).unwrap();
+    assert!(going.opacity > 0.5, "accelerate at halfway: {going:?}");
+    assert_eq!(drill::leaving(Drill::In, ms(90)), None, "gone at 90 ms");
 
     let back = drill::entering(Drill::Out, ms(0));
-    assert!(close(back, pose(0.0, 1.04)), "{back:?}");
-    let away = drill::leaving(Drill::Out, ms(50)).unwrap();
-    assert!(away.scale < 1.0 && away.scale > 0.96, "{away:?}");
+    assert!(close(back, pose(0.0, drill::SLIDE_Y)), "{back:?}");
+    assert!(close(drill::entering(Drill::Out, ms(250)), Pose::REST));
+    let away = drill::leaving(Drill::Out, ms(45)).unwrap();
+    assert!(away.opacity > 0.5 && away.offset_y == 0.0, "{away:?}");
 
+    // Stagger: 14 ms step, 6 items, 180 ms span -> lands at 250 ms (ENTER).
+    assert_eq!(drill::stagger_end(), drill::ENTER);
     let at = |ix, t| drill::stagger(ix, ms(t));
     assert_eq!(at(0, 0).0, 0.0);
     assert_eq!(
-        at(1, 19),
+        at(1, 13),
         (0.0, drill::STAGGER_RISE),
-        "the second waits 20 ms"
+        "the second waits 14 ms"
     );
-    assert!(at(1, 40).0 > 0.0 && at(1, 40).1 < drill::STAGGER_RISE);
-    assert_eq!(at(7, 139).0, 0.0, "the eighth waits 140 ms");
-    for t in [0, 150, 250, 380] {
-        assert_eq!(at(7, t), at(20, t), "the rest come with the eighth");
+    assert!(at(1, 35).0 > 0.0 && at(1, 35).1 < drill::STAGGER_RISE);
+    assert_eq!(at(5, 69).0, 0.0, "the sixth waits 70 ms");
+    for t in [0, 90, 180, 240] {
+        assert_eq!(at(5, t), at(20, t), "the rest come with the sixth");
     }
-    for ix in [0, 7, 20] {
+    for ix in [0, 5, 20] {
         let (opacity, rise) = drill::stagger(ix, drill::stagger_end());
         assert!((opacity - 1.0).abs() < 1e-3 && rise.abs() < 1e-3, "settled");
     }
+
+    // Mid-flight interruption continuity: reversing from partial opacity / title progress
+    // starts at the exact live value without jumping to 0 or 1.
+    let mid_in = drill::entering_from(Drill::Out, 0.34, ms(0));
+    assert!((mid_in.opacity - 0.34).abs() < 1e-4, "{mid_in:?}");
+    let mid_out = drill::leaving_from(Drill::Out, 0.62, ms(0)).unwrap();
+    assert!((mid_out.opacity - 0.62).abs() < 1e-4, "{mid_out:?}");
+    let mid_title = drill::title_progress(Drill::Out, 0.62, ms(0));
+    assert!((mid_title - 0.62).abs() < 1e-4, "{mid_title}");
+    assert_eq!(drill::title_progress(Drill::Out, 0.62, ms(250)), 0.0);
 }
 
 /// Going in, Settings' navigation and rows rise into place, on each drill in, and the views
@@ -488,4 +512,139 @@ fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) 
     assert!(!staggering(cx), "no stagger");
     draw(cx);
     assert!(present(cx, page_selector(Page::Shortcuts)), "there at once");
+}
+
+/// Settings cards hold their settled 1000-DIP layout width and single-row height throughout the
+/// entire 660x488 -> 1000x700 window glide so text and SummaryCard actions never re-wrap or jump.
+#[gpui::test]
+fn settings_cards_never_rewrap_during_home_to_settings_glide(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "no-rewrap", Open::Home);
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+
+    let summary_sel = leak(setting_selector("general.summary"));
+    let mut widths = Vec::new();
+    let mut heights = Vec::new();
+    for step_ms in [16_u64, 44, 60, 80, 70] {
+        cx.executor().advance_clock(Duration::from_millis(step_ms));
+        draw(cx);
+        // Sync GPUI TestWindow's simulated layout viewport with the glided window bounds (mirroring
+        // Win32 WM_SIZE) and redraw to verify intermediate viewports never shrink Settings cards.
+        let glided = window_size(cx);
+        cx.simulate_resize(glided);
+        draw(cx);
+        let b = cx.debug_bounds(summary_sel).expect("General summary card");
+        widths.push(f32::from(b.size.width));
+        heights.push(f32::from(b.size.height));
+    }
+    settle(cx);
+    let final_size = window_size(cx);
+    assert_eq!(final_size, View::Settings.design_size());
+    cx.simulate_resize(final_size);
+    draw(cx);
+    let settled = cx
+        .debug_bounds(summary_sel)
+        .expect("settled General summary card");
+    let settled_w = f32::from(settled.size.width);
+    let settled_h = f32::from(settled.size.height);
+
+    for (ix, (w, h)) in widths.into_iter().zip(heights).enumerate() {
+        assert!(
+            (w - settled_w).abs() < 0.05,
+            "frame {ix}: Settings summary width {w} != settled {settled_w} (rewrapped!)"
+        );
+        assert!(
+            (h - settled_h).abs() < 0.05,
+            "frame {ix}: Settings summary height {h} != settled {settled_h} (wrapped to 2 rows!)"
+        );
+    }
+}
+
+/// The unified 38-DIP TitleBar morphs continuously across Home <-> Settings and reverses
+/// smoothly mid-flight (Esc or Back click) without jumping in progress or window size,
+/// requesting zero frames once settled.
+#[gpui::test]
+fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "mid-flight", Open::Home);
+    let morph = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            main.read(cx).title_morph_at(now, cx.reduce_motion())
+        })
+    };
+    assert_eq!(morph(cx), 0.0);
+
+    // Begin Home -> Settings.
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    cx.executor().advance_clock(Duration::from_millis(65));
+    draw(cx);
+    let mid_t = morph(cx);
+    let mid_size = window_size(cx);
+    assert!(mid_t > 0.3 && mid_t < 0.85, "title bar mid-morph: {mid_t}");
+    assert!(
+        mid_size.width > px(660.0) && mid_size.width < px(1000.0),
+        "window mid-glide: {mid_size:?}"
+    );
+
+    // Interrupt mid-flight with Escape!
+    cx.simulate_keystrokes("escape");
+    assert_eq!(view(cx, &main), View::Home);
+    let rev_t0 = morph(cx);
+    assert!(
+        (rev_t0 - mid_t).abs() < 1e-3,
+        "reversal starts continuously at {mid_t}, got {rev_t0}"
+    );
+    draw(cx);
+    let rev_size0 = window_size(cx);
+    assert!(
+        (f32::from(rev_size0.width) - f32::from(mid_size.width)).abs() < 1.0,
+        "window glide reverses without jumping: {rev_size0:?} vs {mid_size:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(40));
+    draw(cx);
+    let rev_t1 = morph(cx);
+    assert!(
+        rev_t1 > 0.0 && rev_t1 < rev_t0,
+        "title morph glides smoothly back towards Home: {rev_t1} < {rev_t0}"
+    );
+
+    settle(cx);
+    assert_eq!(morph(cx), 0.0);
+    assert_eq!(window_size(cx), View::Home.design_size());
+    assert!(!cx.update(|_, cx| main.read(cx).turning()));
+    // Drain callbacks queued while the turn was finishing, draw at rest, and confirm idle.
+    cx.update(|window, cx| {
+        let _ = window.simulate_next_frame(cx);
+    });
+    draw(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "zero per-frame work once settled"
+    );
+
+    // Mid-morph Back button click + double reversal back into Settings + reduced-motion snap.
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    cx.executor().advance_clock(Duration::from_millis(80));
+    draw(cx);
+    let t_before_back = morph(cx);
+    assert!(t_before_back > 0.4 && t_before_back < 0.95);
+    click(cx, BACK_SELECTOR.into());
+    assert_eq!(view(cx, &main), View::Home);
+    cx.executor().advance_clock(Duration::from_millis(35));
+    draw(cx);
+    let t_mid_out = morph(cx);
+    assert!(t_mid_out > 0.05 && t_mid_out < t_before_back);
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    assert!(
+        (morph(cx) - t_mid_out).abs() < 1e-3,
+        "double reversal stays continuous at {t_mid_out}"
+    );
+    settle(cx);
+    assert_eq!(morph(cx), 1.0);
+    assert_eq!(window_size(cx), View::Settings.design_size());
+
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+    assert_eq!(morph(cx), 0.0, "reduced motion snaps title morph instantly");
 }

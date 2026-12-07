@@ -29,6 +29,7 @@ use gpui::{
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
     Subscription, Window, div, px,
 };
+use gpui_base::{Transition, transition};
 use snip_settings::{Edit, Settings};
 use tracing::warn;
 
@@ -44,7 +45,7 @@ use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::{AppIcon, glyph};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, keys_of_shortcut};
-use crate::widgets::motion::{Fold, kept};
+use crate::widgets::motion::{Fold, HOVER_FADE, decelerate, kept};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
@@ -422,6 +423,15 @@ impl Render for FirstRunPage {
         );
         let title_bar =
             NATIVE_CAPTION.then(|| TitleBar::new("first-run-title-bar", "Facet").resizable(false));
+        let reach = self.body_scroll.max_offset().y;
+        let scrolled = reach > px(0.5) && self.body_scroll.offset().y.max(-reach) < px(-0.5);
+        let edge: f32 = transition(
+            ElementId::from("first-run-scroll-edge"),
+            if scrolled { 1.0_f32 } else { 0.0 },
+            Transition::new(HOVER_FADE).easing(decelerate()),
+            window,
+            cx,
+        );
         div()
             .id("first-run-page")
             // Esc ends the page as the close button does: the choices are taken.
@@ -467,12 +477,13 @@ impl Render for FirstRunPage {
                             .h(px(HEADER_H))
                             .px(px(PAD_X))
                             .pt(px(28.0))
-                            .pb(px(20.0))
+                            .pb(px(18.0))
                             .child(AppIcon::new(48.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .gap(px(2.0))
                                     .min_w_0()
                                     .child(div().type_title().text_color(p.text).child(TITLE))
                                     .child(
@@ -517,7 +528,18 @@ impl Render for FirstRunPage {
                             .child(ScrollBar::vertical(
                                 "first-run-scrollbar",
                                 &self.body_scroll,
-                            )),
+                            ))
+                            .when(edge > 0.0 || scrolled, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .w_full()
+                                        .px(px(PAD_X))
+                                        .child(div().h(px(1.0)).bg(p.divider.opacity(edge))),
+                                )
+                            }),
                     )
                     .child(
                         div()

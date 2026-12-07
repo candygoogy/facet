@@ -52,6 +52,24 @@ pub fn tip_delay() -> Duration {
 /// How long a tooltip takes to come and to go: the renderer's 167 ms (`TIP`), linear.
 pub const TIP_FADE: Duration = FAST;
 
+/// Warm handoff window after a tooltip is shown: moving onto an adjacent control within this
+/// span opens the next tooltip right away with no fade-in lag, then cools back to [`tip_delay`].
+pub const TIP_WARM_WINDOW: Duration = Duration::from_millis(320);
+
+/// Near-instant show delay while another tooltip in the same window is warm.
+pub const TIP_WARM_DELAY: Duration = Duration::from_millis(16);
+
+/// Context-aware tooltip show delay: [`TIP_WARM_DELAY`] while a tooltip was just shown in the
+/// active window (within [`TIP_WARM_WINDOW`]), otherwise [`tip_delay`].
+pub fn tip_delay_in(cx: &App) -> Duration {
+    let now = cx.background_executor().now();
+    let warm = cx
+        .try_global::<Trail>()
+        .and_then(|t| t.warm_until)
+        .is_some_and(|(_, until)| now < until);
+    if warm { TIP_WARM_DELAY } else { tip_delay() }
+}
+
 /// Above every other deferred layer of a window (menus, pop-ups), as GPUI's own tooltip.
 const TRAIL_PRIORITY: usize = 1 << 16;
 
@@ -89,6 +107,8 @@ pub struct Tip {
     text: SharedString,
     /// How far its fade-in has got, from 0 to 1.
     shown: Rc<Cell<f32>>,
+    /// True when opened during a warm handoff from an adjacent tooltip: skips fade-in.
+    instant: bool,
 }
 
 impl Render for Tip {
@@ -96,16 +116,20 @@ impl Render for Tip {
         let shown = Rc::clone(&self.shown);
         let noted = Rc::clone(&self.shown);
         let text = self.text.clone();
-        // GPUI prepaints a tooltip only on the frames it draws it: that is when it is noted.
-        div()
-            .child(body(self.text.clone(), cx).with_animation(
-                "tip-in",
-                Animation::new(TIP_FADE),
-                move |this, t| {
+        let tip_body = if self.instant {
+            shown.set(1.0);
+            body(self.text.clone(), cx).into_any_element()
+        } else {
+            body(self.text.clone(), cx)
+                .with_animation("tip-in", Animation::new(TIP_FADE), move |this, t| {
                     shown.set(t);
                     this.opacity(t)
-                },
-            ))
+                })
+                .into_any_element()
+        };
+        // GPUI prepaints a tooltip only on the frames it draws it: that is when it is noted.
+        div()
+            .child(tip_body)
             .on_children_prepainted(move |bounds, window, cx| {
                 if let Some(b) = bounds.first() {
                     note_drawn(text.clone(), b.origin, noted.get(), window, cx);
@@ -114,13 +138,23 @@ impl Render for Tip {
     }
 }
 
+fn is_warm_in(window: &Window, cx: &App) -> bool {
+    let id = window.window_handle().window_id();
+    let now = cx.background_executor().now();
+    cx.try_global::<Trail>()
+        .and_then(|t| t.warm_until)
+        .is_some_and(|(w, until)| w == id && now < until)
+}
+
 /// What builds the tooltip saying `text`, for an element's `tooltip`.
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
-    move |_, cx| {
+    move |window, cx| {
+        let instant = is_warm_in(window, cx);
         cx.new(|_| Tip {
             text: text.clone(),
-            shown: Rc::new(Cell::new(0.0)),
+            shown: Rc::new(Cell::new(if instant { 1.0 } else { 0.0 })),
+            instant,
         })
         .into()
     }
@@ -152,11 +186,13 @@ impl Last {
     }
 }
 
-/// The app's last tooltip, and how strongly a tooltip was last drawn in which window.
+/// The app's last tooltip, how strongly a tooltip was last drawn in which window, and the
+/// warm-handoff deadline for consecutive adjacent hovers.
 #[derive(Default)]
 struct Trail {
     last: Option<Last>,
     painted: Option<(WindowId, f32)>,
+    warm_until: Option<(WindowId, Instant)>,
 }
 
 impl Global for Trail {}
@@ -168,15 +204,18 @@ fn note_drawn(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let id = window.window_handle().window_id();
+    let now = cx.background_executor().now();
     let trail = cx.default_global::<Trail>();
     trail.last = Some(Last {
-        window: window.window_handle().window_id(),
+        window: id,
         text,
         origin,
         opacity,
         drawn: true,
         gone_at: None,
     });
+    trail.warm_until = Some((id, now + TIP_WARM_WINDOW));
 }
 
 /// How strongly a tooltip shows in `window`, as last drawn (GPUI's own, or its copy fading

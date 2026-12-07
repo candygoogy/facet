@@ -30,7 +30,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context,
     ElementId, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    KeystrokeEvent, Modifiers, ParentElement as _, Render, Role, SharedString,
+    KeystrokeEvent, Modifiers, MouseButton, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use gpui_base::{Transition, transition};
@@ -57,7 +57,7 @@ use crate::widgets::motion::{hover_fade, set_hover};
 use crate::widgets::scene::{SCENE_H, SelectionScene};
 use crate::widgets::segmented::{Segment, Segmented};
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
-use crate::widgets::tooltip::{tip, tip_delay, tip_trail};
+use crate::widgets::tooltip::{tip, tip_delay_in, tip_trail};
 
 /// How long the window has been gone before the request is sent, so that it is not in the
 /// picture: Windows animates a closing window. Only when the window can't be cloaked
@@ -680,6 +680,13 @@ impl Home {
         let ring = shows_focus(&self.new_focus, window);
         let veil = accent_veil(&p);
         let (hover, lit) = hover_fade(&ElementId::from("new"), window, cx);
+        let pressed_state = window.use_keyed_state("new-pressed", cx, |_, _| false);
+        let pressed = *pressed_state.read(cx);
+        let p_down = pressed_state.clone();
+        let p_up = pressed_state.clone();
+        let p_out = pressed_state.clone();
+        let p_click = pressed_state;
+        let delay = tip_delay_in(cx);
         let home = cx.entity().downgrade();
         let offer = Offer {
             recording: self.recording,
@@ -687,8 +694,13 @@ impl Home {
             keys: self.menu_keys.clone(),
             paused: self.paused == Some(true),
         };
-        // Accent surface with crisp bottom bevel (`accent_surface`) and NORMAL weight text.
+        // Accent surface with crisp bottom bevel (`accent_surface`), flattening cleanly on press
+        // just like `PushButton` (`ButtonKind::Accent`).
         accent_surface(div(), &p)
+            .when(pressed, |this| {
+                this.border_color(gpui::transparent_black())
+                    .shadow(Vec::new())
+            })
             .relative()
             .flex()
             .flex_none()
@@ -712,15 +724,44 @@ impl Home {
                     .aria_label(NEW_NAME)
                     .debug_selector(|| NEW_SELECTOR.into())
                     .tooltip(tip(NEW_TIP))
-                    .tooltip_show_delay(tip_delay())
+                    .tooltip_show_delay(delay)
                     .track_focus(&self.new_focus)
                     .on_hover(set_hover(hover))
-                    .when(lit > 0.0, |this| this.bg(veil.opacity(ACCENT_HOVER * lit)))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        if !*p_down.read(cx) {
+                            p_down.update(cx, |v, _| *v = true);
+                            window.refresh();
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                        if *p_up.read(cx) {
+                            p_up.update(cx, |v, _| *v = false);
+                            window.refresh();
+                        }
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                        if *p_out.read(cx) {
+                            p_out.update(cx, |v, _| *v = false);
+                            window.refresh();
+                        }
+                    })
+                    .when(pressed, |this| {
+                        this.bg(veil.opacity(ACCENT_PRESS))
+                            .text_color(p.on_accent_pressed)
+                    })
+                    .when(!pressed && lit > 0.0, |this| {
+                        this.bg(veil.opacity(ACCENT_HOVER * lit))
+                    })
                     .active(|s| {
                         s.bg(veil.opacity(ACCENT_PRESS))
                             .text_color(p.on_accent_pressed)
                     })
-                    .on_click(cx.listener(|home, _, window, cx| home.capture(window, cx)))
+                    .on_click(cx.listener(move |home, _, window, cx| {
+                        if *p_click.read(cx) {
+                            p_click.update(cx, |v, _| *v = false);
+                        }
+                        home.capture(window, cx);
+                    }))
                     .child(glyph(ADD, 14.0))
                     .child(NEW)
                     .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p))),
@@ -822,6 +863,7 @@ impl Home {
             .collect();
         FacetSelect::new("home-delay", DELAY_NAME)
             .quiet()
+            .tnum()
             .selected(Some(self.delay_ix))
             .armed(secs > 0)
             .dial(delay_fraction(secs))
@@ -898,8 +940,7 @@ impl Home {
             } else {
                 0.0
             },
-            Transition::new(crate::widgets::motion::NORMAL)
-                .easing(crate::widgets::motion::decelerate()),
+            Transition::new(crate::widgets::motion::NORMAL).easing(crate::widgets::motion::open()),
             window,
             cx,
         );
@@ -959,6 +1000,7 @@ impl Home {
                     .mt(px(10.0))
                     .h(px(16.0))
                     .type_caption()
+                    .tnum()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.accent_text)
                     .opacity(countdown)
@@ -986,9 +1028,9 @@ impl Home {
     fn bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let current = self.current_bar();
         let policy = if current.is_some() {
-            Transition::new(FADE_IN).easing(crate::widgets::motion::decelerate())
+            Transition::new(FADE_IN).easing(crate::widgets::motion::open())
         } else {
-            Transition::new(FADE_IN).ease(|t| t)
+            Transition::new(FADE_IN).easing(crate::widgets::motion::move_curve())
         };
         let shown = transition(
             "home-info-bar",

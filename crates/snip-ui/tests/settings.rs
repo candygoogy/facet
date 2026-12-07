@@ -1335,11 +1335,27 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         "running state when Core answered"
     );
 
+    let width_running = f32::from(
+        cx.debug_bounds(leak(setting_selector("general.summary.pause")))
+            .expect("Pause shortcuts button")
+            .size
+            .width,
+    );
     click(cx, &setting_selector("general.summary.pause"));
     assert!(
         cx.debug_bounds(leak(setting_selector("general.summary.paused")))
             .is_some(),
         "paused state after clicking Pause shortcuts"
+    );
+    let width_paused = f32::from(
+        cx.debug_bounds(leak(setting_selector("general.summary.pause")))
+            .expect("Resume shortcuts button")
+            .size
+            .width,
+    );
+    assert!(
+        (width_running - width_paused).abs() < 0.5,
+        "Pause/Resume button keeps constant width across toggle ({width_running} vs {width_paused})"
     );
     assert!(core.seen().contains(&Request::Pause));
 

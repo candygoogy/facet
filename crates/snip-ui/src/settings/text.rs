@@ -8,7 +8,7 @@ use gpui::{
     SharedString, Styled as _, div, px,
 };
 
-use super::{Model, open_off_thread, setting_selector, switch_card};
+use super::{Model, open_off_thread, setting_selector, status_dot, switch_card};
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CardGroup, SummaryCard, summary_tile};
 use crate::widgets::controls::PushButton;
@@ -41,11 +41,11 @@ fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
     let dot = if enabled {
         match m.languages.as_deref() {
             None => None,
-            Some([]) => Some(p.warn),
-            Some(_) => Some(p.ok),
+            Some([]) => Some(false),
+            Some(_) => Some(true),
         }
     } else {
-        Some(p.warn)
+        Some(false)
     };
     let status = div()
         .flex()
@@ -53,9 +53,7 @@ fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
         .gap(px(8.0))
         .tnum()
         .debug_selector(move || setting_selector(&format!("text.summary.{tag}")))
-        .when_some(dot, |this, dot| {
-            this.child(div().flex_none().size(px(8.0)).rounded(px(4.0)).bg(dot))
-        })
+        .when_some(dot, |this, ok| this.child(status_dot(ok, &p)))
         .child(div().flex_1().min_w_0().child(subtitle));
 
     SummaryCard::new("text.summary", title)

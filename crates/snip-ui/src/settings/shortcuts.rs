@@ -33,7 +33,7 @@ use snip_settings::{Key, Settings, Shortcut};
 use snip_win::screenclip::DEFAULT_APPS_PAGE;
 use tracing::warn;
 
-use super::{Model, open_off_thread, setting_selector, switch, switch_card};
+use super::{Model, open_off_thread, setting_selector, status_dot, switch, switch_card};
 use crate::home::NOT_RUNNING;
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
@@ -581,8 +581,8 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let recording = rec_state.is_some();
     let (state, line) = key_status(m);
     let dot = match state {
-        KeyState::Active => Some(p.ok),
-        KeyState::Warn => Some(p.warn),
+        KeyState::Active => Some(true),
+        KeyState::Warn => Some(false),
         KeyState::Asking => None,
     };
     let status: AnyElement = match rec_state {
@@ -600,9 +600,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
                 .items_center()
                 .gap(px(8.0))
                 .debug_selector(|| setting_selector("shortcuts.status"))
-                .when_some(dot, |this, dot| {
-                    this.child(div().flex_none().size(px(8.0)).rounded(px(4.0)).bg(dot))
-                })
+                .when_some(dot, |this, ok| this.child(status_dot(ok, &p)))
                 .child(div().truncate().child(line));
             if state == KeyState::Asking {
                 row.into_any_element()
@@ -660,7 +658,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let reset = div()
         .id(ElementId::from((ElementId::from(which.key()), "reset-tip")))
         .tooltip(crate::widgets::tooltip::tip(tip))
-        .tooltip_show_delay(crate::widgets::tooltip::tip_delay())
+        .tooltip_show_delay(crate::widgets::tooltip::tip_delay_in(cx))
         .child(
             PushButton::new(ElementId::from((ElementId::from(which.key()), "reset")))
                 .kind(ButtonKind::Subtle)
@@ -793,6 +791,8 @@ impl RenderOnce for KeysButton {
         } else {
             self.inner
         };
+        let delay = crate::widgets::tooltip::tip_delay_in(cx);
+        let listening = self.listening;
         div()
             .id(id)
             .relative()
@@ -804,6 +804,10 @@ impl RenderOnce for KeysButton {
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(which.change_label())
+            .when(!listening, |this| {
+                this.tooltip(crate::widgets::tooltip::tip(which.change_label()))
+                    .tooltip_show_delay(delay)
+            })
             .track_focus(&focus.tab_stop(true))
             .bg(fill)
             .on_hover(set_hover(hover))
@@ -819,7 +823,7 @@ impl RenderOnce for KeysButton {
 
 /// A shortcut's card: its keys (click to record), Reset once they differ from the default,
 /// and the switch that takes the key from Windows.
-fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which) -> AnyElement {
+fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> AnyElement {
     let s = m.settings();
     let state = m.recording_state(which);
     let description: SharedString = match state {
@@ -905,7 +909,7 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which) -> AnyElement {
     let reset = div()
         .id(ElementId::from((ElementId::from(which.key()), "reset-tip")))
         .tooltip(crate::widgets::tooltip::tip(tip))
-        .tooltip_show_delay(crate::widgets::tooltip::tip_delay())
+        .tooltip_show_delay(crate::widgets::tooltip::tip_delay_in(cx))
         .child(
             PushButton::new(ElementId::from((ElementId::from(which.key()), "reset")))
                 .kind(ButtonKind::Subtle)
@@ -1054,7 +1058,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
     out.push(section_header("Other shortcuts", false, cx));
     for which in Which::shown(s).filter(|w| *w != Which::Screenshot) {
-        out.push(shortcut_card(model, m, which));
+        out.push(shortcut_card(model, m, which, cx));
     }
 
     out.push(section_header("Print screen key", false, cx));

@@ -117,17 +117,20 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .tnum()
         .disabled(off)
         .description("60 fps is smoother; 30 fps makes smaller files")
-        .child(select_control(
-            model,
-            "recording.fps",
-            "Frame rate",
-            &FRAME_RATES,
-            r.fps,
-            |s, v| s.recording.fps = v,
-            None,
-            odd_rate,
-            off,
-        ));
+        .child(
+            select_control(
+                model,
+                "recording.fps",
+                "Frame rate",
+                &FRAME_RATES,
+                r.fps,
+                |s, v| s.recording.fps = v,
+                None,
+                odd_rate,
+                off,
+            )
+            .tnum(),
+        );
     let pointer = switch_card(
         model,
         "recording.pointer",

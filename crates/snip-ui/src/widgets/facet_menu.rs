@@ -719,6 +719,7 @@ pub(crate) fn render_surface(
     width: f32,
     opening: Opening,
     metrics: MenuMetrics,
+    tnum: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
@@ -827,6 +828,7 @@ pub(crate) fn render_surface(
         // The shadow grows with the surface, so no dark slab shows while it fades.
         .shadow(fly_shadows(&p, shown * shown * shown))
         .font_family(FONT_TEXT)
+        .when(tnum, |this| this.tnum())
         .when(scrollable, |this| {
             this.max_h(px(MAX_LIST_H + metrics.pad_y() * 2.0))
                 .track_scroll(&menu_scroll)
@@ -951,6 +953,7 @@ pub struct FacetSelect {
     quiet: bool,
     disabled: bool,
     armed: bool,
+    tnum: bool,
     dial_fraction: Option<f32>,
     selector: Option<DebugSelector>,
 }
@@ -972,6 +975,7 @@ impl FacetSelect {
             quiet: false,
             disabled: false,
             armed: false,
+            tnum: false,
             dial_fraction: None,
             selector: None,
         }
@@ -1017,6 +1021,12 @@ impl FacetSelect {
     /// The accent's wash, edge and text on the field (a capture delay is armed).
     pub fn armed(mut self, armed: bool) -> FacetSelect {
         self.armed = armed;
+        self
+    }
+
+    /// Uses tabular numerals (`tnum`) in both the field label and the open drop-down rows.
+    pub fn tnum(mut self) -> FacetSelect {
+        self.tnum = true;
         self
     }
 
@@ -1163,7 +1173,19 @@ impl RenderOnce for FacetSelect {
         let slot_click = slot.clone();
         let slot_key = slot.clone();
         let disabled = self.disabled;
+        let tnum = self.tnum;
         let show_std_bevel = !quiet && !disabled && !is_pressed;
+        let chevron_y = if disabled {
+            0.0
+        } else {
+            faded(
+                &id,
+                "select-chevron-y",
+                if is_pressed { 1.0_f32 } else { 0.0 },
+                window,
+                cx,
+            )
+        };
         let edge = p.accent_edge.opacity(armed_mix);
         let p_down = pressed_state.clone();
         let p_up = pressed_state.clone();
@@ -1272,12 +1294,15 @@ impl RenderOnce for FacetSelect {
                     .when(!quiet, |this| this.truncate())
                     .whitespace_nowrap()
                     .type_body()
+                    .when(tnum, |this| this.tnum())
                     .when(armed, |this| this.font_weight(FontWeight::SEMIBOLD))
                     .text_color(label_colour)
                     .child(label),
             )
             .child(
                 glyph(glyph::CHEVRON_DOWN, if quiet { 10.0 } else { 12.0 })
+                    .relative()
+                    .top(px(chevron_y))
                     .when(quiet, |this| this.ml(px(2.0)))
                     .text_color(if disabled {
                         p.text_disabled
@@ -1316,6 +1341,7 @@ impl RenderOnce for FacetSelect {
                     list_w,
                     Opening::List { chosen },
                     metrics,
+                    tnum,
                     window,
                     cx,
                 )

@@ -487,6 +487,7 @@ fn scene_badge(text: &'static str, x: f32, y: f32) -> Div {
         .border_1()
         .border_color(Hsla::white().opacity(0.1))
         .font_family(FONT_TEXT)
+        .font_features(crate::theme::tabular_numerals())
         .text_size(px(11.0))
         .line_height(px(17.0))
         .text_color(Hsla::white())

@@ -468,7 +468,7 @@ pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
     svg_for: Option<fn(T) -> &'static [u8]>,
     placeholder: Option<SharedString>,
     disabled: bool,
-) -> AnyElement {
+) -> FacetSelect {
     let selected = options.iter().position(|(v, _)| *v == current);
     let items: Vec<MenuItem> = options
         .iter()
@@ -491,7 +491,6 @@ pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
         .setting_selector(key)
         .when_some(placeholder, |this, p| this.placeholder(p))
         .items(items)
-        .into_any_element()
 }
 
 /// Asks for a folder with Windows' folder picker and makes it the save folder (`set`).

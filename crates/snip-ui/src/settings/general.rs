@@ -11,7 +11,7 @@ use gpui::{
 use snip_settings::Notification;
 
 use super::screenshots::select_control;
-use super::{Model, setting_selector, switch_card};
+use super::{Model, setting_selector, status_dot, switch_card};
 use crate::home::{NOT_RUNNING, PAUSE};
 use crate::theme::palette;
 use crate::widgets::card::{CardGroup, SettingsCard, SummaryCard, section_header, summary_tile};
@@ -114,8 +114,8 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let p = palette(cx);
     let (title, subtitle, state, tag) = summary_status(m.core_down, m.answered, m.paused);
     let dot = match state {
-        GeneralState::Active => Some(p.ok),
-        GeneralState::Warn => Some(p.warn),
+        GeneralState::Active => Some(true),
+        GeneralState::Warn => Some(false),
         GeneralState::Asking => None,
     };
     let status = div()
@@ -123,16 +123,18 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
         .items_center()
         .gap(px(8.0))
         .debug_selector(move || setting_selector(&format!("general.summary.{tag}")))
-        .when_some(dot, |this, dot| {
-            this.child(div().flex_none().size(px(8.0)).rounded(px(4.0)).bg(dot))
-        })
-        .child(div().flex_1().min_w_0().truncate().child(subtitle));
+        .when_some(dot, |this, ok| this.child(status_dot(ok, &p)))
+        .child(div().flex_1().min_w_0().truncate().child(subtitle))
+        .into_any_element();
 
     let is_paused = m.paused == Some(true);
     let action_model = model.clone();
+    // `"Resume shortcuts"` holds the button's width constant while `swaps_to` smoothly
+    // cross-fades between Pause and Resume without a horizontal layout jump.
     let action = PushButton::new("general.summary.pause")
-        .icon(if is_paused { glyph::PLAY } else { glyph::PAUSE })
-        .label(if is_paused { "Resume shortcuts" } else { PAUSE })
+        .icon(glyph::PLAY)
+        .label("Resume shortcuts")
+        .swaps_to(glyph::PAUSE, PAUSE, !is_paused)
         .disabled(m.paused.is_none())
         .setting_selector("general.summary.pause")
         .on_click(move |_, _, cx| {
@@ -291,17 +293,20 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
                 .tnum()
                 .disabled(!(previews && card_style))
                 .description("How long the corner card stays")
-                .child(select_control(
-                    model,
-                    "screenshots.preview_seconds",
-                    "Preview time",
-                    &PREVIEW_SECONDS,
-                    sh.preview_seconds,
-                    |s, v| s.screenshots.preview_seconds = v,
-                    None,
-                    odd_seconds,
-                    !(previews && card_style),
-                )),
+                .child(
+                    select_control(
+                        model,
+                        "screenshots.preview_seconds",
+                        "Preview time",
+                        &PREVIEW_SECONDS,
+                        sh.preview_seconds,
+                        |s, v| s.screenshots.preview_seconds = v,
+                        None,
+                        odd_seconds,
+                        !(previews && card_style),
+                    )
+                    .tnum(),
+                ),
             previews && card_style,
         )
         .into_any_element()

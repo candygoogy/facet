@@ -32,7 +32,7 @@ use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::{AppIcon, glyph};
 use crate::widgets::motion::{faded, hover_state, set_hover};
-use crate::widgets::tooltip::{tip, tip_delay};
+use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Escape hatch: set to `false` to fall back to the OS Win32 non-client caption bar.
 pub const NATIVE_CAPTION: bool = true;
@@ -76,6 +76,15 @@ struct NavButton {
     on_click: ClickHandler,
 }
 
+/// Smooth morph state when a single [`TitleBar`] transitions continuously between Home
+/// (`progress = 0.0`) and Settings (`progress = 1.0`).
+struct TitleMorph {
+    to_settings: bool,
+    progress: f32,
+    outgoing_title: SharedString,
+    fade_more_ghost: bool,
+}
+
 /// Compact integrated WinUI 3 38-DIP title bar.
 #[derive(IntoElement)]
 pub struct TitleBar {
@@ -84,6 +93,7 @@ pub struct TitleBar {
     show_icon: bool,
     back: Option<NavButton>,
     trailing: Option<AnyElement>,
+    morph: Option<TitleMorph>,
     resizable: bool,
 }
 
@@ -97,6 +107,7 @@ impl TitleBar {
             show_icon: true,
             back: None,
             trailing: None,
+            morph: None,
             resizable: true,
         }
     }
@@ -125,6 +136,25 @@ impl TitleBar {
         self
     }
 
+    /// Smoothly morphs the leading Back slot, app-icon horizontal anchor (`14 -> 54`), title
+    /// text (`outgoing_title` -> `title`), and trailing utility slot at `progress` (`0.0` = Home,
+    /// `1.0` = Settings).
+    pub fn morph(
+        mut self,
+        to_settings: bool,
+        progress: f32,
+        outgoing_title: impl Into<SharedString>,
+        fade_more_ghost: bool,
+    ) -> TitleBar {
+        self.morph = Some(TitleMorph {
+            to_settings,
+            progress: progress.clamp(0.0, 1.0),
+            outgoing_title: outgoing_title.into(),
+            fade_more_ghost,
+        });
+        self
+    }
+
     /// Whether the Maximize / Restore caption button is shown (false for fixed-size Welcome).
     pub fn resizable(mut self, resizable: bool) -> TitleBar {
         self.resizable = resizable;
@@ -132,25 +162,51 @@ impl TitleBar {
     }
 }
 
-/// Renders a 40×32 subtle WinUI 3 title-bar Back button with a crisp 12 px arrow glyph.
-fn render_nav_button(btn: NavButton, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+/// Renders a 40×32 subtle WinUI 3 title-bar Back button with a crisp 12 px arrow glyph and
+/// tactile `-1.5 px` directional nudge on press.
+fn render_nav_button(
+    btn: NavButton,
+    active_alpha: f32,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let focus = keyed_focus(&btn.id, window, cx).tab_stop(true);
     let show_ring = shows_focus(&focus, window);
     let hover = hover_state(&btn.id, window, cx);
     let hovered = *hover.read(cx);
-    let fill = faded(
+    let pressed_state = window.use_keyed_state(
+        ElementId::from((btn.id.clone(), "nav-pressed")),
+        cx,
+        |_, _| false,
+    );
+    let pressed = *pressed_state.read(cx);
+    let fill = if pressed {
+        p.subtle_pressed
+    } else {
+        faded(
+            &btn.id,
+            "nav-btn-fill",
+            if hovered {
+                p.subtle_hover
+            } else {
+                p.subtle_hover.opacity(0.0)
+            },
+            window,
+            cx,
+        )
+    };
+    let nudge = faded(
         &btn.id,
-        "nav-btn-fill",
-        if hovered {
-            p.subtle_hover
-        } else {
-            p.subtle_hover.opacity(0.0)
-        },
+        "nav-btn-nudge",
+        if pressed { -1.5_f32 } else { 0.0 },
         window,
         cx,
     );
-    let fg = if p.high_contrast && hovered {
+    let fg = if p.high_contrast && (hovered || pressed) {
         p.on_accent
+    } else if pressed {
+        p.text_secondary
     } else {
         p.text
     };
@@ -159,10 +215,20 @@ fn render_nav_button(btn: NavButton, p: &Palette, window: &mut Window, cx: &mut 
     } else {
         p.text_secondary
     };
+    let glyph_alpha = if hovered || pressed {
+        1.0
+    } else {
+        active_alpha
+    };
     let on_click = btn.on_click;
     let selector = btn.selector;
     let label = btn.label;
     let tip_label = label.clone();
+    let delay = tip_delay_in(cx);
+    let p_down = pressed_state.clone();
+    let p_up = pressed_state.clone();
+    let p_out = pressed_state.clone();
+    let p_click = pressed_state;
     div()
         .id(btn.id)
         .relative()
@@ -179,13 +245,41 @@ fn render_nav_button(btn: NavButton, p: &Palette, window: &mut Window, cx: &mut 
         .role(Role::Button)
         .aria_label(label)
         .tooltip(tip(tip_label))
-        .tooltip_show_delay(tip_delay())
+        .tooltip_show_delay(delay)
         .debug_selector(move || selector.to_owned())
         .track_focus(&focus)
         .on_hover(set_hover(hover))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if !*p_down.read(cx) {
+                p_down.update(cx, |v, _| *v = true);
+                window.refresh();
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+            if *p_up.read(cx) {
+                p_up.update(cx, |v, _| *v = false);
+                window.refresh();
+            }
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+            if *p_out.read(cx) {
+                p_out.update(cx, |v, _| *v = false);
+                window.refresh();
+            }
+        })
         .active(move |s| s.bg(p.subtle_pressed).text_color(pressed_fg))
-        .on_click(move |e, window, cx| on_click(e, window, cx))
-        .child(glyph(btn.icon, 12.0))
+        .on_click(move |e, window, cx| {
+            if *p_click.read(cx) {
+                p_click.update(cx, |v, _| *v = false);
+            }
+            on_click(e, window, cx);
+        })
+        .child(
+            glyph(btn.icon, 12.0)
+                .relative()
+                .left(px(nudge))
+                .opacity(glyph_alpha),
+        )
         .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, p)))
         .into_any_element()
 }
@@ -219,7 +313,7 @@ enum CaptionKind {
 fn render_caption_button(
     bar_id: &ElementId,
     kind: CaptionKind,
-    active: bool,
+    active_alpha: f32,
     maximized: bool,
     p: &Palette,
     window: &mut Window,
@@ -300,10 +394,10 @@ fn render_caption_button(
     };
     let bg = faded(&id, "cap-bg", target_bg, window, cx);
     // Inactive windows dim caption glyphs to 0.5 unless hovered/pressed.
-    let glyph_opacity = if active || hovered || pressed {
+    let glyph_opacity = if hovered || pressed {
         1.0
     } else {
-        DEACTIVATED_OPACITY
+        active_alpha
     };
     let p_down = pressed_state.clone();
     let p_up = pressed_state.clone();
@@ -349,7 +443,7 @@ impl RenderOnce for TitleBar {
         let p = palette(cx);
         let active = window.is_window_active();
         let maximized = window.is_maximized();
-        let deactivated = if active { 1.0 } else { DEACTIVATED_OPACITY };
+        let active_alpha = if active { 1.0_f32 } else { DEACTIVATED_OPACITY };
         let has_back = self.back.is_some();
         let scale = window.scale_factor();
         let bar_h = snap_px(TITLE_BAR_HEIGHT, scale);
@@ -363,7 +457,7 @@ impl RenderOnce for TitleBar {
             .child(render_caption_button(
                 &self.id,
                 CaptionKind::Minimize,
-                active,
+                active_alpha,
                 maximized,
                 &p,
                 window,
@@ -373,7 +467,7 @@ impl RenderOnce for TitleBar {
                 this.child(render_caption_button(
                     &self.id,
                     CaptionKind::Maximize,
-                    active,
+                    active_alpha,
                     maximized,
                     &p,
                     window,
@@ -383,65 +477,217 @@ impl RenderOnce for TitleBar {
             .child(render_caption_button(
                 &self.id,
                 CaptionKind::Close,
-                active,
+                active_alpha,
                 maximized,
                 &p,
                 window,
                 cx,
             ));
 
-        let icon_ml = if has_back { 10.0 } else { 14.0 };
-        let left = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .items_center()
-            .when(has_back, |this| this.pl(px(4.0)))
-            .when_some(self.back, |this, btn| {
-                this.child(render_nav_button(btn, &p, window, cx))
-            })
-            .child(
+        let left = match self.morph {
+            None => {
+                let icon_ml = if has_back { 10.0 } else { 14.0 };
                 div()
                     .flex()
                     .flex_1()
-                    .min_w(px(MIN_DRAG_WIDTH))
+                    .min_w_0()
                     .h_full()
                     .items_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .when(self.show_icon, |this| {
-                        this.child(
+                    .when(has_back, |this| this.pl(px(4.0)))
+                    .when_some(self.back, |this, btn| {
+                        this.child(render_nav_button(btn, active_alpha, &p, window, cx))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(MIN_DRAG_WIDTH))
+                            .h_full()
+                            .items_center()
+                            .window_control_area(WindowControlArea::Drag)
+                            .when(self.show_icon, |this| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .ml(px(icon_ml))
+                                        .mr(px(10.0))
+                                        .opacity(active_alpha)
+                                        .child(AppIcon::new(16.0)),
+                                )
+                            })
+                            .when_some(self.title, |this, title| {
+                                this.child(
+                                    div()
+                                        .mr(px(8.0))
+                                        .type_caption()
+                                        .text_color(p.text)
+                                        .opacity(active_alpha)
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .debug_selector(|| TITLE_TEXT_SELECTOR.into())
+                                        .child(title),
+                                )
+                            }),
+                    )
+                    .when_some(self.trailing, |this, trailing| {
+                        this.child(trailing).child(
                             div()
                                 .flex_none()
-                                .ml(px(icon_ml))
-                                .mr(px(10.0))
-                                .opacity(deactivated)
-                                .child(AppIcon::new(16.0)),
+                                .w(px(8.0))
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
                         )
                     })
-                    .when_some(self.title, |this, title| {
-                        this.child(
+            }
+            Some(m) => {
+                // Continuous Home (t = 0.0) <-> Settings (t = 1.0) morph:
+                // `slot_w + icon_ml` glides smoothly from `14.0` to `54.0` (`4 + 40 + 10`).
+                let t = m.progress;
+                let slot_w = (4.0 + NAV_BUTTON_WIDTH) * t;
+                let icon_ml = 14.0 - 4.0 * t;
+                let back_x = 4.0 - 8.0 * (1.0 - t);
+                let back_y = ((bar_h - NAV_BUTTON_HEIGHT) * 0.5).max(0.0);
+                let (in_alpha, out_alpha) = if m.to_settings {
+                    (
+                        ((t - 0.18) / 0.82).clamp(0.0, 1.0),
+                        ((0.55 - t) / 0.55).clamp(0.0, 1.0),
+                    )
+                } else {
+                    (
+                        (((1.0 - t) - 0.18) / 0.82).clamp(0.0, 1.0),
+                        ((t - 0.45) / 0.55).clamp(0.0, 1.0),
+                    )
+                };
+                let back_slot = div()
+                    .relative()
+                    .flex_none()
+                    .w(px(slot_w))
+                    .h_full()
+                    .map(|this| match self.back {
+                        Some(btn) => this.child(
                             div()
-                                .mr(px(8.0))
-                                .type_caption()
-                                .text_color(p.text)
-                                .opacity(deactivated)
-                                .whitespace_nowrap()
-                                .truncate()
-                                .debug_selector(|| TITLE_TEXT_SELECTOR.into())
-                                .child(title),
-                        )
-                    }),
-            )
-            .when_some(self.trailing, |this, trailing| {
-                this.child(trailing).child(
-                    div()
-                        .flex_none()
-                        .w(px(8.0))
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                )
-            });
+                                .absolute()
+                                .left(px(back_x))
+                                .top(px(back_y))
+                                .opacity(t)
+                                .child(render_nav_button(btn, active_alpha, &p, window, cx)),
+                        ),
+                        None => {
+                            let ghost = ((t - 0.12) / 0.88).clamp(0.0, 1.0) * active_alpha;
+                            this.when(ghost > 1e-3, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(back_x))
+                                        .top(px(back_y))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(NAV_BUTTON_WIDTH))
+                                        .h(px(NAV_BUTTON_HEIGHT))
+                                        .text_color(p.text)
+                                        .opacity(ghost)
+                                        .child(glyph(glyph::BACK, 12.0)),
+                                )
+                            })
+                        }
+                    });
+                let outgoing_title = m.outgoing_title;
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .child(back_slot)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(MIN_DRAG_WIDTH))
+                            .h_full()
+                            .items_center()
+                            .window_control_area(WindowControlArea::Drag)
+                            .when(self.show_icon, |this| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .ml(px(icon_ml))
+                                        .mr(px(10.0))
+                                        .opacity(active_alpha)
+                                        .child(AppIcon::new(16.0)),
+                                )
+                            })
+                            .when_some(self.title, |this, title| {
+                                this.child(
+                                    div()
+                                        .relative()
+                                        .mr(px(8.0))
+                                        .min_w_0()
+                                        .type_caption()
+                                        .text_color(p.text)
+                                        .when(out_alpha > 1e-3, |this| {
+                                            this.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top_0()
+                                                    .opacity(out_alpha * active_alpha)
+                                                    .whitespace_nowrap()
+                                                    .child(outgoing_title),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .opacity(in_alpha * active_alpha)
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .debug_selector(|| TITLE_TEXT_SELECTOR.into())
+                                                .child(title),
+                                        ),
+                                )
+                            }),
+                    )
+                    .map(|this| match self.trailing {
+                        Some(trailing) => {
+                            let more_in = ((1.0 - t - 0.12) / 0.88).clamp(0.0, 1.0);
+                            this.child(div().flex_none().opacity(more_in).child(trailing))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(8.0))
+                                        .h_full()
+                                        .window_control_area(WindowControlArea::Drag),
+                                )
+                        }
+                        None if m.fade_more_ghost => {
+                            let more_out = ((0.45 - t) / 0.45).clamp(0.0, 1.0) * active_alpha;
+                            this.when(more_out > 1e-3, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(32.0))
+                                        .h(px(32.0))
+                                        .text_color(p.text)
+                                        .opacity(more_out)
+                                        .child(glyph(glyph::MORE, 16.0)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(8.0))
+                                        .h_full()
+                                        .window_control_area(WindowControlArea::Drag),
+                                )
+                            })
+                        }
+                        None => this,
+                    })
+            }
+        };
 
         div()
             .id(self.id)

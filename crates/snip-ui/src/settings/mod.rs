@@ -1037,7 +1037,7 @@ impl Render for SettingsWindow {
             .border_color(p.layer_stroke)
             .when(!p.high_contrast, |this| {
                 this.shadow(vec![
-                    BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
+                    BoxShadow::new(px(1.0), px(1.0), p.layer_highlight).inset(),
                 ])
             })
             .overflow_hidden()
@@ -1147,6 +1147,27 @@ pub(crate) fn switch_card(
         .child(switch(key, title, on, disabled, move |v, cx| {
             model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
         }))
+}
+
+/// A summary card's 8-DIP live status indicator dot (`p.ok` or `p.warn`) with its soft
+/// ambient halo ring (`p.ok_soft` or soft caution tint, omitted in Windows High Contrast).
+pub(crate) fn status_dot(ok: bool, p: &crate::theme::Palette) -> Div {
+    let fill = if ok { p.ok } else { p.warn };
+    let halo = if ok {
+        p.ok_soft
+    } else {
+        p.warn.opacity(if p.dark { 0.14 } else { 0.11 })
+    };
+    div()
+        .flex_none()
+        .size(px(8.0))
+        .rounded(px(4.0))
+        .bg(fill)
+        .when(!p.high_contrast, |this| {
+            this.shadow(vec![
+                BoxShadow::new(px(0.0), px(0.0), halo).spread_radius(px(2.5)),
+            ])
+        })
 }
 
 /// A switch with "On" or "Off" before it, as Windows' Settings shows them; found by tests

@@ -294,6 +294,7 @@ impl RenderOnce for SettingsCard {
                     .when_some(self.description, |this, d| {
                         let line = div()
                             .type_caption()
+                            .when(self.wrap, |this| this.line_height(px(17.0)))
                             .text_color(secondary)
                             .when(!self.wrap, |this| this.truncate())
                             .child(d);

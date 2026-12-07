@@ -953,3 +953,35 @@ fn a_tooltip_goes_at_once_without_animations(cx: &mut TestAppContext) {
     rest_on_new_then_leave(cx);
     assert_eq!(tip_opacity(cx), None, "gone as the pointer leaves");
 }
+
+/// Once one toolbar tooltip has opened, sliding onto an adjacent control opens its tooltip
+/// immediately at full opacity (skipping both the 400 ms hover wait and 167 ms fade-in).
+#[gpui::test]
+fn adjacent_toolbar_hover_opens_warm_tooltip_immediately(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("tip-warm", false));
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+
+    let new = cx.debug_bounds(home::NEW_SELECTOR).expect("New");
+    cx.simulate_mouse_move(new.center(), None, Modifiers::default());
+    cx.executor().advance_clock(tooltip::tip_delay());
+    draw(cx);
+    cx.executor().advance_clock(tooltip::TIP_FADE);
+    draw(cx);
+    assert_eq!(tip_opacity(cx), Some(1.0), "cold tooltip faded in");
+
+    // Move straight onto the unselected Window mode segment: warm handoff opens at full opacity
+    // right after TIP_WARM_DELAY without waiting tip_delay() + TIP_FADE.
+    let win_seg = cx
+        .debug_bounds(home::mode_selector(ModeName::Window))
+        .expect("Window segment");
+    cx.simulate_mouse_move(win_seg.center(), None, Modifiers::default());
+    draw(cx);
+    cx.executor().advance_clock(tooltip::TIP_WARM_DELAY);
+    draw(cx);
+    assert_eq!(
+        tip_opacity(cx),
+        Some(1.0),
+        "warm adjacent tooltip opens at 1.0 without fade-in delay"
+    );
+}

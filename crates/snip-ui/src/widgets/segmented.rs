@@ -23,7 +23,7 @@ use gpui_base::transition;
 use crate::theme::{FONT_TEXT, palette, text_width};
 use crate::widgets::controls::{focus_ring, shows_focus};
 use crate::widgets::motion::{hover_fade, set_hover, settle};
-use crate::widgets::tooltip::{tip, tip_delay};
+use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// What choosing a segment does, with its index.
 type SelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -261,82 +261,88 @@ impl RenderOnce for Segmented {
                             vec![
                                 BoxShadow::new(px(0.0), px(1.0), Hsla::black().opacity(lift))
                                     .blur_radius(px(2.0)),
+                                BoxShadow::new(px(0.0), px(0.0), p.card_stroke)
+                                    .spread_radius(px(0.5))
+                                    .inset(),
                             ]
                         })
                     }),
             )
-            .children(self.segments.into_iter().enumerate().map(|(ix, s)| {
-                let on = ix == selected;
-                let label = s.label;
-                let selector = s.selector;
-                let open = opens[ix];
-                let (hover, lit) = hovers[ix].clone();
-                let lit = if on { 0.0 } else { lit };
-                let ink = if p.high_contrast && (on || lit > 0.0) {
-                    p.on_accent
-                } else if on {
-                    p.text
-                } else {
-                    p.text_secondary.blend(p.text.opacity(lit))
-                };
-                div()
-                    .id(ElementId::NamedInteger(
-                        SharedString::new_static(selector),
-                        ix as u64,
-                    ))
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(ICON_GAP))
-                    .h(px(SEG_H))
-                    .w(px(widths[ix]))
-                    .pl(px(PAD))
-                    .overflow_hidden()
-                    .rounded(px(crate::theme::RADIUS_INNER))
-                    .font_family(FONT_TEXT)
-                    .text_size(px(TEXT))
-                    .text_color(ink)
-                    .whitespace_nowrap()
-                    .role(Role::RadioButton)
-                    .aria_label(label)
-                    .aria_selected(on)
-                    .debug_selector(move || selector.to_owned())
-                    .when(lit > 0.0, |this| this.bg(p.quiet_hover.opacity(lit)))
-                    .on_hover(set_hover(hover))
-                    .when(!on, |this| {
-                        this.cursor_pointer()
-                            .active(move |st| {
-                                let st = st.bg(p.quiet_pressed);
-                                if p.high_contrast {
-                                    st.text_color(p.on_accent)
-                                } else {
-                                    st
-                                }
-                            })
-                            .tooltip(tip(label))
-                            .tooltip_show_delay(tip_delay())
-                    })
-                    .when_some(on_select.clone().filter(|_| !on), |this, f| {
-                        this.on_click(move |_, window, cx| f(ix, window, cx))
-                    })
-                    .child(
-                        svg()
-                            .flex_none()
-                            .size(px(ICON))
-                            .data(s.icon)
-                            .text_color(ink),
-                    )
-                    .when(open > 0.0, |this| {
-                        this.child(
-                            div()
+            .children({
+                let delay = tip_delay_in(cx);
+                self.segments.into_iter().enumerate().map(move |(ix, s)| {
+                    let on = ix == selected;
+                    let label = s.label;
+                    let selector = s.selector;
+                    let open = opens[ix];
+                    let (hover, lit) = hovers[ix].clone();
+                    let lit = if on { 0.0 } else { lit };
+                    let ink = if p.high_contrast && (on || lit > 0.0) {
+                        p.on_accent
+                    } else if on {
+                        p.text
+                    } else {
+                        p.text_secondary.blend(p.text.opacity(lit))
+                    };
+                    div()
+                        .id(ElementId::NamedInteger(
+                            SharedString::new_static(selector),
+                            ix as u64,
+                        ))
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(ICON_GAP))
+                        .h(px(SEG_H))
+                        .w(px(widths[ix]))
+                        .pl(px(PAD))
+                        .overflow_hidden()
+                        .rounded(px(crate::theme::RADIUS_INNER))
+                        .font_family(FONT_TEXT)
+                        .text_size(px(TEXT))
+                        .text_color(ink)
+                        .whitespace_nowrap()
+                        .role(Role::RadioButton)
+                        .aria_label(label)
+                        .aria_selected(on)
+                        .debug_selector(move || selector.to_owned())
+                        .when(lit > 0.0, |this| this.bg(p.quiet_hover.opacity(lit)))
+                        .on_hover(set_hover(hover))
+                        .when(!on, |this| {
+                            this.cursor_pointer()
+                                .active(move |st| {
+                                    let st = st.bg(p.quiet_pressed);
+                                    if p.high_contrast {
+                                        st.text_color(p.on_accent)
+                                    } else {
+                                        st
+                                    }
+                                })
+                                .tooltip(tip(label))
+                                .tooltip_show_delay(delay)
+                        })
+                        .when_some(on_select.clone().filter(|_| !on), |this, f| {
+                            this.on_click(move |_, window, cx| f(ix, window, cx))
+                        })
+                        .child(
+                            svg()
                                 .flex_none()
-                                .when(on, |this| this.font_weight(FontWeight::SEMIBOLD))
-                                .opacity(label_opacity(open))
-                                .child(label),
+                                .size(px(ICON))
+                                .data(s.icon)
+                                .text_color(ink),
                         )
-                    })
-            }))
+                        .when(open > 0.0, |this| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .when(on, |this| this.font_weight(FontWeight::SEMIBOLD))
+                                    .opacity(label_opacity(open))
+                                    .child(label),
+                            )
+                        })
+                })
+            })
             .when(ring, |this| {
                 this.child(focus_ring(crate::theme::RADIUS_CONTROL, &p))
             })
