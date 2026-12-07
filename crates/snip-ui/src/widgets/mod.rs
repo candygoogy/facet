@@ -8,7 +8,8 @@
 //! - [`controls`]: [`controls::Toggle`] (the tactile switch), [`controls::PushButton`]
 //!   (standard, accent, subtle), [`controls::focus_ring`];
 //! - [`icon`]: Segoe Fluent Icons' [`icon::glyph`]s and snip's [`icon::AppIcon`];
-//! - [`nav`]: [`nav::NavItem`], [`nav::NavSelection`] and the stretching [`nav::NavPill`];
+//! - [`nav`]: [`nav::NavItem`] and the two-phase stretching [`nav::NavPill`];
+//! - [`scrollbar`]: [`scrollbar::ScrollBar`], WinUI 3's overlay panning-to-expanded scrollbar;
 //! - [`keycaps`]: a shortcut as [`keycaps::Keycaps`] (settings, home, welcome), and the
 //!   [`keycaps::ListeningField`] they turn into while a new one is pressed;
 //! - [`drill`]: the drill in and out between Home and Settings, and the stagger of what comes;
@@ -28,6 +29,7 @@ pub mod keycaps;
 pub mod menu_button;
 pub mod motion;
 pub mod nav;
+pub mod scrollbar;
 pub mod shortcut_recorder;
 pub mod smooth_scroll;
 pub mod tooltip;

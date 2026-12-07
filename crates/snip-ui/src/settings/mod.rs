@@ -31,7 +31,6 @@ use gpui::{
     Subscription, Window, div, px,
 };
 use gpui_base::{Transition, transition};
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::v_flex;
 use snip_ipc::{Always, Reply, Request};
 use snip_settings::Settings;
@@ -48,7 +47,8 @@ use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::{Tile, glyph};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::motion::{Fold, kept};
-use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill, NavSelection};
+use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill};
+use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 use crate::widgets::tooltip::{tip, tip_delay};
 
@@ -59,8 +59,21 @@ pub use shortcuts::{
 };
 pub(crate) use shortcuts::{PRINT_SCREEN_DESCRIPTION, PRINT_SCREEN_TITLE, Which, spaced};
 
-/// The width of the navigation, in DIPs (276, less the window's own edge).
-const NAV_WIDTH: f32 = 220.0;
+/// Navigation pane width at wide window sizes (`>= NAV_WIDE_MIN_WINDOW`), matching Windows Settings.
+const NAV_WIDTH_WIDE: f32 = 280.0;
+/// Navigation pane width below [`NAV_WIDE_MIN_WINDOW`] so the 660-DIP minimum window stays roomy.
+const NAV_WIDTH_NARROW: f32 = 220.0;
+/// Window width threshold (in DIPs) above which the navigation pane widens to [`NAV_WIDTH_WIDE`].
+const NAV_WIDE_MIN_WINDOW: f32 = 860.0;
+
+/// Navigation pane width for a window of `window_width` DIPs.
+fn nav_width(window_width: f32) -> f32 {
+    if window_width >= NAV_WIDE_MIN_WINDOW {
+        NAV_WIDTH_WIDE
+    } else {
+        NAV_WIDTH_NARROW
+    }
+}
 /// The width of every drop-down, in DIPs.
 const SELECT_WIDTH: f32 = 200.0;
 /// Maximum content width of a settings page so switches stay near their labels on wide monitors.
@@ -75,7 +88,7 @@ const PAGE_RISE: f32 = 10.0;
 /// How long the page left takes to fade out under the new one.
 const PAGE_OUT: Duration = Duration::from_millis(90);
 /// The page's padding left and right, and the cards' room for their focus rings.
-const PAGE_PAD_X: f32 = 34.0;
+const PAGE_PAD_X: f32 = 36.0;
 
 /// Test lookup (`VisualTestContext::debug_bounds`) of the line that says a change could not
 /// be written; recorded only in test builds.
@@ -97,6 +110,12 @@ type Back = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Test lookup of the line under the page title while the page is scrolled.
 pub const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";
+
+/// Test lookup of the navigation's vertical accent selection indicator pill.
+pub const NAV_PILL_SELECTOR: &str = "settings-nav-pill";
+
+/// Test lookup of the page's vertical overlay scrollbar.
+pub const PAGE_SCROLLBAR_SELECTOR: &str = "settings-page-scrollbar";
 
 /// Test lookup of the control bound to `key` (`general.tray_icon`, ...), or of a control
 /// with no key (`general.summary.pause`, `about.logs`, ...).
@@ -809,9 +828,14 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// The navigation, on the Mica: the pages and the sliding accent pill; `since` into the
+    /// The navigation, on the Mica: the pages and the two-phase accent pill; `since` into the
     /// drill in, the back button and the items rise into place one after the other.
-    fn nav(&self, since: Option<Duration>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn nav(
+        &self,
+        pane_width: f32,
+        since: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let items: Vec<AnyElement> = shown_pages()
             .enumerate()
             .map(|(ix, page)| {
@@ -827,23 +851,11 @@ impl SettingsWindow {
                 staggered(item, ix + 1, since)
             })
             .collect();
-        // The gliding selection fill and accent pill rise with their item.
-        let selection = match since {
-            None => NavSelection::new(self.page_ix).into_any_element(),
-            Some(since) => {
-                let (opacity, rise) = drill::stagger(self.page_ix + 1, since);
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(rise))
-                    .opacity(opacity)
-                    .child(NavSelection::new(self.page_ix))
-                    .into_any_element()
-            }
-        };
+        // The accent pill rises with its item during drill-in.
         let pill = match since {
-            None => NavPill::new(self.page_ix).into_any_element(),
+            None => NavPill::new(self.page_ix)
+                .test_selector(NAV_PILL_SELECTOR)
+                .into_any_element(),
             Some(since) => {
                 let (opacity, rise) = drill::stagger(self.page_ix + 1, since);
                 div()
@@ -851,17 +863,17 @@ impl SettingsWindow {
                     .left_0()
                     .top(px(rise))
                     .opacity(opacity)
-                    .child(NavPill::new(self.page_ix))
+                    .child(NavPill::new(self.page_ix).test_selector(NAV_PILL_SELECTOR))
                     .into_any_element()
             }
         };
         v_flex()
             .id("settings-nav")
             .flex_none()
-            .w(px(NAV_WIDTH))
+            .w(px(pane_width))
             .h_full()
             .pt(px(6.0))
-            .px(px(10.0))
+            .px(px(4.0))
             .on_key_down(cx.listener(Self::on_nav_key))
             .when_some(self.back.clone(), |this, back| {
                 this.child(staggered(
@@ -896,7 +908,6 @@ impl SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap(px(NAV_ITEM_GAP))
-                    .child(selection)
                     .children(items)
                     .child(pill),
             )
@@ -951,7 +962,8 @@ impl Render for SettingsWindow {
         // The bar keeps its words while it folds away.
         let problem = kept(&ElementId::from("settings-problem"), problem, window, cx);
         let p = palette(cx);
-        let nav = self.nav(since, cx);
+        let pane_width = nav_width(f32::from(window.viewport_size().width));
+        let nav = self.nav(pane_width, since, cx);
         let content = SmoothScroll::new(
             ("settings-page-scroll", self.page_ix),
             &self.page_scroll,
@@ -983,7 +995,11 @@ impl Render for SettingsWindow {
             .min_h_0()
             .w_full()
             .child(content)
-            .vertical_scrollbar(&self.page_scroll)
+            .child(
+                ScrollBar::vertical("settings-page-scrollbar", &self.page_scroll)
+                    .reset_key(self.page_switches)
+                    .test_selector(PAGE_SCROLLBAR_SELECTOR),
+            )
             .when(edge > 0.0 || scrolled, |this| {
                 this.child(
                     div()

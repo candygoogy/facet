@@ -782,17 +782,124 @@ extra_screenshot = \"F9\"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The navigation is 220 DIPs wide (it was 252), so the page gains 32.
+/// The navigation is 280 DIPs wide at window widths >= 860 and 220 below 860, with 4-DIP
+/// horizontal pane insets, 36-DIP items on a 40-DIP pitch, a 3×16 accent pill, and 36-DIP
+/// horizontal page padding.
 #[gpui::test]
-fn the_navigation_is_220_wide(cx: &mut TestAppContext) {
+fn the_navigation_matches_winui_metrics_and_responsive_width(cx: &mut TestAppContext) {
+    use snip_ui::settings::NAV_PILL_SELECTOR;
+
     let core = FakeCore::start();
     let (dir, path) = scratch("nav-width", None);
     let (_, cx) = open(cx, &core, &path, None);
-    let item = cx
+
+    // At 1000 DIPs (>= 860): 280-DIP pane with 4-DIP insets -> item spans 4..276.
+    let general = cx
         .debug_bounds(leak(nav_selector(Page::General)))
         .expect("a General item");
-    let right = f32::from(item.right());
-    assert!(right <= 220.0 && right > 180.0, "the item ends at {right}");
+    let keys = cx
+        .debug_bounds(leak(nav_selector(Page::Shortcuts)))
+        .expect("a Shortcuts item");
+    assert_eq!(f32::from(general.left()), 4.0);
+    assert_eq!(f32::from(general.right()), 276.0);
+    assert_eq!(f32::from(general.size.height), 36.0);
+    assert_eq!(f32::from(keys.top() - general.top()), 40.0);
+
+    let pill = cx
+        .debug_bounds(NAV_PILL_SELECTOR)
+        .expect("the navigation pill");
+    assert_eq!(f32::from(pill.size.width), 3.0);
+    assert_eq!(f32::from(pill.size.height), 16.0);
+
+    // Page padding is 36 DIPs inside the layer (1-DIP left border at x = 280).
+    let title = cx
+        .debug_bounds(leak(page_selector(Page::General)))
+        .expect("the General title block");
+    assert_eq!(f32::from(title.left()), 281.0);
+    let summary = cx
+        .debug_bounds(leak(setting_selector("general.summary.card")))
+        .or_else(|| cx.debug_bounds(leak(setting_selector("general.tray_icon"))));
+    if let Some(card) = summary {
+        assert!(
+            f32::from(card.left()) >= 281.0 + 36.0,
+            "content respects 36-DIP page padding: {card:?}"
+        );
+    }
+
+    // Below 860 DIPs: 220-DIP pane with 4-DIP insets -> item spans 4..216.
+    cx.simulate_resize(size(px(760.0), px(700.0)));
+    draw(cx);
+    let narrow = cx
+        .debug_bounds(leak(nav_selector(Page::General)))
+        .expect("a General item at narrow width");
+    assert_eq!(f32::from(narrow.left()), 4.0);
+    assert_eq!(f32::from(narrow.right()), 216.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The overlay scrollbar stays hidden at rest, shows a 2-DIP panning thumb while scrolling,
+/// expands to a 12-DIP track with a 6-DIP thumb after a 400 ms hover, and rests with zero
+/// animation frames after hiding.
+#[gpui::test]
+fn settings_overlay_scrollbar_pans_expands_and_rests_idle(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point};
+    use snip_ui::settings::PAGE_SCROLLBAR_SELECTOR;
+
+    let core = FakeCore::start();
+    let (dir, path) = scratch("winui-scrollbar", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+
+    let thumb_sel = leak(format!("{PAGE_SCROLLBAR_SELECTOR}.thumb"));
+    let track_sel = leak(format!("{PAGE_SCROLLBAR_SELECTOR}.track"));
+
+    // Hidden at rest before scrolling or hovering.
+    assert!(cx.debug_bounds(thumb_sel).is_none(), "thumb hidden at rest");
+    assert!(cx.debug_bounds(track_sel).is_none(), "track hidden at rest");
+
+    // Scroll triggers 2-DIP panning thumb (no expanded track).
+    cx.simulate_mouse_move(point(px(600.0), px(400.0)), None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position: point(px(600.0), px(400.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+        ..Default::default()
+    });
+    cx.executor().advance_clock(Duration::from_millis(100));
+    draw(cx);
+    let panning = cx.debug_bounds(thumb_sel).expect("panning thumb visible");
+    assert_eq!(f32::from(panning.size.width), 2.0);
+    assert!(cx.debug_bounds(track_sel).is_none(), "track stays hidden");
+
+    // Hovering the 12-DIP scrollbar zone expands to 12-DIP track + 6-DIP thumb after 400+167 ms.
+    let bar = cx
+        .debug_bounds(PAGE_SCROLLBAR_SELECTOR)
+        .expect("scrollbar hit zone");
+    assert_eq!(f32::from(bar.size.width), 12.0);
+    cx.simulate_mouse_move(bar.center(), None, Modifiers::default());
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_millis(600));
+    draw(cx);
+    let track = cx.debug_bounds(track_sel).expect("expanded track visible");
+    assert_eq!(f32::from(track.size.width), 12.0);
+    let expanded = cx.debug_bounds(thumb_sel).expect("expanded thumb visible");
+    assert_eq!(f32::from(expanded.size.width), 6.0);
+
+    // Leaving the scrollbar contracts and hides after 2 s, leaving zero frames requested.
+    cx.simulate_mouse_move(point(px(500.0), px(400.0)), None, Modifiers::default());
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.update(|window, cx| {
+        let _ = window.simulate_next_frame(cx);
+    });
+    draw(cx);
+    assert!(cx.debug_bounds(thumb_sel).is_none(), "thumb hidden again");
+    assert!(cx.debug_bounds(track_sel).is_none(), "track hidden again");
+    assert_eq!(
+        cx.update(|window, cx| window.simulate_next_frame(cx)),
+        0,
+        "zero frames requested at rest"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

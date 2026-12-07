@@ -45,6 +45,7 @@ use crate::widgets::icon::{AppIcon, glyph};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, keys_of_shortcut};
 use crate::widgets::motion::{Fold, kept};
+use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 
 /// The page's title.
@@ -448,33 +449,43 @@ impl Render for FirstRunPage {
                 0,
                 since,
             ))
-            .child(SmoothScroll::new(
-                "first-run-scroll",
-                &self.body_scroll,
+            .child(
                 div()
-                    .id("first-run-body")
-                    .debug_selector(|| BODY_SELECTOR.into())
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .track_scroll(&self.body_scroll)
-                    .overflow_y_scroll()
-                    .child(
+                    .w_full()
+                    .child(SmoothScroll::new(
+                        "first-run-scroll",
+                        &self.body_scroll,
                         div()
-                            .debug_selector(|| CONTENT_SELECTOR.into())
-                            .flex()
-                            .flex_col()
-                            .gap(px(CARD_GAP))
-                            .px(px(PAD_X))
-                            .pb(px(16.0))
-                            .children(
-                                keys.into_iter()
-                                    .chain(everywhere)
-                                    .enumerate()
-                                    .map(|(ix, row)| staggered(row, ix + 1, since)),
+                            .id("first-run-body")
+                            .debug_selector(|| BODY_SELECTOR.into())
+                            .relative()
+                            .size_full()
+                            .track_scroll(&self.body_scroll)
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .debug_selector(|| CONTENT_SELECTOR.into())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(CARD_GAP))
+                                    .px(px(PAD_X))
+                                    .pb(px(16.0))
+                                    .children(
+                                        keys.into_iter()
+                                            .chain(everywhere)
+                                            .enumerate()
+                                            .map(|(ix, row)| staggered(row, ix + 1, since)),
+                                    ),
                             ),
-                    ),
-            ))
+                    ))
+                    .child(ScrollBar::vertical(
+                        "first-run-scrollbar",
+                        &self.body_scroll,
+                    )),
+            )
             .child(
                 div()
                     .relative()
