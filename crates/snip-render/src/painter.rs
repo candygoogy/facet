@@ -108,7 +108,7 @@ impl Dashes {
 const LAYOUTS: usize = 64;
 /// How many layouts of texts that change from frame to frame ([`Painter::text_passing`]) a
 /// [`FormatCache`] keeps, apart from the others.
-const PASSING: usize = 4;
+const PASSING: usize = 8;
 /// How many geometries a [`FormatCache`] keeps ([`Painter::geometry`]).
 const GEOMETRIES: usize = 16;
 /// The mitre limit of [`Painter::polyline_dashed`]'s joins, in half widths of the line.
@@ -177,7 +177,7 @@ pub(crate) fn measure_width(s: &str, style: &TextStyle) -> Option<f32> {
         }
         let layout = cache
             .as_mut()?
-            .layout(s, style, None, (f32::MAX, f32::MAX), false)
+            .layout(s, style, None, (f32::MAX, f32::MAX), true)
             .ok()?;
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
         // SAFETY: `metrics` is a live local the call fills in.
@@ -225,7 +225,7 @@ impl SharedFormats {
     /// (`fit` `None`, as [`Painter::text`]) or fitted (as [`Painter::text_lines`]). Made
     /// once and kept while it is used: among the [`PASSING`] texts that change from frame
     /// to frame when `passing`, else among the [`LAYOUTS`] others.
-    fn layout(
+    pub(crate) fn layout(
         &mut self,
         s: &str,
         style: &TextStyle,
@@ -1783,19 +1783,42 @@ impl<'a> Painter<'a> {
     /// `radius`, with smooth edges. Should the clip shape fail, `f` paints unclipped and
     /// [`Painter::finish`] reports it.
     pub fn clip_round_rect(&mut self, r: RectF, radius: f32, f: impl FnOnce(&mut Painter<'a>)) {
+        self.clip_round_rect_alpha(r, radius, 1.0, f);
+    }
+
+    /// Paints with `f`, clipped to `r` with corners rounded to `radius` and composited at
+    /// `opacity` (`0.0..=1.0`) in a single Direct2D layer. The mask geometry is cached by
+    /// size and corner radius `(w, h, radius)` and translated via `maskTransform`, so moving
+    /// panels (such as the Ctrl-lens during drags) reuse one geometry without rebuilding it.
+    pub fn clip_round_rect_alpha(
+        &mut self,
+        r: RectF,
+        radius: f32,
+        opacity: f32,
+        f: impl FnOnce(&mut Painter<'a>),
+    ) {
+        let w = (r.right - r.left).max(0.0);
+        let h = (r.bottom - r.top).max(0.0);
         let key = [
             CLIP_RR_GEOMETRY,
-            r.left.to_bits(),
-            r.top.to_bits(),
-            r.right.to_bits(),
-            r.bottom.to_bits(),
+            w.to_bits(),
+            h.to_bits(),
             radius.to_bits(),
             0,
             0,
+            0,
+            0,
         ];
+        let local = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: w,
+            bottom: h,
+        };
         let Some(shape) = self.geometry(key, |factory| {
             // SAFETY: a plain value into a live factory.
-            unsafe { factory.CreateRoundedRectangleGeometry(&rounded(r, radius)) }.map(Into::into)
+            unsafe { factory.CreateRoundedRectangleGeometry(&rounded(local, radius)) }
+                .map(Into::into)
         }) else {
             f(self);
             return;
@@ -1805,12 +1828,14 @@ impl<'a> Painter<'a> {
             geometricMask: ManuallyDrop::new(Some(shape)),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Default::default(),
-            opacity: 1.0,
+            opacity: opacity.clamp(0.0, 1.0),
             opacityBrush: ManuallyDrop::new(None),
             layerOptions: D2D1_LAYER_OPTIONS1_NONE,
         };
         params.maskTransform.M11 = 1.0;
         params.maskTransform.M22 = 1.0;
+        params.maskTransform.M31 = r.left;
+        params.maskTransform.M32 = r.top;
         // SAFETY: pushed and popped around `f`; the layer keeps its own reference to the
         // shape while it is pushed.
         unsafe { self.target.res.ctx.PushLayer(&params, None) };
@@ -1998,6 +2023,27 @@ mod tests {
         assert_ne!(get(&mut p, 2), a);
         drop(get);
         assert_eq!(made, 2);
+        p.finish().unwrap();
+    }
+
+    #[test]
+    fn clip_round_rect_reuses_one_geometry_across_positions() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut t = r.offscreen(Size { w: 128, h: 128 }).unwrap();
+        let mut p = t.begin().unwrap();
+        for i in 0..8 {
+            let off = (i * 5) as f32;
+            let box_r = RectF {
+                left: off,
+                top: off,
+                right: off + 40.0,
+                bottom: off + 40.0,
+            };
+            p.clip_round_rect(box_r, 8.0, |p| {
+                p.fill_rect(box_r, [0xff, 0x80, 0x40, 0xff]);
+            });
+        }
+        assert_eq!(p.target.res.formats.shared.borrow().geometries.len(), 1);
         p.finish().unwrap();
     }
 }

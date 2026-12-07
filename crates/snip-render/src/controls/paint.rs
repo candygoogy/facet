@@ -756,12 +756,6 @@ pub(crate) fn dividers(bar: &Bar, clusters_only: bool) -> Vec<RectF> {
         .collect()
 }
 
-/// [`dividers`], each with the button on its left: what tells one divider apart while the
-/// capture bar morphs ([`Motion::bar_morph`]).
-fn dividers_after(bar: &Bar, clusters_only: bool) -> Vec<(ControlId, RectF)> {
-    dividers_iter(bar, clusters_only).collect()
-}
-
 /// Zero-allocation iterator over `(left_button_id, divider_rect)` pairs for `bar`.
 fn dividers_iter(bar: &Bar, clusters_only: bool) -> impl Iterator<Item = (ControlId, RectF)> + '_ {
     let m = Metrics::at(bar.scale_percent);
@@ -822,6 +816,11 @@ pub(crate) fn paint_record_morph(
     let to = &*morph.to;
     let panel = morph.panel();
     let wide = from.rect.union(&to.rect);
+    let wide_bar = if from.rect.width() >= to.rect.width() {
+        from.rect
+    } else {
+        to.rect
+    };
     let painter = Painting {
         bar: to,
         t: theme(dark),
@@ -835,7 +834,7 @@ pub(crate) fn paint_record_morph(
         glyph_fade: None,
         mark_reach: None,
     };
-    painter.morphing_panel(p, panel, wide);
+    painter.morphing_panel(p, panel, wide, (wide_bar.width(), wide_bar.height()));
 
     let t = morph.t.clamp(0.0, 1.0);
     let from_start_bar = from.controls.iter().any(|c| c.id == ControlId::RecStart);
@@ -908,6 +907,11 @@ pub(crate) fn paint_strip_morph(
     let from = &*morph.from;
     let panel = morph.panel(to);
     let wide = from.rect.union(&to.rect);
+    let wide_bar = if from.rect.width() >= to.rect.width() {
+        from.rect
+    } else {
+        to.rect
+    };
     let painter = Painting {
         bar: to,
         t: theme(dark),
@@ -921,7 +925,7 @@ pub(crate) fn paint_strip_morph(
         glyph_fade: None,
         mark_reach: None,
     };
-    painter.morphing_panel(p, panel, wide);
+    painter.morphing_panel(p, panel, wide, (wide_bar.width(), wide_bar.height()));
 
     let t = morph.t.clamp(0.0, 1.0);
     let out_alpha = (1.0 - t * 2.1).clamp(0.0, 1.0);
@@ -1099,56 +1103,54 @@ impl Painting<'_> {
             } else {
                 bar.rect
             };
-            self.morphing_panel(p, panel, wide);
+            self.morphing_panel(p, panel, wide, (wide.width(), wide.height()));
         }
         let icon_style = self.icon_style();
         let has = |b: &Bar, id: ControlId| b.controls.iter().any(|c| c.id == id);
-        let staying: Vec<Control> = bar
-            .controls
-            .iter()
-            .filter_map(|c| {
-                let rect = morph.place(c)?;
-                Some(Control { rect, ..c.clone() })
-            })
-            .collect();
         p.clip(panel, |p| {
-            if let Some((first, last)) = switch_span(&staying) {
+            let mut switches = bar
+                .controls
+                .iter()
+                .filter(|c| is_switch(c.id))
+                .filter_map(|c| morph.place(c));
+            if let Some(first) = switches.next() {
+                let last = switches.next_back().unwrap_or(first);
                 let track = RectF {
-                    left: first.rect.left as f32,
-                    top: first.rect.top as f32,
-                    right: last.rect.right as f32,
-                    bottom: first.rect.bottom as f32,
+                    left: first.left as f32,
+                    top: first.top as f32,
+                    right: last.right as f32,
+                    bottom: first.bottom as f32,
                 }
                 .grow(m.track_padding as f32);
                 p.fill_round_rect(track, self.px(TRACK_RADIUS_DIP), t.track);
             }
-            let before = dividers_after(from, self.clusters_only);
-            let now = dividers_after(bar, self.clusters_only);
-            for (id, line) in &now {
-                match before.iter().find(|(old, _)| old == id) {
+            for (id, line) in dividers_iter(bar, self.clusters_only) {
+                match dividers_iter(from, self.clusters_only).find(|(old, _)| *old == id) {
                     Some((_, old)) => {
                         let left = (old.left + (line.left - old.left) * morph.t).round();
                         let moved = RectF {
                             left,
                             right: left + (line.right - line.left),
-                            ..*line
+                            ..line
                         };
                         p.fill_rect(moved, t.divider);
                     }
-                    None => p.fill_rect(*line, fade(t.divider, morph.fade)),
+                    None => p.fill_rect(line, fade(t.divider, morph.fade)),
                 }
             }
-            for (_, line) in before
-                .iter()
-                .filter(|(id, _)| !now.iter().any(|(n, _)| n == id))
+            for (_, line) in dividers_iter(from, self.clusters_only)
+                .filter(|(id, _)| !dividers_iter(bar, self.clusters_only).any(|(n, _)| n == *id))
             {
-                p.fill_rect(*line, fade(t.divider, 1.0 - morph.fade));
+                p.fill_rect(line, fade(t.divider, 1.0 - morph.fade));
             }
             if let Some(pill) = morph.pill(bar) {
                 self.raised(p, pill, 1.0);
             }
-            for c in &staying {
-                self.button_with(p, c, &icon_style, false);
+            for c in &bar.controls {
+                if let Some(rect) = morph.place(c) {
+                    let moved = Control { rect, ..c.clone() };
+                    self.button_with(p, &moved, &icon_style, false);
+                }
             }
             let reach = |c: &Control| RectF::from(c.rect).grow(self.px(SHADOW_REACH_DIP));
             for c in bar.controls.iter().filter(|c| !has(from, c.id)) {
@@ -1164,15 +1166,21 @@ impl Painting<'_> {
         self.bar_menu(p, &icon_style);
     }
 
-    /// The panel of a bar closing up or widening, at `r` between its two widths, the wider
-    /// at `wide`: its shadow is the wider panel's, kept in the backdrop, in two halves (its
-    /// left end from the left, its right end from the right), and its acrylic is blurred
-    /// for the wider panel once, so a frame makes neither anew.
-    fn morphing_panel(&self, p: &mut Painter<'_>, r: RectF, wide: Rect) {
+    /// The panel of a bar closing up or widening, at `r` between its two widths, with
+    /// acrylic cached over `backdrop_area` and its split-half shadow reused at `shadow_size`
+    /// (the wider of the two bars, already cached in `backdrop`), so no morph frame rebuilds
+    /// a shadow bitmap.
+    fn morphing_panel(
+        &self,
+        p: &mut Painter<'_>,
+        r: RectF,
+        backdrop_area: Rect,
+        shadow_size: (u32, u32),
+    ) {
         let t = self.t;
         let scale = self.bar.scale_percent;
         let radius = self.px(BAR_RADIUS_DIP);
-        let width = wide.width() as f32;
+        let width = shadow_size.0 as f32;
         let reach = self.px(SHADOW_REACH_DIP);
         let mid = ((r.left + r.right) / 2.0).round();
         let band = |left: f32, right: f32| RectF {
@@ -1187,19 +1195,19 @@ impl Painting<'_> {
                 right: r.left + width,
                 ..r
             };
-            p.soft_shadow(self.backdrop, whole, radius, &layers, 1.0);
+            p.soft_shadow_sized(self.backdrop, whole, shadow_size, radius, &layers, 1.0);
         });
         p.clip(band(mid, r.right + reach), |p| {
             let whole = RectF {
                 left: r.right - width,
                 ..r
             };
-            p.soft_shadow(self.backdrop, whole, radius, &layers, 1.0);
+            p.soft_shadow_sized(self.backdrop, whole, shadow_size, radius, &layers, 1.0);
         });
         let sigma = t.acrylic.blur_dip * scale as f32 / 100.0;
         let acrylic = self
             .under
-            .is_some_and(|u| p.acrylic(u, r, radius, wide, &t.acrylic, sigma));
+            .is_some_and(|u| p.acrylic(u, r, radius, backdrop_area, &t.acrylic, sigma));
         if !acrylic {
             p.fill_round_rect(r, radius, t.solid);
         }

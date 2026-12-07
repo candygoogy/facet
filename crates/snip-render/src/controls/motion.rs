@@ -737,6 +737,12 @@ impl Motion {
         exiting_marks_fade: None,
     };
 
+    /// A `'static` reference to [`Motion::SETTLED`], for borrowed [`crate::OverlayView::motion`].
+    pub fn settled() -> &'static Motion {
+        static SETTLED_REF: Motion = Motion::SETTLED;
+        &SETTLED_REF
+    }
+
     /// The glyph `id` had and how far its change is, while its glyph cross-fades.
     pub(crate) fn glyph_fade(&self, id: ControlId) -> Option<(ControlId, char, f32)> {
         self.glyph_fades.iter().find(|g| g.0 == id).copied()

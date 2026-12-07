@@ -35,8 +35,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Point, Rect, Size};
@@ -400,6 +400,9 @@ impl Preview {
         let preview = Preview { shared };
 
         if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
+            if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
+                let _ = target.frame_ready();
+            }
             // On error, dropping `preview` hides the window and destroys it.
             paint(&mut inner)?;
         }
@@ -517,6 +520,9 @@ impl Preview {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
         let preview = Preview { shared };
         if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
+            if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
+                let _ = target.frame_ready();
+            }
             // Now, as the window may have taken a new height: the old content over the new
             // card's surface. On error, dropping `preview` hides the window and destroys it.
             paint(&mut inner)?;
@@ -681,20 +687,50 @@ impl Picture {
     }
 }
 
-/// Starts making `picture` for `room` on a worker thread; it comes on the returned channel
-/// (made here if no thread can start).
+struct CardPictureJob {
+    picture: Picture,
+    room: Size,
+    tx: mpsc::SyncSender<Bitmap>,
+}
+
+/// Persistent lazy worker thread for corner-card thumbnail generation, avoiding a per-card
+/// OS thread spawn while keeping zero threads alive until a preview card is shown.
+fn card_picture_worker() -> Option<&'static Sender<CardPictureJob>> {
+    static WORKER: OnceLock<Option<Sender<CardPictureJob>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<CardPictureJob>();
+            let spawned = std::thread::Builder::new()
+                .name("snip-card-picture".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let _ = job.tx.send(job.picture.make(job.room));
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(tx),
+                Err(_) => None,
+            }
+        })
+        .as_ref()
+}
+
+/// Starts making `picture` for `room` on a persistent worker thread; it comes on the
+/// returned channel (made here if no thread can start).
 fn picture_later(picture: Picture, room: Size) -> Receiver<Bitmap> {
     let (tx, rx) = mpsc::sync_channel(1);
-    let work = picture.clone();
-    let sent = tx.clone();
-    let spawned = std::thread::Builder::new()
-        .name("snip-card-picture".into())
-        .spawn(move || {
-            let _ = sent.send(work.make(room));
-        });
-    if spawned.is_err() {
-        let _ = tx.send(picture.make(room));
+    if let Some(worker) = card_picture_worker()
+        && worker
+            .send(CardPictureJob {
+                picture: picture.clone(),
+                room,
+                tx: tx.clone(),
+            })
+            .is_ok()
+    {
+        return rx;
     }
+    let _ = tx.send(picture.make(room));
     rx
 }
 
@@ -1124,8 +1160,15 @@ fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<Pr
             }
         }
     }
-    if ended.is_none() && inner.stale && paint(inner).is_err() {
-        return Some(PreviewAction::Dismissed);
+    if ended.is_none() && inner.stale {
+        let ready = inner
+            .host
+            .as_mut()
+            .and_then(Host::target_mut)
+            .is_none_or(|t| t.frame_waitable().is_none() || t.frame_ready());
+        if ready && paint(inner).is_err() {
+            return Some(PreviewAction::Dismissed);
+        }
     }
     ended
 }

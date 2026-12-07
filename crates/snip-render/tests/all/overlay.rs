@@ -135,7 +135,7 @@ fn with_selected<T>(
         size_label: Some("301 x 201".to_string()),
         dark,
         accent: [0xd4, 0x78, 0x00, 0xff],
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop: &Backdrop::new(0.6),
         transparency: true,
         exiting,
@@ -232,7 +232,7 @@ fn with_no_windows<T>(
         size_label: None,
         dark,
         accent: [0xd4, 0x78, 0x00, 0xff],
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop: &Backdrop::new(0.6),
         transparency,
         exiting: false,
@@ -303,7 +303,7 @@ fn overlay_no_windows_picture() {
         size_label: None,
         dark: true,
         accent: [0xd4, 0x78, 0x00, 0xff],
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop: &Backdrop::new(0.6),
         transparency: false,
         exiting: false,
@@ -451,7 +451,7 @@ fn bar_on_desktop_with(
         size_label: None,
         dark,
         accent: design_accent(dark),
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop: &Backdrop::new(0.6),
         transparency: true,
         exiting: false,
@@ -600,7 +600,7 @@ fn bar_over_the_selection_picture() {
         size_label: None,
         dark: false,
         accent: design_accent(false),
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop: &Backdrop::new(0.6),
         transparency: true,
         exiting: false,
@@ -646,6 +646,10 @@ fn misclick_picture(dark: bool) -> Bitmap {
         MONITOR,
         100,
     );
+    let motion = Motion {
+        border_flash: Some(1.0),
+        ..Motion::SETTLED
+    };
     let view = OverlayView {
         selection: &selection,
         bar: &bar,
@@ -656,10 +660,7 @@ fn misclick_picture(dark: bool) -> Bitmap {
         size_label: None,
         dark,
         accent: design_accent(dark),
-        motion: Motion {
-            border_flash: Some(1.0),
-            ..Motion::SETTLED
-        },
+        motion: &motion,
         backdrop: &Backdrop::new(0.5),
         transparency: true,
         exiting: false,
@@ -794,7 +795,7 @@ fn view<'a>(
         size_label,
         dark: false,
         accent: design_accent(false),
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop,
         transparency: true,
         exiting: false,
@@ -1007,7 +1008,7 @@ fn with_extractor<T>(
         size_label: None,
         dark,
         accent: design_accent(dark),
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop: &Backdrop::new(0.6),
         transparency: true,
         exiting: false,
@@ -1154,7 +1155,7 @@ fn with_toast<'a>(
         size_label: view.size_label.clone(),
         dark: view.dark,
         accent: view.accent,
-        motion: view.motion.clone(),
+        motion: view.motion,
         backdrop: view.backdrop,
         transparency: view.transparency,
         exiting: view.exiting,
@@ -1347,7 +1348,7 @@ fn with_toolbar<T>(
         size_label: None,
         dark,
         accent: design_accent(dark),
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop: &Backdrop::new(0.6),
         transparency: true,
         exiting: false,
@@ -1471,7 +1472,7 @@ fn with_picker_bar<T>(
         size_label: None,
         dark,
         accent: design_accent(dark),
-        motion,
+        motion: &motion,
         backdrop: &Backdrop::new(0.6),
         transparency: true,
         exiting: false,
@@ -1675,11 +1676,12 @@ fn toast_previews() {
         ];
         assert!(frames[2].0.is_none(), "gone 167 ms after the flyout opened");
         for (i, (toast, flyout, reveal)) in frames.into_iter().enumerate() {
+            let motion = Motion {
+                flyout_reveal: reveal,
+                ..Motion::SETTLED
+            };
             let v = OverlayView {
-                motion: Motion {
-                    flyout_reveal: reveal,
-                    ..Motion::SETTLED
-                },
+                motion: &motion,
                 markup: MarkupView {
                     toast,
                     flyout,
@@ -1860,10 +1862,11 @@ fn magnet_frame(
     let mut v = view(selection, bar, monitor, backdrop, label);
     v.dark = dark;
     v.accent = design_accent(dark);
-    v.motion = Motion {
+    let motion = Motion {
         marks,
         ..Motion::SETTLED
     };
+    v.motion = &motion;
     v.markup.label_fade = marks.label_fade;
     paint(r, monitor.bounds, |p| paint_overlay(p, image, &v))
 }
@@ -1925,10 +1928,11 @@ fn magnet_pictures() {
         };
         assert_eq!(hole, line);
         let mut v = view(&selection, &bar, &monitor, &backdrop, None);
-        v.motion = Motion {
+        let motion = Motion {
             marks: m,
             ..Motion::SETTLED
         };
+        v.motion = &motion;
         let d = layered_difference(&r, &image, &v);
         assert!(d <= 2, "mid-flight: off by {d}");
         assert_picture(&format!("magnet-glide-{theme}"), &sheet(&glide, 3));

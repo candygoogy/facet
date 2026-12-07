@@ -50,9 +50,9 @@ pub struct OverlayView<'a> {
     pub dark: bool,
     /// Windows' accent colour, `[b, g, r, a]`.
     pub accent: [u8; 4],
-    /// The bars' animations now ([`Motion::SETTLED`] when none runs): the menu revealed
+    /// The bars' animations now (`&Motion::SETTLED` when none runs): the menu revealed
     /// while it opens, buttons of both bars blending.
-    pub motion: Motion,
+    pub motion: &'a Motion,
     /// Where the bars keep their blurred backdrops and shadows between frames: one per
     /// frozen picture, made with the dim `dim` rises to.
     pub backdrop: &'a Backdrop,
@@ -755,7 +755,7 @@ fn paint_overlay_in(
         // counting record bar's exact rectangle.
         if let Some(morph) = &view.motion.record_morph {
             let reach = dip_to_px(BAR_REACH_DIP, morph.to.scale_percent);
-            if touches(grow_px(morph.from.rect.union(&morph.to.rect), reach)) {
+            if touches(grow_px(outer(morph.panel()), reach)) {
                 paint_record_morph(p, morph, view.dark, view.accent, view.backdrop, under);
             }
         }
@@ -1059,20 +1059,22 @@ fn paint_overlay_in(
         return;
     }
 
-    let m = &view.motion;
+    let m = view.motion;
     let bar_reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
     let main_bar_touches = (!m.bar_away
-        && (touches(grow_px(view.bar.rect, bar_reach))
-            || (view.bar.menu_open() && touches(grow_px(view.bar.menu.rect, bar_reach)))))
+        && (touches(grow_px(
+            m.bar_morph
+                .as_ref()
+                .filter(|mo| mo.of(view.bar))
+                .map_or(view.bar.rect, |mo| outer(mo.panel(view.bar))),
+            bar_reach,
+        )) || (view.bar.menu_open() && touches(grow_px(view.bar.menu.rect, bar_reach)))))
         || m.menu_ghost
             .as_ref()
             .is_some_and(|(g, _)| touches(grow_px(g.rect, bar_reach)))
         || m.bar_ghost
             .as_ref()
-            .is_some_and(|(g, _)| touches(grow_px(g.rect, bar_reach)))
-        || m.bar_morph
-            .as_ref()
-            .is_some_and(|mo| touches(grow_px(mo.from.rect, bar_reach)));
+            .is_some_and(|(g, _)| touches(grow_px(g.rect, bar_reach)));
     if main_bar_touches {
         paint_main_bar(
             p,
@@ -1116,7 +1118,7 @@ fn paint_overlay_in(
     if let Some(strip) = view.strip {
         let strip_reach = dip_to_px(BAR_REACH_DIP, strip.scale_percent);
         if let Some(morph) = &m.toolbar_morph {
-            if touches(grow_px(morph.from.rect.union(&strip.rect), strip_reach)) {
+            if touches(grow_px(outer(morph.panel(strip)), strip_reach)) {
                 paint_strip_morph(p, morph, strip, view.dark, accent, view.backdrop, under);
             }
         } else if touches(grow_px(strip.rect, strip_reach)) {
@@ -1323,6 +1325,17 @@ fn paint_drawing(
 /// on the toolbar's first frame (about half a millisecond at 4K on a graphics card,
 /// measured 2026-11-22 for a smaller strip).
 pub fn prepare_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    prepare_overlay_with(p, frozen_part, view, RecordAction::Hidden);
+}
+
+/// Like [`prepare_overlay`], passing the session's active [`RecordAction`] so combined
+/// capture mode warms the exact wider Quick markup toolbar shadows too.
+pub fn prepare_overlay_with(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    record: RecordAction,
+) {
     let mut bar = view.bar.clone();
     bar.menu.open = true;
     let monitor = Monitor {
@@ -1340,7 +1353,7 @@ pub fn prepare_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayV
             false,
             false,
             text,
-            RecordAction::Hidden,
+            record,
         );
         let at = place_toolbar(
             view.monitor,
@@ -1956,15 +1969,29 @@ fn label_area(r: RectF) -> Rect {
 /// shadows.
 fn bar_areas(view: &OverlayView<'_>) -> [Option<Rect>; BAR_AREAS] {
     let reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
-    let m = &view.motion;
+    let m = view.motion;
     let flyout = |f: &Flyout| grow_px(f.rect, dip_to_px(BAR_REACH_DIP, f.scale_percent));
     // A bar that is away paints nothing but its ghost.
     let bar = (!m.bar_away).then_some(view.bar);
     [
-        bar.map(|b| grow_px(b.rect, reach)),
+        bar.map(|b| {
+            let rect = m
+                .bar_morph
+                .as_ref()
+                .filter(|mo| mo.of(b))
+                .map_or(b.rect, |mo| outer(mo.panel(b)));
+            grow_px(rect, reach)
+        }),
         bar.filter(|b| b.menu_open())
             .map(|b| grow_px(b.menu.rect, reach)),
-        view.strip.map(|strip| grow_px(strip.rect, reach)),
+        view.strip.map(|strip| {
+            let strip_reach = dip_to_px(BAR_REACH_DIP, strip.scale_percent);
+            let rect = m
+                .toolbar_morph
+                .as_ref()
+                .map_or(strip.rect, |mo| outer(mo.panel(strip)));
+            grow_px(rect, strip_reach)
+        }),
         view.markup.flyout.map(flyout),
         view.markup.tooltip.map(|t| grow_px(t.rect, reach)),
         view.markup
@@ -1985,21 +2012,21 @@ fn bar_areas(view: &OverlayView<'_>) -> [Option<Rect>; BAR_AREAS] {
             .as_ref()
             .and_then(|(t, _)| t.area())
             .map(|a| grow_px(a, reach)),
-        // The capture bar's layout before it morphed, while it closes up.
+        // The capture bar's morph when `bar_away` is true (otherwise tracked in slot 0).
         m.bar_morph
             .as_ref()
-            .map(|morph| grow_px(morph.from.rect, reach)),
+            .filter(|mo| bar.is_none() || !mo.of(view.bar))
+            .map(|morph| grow_px(outer(morph.panel(view.bar)), reach)),
         // Combined capture mode's or standard mode's standing toolbar morphing into the record bar.
-        m.record_morph
-            .as_ref()
-            .map(|morph| grow_px(morph.from.rect.union(&morph.to.rect), reach)),
-        // Standing toolbar morphing in place between Quick mark-up and Start bar.
-        m.toolbar_morph.as_ref().map(|morph| {
-            let area = view
-                .strip
-                .map_or(morph.from.rect, |s| morph.from.rect.union(&s.rect));
-            grow_px(area, reach)
+        m.record_morph.as_ref().map(|morph| {
+            let morph_reach = dip_to_px(BAR_REACH_DIP, morph.to.scale_percent);
+            grow_px(outer(morph.panel()), morph_reach)
         }),
+        // Standing toolbar morphing when `view.strip` is absent (otherwise tracked in slot 2).
+        m.toolbar_morph
+            .as_ref()
+            .filter(|_| view.strip.is_none())
+            .map(|morph| grow_px(morph.from.rect, reach)),
     ]
 }
 
@@ -2043,14 +2070,14 @@ fn bars_look(view: &OverlayView<'_>) -> u64 {
     view.markup.flyout.hash(&mut h);
     view.markup.tooltip.hash(&mut h);
     view.markup.key_tips.hash(&mut h);
-    motion_hash(&view.motion, &mut h);
+    motion_hash(view.motion, &mut h);
     for b in view.motion.blends.iter().chain(&view.motion.flyout_blends) {
         (b.id, b.from, b.t.to_bits()).hash(&mut h);
     }
     for (id, knob) in &view.motion.knobs {
         (id, knob.to_bits()).hash(&mut h);
     }
-    copy_fades_hash(&view.motion, &mut h);
+    copy_fades_hash(view.motion, &mut h);
     h.finish()
 }
 
@@ -2823,7 +2850,7 @@ pub fn warm_up(
         size_label: None,
         dark,
         accent: [0, 0, 0, 0xff],
-        motion: Motion::SETTLED,
+        motion: &Motion::SETTLED,
         backdrop,
         transparency: true,
         exiting: false,

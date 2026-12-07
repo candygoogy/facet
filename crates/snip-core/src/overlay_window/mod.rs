@@ -12,11 +12,13 @@ use std::rc::Rc;
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use snip_capture::{CleanPicture, Frozen, Readback, start_read};
+use snip_capture::{
+    CleanPicture, Frozen, LumaGrid, LumaReadback, Readback, start_luma_read, window_rects_snapshot,
+};
 use snip_draw::{Document, Effect, Style, default_style};
 use snip_geometry::{
-    Bitmap, Handle, MIN_DRAG_PX, Outcome, SAMPLE_LEN_DIP, SnapGate, WindowInfo, add_part,
-    dip_to_px, luma_bgra, snap_edges, snap_start_point,
+    Handle, MIN_DRAG_PX, Outcome, SAMPLE_LEN_DIP, SnapGate, WindowInfo, add_part, dip_to_px,
+    snap_edges, snap_start_point,
 };
 use snip_geometry::{Layout, Mode, Monitor, Point, PointF, Pointer, Rect, Region, Selection, Size};
 use snip_render::{
@@ -24,7 +26,7 @@ use snip_render::{
     ControlId, ControlState, CopiedCheck, FlyoutLooks, Footprint, Image, Layers, LensMotion,
     LensZoom, MarkupView, MenuKey, Motion, OverlayView, PictureLayer, Presence, RecordAction,
     Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SnapGuides, TIP, Target,
-    Tooltip, capture_bar, extractor_bar, prepare_flyout, prepare_overlay, warm_up,
+    Tooltip, capture_bar, extractor_bar, prepare_flyout, prepare_overlay_with, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat};
 use snip_text::QR_TEXT_COPIED;
@@ -383,6 +385,60 @@ const WM_OVERLAY_CLEAN: u32 = WM_APP + 0x43;
 /// Posted to the first window by the scan for windows that hide themselves from screenshots
 /// ([`State::scan_hidden`]): its result is in.
 const WM_OVERLAY_HIDDEN: u32 = WM_APP + 0x44;
+/// Posted to the first window after Frame 1 so bar shadow/backdrop warm-up and deferred
+/// magnetic window-rect collection run off the hotkey-to-overlay critical path.
+const WM_OVERLAY_PREPARE_BARS: u32 = WM_APP + 0x46;
+
+/// Job sent to the persistent background hidden-window scanner thread.
+struct HiddenScanJob {
+    monitors: Vec<Rect>,
+    hwnd: isize,
+    tx: mpsc::Sender<Option<snip_win::HiddenWindow>>,
+}
+
+/// Returns a persistent lazy worker thread for `scan_hidden`, avoiding a per-open OS thread
+/// spawn while keeping zero idle threads until an overlay actually opens.
+fn hidden_scan_worker() -> Option<&'static mpsc::Sender<HiddenScanJob>> {
+    static WORKER: OnceLock<Option<mpsc::Sender<HiddenScanJob>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<HiddenScanJob>();
+            let spawned = std::thread::Builder::new()
+                .name("hidden-window scan".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let started = Instant::now();
+                        let found = snip_win::hidden_window_over_any(&job.monitors);
+                        info!(
+                            ms = snip_capture::ms(started.elapsed()),
+                            found = found.is_some(),
+                            "overlay: scanned for windows that hide themselves"
+                        );
+                        // A closed overlay dropped the receiver: nothing to tell.
+                        if job.tx.send(found).is_ok() {
+                            // SAFETY: posting to a window of this process is allowed from any
+                            // thread; to a window destroyed since, the call fails harmlessly.
+                            let _ = unsafe {
+                                PostMessageW(
+                                    Some(HWND(job.hwnd as *mut core::ffi::c_void)),
+                                    WM_OVERLAY_HIDDEN,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            };
+                        }
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(tx),
+                Err(e) => {
+                    warn!("overlay: cannot start hidden-window scan worker: {e}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
 
 /// Whether handling `msg` may change what UI Automation sees of the overlay (its bars,
 /// the focus, the selection), so the provider's model syncs after it. Not after a
@@ -728,16 +784,16 @@ struct Tip {
     warm: Option<Rect>,
 }
 
-/// Lazily read CPU pixels of the frozen desktop for magnetic edge snapping.
+/// Lazily read 1-byte/px CPU luma of the frozen desktop for magnetic edge snapping.
 #[derive(Default)]
 enum MagneticPixels {
     /// Not started: stays idle when magnetic edges are off or before the first drag.
     #[default]
     Idle,
-    /// GPU read-back in flight, started lazily on the first drag press.
-    Reading(Readback),
-    /// Pixels ready in CPU memory, anchored at `MagneticState::origin`.
-    Ready(Bitmap),
+    /// GPU read-back in flight, started lazily on the first hover/drag.
+    Reading(LumaReadback),
+    /// 1-byte/px luma grid ready in CPU memory, anchored at `MagneticState::origin`.
+    Ready(LumaGrid),
     /// Read-back failed; window-rect snapping continues without retrying.
     Failed,
 }
@@ -818,9 +874,14 @@ struct MagneticState {
     /// Separate hover speed gate so fast cursor sweeps before clicking never catch on edges.
     hover_gate: SnapGate,
     pixels: MagneticPixels,
+    /// Reusable luma byte buffer within the session so `take_clean` invalidation avoids
+    /// re-faulting 8.3 MB at 4K; dropped when the session ends (zero idle memory).
+    spare_luma: Vec<u8>,
     origin: Point,
     /// Desktop window rectangles cached once for this session so mouse moves do not allocate.
     window_rects: Vec<Rect>,
+    /// True when window rects were deferred past Frame 1 and must be populated lazily.
+    rects_deferred: bool,
     guides: Option<SnapGuides>,
     /// Active smooth hover viewfinder state for pre-drag start-corner snapping.
     hover_visual: Option<HoverVisual>,
@@ -844,13 +905,20 @@ struct MagneticState {
 }
 
 impl MagneticState {
-    fn for_windows(windows: &[WindowInfo], layout: &Layout) -> Self {
+    fn for_windows(windows: &[WindowInfo], layout: &Layout, rects_deferred: bool) -> Self {
         let mut window_rects: Vec<Rect> = windows.iter().map(|w| w.bounds).collect();
         window_rects.extend(layout.monitors().iter().map(|m| m.bounds));
         Self {
             window_rects,
+            rects_deferred,
             ..Self::default()
         }
+    }
+
+    fn set_window_rects(&mut self, mut rects: Vec<Rect>, layout: &Layout) {
+        rects.extend(layout.monitors().iter().map(|m| m.bounds));
+        self.window_rects = rects;
+        self.rects_deferred = false;
     }
 
     fn start_pixels(&mut self, frozen: &Frozen, bounds: Rect) {
@@ -861,7 +929,8 @@ impl MagneticState {
             x: bounds.left,
             y: bounds.top,
         };
-        self.pixels = match start_read(frozen, &Region::Rect(bounds)) {
+        let reuse = std::mem::take(&mut self.spare_luma);
+        self.pixels = match start_luma_read(frozen, bounds, reuse) {
             Ok(readback) => MagneticPixels::Reading(readback),
             Err(e) => {
                 warn!("magnetic edges: cannot read frozen screen back: {e}");
@@ -871,11 +940,20 @@ impl MagneticState {
     }
 
     fn invalidate_pixels(&mut self) {
-        if matches!(
-            self.pixels,
-            MagneticPixels::Reading(_) | MagneticPixels::Ready(_)
-        ) {
-            self.pixels = MagneticPixels::Idle;
+        match std::mem::take(&mut self.pixels) {
+            MagneticPixels::Reading(rb) => {
+                let buf = rb.into_buffer();
+                if !buf.is_empty() {
+                    self.spare_luma = buf;
+                }
+            }
+            MagneticPixels::Ready(grid) => {
+                if !grid.luma.is_empty() {
+                    self.spare_luma = grid.luma;
+                }
+            }
+            MagneticPixels::Idle => {}
+            MagneticPixels::Failed => self.pixels = MagneticPixels::Failed,
         }
     }
 
@@ -887,7 +965,7 @@ impl MagneticState {
                 readback.poll()
             };
             match outcome {
-                Ok(Some(picture)) => self.pixels = MagneticPixels::Ready(picture.bitmap),
+                Ok(Some(grid)) => self.pixels = MagneticPixels::Ready(grid),
                 Ok(None) => {}
                 Err(e) => {
                     warn!("magnetic edges: pixel read-back failed: {e}");
@@ -897,9 +975,9 @@ impl MagneticState {
         }
     }
 
-    fn ready_bitmap(&self) -> Option<&Bitmap> {
+    fn ready_luma(&self) -> Option<&LumaGrid> {
         match &self.pixels {
-            MagneticPixels::Ready(b) => Some(b),
+            MagneticPixels::Ready(g) => Some(g),
             MagneticPixels::Idle | MagneticPixels::Reading(_) | MagneticPixels::Failed => None,
         }
     }
@@ -1169,6 +1247,9 @@ struct Session {
     hidden: Option<extractor::NoticeSays>,
     /// That scan's result, until it comes in ([`WM_OVERLAY_HIDDEN`]).
     hidden_scan: Option<mpsc::Receiver<Option<snip_win::HiddenWindow>>>,
+    /// True once `scan_hidden` finished across all monitors and found no display-affinity
+    /// window, so `App::on_read` can skip its redundant UI-thread confirm scan.
+    hidden_scan_clear: bool,
     /// A menu or a flyout was open at the last frame ([`State::messages_give_way`]).
     popup_open: bool,
     /// Windows' hover time when the overlay opened: tooltips show after it.
@@ -1627,6 +1708,8 @@ struct State {
     system_look: Option<SystemLook>,
     /// Snapshot of visible desktop windows for lazy Window-mode switches; tests replace it.
     snapshot_windows: fn() -> Vec<WindowInfo>,
+    /// Whether the most recently closed session's background hidden-window scan finished clean.
+    last_hidden_scan_clear: bool,
 }
 
 /// Cached Windows look & interaction settings shared across captures until a system broadcast
@@ -1776,6 +1859,7 @@ impl Overlay {
             marks_px: 0,
             system_look: None,
             snapshot_windows: snip_capture::window_snapshot,
+            last_hidden_scan_clear: false,
         }));
         let overlay = Overlay { state };
         overlay
@@ -2137,6 +2221,12 @@ impl Overlay {
     /// while it is open or after the result was taken.
     pub fn take_result(&mut self) -> Option<(OverlayResult, Frozen)> {
         self.state.borrow_mut().result.take()
+    }
+
+    /// True when the most recently closed overlay session's background monitor scan finished
+    /// and confirmed no window over the desktop had a capture-hiding display affinity.
+    pub(crate) fn hidden_scan_was_clear(&self) -> bool {
+        self.state.borrow().last_hidden_scan_clear
     }
 
     /// The colour picker's "Copy on click" and its format, from the settings: the next
@@ -2999,9 +3089,10 @@ impl State {
         ));
         markup.set_video(video);
         markup.set_record_sound(self.record_sound.0, self.record_sound.1);
+        self.last_hidden_scan_clear = false;
         self.video_last = video;
         let magnetic = if self.magnetic_edges {
-            MagneticState::for_windows(&windows, &self.layout)
+            MagneticState::for_windows(&windows, &self.layout, windows_deferred)
         } else {
             MagneticState::default()
         };
@@ -3038,6 +3129,7 @@ impl State {
             notice: None,
             hidden: None,
             hidden_scan: None,
+            hidden_scan_clear: false,
             popup_open: false,
             hover_time: look.hover_time,
             focus: None,
@@ -3203,9 +3295,22 @@ impl State {
             let shape = self.set_cursor();
             self.log_pointer(shape, "shown");
             // Now the windows show: made ahead, the menu's first frame and the toolbar's do
-            // not wait for their backdrops. A failure only loses that head start.
-            if let Err(e) = self.prepare_bars() {
-                info!("overlay: preparing the bars failed: {e}");
+            // not wait for their backdrops. In live sessions defer this via a posted message
+            // so Frame 1 and any immediate pointer input are never held up by bar warm-up.
+            if self.test_mode {
+                if let Err(e) = self.prepare_bars() {
+                    info!("overlay: preparing the bars failed: {e}");
+                }
+            } else if let Some(first) = self.windows.first() {
+                // SAFETY: posting to our own live window on this thread.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(first.hwnd),
+                        WM_OVERLAY_PREPARE_BARS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
             }
             let ms =
                 |from: Instant, to: Instant| snip_capture::ms(to.saturating_duration_since(from));
@@ -3253,7 +3358,7 @@ impl State {
     /// a monitor hides itself from screenshots, so the frozen picture shows what is behind
     /// it (or black) there ([`snip_win::hidden_window_over_any`], a few ms). The result
     /// comes back to the first window ([`WM_OVERLAY_HIDDEN`], [`State::take_hidden`]). Not
-    /// for the Text extractor, nor in tests.
+    /// for the Text extractor, nor in tests. Uses one lazy persistent worker thread.
     fn scan_hidden(&mut self) {
         let Some(first) = self.windows.first() else {
             return;
@@ -3262,36 +3367,16 @@ impl State {
         if self.test_mode || s.extractor.is_some() {
             return;
         }
+        let Some(worker) = hidden_scan_worker() else {
+            warn!("overlay: cannot scan for windows that hide themselves: worker unavailable");
+            return;
+        };
         let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
         let hwnd = first.hwnd.0 as isize;
         let (tx, rx) = mpsc::channel();
         s.hidden_scan = Some(rx);
-        let spawned = std::thread::Builder::new()
-            .name("hidden-window scan".into())
-            .spawn(move || {
-                let started = Instant::now();
-                let found = snip_win::hidden_window_over_any(&monitors);
-                info!(
-                    ms = snip_capture::ms(started.elapsed()),
-                    found = found.is_some(),
-                    "overlay: scanned for windows that hide themselves"
-                );
-                // A closed overlay dropped the receiver: nothing to tell.
-                if tx.send(found).is_ok() {
-                    // SAFETY: posting to a window of this process is allowed from any
-                    // thread; to a window destroyed since, the call fails harmlessly.
-                    let _ = unsafe {
-                        PostMessageW(
-                            Some(HWND(hwnd as *mut core::ffi::c_void)),
-                            WM_OVERLAY_HIDDEN,
-                            WPARAM(0),
-                            LPARAM(0),
-                        )
-                    };
-                }
-            });
-        if let Err(e) = spawned {
-            warn!("overlay: cannot scan for windows that hide themselves: {e}");
+        if worker.send(HiddenScanJob { monitors, hwnd, tx }).is_err() {
+            warn!("overlay: cannot queue hidden-window scan");
             s.hidden_scan = None;
         }
     }
@@ -3304,7 +3389,26 @@ impl State {
             return;
         };
         s.hidden_scan = None;
+        s.hidden_scan_clear = found.is_none();
         self.hidden_found(found);
+    }
+
+    /// Populates deferred magnetic window rectangles once, skipping window-title queries.
+    fn ensure_magnetic_rects(&mut self) {
+        let test_mode = self.test_mode;
+        let Some(s) = &mut self.session else { return };
+        if !self.magnetic_edges || !s.magnetic.rects_deferred {
+            return;
+        }
+        let rects = if test_mode {
+            (self.snapshot_windows)()
+                .into_iter()
+                .map(|w| w.bounds)
+                .collect()
+        } else {
+            window_rects_snapshot()
+        };
+        s.magnetic.set_window_rects(rects, &self.layout);
     }
 
     /// What the scan for windows that hide themselves `found`: the notice under the capture
@@ -3467,7 +3571,7 @@ impl State {
                 size_label: None,
                 dark: s.dark,
                 accent: s.accent,
-                motion: Motion::SETTLED,
+                motion: &Motion::SETTLED,
                 backdrop: &w.backdrop,
                 transparency: s.transparency,
                 exiting: false,
@@ -3509,7 +3613,7 @@ impl State {
             size_label: None,
             dark: s.dark,
             accent: s.accent,
-            motion: Motion::SETTLED,
+            motion: &Motion::SETTLED,
             backdrop: &w.backdrop,
             transparency: s.transparency,
             exiting: false,
@@ -3519,11 +3623,18 @@ impl State {
                 ..MarkupView::default()
             },
         };
+        let record = record_action_for(
+            s.unified_overlay,
+            self.video_available,
+            s.video,
+            s.extractor.is_some(),
+            s.selection.mode(),
+        );
         let origin = w.monitor.bounds;
         let started = Instant::now();
         let mut p = w.marks.target.begin()?;
         p.translate(-origin.left as f32, -origin.top as f32, |p| {
-            prepare_overlay(p, image, &view);
+            prepare_overlay_with(p, image, &view, record);
         });
         p.finish()?;
         info!(
@@ -4280,6 +4391,15 @@ impl State {
             }
             WM_OVERLAY_HIDDEN => {
                 self.take_hidden();
+                return Some(LRESULT(0));
+            }
+            WM_OVERLAY_PREPARE_BARS => {
+                if self.session.is_some() {
+                    if let Err(e) = self.prepare_bars() {
+                        info!("overlay: preparing the bars failed: {e}");
+                    }
+                    self.ensure_magnetic_rects();
+                }
                 return Some(LRESULT(0));
             }
             _ => {}
@@ -5080,12 +5200,23 @@ impl State {
             (None, None)
         } else {
             // Ensure pixel read-back is started lazily if not yet initiated.
+            if s.magnetic.rects_deferred {
+                let rects = if test_mode {
+                    (self.snapshot_windows)()
+                        .into_iter()
+                        .map(|w| w.bounds)
+                        .collect()
+                } else {
+                    window_rects_snapshot()
+                };
+                s.magnetic.set_window_rects(rects, &self.layout);
+            }
             if let Some(frozen) = s.frozen.as_ref() {
                 s.magnetic.start_pixels(frozen, bounds);
             }
-            s.magnetic.poll_pixels(on_release || test_mode);
+            s.magnetic.poll_pixels(test_mode);
             let origin = s.magnetic.origin;
-            let bitmap = s.magnetic.ready_bitmap();
+            let luma = s.magnetic.ready_luma();
             let result = snap_edges(
                 anchor,
                 moving,
@@ -5095,10 +5226,8 @@ impl State {
                 sample_len_px,
                 &s.magnetic.window_rects,
                 |x, y| {
-                    let b = bitmap?;
-                    let lx = u32::try_from(x.checked_sub(origin.x)?).ok()?;
-                    let ly = u32::try_from(y.checked_sub(origin.y)?).ok()?;
-                    b.pixel(lx, ly).map(luma_bgra)
+                    let g = luma?;
+                    g.sample(x.checked_sub(origin.x)?, y.checked_sub(origin.y)?)
                 },
             );
             (result.x, result.y)
@@ -5248,6 +5377,17 @@ impl State {
             return had_lock;
         }
 
+        if s.magnetic.rects_deferred {
+            let rects = if test_mode {
+                (self.snapshot_windows)()
+                    .into_iter()
+                    .map(|w| w.bounds)
+                    .collect()
+            } else {
+                window_rects_snapshot()
+            };
+            s.magnetic.set_window_rects(rects, &self.layout);
+        }
         if let Some(frozen) = s.frozen.as_ref() {
             s.magnetic.start_pixels(frozen, bounds);
         }
@@ -5271,17 +5411,15 @@ impl State {
                 y: keep_y.map_or(raw.y, |(y, _)| y),
             };
             let origin = s.magnetic.origin;
-            let bitmap = s.magnetic.ready_bitmap();
+            let luma = s.magnetic.ready_luma();
             let result = snap_start_point(
                 probe,
                 acquire_px,
                 sample_len_px,
                 &s.magnetic.window_rects,
                 |x, y| {
-                    let b = bitmap?;
-                    let lx = u32::try_from(x.checked_sub(origin.x)?).ok()?;
-                    let ly = u32::try_from(y.checked_sub(origin.y)?).ok()?;
-                    b.pixel(lx, ly).map(luma_bgra)
+                    let g = luma?;
+                    g.sample(x.checked_sub(origin.x)?, y.checked_sub(origin.y)?)
                 },
             );
             let (sx, dir_x) = match keep_x {
@@ -5387,6 +5525,7 @@ impl State {
         let scale = self.layout.nearest(raw).scale_percent;
         let bounds = self.layout.virtual_bounds();
         let ctrl_now = (self.ctrl_now)();
+        let test_mode = self.test_mode;
         let Some(s) = &mut self.session else {
             return raw;
         };
@@ -5394,6 +5533,17 @@ impl State {
         s.magnetic.drag_visual = None;
         s.magnetic.synthetic_move = None;
         s.magnetic.hover_gate.end_drag();
+        if s.magnetic.rects_deferred {
+            let rects = if test_mode {
+                (self.snapshot_windows)()
+                    .into_iter()
+                    .map(|w| w.bounds)
+                    .collect()
+            } else {
+                window_rects_snapshot()
+            };
+            s.magnetic.set_window_rects(rects, &self.layout);
+        }
         if let Some(frozen) = s.frozen.as_ref() {
             s.magnetic.start_pixels(frozen, bounds);
         }
@@ -5404,8 +5554,9 @@ impl State {
             s.magnetic.last_snapped = (None, None);
             raw
         } else {
-            // Wait for pixel read-back (already finished if the pointer hovered first).
-            s.magnetic.poll_pixels(true);
+            // Poll without blocking the UI thread in live sessions (already finished if the
+            // pointer hovered first); wait synchronously only in deterministic tests.
+            s.magnetic.poll_pixels(test_mode);
             let acquire_px = dip_to_px(START_SNAP_REACH_DIP, scale).max(1);
             let release_px = dip_to_px(START_SNAP_RELEASE_DIP, scale).max(acquire_px);
             let sample_len_px = dip_to_px(SAMPLE_LEN_DIP, scale).max(1);
@@ -5424,17 +5575,15 @@ impl State {
                     y: keep_y.map_or(raw.y, |(y, _)| y),
                 };
                 let origin = s.magnetic.origin;
-                let bitmap = s.magnetic.ready_bitmap();
+                let luma = s.magnetic.ready_luma();
                 let result = snap_start_point(
                     probe,
                     acquire_px,
                     sample_len_px,
                     &s.magnetic.window_rects,
                     |x, y| {
-                        let b = bitmap?;
-                        let lx = u32::try_from(x.checked_sub(origin.x)?).ok()?;
-                        let ly = u32::try_from(y.checked_sub(origin.y)?).ok()?;
-                        b.pixel(lx, ly).map(luma_bgra)
+                        let g = luma?;
+                        g.sample(x.checked_sub(origin.x)?, y.checked_sub(origin.y)?)
                     },
                 );
                 let (sx, dir_x) = match keep_x {

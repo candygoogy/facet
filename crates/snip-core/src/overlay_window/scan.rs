@@ -451,7 +451,7 @@ fn prepare_chips(s: &Session, windows: &mut [super::Window]) {
             size_label: None,
             dark: s.dark,
             accent: s.accent,
-            motion: Motion::SETTLED,
+            motion: &Motion::SETTLED,
             backdrop: &w.backdrop,
             transparency: s.transparency,
             exiting: false,

@@ -578,7 +578,7 @@ impl State {
                         size_label,
                         dark: s.dark,
                         accent: s.accent,
-                        motion: motion.clone(),
+                        motion: &motion,
                         backdrop: &w.backdrop,
                         transparency: s.transparency,
                         exiting,

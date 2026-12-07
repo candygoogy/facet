@@ -415,6 +415,31 @@ impl Renderer {
         Rc::clone(&self.dev.borrow())
     }
 
+    /// How many lines `s` wraps onto in `style` at `max_w` pixels wide, at most `max_lines`,
+    /// measured directly with DirectWrite without creating an offscreen D2D target.
+    pub(crate) fn wrapped_lines(
+        &self,
+        s: &str,
+        style: &crate::painter::TextStyle,
+        max_w: f32,
+        max_lines: u8,
+    ) -> Result<u8, WinError> {
+        let lines = max_lines.max(1);
+        let line = style.size * 1.5;
+        let fit = Some((lines, line.to_bits()));
+        let box_size = (max_w, line * f32::from(lines));
+        let layout = self
+            .shared_formats
+            .borrow_mut()
+            .layout(s, style, fit, box_size, false)?;
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        // SAFETY: `metrics` is a live local the call fills in.
+        unsafe { layout.GetMetrics(&mut metrics) }.map_err(win("render: wrapped_lines"))?;
+        Ok(u8::try_from(metrics.lineCount)
+            .unwrap_or(lines)
+            .clamp(1, lines))
+    }
+
     /// The backend in use: `Software` after a fallback from `Hardware`.
     pub fn backend(&self) -> Backend {
         self.used.get()
@@ -1724,6 +1749,34 @@ impl Target {
         hr.ok().map_err(win("render: Present"))
     }
 
+    /// Shows what was painted without waiting for the next vblank (`SyncInterval = 0`).
+    /// For windows that share a UI thread with other animated swap chains or pace their own
+    /// frames through a waitable frame latency object or compositor clock. Does nothing for
+    /// an off-screen target.
+    pub fn present_immediate(&mut self) -> Result<(), WinError> {
+        self.pending.map_or(Ok(()), Err)?;
+        self.dev.check()?;
+        if let Some(s) = &self.surface {
+            // SAFETY: a plain call on a live device; the painting has ended.
+            let hr = unsafe { s.device.Commit() };
+            if let Err(e) = &hr
+                && is_loss(e.code().0)
+            {
+                self.dev.mark_lost();
+            }
+            return hr.map_err(win("render: IDCompositionDevice::Commit"));
+        }
+        let Some(w) = &self.window else {
+            return Ok(());
+        };
+        // SAFETY: a live swap chain; painting has ended.
+        let hr = unsafe { w.swap.Present(0, DXGI_PRESENT(0)) };
+        if is_loss(hr.0) {
+            self.dev.mark_lost();
+        }
+        hr.ok().map_err(win("render: Present"))
+    }
+
     /// Waits, for at most `limit`, until the graphics card has done the work submitted so
     /// far on this target's device: its frame just presented is painted, so the compositor
     /// can take it at its next frame. True when it has; false on time-out or a failure.
@@ -1841,26 +1894,43 @@ impl Target {
             right: i32::try_from(self.size.w).unwrap_or(i32::MAX),
             bottom: i32::try_from(self.size.h).unwrap_or(i32::MAX),
         };
-        let mut rects: Vec<RECT> = parts
-            .iter()
-            .filter_map(|r| r.intersect(&bounds))
-            .map(|r| RECT {
+        const STACK_CAP: usize = 16;
+        let mut stack = [RECT::default(); STACK_CAP];
+        let mut count = 0usize;
+        let mut heap: Vec<RECT> = Vec::new();
+        for r in parts.iter().filter_map(|r| r.intersect(&bounds)) {
+            let rect = RECT {
                 left: r.left,
                 top: r.top,
                 right: r.right,
                 bottom: r.bottom,
-            })
-            .collect();
-        if rects.is_empty() {
+            };
+            if heap.is_empty() && count < STACK_CAP {
+                stack[count] = rect;
+                count += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.reserve(parts.len());
+                    heap.extend_from_slice(&stack[..count]);
+                }
+                heap.push(rect);
+            }
+        }
+        let dirty: &mut [RECT] = if heap.is_empty() {
+            &mut stack[..count]
+        } else {
+            &mut heap[..]
+        };
+        if dirty.is_empty() {
             return Ok(());
         }
         let params = DXGI_PRESENT_PARAMETERS {
-            DirtyRectsCount: u32::try_from(rects.len()).unwrap_or(u32::MAX),
-            pDirtyRects: rects.as_mut_ptr(),
+            DirtyRectsCount: u32::try_from(dirty.len()).unwrap_or(u32::MAX),
+            pDirtyRects: dirty.as_mut_ptr(),
             pScrollRect: std::ptr::null_mut(),
             pScrollOffset: std::ptr::null_mut(),
         };
-        // SAFETY: a live swap chain; painting has ended; `params` points at `rects`, which
+        // SAFETY: a live swap chain; painting has ended; `params` points at `dirty`, which
         // outlives the call.
         let hr = unsafe { w.swap.Present1(1, DXGI_PRESENT(0), &params) };
         if is_loss(hr.0) {

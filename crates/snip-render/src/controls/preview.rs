@@ -490,15 +490,13 @@ pub fn fit_clip_lines(
     let width = preview_layout(card, scale_percent, &PreviewNote::None)
         .message
         .width() as f32;
-    let mut target = renderer.offscreen(Size { w: 1, h: 1 })?;
-    let mut p = target.begin()?;
-    w.lines = p.wrapped_lines(
+    w.lines = renderer.wrapped_lines(
         w.line,
         &text_style(scale_percent, 400),
         width,
         MAX_MESSAGE_LINES,
-    );
-    p.finish()
+    )?;
+    Ok(())
 }
 
 /// The card's text at `scale_percent` in `weight`: Body, 14 DIPs.

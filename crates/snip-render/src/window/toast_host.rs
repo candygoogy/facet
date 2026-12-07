@@ -418,6 +418,9 @@ impl Toast {
             entered: false,
         };
         // On error, dropping `toast` hides the window and destroys it.
+        if let Some(target) = toast.host.as_mut().and_then(Host::target_mut) {
+            let _ = target.frame_ready();
+        }
         toast.paint()?;
         transient::show(hwnd);
         // Once more at the first frame now that it shows: a flip-model swap chain may show
@@ -500,6 +503,9 @@ impl Toast {
         };
         self.placed_at = now;
         // Now: the window may have taken a new width.
+        if let Some(target) = self.host.as_mut().and_then(Host::target_mut) {
+            let _ = target.frame_ready();
+        }
         self.paint()?;
         let ms =
             u32::try_from(leave_at.saturating_duration_since(now).as_millis()).unwrap_or(u32::MAX);
@@ -574,9 +580,16 @@ impl Toast {
         transient::apply_placement(hwnd, self.origin.x, self.placed, placed);
         self.placed = placed;
         self.placed_at = now;
-        if self.stale && self.paint().is_err() {
-            self.close();
-            return false;
+        if self.stale {
+            let ready = self
+                .host
+                .as_mut()
+                .and_then(Host::target_mut)
+                .is_none_or(|t| t.frame_waitable().is_none() || t.frame_ready());
+            if ready && self.paint().is_err() {
+                self.close();
+                return false;
+            }
         }
         match &mut self.entrance {
             Some(frames) if !self.entered => {

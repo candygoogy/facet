@@ -4809,48 +4809,50 @@ impl State {
         for area in areas {
             p.clip(RectF::from(area), |p| {
                 p.clear([0, 0, 0, 0]);
-                self.paint_scene(p);
+                self.paint_scene(p, area);
             });
         }
         p.finish()
     }
 
-    fn paint_scene(&self, p: &mut Painter<'_>) {
-        let client = Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        };
+    fn paint_scene(&self, p: &mut Painter<'_>, area: Rect) {
         if !self.mica {
             let base = if self.dark {
                 MICA_BASE_DARK
             } else {
                 MICA_BASE_LIGHT
             };
-            p.fill_rect(RectF::from(client), base);
+            p.fill_rect(RectF::from(area), base);
         }
-        self.paint_canvas_layer(p, Some(Instant::now()));
-        // Scan text's glow round the picture while it reads.
-        p.clip(RectF::from(self.canvas()), |p| {
-            self.paint_scan_glow(p, Instant::now());
-        });
-        // A message's toast over the canvas, under the command row: it comes out from under
-        // the row.
-        if let Some(t) = self.toast_shown() {
-            let scene = self
-                .toast_scene
-                .as_ref()
-                .map(|s| (s.target.as_image(), s.origin));
-            let behind = scene.as_ref().map(|(image, origin)| Behind {
-                image,
-                origin: *origin,
+        let canvas = self.canvas();
+        let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
+        if area.intersect(&canvas).is_some() {
+            self.paint_canvas_layer(p, Some(Instant::now()));
+            // Scan text's glow round the picture while it reads.
+            p.clip(RectF::from(canvas), |p| {
+                self.paint_scan_glow(p, Instant::now());
             });
-            p.clip(RectF::from(self.canvas()), |p| {
-                paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, behind);
-            });
+            // A message's toast over the canvas, under the command row: it comes out from under
+            // the row.
+            if let Some(t) = self.toast_shown()
+                && area.intersect(&t.area()).is_some()
+            {
+                let scene = self
+                    .toast_scene
+                    .as_ref()
+                    .map(|s| (s.target.as_image(), s.origin));
+                let behind = scene.as_ref().map(|(image, origin)| Behind {
+                    image,
+                    origin: *origin,
+                });
+                p.clip(RectF::from(canvas), |p| {
+                    paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, behind);
+                });
+            }
         }
-        if let Some(bar) = self.markup.shown_toolbar() {
+        if let Some(bar) = self.markup.shown_toolbar()
+            && area.intersect(&bar.rect).is_some()
+        {
             // Turning into the crop bar or back: the old buttons blend into the new, inside
             // the row.
             let now = Instant::now();
@@ -4874,6 +4876,7 @@ impl State {
             .picker_leaving
             .as_ref()
             .and_then(|m| m.bar_ghost(Instant::now()))
+            && area.intersect(&grow(ghost.rect, reach)).is_some()
         {
             let scene = self
                 .picker_scene
@@ -4900,7 +4903,10 @@ impl State {
             );
         }
         // The colour picker's bar over the canvas and its toast, under the flyouts.
-        if let Some(k) = &self.picker {
+        if let Some(k) = &self.picker
+            && (area.intersect(&grow(k.bar.rect, reach)).is_some()
+                || (k.bar.menu_open() && area.intersect(&grow(k.bar.menu.rect, reach)).is_some()))
+        {
             let scene = self
                 .picker_scene
                 .as_ref()
@@ -4920,7 +4926,7 @@ impl State {
                 behind,
             );
         }
-        self.paint_over_canvas(p);
+        self.paint_over_canvas(p, area);
     }
 
     /// The canvas with the picture, its drawing, the selected shape's frame and the crop:
@@ -5008,11 +5014,14 @@ impl State {
         });
     }
 
-    /// The open flyout, the magnifier and the tooltip, over everything.
-    fn paint_over_canvas(&self, p: &mut Painter<'_>) {
+    /// The open flyout, the magnifier and the tooltip, over everything, culled against `area`.
+    fn paint_over_canvas(&self, p: &mut Painter<'_>, area: Rect) {
+        let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
         // A flyout that closed fades out and slides back, over its acrylic while no other
         // flyout has taken it.
-        if let Some((g, t)) = self.flyout_motion.ghost(Instant::now()) {
+        if let Some((g, t)) = self.flyout_motion.ghost(Instant::now())
+            && area.intersect(&grow(g.rect, reach)).is_some()
+        {
             let scene = self
                 .flyout_scene
                 .as_ref()
@@ -5033,7 +5042,9 @@ impl State {
                 behind,
             );
         }
-        if let Some(f) = &self.markup.flyout {
+        if let Some(f) = &self.markup.flyout
+            && area.intersect(&grow(f.rect, reach)).is_some()
+        {
             let mut motion = match self.flyout_appear() {
                 Some(a) => Motion::flyout_appearing(a),
                 None => Motion::SETTLED,
@@ -5060,14 +5071,19 @@ impl State {
         }
         if let Some((m, cells)) = &self.magnifier
             && cells.size.w == MAGNIFIER_CELLS
+            && area.intersect(&m.area()).is_some()
         {
             paint_magnifier(p, m, cells, self.dark, &self.backdrop);
         }
         let now = Instant::now();
-        if let Some((t, a)) = self.tip_motion.ghost(now) {
+        if let Some((t, a)) = self.tip_motion.ghost(now)
+            && area.intersect(&grow(t.rect, reach)).is_some()
+        {
             paint_tooltip_with(p, &t, self.dark, self.scale, a.opacity, &self.backdrop);
         }
-        if let Some(t) = &self.tooltip {
+        if let Some(t) = &self.tooltip
+            && area.intersect(&grow(t.rect, reach)).is_some()
+        {
             let opacity = self.tip_motion.live(now).map_or(1.0, |a| a.opacity);
             paint_tooltip_with(p, t, self.dark, self.scale, opacity, &self.backdrop);
         }

@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Blend, CLSID_D2D1Border, CLSID_D2D1ColorMatrix, CLSID_D2D1Flood,
-    CLSID_D2D1GaussianBlur, CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_ALIASED,
+    CLSID_D2D1GaussianBlur, CLSID_D2D1Scale, CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_ALIASED,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_BLEND_PROP_MODE, D2D1_BORDER_EDGE_MODE_MIRROR, D2D1_BORDER_PROP_EDGE_MODE_X,
@@ -41,7 +41,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_PROPERTY_TYPE, D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
-    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_VECTOR4,
+    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_VECTOR2, D2D1_PROPERTY_TYPE_VECTOR4,
+    D2D1_SCALE_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, D2D1_SCALE_PROP_BORDER_MODE,
+    D2D1_SCALE_PROP_INTERPOLATION_MODE, D2D1_SCALE_PROP_SCALE,
     D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR, ID2D1Bitmap1,
     ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext, ID2D1Effect, ID2D1Geometry, ID2D1Image,
     ID2D1SolidColorBrush,
@@ -65,6 +67,14 @@ const KEEP: usize = 8;
 const KEEP_SHADOWS: usize = 16;
 /// Marks the geometries of [`Painter::fill_round_band`] among those a target keeps.
 const BAND_GEOMETRY: u32 = 0x6261_6e64;
+/// Minimum Gaussian blur standard deviation (px) to use the 0.25x downscaled blur pass.
+const DOWNSCALE_MIN_SIGMA: f32 = 12.0;
+/// Minimum backdrop area (px^2) to use the 0.25x downscaled blur pass: keeps normal
+/// standing bars/flyouts bit-identical while cutting large 4K morph envelopes by 16x pixels
+/// and ~64x blur shader work.
+const DOWNSCALE_MIN_PIXELS: u64 = 131_072;
+/// Integer downscale factor for large high-sigma acrylic blurs.
+const DOWNSCALE_STEP: i32 = 4;
 
 /// How an acrylic panel looks: Fluent's acrylic recipe.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -144,6 +154,8 @@ struct State {
 
 #[derive(Clone)]
 struct AcrylicEffects {
+    scale_down: ID2D1Effect,
+    scaled_down: ID2D1Image,
     matrix: ID2D1Effect,
     blur: ID2D1Effect,
     blurred: ID2D1Image,
@@ -167,6 +179,12 @@ struct SurfaceKey {
 #[derive(Clone)]
 struct Surface {
     key: SurfaceKey,
+    /// Upscale factor applied to the cached backdrop brush (`1.0` full-res, `4.0` when
+    /// downscaled 0.25x for large high-sigma envelopes).
+    scale: f32,
+    /// Origin offset in source pixels relative to `key.area`'s top-left when padded to the
+    /// downscale grid.
+    offset: (f32, f32),
     plain: Option<ID2D1BitmapBrush1>,
     dimmed: Option<ID2D1BitmapBrush1>,
 }
@@ -299,7 +317,7 @@ impl Painter<'_> {
             .ready(&self.target.res.ctx, &self.target.dev)
             .and_then(|mut s| {
                 let noise = noise(&mut s)?;
-                let (plain, dimmed) = surface(
+                let (plain, dimmed, scale, offset) = surface(
                     &mut s,
                     &under.image.bitmap,
                     key,
@@ -307,9 +325,9 @@ impl Painter<'_> {
                     need_plain,
                     need_dimmed,
                 )?;
-                Ok((plain, dimmed, noise))
+                Ok((plain, dimmed, scale, offset, noise))
             });
-        let (plain, dimmed, noise) = match surface {
+        let (plain, dimmed, brush_scale, brush_offset, noise) = match surface {
             Ok(s) => s,
             Err(e) => {
                 self.fail(e);
@@ -317,21 +335,22 @@ impl Painter<'_> {
             }
         };
         let res = &self.target.res;
-        let place = |brush: &ID2D1BitmapBrush1, at: (f32, f32), opacity: f32| {
-            let props = brush_properties(opacity, at);
+        let place_scaled = |brush: &ID2D1BitmapBrush1, at: (f32, f32), scale: f32, opacity: f32| {
+            let props = brush_properties_scaled(opacity, at, scale);
             // SAFETY: plain values into a live brush.
             unsafe {
                 brush.SetTransform(&props.transform);
                 brush.SetOpacity(props.opacity);
             }
         };
+        let backdrop_at = (at.0 + brush_offset.0, at.1 + brush_offset.1);
         // SAFETY: drawing between BeginDraw and EndDraw with resources of this device; the
         // layer's parameters are released after the layer is popped.
         let drawn = unsafe {
             (|| -> windows::core::Result<()> {
                 let shape_rr = rounded(shape, radius);
                 if let Some(plain) = plain.as_ref().filter(|_| need_plain) {
-                    place(plain, at, 1.0);
+                    place_scaled(plain, backdrop_at, brush_scale, 1.0);
                     res.ctx.FillRoundedRectangle(&shape_rr, plain);
                 }
                 if let Some(dimmed) = dimmed.as_ref().filter(|_| need_dimmed) {
@@ -339,7 +358,7 @@ impl Painter<'_> {
                         // A rectangular hole: the dimmed backdrop over the plain one in the
                         // bands around it, each clipped on whole pixels (the hole's edges
                         // are), as the mask below paints it, without geometries.
-                        place(dimmed, at, k);
+                        place_scaled(dimmed, backdrop_at, brush_scale, k);
                         for band in around(shape, hole) {
                             res.ctx
                                 .PushAxisAlignedClip(&rect(band), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -347,7 +366,7 @@ impl Painter<'_> {
                             res.ctx.PopAxisAlignedClip();
                         }
                     } else if hole_inside {
-                        place(dimmed, at, 1.0);
+                        place_scaled(dimmed, backdrop_at, brush_scale, 1.0);
                         let mask: ID2D1Geometry = res
                             .factory
                             .CreateRoundedRectangleGeometry(&shape_rr)?
@@ -384,12 +403,12 @@ impl Painter<'_> {
                         res.ctx.PopLayer();
                         ManuallyDrop::drop(&mut params.geometricMask);
                     } else {
-                        place(dimmed, at, k);
+                        place_scaled(dimmed, backdrop_at, brush_scale, k);
                         res.ctx.FillRoundedRectangle(&shape_rr, dimmed);
                     }
                 }
                 if recipe.noise > 0.0 {
-                    place(&noise, (shape.left, shape.top), recipe.noise);
+                    place_scaled(&noise, (shape.left, shape.top), 1.0, recipe.noise);
                     res.ctx.FillRoundedRectangle(&shape_rr, &noise);
                 }
                 Ok(())
@@ -416,9 +435,46 @@ impl Painter<'_> {
         if w < 1.0 || h < 1.0 || opacity <= 0.0 || layers.is_empty() {
             return;
         }
+        let target = RectF {
+            left: r.left,
+            top: r.top,
+            right: r.left + w,
+            bottom: r.top + h,
+        };
+        self.soft_shadow_sized(
+            backdrop,
+            target,
+            (w as u32, h as u32),
+            radius,
+            layers,
+            opacity,
+        );
+    }
+
+    /// Like [`Painter::soft_shadow`], but keys the cached shadow bitmap by `cache_size` and
+    /// draws it into `r` (plus the shadow's margin), so a panel whose height varies slightly
+    /// while morphing reuses the pre-cached bar shadow with zero per-frame shadow rebuilds.
+    pub(crate) fn soft_shadow_sized(
+        &mut self,
+        backdrop: &Backdrop,
+        r: RectF,
+        cache_size: (u32, u32),
+        radius: f32,
+        layers: &[ShadowLayer],
+        opacity: f32,
+    ) {
+        if cache_size.0 < 1
+            || cache_size.1 < 1
+            || r.right <= r.left
+            || r.bottom <= r.top
+            || opacity <= 0.0
+            || layers.is_empty()
+        {
+            return;
+        }
         let shadow = backdrop
             .ready(&self.target.res.ctx, &self.target.dev)
-            .and_then(|mut s| shadow(&mut s, (w as u32, h as u32, radius), layers));
+            .and_then(|mut s| shadow(&mut s, (cache_size.0, cache_size.1, radius), layers));
         let (bitmap, margin) = match shadow {
             Ok(s) => s,
             Err(e) => return self.fail(e),
@@ -426,8 +482,8 @@ impl Painter<'_> {
         let dest = RectF {
             left: r.left - margin,
             top: r.top - margin,
-            right: r.left + w + margin,
-            bottom: r.top + h + margin,
+            right: r.right + margin,
+            bottom: r.bottom + margin,
         };
         // SAFETY: drawing a bitmap of this device between BeginDraw and EndDraw.
         unsafe {
@@ -491,12 +547,17 @@ impl Painter<'_> {
 
 /// Brush properties: `opacity`, the brush's top-left moved to `at`.
 fn brush_properties(opacity: f32, at: (f32, f32)) -> D2D1_BRUSH_PROPERTIES {
+    brush_properties_scaled(opacity, at, 1.0)
+}
+
+/// Brush properties: `opacity`, scaled uniformly by `scale` and translated to `at`.
+fn brush_properties_scaled(opacity: f32, at: (f32, f32), scale: f32) -> D2D1_BRUSH_PROPERTIES {
     let mut p = D2D1_BRUSH_PROPERTIES {
         opacity,
         ..Default::default()
     };
-    p.transform.M11 = 1.0;
-    p.transform.M22 = 1.0;
+    p.transform.M11 = scale;
+    p.transform.M22 = scale;
     p.transform.M31 = at.0;
     p.transform.M32 = at.1;
     p
@@ -592,8 +653,15 @@ fn own_context(s: &State) -> Result<ID2D1DeviceContext, WinError> {
     ))
 }
 
+/// Whether `key` uses the 0.25x downscaled blur pass.
+fn use_downscaled_blur(key: SurfaceKey) -> bool {
+    let pixels = u64::from(key.area.width()) * u64::from(key.area.height());
+    key.sigma >= DOWNSCALE_MIN_SIGMA && pixels >= DOWNSCALE_MIN_PIXELS
+}
+
 /// The backdrop of `key`, ensuring the needed (`plain` / `dimmed`) variants are built from
 /// `source` lazily on first use.
+#[allow(clippy::type_complexity)]
 fn surface(
     s: &mut State,
     source: &ID2D1Bitmap1,
@@ -601,7 +669,15 @@ fn surface(
     dim: f32,
     need_plain: bool,
     need_dimmed: bool,
-) -> Result<(Option<ID2D1BitmapBrush1>, Option<ID2D1BitmapBrush1>), WinError> {
+) -> Result<
+    (
+        Option<ID2D1BitmapBrush1>,
+        Option<ID2D1BitmapBrush1>,
+        f32,
+        (f32, f32),
+    ),
+    WinError,
+> {
     if s.source.as_ref() != Some(source) {
         s.surfaces.clear();
         s.source = Some(source.clone());
@@ -621,6 +697,8 @@ fn surface(
         }
         s.surfaces.push(Surface {
             key,
+            scale: 1.0,
+            offset: (0.0, 0.0),
             plain: None,
             dimmed: None,
         });
@@ -632,10 +710,12 @@ fn surface(
     if build_plain || build_dimmed {
         let ctx = own_context(s)?;
         let fx = acrylic_effects(s, &ctx)?;
-        let (plain, dimmed) =
+        let (plain, dimmed, scale, offset) =
             build_surface_variants(&ctx, &fx, source, key, dim, build_plain, build_dimmed)
                 .map_err(win("render: acrylic backdrop"))?;
         let entry = &mut s.surfaces[idx];
+        entry.scale = scale;
+        entry.offset = offset;
         if let Some(p) = plain {
             entry.plain = Some(p);
         }
@@ -644,7 +724,12 @@ fn surface(
         }
     }
     let entry = &s.surfaces[idx];
-    Ok((entry.plain.clone(), entry.dimmed.clone()))
+    Ok((
+        entry.plain.clone(),
+        entry.dimmed.clone(),
+        entry.scale,
+        entry.offset,
+    ))
 }
 
 fn acrylic_effects(s: &mut State, ctx: &ID2D1DeviceContext) -> Result<AcrylicEffects, WinError> {
@@ -657,6 +742,7 @@ fn acrylic_effects(s: &mut State, ctx: &ID2D1DeviceContext) -> Result<AcrylicEff
 }
 
 fn make_acrylic_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<AcrylicEffects> {
+    let scale_down = effect(ctx, &CLSID_D2D1Scale)?;
     let matrix = effect(ctx, &CLSID_D2D1ColorMatrix)?;
     let border = effect(ctx, &CLSID_D2D1Border)?;
     let blur = effect(ctx, &CLSID_D2D1GaussianBlur)?;
@@ -664,6 +750,23 @@ fn make_acrylic_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Acryl
     let lum_blend = effect(ctx, &CLSID_D2D1Blend)?;
     let tint_flood = effect(ctx, &CLSID_D2D1Flood)?;
     let tint_blend = effect(ctx, &CLSID_D2D1Blend)?;
+    let inv = 1.0 / DOWNSCALE_STEP as f32;
+    set(
+        &scale_down,
+        D2D1_SCALE_PROP_SCALE.0,
+        D2D1_PROPERTY_TYPE_VECTOR2,
+        &floats2(&[inv, inv]),
+    )?;
+    set_enum(
+        &scale_down,
+        D2D1_SCALE_PROP_INTERPOLATION_MODE.0,
+        D2D1_SCALE_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR.0,
+    )?;
+    set_enum(
+        &scale_down,
+        D2D1_SCALE_PROP_BORDER_MODE.0,
+        D2D1_BORDER_MODE_HARD.0,
+    )?;
     // Straight: the matrix reads the picture's colours as they are, and its last row makes
     // alpha 1, whatever the frozen picture holds there.
     set_enum(
@@ -699,16 +802,19 @@ fn make_acrylic_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Acryl
     )?;
     set_enum(&tint_blend, D2D1_BLEND_PROP_MODE.0, D2D1_BLEND_MODE_COLOR.0)?;
     // SAFETY: plain calls on live effects and context of this device.
-    let (blurred, solid_brush) = unsafe {
+    let (scaled_down, blurred, solid_brush) = unsafe {
+        let scaled_down = scale_down.GetOutput()?;
         border.SetInput(0, &matrix.GetOutput()?, false);
         blur.SetInput(0, &border.GetOutput()?, false);
         lum_blend.SetInput(1, &lum_flood.GetOutput()?, false);
         tint_blend.SetInput(1, &tint_flood.GetOutput()?, false);
         let blurred = blur.GetOutput()?;
         let solid_brush = ctx.CreateSolidColorBrush(&color([0xff; 4]), None)?;
-        (blurred, solid_brush)
+        (scaled_down, blurred, solid_brush)
     };
     Ok(AcrylicEffects {
+        scale_down,
+        scaled_down,
         matrix,
         blur,
         blurred,
@@ -733,6 +839,14 @@ fn saturate(s: f32, k: f32) -> [f32; 20] {
         0.0,                     0.0,                     0.0,                     0.0,
         0.0,                     0.0,                     0.0,                     1.0,
     ]
+}
+
+fn floats2(values: &[f32; 2]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *dst = v.to_ne_bytes();
+    }
+    out
 }
 
 fn floats4(values: &[f32; 4]) -> [u8; 16] {
@@ -842,7 +956,10 @@ fn paint_into(
 
 /// Makes the requested plain and/or dimmed backdrops of `key` from `source`: saturated,
 /// blurred (mirrored at the picture's edges, as nothing is beyond them), then the luminosity
-/// layer and the tint over it, reusing `fx`'s cached Direct2D effects.
+/// layer and the tint over it, reusing `fx`'s cached Direct2D effects. Large high-sigma
+/// panels route through a 0.25x downscaled blur and upscale seamlessly via the returned
+/// brush scale and offset.
+#[allow(clippy::type_complexity)]
 fn build_surface_variants(
     ctx: &ID2D1DeviceContext,
     fx: &AcrylicEffects,
@@ -851,17 +968,55 @@ fn build_surface_variants(
     dim: f32,
     build_plain: bool,
     build_dimmed: bool,
-) -> windows::core::Result<(Option<ID2D1BitmapBrush1>, Option<ID2D1BitmapBrush1>)> {
+) -> windows::core::Result<(
+    Option<ID2D1BitmapBrush1>,
+    Option<ID2D1BitmapBrush1>,
+    f32,
+    (f32, f32),
+)> {
     let a = key.area;
-    let size = D2D_SIZE_U {
-        width: a.width(),
-        height: a.height(),
-    };
-    let from = D2D_RECT_F {
-        left: a.left as f32,
-        top: a.top as f32,
-        right: a.right as f32,
-        bottom: a.bottom as f32,
+    let downscale = use_downscaled_blur(key);
+    let (size, from, blur_sigma, brush_scale, brush_offset) = if downscale {
+        let step = DOWNSCALE_STEP;
+        // Pad by one downscaled cell on each side so bilinear upsampling inside `a`
+        // never clamps on the border texel.
+        let x0 = (a.left - step).div_euclid(step) * step;
+        let y0 = (a.top - step).div_euclid(step) * step;
+        let x1 = (a.right + 2 * step - 1).div_euclid(step) * step;
+        let y1 = (a.bottom + 2 * step - 1).div_euclid(step) * step;
+        let w = ((x1 - x0) / step).max(1) as u32;
+        let h = ((y1 - y0) / step).max(1) as u32;
+        (
+            D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            D2D_RECT_F {
+                left: (x0 / step) as f32,
+                top: (y0 / step) as f32,
+                right: (x1 / step) as f32,
+                bottom: (y1 / step) as f32,
+            },
+            key.sigma / step as f32,
+            step as f32,
+            ((x0 - a.left) as f32, (y0 - a.top) as f32),
+        )
+    } else {
+        (
+            D2D_SIZE_U {
+                width: a.width(),
+                height: a.height(),
+            },
+            D2D_RECT_F {
+                left: a.left as f32,
+                top: a.top as f32,
+                right: a.right as f32,
+                bottom: a.bottom as f32,
+            },
+            key.sigma,
+            1.0,
+            (0.0, 0.0),
+        )
     };
     let r = key.recipe;
     let whole = D2D_RECT_F {
@@ -872,12 +1027,19 @@ fn build_surface_variants(
     };
 
     // SAFETY: plain calls on live cached effects of this device; `source` is detached below.
-    unsafe { fx.matrix.SetInput(0, source, false) };
+    unsafe {
+        if downscale {
+            fx.scale_down.SetInput(0, source, false);
+            fx.matrix.SetInput(0, &fx.scaled_down, false);
+        } else {
+            fx.matrix.SetInput(0, source, false);
+        }
+    }
     let res = (|| -> windows::core::Result<_> {
         set_float(
             &fx.blur,
             D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
-            key.sigma,
+            blur_sigma,
         )?;
         // WinUI's recipe: the luminosity colour's lightness under the backdrop's hue and
         // saturation, then the tint's hue and saturation over that lightness. Input 0 of
@@ -958,11 +1120,14 @@ fn build_surface_variants(
         } else {
             None
         };
-        Ok((plain, dimmed))
+        Ok((plain, dimmed, brush_scale, brush_offset))
     })();
     // Detach the frozen source bitmap so `Backdrop::clear()` can free it immediately.
-    // SAFETY: plain call on a live effect.
-    unsafe { fx.matrix.SetInput(0, None::<&ID2D1Image>, false) };
+    // SAFETY: plain call on live effects.
+    unsafe {
+        fx.matrix.SetInput(0, None::<&ID2D1Image>, false);
+        fx.scale_down.SetInput(0, None::<&ID2D1Image>, false);
+    }
     res
 }
 
@@ -1197,5 +1362,93 @@ mod tests {
         let s = backdrop.state.borrow();
         assert!(s.surfaces.is_empty());
         assert!(s.effects.is_some());
+    }
+
+    #[test]
+    fn large_high_sigma_acrylic_downscales_and_keeps_clipped_parity() {
+        use snip_geometry::Bitmap;
+
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 540, h: 300 };
+        let mut bmp = Bitmap::new(size);
+        for y in 0..size.h {
+            for x in 0..size.w {
+                let i = ((y * size.w + x) * 4) as usize;
+                let check = ((x / 20) + (y / 20)) % 2 == 0;
+                bmp.bgra[i..i + 4].copy_from_slice(&[
+                    if check { 0xd0 } else { 0x30 },
+                    (y * 255 / size.h) as u8,
+                    (x * 255 / size.w) as u8,
+                    0xff,
+                ]);
+            }
+        }
+        let img = r.image(&bmp).unwrap();
+        let backdrop = Backdrop::new(0.4);
+        // 520 x 260 = 135_200 >= DOWNSCALE_MIN_PIXELS with sigma = 30.0 >= DOWNSCALE_MIN_SIGMA.
+        let area = Rect {
+            left: 10,
+            top: 20,
+            right: 530,
+            bottom: 280,
+        };
+        let panel = RectF {
+            left: 42.0,
+            top: 52.0,
+            right: 320.0,
+            bottom: 112.0,
+        };
+        let recipe = Recipe {
+            blur_dip: 30.0,
+            saturation: 1.0,
+            luminosity: [0x2c, 0x2c, 0x2c, 0xf5],
+            tint: [0x2c, 0x2c, 0x2c, 0x26],
+            noise: 0.02,
+            blend: true,
+        };
+        let under = Under {
+            image: &img,
+            origin: Point { x: 0, y: 0 },
+            backdrop: &backdrop,
+            dim: 0.4,
+            hole: &[],
+        };
+
+        let mut whole_t = r.offscreen(size).unwrap();
+        let mut p = whole_t.begin().unwrap();
+        assert!(p.acrylic(&under, panel, 8.0, area, &recipe, 30.0));
+        p.finish().unwrap();
+        let whole = whole_t.read_back().unwrap();
+
+        {
+            let s = backdrop.state.borrow();
+            assert_eq!(s.surfaces.len(), 1);
+            assert_eq!(s.surfaces[0].scale, DOWNSCALE_STEP as f32);
+        }
+
+        // Clipped partial repaint over the same cached downscaled backdrop must match whole.
+        let mut parts_t = r.offscreen(size).unwrap();
+        let mut p = parts_t.begin().unwrap();
+        for band in [
+            RectF {
+                left: 0.0,
+                top: 0.0,
+                right: 180.0,
+                bottom: size.h as f32,
+            },
+            RectF {
+                left: 180.0,
+                top: 0.0,
+                right: size.w as f32,
+                bottom: size.h as f32,
+            },
+        ] {
+            p.clip(band, |p| {
+                assert!(p.acrylic(&under, panel, 8.0, area, &recipe, 30.0));
+            });
+        }
+        p.finish().unwrap();
+        let parts = parts_t.read_back().unwrap();
+        assert_eq!(whole.bgra, parts.bgra);
     }
 }
