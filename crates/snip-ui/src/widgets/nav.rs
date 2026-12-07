@@ -281,6 +281,15 @@ impl RenderOnce for NavItem {
         } else {
             p.subtle_pressed
         };
+        // In Windows High Contrast, selected/hovered/pressed items carry `COLOR_HIGHLIGHT`,
+        // so foreground text and icon must switch to `COLOR_HIGHLIGHTTEXT` (`p.on_accent`).
+        let highlighted = p.high_contrast && (selected || hovered);
+        let fg = if highlighted { p.on_accent } else { p.text };
+        let pressed_fg = if p.high_contrast {
+            p.on_accent
+        } else {
+            p.text_secondary
+        };
         let label_selector = self.selector.clone();
         let icon_selector = self.selector.clone();
         div()
@@ -297,10 +306,10 @@ impl RenderOnce for NavItem {
             .cursor_pointer()
             .role(Role::Tab)
             .aria_label(self.label.clone())
-            .text_color(p.text)
+            .text_color(fg)
             .bg(fill)
             .on_hover(set_hover(hover))
-            .active(move |s| s.bg(pressed_fill).text_color(p.text_secondary))
+            .active(move |s| s.bg(pressed_fill).text_color(pressed_fg))
             .track_focus(&focus)
             .when_some(self.selector, |this, s| {
                 this.debug_selector(move || s.format())

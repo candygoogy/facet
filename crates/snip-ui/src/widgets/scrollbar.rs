@@ -839,6 +839,7 @@ impl RenderOnce for ScrollBar {
             .bottom_0()
             .right_0()
             .w(px(TRACK_WIDTH))
+            .occlude()
             .when_some(self.selector, |this, s| {
                 this.debug_selector(move || s.format())
             })

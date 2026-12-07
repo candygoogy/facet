@@ -313,6 +313,16 @@ impl RenderOnce for MenuButton {
         let p_down = pressed_state.clone();
         let p_up = pressed_state.clone();
         let p_out = pressed_state.clone();
+        let hc_lit = p.high_contrast
+            && self.kind != MenuButtonKind::SplitAccent
+            && (hovered || is_pressed || (standard && open));
+        let fg = if hc_lit {
+            p.on_accent
+        } else if is_pressed && self.kind != MenuButtonKind::SplitAccent {
+            p.text_secondary
+        } else {
+            text
+        };
         self.base
             .relative()
             .flex()
@@ -326,11 +336,7 @@ impl RenderOnce for MenuButton {
                 }
                 MenuButtonKind::SplitAccent => this.w(px(28.0)).rounded_r(px(RADIUS_CONTROL)),
             })
-            .text_color(if is_pressed && self.kind != MenuButtonKind::SplitAccent {
-                p.text_secondary
-            } else {
-                text
-            })
+            .text_color(fg)
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(self.name.clone())

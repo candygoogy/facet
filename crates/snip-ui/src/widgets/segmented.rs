@@ -249,17 +249,20 @@ impl RenderOnce for Segmented {
                     .h(px(SEG_H))
                     .rounded(px(crate::theme::RADIUS_INNER))
                     .bg(raised)
-                    .shadow(if p.dark {
-                        vec![
-                            BoxShadow::new(px(0.0), px(1.0), Hsla::black().opacity(lift))
-                                .blur_radius(px(2.0)),
-                            BoxShadow::new(px(0.0), px(1.0), Hsla::white().opacity(0.07)).inset(),
-                        ]
-                    } else {
-                        vec![
-                            BoxShadow::new(px(0.0), px(1.0), Hsla::black().opacity(lift))
-                                .blur_radius(px(2.0)),
-                        ]
+                    .when(!p.high_contrast, |this| {
+                        this.shadow(if p.dark {
+                            vec![
+                                BoxShadow::new(px(0.0), px(1.0), Hsla::black().opacity(lift))
+                                    .blur_radius(px(2.0)),
+                                BoxShadow::new(px(0.0), px(1.0), Hsla::white().opacity(0.07))
+                                    .inset(),
+                            ]
+                        } else {
+                            vec![
+                                BoxShadow::new(px(0.0), px(1.0), Hsla::black().opacity(lift))
+                                    .blur_radius(px(2.0)),
+                            ]
+                        })
                     }),
             )
             .children(self.segments.into_iter().enumerate().map(|(ix, s)| {
@@ -269,7 +272,9 @@ impl RenderOnce for Segmented {
                 let open = opens[ix];
                 let (hover, lit) = hovers[ix].clone();
                 let lit = if on { 0.0 } else { lit };
-                let ink = if on {
+                let ink = if p.high_contrast && (on || lit > 0.0) {
+                    p.on_accent
+                } else if on {
                     p.text
                 } else {
                     p.text_secondary.blend(p.text.opacity(lit))
@@ -301,7 +306,14 @@ impl RenderOnce for Segmented {
                     .on_hover(set_hover(hover))
                     .when(!on, |this| {
                         this.cursor_pointer()
-                            .active(|st| st.bg(p.quiet_pressed))
+                            .active(move |st| {
+                                let st = st.bg(p.quiet_pressed);
+                                if p.high_contrast {
+                                    st.text_color(p.on_accent)
+                                } else {
+                                    st
+                                }
+                            })
                             .tooltip(tip(label))
                             .tooltip_show_delay(tip_delay())
                     })

@@ -333,7 +333,12 @@ impl RenderOnce for Toggle {
             p.accent
         };
         let track_on = mix(track_on_live, p.toggle_on_disabled, grey);
-        let knob_off_fill = mix(p.toggle_knob_off, p.toggle_knob_disabled, grey);
+        let knob_off_live = if p.high_contrast && (hovered || pressed) {
+            p.on_accent
+        } else {
+            p.toggle_knob_off
+        };
+        let knob_off_fill = mix(knob_off_live, p.toggle_knob_disabled, grey);
         let knob_on_fill = mix(p.on_accent, p.toggle_knob_disabled, grey);
         let on_change = self.on_change.clone();
         let knob_selector = self.selector.clone();
@@ -756,8 +761,12 @@ impl RenderOnce for PushButton {
             );
             (Some(hover), hovered, 0.0_f32, fill)
         };
+        // In Windows High Contrast, hovered/pressed fills are `COLOR_HIGHLIGHT`, so text/icon
+        // must switch to `COLOR_HIGHLIGHTTEXT` (`p.on_accent`).
+        let hc_lit = p.high_contrast && !disabled && (hovered || pressed);
         let text = match (self.kind, disabled) {
             (_, true) => p.text_disabled,
+            (_, false) if hc_lit => p.on_accent,
             (ButtonKind::Accent, false) if pressed => p.on_accent_pressed,
             (ButtonKind::Accent, false) => p.on_accent,
             (ButtonKind::Hyperlink, false) if pressed => p.accent_text_pressed,
@@ -765,6 +774,16 @@ impl RenderOnce for PushButton {
             (ButtonKind::Hyperlink, false) => p.accent_text,
             (_, false) if pressed => p.text_secondary,
             _ => p.text,
+        };
+        let pressed_std_text = if p.high_contrast {
+            p.on_accent
+        } else {
+            p.text_secondary
+        };
+        let pressed_link_text = if p.high_contrast {
+            p.on_accent
+        } else {
+            p.accent_text_pressed
         };
         let veil = accent_veil(&p);
         let veiled = self.kind == ButtonKind::Accent && live && !pressed && lit > 0.0;
@@ -811,7 +830,7 @@ impl RenderOnce for PushButton {
                     .bg(if pressed { p.ctrl_pressed } else { fill })
                     .border_color(p.ctrl_stroke)
                     .when(live, |this| {
-                        this.active(|s| s.bg(p.ctrl_pressed).text_color(p.text_secondary))
+                        this.active(move |s| s.bg(p.ctrl_pressed).text_color(pressed_std_text))
                     }),
                 ButtonKind::Accent if disabled => this
                     .bg(p.toggle_on_disabled)
@@ -843,13 +862,13 @@ impl RenderOnce for PushButton {
                     .bg(if pressed { p.subtle_pressed } else { fill })
                     .border_color(gpui::transparent_black())
                     .when(live, |this| {
-                        this.active(|s| s.bg(p.subtle_pressed).text_color(p.text_secondary))
+                        this.active(move |s| s.bg(p.subtle_pressed).text_color(pressed_std_text))
                     }),
                 ButtonKind::Hyperlink => this
                     .bg(if pressed { p.subtle_pressed } else { fill })
                     .border_color(gpui::transparent_black())
                     .when(live, |this| {
-                        this.active(|s| s.bg(p.subtle_pressed).text_color(p.accent_text_pressed))
+                        this.active(move |s| s.bg(p.subtle_pressed).text_color(pressed_link_text))
                     }),
             })
             .when(show_std_elev, |this| {

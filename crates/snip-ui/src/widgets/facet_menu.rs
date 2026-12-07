@@ -565,7 +565,14 @@ fn render_row(
     } else {
         None
     };
-    let ink = if disabled { p.text_disabled } else { p.text };
+    let hc_highlighted = p.high_contrast && !disabled && (over || (combo && item.selected));
+    let ink = if disabled {
+        p.text_disabled
+    } else if hc_highlighted {
+        p.on_accent
+    } else {
+        p.text
+    };
     let leading: Option<AnyElement> = match item.leading {
         MenuLeading::None => None,
         MenuLeading::Glyph(code) => Some(glyph(code, 16.0).text_color(ink).into_any_element()),
@@ -587,6 +594,11 @@ fn render_row(
     let action = item.on_select.clone();
     let row_hover = p.row_hover;
     let row_line = p.row_line;
+    let press_ink = if p.high_contrast {
+        p.on_accent
+    } else {
+        p.text_secondary
+    };
     let (press, press_text) = if combo {
         (
             if item.selected {
@@ -594,10 +606,10 @@ fn render_row(
             } else {
                 p.subtle_pressed
             },
-            p.text_secondary,
+            press_ink,
         )
     } else {
-        (p.row_press, p.text_secondary)
+        (p.row_press, press_ink)
     };
     let row_radius = metrics.row_radius();
     div()
@@ -824,10 +836,6 @@ pub(crate) fn render_surface(
             this.occlude()
                 .track_focus(&menu_focus)
                 .role(if listbox { Role::ListBox } else { Role::Menu })
-                .on_mouse_down_out(move |_, window, cx| {
-                    slot_out.update(cx, |s, _| s.close());
-                    window.refresh();
-                })
                 .on_key_down(move |e: &KeyDownEvent, window, cx| {
                     // (forward, from the start or the end rather than the focused row)
                     let step = match e.keystroke.key.as_str() {
@@ -878,6 +886,12 @@ pub(crate) fn render_surface(
     let body = if scrollable {
         div()
             .relative()
+            .when(!leaving, |this| {
+                this.on_mouse_down_out(move |_, window, cx| {
+                    slot_out.update(cx, |s, _| s.close());
+                    window.refresh();
+                })
+            })
             .child(SmoothScroll::new(
                 ElementId::from((id.clone(), "scroll")),
                 &menu_scroll,
@@ -889,7 +903,13 @@ pub(crate) fn render_surface(
             ))
             .into_any_element()
     } else {
-        body.into_any_element()
+        body.when(!leaving, |this| {
+            this.on_mouse_down_out(move |_, window, cx| {
+                slot_out.update(cx, |s, _| s.close());
+                window.refresh();
+            })
+        })
+        .into_any_element()
     };
 
     let surface = match opening {
@@ -1090,6 +1110,8 @@ impl RenderOnce for FacetSelect {
             .unwrap_or_default();
         let label_colour = if self.disabled {
             p.text_disabled
+        } else if p.high_contrast && (hovered || is_pressed) {
+            p.on_accent
         } else if is_pressed {
             p.text_secondary
         } else if armed {
@@ -1261,6 +1283,8 @@ impl RenderOnce for FacetSelect {
                     .when(quiet, |this| this.ml(px(2.0)))
                     .text_color(if disabled {
                         p.text_disabled
+                    } else if p.high_contrast && (hovered || is_pressed) {
+                        p.on_accent
                     } else {
                         p.text_secondary
                     }),
@@ -1387,5 +1411,87 @@ mod tests {
         assert_eq!(step_enabled(&disabled, Some(2), true), Some(0));
         assert_eq!(step_enabled(&disabled, None, false), Some(2));
         assert_eq!(step_enabled(&[true], None, true), None);
+    }
+
+    struct ScrollSelectHost {
+        selected: usize,
+        picks: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui::Render for ScrollSelectHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let entity = cx.entity();
+            let picks = Rc::clone(&self.picks);
+            let items: Vec<MenuItem> = (0..18)
+                .map(|i| {
+                    let entity = entity.clone();
+                    let picks = Rc::clone(&picks);
+                    MenuItem::new(format!("Option {i}")).on_select(move |_, cx| {
+                        picks.set(picks.get() + 1);
+                        entity.update(cx, |this, cx| {
+                            this.selected = i;
+                            cx.notify();
+                        });
+                    })
+                })
+                .collect();
+            div().p_4().size_full().child(
+                FacetSelect::new("scroll-combo", "Scrollable combo")
+                    .selected(Some(self.selected))
+                    .items(items)
+                    .test_selector("scroll-combo"),
+            )
+        }
+    }
+
+    /// Clicking the overlay scrollbar on a scrollable Settings `FacetSelect` must NOT bleed
+    /// through to the underlying menu row and must NOT trigger `on_mouse_down_out` to close it.
+    #[gpui::test]
+    fn scrollable_combo_scrollbar_click_does_not_pick_row_or_close(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Modifiers};
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let picks = Rc::new(std::cell::Cell::new(0));
+        let picks_for_host = Rc::clone(&picks);
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| ScrollSelectHost {
+                selected: 0,
+                picks: picks_for_host,
+            });
+            gpui_component::Root::new(host, window, cx)
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(cx);
+        let trigger = cx
+            .debug_bounds("scroll-combo")
+            .unwrap_or_else(|| panic!("combo rendered"));
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        draw(cx);
+        let list = cx
+            .debug_bounds("scroll-combo-list")
+            .unwrap_or_else(|| panic!("combo list opened"));
+        // Click inside the right-hand 12 px scrollbar strip (4 px inside the right edge).
+        let bar_pt = point(list.right() - px(4.0), list.top() + px(80.0));
+        cx.simulate_click(bar_pt, Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            picks.get(),
+            0,
+            "scrollbar click must not bleed through to pick a dropdown row"
+        );
+        assert!(
+            cx.debug_bounds("scroll-combo-list").is_some(),
+            "scrollbar click must not trigger on_mouse_down_out to close the dropdown"
+        );
     }
 }

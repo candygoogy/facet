@@ -221,7 +221,7 @@ impl RenderOnce for SettingsCard {
         let title_selector = self.selector.clone();
         let controls_selector = self.selector.clone();
         // Authentic WinUI 3 SettingsCard: only clickable/link cards respond to hover.
-        let (hover, fill) = if link {
+        let (hover, hovered, fill) = if link {
             let hover = hover_state(&self.id, window, cx);
             let hovered = *hover.read(cx) && !disabled;
             let fill = faded(
@@ -231,9 +231,14 @@ impl RenderOnce for SettingsCard {
                 window,
                 cx,
             );
-            (Some(hover), fill)
+            (Some(hover), hovered, fill)
         } else {
-            (None, base_fill)
+            (None, false, base_fill)
+        };
+        let (title, secondary) = if p.high_contrast && hovered {
+            (p.on_accent, p.on_accent)
+        } else {
+            (title, secondary)
         };
         // Account for the 1 px outer border so outer-edge spacing matches exact WinUI 3 metrics:
         // normal card = 16 px padding, min_h 68; child row = (58, 8, 16, 8), min_h 48.
@@ -329,7 +334,14 @@ impl RenderOnce for SettingsCard {
             })
             .when_some(hover, |this, hover| this.on_hover(set_hover(hover)))
             .when(!disabled && link, |this| {
-                this.active(|s| s.bg(p.card_pressed))
+                this.active(move |s| {
+                    let s = s.bg(p.card_pressed);
+                    if p.high_contrast {
+                        s.text_color(p.on_accent)
+                    } else {
+                        s
+                    }
+                })
             })
             .when_some(self.on_click.filter(|_| !disabled), |this, f| {
                 this.cursor_pointer()
