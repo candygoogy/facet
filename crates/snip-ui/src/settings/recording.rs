@@ -1,8 +1,7 @@
 //! Recordings: a summary card for where screen recordings go (the folder, Change, and "…"
-//! with the Windows folder and Open folder), as the Screenshots page has it, and right
-//! under it Snipping Tool's "Automatically save screen recordings"; then the switch for
-//! screen recording and, under it, what a recording starts with: sound, then the video,
-//! and what follows one the user stopped.
+//! with the Windows folder and Open folder), as the Screenshots page has it, then the master
+//! switch for screen recording and, under it, "Automatically save screen recordings" plus
+//! what a recording starts with: sound, then the video, and what follows one the user stopped.
 //! While recording is off its settings stay in view, greyed, as text recognition's do.
 //! Labels are Snipping Tool's where it has the setting, else
 //! Facet's.
@@ -14,6 +13,9 @@ use super::screenshots::{FolderCard, folder_card, select_control};
 use super::{Model, switch_card};
 use crate::widgets::card::{SettingsCard, section_header};
 use crate::widgets::icon::glyph;
+
+/// Distinct Segoe Fluent Icons glyph (`View`) for choosing what opens after a recording stops.
+const AFTER_RECORDING_GLYPH: &str = "\u{E890}";
 
 /// The frame rates, smoother first (the default).
 const FRAME_RATES: [(u8, &str); 2] = [(60, "60 frames/second"), (30, "30 frames/second")];
@@ -58,7 +60,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     );
 
-    // `AutoSaveRecordingsToggle`. Beside the folder, as Snipping Tool has it.
+    // `AutoSaveRecordingsToggle`, disabled when screen recording is off.
     let auto_save = switch_card(
         model,
         "recording.auto_save",
@@ -69,6 +71,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     )
     .icon(glyph::SAVE)
+    .tnum()
     .description("Save to the folder above; off copies to the clipboard for 24 hours");
 
     let enabled = switch_card(
@@ -111,6 +114,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
     let frame_rate = SettingsCard::new("recording.fps.card", "Frame rate")
         .icon(glyph::SPEED)
+        .tnum()
         .disabled(off)
         .description("60 fps is smoother; 30 fps makes smaller files")
         .child(select_control(
@@ -145,9 +149,10 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     )
     .icon(glyph::STOPWATCH)
+    .tnum()
     .description("Show a 3-2-1 countdown before recording starts");
     let after_stop = SettingsCard::new("recording.after_stop.card", "After a recording")
-        .icon(glyph::PLAY)
+        .icon(AFTER_RECORDING_GLYPH)
         .disabled(off)
         .description(if r.after_stop == AfterStop::Notify {
             // The notice is the preview set on the General page.
@@ -169,8 +174,8 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
     vec![
         folder,
-        auto_save.into_any_element(),
         enabled.into_any_element(),
+        auto_save.into_any_element(),
         section_header("Sound", false, cx),
         system_sound.into_any_element(),
         microphone.into_any_element(),

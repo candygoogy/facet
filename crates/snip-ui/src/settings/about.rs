@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Entity, IntoElement as _, ParentElement as _, SharedString,
+    AnyElement, App, ClipboardItem, Entity, IntoElement as _, ParentElement as _, SharedString, div,
 };
 
 use super::Model;
 use crate::client::data_dir;
-use crate::widgets::card::{SettingsCard, SummaryCard, chevron};
+use crate::theme::TypeRamp as _;
+use crate::widgets::card::{HyperlinkButton, SettingsCard, SummaryCard};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::{AppIcon, glyph};
 
@@ -50,7 +51,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         SummaryCard::new("about.summary", NAME)
             .large_title()
             .lead(AppIcon::new(40.0))
-            .description(VERSION_LINE)
+            .description(div().tnum().child(VERSION_LINE))
             .child(
                 // "Copied" swaps in as the renderer's Copied check does, the button as wide
                 // as "Copy version" throughout.
@@ -71,18 +72,20 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         )
         .icon(glyph::DOCUMENT)
         .description(licences_text)
-        .setting_selector("about.licences")
-        .on_click(move |_, _, cx| open_licences(&model, cx))
-        .child(chevron(cx))
+        .child(
+            HyperlinkButton::new("open-licences", "View licences")
+                .setting_selector("about.licences")
+                .on_click(move |_, _, cx| open_licences(&model, cx)),
+        )
     };
     let logs = {
         let model = model.clone();
         SettingsCard::new("about.logs.card", "Logs")
             .icon(glyph::REPORT)
+            .tnum()
             .description(logs_text)
             .child(
-                PushButton::new("open-logs")
-                    .label("Open log folder")
+                HyperlinkButton::new("open-logs", "Open log folder")
                     .setting_selector("about.logs")
                     .on_click(move |_, _, cx| open_logs(&model, cx)),
             )

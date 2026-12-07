@@ -225,7 +225,8 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
             .icon(glyph::PREVIEW)
             .description("Open it from there with one click"),
         )
-        // Right under the preview: the rows below serve both switches.
+        // Top-level sibling switch under Notifications (never indented as a dependent child
+        // row while "Show a preview" is off): the dependent rows below serve both switches.
         .row(
             switch_card(
                 model,
@@ -236,7 +237,7 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
                 false,
                 cx,
             )
-            .dependent()
+            .icon(glyph::WARNING)
             .description("Also for failed captures and recordings"),
         )
         .row_if(
@@ -287,6 +288,7 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
         .row_if(
             SettingsCard::new("screenshots.preview_seconds.card", "Preview time")
                 .dependent()
+                .tnum()
                 .disabled(!(previews && card_style))
                 .description("How long the corner card stays")
                 .child(select_control(
