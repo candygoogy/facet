@@ -542,25 +542,28 @@ impl Render for MainWindow {
         let body_height = (f32::from(viewport.height) - TITLE_BAR_HEIGHT).max(0.0);
         let p = palette(cx);
 
-        // Fixed 48-DIP TitleBar outside the drill-in inset pose so chrome never shifts/scales.
-        let title_bar = match self.view {
-            View::Home => self.home.as_ref().map(|home| {
-                let strip = home.update(cx, |h, cx| h.toolbar_strip(window, cx));
-                if NATIVE_CAPTION {
-                    TitleBar::custom("main-title-bar-home", strip).into_any_element()
-                } else {
-                    strip
+        // Fixed 38-DIP TitleBar outside the drill-in inset pose so chrome never shifts/scales.
+        let title_bar = NATIVE_CAPTION
+            .then(|| match self.view {
+                View::Home => self.home.as_ref().map(|home| {
+                    let more = home.update(cx, |h, cx| h.title_more(cx));
+                    TitleBar::new("main-title-bar-home", "Facet")
+                        .trailing(more)
+                        .into_any_element()
+                }),
+                View::Settings => {
+                    let me_back = cx.weak_entity();
+                    Some(
+                        TitleBar::new("main-title-bar-settings", "Settings")
+                            .back(BACK, BACK_SELECTOR, move |_, window, cx| {
+                                let _ = me_back
+                                    .update(cx, |this, cx| this.show(View::Home, window, cx));
+                            })
+                            .into_any_element(),
+                    )
                 }
-            }),
-            View::Settings => NATIVE_CAPTION.then(|| {
-                let me_back = cx.weak_entity();
-                TitleBar::new("main-title-bar-settings", "Settings")
-                    .back(BACK, BACK_SELECTOR, move |_, window, cx| {
-                        let _ = me_back.update(cx, |this, cx| this.show(View::Home, window, cx));
-                    })
-                    .into_any_element()
-            }),
-        };
+            })
+            .flatten();
 
         // The view left, deaf to the pointer, under the one that comes.
         let leaving = poses.and_then(|(_, out)| out).and_then(|(view, pose)| {

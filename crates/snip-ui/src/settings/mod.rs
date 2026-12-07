@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, ElementId,
-    Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, Div,
+    ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use gpui_base::{Transition, transition};
 use gpui_component::v_flex;
@@ -1022,7 +1022,9 @@ impl Render for SettingsWindow {
                 None
             }
         };
-        // The page on its layer: lighter than the Mica, rounded top-left corner beside the nav.
+        // Plane 2: elevated content layer (`LayerOnMicaBaseAltFillColorDefault`) lifting cleanly
+        // off the transparent Mica Alt title bar + sidebar with an 8 px top-left corner and a
+        // subtle 1 px top specular highlight (omitted in High Contrast).
         let layer = v_flex()
             .relative()
             .flex_1()
@@ -1033,6 +1035,11 @@ impl Render for SettingsWindow {
             .border_l_1()
             .rounded_tl(px(crate::theme::RADIUS_SURFACE))
             .border_color(p.layer_stroke)
+            .when(!p.high_contrast, |this| {
+                this.shadow(vec![
+                    BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
+                ])
+            })
             .overflow_hidden()
             .children(leaving)
             // While first run isn't done, Home's bar, unfolding above the page's title and

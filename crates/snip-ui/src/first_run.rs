@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, FocusHandle, FontWeight, HighlightStyle,
+    AnyElement, BoxShadow, Context, ElementId, FocusHandle, FontWeight, HighlightStyle,
     InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Render,
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
     Subscription, Window, div, px,
@@ -94,7 +94,7 @@ const BASE_HEIGHT: f32 = 682.0;
 /// The header's height: 28 above, the title (36) and its two lines (40), 20 below.
 const HEADER_H: f32 = 124.0;
 
-/// The window's height for `s`: the page fits it without scrolling (including the 48-DIP
+/// The window's height for `s`: the page fits it without scrolling (including the 38-DIP
 /// integrated WinUI 3 title bar when [`NATIVE_CAPTION`] is enabled).
 pub fn window_height(s: &Settings) -> f32 {
     #[allow(clippy::cast_precision_loss)]
@@ -452,6 +452,11 @@ impl Render for FirstRunPage {
                     .bg(p.layer)
                     .border_t_1()
                     .border_color(p.layer_stroke)
+                    .when(!p.high_contrast, |this| {
+                        this.shadow(vec![
+                            BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
+                        ])
+                    })
                     .child(staggered(
                         div()
                             .relative()

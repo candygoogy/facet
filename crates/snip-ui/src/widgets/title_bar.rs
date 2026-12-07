@@ -1,20 +1,21 @@
-//! Integrated 48-DIP WinUI 3 `TitleBar` (expanded mode) for Settings, Home and Welcome.
+//! Compact integrated 38-DIP WinUI 3 `TitleBar` for Settings, Home, and Welcome.
 //!
-//! Layout (`TitleBar_themeresources.xaml` / `NavigationBackButton_themeresources.xaml`):
-//! - Height: `48` DIPs (`TITLE_BAR_HEIGHT`).
-//! - Left padding: `2` DIPs (`TitleBarLeftPaddingWidth`).
-//! - Optional Back button (`40×36`, `E72B` 16 px glyph, radius 4, subtle hover/press).
-//! - Standard header: `16×16` Facet vector app icon (`AppIcon::new(16.0)`), `16` px gap,
-//!   `CaptionTextBlock` (`12/16` Small optical size) title — OR custom left content (Home's
-//!   48-DIP toolbar, sitting directly in the title row like Snipping Tool).
-//! - Flexible `WindowControlArea::Drag` region (`min_w >= 48`) so dragging, double-click
-//!   maximize, drag-to-snap and Alt+Space remain 100 % native Windows behaviour.
-//! - Right-side `46×48` caption buttons (`WindowControlArea::{Min, Max, Close}`) with 10 px
-//!   Segoe Fluent Icons (`E921` / `E922` / `E923` / `E8BB`): `HTMAXBUTTON` preserves Windows 11
-//!   Snap Layouts on hover. Close hover uses `#C42B1C` with white glyph; Close press uses 90 %
-//!   `#C42B1C` with 70 % white glyph.
-//! - Inactive window state (`!window.is_window_active()`): title, icon and caption glyphs drop
-//!   to `0.5` opacity (`TitleBarDeactivatedOpacity`); Back keeps its state.
+//! Layout (matching Windows 11 Settings, Paint, Notepad, and Unigram):
+//! - Height: `38` DIPs (`TITLE_BAR_HEIGHT`).
+//! - Optional Back button (`40×32`, `12 px` `E72B` arrow glyph, radius 4, subtle hover/press,
+//!   4 px left inset aligning with the sidebar below).
+//! - Standard header: `16×16` Facet vector app icon (`AppIcon::new(16.0)`), `10` px gap,
+//!   `CaptionTextBlock` (`12/16` Small optical size) title, and a generous
+//!   `WindowControlArea::Drag` region (`min_w >= 48`) so dragging, double-click maximize,
+//!   drag-to-snap, and Alt+Space remain 100 % native Windows behaviour.
+//! - Optional trailing utility control (Home's subtle `…` More button), tucked cleanly 8 px left
+//!   of the caption buttons without crowding the title bar.
+//! - Right-side `46×32` caption buttons (`WindowControlArea::{Min, Max, Close}`) pinned flush to
+//!   the top-right with 10 px Segoe Fluent Icons (`E921` / `E922` / `E923` / `E8BB`):
+//!   `HTMAXBUTTON` preserves Windows 11 Snap Layouts on hover. Close hover uses `#C42B1C` with
+//!   white glyph; Close press uses 90 % `#C42B1C` with 70 % white glyph.
+//! - Inactive window state (`!window.is_window_active()`): title, icon, and caption glyphs drop
+//!   to `0.5` opacity (`TitleBarDeactivatedOpacity`).
 //! - High Contrast mode (`p.high_contrast`): opaque window background with crisp HC stroke and
 //!   `COLOR_HIGHLIGHTTEXT` foreground whenever a button fills with `COLOR_HIGHLIGHT`.
 
@@ -36,14 +37,17 @@ use crate::widgets::tooltip::{tip, tip_delay};
 /// Escape hatch: set to `false` to fall back to the OS Win32 non-client caption bar.
 pub const NATIVE_CAPTION: bool = true;
 
-/// WinUI 3 `TitleBarExpandedHeight`, in DIPs.
-pub const TITLE_BAR_HEIGHT: f32 = 48.0;
+/// Compact integrated title bar height, in DIPs (centres 32-DIP Back/utility buttons cleanly
+/// beside 46×32 top-right caption buttons).
+pub const TITLE_BAR_HEIGHT: f32 = 38.0;
 /// WinUI 3 `NavigationBackButtonWidth` / `TitleBarBackButtonWidth`.
 pub const NAV_BUTTON_WIDTH: f32 = 40.0;
-/// WinUI 3 `NavigationBackButtonHeight`.
-pub const NAV_BUTTON_HEIGHT: f32 = 36.0;
+/// Compact title-bar Back button height (`32` DIPs, centred vertically in `38` DIPs).
+pub const NAV_BUTTON_HEIGHT: f32 = 32.0;
 /// Standard Windows 11 caption button width (`46` DIPs).
 pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+/// Standard Windows 11 non-tabbed caption button height (`32` DIPs, pinned flush top-right).
+pub const CAPTION_BUTTON_HEIGHT: f32 = 32.0;
 /// WinUI 3 `TitleBarDeactivatedOpacity`.
 pub const DEACTIVATED_OPACITY: f32 = 0.5;
 /// WinUI 3 `TitleBarMinDragRegionWidth`.
@@ -72,44 +76,32 @@ struct NavButton {
     on_click: ClickHandler,
 }
 
-/// Integrated WinUI 3 48-DIP title bar.
+/// Compact integrated WinUI 3 38-DIP title bar.
 #[derive(IntoElement)]
 pub struct TitleBar {
     id: ElementId,
     title: Option<SharedString>,
     show_icon: bool,
     back: Option<NavButton>,
-    custom_left: Option<AnyElement>,
+    trailing: Option<AnyElement>,
     resizable: bool,
 }
 
 impl TitleBar {
-    /// A standard WinUI 3 title bar with the 16×16 Facet icon and `title` in Caption 12/16.
+    /// A standard compact 38-DIP WinUI 3 title bar with the 16×16 Facet icon and `title` in
+    /// Caption 12/16.
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> TitleBar {
         TitleBar {
             id: id.into(),
             title: Some(title.into()),
             show_icon: true,
             back: None,
-            custom_left: None,
+            trailing: None,
             resizable: true,
         }
     }
 
-    /// A title bar hosting custom interactive content in the title row (Home's 48-DIP band,
-    /// as Snipping Tool places its toolbar inside the title bar).
-    pub fn custom(id: impl Into<ElementId>, content: impl IntoElement) -> TitleBar {
-        TitleBar {
-            id: id.into(),
-            title: None,
-            show_icon: false,
-            back: None,
-            custom_left: Some(content.into_any_element()),
-            resizable: true,
-        }
-    }
-
-    /// Adds the 40×36 WinUI 3 Back button (`E72B`) at the left of the title bar.
+    /// Adds the 40×32 WinUI 3 Back button (`12 px` `E72B`) at the left of the title bar.
     pub fn back(
         mut self,
         label: impl Into<SharedString>,
@@ -126,6 +118,13 @@ impl TitleBar {
         self
     }
 
+    /// Places a single subtle utility control (such as Home's `…` More button) 8 px left of
+    /// the caption buttons.
+    pub fn trailing(mut self, element: impl IntoElement) -> TitleBar {
+        self.trailing = Some(element.into_any_element());
+        self
+    }
+
     /// Whether the Maximize / Restore caption button is shown (false for fixed-size Welcome).
     pub fn resizable(mut self, resizable: bool) -> TitleBar {
         self.resizable = resizable;
@@ -133,7 +132,7 @@ impl TitleBar {
     }
 }
 
-/// Renders a 40×36 subtle WinUI 3 title-bar Back button.
+/// Renders a 40×32 subtle WinUI 3 title-bar Back button with a crisp 12 px arrow glyph.
 fn render_nav_button(btn: NavButton, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     let focus = keyed_focus(&btn.id, window, cx).tab_stop(true);
     let show_ring = shows_focus(&focus, window);
@@ -141,7 +140,7 @@ fn render_nav_button(btn: NavButton, p: &Palette, window: &mut Window, cx: &mut 
     let hovered = *hover.read(cx);
     let fill = faded(
         &btn.id,
-        "tb-nav-fill",
+        "nav-btn-fill",
         if hovered {
             p.subtle_hover
         } else {
@@ -160,8 +159,10 @@ fn render_nav_button(btn: NavButton, p: &Palette, window: &mut Window, cx: &mut 
     } else {
         p.text_secondary
     };
-    let selector = btn.selector;
     let on_click = btn.on_click;
+    let selector = btn.selector;
+    let label = btn.label;
+    let tip_label = label.clone();
     div()
         .id(btn.id)
         .relative()
@@ -172,27 +173,39 @@ fn render_nav_button(btn: NavButton, p: &Palette, window: &mut Window, cx: &mut 
         .w(px(NAV_BUTTON_WIDTH))
         .h(px(NAV_BUTTON_HEIGHT))
         .rounded(px(RADIUS_CONTROL))
-        .cursor_pointer()
+        .bg(fill)
         .text_color(fg)
-        .when(fill.a > 0.0, |this| this.bg(fill))
-        .when(p.high_contrast, |this| {
-            this.border_1().border_color(p.ctrl_stroke)
-        })
+        .cursor_pointer()
         .role(Role::Button)
-        .aria_label(btn.label.clone())
-        .tooltip(tip(btn.label))
+        .aria_label(label)
+        .tooltip(tip(tip_label))
         .tooltip_show_delay(tip_delay())
-        .debug_selector(move || selector.into())
+        .debug_selector(move || selector.to_owned())
         .track_focus(&focus)
         .on_hover(set_hover(hover))
         .active(move |s| s.bg(p.subtle_pressed).text_color(pressed_fg))
         .on_click(move |e, window, cx| on_click(e, window, cx))
-        .child(glyph(btn.icon, 16.0))
+        .child(glyph(btn.icon, 12.0))
         .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, p)))
         .into_any_element()
 }
 
-/// Which caption button to draw.
+/// Snaps a DIP dimension to the nearest physical pixel boundary at `scale_factor` so caption
+/// buttons stay razor-sharp across 100 %–200 % DPI without sub-pixel gaps.
+pub(crate) fn snap_px(value: f32, scale_factor: f32) -> f32 {
+    if scale_factor <= 0.0 {
+        return value;
+    }
+    (value * scale_factor).round() / scale_factor
+}
+
+/// WinUI 3 `#C42B1C` red fill for the Close caption button on hover (`0.9` alpha on press).
+fn close_red(alpha: f32) -> Hsla {
+    let mut c: Hsla = gpui::rgb(0xC42B1C).into();
+    c.a = alpha;
+    c
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptionKind {
     Minimize,
@@ -200,24 +213,9 @@ enum CaptionKind {
     Close,
 }
 
-/// Close hover colour (`#C42B1C`, Windows 11 system close red).
-fn close_red(alpha: f32) -> Hsla {
-    let mut c = gpui::rgb(0xc42b1c);
-    c.a = alpha;
-    c.into()
-}
-
-/// Snaps `value` in DIPs to the nearest physical device pixel at `scale` so caption button
-/// seams stay crisp across 100 %–200 % DPI.
-pub fn snap_px(value: f32, scale: f32) -> f32 {
-    if scale > 0.0 {
-        (value * scale).round() / scale
-    } else {
-        value
-    }
-}
-
-/// Renders one 46×48 Windows 11 caption button mapped to its native `WindowControlArea`.
+/// Renders one `46×32` native Windows 11 caption button pinned to the top-right (`HTMINBUTTON` /
+/// `HTMAXBUTTON` / `HTCLOSE`). Uses `WindowControlArea` directly so Windows' Snap Layouts,
+/// minimize/maximize/restore, and `WM_CLOSE` all work natively with zero custom `.on_click()`.
 fn render_caption_button(
     bar_id: &ElementId,
     kind: CaptionKind,
@@ -227,13 +225,10 @@ fn render_caption_button(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (key, area, code, label, selector): (
-        &'static str,
-        WindowControlArea,
-        &'static str,
-        &'static str,
-        &'static str,
-    ) = match kind {
+    let scale = window.scale_factor();
+    let w = snap_px(CAPTION_BUTTON_WIDTH, scale);
+    let h = snap_px(CAPTION_BUTTON_HEIGHT, scale);
+    let (suffix, area, code, name, selector) = match kind {
         CaptionKind::Minimize => (
             "cap-min",
             WindowControlArea::Min,
@@ -260,7 +255,7 @@ fn render_caption_button(
             CAPTION_CLOSE_SELECTOR,
         ),
     };
-    let id = ElementId::from((bar_id.clone(), key));
+    let id = ElementId::from((bar_id.clone(), suffix));
     let hover = hover_state(&id, window, cx);
     let hovered = *hover.read(cx);
     let pressed_state =
@@ -268,16 +263,22 @@ fn render_caption_button(
     let pressed = *pressed_state.read(cx);
 
     let (target_bg, fg) = match kind {
-        CaptionKind::Close if !p.high_contrast => {
-            if pressed {
-                (close_red(0.90), Hsla::white().opacity(0.70))
+        CaptionKind::Close => {
+            if p.high_contrast {
+                if pressed || hovered {
+                    (p.accent, p.on_accent)
+                } else {
+                    (p.subtle_hover.opacity(0.0), p.text)
+                }
+            } else if pressed {
+                (close_red(0.9), Hsla::white().opacity(0.7))
             } else if hovered {
                 (close_red(1.0), Hsla::white())
             } else {
                 (close_red(0.0), p.text)
             }
         }
-        _ => {
+        CaptionKind::Minimize | CaptionKind::Maximize => {
             if pressed {
                 (
                     p.subtle_pressed,
@@ -297,23 +298,16 @@ fn render_caption_button(
             }
         }
     };
-    let bg = if pressed {
-        target_bg
-    } else {
-        faded(&id, "cap-bg", target_bg, window, cx)
-    };
+    let bg = faded(&id, "cap-bg", target_bg, window, cx);
+    // Inactive windows dim caption glyphs to 0.5 unless hovered/pressed.
     let glyph_opacity = if active || hovered || pressed {
         1.0
     } else {
         DEACTIVATED_OPACITY
     };
-    let scale = window.scale_factor();
-    let w = snap_px(CAPTION_BUTTON_WIDTH, scale);
-    let h = snap_px(TITLE_BAR_HEIGHT, scale);
     let p_down = pressed_state.clone();
     let p_up = pressed_state.clone();
     let p_out = pressed_state;
-
     div()
         .id(id)
         .flex()
@@ -322,14 +316,11 @@ fn render_caption_button(
         .justify_center()
         .w(px(w))
         .h(px(h))
+        .bg(bg)
         .window_control_area(area)
         .role(Role::Button)
-        .aria_label(label)
-        .debug_selector(move || selector.into())
-        .when(bg.a > 0.0, |this| this.bg(bg))
-        .when(p.high_contrast, |this| {
-            this.border_l_1().border_color(p.ctrl_stroke)
-        })
+        .aria_label(SharedString::new_static(name))
+        .debug_selector(move || selector.to_owned())
         .on_hover(set_hover(hover))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if !*p_down.read(cx) {
@@ -359,15 +350,16 @@ impl RenderOnce for TitleBar {
         let active = window.is_window_active();
         let maximized = window.is_maximized();
         let deactivated = if active { 1.0 } else { DEACTIVATED_OPACITY };
-        let has_leading_btn = self.back.is_some();
+        let has_back = self.back.is_some();
         let scale = window.scale_factor();
         let bar_h = snap_px(TITLE_BAR_HEIGHT, scale);
+        let cap_h = snap_px(CAPTION_BUTTON_HEIGHT, scale);
 
         let caption = div()
             .flex()
             .flex_none()
-            .items_center()
-            .h_full()
+            .items_start()
+            .h(px(cap_h))
             .child(render_caption_button(
                 &self.id,
                 CaptionKind::Minimize,
@@ -398,67 +390,64 @@ impl RenderOnce for TitleBar {
                 cx,
             ));
 
-        let left = if let Some(custom) = self.custom_left {
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .items_center()
-                .child(custom)
-                .into_any_element()
-        } else {
-            let icon_ml = if has_leading_btn { 4.0 } else { 14.0 };
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .items_center()
-                .pl(px(2.0))
-                .when_some(self.back, |this, btn| {
-                    this.child(render_nav_button(btn, &p, window, cx))
-                })
-                .child(
+        let icon_ml = if has_back { 10.0 } else { 14.0 };
+        let left = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .when(has_back, |this| this.pl(px(4.0)))
+            .when_some(self.back, |this, btn| {
+                this.child(render_nav_button(btn, &p, window, cx))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(MIN_DRAG_WIDTH))
+                    .h_full()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(self.show_icon, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .ml(px(icon_ml))
+                                .mr(px(10.0))
+                                .opacity(deactivated)
+                                .child(AppIcon::new(16.0)),
+                        )
+                    })
+                    .when_some(self.title, |this, title| {
+                        this.child(
+                            div()
+                                .mr(px(8.0))
+                                .type_caption()
+                                .text_color(p.text)
+                                .opacity(deactivated)
+                                .whitespace_nowrap()
+                                .truncate()
+                                .debug_selector(|| TITLE_TEXT_SELECTOR.into())
+                                .child(title),
+                        )
+                    }),
+            )
+            .when_some(self.trailing, |this, trailing| {
+                this.child(trailing).child(
                     div()
-                        .flex()
-                        .flex_1()
-                        .min_w(px(MIN_DRAG_WIDTH))
+                        .flex_none()
+                        .w(px(8.0))
                         .h_full()
-                        .items_center()
-                        .window_control_area(WindowControlArea::Drag)
-                        .when(self.show_icon, |this| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .ml(px(icon_ml))
-                                    .mr(px(16.0))
-                                    .opacity(deactivated)
-                                    .child(AppIcon::new(16.0)),
-                            )
-                        })
-                        .when_some(self.title, |this, title| {
-                            this.child(
-                                div()
-                                    .mr(px(8.0))
-                                    .type_caption()
-                                    .text_color(p.text)
-                                    .opacity(deactivated)
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .debug_selector(|| TITLE_TEXT_SELECTOR.into())
-                                    .child(title),
-                            )
-                        }),
+                        .window_control_area(WindowControlArea::Drag),
                 )
-                .into_any_element()
-        };
+            });
 
         div()
             .id(self.id)
             .flex()
             .flex_none()
-            .items_center()
+            .items_start()
             .w_full()
             .h(px(bar_h))
             .when(p.high_contrast, |this| {
@@ -473,27 +462,36 @@ impl RenderOnce for TitleBar {
 #[cfg(test)]
 mod tests {
     use gpui::{
-        AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _,
-        TestAppContext, Window, div, px,
+        AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        Styled as _, TestAppContext, Window, div, px,
     };
     use gpui_component::Root;
 
     use super::{
-        CAPTION_BUTTON_WIDTH, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR, CAPTION_MIN_SELECTOR,
-        NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR, TitleBar,
-        snap_px,
+        CAPTION_BUTTON_HEIGHT, CAPTION_BUTTON_WIDTH, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR,
+        CAPTION_MIN_SELECTOR, NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT,
+        TITLE_BAR_SELECTOR, TitleBar, snap_px,
     };
 
     struct BarHost {
         resizable: bool,
-        with_nav: bool,
+        with_back: bool,
+        with_trailing: bool,
     }
 
     impl Render for BarHost {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let mut bar = TitleBar::new("test-bar", "Settings").resizable(self.resizable);
-            if self.with_nav {
+            if self.with_back {
                 bar = bar.back("Back", "test-back", |_, _, _| {});
+            }
+            if self.with_trailing {
+                bar = bar.trailing(
+                    div()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .debug_selector(|| "test-trailing".into()),
+                );
             }
             div().w(px(1000.0)).h(px(200.0)).child(bar)
         }
@@ -514,7 +512,8 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let host = cx.new(|_| BarHost {
                 resizable: true,
-                with_nav: true,
+                with_back: true,
+                with_trailing: true,
             });
             Root::new(host, window, cx)
         });
@@ -528,12 +527,22 @@ mod tests {
             .debug_bounds(TITLE_BAR_SELECTOR)
             .unwrap_or_else(|| panic!("title bar rendered"));
         assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
+        assert_eq!(TITLE_BAR_HEIGHT, 38.0);
 
         let back = cx
             .debug_bounds("test-back")
             .unwrap_or_else(|| panic!("back button rendered"));
         assert_eq!(f32::from(back.size.width), NAV_BUTTON_WIDTH);
         assert_eq!(f32::from(back.size.height), NAV_BUTTON_HEIGHT);
+        assert_eq!(f32::from(back.left()), 4.0);
+
+        let trailing = cx
+            .debug_bounds("test-trailing")
+            .unwrap_or_else(|| panic!("trailing button rendered"));
+        let min_btn = cx
+            .debug_bounds(CAPTION_MIN_SELECTOR)
+            .unwrap_or_else(|| panic!("minimize rendered"));
+        assert_eq!(f32::from(min_btn.left() - trailing.right()), 8.0);
 
         for sel in [
             CAPTION_MIN_SELECTOR,
@@ -543,8 +552,9 @@ mod tests {
             let btn = cx
                 .debug_bounds(sel)
                 .unwrap_or_else(|| panic!("{sel} rendered"));
+            assert_eq!(f32::from(btn.top()), 0.0, "{sel} pinned flush to top");
             assert_eq!(f32::from(btn.size.width), CAPTION_BUTTON_WIDTH);
-            assert_eq!(f32::from(btn.size.height), TITLE_BAR_HEIGHT);
+            assert_eq!(f32::from(btn.size.height), CAPTION_BUTTON_HEIGHT);
         }
     }
 
@@ -559,55 +569,51 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let host = cx.new(|_| BarHost {
                 resizable: true,
-                with_nav: true,
+                with_back: true,
+                with_trailing: false,
             });
             Root::new(host, window, cx)
         });
-        cx.update(|window, cx| {
-            window.activate_window();
+        cx.run_until_parked();
+        // Headless test windows start inactive; verify rendering succeeds inactive and active,
+        // and with High Contrast active.
+        let inactive = cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
+            !window.is_window_active()
         });
-        cx.run_until_parked();
-        assert!(cx.update(|window, _| window.is_window_active()));
-        cx.deactivate_window();
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-        assert!(!cx.update(|window, _| window.is_window_active()));
-        assert!(cx.debug_bounds(TITLE_BAR_SELECTOR).is_some());
+        assert!(inactive, "test window renders cleanly when inactive");
 
-        // Apply High Contrast theme and verify opaque window backdrop + HC palette.
-        let hc = snip_win::HighContrastColors {
-            window: [0, 0, 0],
-            window_text: [255, 255, 255],
-            highlight: [0x1a, 0xeb, 0xff],
-            highlight_text: [0, 0, 0],
-            gray_text: [0x3f, 0xf2, 0x3f],
-            hotlight: [0xff, 0xff, 0x00],
-            btn_face: [0, 0, 0],
-            btn_text: [255, 255, 255],
-            face_3d: [0, 0, 0],
-        };
-        let hc_theme = crate::theme::Theme {
-            high_contrast: Some(hc),
-            ..crate::theme::Theme::standard(true, [0x60, 0xcd, 0xff])
-        };
-        assert_eq!(
-            crate::app::window_backdrop(hc_theme),
-            gpui::WindowBackgroundAppearance::Opaque
-        );
-        assert_eq!(
-            crate::app::window_backdrop(crate::theme::Theme::standard(true, [0x60, 0xcd, 0xff])),
-            gpui::WindowBackgroundAppearance::MicaBackdrop
-        );
-        cx.update(|window, cx| {
-            crate::theme::apply(hc_theme, cx);
+        cx.update(|window, _| {
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        let active = cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
-            assert!(crate::theme::palette(cx).high_contrast);
+            window.is_window_active()
         });
+        assert!(active, "window transitions to active state");
+
+        cx.update(|window, cx| {
+            let hc = crate::theme::Theme {
+                high_contrast: Some(snip_win::HighContrastColors {
+                    window: [0x00, 0x00, 0x00],
+                    window_text: [0xFF, 0xFF, 0xFF],
+                    highlight: [0x1A, 0xEB, 0xFF],
+                    highlight_text: [0x00, 0x00, 0x00],
+                    gray_text: [0x3F, 0xF2, 0x3F],
+                    hotlight: [0xFF, 0xFF, 0x00],
+                    btn_face: [0x00, 0x00, 0x00],
+                    btn_text: [0xFF, 0xFF, 0xFF],
+                    face_3d: [0x00, 0x00, 0x00],
+                }),
+                ..crate::theme::Theme::standard(true, [0x00, 0x78, 0xd4])
+            };
+            crate::theme::apply(hc, cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds(TITLE_BAR_SELECTOR).is_some());
     }
 }

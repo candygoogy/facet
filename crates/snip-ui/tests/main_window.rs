@@ -281,14 +281,14 @@ fn the_settings_word_turns_the_open_window(cx: &mut TestAppContext) {
     );
 }
 
-/// Home's integrated 48-DIP title row hosts New, mode, delay, More and the 46×48 caption
-/// buttons; Settings' 48-DIP title bar hosts the 40×36 Back button (removed from the sidebar)
-/// and stays fixed at `y = 0` throughout the drill-in turn.
+/// The integrated 38-DIP WinUI 3 title bar hosts Home's subtle `…` utility button beside the
+/// 46×32 top-right caption buttons (while Home's command bar sits calmly below the title bar),
+/// hosts Settings' 40×32 Back button, and stays fixed at `y = 0` throughout the drill-in turn.
 #[gpui::test]
 fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppContext) {
     use snip_ui::widgets::title_bar::{
-        CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR, CAPTION_MIN_SELECTOR, NAV_BUTTON_HEIGHT,
-        NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR,
+        CAPTION_BUTTON_HEIGHT, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR, CAPTION_MIN_SELECTOR,
+        NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR,
     };
 
     let (main, cx, _core) = open(cx, "titlebar", Open::Home);
@@ -297,10 +297,18 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
         .expect("Home integrated title bar");
     assert_eq!(f32::from(bar.top()), 0.0);
     assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
+    assert_eq!(TITLE_BAR_HEIGHT, 38.0);
+    let more_btn = cx
+        .debug_bounds(home::MORE_SELECTOR)
+        .expect("More in title bar");
+    assert!(
+        f32::from(more_btn.bottom()) <= TITLE_BAR_HEIGHT,
+        "Home's subtle More button sits in the 38-DIP title bar: {more_btn:?}"
+    );
     let new_btn = cx.debug_bounds(home::NEW_SELECTOR).expect("New button");
     assert!(
-        f32::from(new_btn.bottom()) <= TITLE_BAR_HEIGHT,
-        "Home toolbar sits inside the 48-DIP title row: {new_btn:?}"
+        f32::from(new_btn.top()) >= TITLE_BAR_HEIGHT,
+        "Home command bar sits calmly below the 38-DIP title bar: {new_btn:?}"
     );
     for sel in [
         CAPTION_MIN_SELECTOR,
@@ -308,10 +316,11 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
         CAPTION_CLOSE_SELECTOR,
     ] {
         let cap = cx.debug_bounds(sel).expect("caption button");
-        assert_eq!(f32::from(cap.size.height), TITLE_BAR_HEIGHT);
+        assert_eq!(f32::from(cap.top()), 0.0, "{sel} pinned flush to top");
+        assert_eq!(f32::from(cap.size.height), CAPTION_BUTTON_HEIGHT);
     }
 
-    // Turn to Settings: mid-drill, the title bar stays fixed at y=0, height 48, hosting Back 40×36.
+    // Turn to Settings: mid-drill, the title bar stays fixed at y=0, height 38, hosting Back 40×32.
     cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
     cx.executor().advance_clock(Duration::from_millis(80));
     draw(cx);

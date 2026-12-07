@@ -28,10 +28,10 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, ElementId,
-    Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeystrokeEvent,
-    Modifiers, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, WeakEntity, Window, WindowControlArea, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context,
+    ElementId, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    KeystrokeEvent, Modifiers, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use gpui_base::{Transition, transition};
 use snip_geometry::design::keycap;
@@ -164,10 +164,16 @@ const MORE_NAME: &str = "More options";
 
 /// How long a message takes to fade in or out.
 const FADE_IN: Duration = crate::widgets::motion::FAST;
-/// The command bar's band.
-const BAR_H: f32 = 48.0;
-/// The stage's height: the window's 450 less the bar's 48-DIP band.
-pub const STAGE_H: f32 = 450.0 - BAR_H;
+/// The dedicated command bar band right below the 38-DIP title bar.
+const BAR_H: f32 = 46.0;
+/// Total chrome height above the stage (integrated 38-DIP title bar + 46-DIP command bar).
+const TOP_CHROME: f32 = if NATIVE_CAPTION {
+    TITLE_BAR_HEIGHT + BAR_H
+} else {
+    BAR_H
+};
+/// The stage's height: the window's 450 less the title bar and command band.
+pub const STAGE_H: f32 = 450.0 - TOP_CHROME;
 /// The stage's block: the scene, 20, the headline (28), 12, the keys (26: the global keys and
 /// Ctrl+N share one row, so the block still fits under an InfoBar), and the countdown line's
 /// 26 always reserved, so nothing jumps when it shows.
@@ -613,9 +619,15 @@ impl Home {
         self.own_title_bar = own;
     }
 
-    /// Home's interactive toolbar controls (New, mode, delay, flexible drag spacer, More),
-    /// placed directly inside the 48-DIP title row like Snipping Tool.
-    pub(crate) fn toolbar_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The subtle `…` (More) button for Home's compact 38-DIP integrated title bar.
+    pub(crate) fn title_more(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.more_button(cx)
+    }
+
+    /// Home's dedicated 46-DIP command bar band on the Mica Alt shell right below the 38-DIP
+    /// title bar: `[+ New v]`, `[Rect | Win | Full | Freeform]`, and `[Delay v]` with generous
+    /// breathing room (never crowded against the window caption buttons).
+    fn command_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.shown_mode();
         let selected = MODES.iter().position(|(m, _)| *m == shown).unwrap_or(0);
         let home = cx.entity().downgrade();
@@ -636,54 +648,21 @@ impl Home {
         });
         let new = self.new_button(window, cx);
         let delay = self.delay_combo(cx);
-        let more = self.more_button(cx);
-        // Empty gaps in the title row are draggable (`WindowControlArea::Drag`); interactive
-        // controls are not, so clicks always reach them while empty space drags the window.
+        let fallback_more = (!NATIVE_CAPTION).then(|| self.more_button(cx));
         div()
             .flex()
-            .flex_1()
-            .min_w_0()
-            .h(px(TITLE_BAR_HEIGHT))
+            .flex_none()
+            .w_full()
+            .h(px(BAR_H))
+            .px(px(16.0))
             .items_center()
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(12.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
+            .gap(px(10.0))
             .child(new)
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(8.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
             .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(8.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
             .child(delay)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(8.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(more)
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(8.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
+            .when_some(fallback_more, |this, more| {
+                this.child(div().flex_1()).child(more)
+            })
             .into_any_element()
     }
 
@@ -902,7 +881,7 @@ impl Home {
         let bar = self.bar(window, cx);
         // Centred in the stage as tall as the window makes it (the window can be resized);
         // only the bar's coming and going moves the block, so a resize never lags.
-        let stage_h = (f32::from(window.viewport_size().height) - BAR_H).max(STAGE_H);
+        let stage_h = (f32::from(window.viewport_size().height) - TOP_CHROME).max(STAGE_H);
         let centred = (stage_h - BLOCK_H) / 2.0;
         let under: f32 = transition(
             "home-block-under",
@@ -949,6 +928,11 @@ impl Home {
             .bg(p.layer)
             .border_t_1()
             .border_color(p.layer_stroke)
+            .when(!p.high_contrast, |this| {
+                this.shadow(vec![
+                    BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
+                ])
+            })
             .child(
                 div()
                     .debug_selector(|| SCENE_SELECTOR.into())
@@ -1243,22 +1227,18 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let command_bar = self.command_bar(window, cx);
         let stage = self.stage(window, cx);
-        let top_bar = self.own_title_bar.then(|| {
-            let strip = self.toolbar_strip(window, cx);
-            if NATIVE_CAPTION {
-                TitleBar::custom("home-title-bar", strip).into_any_element()
-            } else {
-                strip
-            }
-        });
+        let title_bar = (self.own_title_bar && NATIVE_CAPTION)
+            .then(|| TitleBar::new("home-title-bar", "Facet").trailing(self.title_more(cx)));
         div()
             .flex()
             .flex_col()
             .size_full()
             .when(p.high_contrast, |this| this.bg(p.layer))
             .text_color(p.text)
-            .when_some(top_bar, |this, bar| this.child(bar))
+            .when_some(title_bar, |this, bar| this.child(bar))
+            .child(command_bar)
             .child(stage)
             .when(self.own_title_bar, |this| this.child(tip_trail()))
     }

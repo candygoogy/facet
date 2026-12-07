@@ -302,12 +302,13 @@ fn watch_colours(tx: UnboundedSender<Event>) -> Option<ColourWatch> {
     }
 }
 
-/// The window backdrop for `theme`: opaque in Windows High Contrast mode, Mica otherwise.
+/// The window backdrop for `theme`: opaque in Windows High Contrast mode, Mica Alt
+/// (`DWMSBT_TABBEDWINDOW`) otherwise for richer wallpaper tint and crisp 3-plane depth.
 pub(crate) fn window_backdrop(theme: Theme) -> WindowBackgroundAppearance {
     if theme.high_contrast.is_some() {
         WindowBackgroundAppearance::Opaque
     } else {
-        WindowBackgroundAppearance::MicaBackdrop
+        WindowBackgroundAppearance::MicaAltBackdrop
     }
 }
 
@@ -686,6 +687,33 @@ mod tests {
             (false, true, true),
             "and ends the program as before"
         );
+    }
+
+    #[test]
+    fn window_backdrop_uses_mica_alt_and_opaque_in_high_contrast() {
+        assert_eq!(
+            window_backdrop(Theme::standard(true, [0x00, 0x78, 0xd4])),
+            WindowBackgroundAppearance::MicaAltBackdrop
+        );
+        assert_eq!(
+            window_backdrop(Theme::standard(false, [0x00, 0x5f, 0xb8])),
+            WindowBackgroundAppearance::MicaAltBackdrop
+        );
+        let hc = Theme {
+            high_contrast: Some(snip_win::HighContrastColors {
+                window: [0, 0, 0],
+                window_text: [255, 255, 255],
+                highlight: [26, 235, 255],
+                highlight_text: [0, 0, 0],
+                gray_text: [63, 242, 63],
+                hotlight: [255, 255, 0],
+                btn_face: [0, 0, 0],
+                btn_text: [255, 255, 255],
+                face_3d: [0, 0, 0],
+            }),
+            ..Theme::standard(true, [0x00, 0x78, 0xd4])
+        };
+        assert_eq!(window_backdrop(hc), WindowBackgroundAppearance::Opaque);
     }
 
     #[gpui::test]

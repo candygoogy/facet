@@ -173,10 +173,12 @@ pub struct Palette {
     pub dark: bool,
     /// Active Windows High Contrast mode (opaque system colours, flat borders).
     pub high_contrast: bool,
-    /// The content plane over the window's Mica (`LayerFillColorDefault`).
+    /// The content plane over Mica Alt (`LayerOnMicaBaseAltFillColorDefault`).
     pub layer: Hsla,
     /// Its hairline edge, top and left (`CardStrokeColorDefault`).
     pub layer_stroke: Hsla,
+    /// Subtle 1 px top specular highlight along the elevated layer's top edge (transparent in HC).
+    pub layer_highlight: Hsla,
     /// A card's fill (`CardBackgroundFillColorDefault`).
     pub card: Hsla,
     /// A card's fill under the pointer (`ControlFillColorSecondary`).
@@ -379,8 +381,9 @@ impl Palette {
             Palette {
                 dark: true,
                 high_contrast: false,
-                layer: argb(0x4C3A_3A3A),
+                layer: argb(0x733A_3A3A),
                 layer_stroke: argb(0x1900_0000),
+                layer_highlight: white(0.045),
                 card: argb(0x0DFF_FFFF),
                 card_hover: argb(0x15FF_FFFF),
                 card_pressed: argb(0x08FF_FFFF),
@@ -451,8 +454,9 @@ impl Palette {
             Palette {
                 dark: false,
                 high_contrast: false,
-                layer: argb(0x80FF_FFFF),
+                layer: argb(0xB3FF_FFFF),
                 layer_stroke: argb(0x0F00_0000),
+                layer_highlight: white(0.60),
                 card: argb(0xB3FF_FFFF),
                 card_hover: argb(0x80F9_F9F9),
                 card_pressed: argb(0x4DF9_F9F9),
@@ -541,6 +545,7 @@ impl Palette {
             high_contrast: true,
             layer: window,
             layer_stroke: window_text,
+            layer_highlight: none,
             card: window,
             card_hover: highlight,
             card_pressed: highlight,
@@ -706,7 +711,7 @@ mod tests {
         let dark = Palette::new(Theme::standard(true, [0x4c, 0xc2, 0xff]));
         assert!(dark.dark);
         assert!(!dark.high_contrast);
-        assert_eq!(to_argb(dark.layer), 0x4C3A_3A3A);
+        assert_eq!(to_argb(dark.layer), 0x733A_3A3A);
         assert_eq!(to_argb(dark.layer_stroke), 0x1900_0000);
         assert_eq!(to_argb(dark.card), 0x0DFF_FFFF);
         assert_eq!(to_argb(dark.card_hover), 0x15FF_FFFF);
@@ -753,7 +758,7 @@ mod tests {
         let light = Palette::new(Theme::standard(false, [0x00, 0x5f, 0xb8]));
         assert!(!light.dark);
         assert!(!light.high_contrast);
-        assert_eq!(to_argb(light.layer), 0x80FF_FFFF);
+        assert_eq!(to_argb(light.layer), 0xB3FF_FFFF);
         assert_eq!(to_argb(light.layer_stroke), 0x0F00_0000);
         assert_eq!(to_argb(light.card), 0xB3FF_FFFF);
         assert_eq!(to_argb(light.card_hover), 0x80F9_F9F9);
