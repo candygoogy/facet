@@ -1007,8 +1007,8 @@ fn the_pause_switch_takes_cores_first_answer_without_a_fade(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A switch's knob crosses on the `open` curve over 167 ms: under way after 20 ms without
-/// an initial snap, and at rest at 167 ms.
+/// A switch's knob crosses on WinUI 3's `ControlFastOutSlowIn` `(0,0,0,1)` curve over 167 ms:
+/// responsive start after 20 ms (~48 % on `0,0,0,1`), and at rest at 167 ms.
 #[gpui::test]
 fn a_switch_knob_crosses_on_the_renderers_curve(cx: &mut TestAppContext) {
     let core = FakeCore::start();
@@ -1033,8 +1033,8 @@ fn a_switch_knob_crosses_on_the_renderers_curve(cx: &mut TestAppContext) {
     assert!(on - off > 10.0, "the knob crosses ({off} to {on})");
     let travel = (early - off) / (on - off);
     assert!(
-        travel > 0.10 && travel < 0.30,
-        "gentle start (10–30 %) after 20 ms: {travel}"
+        travel > 0.35 && travel < 0.65,
+        "ControlFastOutSlowIn (0,0,0,1) start (35–65 %) after 20 ms: {travel}"
     );
     assert!(
         (at_167 - on).abs() < 0.01,

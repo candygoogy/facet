@@ -288,15 +288,15 @@ impl RenderOnce for ListeningField {
             .items_center()
             .justify_center()
             .gap(px(8.0))
-            .h(px(28.0))
+            .h(px(32.0))
             .min_w(px(168.0))
-            .px(px(10.0))
+            .px(px(11.0))
             .rounded(px(crate::theme::RADIUS_CONTROL))
             .border_1()
             .border_color(p.ctrl_stroke)
-            .bg(p.ctrl)
+            .bg(p.input_active)
             .shadow(vec![BoxShadow::new(px(0.0), px(-2.0), p.accent).inset()])
-            .type_caption()
+            .type_body()
             .text_color(p.text_secondary)
             .child(dot)
             .map(|this| {
@@ -321,6 +321,8 @@ impl RenderOnce for ListeningField {
 
 #[cfg(test)]
 mod tests {
+    use gpui::InteractiveElement as _;
+
     use super::*;
 
     #[test]
@@ -336,5 +338,44 @@ mod tests {
             let s: snip_settings::Shortcut = text.parse().expect("valid shortcut");
             assert_eq!(keys_of_shortcut(s), keys_of(text), "{text}");
         }
+    }
+
+    struct ListeningHost;
+
+    impl gpui::Render for ListeningHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div().p_4().child(
+                div()
+                    .debug_selector(|| "listen".into())
+                    .child(ListeningField::new(Vec::new())),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn listening_field_is_32_px_tall(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(gpui_component::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| ListeningHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let b = cx
+            .debug_bounds("listen")
+            .unwrap_or_else(|| panic!("listening field rendered"));
+        assert!(
+            (f32::from(b.size.height) - 32.0).abs() < 0.01,
+            "height {} != 32",
+            f32::from(b.size.height)
+        );
     }
 }

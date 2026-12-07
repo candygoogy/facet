@@ -7,14 +7,16 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, BoxShadow, Div, Edges, ElementId, FocusHandle, Hsla,
-    InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement,
-    Styled, Window, anchored, canvas, deferred, div, point, px,
+    Anchor, AnyElement, App, Div, Edges, ElementId, FocusHandle, Hsla, InteractiveElement,
+    Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role,
+    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
+    anchored, canvas, deferred, div, point, px,
 };
 
 use crate::theme::{RADIUS_CONTROL, palette};
-use crate::widgets::controls::{ACCENT_HOVER, ACCENT_PRESS, focus_ring, shows_focus};
+use crate::widgets::controls::{
+    ACCENT_HOVER, ACCENT_PRESS, elevation_overlay, focus_ring, shows_focus,
+};
 use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface};
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{faded, hover_state, set_hover};
@@ -181,6 +183,7 @@ impl RenderOnce for FacetMenuButton {
                     entries,
                     self.width,
                     Opening::Command,
+                    crate::widgets::facet_menu::MenuMetrics::Facet,
                     window,
                     cx,
                 )
@@ -242,6 +245,12 @@ impl RenderOnce for MenuButton {
         let ring = shows_focus(&focus, window);
         let hover = hover_state(&id, window, cx);
         let hovered = *hover.read(cx);
+        let pressed_state = window.use_keyed_state(
+            ElementId::from((id.clone(), "menu-btn-pressed")),
+            cx,
+            |_, _| false,
+        );
+        let is_pressed = *pressed_state.read(cx);
         let open = self.open;
         let standard = self.kind == MenuButtonKind::Standard;
         let (radius, text, hover_fill, pressed, lit_fill): (f32, Hsla, Hsla, Hsla, Hsla) =
@@ -300,6 +309,10 @@ impl RenderOnce for MenuButton {
                 cx,
             )
         };
+        let show_std_elev = standard && !is_pressed && !p.high_contrast;
+        let p_down = pressed_state.clone();
+        let p_up = pressed_state.clone();
+        let p_out = pressed_state.clone();
         self.base
             .relative()
             .flex()
@@ -313,7 +326,11 @@ impl RenderOnce for MenuButton {
                 }
                 MenuButtonKind::SplitAccent => this.w(px(28.0)).rounded_r(px(RADIUS_CONTROL)),
             })
-            .text_color(text)
+            .text_color(if is_pressed && self.kind != MenuButtonKind::SplitAccent {
+                p.text_secondary
+            } else {
+                text
+            })
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(self.name.clone())
@@ -325,20 +342,42 @@ impl RenderOnce for MenuButton {
             })
             .track_focus(&focus)
             .on_hover(set_hover(hover))
-            .when(standard, |this| {
-                this.border_1().border_color(p.ctrl_stroke).shadow(vec![
-                    BoxShadow::new(px(0.0), px(1.0), p.edge).inset(),
-                    BoxShadow::new(px(0.0), px(-1.0), p.ctrl_stroke_bottom).inset(),
-                ])
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !*p_down.read(cx) {
+                    p_down.update(cx, |v, _| *v = true);
+                    window.refresh();
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                if *p_up.read(cx) {
+                    p_up.update(cx, |v, _| *v = false);
+                    window.refresh();
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                if *p_out.read(cx) {
+                    p_out.update(cx, |v, _| *v = false);
+                    window.refresh();
+                }
+            })
+            .when(standard, |this| this.border_1().border_color(p.ctrl_stroke))
+            .when(show_std_elev, |this| {
+                this.child(elevation_overlay(radius, &p))
             })
             .map(|this| {
                 if standard || fill.a > 0.0 {
-                    this.bg(fill)
+                    this.bg(if is_pressed { pressed } else { fill })
                 } else {
                     this
                 }
             })
-            .active(|s| s.bg(pressed).pt(px(1.0)))
+            .active(move |s| {
+                if self.kind == MenuButtonKind::SplitAccent {
+                    s.bg(pressed)
+                } else {
+                    s.bg(pressed).text_color(p.text_secondary)
+                }
+            })
             .child(glyph(self.glyph, self.glyph_size))
             .children(self.children)
             .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))

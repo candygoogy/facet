@@ -35,7 +35,7 @@ use snip_geometry::design::menu as m;
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_CONTROL, TypeRamp as _, palette, text_width};
 use crate::widgets::DebugSelector;
-use crate::widgets::controls::{Toggle, focus_ring, shows_focus};
+use crate::widgets::controls::{Toggle, elevation_overlay, focus_ring, shows_focus};
 use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
@@ -263,9 +263,79 @@ impl PopupSlot {
     }
 }
 
+/// Visual & layout metrics for a floating menu or drop-down surface.
+///
+/// [`MenuMetrics::Facet`] uses the shared `snip_geometry::design::menu` geometry so Home's
+/// command menus and quiet delay list match the overlay and tray menus. [`MenuMetrics::SettingsCombo`]
+/// aligns Settings `ComboBox` drop-downs with native WinUI 3 `ComboBoxItem` metrics (32 px rows,
+/// 8 px corner radius, `SurfaceStrokeColorFlyout` border, resting selected fill, no hover hairline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MenuMetrics {
+    /// Shared Facet command menu / quiet delay list geometry (`snip_geometry::design::menu`).
+    #[default]
+    Facet,
+    /// Native WinUI 3 Settings ComboBox drop-down geometry.
+    SettingsCombo,
+}
+
+impl MenuMetrics {
+    fn pad_x(self) -> f32 {
+        match self {
+            MenuMetrics::Facet => m::PAD,
+            MenuMetrics::SettingsCombo => 5.0,
+        }
+    }
+
+    fn pad_y(self) -> f32 {
+        match self {
+            MenuMetrics::Facet => m::PAD,
+            MenuMetrics::SettingsCombo => 4.0,
+        }
+    }
+
+    fn row_h(self) -> f32 {
+        match self {
+            MenuMetrics::Facet => m::ROW,
+            MenuMetrics::SettingsCombo => 32.0,
+        }
+    }
+
+    fn row_gap(self) -> f32 {
+        match self {
+            MenuMetrics::Facet => m::ROW_GAP,
+            MenuMetrics::SettingsCombo => 4.0,
+        }
+    }
+
+    fn row_radius(self) -> f32 {
+        match self {
+            MenuMetrics::Facet => m::ROW_RADIUS,
+            MenuMetrics::SettingsCombo => RADIUS_CONTROL,
+        }
+    }
+
+    fn surface_radius(self) -> f32 {
+        m::RADIUS
+    }
+
+    fn label_bare_pl(self) -> f32 {
+        match self {
+            MenuMetrics::Facet => m::LABEL_BARE,
+            MenuMetrics::SettingsCombo => 11.0,
+        }
+    }
+
+    fn row_pr(self) -> f32 {
+        match self {
+            MenuMetrics::Facet => m::RIGHT,
+            MenuMetrics::SettingsCombo => 11.0,
+        }
+    }
+}
+
 /// The top of each item row, from the top of the rows (inside the padding), and the rows'
 /// whole height.
-fn measure_entries(entries: &[MenuEntry]) -> (Vec<f32>, f32) {
+fn measure_entries(entries: &[MenuEntry], metrics: MenuMetrics) -> (Vec<f32>, f32) {
     let mut y = 0.0_f32;
     let mut item_tops = Vec::new();
     let mut after_row = false;
@@ -277,10 +347,10 @@ fn measure_entries(entries: &[MenuEntry]) -> (Vec<f32>, f32) {
             }
             MenuEntry::Item(_) => {
                 if after_row {
-                    y += m::ROW_GAP;
+                    y += metrics.row_gap();
                 }
                 item_tops.push(y);
-                y += m::ROW;
+                y += metrics.row_h();
                 after_row = true;
             }
         }
@@ -289,12 +359,15 @@ fn measure_entries(entries: &[MenuEntry]) -> (Vec<f32>, f32) {
 }
 
 /// The chosen row's 3 × 16 accent bar, at the row's left edge.
-fn accent_bar(p: &Palette) -> gpui::Div {
-    let (w, h, r) = m::BAR;
+fn accent_bar(p: &Palette, metrics: MenuMetrics) -> gpui::Div {
+    let (w, h, r) = match metrics {
+        MenuMetrics::Facet => m::BAR,
+        MenuMetrics::SettingsCombo => (3.0, 16.0, 2.0),
+    };
     div()
         .absolute()
         .left_0()
-        .top(px((m::ROW - h) / 2.0))
+        .top(px((metrics.row_h() - h) / 2.0))
         .w(px(w))
         .h(px(h))
         .rounded(px(r))
@@ -353,13 +426,19 @@ pub(crate) enum Opening {
 /// of the chosen row (whose top is `row_top`) to the whole list of `content_h` (as tall as
 /// it shows, scrolling past [`MAX_LIST_H`]); `None` once it is fully open, so that no clip
 /// is left to cut the list's shadows.
-fn reveal_band(shown: f32, row_top: f32, content_h: f32) -> Option<(f32, f32)> {
+fn reveal_band(
+    shown: f32,
+    row_top: f32,
+    content_h: f32,
+    metrics: MenuMetrics,
+) -> Option<(f32, f32)> {
     if shown >= 1.0 {
         return None;
     }
-    let total = content_h.min(MAX_LIST_H) + 2.0 * m::PAD;
+    let total = content_h.min(MAX_LIST_H) + 2.0 * metrics.pad_y();
+    let row_h = metrics.row_h();
     let top = row_top * (1.0 - shown);
-    let bottom = (row_top + m::ROW) + (total - row_top - m::ROW).max(0.0) * shown;
+    let bottom = (row_top + row_h) + (total - row_top - row_h).max(0.0) * shown;
     Some((top, bottom.max(top)))
 }
 
@@ -430,6 +509,7 @@ fn render_row(
     id: &ElementId,
     slot: &Entity<PopupSlot>,
     row: Row,
+    metrics: MenuMetrics,
     p: &Palette,
     window: &mut Window,
     cx: &mut App,
@@ -456,7 +536,10 @@ fn render_row(
     let row_id = ElementId::from((id.clone(), row_key));
     let disabled = item.disabled;
     let over = hovered && !disabled && !leaving;
-    // At once under the pointer; fading out over 83 ms (decelerate) once it leaves.
+    let combo = metrics == MenuMetrics::SettingsCombo;
+    // ComboBox uses WinUI 3 SubtleFillColor* states (selected rests on SubtleFillColorSecondary,
+    // selected+hover shifts to SubtleFillColorTertiary, no hover hairline). Facet command menus
+    // keep the overlay-matched row hover + hairline.
     let lit: f32 = transition(
         ElementId::from((row_id.clone(), "lit")),
         if over { 1.0_f32 } else { 0.0 },
@@ -465,6 +548,22 @@ fn render_row(
         cx,
     )
     .clamp(0.0, 1.0);
+    let combo_bg = if combo {
+        let target = if item.selected {
+            if over {
+                p.subtle_pressed
+            } else {
+                p.subtle_hover
+            }
+        } else if over {
+            p.subtle_hover
+        } else {
+            p.subtle_hover.opacity(0.0)
+        };
+        Some(faded(&row_id, "combo-fill", target, window, cx))
+    } else {
+        None
+    };
     let ink = if disabled { p.text_disabled } else { p.text };
     let leading: Option<AnyElement> = match item.leading {
         MenuLeading::None => None,
@@ -487,7 +586,19 @@ fn render_row(
     let action = item.on_select.clone();
     let row_hover = p.row_hover;
     let row_line = p.row_line;
-    let (press, press_text) = (p.row_press, p.text_secondary);
+    let (press, press_text) = if combo {
+        (
+            if item.selected {
+                p.subtle_hover
+            } else {
+                p.subtle_pressed
+            },
+            p.text_secondary,
+        )
+    } else {
+        (p.row_press, p.text_secondary)
+    };
+    let row_radius = metrics.row_radius();
     div()
         .id(row_id.clone())
         .relative()
@@ -495,11 +606,16 @@ fn render_row(
         .flex_none()
         .items_center()
         .gap(px(m::LABEL - m::ICON.1))
-        .h(px(m::ROW))
-        .when(gap_above, |this| this.mt(px(m::ROW_GAP)))
-        .pl(px(if has_icon { m::ICON.0 } else { m::LABEL_BARE }))
-        .pr(px(m::RIGHT))
-        .rounded(px(m::ROW_RADIUS))
+        .h(px(metrics.row_h()))
+        .when(gap_above, |this| this.mt(px(metrics.row_gap())))
+        .pl(px(if has_icon {
+            m::ICON.0
+        } else {
+            metrics.label_bare_pl()
+        }))
+        .pr(px(metrics.row_pr()))
+        .when(combo, |this| this.pt(px(5.0)).pb(px(7.0)))
+        .rounded(px(row_radius))
         .type_body()
         .text_color(ink)
         .whitespace_nowrap()
@@ -517,15 +633,21 @@ fn render_row(
         .when_some(item.selector, |this, s| {
             this.debug_selector(move || s.into())
         })
-        .when(lit > 0.0, |this| {
-            this.bg(row_hover.opacity(lit)).child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(m::ROW_RADIUS))
-                    .border_1()
-                    .border_color(row_line.opacity(lit)),
-            )
+        .map(|this| {
+            if let Some(bg) = combo_bg {
+                this.when(bg.a > 0.0, |this| this.bg(bg))
+            } else if lit > 0.0 {
+                this.bg(row_hover.opacity(lit)).child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(row_radius))
+                        .border_1()
+                        .border_color(row_line.opacity(lit)),
+                )
+            } else {
+                this
+            }
         })
         .when(!disabled && !leaving, |this| {
             this.cursor_pointer()
@@ -545,7 +667,7 @@ fn render_row(
                     pick(&slot_click, on_pick, action.as_ref(), window, cx);
                 })
         })
-        .when(item.selected, |this| this.child(accent_bar(p)))
+        .when(item.selected, |this| this.child(accent_bar(p, metrics)))
         .when_some(leading, |this, el| this.child(el))
         .child(
             div()
@@ -570,18 +692,20 @@ fn render_row(
                     .inert(),
             )
         })
-        .when(focused, |this| this.child(focus_ring(m::ROW_RADIUS, p)))
+        .when(focused, |this| this.child(focus_ring(row_radius, p)))
         .into_any_element()
 }
 
 /// Renders the floating surface of a menu or list, while it is open or fading away; `None`
 /// once it has gone.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_surface(
     id: &ElementId,
     slot: &Entity<PopupSlot>,
     entries: Vec<MenuEntry>,
     width: f32,
     opening: Opening,
+    metrics: MenuMetrics,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
@@ -620,7 +744,7 @@ pub(crate) fn render_surface(
     let menu_scroll = snap.scroll.clone();
     let show_kb_ring = shows_focus(&menu_focus, window);
     let listbox = matches!(opening, Opening::List { .. });
-    let (item_tops, content_h) = measure_entries(&entries);
+    let (item_tops, content_h) = measure_entries(&entries, metrics);
 
     // What the keyboard needs of each item: disabled, how a pick leaves the menu, its action.
     let item_meta: Vec<(bool, OnPick, Option<MenuAction>)> = entries
@@ -643,7 +767,7 @@ pub(crate) fn render_surface(
                     div()
                         .flex_none()
                         .h(px(1.0))
-                        .mx(px(-m::PAD))
+                        .mx(px(-metrics.pad_x()))
                         .my(px(m::SEPARATOR_GAP))
                         .bg(p.divider)
                         .into_any_element(),
@@ -660,7 +784,7 @@ pub(crate) fn render_surface(
                     hovered: hovered_ix == Some(ix),
                     focused: show_kb_ring && focused_ix == Some(ix),
                 };
-                rows.push(render_row(id, slot, row, &p, window, cx));
+                rows.push(render_row(id, slot, row, metrics, &p, window, cx));
                 ix += 1;
                 after_row = true;
             }
@@ -672,20 +796,26 @@ pub(crate) fn render_surface(
     let slot_out = slot.clone();
     let disabled: Vec<bool> = item_meta.iter().map(|(d, _, _)| *d).collect();
 
+    let surface_radius = metrics.surface_radius();
+    let surface_stroke = match metrics {
+        MenuMetrics::Facet => p.fly_stroke,
+        MenuMetrics::SettingsCombo => p.flyout_stroke,
+    };
     let body = div()
         .id(ElementId::from((id.clone(), "surface")))
         .relative()
         .flex()
         .flex_col()
         .w(px(width))
-        .p(px(m::PAD))
-        .rounded(px(m::RADIUS))
+        .px(px(metrics.pad_x()))
+        .py(px(metrics.pad_y()))
+        .rounded(px(surface_radius))
         .bg(p.fly)
         // The shadow grows with the surface, so no dark slab shows while it fades.
         .shadow(fly_shadows(&p, shown * shown * shown))
         .font_family(FONT_TEXT)
         .when(scrollable, |this| {
-            this.max_h(px(MAX_LIST_H + m::PAD * 2.0))
+            this.max_h(px(MAX_LIST_H + metrics.pad_y() * 2.0))
                 .track_scroll(&menu_scroll)
                 .overflow_y_scroll()
         })
@@ -739,9 +869,9 @@ pub(crate) fn render_surface(
             div()
                 .absolute()
                 .inset_0()
-                .rounded(px(m::RADIUS))
+                .rounded(px(surface_radius))
                 .border_1()
-                .border_color(p.fly_stroke),
+                .border_color(surface_stroke),
         );
 
     let body = if scrollable {
@@ -759,8 +889,8 @@ pub(crate) fn render_surface(
             .opacity(shown)
             .child(body),
         Opening::List { chosen } => {
-            let row_top = item_tops.get(chosen).copied().unwrap_or(0.0) + m::PAD;
-            match reveal_band(shown, row_top, content_h) {
+            let row_top = item_tops.get(chosen).copied().unwrap_or(0.0) + metrics.pad_y();
+            match reveal_band(shown, row_top, content_h, metrics) {
                 // Fully open: nothing clips the surface, so its shadows show.
                 None => div().child(body),
                 Some((top, bottom)) => div()
@@ -768,7 +898,7 @@ pub(crate) fn render_surface(
                     .top(px(top))
                     .h(px(bottom - top))
                     .overflow_hidden()
-                    .rounded(px(m::RADIUS))
+                    .rounded(px(surface_radius))
                     .child(div().relative().top(px(-top)).child(body)),
             }
         }
@@ -893,8 +1023,22 @@ impl RenderOnce for FacetSelect {
 
         let hover = hover_state(&id, window, cx);
         let hovered = (*hover.read(cx) || open) && !self.disabled;
+        let pressed_state = window.use_keyed_state(
+            ElementId::from((id.clone(), "select-pressed")),
+            cx,
+            |_, _| false,
+        );
+        if self.disabled && *pressed_state.read(cx) {
+            pressed_state.update(cx, |v, _| *v = false);
+        }
+        let is_pressed = !self.disabled && *pressed_state.read(cx);
         let armed = self.armed;
         let quiet = self.quiet;
+        let metrics = if quiet {
+            MenuMetrics::Facet
+        } else {
+            MenuMetrics::SettingsCombo
+        };
         let armed_mix: f32 = if quiet || armed {
             transition(
                 ElementId::from((id.clone(), "armed-mix")),
@@ -909,16 +1053,22 @@ impl RenderOnce for FacetSelect {
         };
         let (rest, lit, pressed) = if quiet {
             (p.quiet, p.quiet_hover, p.quiet_pressed)
+        } else if self.disabled {
+            (p.ctrl_disabled, p.ctrl_disabled, p.ctrl_disabled)
         } else {
             (p.ctrl, p.ctrl_hover, p.ctrl_pressed)
         };
-        let fill = faded(
-            &id,
-            "select-fill",
-            if hovered { lit } else { rest },
-            window,
-            cx,
-        )
+        let fill = if is_pressed {
+            pressed
+        } else {
+            faded(
+                &id,
+                "select-fill",
+                if hovered { lit } else { rest },
+                window,
+                cx,
+            )
+        }
         .blend(p.accent.opacity(p.accent_soft.a * armed_mix));
 
         let label: SharedString = self
@@ -929,6 +1079,8 @@ impl RenderOnce for FacetSelect {
             .unwrap_or_default();
         let label_colour = if self.disabled {
             p.text_disabled
+        } else if is_pressed {
+            p.text_secondary
         } else if armed {
             p.accent_text
         } else {
@@ -978,7 +1130,11 @@ impl RenderOnce for FacetSelect {
         let slot_click = slot.clone();
         let slot_key = slot.clone();
         let disabled = self.disabled;
+        let show_std_elev = !quiet && !disabled && !is_pressed && !p.high_contrast;
         let edge = p.accent_edge.opacity(armed_mix);
+        let p_down = pressed_state.clone();
+        let p_up = pressed_state.clone();
+        let p_out = pressed_state;
         let trigger = div()
             .id(id.clone())
             .relative()
@@ -1006,15 +1162,14 @@ impl RenderOnce for FacetSelect {
                         })
                 } else {
                     this.gap(px(9.0))
-                        .pl(px(11.0))
+                        .pl(px(10.0))
                         .pr(px(10.0))
                         .border_1()
                         .border_color(p.ctrl_stroke)
-                        .shadow(vec![
-                            BoxShadow::new(px(0.0), px(1.0), p.edge).inset(),
-                            BoxShadow::new(px(0.0), px(-1.0), p.ctrl_stroke_bottom).inset(),
-                        ])
                 }
+            })
+            .when(show_std_elev, |this| {
+                this.child(elevation_overlay(RADIUS_CONTROL, &p))
             })
             .role(Role::ComboBox)
             .aria_label(self.name)
@@ -1026,9 +1181,12 @@ impl RenderOnce for FacetSelect {
                 this.cursor_pointer()
                     .track_focus(&trigger_focus)
                     .on_hover(set_hover(hover))
-                    .active(move |s| s.bg(pressed).pt(px(1.0)))
+                    .active(move |s| s.bg(pressed))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
+                        if !*p_down.read(cx) {
+                            p_down.update(cx, |v, _| *v = true);
+                        }
                         let was_open = slot_click.read(cx).open;
                         if was_open {
                             slot_click.update(cx, |s, _| s.close());
@@ -1038,6 +1196,18 @@ impl RenderOnce for FacetSelect {
                             });
                         }
                         window.refresh();
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                        if *p_up.read(cx) {
+                            p_up.update(cx, |v, _| *v = false);
+                            window.refresh();
+                        }
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                        if *p_out.read(cx) {
+                            p_out.update(cx, |v, _| *v = false);
+                            window.refresh();
+                        }
                     })
                     .on_key_down(move |e: &KeyDownEvent, window, cx| {
                         if matches!(e.keystroke.key.as_str(), "enter" | "space" | "down" | "up") {
@@ -1049,7 +1219,7 @@ impl RenderOnce for FacetSelect {
                         }
                     })
             })
-            .when(disabled, |this| this.opacity(0.55))
+            .when(disabled && quiet, |this| this.opacity(0.55))
             // Invisible bounds tracker so the open list lands directly over the trigger.
             .child(
                 canvas(
@@ -1076,9 +1246,13 @@ impl RenderOnce for FacetSelect {
                     .child(label),
             )
             .child(
-                glyph(glyph::CHEVRON_DOWN, if quiet { 10.0 } else { 11.0 })
+                glyph(glyph::CHEVRON_DOWN, if quiet { 10.0 } else { 12.0 })
                     .when(quiet, |this| this.ml(px(2.0)))
-                    .text_color(p.text_secondary),
+                    .text_color(if disabled {
+                        p.text_disabled
+                    } else {
+                        p.text_secondary
+                    }),
             )
             .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)));
 
@@ -1096,10 +1270,11 @@ impl RenderOnce for FacetSelect {
                         MenuEntry::Item(it)
                     })
                     .collect();
-                let (tops, _) = measure_entries(&entries);
-                // The chosen row lies over the field, as much above it as below (36 over 32).
+                let (tops, _) = measure_entries(&entries, metrics);
+                // The chosen row lies over the field, centred vertically over the 32 px trigger.
                 let row_top = tops.get(chosen).copied().unwrap_or(0.0);
-                let anchor_y = b.origin.y - px(m::PAD + row_top + (m::ROW - FIELD_H) / 2.0);
+                let anchor_y =
+                    b.origin.y - px(metrics.pad_y() + row_top + (metrics.row_h() - FIELD_H) / 2.0);
                 let anchor_pos = point(b.origin.x, anchor_y);
                 render_surface(
                     &id,
@@ -1107,6 +1282,7 @@ impl RenderOnce for FacetSelect {
                     entries,
                     list_w,
                     Opening::List { chosen },
+                    metrics,
                     window,
                     cx,
                 )
@@ -1155,20 +1331,42 @@ mod tests {
     /// gap beside it (as the tray's).
     #[test]
     fn rows_and_separators_take_the_overlays_spacing() {
-        let (tops, h) = measure_entries(&[item(), item(), MenuEntry::Separator, item()]);
+        let (tops, h) = measure_entries(
+            &[item(), item(), MenuEntry::Separator, item()],
+            MenuMetrics::Facet,
+        );
         assert_eq!(tops, [0.0, 38.0, 83.0]);
         assert_eq!(h, 119.0);
+    }
+
+    /// Settings ComboBox drop-down geometry: 32 px rows, 4 px gap (36 px stride), 8 px radius.
+    #[test]
+    fn settings_combo_rows_take_winui_metrics() {
+        let (tops, h) = measure_entries(&[item(), item(), item()], MenuMetrics::SettingsCombo);
+        assert_eq!(tops, [0.0, 36.0, 72.0]);
+        assert_eq!(h, 104.0);
+        assert_eq!(MenuMetrics::SettingsCombo.row_h(), 32.0);
+        assert_eq!(MenuMetrics::SettingsCombo.surface_radius(), 8.0);
+        assert_eq!(MenuMetrics::SettingsCombo.row_radius(), 4.0);
     }
 
     /// A list's reveal clips only while it runs, never once the list is open,
     /// and a long list's band ends where the list does, not past it.
     #[test]
     fn a_revealed_list_is_not_clipped() {
-        assert_eq!(reveal_band(1.0, 4.0, 150.0), None);
-        let (top, bottom) = reveal_band(0.0, 42.0, 150.0).unwrap_or_default();
+        assert_eq!(reveal_band(1.0, 4.0, 150.0, MenuMetrics::Facet), None);
+        let (top, bottom) = reveal_band(0.0, 42.0, 150.0, MenuMetrics::Facet).unwrap_or_default();
         assert_eq!((top, bottom), (42.0, 78.0));
-        let (_, bottom) = reveal_band(0.99, 4.0, 1000.0).unwrap_or_default();
+        let (_, bottom) = reveal_band(0.99, 4.0, 1000.0, MenuMetrics::Facet).unwrap_or_default();
         assert!(bottom <= MAX_LIST_H + 2.0 * m::PAD, "{bottom}");
+
+        assert_eq!(
+            reveal_band(1.0, 4.0, 150.0, MenuMetrics::SettingsCombo),
+            None
+        );
+        let (top, bottom) =
+            reveal_band(0.0, 40.0, 104.0, MenuMetrics::SettingsCombo).unwrap_or_default();
+        assert_eq!((top, bottom), (40.0, 72.0));
     }
 
     #[test]

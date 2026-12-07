@@ -301,7 +301,7 @@ impl RenderOnce for Segmented {
                     .on_hover(set_hover(hover))
                     .when(!on, |this| {
                         this.cursor_pointer()
-                            .active(|st| st.bg(p.quiet_pressed).pt(px(1.0)))
+                            .active(|st| st.bg(p.quiet_pressed))
                             .tooltip(tip(label))
                             .tooltip_show_delay(tip_delay())
                     })

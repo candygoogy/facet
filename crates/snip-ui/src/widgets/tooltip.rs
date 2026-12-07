@@ -15,11 +15,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, AnyView, App, AppContext as _, AvailableSpace,
-    Bounds, Context, Div, Element, ElementId, Global, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, ParentElement as _, Pixels, Point, Position, Render, SharedString,
-    Style, Styled as _, Window, WindowId, deferred, div, px,
+    Bounds, BoxShadow, Context, Div, Element, ElementId, Global, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels, Point, Position, Render,
+    SharedString, Style, Styled as _, Window, WindowId, deferred, div, px,
 };
 
 use crate::theme::{FONT_SMALL, RADIUS_INNER, TypeRamp as _, palette};
@@ -54,12 +55,15 @@ pub const TIP_FADE: Duration = FAST;
 /// Above every other deferred layer of a window (menus, pop-ups), as GPUI's own tooltip.
 const TRAIL_PRIORITY: usize = 1 << 16;
 
+/// Maximum width of a tooltip (`ToolTipMaxWidth` in WinUI 3).
+const TIP_MAX_WIDTH: f32 = 320.0;
+
 /// The tooltip's look, saying `text`.
 fn body(text: SharedString, cx: &App) -> Div {
     let p = palette(cx);
-    // `ToolTipBorderBrush`: #33000000 dark, #0F000000 light.
-    let stroke = Hsla::black().opacity(if p.dark { 0.2 } else { 0.06 });
+    let shadow_alpha = if p.dark { 0.26 } else { 0.14 };
     div()
+        .max_w(px(TIP_MAX_WIDTH))
         .pl(px(9.0))
         .pr(px(9.0))
         .pt(px(6.0))
@@ -67,11 +71,16 @@ fn body(text: SharedString, cx: &App) -> Div {
         .rounded(px(RADIUS_INNER))
         .bg(p.fly)
         .border_1()
-        .border_color(stroke)
+        .border_color(p.flyout_stroke)
+        .when(!p.high_contrast, |this| {
+            this.shadow(vec![
+                BoxShadow::new(px(0.0), px(4.0), Hsla::black().opacity(shadow_alpha))
+                    .blur_radius(px(8.0)),
+            ])
+        })
         .type_caption()
         .font_family(FONT_SMALL)
         .text_color(p.text)
-        .whitespace_nowrap()
         .child(text)
 }
 

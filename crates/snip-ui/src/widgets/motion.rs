@@ -261,6 +261,7 @@ impl RenderOnce for InlineReveal {
         );
         let v = v.clamp(0.0, 1.0);
         let gone = !self.shown && v <= 0.001;
+        let fully_open = self.shown && v >= 1.0;
         div()
             .flex()
             .flex_none()
@@ -273,7 +274,9 @@ impl RenderOnce for InlineReveal {
                 (false, _) => this.w(px(self.width * v)),
             })
             .ml(px(-self.gap * (1.0 - v)))
-            .overflow_hidden()
+            // Only clip while revealing/folding: once fully shown, leave overflow open so
+            // the 3 px keyboard focus ring around 32×32 children (Cancel/Reset) is never clipped.
+            .when(!fully_open, |this| this.overflow_hidden())
             .when(v < 1.0, |this| this.opacity(v))
             .when(!gone, |this| {
                 this.child(div().flex_none().child(self.child))
