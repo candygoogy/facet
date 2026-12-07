@@ -270,7 +270,7 @@ impl RenderOnce for Toggle {
         let inner_h = TRACK_H - 2.0;
         // Authentic WinUI 3 ToggleSwitch: flat solid accent track (hover/pressed tints) and
         // flat solid on-accent knob blending smoothly from the off-state knob colour.
-        let knob_fill = knob_colour(p.toggle_off, p.on_accent, t);
+        let knob_fill = knob_colour(p.toggle_knob_off, p.on_accent, t);
         // "On" and "Off" cross-fade (83 ms); greyed fades in and out (167 ms).
         let on_label = faded(
             &self.id,
@@ -307,7 +307,7 @@ impl RenderOnce for Toggle {
             .h(px(TRACK_H))
             .rounded(px(TRACK_H / 2.0))
             .border_1()
-            .border_color(p.toggle_off.opacity(1.0 - t))
+            .border_color(p.toggle_stroke.opacity(1.0 - t))
             .bg(track_off)
             .role(Role::Switch)
             .aria_label(self.label.clone())

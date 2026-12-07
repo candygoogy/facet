@@ -20,8 +20,10 @@ use windows::Win32::Foundation::{
     LPARAM, RECT, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromWindow,
+    COLOR_3DFACE, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
+    COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, EnumDisplayMonitors,
+    GetMonitorInfoW, GetSysColor, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromWindow, SYS_COLOR_INDEX,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -44,6 +46,7 @@ use windows::Win32::System::Threading::{
     NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, SetPriorityClass, SetThreadPriority,
     THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
 };
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
     GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
@@ -59,11 +62,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
     GetClipCursor, GetCursorInfo, GetForegroundWindow, GetMessageW, GetWindowRect,
     GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, RegisterClassW,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETMOUSEHOVERTIME, SW_RESTORE, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SW_RESTORE,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
-use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, w};
+use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, w};
 
 use crate::WinError;
 
@@ -223,6 +226,139 @@ pub fn accent_color_for_theme(dark: bool) -> [u8; 4] {
         Ok(c) => [c.B, c.G, c.R, c.A],
         Err(_) => fallback,
     }
+}
+
+/// Windows' WinUI 3 accent text shades (`AccentTextFillColorPrimary`, `Secondary`, `Tertiary`)
+/// for dark or light mode, each as `[r, g, b]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccentTextColors {
+    /// `AccentTextFillColorPrimary`: `AccentLight3` in dark mode, `AccentDark2` in light mode.
+    pub primary: [u8; 3],
+    /// `AccentTextFillColorSecondary` (hover): `AccentLight3` in dark mode, `AccentDark3` in
+    /// light mode.
+    pub secondary: [u8; 3],
+    /// `AccentTextFillColorTertiary` (pressed): `AccentLight2` in dark mode, `AccentDark1` in
+    /// light mode.
+    pub tertiary: [u8; 3],
+}
+
+impl AccentTextColors {
+    /// Fallback accent text shades derived from Windows' default blue (`#0078D4`).
+    pub const fn fallback(dark: bool) -> AccentTextColors {
+        if dark {
+            AccentTextColors {
+                primary: [0x99, 0xEB, 0xFF],
+                secondary: [0x99, 0xEB, 0xFF],
+                tertiary: [0x4C, 0xC2, 0xFF],
+            }
+        } else {
+            AccentTextColors {
+                primary: [0x00, 0x3E, 0x92],
+                secondary: [0x00, 0x1A, 0x68],
+                tertiary: [0x00, 0x5F, 0xB8],
+            }
+        }
+    }
+}
+
+/// Reads Windows' WinUI 3 accent text shades for `dark` mode in a single `UISettings` query.
+/// Falls back to Windows' default blue shades when `UISettings` is unavailable.
+pub fn accent_text_colors_for_theme(dark: bool) -> AccentTextColors {
+    let fallback = AccentTextColors::fallback(dark);
+    let Ok(settings) = UISettings::new() else {
+        return fallback;
+    };
+    let read = |kind: UIColorType, def: [u8; 3]| -> [u8; 3] {
+        settings
+            .GetColorValue(kind)
+            .map_or(def, |c| [c.R, c.G, c.B])
+    };
+    if dark {
+        let light3 = read(UIColorType::AccentLight3, fallback.primary);
+        let light2 = read(UIColorType::AccentLight2, fallback.tertiary);
+        AccentTextColors {
+            primary: light3,
+            secondary: light3,
+            tertiary: light2,
+        }
+    } else {
+        AccentTextColors {
+            primary: read(UIColorType::AccentDark2, fallback.primary),
+            secondary: read(UIColorType::AccentDark3, fallback.secondary),
+            tertiary: read(UIColorType::AccentDark1, fallback.tertiary),
+        }
+    }
+}
+
+/// Active Windows High Contrast system colours, each as `[r, g, b]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighContrastColors {
+    /// `COLOR_WINDOW`: window and surface background.
+    pub window: [u8; 3],
+    /// `COLOR_WINDOWTEXT`: primary text and surface borders.
+    pub window_text: [u8; 3],
+    /// `COLOR_HIGHLIGHT`: selected, hovered and accent fill.
+    pub highlight: [u8; 3],
+    /// `COLOR_HIGHLIGHTTEXT`: text on [`HighContrastColors::highlight`].
+    pub highlight_text: [u8; 3],
+    /// `COLOR_GRAYTEXT`: disabled text and strokes.
+    pub gray_text: [u8; 3],
+    /// `COLOR_HOTLIGHT`: hyperlink text.
+    pub hotlight: [u8; 3],
+    /// `COLOR_BTNFACE`: control face fill.
+    pub btn_face: [u8; 3],
+    /// `COLOR_BTNTEXT`: control text and borders.
+    pub btn_text: [u8; 3],
+    /// `COLOR_3DFACE`: 3D face fill.
+    pub face_3d: [u8; 3],
+}
+
+/// Decodes a Win32 `COLORREF` (`0x00BBGGRR`) into `[r, g, b]`.
+fn colorref_to_rgb(c: u32) -> [u8; 3] {
+    [
+        (c & 0xff) as u8,
+        ((c >> 8) & 0xff) as u8,
+        ((c >> 16) & 0xff) as u8,
+    ]
+}
+
+fn sys_color(index: SYS_COLOR_INDEX) -> [u8; 3] {
+    // SAFETY: `GetSysColor` is a pure read-only query taking a valid `SYS_COLOR_INDEX` constant.
+    colorref_to_rgb(unsafe { GetSysColor(index) })
+}
+
+/// Returns Windows' active High Contrast colours when High Contrast mode is enabled
+/// (`SPI_GETHIGHCONTRAST` has `HCF_HIGHCONTRASTON`), or `None` otherwise.
+pub fn high_contrast_colors() -> Option<HighContrastColors> {
+    let mut hc = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        dwFlags: Default::default(),
+        lpszDefaultScheme: PWSTR::null(),
+    };
+    // SAFETY: `hc` is a live local whose `cbSize` is initialized to `size_of::<HIGHCONTRASTW>()`
+    // as required by `SPI_GETHIGHCONTRAST`.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some((&raw mut hc).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if read.is_err() || !hc.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        return None;
+    }
+    Some(HighContrastColors {
+        window: sys_color(COLOR_WINDOW),
+        window_text: sys_color(COLOR_WINDOWTEXT),
+        highlight: sys_color(COLOR_HIGHLIGHT),
+        highlight_text: sys_color(COLOR_HIGHLIGHTTEXT),
+        gray_text: sys_color(COLOR_GRAYTEXT),
+        hotlight: sys_color(COLOR_HOTLIGHT),
+        btn_face: sys_color(COLOR_BTNFACE),
+        btn_text: sys_color(COLOR_BTNTEXT),
+        face_3d: sys_color(COLOR_3DFACE),
+    })
 }
 
 /// Windows' accent colour as BGRA, or Windows' default blue when it cannot be read.
@@ -1262,5 +1398,12 @@ mod tests {
         assert!(!wide_eq_ignore_ascii_case(&w("Default2"), b"Default"));
         assert!(!wide_eq_ignore_ascii_case(&w("Def"), b"Default"));
         assert!(!wide_eq_ignore_ascii_case(&[0x0144, 0], b"D"));
+    }
+
+    #[test]
+    fn colorref_decodes_bgr_channels() {
+        assert_eq!(colorref_to_rgb(0x00FF_8040), [0x40, 0x80, 0xFF]);
+        assert_eq!(colorref_to_rgb(0x0000_0000), [0x00, 0x00, 0x00]);
+        assert_eq!(colorref_to_rgb(0x00FF_FFFF), [0xFF, 0xFF, 0xFF]);
     }
 }

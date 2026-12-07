@@ -77,10 +77,11 @@ pub use shell_surface::{
 };
 pub use sound::play_capture_sound;
 pub use system::{
-    ColourWatch, ForegroundTry, FullScreenCheck, MMCSS_TASK, NotificationState, PriorityBoost,
-    accent_color, accent_color_for_theme, acrylic_allowed, allow_foreground, animations_enabled,
+    AccentTextColors, ColourWatch, ForegroundTry, FullScreenCheck, HighContrastColors, MMCSS_TASK,
+    NotificationState, PriorityBoost, accent_color, accent_color_for_theme,
+    accent_text_colors_for_theme, acrylic_allowed, allow_foreground, animations_enabled,
     bring_to_front, desktop_is_interactive, energy_saver_on, full_screen_game_monitor,
-    is_dark_mode, monitors, mouse_hover_time, open_address, print_to_console,
+    high_contrast_colors, is_dark_mode, monitors, mouse_hover_time, open_address, print_to_console,
     process_created_unix_us, raise_priority, recordings_folder, recordings_path,
     screenshots_folder, set_dpi_awareness, show_in_folder, take_foreground,
     transparency_effects_enabled, try_foreground, videos_folder, with_mta,
