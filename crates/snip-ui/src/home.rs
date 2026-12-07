@@ -164,6 +164,14 @@ const MORE_NAME: &str = "More options";
 
 /// How long a message takes to fade in or out.
 const FADE_IN: Duration = crate::widgets::motion::FAST;
+/// Home's default and minimum height in DIPs: 450 DIPs of command bar + stage plus the
+/// integrated 38-DIP title bar when [`NATIVE_CAPTION`] is enabled (`488` DIPs).
+pub const HOME_HEIGHT: f32 = 450.0
+    + if NATIVE_CAPTION {
+        TITLE_BAR_HEIGHT
+    } else {
+        0.0
+    };
 /// The dedicated command bar band right below the 38-DIP title bar.
 const BAR_H: f32 = 46.0;
 /// Total chrome height above the stage (integrated 38-DIP title bar + 46-DIP command bar).
@@ -172,8 +180,8 @@ const TOP_CHROME: f32 = if NATIVE_CAPTION {
 } else {
     BAR_H
 };
-/// The stage's height: the window's 450 less the title bar and command band.
-pub const STAGE_H: f32 = 450.0 - TOP_CHROME;
+/// The stage's height: [`HOME_HEIGHT`] less the title bar and command band (`404` DIPs).
+pub const STAGE_H: f32 = HOME_HEIGHT - TOP_CHROME;
 /// The stage's block: the scene, 20, the headline (28), 12, the keys (26: the global keys and
 /// Ctrl+N share one row, so the block still fits under an InfoBar), and the countdown line's
 /// 26 always reserved, so nothing jumps when it shows.
@@ -1313,4 +1321,18 @@ pub(crate) fn pause_shortcuts(core: &dyn CoreLink, pause: bool) -> Option<Reply>
 pub(crate) fn reach(core: &dyn CoreLink) -> Option<Reply> {
     core.status()
         .or_else(|| core.start_if_needed().then(|| core.status()).flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK_H, BLOCK_TOP_UNDER_BAR, HOME_HEIGHT, STAGE_H};
+
+    #[test]
+    fn stage_fits_hero_block_under_info_bar_at_default_height() {
+        assert_eq!(HOME_HEIGHT, 488.0);
+        assert_eq!(STAGE_H, 404.0);
+        const {
+            assert!(BLOCK_TOP_UNDER_BAR + BLOCK_H <= STAGE_H);
+        }
+    }
 }

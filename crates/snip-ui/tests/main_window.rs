@@ -367,7 +367,10 @@ fn a_turn_animates_and_is_immediate_with_reduced_motion(cx: &mut TestAppContext)
 #[gpui::test]
 fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "sizes", Open::Home);
-    assert_eq!(View::Home.design_size(), size(px(660.0), px(450.0)));
+    assert_eq!(
+        View::Home.design_size(),
+        size(px(660.0), px(home::HOME_HEIGHT))
+    );
     assert_eq!(View::Settings.design_size(), size(px(1000.0), px(700.0)));
 
     cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));

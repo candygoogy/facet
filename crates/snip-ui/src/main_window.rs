@@ -76,7 +76,7 @@ impl View {
     /// own size, Settings' Windows 11 proportions (1000 x 700).
     pub fn design_size(self) -> Size<Pixels> {
         match self {
-            View::Home => size(px(660.0), px(450.0)),
+            View::Home => size(px(660.0), px(crate::home::HOME_HEIGHT)),
             View::Settings => size(px(1000.0), px(700.0)),
         }
     }
