@@ -11,8 +11,8 @@ use gpui::{
 use super::Model;
 use crate::client::data_dir;
 use crate::theme::TypeRamp as _;
-use crate::widgets::card::{HyperlinkButton, SettingsCard, SummaryCard};
-use crate::widgets::controls::PushButton;
+use crate::widgets::card::{SettingsCard, SummaryCard};
+use crate::widgets::controls::{ButtonKind, PushButton};
 use crate::widgets::icon::{AppIcon, glyph};
 
 /// The licences of the software built into snip, beside the program (the build ships it).
@@ -73,7 +73,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .icon(glyph::DOCUMENT)
         .description(licences_text)
         .child(
-            HyperlinkButton::new("open-licences", "View licences")
+            PushButton::new("open-licences")
+                .kind(ButtonKind::Hyperlink)
+                .label("View licences")
                 .setting_selector("about.licences")
                 .on_click(move |_, _, cx| open_licences(&model, cx)),
         )
@@ -85,7 +87,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .tnum()
             .description(logs_text)
             .child(
-                HyperlinkButton::new("open-logs", "Open log folder")
+                PushButton::new("open-logs")
+                    .kind(ButtonKind::Hyperlink)
+                    .label("Open log folder")
                     .setting_selector("about.logs")
                     .on_click(move |_, _, cx| open_logs(&model, cx)),
             )

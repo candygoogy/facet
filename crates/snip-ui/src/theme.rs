@@ -239,12 +239,8 @@ pub struct Palette {
     /// `ControlElevationBorderBrush` (`border_t_1` in dark, `border_b_1` in light) without
     /// doubling border thickness: `(a2 - a1) / (1 - a1)` = white `0.0252` dark, black `0.1085` light.
     pub ctrl_elevation_overlay: Hsla,
-    /// A control's secondary bottom stroke (superseded on buttons/selects by
-    /// [`Palette::ctrl_elevation_overlay`]; still used by dashed empty keycaps).
+    /// A control's secondary bottom stroke (still used by dashed empty keycaps).
     pub ctrl_stroke_bottom: Hsla,
-    /// Legacy top-edge highlight (superseded on buttons/selects by
-    /// [`Palette::ctrl_elevation_overlay`]).
-    pub edge: Hsla,
     /// Focused text/input field fill (`ControlFillColorInputActive`).
     pub input_active: Hsla,
     /// Strong fill for scrollbar thumbs and arrows (`ControlStrongFillColorDefault`).
@@ -420,7 +416,6 @@ impl Palette {
                 ctrl_stroke_2: argb(0x18FF_FFFF),
                 ctrl_elevation_overlay: white(0.0252),
                 ctrl_stroke_bottom: white(0.045),
-                edge: white(0.10),
                 input_active: argb(0xB31E_1E1E),
                 strong_fill: argb(0x8BFF_FFFF),
                 subtle: argb(0x0FFF_FFFF),
@@ -495,7 +490,6 @@ impl Palette {
                 ctrl_stroke_2: argb(0x2900_0000),
                 ctrl_elevation_overlay: black(0.1085),
                 ctrl_stroke_bottom: argb(0x2900_0000),
-                edge: white(0.95),
                 input_active: argb(0xFFFF_FFFF),
                 strong_fill: argb(0x7200_0000),
                 subtle: argb(0x0900_0000),
@@ -586,7 +580,6 @@ impl Palette {
             ctrl_stroke_2: btn_text,
             ctrl_elevation_overlay: none,
             ctrl_stroke_bottom: btn_text,
-            edge: none,
             input_active: window,
             strong_fill: btn_text,
             subtle: highlight,

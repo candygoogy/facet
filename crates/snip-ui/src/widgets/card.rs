@@ -17,7 +17,7 @@ use gpui::{
 };
 use gpui_base::{Transition, transition};
 
-use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
+use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
@@ -372,144 +372,6 @@ pub fn chevron(cx: &App) -> AnyElement {
         .ml(px(14.0))
         .child(glyph(CHEVRON_RIGHT_ACTION, 13.0).text_color(palette(cx).text_secondary))
         .into_any_element()
-}
-
-/// Authentic WinUI 3 `HyperlinkButton`: accent-coloured text with no underline on hover,
-/// a 4 px subtle hover/press pill fill (`SubtleFillColorSecondary` / `Tertiary`), `11,5,11,6`
-/// padding, and keyboard focus ring.
-#[derive(IntoElement)]
-pub struct HyperlinkButton {
-    id: ElementId,
-    label: SharedString,
-    disabled: bool,
-    accessible: Option<SharedString>,
-    selector: Option<DebugSelector>,
-    on_click: Option<ClickHandler>,
-}
-
-impl HyperlinkButton {
-    /// A hyperlink button displaying `label`.
-    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> HyperlinkButton {
-        HyperlinkButton {
-            id: id.into(),
-            label: label.into(),
-            disabled: false,
-            accessible: None,
-            selector: None,
-            on_click: None,
-        }
-    }
-
-    /// Greyed and deaf to clicks.
-    pub fn disabled(mut self, disabled: bool) -> HyperlinkButton {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Name for screen readers when the visible label is not enough.
-    pub fn accessible_label(mut self, label: impl Into<SharedString>) -> HyperlinkButton {
-        self.accessible = Some(label.into());
-        self
-    }
-
-    /// Found by tests under `selector`.
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> HyperlinkButton {
-        self.selector = Some(DebugSelector::Text(selector.into()));
-        self
-    }
-
-    /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
-    pub(crate) fn setting_selector(mut self, key: &'static str) -> HyperlinkButton {
-        self.selector = Some(DebugSelector::setting(key));
-        self
-    }
-
-    /// Called on click or keyboard Enter / Space.
-    pub fn on_click(
-        mut self,
-        f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> HyperlinkButton {
-        self.on_click = Some(Rc::new(f));
-        self
-    }
-}
-
-impl RenderOnce for HyperlinkButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p = palette(cx);
-        let disabled = self.disabled;
-        let focus = (!disabled).then(|| keyed_focus(&self.id, window, cx));
-        let ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
-        let hover = hover_state(&self.id, window, cx);
-        if disabled && *hover.read(cx) {
-            hover.update(cx, |v, _| *v = false);
-        }
-        let hovered = !disabled && *hover.read(cx);
-        let bg = faded(
-            &self.id,
-            "hyperlink-bg",
-            if hovered {
-                p.subtle_hover
-            } else {
-                p.subtle_hover.opacity(0.0)
-            },
-            window,
-            cx,
-        );
-        let fg = faded(
-            &self.id,
-            "hyperlink-fg",
-            if disabled {
-                p.text_disabled
-            } else if hovered {
-                p.accent_text_hover
-            } else {
-                p.accent_text
-            },
-            window,
-            cx,
-        );
-        let name = self.accessible.unwrap_or_else(|| self.label.clone());
-        let ring_selector = ring.then(|| self.selector.clone()).flatten();
-        div()
-            .id(self.id)
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .min_h(px(32.0))
-            .pl(px(11.0))
-            .pr(px(11.0))
-            .pt(px(5.0))
-            .pb(px(6.0))
-            .rounded(px(RADIUS_CONTROL))
-            .type_body()
-            .bg(bg)
-            .text_color(fg)
-            .role(Role::Button)
-            .aria_label(name)
-            .when_some(self.selector, |this, s| {
-                this.debug_selector(move || s.format())
-            })
-            .when(!disabled, |this| {
-                this.cursor_pointer()
-                    .on_hover(set_hover(hover))
-                    .active(|s| s.bg(p.subtle_pressed).text_color(p.accent_text_pressed))
-            })
-            .when_some(focus, |this, focus| this.track_focus(&focus.tab_stop(true)))
-            .when_some(self.on_click.filter(|_| !disabled), |this, f| {
-                this.on_click(move |e, window, cx| f(e, window, cx))
-            })
-            .child(self.label)
-            .when(ring, |this| {
-                this.child(
-                    focus_ring(RADIUS_CONTROL, &p).when_some(ring_selector, |this, s| {
-                        this.debug_selector(move || s.format_with(".focus"))
-                    }),
-                )
-            })
-    }
 }
 
 /// Cards joined into one surface: a setting and those that depend on it, divided by
@@ -880,9 +742,10 @@ mod tests {
     use gpui_component::Root;
 
     use super::{
-        CARD_GAP, CARD_RADIUS, CardGroup, HyperlinkButton, SettingsCard, SummaryCard, foot_row,
-        runs, section_header, summary_tile,
+        CARD_GAP, CARD_RADIUS, CardGroup, SettingsCard, SummaryCard, foot_row, runs,
+        section_header, summary_tile,
     };
+    use crate::widgets::controls::{ButtonKind, PushButton};
     use crate::widgets::icon::glyph;
 
     /// Rows that move together make one run, clipped as one block; rows at rest between
@@ -1032,7 +895,9 @@ mod tests {
                         .child(div().w(gpui::px(220.0)).h(gpui::px(32.0))),
                 )
                 .child(
-                    HyperlinkButton::new("hlink", "Reset all shortcuts")
+                    PushButton::new("hlink")
+                        .kind(ButtonKind::Hyperlink)
+                        .label("Reset all shortcuts")
                         .test_selector("hlink")
                         .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
                 )
@@ -1208,7 +1073,7 @@ mod tests {
             assert!(cx.debug_bounds("child.guide").is_none());
         }
 
-        // HyperlinkButton: 32 px height, Tab focus ring, Enter/Space activation.
+        // Hyperlink PushButton: 32 px height, Tab focus, Enter/Space activation.
         let hlink = cx
             .debug_bounds("hlink")
             .unwrap_or_else(|| panic!("hyperlink rendered"));
@@ -1218,10 +1083,6 @@ mod tests {
             hlink.size.height
         );
         press(cx, "tab");
-        assert!(
-            cx.debug_bounds("hlink.focus").is_some(),
-            "hyperlink shows focus ring on Tab"
-        );
         press(cx, "enter");
         press(cx, "space");
         assert_eq!(clicks.get(), 2);

@@ -42,6 +42,7 @@ use crate::widgets::keycaps::{CapSize, Keycaps};
 use crate::widgets::motion::{
     FAST, HOVER_FADE, LIST, NORMAL, decelerate, faded, hover_state, list_reveal, set_hover,
 };
+use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 
 /// Height of a separator: 1 DIP with its gap above and below.
@@ -875,7 +876,17 @@ pub(crate) fn render_surface(
         );
 
     let body = if scrollable {
-        SmoothScroll::new(ElementId::from((id.clone(), "scroll")), &menu_scroll, body)
+        div()
+            .relative()
+            .child(SmoothScroll::new(
+                ElementId::from((id.clone(), "scroll")),
+                &menu_scroll,
+                body,
+            ))
+            .child(ScrollBar::vertical(
+                ElementId::from((id.clone(), "scrollbar")),
+                &menu_scroll,
+            ))
             .into_any_element()
     } else {
         body.into_any_element()

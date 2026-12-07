@@ -37,7 +37,7 @@ use super::{Model, open_off_thread, setting_selector, switch, switch_card};
 use crate::home::NOT_RUNNING;
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
-    CARD_GAP, CardGroup, HyperlinkButton, SettingsCard, SummaryCard, section_header, summary_tile,
+    CARD_GAP, CardGroup, SettingsCard, SummaryCard, section_header, summary_tile,
 };
 use crate::widgets::controls::{ButtonKind, PushButton, focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
@@ -1027,7 +1027,9 @@ impl RenderOnce for ResetAll {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let model = self.model;
         div().flex().pt(px(8.0)).pl(px(5.0)).child(
-            HyperlinkButton::new("shortcuts.reset_all", "Reset all shortcuts")
+            PushButton::new("shortcuts.reset_all")
+                .kind(ButtonKind::Hyperlink)
+                .label("Reset all shortcuts")
                 .disabled(!self.enabled)
                 .setting_selector("shortcuts.reset_all")
                 .on_click(move |_, _, cx| {
