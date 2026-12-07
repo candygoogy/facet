@@ -509,7 +509,8 @@ impl Recorder {
             info!("record: facet-video.exe started");
         }
         let prep_ms = started.elapsed().as_millis() as u32;
-        job.bar_reveal_delay_ms = job.bar_reveal_delay_ms.saturating_sub(prep_ms);
+        job.bar_reveal_delay_ms =
+            crate::video_helper::adjust_reveal_delay(job.bar_reveal_delay_ms, prep_ms);
         self.area = Some(match &job.target {
             Target::Zone { rect, .. } => (*rect).into(),
             Target::Window { bounds, .. } => (*bounds).into(),

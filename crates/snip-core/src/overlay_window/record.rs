@@ -62,17 +62,28 @@ pub(crate) fn record_selection(
 impl State {
     /// Snip (`video` false) or Record chosen on the capture bar's switch: the bar is made
     /// again for that side, Freeform becomes Rectangle on the Record side, and the toolbar
-    /// beside a selection becomes the Start bar (or Quick markup's, back on Snip).
+    /// beside a selection morphs into the Start bar (or back to Quick markup's on Snip).
+    ///
+    /// Switching to Video cancels any active Scan text scan and hides ink drawings (preserving
+    /// them if the user switches back to Photo). Switching Video -> Photo with Quick markup
+    /// off clears any standing selection so no orphan selection remains without a toolbar.
     pub(super) fn switch_video(&mut self, video: bool) {
         let available = self.video_available;
         if self.unified_overlay {
             return;
         }
-        let Some(s) = &mut self.session else { return };
-        if s.video == video || !available {
+        let unchanged = match &self.session {
+            Some(s) => s.video == video || !available,
+            None => return,
+        };
+        if unchanged {
             self.redraw();
             return;
         }
+        if video {
+            self.cancel_scan();
+        }
+        let Some(s) = &mut self.session else { return };
         s.video = video;
         let mode = if video {
             record_mode(s.selection.mode())
@@ -93,6 +104,10 @@ impl State {
                 video,
                 self.text.enabled(),
             );
+            s.bar.hover(s.last_pointer);
+        }
+        if video {
+            s.markup.set_scan_text(false);
         }
         s.markup.set_video(video);
         s.markup.set_record_action(super::record_action_for(
@@ -110,10 +125,12 @@ impl State {
             self.apply(outcome);
             return;
         }
-        if let Some(bounds) = s.selection.region().map(region_bounds)
-            && (video || s.keeps_selection())
-        {
-            s.markup.place_toolbar(&self.layout, bounds);
+        if let Some(bounds) = s.selection.region().map(region_bounds) {
+            if video || s.keeps_selection() {
+                s.markup.place_toolbar(&self.layout, bounds);
+            } else {
+                let _ = s.selection.clear_any();
+            }
         }
         self.redraw();
     }
@@ -150,9 +167,10 @@ impl State {
             return;
         };
         let from_start_bar = s.video && !s.unified_overlay;
-        let morph_target = (!from_start_bar && s.markup.shown_toolbar().is_some()).then(|| {
+        let is_window = matches!(selection, RecordSelection::Window { .. });
+        let morph_target = s.markup.shown_toolbar().is_some().then(|| {
             s.markup
-                .record_bar_target(&self.layout, region_bounds(&region))
+                .record_bar_target(&self.layout, region_bounds(&region), is_window)
         });
         if old_exclusion_asked(std::env::var(POPUP_BISECT_VAR).ok().as_deref()) {
             tracing::info!("record: {POPUP_BISECT_VAR}=exclude: the overlay left out of captures");
@@ -162,11 +180,7 @@ impl State {
             }
         }
         self.record_from_start_bar = from_start_bar;
-        self.finish_record_handoff(
-            OverlayResult::Record(selection),
-            from_start_bar,
-            morph_target,
-        );
+        self.finish_record_handoff(OverlayResult::Record(selection), morph_target);
     }
 
     /// A sound switch of the Start bar (`id`) was clicked: it turns over, the job made at

@@ -100,6 +100,7 @@ struct Frame {
     snap_guides: Option<snip_render::SnapGuides>,
     exiting: bool,
     record_morph: Option<snip_render::RecordMorph>,
+    toolbar_morph: Option<snip_render::StripMorph>,
     exiting_marks_fade: Option<f32>,
 }
 
@@ -137,6 +138,7 @@ impl Frame {
             snap_guides: None,
             exiting: false,
             record_morph: None,
+            toolbar_morph: None,
             exiting_marks_fade: None,
         }
     }
@@ -191,6 +193,7 @@ impl Frame {
                 flyout_blends: self.flyout_blends.clone(),
                 knobs: self.knobs.clone(),
                 record_morph: self.record_morph.clone(),
+                toolbar_morph: self.toolbar_morph.clone(),
                 exiting_marks_fade: self.exiting_marks_fade,
                 ..Motion::SETTLED
             },
@@ -1501,6 +1504,194 @@ fn record_morph_and_exiting_marks_fade_paint_identically_by_parts() {
         frame_at(1.0, None),
         cleared,
     ];
+    for pair in seq.windows(2) {
+        let changed = check(&pair[0], &pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+    }
+}
+
+#[test]
+fn start_bar_record_morph_paints_identically_by_parts_and_keeps_shared_controls_opaque() {
+    use snip_render::{RecMic, RecordBarState, RecordMorph, StartBarState};
+
+    let zone = Rect {
+        left: 160,
+        top: 120,
+        right: 680,
+        bottom: 420,
+    };
+    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(zone.left, zone.top)),
+        Pointer::Move(at(zone.right - 1, zone.bottom - 1)),
+        Pointer::Up(at(zone.right - 1, zone.bottom - 1)),
+    ]);
+    let start_state = StartBarState {
+        size: snip_geometry::Size { w: 520, h: 300 },
+        system_sound: true,
+        mic: RecMic::Off,
+    };
+    let from = Arc::new(snip_render::start_bar(zone, MONITOR, 125, &start_state));
+    let state = RecordBarState {
+        paused: false,
+        elapsed_ms: 0,
+        system_sound: true,
+        mic: RecMic::Off,
+    };
+    let to = Arc::new(snip_render::record_bar_counting(zone, MONITOR, 125, &state));
+
+    let frame_at = |t: f32, marks: Option<f32>| Frame {
+        exiting: true,
+        record_morph: Some(RecordMorph {
+            from: Arc::clone(&from),
+            to: Arc::clone(&to),
+            state,
+            t,
+        }),
+        exiting_marks_fade: marks,
+        ..selected.clone()
+    };
+    let cleared = Frame {
+        exiting: true,
+        record_morph: None,
+        exiting_marks_fade: None,
+        ..selected.clone()
+    };
+
+    let seq = [
+        frame_at(0.0, Some(1.0)),
+        frame_at(0.38, Some(0.62)),
+        frame_at(0.75, Some(0.25)),
+        frame_at(1.0, None),
+        cleared,
+    ];
+    for pair in seq.windows(2) {
+        let changed = check(&pair[0], &pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+    }
+
+    // Verify shared controls (RecSystemSound, RecMicrophone) and the Start/Stop accent fill
+    // do not dip in opacity at mid-morph (t = 0.38).
+    let r = Renderer::new(Backend::Software).unwrap();
+    let frozen = r.image(&pattern()).unwrap();
+    let paint = |f: &Frame| {
+        let mut target = r.offscreen(MONITOR.size()).unwrap();
+        let backdrop = Backdrop::new(0.4);
+        let mut p = target.begin().unwrap();
+        let view = f.view(&backdrop);
+        paint_marks(&mut p, &frozen, &view);
+        p.finish().unwrap();
+        target.read_back().unwrap()
+    };
+    let pic_start = paint(&seq[0]);
+    let pic_mid = paint(&seq[1]);
+    let pic_end = paint(&seq[3]);
+
+    let close_px = |a: Option<[u8; 4]>, b: Option<[u8; 4]>| match (a, b) {
+        (Some(a), Some(b)) => a.into_iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2),
+        _ => false,
+    };
+
+    let sound = to
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::RecSystemSound)
+        .unwrap()
+        .rect;
+    for y in sound.top + 4..sound.bottom - 4 {
+        for x in sound.left + 4..sound.right - 4 {
+            let (ux, uy) = (x as u32, y as u32);
+            let p0 = pic_start.pixel(ux, uy);
+            let pm = pic_mid.pixel(ux, uy);
+            let p1 = pic_end.pixel(ux, uy);
+            assert!(
+                close_px(pm, p1),
+                "RecSystemSound dipped at ({x}, {y}) during Start->Record morph: mid={pm:?} end={p1:?}"
+            );
+            assert!(
+                close_px(p0, p1),
+                "RecSystemSound shifted at ({x}, {y}) between t=0 and t=1: start={p0:?} end={p1:?}"
+            );
+        }
+    }
+    let stop = to
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::RecStop)
+        .unwrap()
+        .rect;
+    // Sample the accent fill just inside the Start/Stop button's top-right fill interior
+    // (away from the centred glyph and label).
+    let (fill_x, fill_y) = ((stop.right - 8) as u32, (stop.top + 8) as u32);
+    assert!(
+        close_px(pic_mid.pixel(fill_x, fill_y), pic_end.pixel(fill_x, fill_y)),
+        "Start/Stop accent fill dipped at t=0.38: mid={:?} end={:?}",
+        pic_mid.pixel(fill_x, fill_y),
+        pic_end.pixel(fill_x, fill_y),
+    );
+    assert!(
+        close_px(
+            pic_start.pixel(fill_x, fill_y),
+            pic_end.pixel(fill_x, fill_y)
+        ),
+        "Start/Stop accent fill differed between t=0 and t=1: start={:?} end={:?}",
+        pic_start.pixel(fill_x, fill_y),
+        pic_end.pixel(fill_x, fill_y),
+    );
+}
+
+#[test]
+fn standing_strip_morph_paints_identically_by_parts() {
+    use snip_render::{RecMic, RecordAction, StartBarState, StripMorph, TextTools, ToolbarKind};
+
+    let zone = Rect {
+        left: 160,
+        top: 120,
+        right: 680,
+        bottom: 420,
+    };
+    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(zone.left, zone.top)),
+        Pointer::Move(at(zone.right - 1, zone.bottom - 1)),
+        Pointer::Up(at(zone.right - 1, zone.bottom - 1)),
+    ]);
+    let markup = snip_render::markup_toolbar(
+        ToolbarKind::Overlay,
+        125,
+        snip_draw::Tool::Select,
+        &snip_draw::default_style(),
+        false,
+        false,
+        TextTools::Off,
+        RecordAction::Hidden,
+    );
+    let pos = snip_render::place_toolbar(zone, markup.rect.size(), MONITOR, 10);
+    let markup = Arc::new(markup.translate(pos.x, pos.y));
+    let start = snip_render::start_bar(
+        zone,
+        MONITOR,
+        125,
+        &StartBarState {
+            size: snip_geometry::Size { w: 520, h: 300 },
+            system_sound: true,
+            mic: RecMic::Off,
+        },
+    );
+
+    let frame_at = |t: f32| Frame {
+        strip: Some(start.clone()),
+        toolbar_morph: Some(StripMorph {
+            from: Arc::clone(&markup),
+            t,
+        }),
+        ..selected.clone()
+    };
+    let settled = Frame {
+        strip: Some(start.clone()),
+        toolbar_morph: None,
+        ..selected.clone()
+    };
+
+    let seq = [frame_at(0.0), frame_at(0.35), frame_at(0.70), settled];
     for pair in seq.windows(2) {
         let changed = check(&pair[0], &pair[1]);
         assert!(covered(&changed) > 0, "{changed:?}");

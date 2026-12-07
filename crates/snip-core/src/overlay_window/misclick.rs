@@ -162,7 +162,7 @@ pub(super) fn bar_away(s: &Session) -> bool {
 /// Whether the selection holds work a misclick must not lose: something drawn on it, or the
 /// words its scan found.
 pub(super) fn has_work(s: &Session) -> bool {
-    s.markup.has_drawing() || s.scan.words
+    !s.video && (s.markup.has_drawing() || s.scan.words)
 }
 
 /// Whether a press at `p` is held back: the selection holds work ([`has_work`]) and the
@@ -180,7 +180,8 @@ pub(super) fn holds_back(s: &Session, p: Point) -> bool {
 /// Whether a press at `p` inside the selection is held back: something is drawn on it and
 /// the press would move it (the drawing would leave the frame). Its edges and corners still resize it.
 pub(super) fn locks_move(s: &Session, p: Point) -> bool {
-    s.keeps_selection()
+    !s.video
+        && s.keeps_selection()
         && s.picker.is_none()
         && s.markup.has_drawing()
         && !over_controls(s, p)

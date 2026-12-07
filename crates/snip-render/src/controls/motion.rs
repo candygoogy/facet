@@ -586,6 +586,23 @@ impl RecordMorph {
     }
 }
 
+/// A standing overlay strip (Quick mark-up toolbar <-> Start bar) morphing in place over
+/// [`MORPH`] (250 ms on [`open`]), synchronized with the top capture bar's Photo/Video relay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StripMorph {
+    /// The strip as it stood before the Photo/Video switch.
+    pub from: Arc<Bar>,
+    /// Eased progress (`open`), 0.0 at `from` to 1.0 at the current strip.
+    pub t: f32,
+}
+
+impl StripMorph {
+    /// Interpolated panel bounds at `self.t` (clamped to `0.0..=1.0`, NaN as `0.0`).
+    pub fn panel(&self, to: &Bar) -> RectF {
+        lerp_rect(self.from.rect, to.rect, self.t)
+    }
+}
+
 /// The bars' animations at one moment, ready to paint. [`Motion::SETTLED`] paints
 /// everything in its final state. Ghosts are shared, not copied, from frame to frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -671,9 +688,12 @@ pub struct Motion {
     pub ink_fades: Vec<(ControlId, [u8; 4], f32)>,
     /// The selection's marks while they move ([`crate::SelectionAnimations`]).
     pub marks: SelectionMotion,
-    /// Combined capture mode's standing mark-up toolbar morphing into the counting record bar
-    /// during a recording hand-off (`view.exiting`).
+    /// Combined capture mode's or standard mode's standing toolbar morphing into the counting
+    /// record bar during a recording hand-off (`view.exiting`).
     pub record_morph: Option<RecordMorph>,
+    /// Standing overlay toolbar morphing in place between Quick mark-up and Start bar when
+    /// switching Photo <-> Video ([`MORPH`], 250 ms on [`open`]).
+    pub toolbar_morph: Option<StripMorph>,
     /// Opacity (`0.0..=1.0`) of the selection's frame/brackets fading out into the arriving
     /// accent recording border during a recording hand-off (`view.exiting`).
     pub exiting_marks_fade: Option<f32>,
@@ -713,6 +733,7 @@ impl Motion {
         ink_fades: Vec::new(),
         marks: SelectionMotion::SETTLED,
         record_morph: None,
+        toolbar_morph: None,
         exiting_marks_fade: None,
     };
 
@@ -943,6 +964,9 @@ pub struct BarAnimations {
     /// The capture bar's layout before it last changed between Photo and Video, and when
     /// it began to change ([`MORPH`]).
     morph: Option<(Arc<Bar>, Instant)>,
+    /// The standing toolbar's layout before it last changed between Quick mark-up and Start
+    /// bar, and when it began to morph ([`MORPH`], 250 ms on [`open`]).
+    strip_morph: Option<(Arc<Bar>, Instant)>,
     /// The glyphs that cross-fade when they change ([`fades_glyph`]).
     glyphs: Vec<Glyph>,
     /// The ink bars of the bar's and the toolbar's pen and highlighter.
@@ -977,6 +1001,7 @@ impl BarAnimations {
             copies: CopyFades::new(enabled),
             chip_copies: CopyFades::new(enabled),
             morph: None,
+            strip_morph: None,
             glyphs: Vec::new(),
             inks: Inks::new(enabled),
         }
@@ -1013,6 +1038,17 @@ impl BarAnimations {
             from: Arc::clone(from),
             t,
             fade: progress(elapsed, STATE_BLEND, self.enabled, decelerate),
+        })
+    }
+
+    /// The standing-toolbar morph at `now`, while it runs (250 ms on [`open`]).
+    fn strip_morph(&self, now: Instant) -> Option<StripMorph> {
+        let (from, since) = self.strip_morph.as_ref()?;
+        let elapsed = now.saturating_duration_since(*since);
+        let t = progress(elapsed, MORPH, self.enabled, open);
+        (t < 1.0).then(|| StripMorph {
+            from: Arc::clone(from),
+            t,
         })
     }
 
@@ -1075,9 +1111,39 @@ impl BarAnimations {
         self.flyout.update(flyout, now);
     }
 
-    /// The Quick markup toolbar shown at `now`, if any: it eases in each time it appears and
-    /// fades out when it goes.
+    /// The Quick markup or Start toolbar shown at `now`, if any: it eases in each time it
+    /// appears and fades out when it goes; switching between Quick mark-up and Start bar
+    /// while standing morphs the pill in place over [`MORPH`] (250 ms on [`open`]),
+    /// synchronized with the top capture bar's Photo/Video switch.
     pub fn set_toolbar(&mut self, toolbar: Option<&Bar>, now: Instant) {
+        if let (Some(old), Some(new)) = (self.toolbar.shown.as_ref(), toolbar)
+            && self.toolbar.live.shown()
+            && !same_strip(old, new)
+        {
+            if self.enabled {
+                let since = match &self.strip_morph {
+                    Some((prev_from, since)) if same_strip(prev_from, new) => {
+                        let elapsed = now.saturating_duration_since(*since);
+                        if elapsed < MORPH {
+                            let reached = progress(elapsed, MORPH, true, open);
+                            let back = MORPH.mul_f32(open_inverse(1.0 - reached));
+                            now.checked_sub(back).unwrap_or(now)
+                        } else {
+                            now
+                        }
+                    }
+                    _ => now,
+                };
+                self.strip_morph = Some((Arc::new(old.clone()), since));
+            } else {
+                self.strip_morph = None;
+            }
+            self.toolbar.show_at_once(new);
+            return;
+        }
+        if toolbar.is_none() {
+            self.strip_morph = None;
+        }
         self.toolbar.update(toolbar, now);
     }
 
@@ -1317,6 +1383,7 @@ impl BarAnimations {
             ink_fades: self.inks.fades(now),
             marks: SelectionMotion::SETTLED,
             record_morph: None,
+            toolbar_morph: self.strip_morph(now),
             exiting_marks_fade: None,
         }
     }
@@ -1327,6 +1394,7 @@ impl BarAnimations {
         self.border_flash(now).is_some()
             || self.hint_fade(now).is_some()
             || self.morph(now).is_some()
+            || self.strip_morph(now).is_some()
             || self.glyphs.iter().any(|g| {
                 g.old != g.now
                     && progress(
@@ -1511,19 +1579,47 @@ mod tests {
         assert!(!same_strip(&toolbar, &start));
         assert!(same_strip(&start, &start.translate(10, 0)));
         assert!(same_strip(&toolbar, &toolbar));
-        // The toolbar leaves while the Start bar enters.
+        // Switching Photo <-> Video on a standing selection morphs the pill in place over
+        // MORPH (250 ms on open()), synchronized with the top capture bar's relay, with no
+        // ghost or entrance slide, and reverses mid-flight without a jump.
         let now = Instant::now();
-        let mut a = settled(&bar(), now);
+        let photo_bar =
+            super::super::capture_bar(&monitor(), Mode::Rectangle, true, true, false, false);
+        let video_bar =
+            super::super::capture_bar(&monitor(), Mode::Rectangle, true, true, true, false);
+        let mut a = settled(&photo_bar, now);
         a.set_toolbar(Some(&toolbar), now - Duration::from_secs(1));
         a.set_toolbar(Some(&start), now);
+        a.update(&video_bar, Some(&start), now);
         let m = a.motion(now);
-        assert_eq!(m.toolbar_ghost.map(|(b, _)| b.rect), Some(toolbar.rect));
+        assert!(m.toolbar_ghost.is_none());
+        assert!(m.toolbar_entrance.is_none());
+        let morph = m.toolbar_morph.expect("standing strip morph");
+        assert_eq!(morph.from.rect, toolbar.rect);
+        assert_eq!(morph.t, 0.0);
+        assert!(a.running(now + Duration::from_millis(100)));
+
+        // Mid-flight progress matches capture bar's open() curve identically and reverses cleanly.
+        let mid_t = now + Duration::from_millis(100);
+        let m_mid = a.motion(mid_t);
+        let bar_mid = m_mid.bar_morph.expect("top capture bar morph");
+        let mid = m_mid.toolbar_morph.expect("mid-flight strip morph");
         assert_eq!(
-            m.toolbar_entrance,
-            Some(Entrance {
-                opacity: 0.0,
-                slide: 0.0
-            })
+            mid.t, bar_mid.t,
+            "standing pill and capture bar must share the exact 250 ms open() curve"
+        );
+        let panel_before = mid.panel(&start);
+        a.set_toolbar(Some(&toolbar), mid_t);
+        let rev = a.motion(mid_t).toolbar_morph.expect("reversed morph");
+        assert_eq!(rev.from.rect, start.rect);
+        assert_eq!(
+            rev.panel(&toolbar),
+            panel_before,
+            "mid-flight reversal must preserve panel rect"
+        );
+        assert!(
+            a.motion(mid_t + MORPH).toolbar_morph.is_none(),
+            "morph finishes within MORPH (250 ms)"
         );
     }
 

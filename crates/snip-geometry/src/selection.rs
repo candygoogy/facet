@@ -436,6 +436,26 @@ impl Selection {
         Outcome::Redraw
     }
 
+    /// Clears any standing selection regardless of mode (including Window and FullScreen)
+    /// without re-selecting the monitor: used when leaving Video mode back to Photo mode with
+    /// Quick markup off so no orphan selection stays on screen.
+    pub fn clear_any(&mut self) -> Outcome {
+        if matches!(self.phase, Phase::Idle) && self.region.is_none() && self.picked.is_none() {
+            return Outcome::None;
+        }
+        self.revision += 1;
+        self.phase = Phase::Idle;
+        self.region = None;
+        self.picked = None;
+        self.freeform_bounds = None;
+        self.hover = if self.mode == Mode::Window {
+            self.pointer.and_then(|p| self.window_at(p))
+        } else {
+            None
+        };
+        Outcome::Redraw
+    }
+
     /// Whether a press of the main button at `p` would start a new selection: a region is
     /// selected, `p` is on none of its handles, and the mode starts over there (outside a
     /// rectangle, outside a freeform shape). The overlay holds such a press back once

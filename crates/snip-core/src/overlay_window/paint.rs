@@ -164,7 +164,7 @@ impl State {
         let words_shown = s.extractor.is_none() || s.extraction.shown;
         let text = match (self.text.state(), s.scan.shared.origin) {
             (TextState::Ready { text, lines, .. }, Some(origin))
-                if !text.is_empty() && s.markup.scan_text_on() && words_shown =>
+                if !s.video && !text.is_empty() && s.markup.scan_text_on() && words_shown =>
             {
                 Some((text, lines, origin))
             }
@@ -188,7 +188,7 @@ impl State {
         } else {
             let picking = s.picker.is_some();
             // The copy buttons shown: the bar's, and the QR chips' in Scan text mode.
-            let chips: &mut [Chip] = if s.markup.scan_text_on() && !picking {
+            let chips: &mut [Chip] = if !s.video && s.markup.scan_text_on() && !picking {
                 &mut s.scan.chips
             } else {
                 &mut []
@@ -219,7 +219,7 @@ impl State {
             });
             s.motion.set_words(highlights.as_ref(), now);
             s.motion.set_chips(
-                (s.markup.scan_text_on() && !picking).then_some(&s.scan.chips),
+                (!s.video && s.markup.scan_text_on() && !picking).then_some(&s.scan.chips),
                 now,
             );
             // The Start bar's slot glides to the width of the zone's new size.
@@ -322,7 +322,7 @@ impl State {
         // Its QR codes' chips, in Scan text mode only (never over the colour picker, which
         // shows none of Quick markup's part). The fields, not `s`: it changes meanwhile.
         let chips = Some(ChipsView {
-            chips: if s.markup.scan_text_on() {
+            chips: if !s.video && s.markup.scan_text_on() {
                 &s.scan.chips
             } else {
                 &[]
@@ -378,7 +378,7 @@ impl State {
             }
             let m = &s.markup;
             MarkupView {
-                drawing: Some(DrawingView {
+                drawing: (!s.video).then(|| DrawingView {
                     doc: &m.doc,
                     in_progress: m.tools.in_progress(),
                     hidden: m.tools.hidden(),

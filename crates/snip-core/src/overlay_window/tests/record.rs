@@ -522,3 +522,412 @@ fn cancel_record_hold_ends_morph_immediately_without_waiting_min_hold() {
     }
     overlay.end_exit();
 }
+
+#[test]
+fn standard_mode_start_bar_uses_record_morph_and_reveal_delay() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_video(true, true);
+    overlay.set_unified_overlay(false);
+    overlay.set_record_countdown(true);
+    overlay.state.borrow_mut().animations_override = Some(true);
+
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert!(overlay.on_record_side());
+
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+
+    let start_btn = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start_btn);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Record(_), _))
+    ));
+    assert!(overlay.take_record_from_start_bar());
+    assert_eq!(overlay.take_record_bar_reveal_delay_ms(), 195);
+    {
+        let state = overlay.state.borrow();
+        let exit = state.exit.as_ref().expect("record hand-off exit");
+        assert!(exit.record_handoff);
+        assert!(exit.held.is_some());
+        assert!(exit.min_hold.is_some());
+        let morph = exit.record_morph.as_ref().expect("Start bar pill morph");
+        assert!(
+            morph
+                .from
+                .controls
+                .iter()
+                .any(|c| c.id == ControlId::RecStart)
+        );
+        assert!(morph.to.controls.iter().any(|c| c.id == ControlId::RecStop));
+        assert!(exit.marks_exit.is_some());
+    }
+
+    // Countdown arriving early clamps held to min_hold (220 ms) rather than cutting off
+    // exiting_marks_fade (167 ms) or the pill morph.
+    overlay.release_record_hold();
+    {
+        let state = overlay.state.borrow();
+        let exit = state.exit.as_ref().expect("still holding through morph");
+        assert!(exit.held.is_some());
+        assert_eq!(exit.held, exit.min_hold);
+    }
+
+    // On failure, cancel_record_hold clears the morph immediately.
+    overlay.cancel_record_hold();
+    if let Some(exit) = overlay.state.borrow().exit.as_ref() {
+        assert!(exit.held.is_none());
+        assert!(exit.record_morph.is_none());
+    }
+    overlay.end_exit();
+
+    // With animations off, Start hides immediately with reveal delay 0 and leaves WDA alone.
+    overlay.state.borrow_mut().animations_override = Some(false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+    let start_btn = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start_btn);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Record(_), _))
+    ));
+    assert_eq!(overlay.take_record_bar_reveal_delay_ms(), 0);
+    let state = overlay.state.borrow();
+    assert!(state.exit.is_none());
+    for w in &state.windows {
+        assert_eq!(affinity(w.hwnd), WDA_NONE.0);
+    }
+}
+
+#[test]
+fn standard_mode_window_record_bar_target_matches_unclipped_bounds() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_video(true, true);
+    overlay.set_unified_overlay(false);
+    overlay.set_record_countdown(true);
+    overlay.state.borrow_mut().animations_override = Some(true);
+
+    // Overhanging window (extends slightly past monitor's left edge, e.g. maximized frame).
+    let overhang = rect(-8, 80, 700, 500);
+    let window = WindowInfo {
+        id: 0x5_0a2c,
+        bounds: overhang,
+        title: "overhanging".to_owned(),
+    };
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, vec![window], Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 300), false);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_up(at(300, 300));
+    settle_frames(&mut overlay);
+
+    let start_btn = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start_btn);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((
+            OverlayResult::Record(crate::record_flow::RecordSelection::Window { .. }),
+            _
+        ))
+    ));
+    let expected = snip_render::record_bar_counting(
+        overhang,
+        rect(0, 0, 1280, 720),
+        100,
+        &snip_render::RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: snip_render::RecMic::Off,
+        },
+    );
+    {
+        let state = overlay.state.borrow();
+        let morph = state
+            .exit
+            .as_ref()
+            .and_then(|e| e.record_morph.as_ref())
+            .expect("window recording morph");
+        assert_eq!(
+            morph.to.rect, expected.rect,
+            "Window morph target must use unclipped bounds matching facet-video's geo_of"
+        );
+    }
+    overlay.end_exit();
+}
+
+#[test]
+fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_orphan() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_video(true, false);
+    overlay.set_unified_overlay(false);
+    overlay.set_text(true, TextSink::new(|_| {}));
+    overlay.state.borrow_mut().animations_override = Some(true);
+
+    // 1. Quick markup ON: standing selection with drawn ink + Scan text active.
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(700, 500), true);
+    overlay.state.borrow_mut().on_up(at(700, 500));
+    settle_frames(&mut overlay);
+
+    // Draw a shape (stays selected) and record its corner + a handle point.
+    let shapes = toolbar_button(&overlay, ControlId::Shapes);
+    click_at(&mut overlay, shapes);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(500, 400), true);
+    overlay.state.borrow_mut().on_up(at(500, 400));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 1);
+    let shape_origin = {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.markup.tools.selected().is_some());
+        match s.markup.doc.objects().last() {
+            Some((_, snip_draw::Object::Shape(sh))) => sh.a,
+            other => panic!("expected drawn shape, got {other:?}"),
+        }
+    };
+    let shape_handle = at(300, 300);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(
+            s.markup.on_shape_handle(shape_handle),
+            "shape handle is hit on the Photo side"
+        );
+        assert_eq!(
+            state.shape_at(Some(at(450, 350))),
+            Some(Shape::Arrow),
+            "drawing tool shows Arrow inside selection on Photo"
+        );
+    }
+
+    // Activate Scan text mode on the standing selection.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let s = state.session.as_mut().unwrap();
+        s.markup.set_scan_text(true);
+        assert!(s.markup.scan_text_on());
+        assert!(super::super::misclick::has_work(s));
+    }
+
+    // Hover and click the Video toggle on the capture bar.
+    let video_btn = {
+        let state = overlay.state.borrow();
+        let c = state
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::Video)
+            .unwrap();
+        at(
+            (c.rect.left + c.rect.right) / 2,
+            (c.rect.top + c.rect.bottom) / 2,
+        )
+    };
+    overlay.state.borrow_mut().on_move(video_btn, false);
+    click_at(&mut overlay, video_btn);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.video);
+        assert!(
+            !s.markup.scan_text_on(),
+            "Scan text cancelled on Video side"
+        );
+        assert!(
+            !super::super::misclick::has_work(s),
+            "hidden ink must not block recording zone edits"
+        );
+        assert!(
+            !s.markup.on_shape_handle(shape_handle),
+            "hidden shape handles must not intercept presses on Video"
+        );
+        assert_eq!(
+            state.shape_at(Some(at(450, 350))),
+            Some(Shape::SizeAll),
+            "cursor inside recording zone must be Move even with a drawing tool chosen"
+        );
+        // Hover preserved on the rebuilt capture bar at last_pointer.
+        let hovered_any = s
+            .bar
+            .controls
+            .iter()
+            .any(|c| c.state == ControlState::Hovered);
+        let video_checked = s
+            .bar
+            .controls
+            .iter()
+            .any(|c| c.id == ControlId::Video && c.state == ControlState::Checked);
+        assert!(video_checked || hovered_any);
+        // Standing toolbar morphed into Start bar rather than ghosting.
+        let m = s.motion.motion(Instant::now());
+        assert!(m.toolbar_ghost.is_none());
+        assert!(m.toolbar_morph.is_some());
+    }
+
+    // On Video, arrows nudge the recording rectangle (not the hidden shape),
+    // and Ctrl+Z / Ctrl+Y / Delete must not mutate or delete hidden ink.
+    let before_sel = selection_and_strip(&overlay).0;
+    assert_eq!(before_sel, Some(Region::Rect(rect(200, 200, 701, 501))));
+    let no_mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
+    let ctrl_mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    assert!(overlay.state.borrow_mut().on_key(VK_RIGHT.0, no_mods));
+    assert_eq!(
+        selection_and_strip(&overlay).0,
+        Some(Region::Rect(rect(201, 200, 702, 501))),
+        "Right arrow on Video must move the selection, not the hidden shape"
+    );
+    overlay
+        .state
+        .borrow_mut()
+        .on_key(u16::from(b'Z'), ctrl_mods);
+    overlay
+        .state
+        .borrow_mut()
+        .on_key(u16::from(b'Y'), ctrl_mods);
+    overlay.state.borrow_mut().on_key(VK_DELETE.0, no_mods);
+    assert_eq!(
+        objects(&overlay),
+        1,
+        "Ctrl+Z / Ctrl+Y / Delete on Video must not mutate hidden Photo ink"
+    );
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        match s.markup.doc.objects().last() {
+            Some((_, snip_draw::Object::Shape(sh))) => assert_eq!(
+                sh.a, shape_origin,
+                "hidden shape position must stay unchanged after Video arrow/undo/delete"
+            ),
+            other => panic!("expected hidden shape to remain intact, got {other:?}"),
+        }
+    }
+
+    // Ink and shape handles are restored when switching back to Photo.
+    overlay.state.borrow_mut().switch_video(false);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(!s.video);
+        assert!(
+            super::super::misclick::has_work(s),
+            "ink restored when returning to Photo"
+        );
+        assert!(
+            s.markup.on_shape_handle(shape_handle),
+            "shape handle active again on Photo"
+        );
+    }
+    assert_eq!(objects(&overlay), 1);
+
+    // Also verify Pen tool active on Photo -> Video keeps Move cursor and ignores Ctrl+Z.
+    let pen = toolbar_button(&overlay, ControlId::Pen);
+    click_at(&mut overlay, pen);
+    overlay.state.borrow_mut().on_down(at(320, 320));
+    overlay.state.borrow_mut().on_move(at(420, 360), true);
+    overlay.state.borrow_mut().on_up(at(420, 360));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 2);
+    overlay.state.borrow_mut().switch_video(true);
+    assert_eq!(
+        overlay.state.borrow().shape_at(Some(at(450, 350))),
+        Some(Shape::SizeAll),
+        "cursor inside recording zone must be Move when Pen tool was active on Photo"
+    );
+    overlay
+        .state
+        .borrow_mut()
+        .on_key(u16::from(b'Z'), ctrl_mods);
+    assert_eq!(
+        objects(&overlay),
+        2,
+        "Ctrl+Z on Video must not undo hidden Pen stroke"
+    );
+    overlay.state.borrow_mut().switch_video(false);
+    assert_eq!(objects(&overlay), 2);
+    overlay.cancel(CloseReason::DisplayChanged);
+    let _ = overlay.take_result();
+    settle_frames(&mut overlay);
+
+    // 2. Quick markup OFF, Rectangle mode: Video -> Photo clears orphan standing selection.
+    overlay.set_video(true, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(700, 500), true);
+    overlay.state.borrow_mut().on_up(at(700, 500));
+    settle_frames(&mut overlay);
+    assert!(selection_and_strip(&overlay).0.is_some());
+
+    overlay.state.borrow_mut().switch_video(false);
+    assert!(
+        selection_and_strip(&overlay).0.is_none(),
+        "orphan Rectangle selection cleared when returning to Quick-markup-off Photo"
+    );
+    assert!(selection_and_strip(&overlay).1.is_none());
+    overlay.cancel(CloseReason::DisplayChanged);
+    let _ = overlay.take_result();
+    settle_frames(&mut overlay);
+
+    // 3. Quick markup OFF, Window mode: Video -> Photo clears orphan Window selection.
+    let window = WindowInfo {
+        id: 0x5_0a2c,
+        bounds: rect(100, 80, 700, 500),
+        title: "pattern".to_owned(),
+    };
+    overlay.set_video(true, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, vec![window], Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 300), false);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_up(at(300, 300));
+    settle_frames(&mut overlay);
+    assert!(selection_and_strip(&overlay).0.is_some());
+
+    overlay.state.borrow_mut().switch_video(false);
+    assert!(
+        selection_and_strip(&overlay).0.is_none(),
+        "orphan Window selection cleared when returning to Quick-markup-off Photo"
+    );
+    assert!(selection_and_strip(&overlay).1.is_none());
+}

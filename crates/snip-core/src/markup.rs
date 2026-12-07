@@ -928,15 +928,16 @@ impl Markup {
     /// ([`Markup::route_pointer`]'s rule for the inside).
     pub(crate) fn press_moves(&self, sel: &Selection, p: Point) -> bool {
         inside(sel, p) == Some(Handle::Body)
-            && !self.scan_text_on()
-            && !self.drawing_tool()
-            && !self.tools.grabs(&self.doc, centre(p))
+            && (self.video
+                || (!self.scan_text_on()
+                    && !self.drawing_tool()
+                    && !self.tools.grabs(&self.doc, centre(p))))
     }
 
     /// Whether `p` is on a handle of the selected shape (its rotation handle can stand
-    /// outside the selection).
+    /// outside the selection). Never true on the Record side, where ink is hidden.
     pub(crate) fn on_shape_handle(&self, p: Point) -> bool {
-        self.tools.on_handle(&self.doc, centre(p))
+        !self.video && self.tools.on_handle(&self.doc, centre(p))
     }
 
     /// Whether a press is under way (the main button is held for markup).
@@ -1117,12 +1118,17 @@ impl Markup {
     }
 
     /// The counting-down record bar and state at the exact rectangle `facet-video.exe`'s
-    /// `ControlBar` will occupy for `bounds`, used as the target of combined capture mode's
-    /// standing-toolbar morph animation.
+    /// `ControlBar` will occupy for `bounds`, used as the target of the overlay's
+    /// standing-toolbar (mark-up toolbar or Start bar) morph animation.
+    ///
+    /// For `is_window` (`Target::Window`), keeps `bounds` unclipped on the dominant monitor
+    /// to match `facet-video.exe`'s `geo_of` placement even when a window overhangs a screen
+    /// edge.
     pub(crate) fn record_bar_target(
         &self,
         layout: &Layout,
         bounds: Rect,
+        is_window: bool,
     ) -> (Bar, snip_render::RecordBarState) {
         let corner = Point {
             x: bounds.right - 1,
@@ -1131,7 +1137,11 @@ impl Markup {
         let m = layout.nearest(corner);
         let monitors: Vec<Rect> = layout.monitors().iter().map(|m| m.bounds).collect();
         let (m, zone) = match recording_zone(bounds, &monitors) {
-            Some((i, part)) => (layout.monitors().get(i).unwrap_or(m), part),
+            Some((i, part)) => {
+                let m = layout.monitors().get(i).unwrap_or(m);
+                let zone = if is_window { bounds } else { part };
+                (m, zone)
+            }
             None => (m, bounds),
         };
         let area = (self.work_area)(m.bounds);
