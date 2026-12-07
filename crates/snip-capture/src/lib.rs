@@ -23,9 +23,12 @@ pub use freeze::{
     freeze_quick, freeze_quick_with_defer, freeze_with, ms, sdr_white_level,
 };
 pub use hdr::scrgb_to_srgb8;
-pub use read::{Picture, Readback, is_all_black, read_region, start_read};
+pub use read::{
+    LumaGrid, LumaReadback, Picture, Readback, is_all_black, read_region, start_luma_read,
+    start_read,
+};
 pub use warm::WarmDuplication;
-pub use windows::window_snapshot;
+pub use windows::{window_rects_snapshot, window_snapshot};
 
 /// Why a capture failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

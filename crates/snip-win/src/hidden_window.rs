@@ -120,13 +120,41 @@ pub fn hidden_window_over(area: Rect) -> Option<HiddenWindow> {
 /// [`hidden_window_over`] for the first of `areas` (each monitor, the overlay's) where such
 /// a window shows, with one enumeration for all of them.
 pub fn hidden_window_over_any(areas: &[Rect]) -> Option<HiddenWindow> {
-    let found = shown_windows();
+    if areas.is_empty() {
+        return None;
+    }
+    let target_union = areas
+        .iter()
+        .copied()
+        .reduce(|a, b| a.union(&b))
+        .map(pad_for_frame_bounds);
+    let found = shown_windows(target_union);
     // SAFETY: plain call.
     let own = unsafe { GetCurrentProcessId() };
     let (w, hides) = areas
         .iter()
         .find_map(|&area| hiding_over(&found, area, own))?;
     Some(hidden_window(w, hides))
+}
+
+/// Pads a target area by 16 px so `GetWindowRect` (which can include invisible drop-shadow
+/// borders slightly outside or inside `DWMWA_EXTENDED_FRAME_BOUNDS`) never falsely rejects a
+/// window whose extended frame overlaps the target.
+fn pad_for_frame_bounds(r: Rect) -> Rect {
+    const PAD: i32 = 16;
+    Rect {
+        left: r.left.saturating_sub(PAD),
+        top: r.top.saturating_sub(PAD),
+        right: r.right.saturating_add(PAD),
+        bottom: r.bottom.saturating_add(PAD),
+    }
+}
+
+/// Whether a window's raw `GetWindowRect` bounds are non-empty and could overlap
+/// `target_union` (when supplied), letting us skip DWM and affinity queries for disjoint or
+/// zero-area windows.
+fn raw_rect_may_overlap(raw: Rect, target_union: Option<Rect>) -> bool {
+    !raw.is_empty() && target_union.is_none_or(|u| raw.intersect(&u).is_some())
 }
 
 /// The foreground window, if it belongs to another process and hides itself from captures
@@ -186,35 +214,59 @@ fn hidden_window(w: Shown, hides: Hides) -> HiddenWindow {
     }
 }
 
-/// The shown top-level windows, front to back ([`shown`]).
-fn shown_windows() -> Vec<Shown> {
-    let mut found: Vec<Shown> = Vec::new();
-    // SAFETY: the callback only pushes to `found`, which outlives the call. A failed
-    // enumeration leaves what was collected so far.
-    let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut found) as isize)) };
-    found
+struct CollectState {
+    target_union: Option<Rect>,
+    found: Vec<Shown>,
+}
+
+/// The shown top-level windows overlapping `target_union`, front to back ([`shown`]).
+fn shown_windows(target_union: Option<Rect>) -> Vec<Shown> {
+    let mut state = CollectState {
+        target_union,
+        found: Vec::with_capacity(32),
+    };
+    // SAFETY: the callback only reads `target_union` and pushes to `found`, both inside
+    // `state` which outlives the call. A failed enumeration leaves what was collected so far.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut state) as isize)) };
+    state.found
 }
 
 unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: `data` is the `&mut Vec<Shown>` that `shown_windows` passed, alive
+    // SAFETY: `data` is the `&mut CollectState` that `shown_windows` passed, alive
     // during the enumeration and used by nothing else meanwhile.
-    let found = unsafe { &mut *(data.0 as *mut Vec<Shown>) };
-    if let Some(w) = shown(h) {
-        found.push(w);
+    let state = unsafe { &mut *(data.0 as *mut CollectState) };
+    if let Some(w) = shown(h, state.target_union) {
+        state.found.push(w);
     }
     BOOL(1)
 }
 
-/// `h`'s entry if it is shown: visible, not minimised, not cloaked, not empty. A window
-/// closed meanwhile makes the calls fail and is left out.
-fn shown(h: HWND) -> Option<Shown> {
+/// `h`'s entry if it is shown (visible, not minimised, not cloaked, not empty) and could
+/// overlap `target_union`. A window closed meanwhile makes the calls fail and is left out.
+fn shown(h: HWND, target_union: Option<Rect>) -> Option<Shown> {
     // SAFETY: plain queries; a stale handle only makes them fail.
     let visible = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
-    if !visible || is_cloaked(h) {
+    if !visible {
         return None;
     }
-    let bounds = frame_bounds(h)?;
-    if bounds.is_empty() {
+    let mut raw = RECT::default();
+    // SAFETY: `raw` is a valid out pointer; fast win32k read that rejects empty and
+    // disjoint windows before any DWM RPC (`DwmGetWindowAttribute`) or affinity query.
+    unsafe { GetWindowRect(h, &mut raw) }.ok()?;
+    let raw_bounds = Rect {
+        left: raw.left,
+        top: raw.top,
+        right: raw.right,
+        bottom: raw.bottom,
+    };
+    if !raw_rect_may_overlap(raw_bounds, target_union) {
+        return None;
+    }
+    if is_cloaked(h) {
+        return None;
+    }
+    let bounds = frame_bounds(h, raw_bounds);
+    if !raw_rect_may_overlap(bounds, target_union) {
         return None;
     }
     let mut affinity = 0u32;
@@ -249,7 +301,7 @@ fn is_cloaked(h: HWND) -> bool {
     read.is_ok() && cloaked != 0
 }
 
-fn frame_bounds(h: HWND) -> Option<Rect> {
+fn frame_bounds(h: HWND, fallback: Rect) -> Rect {
     let mut r = RECT::default();
     // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is given.
     let dwm = unsafe {
@@ -260,16 +312,16 @@ fn frame_bounds(h: HWND) -> Option<Rect> {
             size_of::<RECT>() as u32,
         )
     };
-    if dwm.is_err() {
-        // SAFETY: `r` is a valid out pointer.
-        unsafe { GetWindowRect(h, &mut r) }.ok()?;
+    if dwm.is_ok() {
+        Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    } else {
+        fallback
     }
-    Some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    })
 }
 
 fn title(h: HWND) -> String {
@@ -349,5 +401,21 @@ mod tests {
             hiding_over(&through, screen, 1),
             Some((game, Hides::Excluded))
         );
+    }
+
+    #[test]
+    fn raw_rect_may_overlap_rejects_empty_and_disjoint_windows() {
+        let target = Some(pad_for_frame_bounds(rect(100, 100, 500, 400)));
+        assert!(!raw_rect_may_overlap(rect(100, 100, 100, 400), target));
+        assert!(!raw_rect_may_overlap(rect(600, 100, 900, 400), target));
+        assert!(!raw_rect_may_overlap(
+            rect(-32000, -32000, -31800, -31900),
+            target
+        ));
+        // Within 16 px padding of target: kept for exact DWM frame check.
+        assert!(raw_rect_may_overlap(rect(510, 100, 700, 400), target));
+        assert!(raw_rect_may_overlap(rect(200, 200, 300, 300), target));
+        assert!(raw_rect_may_overlap(rect(0, 0, 10, 10), None));
+        assert!(!raw_rect_may_overlap(rect(0, 0, 0, 10), None));
     }
 }
