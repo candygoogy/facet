@@ -351,12 +351,6 @@ pub(super) struct TrimJob {
     pub(super) cancel: Arc<AtomicBool>,
 }
 
-/// The trim strip's frames being made: a player of their own, each frame sought in turn.
-pub(super) struct StripLoad {
-    pub(super) player: Player,
-    pub(super) wanted: [u64; STRIP_CELLS],
-}
-
 /// A file removed when dropped: a trimmed copy that finished as it was cancelled, removed
 /// off the window's thread by [`drop_elsewhere`].
 pub(super) struct RemoveOnDrop(pub(super) PathBuf);
@@ -695,81 +689,68 @@ impl State {
 
     // ---------- The trim strip's frames ----------
 
-    /// The strip's frames, made once per clip: a player of their own opened on a worker.
+    /// The strip's frames, decoded and downscaled off the UI thread on an isolated D3D11
+    /// device (`strip_thumbnails`), then uploaded once onto the UI renderer.
     pub(super) fn request_strip(&mut self) {
-        if self.thumbs.len() == STRIP_CELLS || self.strip.is_some() || self.strip_opening {
+        if self.thumbs.len() == STRIP_CELLS || self.strip_opening {
             return;
         }
         self.thumbs.clear();
         let generation = self.renderer.generation();
-        let (path, device) = (self.path.clone(), self.renderer.device());
-        self.strip_opening = self.spawn("facet-clip-strip", move || {
-            let r = GraphicsDevice::on(&device)
-                .and_then(|g| Player::open(&path, &g))
-                .map_err(|e| e.to_string());
-            Done::StripOpened(r, generation, path)
+        let path = self.path.clone();
+        let wanted = strip_frames(self.frames.max(1));
+        let height = self.px(STRIP_DIP).max(1) as u32;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        let closing = Arc::clone(&self.closing);
+        let spawned = self.spawn("facet-clip-strip", move || {
+            let r = strip_thumbnails(&path, &wanted, height, &|| {
+                cancelled.load(Ordering::Acquire) || closing.load(Ordering::Acquire)
+            })
+            .map_err(|e| e.to_string());
+            Done::StripLoaded(r, generation, path)
         });
+        if spawned {
+            self.strip_opening = true;
+            self.strip_cancel = Some(cancel);
+        }
     }
 
-    pub(super) fn strip_opened(&mut self, r: Result<Player, String>, generation: u64, path: &Path) {
+    pub(super) fn strip_loaded(
+        &mut self,
+        r: Result<Vec<Bitmap>, String>,
+        generation: u64,
+        path: &Path,
+    ) {
         self.strip_opening = false;
+        self.strip_cancel = None;
         let ours = self.trim.is_some() && path == self.path;
         match r {
-            Ok(mut p) if ours && generation == self.renderer.generation() => {
-                p.set_muted(true);
-                let wanted = strip_frames(p.frames());
-                p.seek_frame(wanted[0]);
+            Ok(bitmaps) if ours && generation == self.renderer.generation() => {
                 self.thumbs.clear();
-                self.strip = Some(StripLoad { player: p, wanted });
-            }
-            Ok(p) => {
-                drop_elsewhere("facet-clip-strip", p);
-                if ours {
-                    // Opened on a device lost since: again on the new one.
-                    self.request_strip();
+                for bmp in &bitmaps {
+                    match self.renderer.image(bmp) {
+                        Ok(img) => self.thumbs.push(img),
+                        Err(e) => {
+                            warn!("clip: cannot upload trim strip frame: {e}");
+                            self.thumbs.clear();
+                            return;
+                        }
+                    }
+                }
+                if self.thumbs.len() == STRIP_CELLS {
+                    self.strip_since = Some(Instant::now());
+                    self.parts.push(self.timeline_area());
                 }
             }
-            Err(e) => warn!("clip: no frames for the trim strip: {e}"),
-        }
-    }
-
-    /// The strip's next frame, if its player has it: made into a small picture, the next
-    /// one sought; once all are there, the strip shows them.
-    pub(super) fn strip_step(&mut self) {
-        let texture = {
-            let Some(s) = self.strip.as_mut() else {
-                return;
-            };
-            if let Some(e) = s.player.error() {
-                warn!("clip: the trim strip's frames stopped: {e}");
-                self.stop_strip();
-                return;
+            Ok(_) if ours => {
+                // Device reset while decoding: retry on the new renderer generation.
+                self.request_strip();
             }
-            let Some(t) = s.player.frame() else {
-                return;
-            };
-            t.clone()
-        };
-        match self.thumbnail(&texture) {
-            Ok(t) => self.thumbs.push(t),
-            Err(e) => {
-                warn!("clip: cannot make the trim strip's frames: {e}");
-                self.stop_strip();
-                return;
-            }
+            Ok(_) => {}
+            Err(e) if ours => warn!("clip: no frames for the trim strip: {e}"),
+            Err(_) => {}
         }
-        let next = self.thumbs.len();
-        if let Some(s) = self.strip.as_mut()
-            && let Some(&f) = s.wanted.get(next)
-        {
-            s.player.seek_frame(f);
-            return;
-        }
-        if let Some(s) = self.strip.take() {
-            drop_elsewhere("facet-clip-strip", s.player);
-        }
-        self.strip_since = Some(Instant::now());
-        self.parts.push(self.timeline_area());
     }
 
     /// How far the strip's frames have faded in at `now` (167 ms).
@@ -792,42 +773,13 @@ impl State {
                 .is_some_and(|t| now.saturating_duration_since(t) < STRIP_FADE + FRAME_SLACK)
     }
 
-    /// The strip's frames stop being made; those made so far go (all or none show).
+    /// Cancels any in-flight trim-strip decode; partial frames are cleared (all or none show).
     pub(super) fn stop_strip(&mut self) {
-        if let Some(s) = self.strip.take() {
-            drop_elsewhere("facet-clip-strip", s.player);
+        if let Some(c) = self.strip_cancel.take() {
+            c.store(true, Ordering::Release);
         }
         if self.thumbs.len() < STRIP_CELLS {
             self.thumbs.clear();
         }
-    }
-
-    /// `texture` (a frame of the strip's player) as a picture the strip's height, the
-    /// video's aspect: an off-screen target of its own, painted once.
-    pub(super) fn thumbnail(&self, texture: &ID3D11Texture2D) -> Result<(Target, Image), WinError> {
-        let frame = self.renderer.texture_image(texture)?;
-        let s = frame.size();
-        let h = self.px(STRIP_DIP).max(1) as u32;
-        let w = (u64::from(h) * u64::from(s.w) / u64::from(s.h.max(1))).clamp(1, 4096) as u32;
-        let mut target = self.renderer.offscreen(Size { w, h })?;
-        let mut p = target.begin()?;
-        p.bitmap(
-            &frame,
-            Rect {
-                left: 0,
-                top: 0,
-                right: s.w as i32,
-                bottom: s.h as i32,
-            },
-            RectF {
-                left: 0.0,
-                top: 0.0,
-                right: w as f32,
-                bottom: h as f32,
-            },
-        );
-        p.finish()?;
-        let image = target.as_image();
-        Ok((target, image))
     }
 }

@@ -19,14 +19,14 @@ use snip_ipc::{
     VideoRequest, clip_path_allowed, validate, video_pipe_name,
 };
 use snip_media::{
-    Armed, GraphicsDevice, MediaError, Recorder, RecorderHooks, Summary, TICKS_PER_SECOND,
-    TOO_SHORT, Ticks,
+    Armed, GraphicsDevice, MediaError, PrewarmedRecorder, Recorder, RecorderHooks, Summary,
+    TICKS_PER_SECOND, TOO_SHORT, Ticks,
 };
 use snip_render::window::transient;
 use snip_render::{Backend, RecordBarState, Renderer};
 use snip_win::{Launch as InstanceLaunch, single_instance};
 use tracing::{error, info, warn};
-use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WPARAM};
+use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{
@@ -175,6 +175,33 @@ pub(crate) fn loop_wait_ms(
     }
     let (due, quiet) = idle();
     idle_wait_ms(due, quiet)
+}
+
+/// Whether the UI loop should paint a frame after `MsgWaitForMultipleObjectsEx` returned
+/// `woke`, having waited on `handles_len` handles (`signalled` when one of them fired).
+///
+/// - When `animating` was true before the wait, a frame runs only on a `FrameClock` signal
+///   (`woke` within `0..handles_len` matching `transient::is_frame`) or `WAIT_TIMEOUT`.
+///   Win32 message wakeups (`WAIT_OBJECT_0 + handles_len`) drain messages and update state
+///   without bypassing `FrameClock` and spinning above display refresh rate.
+/// - When `animating` was false before the wait, a frame runs only if handling messages/events
+///   just transitioned `needs_frame` to true (immediate first-show prime, hover, or timer).
+pub(crate) fn should_run_frame(
+    animating: bool,
+    woke: WAIT_EVENT,
+    handles_len: usize,
+    signalled: Option<HANDLE>,
+    now_needs_frame: bool,
+) -> bool {
+    if animating {
+        woke == WAIT_TIMEOUT
+            || (usize::try_from(woke.0)
+                .ok()
+                .is_some_and(|i| i < handles_len)
+                && transient::is_frame(signalled))
+    } else {
+        now_needs_frame
+    }
 }
 
 /// What the program was started for.
@@ -466,6 +493,10 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     if let Some(path) = clip {
         let answer = app.open_clip(path);
         info!(?answer, "clip launch");
+    } else {
+        // Pre-warm an isolated (MfRuntime, GraphicsDevice) during the 3-4 s `ahead` window
+        // while Core waits for the user to click Start, shaving ~200-250 ms off `prepare_ms`.
+        app.spawn_prewarm();
     }
     // Deferred past `open_clip` so clip cold open does not contend with the leftover sweep.
     sweep_leftovers();
@@ -527,6 +558,10 @@ struct App {
     /// When the last job came, until its record bar's first frame shows.
     job_at: Option<Instant>,
     cold_start_logged: bool,
+    /// Isolated `(MfRuntime, GraphicsDevice)` pre-warmed ahead of `Start` so `begin_prepare`
+    /// skips cold D3D11 + Media Foundation setup while keeping the recorder decoupled from
+    /// the UI renderer.
+    prewarmed: Option<Receiver<Result<PrewarmedRecorder, MediaError>>>,
     quit: bool,
 }
 
@@ -576,7 +611,32 @@ impl App {
             ready_at: Instant::now(),
             job_at: None,
             cold_start_logged: false,
+            prewarmed: None,
             quit: false,
+        }
+    }
+
+    /// Spawns a background pre-warm thread to create an isolated `(MfRuntime, GraphicsDevice)`
+    /// ahead of the next recording if one is not already warming/ready.
+    fn spawn_prewarm(&mut self) {
+        if self.prewarmed.is_some() || self.quitting.waiting() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("facet-rec-prewarm".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let r = PrewarmedRecorder::new();
+                info!(
+                    ms = t0.elapsed().as_millis() as u64,
+                    ok = r.is_ok(),
+                    "recorder device pre-warmed"
+                );
+                let _ = tx.send(r);
+            });
+        if spawned.is_ok() {
+            self.prewarmed = Some(rx);
         }
     }
 
@@ -612,7 +672,8 @@ impl App {
             }
             self.drain();
             self.turn();
-            if animating && transient::is_frame(signalled) || !animating {
+            let now_needs = !animating && self.needs_frame(Instant::now());
+            if should_run_frame(animating, woke, handles.len(), signalled, now_needs) {
                 self.frame();
             }
             if self.should_exit() {
@@ -1041,6 +1102,11 @@ impl App {
             }
             _ => {}
         }
+        // Replenish the pre-warmed isolated recorder device if the helper stays alive for
+        // open clip windows so a subsequent recording starts just as fast.
+        if self.session.is_over() && !self.clips.is_empty() {
+            self.spawn_prewarm();
+        }
     }
 
     /// Creates the border, countdown and record bar windows for a starting job before Core
@@ -1119,13 +1185,18 @@ impl App {
         // The recorder is prepared on a worker with its own dedicated D3D11 device so WGC,
         // shader conversion, VideoProcessorBlt, and Media Foundation's hardware encoder MFT
         // never share an immediate context with the UI thread's Direct2D renderer.
+        let prewarmed = self.prewarmed.take();
         let (tx, waker) = (self.tx.clone(), self.waker);
         let spawned = std::thread::Builder::new()
             .name("facet-video-prepare".into())
             .spawn(move || {
                 let t0 = Instant::now();
-                let r = GraphicsDevice::new()
-                    .and_then(|g| Recorder::prepare(&job, &g, RecorderHooks::default()));
+                let ready = prewarmed.and_then(|rx| rx.recv().ok()).and_then(Result::ok);
+                let r = match ready {
+                    Some(pre) => Recorder::prepare(&job, pre.device(), RecorderHooks::default()),
+                    None => GraphicsDevice::new()
+                        .and_then(|g| Recorder::prepare(&job, &g, RecorderHooks::default())),
+                };
                 info!(
                     ms = t0.elapsed().as_millis() as u64,
                     ok = r.is_ok(),
@@ -1454,6 +1525,12 @@ impl App {
             return;
         };
         let spot = follow::spot(hwnd);
+        if let Spot::At(zone) = spot
+            && !self.away
+            && self.geo.is_some_and(|g| g.zone == zone)
+        {
+            return;
+        }
         let away = !matches!(spot, Spot::At(_));
         let now = Instant::now();
         if let Spot::At(zone) = spot
@@ -2023,5 +2100,39 @@ mod tests {
             reason_of(&MediaError::NoMediaFeatures),
             StopReason::NoMediaFeatures
         );
+    }
+
+    #[test]
+    fn should_run_frame_gates_win32_message_wakeups_while_animating() {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+
+        let handles = transient::request_frame();
+        let handles_len = handles.len();
+        let msg_woke = WAIT_EVENT(WAIT_OBJECT_0.0 + handles_len as u32);
+        // Win32 message wakeup (`WAIT_OBJECT_0 + handles_len`) must NEVER bypass FrameClock.
+        assert!(!should_run_frame(true, msg_woke, handles_len, None, false));
+        assert!(!should_run_frame(true, msg_woke, handles_len, None, true));
+        // WAIT_TIMEOUT always runs the due frame.
+        assert!(should_run_frame(
+            true,
+            WAIT_TIMEOUT,
+            handles_len,
+            None,
+            false
+        ));
+        // FrameClock handle signal runs the frame.
+        if let Some(&clock_handle) = handles.first() {
+            assert!(should_run_frame(
+                true,
+                WAIT_OBJECT_0,
+                handles_len,
+                Some(clock_handle),
+                false,
+            ));
+        }
+        // When idle (`animating == false`), a frame runs only if messages/events made
+        // `needs_frame` become true (e.g. first-show prime or hover), never on idle wakes.
+        assert!(!should_run_frame(false, msg_woke, 0, None, false));
+        assert!(should_run_frame(false, msg_woke, 0, None, true));
     }
 }

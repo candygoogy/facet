@@ -374,6 +374,15 @@ impl AudioCapture {
     /// `until`: `until` earlier than that gives nothing, and `until` is held to at most
     /// [`READ_AHEAD_LIMIT`] past the clock. See [`READ_BEHIND`].
     pub fn read(&mut self, until: Ticks) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.read_into(until, &mut out);
+        out
+    }
+
+    /// Like [`AudioCapture::read`], writing into caller-owned `out` (`out.clear()` first) so
+    /// steady-state recording loops reuse a scratch buffer with zero heap allocations per tick.
+    pub fn read_into(&mut self, until: Ticks, out: &mut Vec<f32>) {
+        out.clear();
         let now = self.endpoints.now();
         let until = until.min(now.saturating_add(READ_AHEAD_LIMIT));
         self.refresh(now);
@@ -381,15 +390,14 @@ impl AudioCapture {
         let len = ((end - self.base) * i64::from(CHANNELS)) as usize;
         self.base = end;
         if len == 0 {
-            return Vec::new();
+            return;
         }
-        let mut out = vec![0.0f32; len];
-        let have0 = self.lanes[0].take_into(&mut out);
-        let have1 = self.lanes[1].add_into(&mut out);
+        out.resize(len, 0.0);
+        let have0 = self.lanes[0].take_into(out);
+        let have1 = self.lanes[1].add_into(out);
         for v in &mut out[..have0.max(have1)] {
             *v = v.clamp(-1.0, 1.0);
         }
-        out
     }
 
     /// Advances the read position to `until` without allocating, copying, or mixing output
@@ -1237,5 +1245,30 @@ mod tests {
         let s = read_at(&mut a, &script, at(960));
         assert_eq!(s.len(), 480 * 2);
         assert!(s.iter().all(|&v| v == 0.5));
+    }
+
+    #[test]
+    fn read_into_reuses_caller_scratch_buffer_without_reallocating() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, true, false);
+        script.feed.lock().unwrap().push_back(packet(0, 480, 0.25));
+        script.feed.lock().unwrap().push_back(packet(480, 480, 0.5));
+        let mut scratch = Vec::with_capacity(480 * 2);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+
+        script.clock.store(at(480), Ordering::SeqCst);
+        a.read_into(at(480), &mut scratch);
+        assert_eq!(scratch.len(), 480 * 2);
+        assert!(scratch.iter().all(|&v| v == 0.25));
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        assert_eq!(scratch.capacity(), initial_cap);
+
+        script.clock.store(at(960), Ordering::SeqCst);
+        a.read_into(at(960), &mut scratch);
+        assert_eq!(scratch.len(), 480 * 2);
+        assert!(scratch.iter().all(|&v| v == 0.5));
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        assert_eq!(scratch.capacity(), initial_cap);
     }
 }

@@ -63,6 +63,8 @@ pub struct Border {
     /// at the start and the end.
     here: Fade,
     stale: bool,
+    /// Pending window move/resize from [`Border::follow`], applied once per vblank frame.
+    moved: bool,
 }
 
 impl Border {
@@ -86,6 +88,7 @@ impl Border {
             animate,
             here: Fade::shown_at_once(animate),
             stale: true,
+            moved: false,
         })
     }
 
@@ -129,7 +132,9 @@ impl Border {
         }
     }
 
-    /// The zone moved or changed size (the recorded window did).
+    /// The zone moved or changed size (the recorded window did). Geometry is recorded here
+    /// and applied once on the next vblank [`Border::frame`], coalescing high-rate
+    /// `EVENT_OBJECT_LOCATIONCHANGE` bursts into a single move/resize + paint.
     pub fn follow(&mut self, zone: Rect, monitor: Rect, scale_percent: u32) {
         let place = border_place(zone, monitor, scale_percent);
         if place != self.place || scale_percent != self.scale_percent {
@@ -137,7 +142,8 @@ impl Border {
                 || scale_percent != self.scale_percent;
             self.place = place;
             self.scale_percent = scale_percent;
-            if self.layer.place(place.window).is_ok() && resized {
+            self.moved = true;
+            if resized {
                 self.stale = true;
             }
         }
@@ -152,6 +158,7 @@ impl Border {
     /// Whether it needs a frame at `now` (one more to hide it once faded out: [`fade_due`]).
     pub fn needs_frame(&self, now: Instant) -> bool {
         self.stale
+            || self.moved
             || fade_due(self.layer.shown(), &[&self.fade, &self.here], now)
             || self.blending(now)
     }
@@ -176,6 +183,10 @@ impl Border {
             self.stale = false;
             return Ok(());
         }
+        if self.moved {
+            self.moved = false;
+            self.layer.place(self.place.window)?;
+        }
         if self.stale || self.blending(now) || !self.layer.shown() {
             self.stale = false;
             let since = self
@@ -185,7 +196,13 @@ impl Border {
             let mut a = accent;
             a[3] = (f32::from(accent[3]) * k).round() as u8;
             let (ring, scale) = (self.place.ring, self.scale_percent);
-            self.layer.paint(|p| paint_border(p, ring, scale, a))?;
+            if !self
+                .layer
+                .paint_if_ready(|p| paint_border(p, ring, scale, a))?
+            {
+                self.stale = true;
+                return Ok(());
+            }
         }
         self.layer.set_opacity(opacity);
         let first = !self.layer.shown();
@@ -319,6 +336,56 @@ mod tests {
         assert_eq!(
             record_bar(moved, MONITOR, 150, &state).rect,
             bar.translate(300, 120)
+        );
+    }
+
+    #[test]
+    fn follow_coalesces_burst_moves_until_vblank_frame() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let initial = Rect {
+            left: 100,
+            top: 200,
+            right: 740,
+            bottom: 560,
+        };
+        let Ok(mut border) = Border::new(&renderer, initial, MONITOR, 100, false) else {
+            panic!("no border");
+        };
+        border.layer.show_window = |_| {};
+        let t0 = Instant::now();
+        border.show(t0);
+        assert!(border.frame(t0, [215, 120, 0, 255]).is_ok());
+        assert!(border.frame(t0, [215, 120, 0, 255]).is_ok());
+        let before_rect = border.layer.rect();
+        assert!(!border.needs_frame(t0));
+
+        // Burst of 5 location/size changes: none should move/resize the Win32 layer eagerly.
+        let mut last_zone = initial;
+        for step in 1..=5 {
+            last_zone = Rect {
+                left: 100 + step * 24,
+                top: 200 + step * 16,
+                right: 740 + step * 40,
+                bottom: 560 + step * 28,
+            };
+            border.follow(last_zone, MONITOR, 100);
+            assert_eq!(
+                border.layer.rect(),
+                before_rect,
+                "follow step {step} must coalesce instead of placing eagerly"
+            );
+            assert!(border.moved);
+            assert!(border.needs_frame(t0));
+        }
+
+        // One vblank frame applies the latest geometry once and clears `moved`.
+        assert!(border.frame(t0, [215, 120, 0, 255]).is_ok());
+        assert!(!border.moved);
+        assert_eq!(
+            border.layer.rect(),
+            border_place(last_zone, MONITOR, 100).window
         );
     }
 }

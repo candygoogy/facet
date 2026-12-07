@@ -306,8 +306,12 @@ impl Countdown {
         }
         let (centre, scale, backdrop) = (self.centre, self.scale_percent, &self.backdrop);
         self.painted = None;
-        self.layer
-            .paint(|p| paint_countdown(p, centre, scale, &f, dark, accent, backdrop))?;
+        if !self
+            .layer
+            .paint_if_ready(|p| paint_countdown(p, centre, scale, &f, dark, accent, backdrop))?
+        {
+            return Ok(false);
+        }
         self.painted = Some(f);
         self.trace.painted(&f, ms(clock.start, now), now);
         let first = !self.layer.shown();
