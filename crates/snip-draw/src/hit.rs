@@ -97,6 +97,10 @@ fn hits(o: &Object, p: PointF, tolerance: f32) -> bool {
             if reach < 0.0 {
                 return false;
             }
+            if s.points.len() > 16 && !inside(around(s.points.iter().copied()).grow(reach + 1.0), p)
+            {
+                return false;
+            }
             let reach_sq = reach * reach;
             match s.points.as_slice() {
                 [] => false,
@@ -484,5 +488,39 @@ mod tests {
         let (d2, ids) = doc_with(vec![inverted]);
         assert_eq!(hit_test(&d2, p(30.0, 30.0), 0.0), Some(ids[0]));
         assert_eq!(hit_test(&d2, p(5.0, 30.0), 0.0), None);
+    }
+
+    #[test]
+    fn long_stroke_bbox_prereject_matches_segment_distance() {
+        let points: Vec<PointF> = (0..40)
+            .map(|i| p(100.0 + i as f32 * 5.0, 200.0 + (i % 5) as f32 * 3.0))
+            .collect();
+        let stroke = Object::Stroke(Stroke {
+            points: points.clone(),
+            color: RED,
+            width: 6.0,
+            highlighter: false,
+        });
+        let (d, ids) = doc_with(vec![stroke]);
+        let tol = 4.0;
+        let reach_sq = (3.0 + tol) * (3.0 + tol);
+        for probe in [
+            p(10.0, 10.0),
+            p(500.0, 500.0),
+            p(93.1, 200.0),
+            p(92.9, 200.0),
+            p(150.0, 205.0),
+            p(150.0, 230.0),
+            p(295.0, 212.0),
+        ] {
+            let expected = points
+                .windows(2)
+                .any(|w| distance_sq_to_segment(probe, w[0], w[1]) <= reach_sq);
+            assert_eq!(
+                hit_test(&d, probe, tol) == Some(ids[0]),
+                expected,
+                "mismatch at {probe:?}"
+            );
+        }
     }
 }
