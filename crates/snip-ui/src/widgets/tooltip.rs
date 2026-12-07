@@ -59,14 +59,11 @@ pub const TIP_WARM_WINDOW: Duration = Duration::from_millis(320);
 /// Near-instant show delay while another tooltip in the same window is warm.
 pub const TIP_WARM_DELAY: Duration = Duration::from_millis(16);
 
-/// Context-aware tooltip show delay: [`TIP_WARM_DELAY`] while a tooltip was just shown in the
-/// active window (within [`TIP_WARM_WINDOW`]), otherwise [`tip_delay`].
+/// Context-aware tooltip show delay: [`TIP_WARM_DELAY`] while a tooltip is currently open or just
+/// dismissed within [`TIP_WARM_WINDOW`], otherwise [`tip_delay`].
 pub fn tip_delay_in(cx: &App) -> Duration {
     let now = cx.background_executor().now();
-    let warm = cx
-        .try_global::<Trail>()
-        .and_then(|t| t.warm_until)
-        .is_some_and(|(_, until)| now < until);
+    let warm = cx.try_global::<Trail>().is_some_and(|t| t.is_warm(now));
     if warm { TIP_WARM_DELAY } else { tip_delay() }
 }
 
@@ -142,8 +139,7 @@ fn is_warm_in(window: &Window, cx: &App) -> bool {
     let id = window.window_handle().window_id();
     let now = cx.background_executor().now();
     cx.try_global::<Trail>()
-        .and_then(|t| t.warm_until)
-        .is_some_and(|(w, until)| w == id && now < until)
+        .is_some_and(|t| t.is_warm_in(id, now))
 }
 
 /// What builds the tooltip saying `text`, for an element's `tooltip`.
@@ -195,6 +191,22 @@ struct Trail {
     warm_until: Option<(WindowId, Instant)>,
 }
 
+impl Trail {
+    fn is_warm(&self, now: Instant) -> bool {
+        self.last.as_ref().is_some_and(|l| l.gone_at.is_none())
+            || self.warm_until.is_some_and(|(_, until)| now < until)
+    }
+
+    fn is_warm_in(&self, window: WindowId, now: Instant) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|l| l.window == window && l.gone_at.is_none())
+            || self
+                .warm_until
+                .is_some_and(|(w, until)| w == window && now < until)
+    }
+}
+
 impl Global for Trail {}
 
 fn note_drawn(
@@ -239,8 +251,9 @@ struct TipTrail;
 
 impl Element for TipTrail {
     type RequestLayoutState = ();
-    /// The copy, laid out and placed, with how strongly it shows; and the window.
-    type PrepaintState = (Option<(AnyElement, f32)>, WindowId);
+    /// The copy, laid out and placed, with how strongly it shows; the window; and whether a
+    /// live tooltip was open in this window entering the frame.
+    type PrepaintState = (Option<(AnyElement, f32)>, WindowId, bool);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -280,19 +293,20 @@ impl Element for TipTrail {
         let reduced = cx.reduce_motion();
         let trail = cx.default_global::<Trail>();
         let Some(last) = trail.last.as_mut().filter(|l| l.window == id) else {
-            return (None, id);
+            return (None, id, false);
         };
+        let was_open = last.gone_at.is_none();
         last.drawn = false;
         let shown = last.fading(now).filter(|_| !reduced);
         let Some(opacity) = shown else {
             trail.last = None;
-            return (None, id);
+            return (None, id, was_open);
         };
         let (text, origin) = (last.text.clone(), last.origin);
         let mut copy = body(text, cx).opacity(opacity).into_any_element();
         copy.layout_as_root(AvailableSpace::min_size(), window, cx);
         copy.prepaint_at(origin, window, cx);
-        (Some((copy, opacity)), id)
+        (Some((copy, opacity)), id, was_open)
     }
 
     fn paint(
@@ -301,7 +315,7 @@ impl Element for TipTrail {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        (copy, id): &mut Self::PrepaintState,
+        (copy, id, was_open): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -310,6 +324,9 @@ impl Element for TipTrail {
         let trail = cx.default_global::<Trail>();
         let last = trail.last.as_ref().filter(|l| l.window == *id);
         let (drawn, opacity) = (last.map(|l| l.drawn), last.map_or(0.0, |l| l.opacity));
+        if *was_open && drawn != Some(true) {
+            trail.warm_until = Some((*id, now + TIP_WARM_WINDOW));
+        }
         let painted = match (drawn, copy.take()) {
             (Some(true), _) => Some(opacity),
             (Some(false), Some((mut copy, opacity))) if !reduced => {

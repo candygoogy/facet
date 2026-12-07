@@ -126,7 +126,8 @@ struct Turn {
 impl Turn {
     fn sample(&self, now: Instant) -> Option<TurnSample> {
         let elapsed = now.saturating_duration_since(self.since);
-        let span = drill::enter_span(self.enter_from);
+        let span =
+            drill::enter_span(self.enter_from).max(drill::title_span(self.drill, self.title_from));
         if elapsed >= span {
             return None;
         }

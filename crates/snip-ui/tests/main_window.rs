@@ -464,6 +464,12 @@ fn the_drill_follows_fluent_timings() {
     assert!((mid_out.opacity - 0.62).abs() < 1e-4, "{mid_out:?}");
     let mid_title = drill::title_progress(Drill::Out, 0.62, ms(0));
     assert!((mid_title - 0.62).abs() < 1e-4, "{mid_title}");
+    let t_span = drill::title_span(Drill::Out, 0.80);
+    assert!(
+        t_span > drill::enter_span(0.60),
+        "title_span ({t_span:?}) outlasts shorter enter_span"
+    );
+    assert_eq!(drill::title_progress(Drill::Out, 0.80, t_span), 0.0);
     assert_eq!(drill::title_progress(Drill::Out, 0.62, ms(250)), 0.0);
 }
 
@@ -606,6 +612,16 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     assert!(
         rev_t1 > 0.0 && rev_t1 < rev_t0,
         "title morph glides smoothly back towards Home: {rev_t1} < {rev_t0}"
+    );
+
+    // Past enter_span (~130 ms) while title_span (~150 ms) is still finishing, Turn keeps
+    // sampling smoothly rather than snapping the title bar's tail early.
+    cx.executor().advance_clock(Duration::from_millis(95));
+    draw(cx);
+    let tail_t = morph(cx);
+    assert!(
+        tail_t > 0.0 && tail_t < 0.08,
+        "reversal tail keeps morphing smoothly past enter_span: {tail_t}"
     );
 
     settle(cx);

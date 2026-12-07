@@ -954,8 +954,10 @@ fn a_tooltip_goes_at_once_without_animations(cx: &mut TestAppContext) {
     assert_eq!(tip_opacity(cx), None, "gone as the pointer leaves");
 }
 
-/// Once one toolbar tooltip has opened, sliding onto an adjacent control opens its tooltip
-/// immediately at full opacity (skipping both the 400 ms hover wait and 167 ms fade-in).
+/// Once one toolbar tooltip has opened — even if the user dwells reading it for a full second
+/// while the window sits idle — sliding onto an adjacent control opens its tooltip immediately
+/// at full opacity, and leaving the toolbar for longer than `TIP_WARM_WINDOW` cools back to the
+/// cold hover delay and fade-in.
 #[gpui::test]
 fn adjacent_toolbar_hover_opens_warm_tooltip_immediately(cx: &mut TestAppContext) {
     let core = FakeCore::start();
@@ -970,8 +972,11 @@ fn adjacent_toolbar_hover_opens_warm_tooltip_immediately(cx: &mut TestAppContext
     draw(cx);
     assert_eq!(tip_opacity(cx), Some(1.0), "cold tooltip faded in");
 
-    // Move straight onto the unselected Window mode segment: warm handoff opens at full opacity
-    // right after TIP_WARM_DELAY without waiting tip_delay() + TIP_FADE.
+    // Dwell 1 full second reading the open tooltip with zero frames drawn in between.
+    cx.executor().advance_clock(Duration::from_secs(1));
+
+    // Slide straight onto the unselected Window mode segment: warm handoff still opens at full
+    // opacity right after TIP_WARM_DELAY without waiting tip_delay() + TIP_FADE.
     let win_seg = cx
         .debug_bounds(home::mode_selector(ModeName::Window))
         .expect("Window segment");
@@ -982,6 +987,54 @@ fn adjacent_toolbar_hover_opens_warm_tooltip_immediately(cx: &mut TestAppContext
     assert_eq!(
         tip_opacity(cx),
         Some(1.0),
-        "warm adjacent tooltip opens at 1.0 without fade-in delay"
+        "warm adjacent tooltip opens at 1.0 after 1 s dwell without fade-in delay"
+    );
+
+    // Move away from all controls and let both fade-out and TIP_WARM_WINDOW expire: the next
+    // hover cools back down to the cold delay (does not open after TIP_WARM_DELAY).
+    let away = point(win_seg.center().x, win_seg.bottom() + px(200.0));
+    cx.simulate_mouse_move(away, None, Modifiers::default());
+    draw(cx);
+    cx.executor()
+        .advance_clock(tooltip::TIP_WARM_WINDOW + tooltip::TIP_FADE + Duration::from_millis(50));
+    draw(cx);
+    assert_eq!(tip_opacity(cx), None, "cooled down and dismissed");
+
+    let full_seg = cx
+        .debug_bounds(home::mode_selector(ModeName::FullScreen))
+        .expect("FullScreen segment");
+    cx.simulate_mouse_move(full_seg.center(), None, Modifiers::default());
+    draw(cx);
+    cx.executor().advance_clock(tooltip::TIP_WARM_DELAY);
+    draw(cx);
+    assert_eq!(
+        tip_opacity(cx),
+        None,
+        "after cooling down, tooltip waits for full cold hover delay"
+    );
+
+    // Finish opening FullScreen's cold tooltip under reduced motion, leave through empty space
+    // for 80 ms (< TIP_WARM_WINDOW), and confirm warm handoff still works when landing on New.
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.executor().advance_clock(tooltip::tip_delay());
+    draw(cx);
+    assert_eq!(tip_opacity(cx), Some(1.0), "open under reduced motion");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.simulate_mouse_move(away, None, Modifiers::default());
+    draw(cx);
+    assert_eq!(
+        tip_opacity(cx),
+        None,
+        "dismissed at once under reduced motion"
+    );
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.simulate_mouse_move(new.center(), None, Modifiers::default());
+    draw(cx);
+    cx.executor().advance_clock(tooltip::TIP_WARM_DELAY);
+    draw(cx);
+    assert_eq!(
+        tip_opacity(cx),
+        Some(1.0),
+        "gap crossing within TIP_WARM_WINDOW opens warm tooltip under reduced motion too"
     );
 }

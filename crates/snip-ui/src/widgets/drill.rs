@@ -139,6 +139,21 @@ pub fn leaving_from(_drill: Drill, from_opacity: f32, since: Duration) -> Option
     })
 }
 
+/// Effective title-bar morph duration from `from_progress` towards `drill`'s target (`0` when
+/// already at the target).
+pub fn title_span(drill: Drill, from_progress: f32) -> Duration {
+    let from = from_progress.clamp(0.0, 1.0);
+    let target = match drill {
+        Drill::In => 1.0,
+        Drill::Out => 0.0,
+    };
+    let dist = (target - from).abs();
+    if dist <= 1e-4 {
+        return Duration::ZERO;
+    }
+    ENTER.mul_f32(dist.clamp(MIN_TURN_SHARE, 1.0))
+}
+
 /// Continuous morph progress (`0.0` = Home, `1.0` = Settings) for the unified 38-DIP title bar,
 /// retargeting smoothly from `from_progress` on [`open_at`].
 pub fn title_progress(drill: Drill, from_progress: f32, since: Duration) -> f32 {
@@ -147,11 +162,10 @@ pub fn title_progress(drill: Drill, from_progress: f32, since: Duration) -> f32 
         Drill::In => 1.0,
         Drill::Out => 0.0,
     };
-    let dist = (target - from).abs();
-    if dist <= 1e-4 {
+    let span = title_span(drill, from);
+    if span.is_zero() {
         return target;
     }
-    let span = ENTER.mul_f32(dist.clamp(MIN_TURN_SHARE, 1.0));
     let e = open_at(progress(since, span));
     (from + (target - from) * e).clamp(0.0, 1.0)
 }
