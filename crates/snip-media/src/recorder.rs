@@ -27,11 +27,12 @@ use snip_geometry::Size;
 use snip_ipc::{RecordJob, StopReason};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::IDXGIResource;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Interface};
 
 use crate::audio::{
     self, AudioCapture, AudioSourceState, Endpoints, MicLevel, READ_BEHIND, Silent,
@@ -856,10 +857,23 @@ impl WriterOut {
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
         desc.CPUAccessFlags = 0;
-        desc.MiscFlags = 0;
-        let copy = texture_like(&self.device, &desc)?;
-        // SAFETY: both textures are live on this device with the same size and format.
-        unsafe { self.context.CopyResource(&copy, t) };
+        // Shareable across D3D11 devices so the UI renderer can open the stand-in frame
+        // without sharing a D3D11 device with the recorder; falls back to unshared if a
+        // software adapter rejects legacy shared textures.
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED.0 as u32;
+        let copy = match texture_like(&self.device, &desc) {
+            Ok(c) => c,
+            Err(_) => {
+                desc.MiscFlags = 0;
+                texture_like(&self.device, &desc)?
+            }
+        };
+        // SAFETY: both textures are live on this device with the same size and format; Flush
+        // submits the copy before another device opens the shared handle.
+        unsafe {
+            self.context.CopyResource(&copy, t);
+            self.context.Flush();
+        }
         let size = Size {
             w: desc.Width,
             h: desc.Height,
@@ -879,6 +893,7 @@ impl WriterOut {
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.MiscFlags = 0;
         let staging = match texture_like(&self.device, &desc) {
             Ok(t) => t,
             Err(e) => {
@@ -960,6 +975,30 @@ impl Out for WriterOut {
             .spawn(move || write_thumbnail(&p, &path))
             .ok();
     }
+}
+
+/// Opens `texture` on `target`: returns a clone directly when `texture` already lives on
+/// `target`, or opens its legacy DXGI shared handle (`D3D11_RESOURCE_MISC_SHARED`) on
+/// `target` when the two devices are separate. Returns `None` if the texture is not shared
+/// or the target adapter refuses it.
+fn open_texture_on(texture: &ID3D11Texture2D, target: &ID3D11Device) -> Option<ID3D11Texture2D> {
+    // SAFETY: plain getter on a live texture.
+    let src_device = unsafe { texture.GetDevice() }.ok()?;
+    if src_device.as_raw() == target.as_raw() {
+        return Some(texture.clone());
+    }
+    let resource: IDXGIResource = texture.cast().ok()?;
+    // SAFETY: `resource` is a live DXGI resource; legacy shared handles are not closed with
+    // `CloseHandle` and stay valid while `texture` lives (which it does through this call).
+    let handle = unsafe { resource.GetSharedHandle() }.ok()?;
+    if handle.is_invalid() {
+        return None;
+    }
+    let mut opened: Option<ID3D11Texture2D> = None;
+    // SAFETY: `target` is a live D3D11 device, `handle` is a valid shared handle from
+    // `texture` above, and `opened` is a live out pointer.
+    unsafe { target.OpenSharedResource(handle, &mut opened) }.ok()?;
+    opened
 }
 
 /// A new texture made from `desc`.
@@ -1539,6 +1578,14 @@ impl Recorder {
         let l = self.link.as_ref()?;
         let first = l.first.lock().unwrap_or_else(PoisonError::into_inner);
         first.as_ref().map(|t| t.0.clone())
+    }
+
+    /// The first frame written, opened on `target`: returns the texture directly when
+    /// `target` is the recorder's own device, or opens its DXGI shared handle on `target`
+    /// when the recorder runs on a separate D3D11 device.
+    pub fn first_frame_on(&self, target: &ID3D11Device) -> Option<ID3D11Texture2D> {
+        let texture = self.first_frame()?;
+        open_texture_on(&texture, target)
     }
 
     /// How loud the microphone is now, for the record bar's level line ([`MicLevel`]).
@@ -2247,5 +2294,44 @@ mod tests {
             size: sz(2, 2),
         };
         assert_eq!(downscale_rgb(&p, sz(1, 1)), vec![20, 20, 20]);
+    }
+
+    #[test]
+    fn open_texture_on_shares_first_frame_across_devices() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let a = GraphicsDevice::new().expect("device A");
+        let b = GraphicsDevice::new().expect("device B");
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 32,
+            Height: 24,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let tex = texture_like(a.device(), &desc).expect("shared texture on A");
+
+        // Same device returns the texture on A directly.
+        let same = open_texture_on(&tex, a.device()).expect("same device");
+        let same_dev = unsafe { same.GetDevice() }.expect("GetDevice");
+        assert_eq!(same_dev.as_raw(), a.device().as_raw());
+
+        // Separate device opens the shared handle on B with identical geometry and format.
+        let opened = open_texture_on(&tex, b.device()).expect("opened on separate device B");
+        let opened_dev = unsafe { opened.GetDevice() }.expect("GetDevice");
+        assert_eq!(opened_dev.as_raw(), b.device().as_raw());
+        let mut got = D3D11_TEXTURE2D_DESC::default();
+        unsafe { opened.GetDesc(&mut got) };
+        assert_eq!((got.Width, got.Height, got.Format), (32, 24, desc.Format));
     }
 }

@@ -36,7 +36,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
     PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP, WM_QUIT,
 };
-use windows::core::Interface;
 
 use crate::clip_window::ClipWindow;
 
@@ -807,12 +806,7 @@ impl App {
         if elapsed < TOO_SHORT + STAND_IN_MARGIN {
             return None;
         }
-        let texture = r.first_frame()?;
-        // SAFETY: a plain getter on a live texture.
-        let device = unsafe { texture.GetDevice() }.ok()?;
-        if device.as_raw() != self.renderer.device().as_raw() {
-            return None;
-        }
+        let texture = r.first_frame_on(&self.renderer.device())?;
         let ms = u64::try_from(elapsed / (TICKS_PER_SECOND / 1000)).unwrap_or(0);
         Some((texture, ms))
     }
@@ -1122,15 +1116,15 @@ impl App {
         self.ticks = 0;
         self.job_id += 1;
         let id = self.job_id;
-        // The recorder is prepared on a worker: Media Foundation, the encoder, Graphics
-        // Capture and the sound devices take up to seconds.
-        let device = self.renderer.device();
+        // The recorder is prepared on a worker with its own dedicated D3D11 device so WGC,
+        // shader conversion, VideoProcessorBlt, and Media Foundation's hardware encoder MFT
+        // never share an immediate context with the UI thread's Direct2D renderer.
         let (tx, waker) = (self.tx.clone(), self.waker);
         let spawned = std::thread::Builder::new()
             .name("facet-video-prepare".into())
             .spawn(move || {
                 let t0 = Instant::now();
-                let r = GraphicsDevice::on(&device)
+                let r = GraphicsDevice::new()
                     .and_then(|g| Recorder::prepare(&job, &g, RecorderHooks::default()));
                 info!(
                     ms = t0.elapsed().as_millis() as u64,

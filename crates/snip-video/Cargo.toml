@@ -50,6 +50,7 @@ features = [
 [dev-dependencies]
 # `Renderer::simulate_device_lost` for the clip window's recovery test.
 snip-render = { path = "../snip-render", features = ["test-support"] }
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi_Common"] }
 
 [build-dependencies]
 embed-resource.workspace = true

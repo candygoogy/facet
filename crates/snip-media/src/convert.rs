@@ -9,10 +9,11 @@ use snip_geometry::Rect;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+    ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11DeviceContext1,
+    ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, ID3DDeviceContextState,
 };
 use windows::core::Interface;
 
@@ -53,9 +54,60 @@ pub(crate) fn white_scale(sdr_white_nits: f32) -> f32 {
     }
 }
 
+/// RAII guard that acquires `ID3D11Multithread::Enter` and swaps in an isolated
+/// `ID3DDeviceContextState`, restoring the previous context state and releasing the lock on
+/// drop (even on early return or panic) so shader/blend state changes never leak to callers
+/// sharing the same `ID3D11Device` (such as Direct2D).
+struct ContextScope<'a> {
+    multithread: Option<&'a ID3D11Multithread>,
+    context1: Option<&'a ID3D11DeviceContext1>,
+    previous: Option<ID3DDeviceContextState>,
+}
+
+impl<'a> ContextScope<'a> {
+    fn enter(
+        multithread: Option<&'a ID3D11Multithread>,
+        context1: Option<&'a ID3D11DeviceContext1>,
+        state: Option<&ID3DDeviceContextState>,
+    ) -> ContextScope<'a> {
+        // SAFETY: `multithread` is a live interface on the device's immediate context; paired
+        // with `Leave` in `Drop`.
+        if let Some(mt) = multithread {
+            unsafe { mt.Enter() };
+        }
+        let mut previous = None;
+        if let (Some(c1), Some(s)) = (context1, state) {
+            // SAFETY: `c1` and `s` are live objects of the same device; `previous` is a valid
+            // out pointer and is swapped back in `Drop` while still holding `multithread`.
+            unsafe { c1.SwapDeviceContextState(s, Some(&mut previous)) };
+        }
+        ContextScope {
+            multithread,
+            context1,
+            previous,
+        }
+    }
+}
+
+impl Drop for ContextScope<'_> {
+    fn drop(&mut self) {
+        if let (Some(c1), Some(prev)) = (self.context1, self.previous.take()) {
+            // SAFETY: `prev` was returned by `SwapDeviceContextState` on `c1` under the same
+            // multithread lock; restoring it returns the immediate context to its prior state.
+            unsafe { c1.SwapDeviceContextState(&prev, None) };
+        }
+        if let Some(mt) = self.multithread {
+            // SAFETY: matches `Enter` in `ContextScope::enter`.
+            unsafe { mt.Leave() };
+        }
+    }
+}
+
 /// The draw's shaders and states on one device.
 pub(crate) struct Converter {
     context: ID3D11DeviceContext,
+    context1: Option<ID3D11DeviceContext1>,
+    state: Option<ID3DDeviceContextState>,
     multithread: Option<ID3D11Multithread>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -98,10 +150,33 @@ impl Converter {
         // SAFETY: a plain getter on a live device.
         let context =
             unsafe { d.GetImmediateContext() }.map_err(|e| dev_err("GetImmediateContext", &e))?;
+        let context1 = context.cast::<ID3D11DeviceContext1>().ok();
+        let state = if let (Some(d1), true) = (d.cast::<ID3D11Device1>().ok(), context1.is_some()) {
+            // SAFETY: `d` is a live device; `level` is its own feature level,
+            // `ID3D11Device::IID` is static, and `state` is a valid out pointer.
+            let level = unsafe { d.GetFeatureLevel() };
+            let mut state = None;
+            unsafe {
+                d1.CreateDeviceContextState(
+                    0,
+                    &[level],
+                    D3D11_SDK_VERSION,
+                    &ID3D11Device::IID,
+                    None,
+                    Some(&mut state),
+                )
+            }
+            .ok()
+            .and(state)
+        } else {
+            None
+        };
         let multithread = context.cast::<ID3D11Multithread>().ok();
         let missing = || MediaError::Unsupported("Direct3D returned no object");
         Ok(Converter {
             context,
+            context1,
+            state,
             multithread,
             vs: vs.ok_or_else(missing)?,
             ps: ps.ok_or_else(missing)?,
@@ -147,13 +222,15 @@ impl Converter {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        let guard = self.multithread.as_ref();
+        let _scope = ContextScope::enter(
+            self.multithread.as_ref(),
+            self.context1.as_ref(),
+            self.state.as_ref(),
+        );
         // SAFETY: every object is live and made on this device; the constant data is a
-        // `Params` of the buffer's size; the views are unbound again before the guard ends.
+        // `Params` of the buffer's size; the views are unbound again before `_scope` drops
+        // and restores the prior device context state and releases the multithread lock.
         unsafe {
-            if let Some(g) = guard {
-                g.Enter();
-            }
             let c = &self.context;
             c.UpdateSubresource(&self.params, 0, None, (&raw const p).cast(), 0, 0);
             c.IASetInputLayout(None);
@@ -172,9 +249,6 @@ impl Converter {
             c.Draw(3, 0);
             c.OMSetRenderTargets(Some(&[None]), None);
             c.PSSetShaderResources(0, Some(&[None]));
-            if let Some(g) = guard {
-                g.Leave();
-            }
         }
     }
 }
@@ -274,6 +348,92 @@ mod tests {
             vs == VS_CODE.0 && ps == PS_CODE.0,
             "convert.hlsl changed: write its bytecode again (FACET_WRITE_SHADERS=1)"
         );
+    }
+
+    /// `Converter::draw` must isolate its `OMSetBlendState(None)` inside its own
+    /// `ID3DDeviceContextState` so any caller sharing the device (such as Direct2D) keeps
+    /// its bound blend state intact.
+    #[test]
+    fn converter_draw_preserves_caller_blend_state() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
+            D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+            D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+        };
+
+        let g = GraphicsDevice::new().expect("graphics device");
+        let dev = g.device();
+        let ctx = unsafe { dev.GetImmediateContext() }.expect("immediate context");
+
+        let rt_blend = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0] = rt_blend;
+        let mut blend = None;
+        unsafe { dev.CreateBlendState(&blend_desc, Some(&mut blend)) }.expect("CreateBlendState");
+        let blend = blend.expect("blend state");
+
+        let make_tex = |format, bind| {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 16,
+                Height: 16,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            unsafe { dev.CreateTexture2D(&desc, None, Some(&mut t)) }.expect("CreateTexture2D");
+            t.expect("texture")
+        };
+        let src = make_tex(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        );
+        let dst = make_tex(
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+        );
+
+        let factor = [0.25f32, 0.5, 0.75, 1.0];
+        unsafe { ctx.OMSetBlendState(&blend, Some(&factor), 0x00ff_ffff) };
+
+        hdr_to_sdr(&g, &src, 80.0, &dst).expect("hdr_to_sdr");
+
+        let mut got_blend = None;
+        let mut got_factor = [0.0f32; 4];
+        let mut got_mask = 0u32;
+        unsafe {
+            ctx.OMGetBlendState(
+                Some(&mut got_blend),
+                Some(&mut got_factor),
+                Some(&mut got_mask),
+            );
+        }
+        assert_eq!(
+            got_blend.as_ref().map(Interface::as_raw),
+            Some(blend.as_raw()),
+            "Converter::draw must not clobber the caller's bound ID3D11BlendState"
+        );
+        assert_eq!(got_mask, 0x00ff_ffff);
     }
 
     fn compile(entry: PCSTR, target: PCSTR) -> Vec<u8> {

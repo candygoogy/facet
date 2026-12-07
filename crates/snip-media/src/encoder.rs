@@ -17,9 +17,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
     D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
@@ -357,11 +357,35 @@ enum Target {
     },
 }
 
+/// RAII guard for `ID3D11Multithread::Enter` / `Leave` around video processor context calls.
+struct MultithreadGuard<'a>(Option<&'a ID3D11Multithread>);
+
+impl<'a> MultithreadGuard<'a> {
+    fn enter(mt: Option<&'a ID3D11Multithread>) -> MultithreadGuard<'a> {
+        // SAFETY: `mt` is a live interface on the device's immediate context; paired with
+        // `Leave` in `Drop`.
+        if let Some(g) = mt {
+            unsafe { g.Enter() };
+        }
+        MultithreadGuard(mt)
+    }
+}
+
+impl Drop for MultithreadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.0 {
+            // SAFETY: matches `Enter` in `MultithreadGuard::enter`.
+            unsafe { g.Leave() };
+        }
+    }
+}
+
 /// The D3D11 video processor: BGRA full range to NV12 BT.709 limited range.
 struct Converter {
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext1,
     ctx: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
     out: Size,
     fps: u8,
     processor: Option<(Size, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
@@ -375,10 +399,12 @@ impl Converter {
         // SAFETY: plain getter on a live device.
         let ctx = unsafe { device.GetImmediateContext() }.map_err(d3d("GetImmediateContext"))?;
         let vctx: ID3D11VideoContext1 = ctx.cast().map_err(d3d("ID3D11VideoContext1"))?;
+        let multithread = ctx.cast::<ID3D11Multithread>().ok();
         Ok(Converter {
             vdev,
             vctx,
             ctx,
+            multithread,
             out,
             fps,
             processor: None,
@@ -429,25 +455,35 @@ impl Converter {
             right: self.out.w as i32,
             bottom: self.out.h as i32,
         };
-        // SAFETY: `desc` and the rectangles outlive the calls; the processor is live.
-        let (e, p) = unsafe {
-            let e = self
-                .vdev
-                .CreateVideoProcessorEnumerator(&desc)
-                .map_err(d3d("CreateVideoProcessorEnumerator"))?;
-            let p = self
-                .vdev
-                .CreateVideoProcessor(&e, 0)
-                .map_err(d3d("CreateVideoProcessor"))?;
-            let v = &self.vctx;
-            v.VideoProcessorSetStreamFrameFormat(&p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-            v.VideoProcessorSetStreamAutoProcessingMode(&p, 0, false);
-            v.VideoProcessorSetStreamColorSpace1(&p, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            v.VideoProcessorSetOutputColorSpace1(&p, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-            v.VideoProcessorSetStreamSourceRect(&p, 0, true, Some(&part));
-            v.VideoProcessorSetStreamDestRect(&p, 0, true, Some(&part));
-            v.VideoProcessorSetOutputTargetRect(&p, true, Some(&full));
-            (e, p)
+        let (e, p) = {
+            let _guard = MultithreadGuard::enter(self.multithread.as_ref());
+            // SAFETY: `desc` and the rectangles outlive the calls; the processor is live.
+            unsafe {
+                let e = self
+                    .vdev
+                    .CreateVideoProcessorEnumerator(&desc)
+                    .map_err(d3d("CreateVideoProcessorEnumerator"))?;
+                let p = self
+                    .vdev
+                    .CreateVideoProcessor(&e, 0)
+                    .map_err(d3d("CreateVideoProcessor"))?;
+                let v = &self.vctx;
+                v.VideoProcessorSetStreamFrameFormat(&p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+                v.VideoProcessorSetStreamAutoProcessingMode(&p, 0, false);
+                v.VideoProcessorSetStreamColorSpace1(
+                    &p,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                v.VideoProcessorSetOutputColorSpace1(
+                    &p,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                );
+                v.VideoProcessorSetStreamSourceRect(&p, 0, true, Some(&part));
+                v.VideoProcessorSetStreamDestRect(&p, 0, true, Some(&part));
+                v.VideoProcessorSetOutputTargetRect(&p, true, Some(&full));
+                (e, p)
+            }
         };
         self.processor = Some((size, e.clone(), p.clone()));
         Ok((e, p))
@@ -521,10 +557,13 @@ impl Converter {
             pInputSurface: std::mem::ManuallyDrop::new(Some(input)),
             ..Default::default()
         };
-        // SAFETY: the processor, view and stream are live for the call.
-        let r = unsafe {
-            self.vctx
-                .VideoProcessorBlt(&p, &output, 0, std::slice::from_ref(&stream))
+        let r = {
+            let _guard = MultithreadGuard::enter(self.multithread.as_ref());
+            // SAFETY: the processor, view and stream are live for the call.
+            unsafe {
+                self.vctx
+                    .VideoProcessorBlt(&p, &output, 0, std::slice::from_ref(&stream))
+            }
         };
         // SAFETY: `pInputSurface` was set above and is dropped once.
         unsafe { std::mem::ManuallyDrop::drop(&mut stream.pInputSurface) };
