@@ -1500,6 +1500,9 @@ struct Reading {
     drawing: Option<(Document, Region)>,
     save_as: bool,
     corner_card: bool,
+    /// True when the overlay's background monitor scan already confirmed zero capture-hiding
+    /// display-affinity windows over the desktop, so `on_read` can skip a redundant UI scan.
+    skip_hidden_scan: bool,
     started: Instant,
 }
 
@@ -3842,7 +3845,7 @@ impl App {
                 );
             }
             log_freeze_notes(&frozen);
-            self.deliver(Region::Rect(region), None, false, frozen, true);
+            self.deliver(Region::Rect(region), None, false, frozen, true, false);
             return;
         }
         let mode = match start {
@@ -3881,7 +3884,7 @@ impl App {
                 remove_line_breaks: t.extractor_remove_line_breaks,
             };
             overlay.show_extractor_checked(frozen, options, activation)
-        } else if mode == Mode::Window || s.magnetic_edges {
+        } else if mode == Mode::Window {
             let windows = window_snapshot();
             overlay.show_with_checked(frozen, windows, mode, quick_markup, activation)
         } else {
@@ -3980,7 +3983,11 @@ impl App {
                 return;
             }
         };
-        self.deliver(region, drawing, save_as, frozen, true);
+        let skip_hidden_scan = self
+            .overlay
+            .as_ref()
+            .is_some_and(Overlay::hidden_scan_was_clear);
+        self.deliver(region, drawing, save_as, frozen, true, skip_hidden_scan);
     }
 
     /// The colour picker's "Copy on click" toggle changed (on the overlay's bar or an
@@ -4172,6 +4179,7 @@ impl App {
         save_as: bool,
         mut frozen: Frozen,
         corner_card: bool,
+        skip_hidden_scan: bool,
     ) {
         let confirmed = Instant::now();
         // Confirmed before a pointer-free picture came in (a quick Enter in Full screen
@@ -4253,6 +4261,7 @@ impl App {
             drawing: drawing.map(|d| (d, region)),
             save_as,
             corner_card,
+            skip_hidden_scan,
             started: confirmed,
         });
         // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
@@ -4427,8 +4436,13 @@ impl App {
         ));
         self.preview = None;
         let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
-        // Once the copy is under way, so it waits for nothing.
-        last.hidden = hidden_from_capture(r.bounds);
+        // Once the copy is under way, so it waits for nothing. Skip when the overlay's
+        // background monitor scan already confirmed no capture-hiding windows on the desktop.
+        last.hidden = if r.skip_hidden_scan {
+            None
+        } else {
+            hidden_from_capture(r.bounds)
+        };
         self.last = Some(last);
         let format = self.settings.screenshots.format;
         match plan {

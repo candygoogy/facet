@@ -11,10 +11,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-/// State passed into the `EnumWindows` callback.
+/// State passed into the `EnumWindows` callback for full window info.
 struct CollectState {
     virtual_screen: Option<Rect>,
     windows: Vec<WindowInfo>,
+}
+
+/// State passed into the `EnumWindows` callback for bounds-only snapshots (magnetic edges).
+struct CollectRectsState {
+    virtual_screen: Option<Rect>,
+    rects: Vec<Rect>,
 }
 
 /// The top-level windows that are visible, not cloaked (such as windows on other virtual
@@ -29,6 +35,20 @@ pub fn window_snapshot() -> Vec<WindowInfo> {
     // enumeration leaves what was collected so far.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut state) as isize)) };
     state.windows
+}
+
+/// Like [`window_snapshot`], returning only visible frame bounds without querying window
+/// titles (`GetWindowTextW`) or allocating `String`s. Used by magnetic edges when the
+/// overlay opens in non-Window modes.
+pub fn window_rects_snapshot() -> Vec<Rect> {
+    let mut state = CollectRectsState {
+        virtual_screen: virtual_screen_bounds(),
+        rects: Vec::with_capacity(32),
+    };
+    // SAFETY: the callback only accesses `state`, which outlives the call. A failed
+    // enumeration leaves what was collected so far.
+    let _ = unsafe { EnumWindows(Some(collect_rects), LPARAM((&raw mut state) as isize)) };
+    state.rects
 }
 
 fn virtual_screen_bounds() -> Option<Rect> {
@@ -65,15 +85,34 @@ unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     // SAFETY: `data` is the `&mut CollectState` that `window_snapshot` passed, alive during
     // the enumeration and used by nothing else meanwhile.
     let state = unsafe { &mut *(data.0 as *mut CollectState) };
-    if let Some(info) = describe(h, state.virtual_screen) {
-        state.windows.push(info);
+    if let Some(bounds) = describe_bounds(h, state.virtual_screen) {
+        state.windows.push(WindowInfo {
+            id: h.0 as usize as u64,
+            bounds,
+            title: title(h),
+        });
     }
     BOOL(1)
 }
 
-/// The window's entry, or `None` if it should not be offered. A window closed since the
-/// enumeration makes the calls fail and is left out.
-fn describe(h: HWND, virtual_screen: Option<Rect>) -> Option<WindowInfo> {
+unsafe extern "system" fn collect_rects(h: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: plain read-only queries; skip invisible/minimised windows early before
+    // making any DWM RPC calls.
+    if !unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } {
+        return BOOL(1);
+    }
+    // SAFETY: `data` is the `&mut CollectRectsState` that `window_rects_snapshot` passed,
+    // alive during the enumeration and used by nothing else meanwhile.
+    let state = unsafe { &mut *(data.0 as *mut CollectRectsState) };
+    if let Some(bounds) = describe_bounds(h, state.virtual_screen) {
+        state.rects.push(bounds);
+    }
+    BOOL(1)
+}
+
+/// The window's visible frame bounds, or `None` if it should not be offered. A window
+/// closed since the enumeration makes the calls fail and is left out.
+fn describe_bounds(h: HWND, virtual_screen: Option<Rect>) -> Option<Rect> {
     let mut raw = RECT::default();
     // SAFETY: `raw` is a valid out pointer; fast win32k read that lets us skip DWM RPCs
     // and title queries for dead, zero-area, and wholly off-screen helper windows.
@@ -94,11 +133,7 @@ fn describe(h: HWND, virtual_screen: Option<Rect>) -> Option<WindowInfo> {
     if !rect_on_virtual_screen(bounds, virtual_screen) {
         return None;
     }
-    Some(WindowInfo {
-        id: h.0 as usize as u64,
-        bounds,
-        title: title(h),
-    })
+    Some(bounds)
 }
 
 fn is_cloaked(h: HWND) -> bool {

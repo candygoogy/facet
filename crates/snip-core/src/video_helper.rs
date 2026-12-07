@@ -24,8 +24,15 @@ pub const VIDEO_HELPER: &str = "facet-video.exe";
 /// How long a request waits for its pipe to appear: the helper just started makes it within
 /// a few tens of milliseconds.
 const PIPE_APPEARS: Duration = Duration::from_secs(1);
-/// The gap between two tries meanwhile.
+/// Initial backoff between pipe-connect retries while a freshly spawned helper starts up,
+/// doubling up to [`PIPE_RETRY`].
+const PIPE_RETRY_INITIAL: Duration = Duration::from_millis(2);
+/// Maximum gap between two tries meanwhile.
 const PIPE_RETRY: Duration = Duration::from_millis(20);
+
+fn next_pipe_retry(current: Duration) -> Duration {
+    current.saturating_mul(2).min(PIPE_RETRY)
+}
 /// How long one exchange with the helper may take.
 const SEND_TIMEOUT_MS: u32 = 2000;
 /// How long the exchange for `Finish` may take: as long as Core waits for it as it quits
@@ -279,6 +286,7 @@ fn deliver(job: Job) {
         job.request,
         VideoRequest::OpenClip { .. } | VideoRequest::Stop
     );
+    let mut retry = PIPE_RETRY_INITIAL;
     let result = loop {
         let req = request_after_wait(&job.request, job.enqueued.elapsed());
         let sent = send_as_with::<VideoProtocol>(&job.pipe, &req, send_timeout_ms(&req), |pid| {
@@ -289,7 +297,14 @@ fn deliver(job: Job) {
             }
         });
         match sent {
-            Err(IpcError::NoServer) if Instant::now() < until => std::thread::sleep(PIPE_RETRY),
+            Err(IpcError::NoServer) => {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Err(IpcError::NoServer);
+                }
+                std::thread::sleep(retry.min(remaining));
+                retry = next_pipe_retry(retry);
+            }
             other => break other,
         }
     };
@@ -311,6 +326,27 @@ mod tests {
             crate::record_flow::FINISH_WAIT
         );
         assert_eq!(send_timeout_ms(&VideoRequest::Stop), SEND_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn pipe_retry_backoff_starts_fast_and_caps_at_pipe_retry() {
+        let mut d = PIPE_RETRY_INITIAL;
+        let mut steps = vec![d];
+        for _ in 0..5 {
+            d = next_pipe_retry(d);
+            steps.push(d);
+        }
+        assert_eq!(
+            steps,
+            vec![
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8),
+                Duration::from_millis(16),
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+            ]
+        );
     }
 
     #[test]

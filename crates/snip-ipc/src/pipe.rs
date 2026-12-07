@@ -17,7 +17,7 @@
 //! most [`MAX_CONNECTIONS`] at once, with overlapped I/O, so every wait has a deadline and
 //! [`Server::stop`] ends it.
 
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::panic::AssertUnwindSafe;
@@ -507,6 +507,48 @@ impl Read for Reader<'_> {
     }
 }
 
+/// Stack-allocated 512-byte buffered reader so typical one-read IPC frames (4-byte header +
+/// small JSON body) coalesce into a single `ReadFile` syscall without a heap `BufReader`.
+struct StackReader<R> {
+    inner: R,
+    buf: [u8; 512],
+    pos: usize,
+    cap: usize,
+}
+
+impl<R: Read> StackReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: [0u8; 512],
+            pos: 0,
+            cap: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for StackReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos == self.cap {
+            if out.len() >= self.buf.len() {
+                return self.inner.read(out);
+            }
+            self.cap = self.inner.read(&mut self.buf)?;
+            self.pos = 0;
+            if self.cap == 0 {
+                return Ok(0);
+            }
+        }
+        let amt = (self.cap - self.pos).min(out.len());
+        out[..amt].copy_from_slice(&self.buf[self.pos..self.pos + amt]);
+        self.pos += amt;
+        Ok(amt)
+    }
+}
+
 /// Sends `r` to the server on the pipe `name` and returns its reply; the whole exchange,
 /// the wait for a free instance included, takes at most `timeout_ms`.
 ///
@@ -573,7 +615,7 @@ fn send_with_as<P: Protocol>(
         timed_out: false,
     };
     let body = {
-        let mut buffered = BufReader::with_capacity(512, &mut reader);
+        let mut buffered = StackReader::new(&mut reader);
         read_frame(&mut buffered)
     };
     let body = body.map_err(|e| {
@@ -973,7 +1015,7 @@ fn serve(shared: &Shared, pipe: OwnedHandle) {
         timed_out: false,
     };
     let frame = {
-        let mut buffered = BufReader::with_capacity(512, &mut reader);
+        let mut buffered = StackReader::new(&mut reader);
         read_frame(&mut buffered)
     };
     let body = match frame {
@@ -1039,6 +1081,34 @@ mod tests {
         assert_eq!(
             log.state.lock().unwrap_or_else(PoisonError::into_inner).1,
             1
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn stack_reader_coalesces_small_frames_and_streams_large_frames() {
+        let small = encode_message(&Request::FirstNotification);
+        let mut r = StackReader::new(small.as_slice());
+        assert_eq!(
+            crate::decode_request(&read_frame(&mut r).expect("small")),
+            Ok(Request::FirstNotification)
+        );
+
+        let big_payload = "x".repeat(2048);
+        let reply = Reply::Status {
+            paused: false,
+            recording: false,
+            hook_alive: true,
+            version: big_payload,
+            always: crate::Always::Off,
+            failed_shortcuts: Vec::new(),
+            first_run_done: true,
+        };
+        let encoded = encode_message(&reply);
+        let mut r = StackReader::new(encoded.as_slice());
+        assert_eq!(
+            crate::decode_reply(&read_frame(&mut r).expect("large")),
+            Ok(reply)
         );
     }
 }

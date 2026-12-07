@@ -4,7 +4,7 @@
 //! at once; [`Readback::poll`] takes the pixels once the card has made them, never waiting, so
 //! the thread that renders goes on painting meanwhile. [`read_region`] does both and waits.
 
-use snip_geometry::{Bitmap, Rect, Region, Size};
+use snip_geometry::{Bitmap, Rect, Region, Size, luma_bgra};
 
 use crate::freeze::Staged;
 use crate::{CaptureError, Frozen};
@@ -89,6 +89,148 @@ impl Readback {
             Region::Path(p) => !keep_inside(&mut bitmap, &p.mask()),
         };
         Ok(Some(Picture { bitmap, all_black }))
+    }
+}
+
+/// Compact 1-byte/px luma grid covering a monitor (8.3 MB at 4K instead of 33.2 MB BGRA),
+/// used by magnetic edge detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LumaGrid {
+    /// Width and height in pixels.
+    pub size: Size,
+    /// Row-major BT.709 luma (`size.w * size.h` bytes).
+    pub luma: Vec<u8>,
+}
+
+impl LumaGrid {
+    /// Samples luma at local `(x, y)` inside `self.size`.
+    #[inline]
+    pub fn sample(&self, x: i32, y: i32) -> Option<u8> {
+        let (Ok(ux), Ok(uy)) = (u32::try_from(x), u32::try_from(y)) else {
+            return None;
+        };
+        if ux >= self.size.w || uy >= self.size.h {
+            return None;
+        }
+        let idx = uy as usize * self.size.w as usize + ux as usize;
+        self.luma.get(idx).copied()
+    }
+}
+
+/// Asynchronous 1-byte/px luma readback from [`Frozen`] for magnetic edges
+/// ([`start_luma_read`]). Reuses a caller-supplied byte buffer so repeated sessions avoid
+/// page-faulting a fresh 8.3 MB allocation on the UI thread.
+pub struct LumaReadback {
+    bounds: Rect,
+    parts: Vec<(Rect, Staged)>,
+    out: Vec<u8>,
+    initialized: bool,
+}
+
+/// Starts copying `bounds` from `frozen` into staging textures for 1-byte/px luma
+/// extraction without waiting for the GPU or faulting `reuse` up front.
+pub fn start_luma_read(
+    frozen: &Frozen,
+    bounds: Rect,
+    reuse: Vec<u8>,
+) -> Result<LumaReadback, CaptureError> {
+    let mut parts = Vec::new();
+    for (monitor, texture) in frozen.parts() {
+        let Some(part) = monitor.intersect(&bounds) else {
+            continue;
+        };
+        if let Some(staged) = frozen.stage_part(texture, monitor, part)? {
+            parts.push((part, staged));
+        }
+    }
+    frozen.flush();
+    Ok(LumaReadback {
+        bounds,
+        parts,
+        out: reuse,
+        initialized: false,
+    })
+}
+
+impl LumaReadback {
+    /// Takes the luma grid once the GPU copy has finished, else `None` without waiting.
+    pub fn poll(&mut self) -> Result<Option<LumaGrid>, CaptureError> {
+        self.step(false)
+    }
+
+    /// Waits for the GPU copy and returns the luma grid (for deterministic synchronous tests).
+    pub fn wait(&mut self) -> Result<LumaGrid, CaptureError> {
+        self.step(true)?.ok_or(CaptureError::Unsupported)
+    }
+
+    /// Reclaims the internal byte buffer if this readback is cancelled before completion.
+    pub fn into_buffer(self) -> Vec<u8> {
+        self.out
+    }
+
+    fn step(&mut self, wait: bool) -> Result<Option<LumaGrid>, CaptureError> {
+        let size = self.bounds.size();
+        let len = (size.w as usize).saturating_mul(size.h as usize);
+        while let Some((part, staged)) = self.parts.last() {
+            let (part, bounds, initialized, out) =
+                (*part, self.bounds, &mut self.initialized, &mut self.out);
+            let Some(()) = staged.map_rows(wait, |data, pitch| {
+                if !*initialized {
+                    if out.len() != len {
+                        out.resize(len, 0);
+                    }
+                    *initialized = true;
+                }
+                paste_luma(out, size, bounds, part, data, pitch);
+            })?
+            else {
+                return Ok(None);
+            };
+            self.parts.pop();
+        }
+        if !self.initialized {
+            self.out.resize(len, 0);
+            self.out.fill(0);
+            self.initialized = true;
+        }
+        let luma = std::mem::take(&mut self.out);
+        Ok(Some(LumaGrid { size, luma }))
+    }
+}
+
+/// Converts BGRA rows covering `part` (`pitch` bytes apart) directly into 1-byte/px BT.709
+/// luma inside `out` (sized for `bounds`).
+fn paste_luma(out: &mut [u8], size: Size, bounds: Rect, part: Rect, pixels: &[u8], pitch: usize) {
+    let w = part.width() as usize;
+    let row = w * 4;
+    let stride = size.w as usize;
+    let (Ok(x), Ok(y0)) = (
+        usize::try_from(part.left - bounds.left),
+        usize::try_from(part.top - bounds.top),
+    ) else {
+        return;
+    };
+    if w == 0 || pitch < row {
+        return;
+    }
+    if part == bounds && pitch == row && pixels.len() >= out.len() * 4 {
+        let src = &pixels[..out.len() * 4];
+        for (d, s) in out.iter_mut().zip(src.as_chunks::<4>().0) {
+            *d = luma_bgra(*s);
+        }
+        return;
+    }
+    for i in 0..part.height() as usize {
+        let start = (y0 + i) * stride + x;
+        let (Some(src), Some(dst)) = (
+            pixels.get(i * pitch..i * pitch + row),
+            out.get_mut(start..start + w),
+        ) else {
+            break;
+        };
+        for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+            *d = luma_bgra(*s);
+        }
     }
 }
 
@@ -273,5 +415,25 @@ mod tests {
         assert!(is_all_black(&b));
         b.bgra[5] = 1;
         assert!(!is_all_black(&b));
+    }
+
+    #[test]
+    fn luma_paste_matches_snip_geometry_luma_bgra() {
+        let bounds = rect(10, 20, 16, 23);
+        let size = bounds.size();
+        let mut out = vec![0u8; (size.w * size.h) as usize];
+        for (part, pad) in [(rect(10, 20, 13, 23), 0), (rect(13, 20, 16, 23), 12)] {
+            let (pixels, pitch) = frame(part, pad);
+            paste_luma(&mut out, size, bounds, part, &pixels, pitch);
+        }
+        let grid = LumaGrid { size, luma: out };
+        for y in 0..size.h as i32 {
+            for x in 0..size.w as i32 {
+                let expected = luma_bgra([(10 + x) as u8, (20 + y) as u8, 7, 0]);
+                assert_eq!(grid.sample(x, y), Some(expected));
+            }
+        }
+        assert_eq!(grid.sample(-1, 0), None);
+        assert_eq!(grid.sample(size.w as i32, 0), None);
     }
 }

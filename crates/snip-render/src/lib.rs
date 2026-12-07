@@ -108,8 +108,8 @@ pub use overlay::{
     Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, MarkupView,
     OverlayView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts, dim_alpha, dim_bands,
     footprint, motion_hash, paint_marks, paint_marks_parts, paint_overlay, paint_picture,
-    prepare_chips, prepare_flyout, prepare_overlay, prepare_toast, scan_motion_hash, size_label_at,
-    warm_up,
+    prepare_chips, prepare_flyout, prepare_overlay, prepare_overlay_with, prepare_toast,
+    scan_motion_hash, size_label_at, warm_up,
 };
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 #[cfg(feature = "test-support")]

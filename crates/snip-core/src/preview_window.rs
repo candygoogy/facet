@@ -35,8 +35,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Point, Rect, Size};
@@ -84,6 +84,9 @@ struct Inner {
     arrived: Option<Bitmap>,
     /// The content must be painted again, at the next frame.
     stale: bool,
+    /// Consecutive compositor ticks where painting was deferred waiting for the swap chain;
+    /// capped at [`MAX_FRAME_DEFERS`] so hidden/occluded windows never stall or spin at 240 Hz.
+    deferred: u8,
     /// In client coordinates.
     layout: PreviewLayout,
     note: PreviewNote,
@@ -361,6 +364,7 @@ impl Preview {
                 coming,
                 arrived: None,
                 stale: false,
+                deferred: 0,
                 layout,
                 note,
                 auto_save,
@@ -400,6 +404,9 @@ impl Preview {
         let preview = Preview { shared };
 
         if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
+            if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
+                let _ = target.frame_ready();
+            }
             // On error, dropping `preview` hides the window and destroys it.
             paint(&mut inner)?;
         }
@@ -479,6 +486,7 @@ impl Preview {
                 coming: fresh.coming,
                 arrived: None,
                 stale: false,
+                deferred: 0,
                 layout: fresh.layout,
                 note: fresh.note,
                 auto_save: fresh.auto_save,
@@ -517,6 +525,9 @@ impl Preview {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
         let preview = Preview { shared };
         if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
+            if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
+                let _ = target.frame_ready();
+            }
             // Now, as the window may have taken a new height: the old content over the new
             // card's surface. On error, dropping `preview` hides the window and destroys it.
             paint(&mut inner)?;
@@ -681,20 +692,50 @@ impl Picture {
     }
 }
 
-/// Starts making `picture` for `room` on a worker thread; it comes on the returned channel
-/// (made here if no thread can start).
+struct CardPictureJob {
+    picture: Picture,
+    room: Size,
+    tx: mpsc::SyncSender<Bitmap>,
+}
+
+/// Persistent lazy worker thread for corner-card thumbnail generation, avoiding a per-card
+/// OS thread spawn while keeping zero threads alive until a preview card is shown.
+fn card_picture_worker() -> Option<&'static Sender<CardPictureJob>> {
+    static WORKER: OnceLock<Option<Sender<CardPictureJob>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<CardPictureJob>();
+            let spawned = std::thread::Builder::new()
+                .name("snip-card-picture".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let _ = job.tx.send(job.picture.make(job.room));
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(tx),
+                Err(_) => None,
+            }
+        })
+        .as_ref()
+}
+
+/// Starts making `picture` for `room` on a persistent worker thread; it comes on the
+/// returned channel (made here if no thread can start).
 fn picture_later(picture: Picture, room: Size) -> Receiver<Bitmap> {
     let (tx, rx) = mpsc::sync_channel(1);
-    let work = picture.clone();
-    let sent = tx.clone();
-    let spawned = std::thread::Builder::new()
-        .name("snip-card-picture".into())
-        .spawn(move || {
-            let _ = sent.send(work.make(room));
-        });
-    if spawned.is_err() {
-        let _ = tx.send(picture.make(room));
+    if let Some(worker) = card_picture_worker()
+        && worker
+            .send(CardPictureJob {
+                picture: picture.clone(),
+                room,
+                tx: tx.clone(),
+            })
+            .is_ok()
+    {
+        return rx;
     }
+    let _ = tx.send(picture.make(room));
     rx
 }
 
@@ -754,9 +795,26 @@ fn stay_ms(seconds: u8) -> u32 {
     u32::from(seconds) * 1000
 }
 
+/// Maximum consecutive compositor frames to defer painting while waiting for a waitable
+/// swap-chain signal before painting anyway so a hidden/occluded surface never stalls.
+const MAX_FRAME_DEFERS: u8 = 2;
+
+/// Decides whether a stale card frame should paint on this tick, capping defers at
+/// [`MAX_FRAME_DEFERS`].
+fn should_paint_frame(ready: bool, deferred: &mut u8) -> bool {
+    if ready || *deferred >= MAX_FRAME_DEFERS {
+        *deferred = 0;
+        true
+    } else {
+        *deferred = deferred.saturating_add(1);
+        false
+    }
+}
+
 /// Paints the card and shows it. A failure marks the window broken, so it is not kept.
 fn paint(inner: &mut Inner) -> Result<(), WinError> {
     inner.stale = false;
+    inner.deferred = 0;
     let painted = paint_card(inner);
     if painted.is_err() {
         inner.broken = true;
@@ -1124,8 +1182,15 @@ fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<Pr
             }
         }
     }
-    if ended.is_none() && inner.stale && paint(inner).is_err() {
-        return Some(PreviewAction::Dismissed);
+    if ended.is_none() && inner.stale {
+        let ready = inner
+            .host
+            .as_mut()
+            .and_then(Host::target_mut)
+            .is_none_or(|t| t.frame_waitable().is_none() || t.frame_ready());
+        if should_paint_frame(ready, &mut inner.deferred) && paint(inner).is_err() {
+            return Some(PreviewAction::Dismissed);
+        }
     }
     ended
 }
@@ -1271,5 +1336,19 @@ mod tests {
         // SAFETY: plain query of our own window.
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
         assert!(got.borrow().is_empty(), "the old card reports nothing");
+    }
+
+    #[test]
+    fn frame_defer_cap_prevents_stalling_on_unready_swap_chain() {
+        let mut deferred = 0;
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 1);
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 2);
+        assert!(should_paint_frame(false, &mut deferred));
+        assert_eq!(deferred, 0);
+        assert!(!should_paint_frame(false, &mut deferred));
+        assert!(should_paint_frame(true, &mut deferred));
+        assert_eq!(deferred, 0);
     }
 }

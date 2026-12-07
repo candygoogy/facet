@@ -9,12 +9,12 @@
 //!
 //! Layout ([`lens`]) and motion ([`LensMotion`]) are pure; [`LensView::paint`] paints.
 
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion as table;
 use snip_geometry::{Point, Rect, RectF, dip_to_px};
 
-use super::magnifier::position_text;
 use super::motion::{LENS, Presence, progress};
 use super::paint::{LABEL_SHADOW_PX, label_rect, paint_passing_label, shadow_layers, theme};
 use crate::easing::decelerate;
@@ -101,9 +101,40 @@ pub struct Lens {
     pub label: RectF,
     /// The monitor's scale, in percent.
     pub scale_percent: u32,
+    /// Pre-formatted `"x, y"` text in a fixed ASCII buffer so `lens()` and `paint_lens()`
+    /// never heap-allocate or format `readout` twice per frame.
+    label_buf: [u8; 32],
+    label_len: u8,
+}
+
+/// Formats `at` as `"x, y"` into a stack buffer with zero heap allocation.
+fn format_position_buf(at: Point) -> ([u8; 32], u8) {
+    struct Buf {
+        bytes: [u8; 32],
+        len: usize,
+    }
+    impl std::fmt::Write for Buf {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let room = self.bytes.len() - self.len;
+            let n = s.len().min(room);
+            self.bytes[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+    let mut buf = Buf {
+        bytes: [0u8; 32],
+        len: 0,
+    };
+    let _ = write!(buf, "{}, {}", at.x, at.y);
+    (buf.bytes, buf.len as u8)
 }
 
 impl Lens {
+    /// The formatted `"x, y"` readout text.
+    fn label_text(&self) -> &str {
+        std::str::from_utf8(&self.label_buf[..usize::from(self.label_len)]).unwrap_or_default()
+    }
     /// Where it paints: the frame, its shadow and its label.
     pub fn area(&self) -> Rect {
         let reach = dip_to_px(REACH_DIP, self.scale_percent);
@@ -193,6 +224,7 @@ pub fn lens(
         right: last(frame.right, pixel.left, at.x),
         bottom: last(frame.bottom, pixel.top, at.y),
     };
+    let (label_buf, label_len) = format_position_buf(readout);
     let mut lens = Lens {
         at,
         readout,
@@ -203,14 +235,15 @@ pub fn lens(
         dest: RectF::default(),
         label: RectF::default(),
         scale_percent,
+        label_buf,
+        label_len,
     };
     lens.dest = lens.map(source);
     // The label, centred under the frame; above it where it would leave the monitor.
-    let text = position_text(readout);
     let gap = px(LABEL_GAP_DIP) as f32;
     let (frame_top, frame_bottom) = (frame.top as f32, frame.bottom as f32);
     let bottom = bounds.bottom as f32;
-    let sized = label_rect(&text, 0.0, |_| 0.0, scale_percent);
+    let sized = label_rect(lens.label_text(), 0.0, |_| 0.0, scale_percent);
     let (w, h) = (sized.right - sized.left, sized.bottom - sized.top);
     let centre = (frame.left + frame.right) as f32 / 2.0;
     let x = (centre - w / 2.0)
@@ -365,7 +398,7 @@ fn paint_lens(
         }
     });
     p.stroke_round_rect(r.grow(-line / 2.0), radius - line / 2.0, line, t.stroke);
-    paint_passing_label(p, &position_text(lens.readout), lens.label, dark, scale);
+    paint_passing_label(p, lens.label_text(), lens.label, dark, scale);
 }
 
 /// Paints the part of `image` (whose top-left pixel lies at `origin`) the lens shows,

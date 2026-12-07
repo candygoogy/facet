@@ -220,6 +220,7 @@ impl State {
     /// longer handled. The windows still show it.
     fn end_session(&mut self) -> Option<Session> {
         let mut session = self.session.take()?;
+        self.last_hidden_scan_clear = session.hidden_scan_clear;
         self.end_slow_pointer();
         self.hover_watch = None;
         // Its words go with it; a result still to come is dropped.

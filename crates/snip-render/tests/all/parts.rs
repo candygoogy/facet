@@ -172,7 +172,24 @@ impl Frame {
         self
     }
 
-    fn view<'a>(&'a self, backdrop: &'a Backdrop) -> OverlayView<'a> {
+    fn motion(&self) -> Motion {
+        Motion {
+            border_flash: self.flash,
+            hint_fade: self.hint_fade,
+            words_fade: self.words_fade,
+            words_ghost: self.words_ghost.clone(),
+            chips_fade: self.chips_fade,
+            chips_ghost: self.chips_ghost.clone(),
+            flyout_blends: self.flyout_blends.clone(),
+            knobs: self.knobs.clone(),
+            record_morph: self.record_morph.clone(),
+            toolbar_morph: self.toolbar_morph.clone(),
+            exiting_marks_fade: self.exiting_marks_fade,
+            ..Motion::SETTLED
+        }
+    }
+
+    fn view<'a>(&'a self, backdrop: &'a Backdrop, motion: &'a Motion) -> OverlayView<'a> {
         OverlayView {
             selection: &self.selection,
             bar: &self.bar,
@@ -183,20 +200,7 @@ impl Frame {
             size_label: self.label.clone(),
             dark: true,
             accent: [0xd4, 0x78, 0x00, 0xff],
-            motion: Motion {
-                border_flash: self.flash,
-                hint_fade: self.hint_fade,
-                words_fade: self.words_fade,
-                words_ghost: self.words_ghost.clone(),
-                chips_fade: self.chips_fade,
-                chips_ghost: self.chips_ghost.clone(),
-                flyout_blends: self.flyout_blends.clone(),
-                knobs: self.knobs.clone(),
-                record_morph: self.record_morph.clone(),
-                toolbar_morph: self.toolbar_morph.clone(),
-                exiting_marks_fade: self.exiting_marks_fade,
-                ..Motion::SETTLED
-            },
+            motion,
             backdrop,
             transparency: true,
             exiting: self.exiting,
@@ -645,19 +649,21 @@ fn check(before: &Frame, after: &Frame) -> Changed {
     let backdrop = Backdrop::new(0.6);
     let size = Size { w: W, h: H };
 
+    let before_m = before.motion();
+    let after_m = after.motion();
     let mut t = r.offscreen(size).unwrap();
     let mut p = t.begin().unwrap();
-    paint_marks(&mut p, &image, &before.view(&backdrop));
+    paint_marks(&mut p, &image, &before.view(&backdrop, &before_m));
     p.finish().unwrap();
     let changed = changed_parts(
-        Some(&footprint(&before.view(&backdrop))),
-        &footprint(&after.view(&backdrop)),
+        Some(&footprint(&before.view(&backdrop, &before_m))),
+        &footprint(&after.view(&backdrop, &after_m)),
     );
     let mut p = t.begin().unwrap();
     match &changed {
-        Changed::Whole => paint_marks(&mut p, &image, &after.view(&backdrop)),
+        Changed::Whole => paint_marks(&mut p, &image, &after.view(&backdrop, &after_m)),
         Changed::Parts(parts) => {
-            paint_marks_parts(&mut p, &image, &after.view(&backdrop), parts);
+            paint_marks_parts(&mut p, &image, &after.view(&backdrop, &after_m), parts);
         }
     }
     p.finish().unwrap();
@@ -665,7 +671,7 @@ fn check(before: &Frame, after: &Frame) -> Changed {
 
     let mut fresh = r.offscreen(size).unwrap();
     let mut p = fresh.begin().unwrap();
-    paint_marks(&mut p, &image, &after.view(&backdrop));
+    paint_marks(&mut p, &image, &after.view(&backdrop, &after_m));
     p.finish().unwrap();
     let whole = fresh.read_back().unwrap();
 
@@ -1012,23 +1018,27 @@ fn a_freeform_shape_drawn_frame_by_frame_ends_as_painted_whole() {
     let mut frame = Frame::new(Mode::Freeform, Vec::new()).pointer(&events[..2]);
     let mut t = r.offscreen(size).unwrap();
     let mut p = t.begin().unwrap();
-    paint_marks(&mut p, &image, &frame.view(&backdrop));
+    let m0 = frame.motion();
+    paint_marks(&mut p, &image, &frame.view(&backdrop, &m0));
     p.finish().unwrap();
     for chunk in events[2..].chunks(3) {
-        let shown = footprint(&frame.view(&backdrop));
+        let m_prev = frame.motion();
+        let shown = footprint(&frame.view(&backdrop, &m_prev));
         frame = frame.pointer(chunk);
-        let changed = changed_parts(Some(&shown), &footprint(&frame.view(&backdrop)));
+        let m_now = frame.motion();
+        let changed = changed_parts(Some(&shown), &footprint(&frame.view(&backdrop, &m_now)));
         let Changed::Parts(ps) = &changed else {
             panic!("a whole frame while drawing");
         };
         let mut p = t.begin().unwrap();
-        paint_marks_parts(&mut p, &image, &frame.view(&backdrop), ps);
+        paint_marks_parts(&mut p, &image, &frame.view(&backdrop, &m_now), ps);
         p.finish().unwrap();
     }
     let partial = t.read_back().unwrap();
     let mut fresh = r.offscreen(size).unwrap();
     let mut p = fresh.begin().unwrap();
-    paint_marks(&mut p, &image, &frame.view(&backdrop));
+    let m_end = frame.motion();
+    paint_marks(&mut p, &image, &frame.view(&backdrop, &m_end));
     p.finish().unwrap();
     let whole = fresh.read_back().unwrap();
     let (mut wrong, mut worst) = (0usize, 0u8);
@@ -1141,9 +1151,10 @@ fn nothing_changed_paints_nothing() {
 fn a_new_dim_or_no_earlier_frame_paints_everything() {
     let frame = Frame::new(Mode::Rectangle, Vec::new());
     let backdrop = Backdrop::new(0.6);
-    let now = footprint(&frame.view(&backdrop));
+    let m = frame.motion();
+    let now = footprint(&frame.view(&backdrop, &m));
     assert_eq!(changed_parts(None, &now), Changed::Whole);
-    let mut dimmer = frame.view(&backdrop);
+    let mut dimmer = frame.view(&backdrop, &m);
     dimmer.dim = 0.3;
     assert_eq!(
         changed_parts(Some(&footprint(&dimmer)), &now),
@@ -1158,8 +1169,9 @@ fn the_exit_starts_with_a_whole_frame() {
     let frame = Frame::new(Mode::Rectangle, Vec::new())
         .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
     let backdrop = Backdrop::new(0.6);
-    let open = footprint(&frame.view(&backdrop));
-    let mut closing = frame.view(&backdrop);
+    let m = frame.motion();
+    let open = footprint(&frame.view(&backdrop, &m));
+    let mut closing = frame.view(&backdrop, &m);
     closing.exiting = true;
     assert_eq!(
         changed_parts(Some(&open), &footprint(&closing)),
@@ -1183,7 +1195,7 @@ fn drag_view<'a>(
         size_label: f.1.clone(),
         dark: true,
         accent: [0xd4, 0x78, 0x00, 0xff],
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop,
         transparency: true,
         exiting: false,
@@ -1577,7 +1589,8 @@ fn start_bar_record_morph_paints_identically_by_parts_and_keeps_shared_controls_
         let mut target = r.offscreen(MONITOR.size()).unwrap();
         let backdrop = Backdrop::new(0.4);
         let mut p = target.begin().unwrap();
-        let view = f.view(&backdrop);
+        let m = f.motion();
+        let view = f.view(&backdrop, &m);
         paint_marks(&mut p, &frozen, &view);
         p.finish().unwrap();
         target.read_back().unwrap()
@@ -1736,7 +1749,8 @@ fn snapped_corner_bracket_fades_with_guides_fade() {
         let mut target = r.offscreen(MONITOR.size()).unwrap();
         let backdrop = Backdrop::new(0.4);
         let mut p = target.begin().unwrap();
-        let view = f.view(&backdrop);
+        let m = f.motion();
+        let view = f.view(&backdrop, &m);
         paint_marks(&mut p, &frozen, &view);
         p.finish().unwrap();
         target.read_back().unwrap()

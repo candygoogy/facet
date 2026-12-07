@@ -772,7 +772,7 @@ fn view<'a>(
         size_label: None,
         dark: true,
         accent: [0xd4, 0x78, 0x00, 0xff],
-        motion: Motion::SETTLED,
+        motion: Motion::settled(),
         backdrop,
         transparency: false,
         exiting: false,
