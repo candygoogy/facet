@@ -16,12 +16,12 @@
 //! focus back to the window that had it, as the bar's leave does. The focus, the hover,
 //! a press and Narrator's description follow the bar to its new window when it changes.
 //!
-//! The bar is painted whole when it changes (a hover, a press, a switch, a pause); between
-//! those only its time slot is, as often as `time_slot_repaint_ms` says, and, while the
-//! microphone records, its switch, whose mark follows the level ([`MicMeter`]), when the
-//! mark has moved. Its tooltips show in a [`Layer`] of their own after Windows' hover
-//! time; the greyed microphone's (its reason) comes from this module's own hit test, since
-//! `Bar::hover` skips it.
+//! The bar is painted whole whenever it changes (a hover, a press, a switch, a pause, a
+//! window move) and whenever its time slot (`time_slot_repaint_ms`) or microphone level
+//! mark ([`MicMeter`]) ticks, avoiding partial-present (`Present1` dirty-rect) blanking on
+//! flip-sequential composition swap chains. Its tooltips show in a [`Layer`] of their own
+//! after Windows' hover time; the greyed microphone's (its reason) comes from this module's
+//! own hit test, since `Bar::hover` skips it.
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -34,9 +34,9 @@ use snip_render::window::transient::{self, Frame, Host, Placement};
 use snip_render::{
     Appear, BAR, Backdrop, Bar, BarAnimations, ControlId, ControlState, Handover, MicMeter,
     Presence, RecMic, RecordBarState, RecordBarView, Renderer, StartBarState, Surface, TIP,
-    TOOLBAR_SLIDE_DIP, Tooltip, decelerate, paint_mic_cell, paint_record_bar, paint_time_slot,
-    paint_tooltip_with, record_bar_with_slot, record_slot_px, slot_fit_key, start_bar,
-    start_slot_px, time_slot_repaint_ms, tooltip_for,
+    TOOLBAR_SLIDE_DIP, Tooltip, decelerate, paint_record_bar, paint_tooltip_with,
+    record_bar_with_slot, record_slot_px, slot_fit_key, start_bar, start_slot_px,
+    time_slot_repaint_ms, tooltip_for,
 };
 use snip_win::{WinError, announce};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -1461,7 +1461,7 @@ impl ControlBar {
                 // window is already live in DWM before any visible pixel appears.
                 self.state.elapsed_ms = elapsed_ms;
                 self.anims.update(&self.bar, None, now);
-                self.paint(now, 0, None)?;
+                self.paint(now, 0)?;
                 let hwnd = self.hwnd();
                 transient::set_click_through(hwnd, true);
                 transient::set_opacity(hwnd, 0.0);
@@ -1482,7 +1482,7 @@ impl ControlBar {
                 self.state.elapsed_ms = elapsed_ms;
                 self.stale = false;
                 self.anims.update(&self.bar, None, now);
-                self.paint(now, 0, None)?;
+                self.paint(now, 0)?;
                 self.settled = true;
                 self.morph_reveal = Some(MorphReveal::Waiting {
                     at,
@@ -1498,7 +1498,7 @@ impl ControlBar {
                     self.state.elapsed_ms = elapsed_ms;
                     self.stale = false;
                     self.anims.update(&self.bar, None, now);
-                    self.paint(now, 0, None)?;
+                    self.paint(now, 0)?;
                     self.settled = true;
                 }
                 return Ok(());
@@ -1573,16 +1573,16 @@ impl ControlBar {
         if self.stale || !self.shown {
             self.stale = false;
             self.anims.update(&self.bar, None, now);
-            self.paint(now, since_ms, None)?;
+            self.paint(now, since_ms)?;
         } else if self.anims.running(now) || self.handover.is_some() {
-            self.paint(now, since_ms, None)?;
+            self.paint(now, since_ms)?;
         } else {
             let slot = now >= self.slot_due;
             let mic = self.meter_due.is_some_and(|t| now >= t)
                 && meter_step(self.meter.reach(now, self.animate), self.scale_percent)
                     != self.meter_drawn;
             if slot || mic {
-                self.paint(now, since_ms, Some((slot, mic)))?;
+                self.paint(now, since_ms)?;
             }
         }
         self.meter_due = self
@@ -1595,8 +1595,15 @@ impl ControlBar {
                 let steps = self.swap.frame(now, self.animate);
                 self.apply_steps(steps);
             }
+            let revealed = self.placed.alpha == 0 && to.alpha > 0;
             transient::apply_placement(self.hwnd(), self.origin.x, self.placed, to);
             self.placed = to;
+            if revealed {
+                // First non-zero LWA_ALPHA frame: schedule one whole present now that
+                // DWM is actively composing the layered window, so an alpha-0 prime can
+                // never leave a blank acrylic bar behind.
+                self.stale = true;
+            }
         } else {
             // Show at alpha 0.0 first and ask for one more whole paint on the now-visible
             // flip-model swap chain before revealing: a flip-model swap chain may discard
@@ -1613,14 +1620,12 @@ impl ControlBar {
         self.tip_frame(renderer, now)
     }
 
-    /// Paints the bar whole (`parts` `None`), or only its time slot, its microphone switch
-    /// or both (`Some((slot, mic))`).
-    fn paint(
-        &mut self,
-        now: Instant,
-        since_ms: u64,
-        parts: Option<(bool, bool)>,
-    ) -> Result<(), WinError> {
+    /// Paints the entire bar and presents the full frame (`Present(1, 0)`).
+    ///
+    /// Partial-present (`Present1` dirty rects) is deliberately avoided on this small
+    /// (`<= 30 Hz`) `WS_EX_LAYERED` composition swap chain so DWM/driver moves, stalls, or
+    /// 2-buffer rotation can never leave the bar blank outside the time slot.
+    fn paint(&mut self, now: Instant, since_ms: u64) -> Result<(), WinError> {
         let motion = self.anims.motion(now);
         // The first window looks like the Start bar until the change of windows.
         let handover = self
@@ -1644,53 +1649,24 @@ impl ControlBar {
         };
         let wait = time_slot_repaint_ms(&view);
         let drawn = meter_step(view.mic_level, self.scale_percent);
-        let cell = |id: ControlId| {
-            self.bar
-                .controls
-                .iter()
-                .find(|c| c.id == id)
-                .map(|c| c.rect)
-        };
-        // Only the parts asked for that the bar has, should the target present parts.
-        let (slot, mic) = parts.unwrap_or((true, true));
-        let slot = cell(ControlId::RecTime).filter(|_| slot);
-        let mic = cell(ControlId::RecMicrophone).filter(|_| mic);
         let front = self.swap.front();
         let Some(target) = self.wins[front].host.target_mut() else {
             self.broken = true;
             return Ok(());
         };
-        let parts = parts.is_some() && target.can_present_parts();
         let painted = target.begin().and_then(|mut p| {
-            if parts {
-                if slot.is_some() {
-                    paint_time_slot(&mut p, &view);
-                }
-                if mic.is_some() {
-                    paint_mic_cell(&mut p, &view);
-                }
-            } else {
-                p.clear([0, 0, 0, 0]);
-                paint_record_bar(&mut p, &view);
-            }
+            p.clear([0, 0, 0, 0]);
+            paint_record_bar(&mut p, &view);
             p.finish()
         });
-        let presented = painted.and_then(|()| match (parts, slot, mic) {
-            (true, Some(s), Some(m)) => target.present_parts(&[s, m]),
-            (true, Some(r), None) | (true, None, Some(r)) => target.present_parts(&[r]),
-            _ => target.present(),
-        });
+        let presented = painted.and_then(|()| target.present());
         if presented.is_err() {
             self.broken = true;
-        } else if !parts && self.shown {
+        } else if self.shown {
             self.settled = true;
         }
-        if !parts || slot.is_some() {
-            self.slot_due = now + Duration::from_millis(wait);
-        }
-        if !parts || mic.is_some() {
-            self.meter_drawn = drawn;
-        }
+        self.slot_due = now + Duration::from_millis(wait);
+        self.meter_drawn = drawn;
         presented
     }
 
@@ -1901,8 +1877,15 @@ mod tests {
         bar.show(t0);
         assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
         assert!(bar.shown);
+        assert_eq!(bar.placed.alpha, 0);
         assert!(bar.stale, "one more whole paint once it shows");
         assert!(bar.needs_frame(t0));
+        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert_eq!(bar.placed.alpha, 255);
+        assert!(
+            bar.stale,
+            "first non-zero LWA_ALPHA frame schedules one whole paint while DWM composes it"
+        );
         assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
         assert!(!bar.stale);
     }
@@ -2616,5 +2599,144 @@ mod tests {
         assert_eq!(bar.placed.alpha, 255);
         assert_eq!(bar.wins.len(), 1);
         assert!(bar.swap.still());
+    }
+
+    #[test]
+    fn morph_reveal_follow_and_slot_ticks_keep_full_bar_painted() {
+        use snip_render::Backend;
+        let Ok(renderer) = Renderer::new(Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let mut zone = Rect {
+            left: 200,
+            top: 150,
+            right: 860,
+            bottom: 638,
+        };
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let state = RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: rec_mic(MicState::Off),
+        };
+        let look = Look {
+            dark: true,
+            accent: [215, 120, 0, 255],
+            animate: true,
+        };
+        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
+            panic!("no record bar");
+        };
+        bar.show_window = |_, _| {};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // 1. Pre-warm via MorphReveal (195 ms), then reveal into alpha > 0.
+        bar.enter_counting_after(Duration::from_millis(195), t0);
+        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert!(bar.frame(&renderer, at(4), 0, 0.0).is_ok());
+        assert_eq!(bar.placed.alpha, 0);
+        assert!(!bar.stale);
+
+        // At reveal start (elapsed = 0): alpha is still 0; at +15 ms alpha rises above 0 and
+        // MUST schedule a whole repaint (`stale = true`) now that DWM composes the window.
+        assert!(bar.frame(&renderer, at(195), 0, 0.0).is_ok());
+        assert_eq!(bar.placed.alpha, 0);
+        assert!(bar.frame(&renderer, at(210), 0, 0.0).is_ok());
+        assert!(bar.placed.alpha > 0);
+        assert!(
+            bar.stale,
+            "first non-zero alpha frame after MorphReveal must trigger a whole paint"
+        );
+        assert!(bar.frame(&renderer, at(214), 0, 0.0).is_ok());
+        assert!(!bar.stale);
+        assert!(bar.frame(&renderer, at(240), 0, 0.0).is_ok());
+        assert_eq!(bar.placed.alpha, 255);
+        assert!(bar.morph_reveal.is_none());
+
+        // 2. Countdown ends -> recording begins (`show()`).
+        bar.show(at(3_000));
+        assert!(bar.frame(&renderer, at(3_000), 0, 0.0).is_ok());
+        assert!(!bar.stale);
+
+        // 3. Simulate Window-mode Home -> Settings resize glide via repeated `follow()` moves.
+        for step in 1..=8u32 {
+            zone.right = 860 + (step as i32) * 42;
+            zone.bottom = 638 + (step as i32) * 26;
+            let t = at(3_100 + u64::from(step) * 16);
+            bar.follow(zone, area, 100, t);
+            assert!(
+                bar.frame(&renderer, t, 100 + u64::from(step) * 16, 0.0)
+                    .is_ok()
+            );
+        }
+
+        // Helper: verify the Stop button's accent pill and SystemSound cell (both outside
+        // RecTime) have painted opaque/non-transparent pixels in the swap-chain buffer.
+        let assert_controls_painted = |bar: &mut ControlBar, label: &str| {
+            let stop = bar
+                .bar
+                .controls
+                .iter()
+                .find(|c| c.id == ControlId::RecStop)
+                .map(|c| c.rect)
+                .expect("RecStop control");
+            let sound = bar
+                .bar
+                .controls
+                .iter()
+                .find(|c| c.id == ControlId::RecSystemSound)
+                .map(|c| c.rect)
+                .expect("RecSystemSound control");
+            let time = bar
+                .bar
+                .controls
+                .iter()
+                .find(|c| c.id == ControlId::RecTime)
+                .map(|c| c.rect)
+                .expect("RecTime control");
+            assert!(
+                stop.left >= time.right && sound.left >= time.right,
+                "controls checked must lie outside RecTime"
+            );
+            let bmp = bar
+                .front_mut()
+                .host
+                .target_mut()
+                .expect("target")
+                .read_back()
+                .expect("read_back");
+            let has_opaque_in = |r: Rect| {
+                (r.top..r.bottom).any(|y| {
+                    (r.left..r.right)
+                        .any(|x| bmp.pixel(x as u32, y as u32).is_some_and(|px| px[3] > 200))
+                })
+            };
+            assert!(
+                has_opaque_in(stop),
+                "{label}: RecStop accent pill outside RecTime must stay painted"
+            );
+            assert!(
+                has_opaque_in(sound),
+                "{label}: RecSystemSound outside RecTime must stay painted"
+            );
+        };
+
+        // 4. Drive multiple 33 ms `slot_due` ticks across both buffers of the 2-buffer swap
+        //    chain; every buffer must keep all controls outside RecTime painted (never blank).
+        for tick in 1..=6u64 {
+            let ms = 3_300 + tick * 35;
+            let t = at(ms);
+            assert!(!bar.stale, "tick {tick} runs on the slot_due path");
+            assert!(bar.needs_frame(t), "tick {tick} wakes on slot_due");
+            assert!(bar.frame(&renderer, t, ms - 3_000, 0.0).is_ok());
+            assert_controls_painted(&mut bar, &format!("slot tick {tick}"));
+        }
     }
 }
