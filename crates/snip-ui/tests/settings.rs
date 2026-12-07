@@ -298,8 +298,8 @@ fn the_recording_page_lists_its_rows_in_order(cx: &mut TestAppContext) {
 
     let rows = [
         "recording.folder",
-        "recording.auto_save",
         "recording.enabled",
+        "recording.auto_save",
         "recording.system_sound",
         "recording.microphone",
         "recording.fps",
@@ -1303,6 +1303,24 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
         cx.debug_bounds(leak(setting_selector("text.summary.off")))
             .is_some(),
         "off state after toggling Text recognition off"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While text recognition is off, the Text extractor take-over toggle on Shortcuts is
+/// disabled and ignores clicks.
+#[gpui::test]
+fn text_extractor_take_over_toggle_is_disabled_while_text_is_off(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch(
+        "text-extractor-disabled",
+        Some("[text]\nenabled = false\n[shortcuts]\ntake_text_key = true\n"),
+    );
+    let cx = open_tall(cx, &core, &path, Page::Shortcuts);
+    click(cx, &setting_selector("shortcuts.take_text_key"));
+    assert!(
+        read(&path).shortcuts.take_text_key,
+        "disabled toggle ignores clicks while text recognition is off"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,10 +1,11 @@
 //! Cards, as Windows 11 Settings (WinUI 3) lays out a page: one row per setting (68 px, a
-//! glyph, a title, a one-line description and the control on the right), 4 px corners
-//! (`ControlCornerRadius`) and a 1 px `CardStrokeColorDefault` border; cards stand 4 px apart,
-//! or join into one group where settings depend on each other, the dependent ones hanging
-//! indented below their switch (and folding away under it where they mean nothing while it is
-//! off). Section headers name groups of cards. A [`SummaryCard`] opens a page with what
-//! matters most on it: a clean flat card matching the others.
+//! 20 px glyph at x = 18, a title at x = 58, a one-line description and the control on the
+//! right), 4 px corners (`ControlCornerRadius`) and a 1 px `CardStrokeColorDefault` border;
+//! cards stand 4 px apart, or join into one group where settings depend on each other, the
+//! dependent rows aligned to x = 58 below their switch (and folding away under it where they
+//! mean nothing while it is off). Section headers name groups of cards. A [`SummaryCard`] opens
+//! a page with what matters most on it: a clean flat card with a native 28 px glyph and
+//! `SubtitleTextBlock` title.
 
 use std::rc::Rc;
 
@@ -16,10 +17,10 @@ use gpui::{
 };
 use gpui_base::{Transition, transition};
 
-use crate::theme::{TypeRamp as _, palette};
+use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
-use crate::widgets::icon::{glyph, glyph::CHEVRON_RIGHT};
+use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
     FAST, MeasuredHeight, decelerate, decelerate_at, faded, fold_glide, fold_opacity,
     folded_height, hover_state, measure_height, mix, set_hover,
@@ -29,6 +30,8 @@ use crate::widgets::motion::{
 pub const CARD_GAP: f32 = 4.0;
 /// A card's corners (WinUI 3 `ControlCornerRadius`).
 pub const CARD_RADIUS: f32 = 4.0;
+/// Action chevron for link cards (Segoe Fluent Icons `ChevronRightMed`, `SettingsCard` `ActionIcon`).
+const CHEVRON_RIGHT_ACTION: &str = "\u{E974}";
 
 /// Where a row sits in a joined group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,6 +54,8 @@ pub struct SettingsCard {
     title: SharedString,
     description: Option<SharedString>,
     wrap: bool,
+    wrap_narrow: bool,
+    tnum: bool,
     controls: Vec<AnyElement>,
     child: bool,
     compact: bool,
@@ -75,6 +80,8 @@ impl SettingsCard {
             title: title.into(),
             description: None,
             wrap: false,
+            wrap_narrow: false,
+            tnum: false,
             controls: Vec::new(),
             child: false,
             compact: false,
@@ -103,6 +110,19 @@ impl SettingsCard {
     /// Lets the description wrap: for data (a list of languages), not for wording.
     pub fn wrap_description(mut self) -> SettingsCard {
         self.wrap = true;
+        self
+    }
+
+    /// Wraps right-side controls cleanly below the header when the card is narrow
+    /// (matching WinUI Toolkit `SettingsCardWrapThreshold`).
+    pub fn wrap_narrow(mut self) -> SettingsCard {
+        self.wrap_narrow = true;
+        self
+    }
+
+    /// Uses tabular numerals (`tnum`) for digits inside this card's text and controls.
+    pub fn tnum(mut self) -> SettingsCard {
+        self.tnum = true;
         self
     }
 
@@ -140,12 +160,6 @@ impl SettingsCard {
     /// Found by tests under `selector`.
     pub fn test_selector(mut self, selector: impl Into<SharedString>) -> SettingsCard {
         self.selector = Some(DebugSelector::Text(selector.into()));
-        self
-    }
-
-    /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
-    pub(crate) fn setting_selector(mut self, key: &'static str) -> SettingsCard {
-        self.selector = Some(DebugSelector::setting(key));
         self
     }
 
@@ -203,7 +217,9 @@ impl RenderOnce for SettingsCard {
         let show_ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
         let name = self.title.clone();
         let ring_selector = show_ring.then(|| self.selector.clone()).flatten();
-        let guide_selector = self.child.then(|| self.selector.clone()).flatten();
+        let icon_selector = self.selector.clone();
+        let title_selector = self.selector.clone();
+        let controls_selector = self.selector.clone();
         // Authentic WinUI 3 SettingsCard: only clickable/link cards respond to hover.
         let (hover, fill) = if link {
             let hover = hover_state(&self.id, window, cx);
@@ -219,21 +235,85 @@ impl RenderOnce for SettingsCard {
         } else {
             (None, base_fill)
         };
+        // Account for the 1 px outer border so outer-edge spacing matches exact WinUI 3 metrics:
+        // normal card = 16 px padding, min_h 68; child row = (58, 8, 16, 8), min_h 48.
+        let (pt_px, pb_px) = match (self.compact, self.child) {
+            (true, _) => (if first { 9.0 } else { 10.0 }, 9.0),
+            (false, true) => (if first { 7.0 } else { 8.0 }, 7.0),
+            (false, false) => (if first { 15.0 } else { 16.0 }, 15.0),
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w(px(if self.wrap_narrow { 240.0 } else { 0.0 }))
+            .when_some(self.icon, |this, code| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .ml(px(2.0))
+                        .mr(px(20.0))
+                        .when_some(icon_selector, |this, s| {
+                            this.debug_selector(move || s.format_with(".icon"))
+                        })
+                        .child(glyph(code, 20.0).text_color(title)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .map(|this| match self.title_element {
+                        Some(element) => this.child(element),
+                        None => this.child(
+                            div()
+                                .type_body()
+                                .text_color(title)
+                                .when_some(title_selector, |this, s| {
+                                    this.debug_selector(move || s.format_with(".title"))
+                                })
+                                .child(self.title),
+                        ),
+                    })
+                    .when_some(self.description, |this, d| {
+                        let line = div()
+                            .type_caption()
+                            .text_color(secondary)
+                            .when(!self.wrap, |this| this.truncate())
+                            .child(d);
+                        if self.description_in {
+                            this.child(line.with_animation(
+                                "description-in",
+                                Animation::new(FAST).with_easing(decelerate_at),
+                                |this, t| this.opacity(t),
+                            ))
+                        } else {
+                            this.child(line)
+                        }
+                    }),
+            );
         div()
             .id(self.id)
             .relative()
             .flex()
             .items_center()
-            .gap(px(16.0))
+            .when(self.wrap_narrow, |this| {
+                this.flex_wrap().gap_x(px(16.0)).gap_y(px(10.0))
+            })
+            .when(!self.wrap_narrow, |this| this.gap(px(16.0)))
+            .when(self.tnum, |this| this.tnum())
             .w_full()
             .min_h(px(match (self.compact, self.child) {
                 (true, _) => 40.0,
-                (false, true) => 56.0,
+                (false, true) => 48.0,
                 (false, false) => 68.0,
             }))
-            .py(px(if self.compact { 10.0 } else { 12.0 }))
-            .pr(px(16.0))
-            .pl(px(if self.child { 52.0 } else { 16.0 }))
+            .pt(px(pt_px))
+            .pb(px(pb_px))
+            .pr(px(15.0))
+            .pl(px(if self.child { 57.0 } else { 15.0 }))
             .bg(fill)
             .border_color(p.card_stroke)
             .border_l_1()
@@ -260,57 +340,17 @@ impl RenderOnce for SettingsCard {
                     .role(Role::Button)
                     .aria_label(name)
             })
-            .when(self.child, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(33.0))
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .w(px(1.0))
-                        .bg(p.divider)
-                        .when_some(guide_selector, |this, s| {
-                            this.debug_selector(move || s.format_with(".guide"))
-                        }),
-                )
-            })
-            .when_some(self.icon, |this, code| {
-                this.child(glyph(code, 20.0).text_color(title))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .map(|this| match self.title_element {
-                        Some(element) => this.child(element),
-                        None => this.child(div().type_body().text_color(title).child(self.title)),
-                    })
-                    .when_some(self.description, |this, d| {
-                        let line = div()
-                            .type_caption()
-                            .text_color(secondary)
-                            .when(!self.wrap, |this| this.truncate())
-                            .child(d);
-                        if self.description_in {
-                            this.child(line.with_animation(
-                                "description-in",
-                                Animation::new(FAST).with_easing(decelerate_at),
-                                |this, t| this.opacity(t),
-                            ))
-                        } else {
-                            this.child(line)
-                        }
-                    }),
-            )
+            .child(header)
             .when(!self.controls.is_empty(), |this| {
                 this.child(
                     div()
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(8.0))
+                        .when_some(controls_selector, |this, s| {
+                            this.debug_selector(move || s.format_with(".controls"))
+                        })
                         .children(self.controls),
                 )
             })
@@ -324,11 +364,152 @@ impl RenderOnce for SettingsCard {
     }
 }
 
-/// The chevron at the right of a card that leads somewhere.
+/// The chevron at the right of a card that leads somewhere (`ChevronRightMed`, 13 px,
+/// 14 px left margin, matching WinUI Toolkit `SettingsCard` `ActionIcon`).
 pub fn chevron(cx: &App) -> AnyElement {
-    glyph(CHEVRON_RIGHT, 12.0)
-        .text_color(palette(cx).text_secondary)
+    div()
+        .flex_none()
+        .ml(px(14.0))
+        .child(glyph(CHEVRON_RIGHT_ACTION, 13.0).text_color(palette(cx).text_secondary))
         .into_any_element()
+}
+
+/// Authentic WinUI 3 `HyperlinkButton`: accent-coloured text with no underline on hover,
+/// a 4 px subtle hover/press pill fill (`SubtleFillColorSecondary` / `Tertiary`), `11,5,11,6`
+/// padding, and keyboard focus ring.
+#[derive(IntoElement)]
+pub struct HyperlinkButton {
+    id: ElementId,
+    label: SharedString,
+    disabled: bool,
+    accessible: Option<SharedString>,
+    selector: Option<DebugSelector>,
+    on_click: Option<ClickHandler>,
+}
+
+impl HyperlinkButton {
+    /// A hyperlink button displaying `label`.
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> HyperlinkButton {
+        HyperlinkButton {
+            id: id.into(),
+            label: label.into(),
+            disabled: false,
+            accessible: None,
+            selector: None,
+            on_click: None,
+        }
+    }
+
+    /// Greyed and deaf to clicks.
+    pub fn disabled(mut self, disabled: bool) -> HyperlinkButton {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Name for screen readers when the visible label is not enough.
+    pub fn accessible_label(mut self, label: impl Into<SharedString>) -> HyperlinkButton {
+        self.accessible = Some(label.into());
+        self
+    }
+
+    /// Found by tests under `selector`.
+    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> HyperlinkButton {
+        self.selector = Some(DebugSelector::Text(selector.into()));
+        self
+    }
+
+    /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
+    pub(crate) fn setting_selector(mut self, key: &'static str) -> HyperlinkButton {
+        self.selector = Some(DebugSelector::setting(key));
+        self
+    }
+
+    /// Called on click or keyboard Enter / Space.
+    pub fn on_click(
+        mut self,
+        f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> HyperlinkButton {
+        self.on_click = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for HyperlinkButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = palette(cx);
+        let disabled = self.disabled;
+        let focus = (!disabled).then(|| keyed_focus(&self.id, window, cx));
+        let ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
+        let hover = hover_state(&self.id, window, cx);
+        if disabled && *hover.read(cx) {
+            hover.update(cx, |v, _| *v = false);
+        }
+        let hovered = !disabled && *hover.read(cx);
+        let bg = faded(
+            &self.id,
+            "hyperlink-bg",
+            if hovered {
+                p.subtle_hover
+            } else {
+                p.subtle_hover.opacity(0.0)
+            },
+            window,
+            cx,
+        );
+        let fg = faded(
+            &self.id,
+            "hyperlink-fg",
+            if disabled {
+                p.text_disabled
+            } else if hovered {
+                p.accent_text_hover
+            } else {
+                p.accent_text
+            },
+            window,
+            cx,
+        );
+        let name = self.accessible.unwrap_or_else(|| self.label.clone());
+        let ring_selector = ring.then(|| self.selector.clone()).flatten();
+        div()
+            .id(self.id)
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .min_h(px(32.0))
+            .pl(px(11.0))
+            .pr(px(11.0))
+            .pt(px(5.0))
+            .pb(px(6.0))
+            .rounded(px(RADIUS_CONTROL))
+            .type_body()
+            .bg(bg)
+            .text_color(fg)
+            .role(Role::Button)
+            .aria_label(name)
+            .when_some(self.selector, |this, s| {
+                this.debug_selector(move || s.format())
+            })
+            .when(!disabled, |this| {
+                this.cursor_pointer()
+                    .on_hover(set_hover(hover))
+                    .active(|s| s.bg(p.subtle_pressed).text_color(p.accent_text_pressed))
+            })
+            .when_some(focus, |this, focus| this.track_focus(&focus.tab_stop(true)))
+            .when_some(self.on_click.filter(|_| !disabled), |this, f| {
+                this.on_click(move |e, window, cx| f(e, window, cx))
+            })
+            .child(self.label)
+            .when(ring, |this| {
+                this.child(
+                    focus_ring(RADIUS_CONTROL, &p).when_some(ring_selector, |this, s| {
+                        this.debug_selector(move || s.format_with(".focus"))
+                    }),
+                )
+            })
+    }
 }
 
 /// Cards joined into one surface: a setting and those that depend on it, divided by
@@ -340,9 +521,8 @@ pub struct CardGroup {
 }
 
 /// The height a folding row is taken to have on the first frame it ever unfolds, before it
-/// has been measured (a one-line dependent row is about 61 px); from then on it moves over
-/// its own height.
-const FOLD_GUESS: f32 = 66.0;
+/// has been measured (a dependent row is 48–52 px); from then on it moves over its own height.
+const FOLD_GUESS: f32 = 52.0;
 
 impl CardGroup {
     /// An empty group.
@@ -509,33 +689,34 @@ fn foot_row(folds: &[(f32, f32)]) -> Option<(usize, f32)> {
 }
 
 /// A section's header above its cards (BodyStrong); `first` right under the page title. It
-/// stands in a column whose items are [`CARD_GAP`] apart: 24 above it in all, 6 below.
+/// stands in a column whose items are [`CARD_GAP`] apart: 30 above it in all, 6 below, and
+/// 1 from the left edge (WinUI 3 Gallery `1,30,0,6`).
 pub fn section_header(text: impl Into<SharedString>, first: bool, cx: &App) -> AnyElement {
     let p = palette(cx);
     div()
-        .pt(px(if first { 0.0 } else { 24.0 - CARD_GAP }))
-        .pb(px(6.0))
+        .pt(px(if first { 0.0 } else { 30.0 - CARD_GAP }))
+        .pb(px(6.0 - CARD_GAP))
+        .pl(px(1.0))
         .type_body_strong()
         .text_color(p.text)
         .child(text.into())
         .into_any_element()
 }
 
-/// The card that opens a page with what matters most on it: a clean WinUI 3 icon badge,
-/// a title, a status/description line, and actions.
+/// The card that opens a page with what matters most on it: a native plain Segoe Fluent
+/// glyph (or app icon), a `SubtitleTextBlock` title, a status/description line, and actions.
 #[derive(IntoElement)]
 pub struct SummaryCard {
     id: ElementId,
     lead: Option<AnyElement>,
     title: SharedString,
-    large: bool,
     description: Option<AnyElement>,
     actions: Vec<AnyElement>,
     selector: Option<DebugSelector>,
 }
 
-/// A summary card's WinUI 3 lead icon badge: a flat 40-DIP accent-tinted rounded square
-/// with a crisp 20-DIP Segoe Fluent glyph in the user's Windows accent colour.
+/// A summary card's native WinUI 3 lead glyph: a crisp 28-DIP Segoe Fluent glyph in primary
+/// text colour, centred in a 40-DIP slot so summary titles line up with the About app icon.
 pub fn summary_tile(code: &'static str, cx: &App) -> gpui::Div {
     let p = palette(cx);
     div()
@@ -544,11 +725,7 @@ pub fn summary_tile(code: &'static str, cx: &App) -> gpui::Div {
         .items_center()
         .justify_center()
         .size(px(40.0))
-        .rounded(px(CARD_RADIUS))
-        .bg(p.accent_soft)
-        .border_1()
-        .border_color(p.card_stroke)
-        .child(glyph(code, 20.0).text_color(p.accent_text))
+        .child(glyph(code, 28.0).text_color(p.text))
 }
 
 impl SummaryCard {
@@ -558,7 +735,6 @@ impl SummaryCard {
             id: id.into(),
             lead: None,
             title: title.into(),
-            large: false,
             description: None,
             actions: Vec::new(),
             selector: None,
@@ -593,9 +769,8 @@ impl SummaryCard {
         self
     }
 
-    /// The title as a wordmark (About's name), bigger.
-    pub fn large_title(mut self) -> SummaryCard {
-        self.large = true;
+    /// Compatibility builder: every summary card now uses `SubtitleTextBlock` (20/28 SemiBold).
+    pub fn large_title(self) -> SummaryCard {
         self
     }
 
@@ -618,6 +793,7 @@ impl RenderOnce for SummaryCard {
         let p = palette(cx);
         let r = CARD_RADIUS;
         let title_selector = self.selector.clone();
+        let actions_selector = self.selector.clone();
         div()
             .id(self.id)
             .when_some(self.selector, |this, s| {
@@ -635,38 +811,45 @@ impl RenderOnce for SummaryCard {
                 div()
                     .relative()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(16.0))
+                    .gap_x(px(16.0))
+                    .gap_y(px(12.0))
                     .min_h(px(86.0))
                     // 16 from the card's outer edge, its 1 px edge included.
                     .p(px(15.0))
-                    .when_some(self.lead, |this, lead| this.child(lead))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .gap(px(16.0))
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(260.0))
+                            .when_some(self.lead, |this, lead| this.child(lead))
                             .child(
                                 div()
-                                    .when_some(title_selector, |this, s| {
-                                        this.debug_selector(move || s.format_with("-title"))
-                                    })
-                                    .map(|this| {
-                                        if self.large {
-                                            this.type_subtitle()
-                                        } else {
-                                            this.type_card_title()
-                                        }
-                                    })
-                                    .text_color(p.text)
-                                    .child(self.title),
-                            )
-                            .when_some(self.description, |this, d| {
-                                this.child(
-                                    div().type_caption().text_color(p.text_secondary).child(d),
-                                )
-                            }),
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .when_some(title_selector, |this, s| {
+                                                this.debug_selector(move || s.format_with("-title"))
+                                            })
+                                            .type_subtitle()
+                                            .text_color(p.text)
+                                            .child(self.title),
+                                    )
+                                    .when_some(self.description, |this, d| {
+                                        this.child(
+                                            div()
+                                                .type_caption()
+                                                .text_color(p.text_secondary)
+                                                .child(d),
+                                        )
+                                    }),
+                            ),
                     )
                     .when(!self.actions.is_empty(), |this| {
                         this.child(
@@ -675,6 +858,9 @@ impl RenderOnce for SummaryCard {
                                 .flex_none()
                                 .items_center()
                                 .gap(px(8.0))
+                                .when_some(actions_selector, |this, s| {
+                                    this.debug_selector(move || s.format_with("-actions"))
+                                })
                                 .children(self.actions),
                         )
                     }),
@@ -693,7 +879,11 @@ mod tests {
     };
     use gpui_component::Root;
 
-    use super::{CARD_RADIUS, CardGroup, SettingsCard, foot_row, runs};
+    use super::{
+        CARD_GAP, CARD_RADIUS, CardGroup, HyperlinkButton, SettingsCard, SummaryCard, foot_row,
+        runs, section_header, summary_tile,
+    };
+    use crate::widgets::icon::glyph;
 
     /// Rows that move together make one run, clipped as one block; rows at rest between
     /// them split the runs.
@@ -795,74 +985,245 @@ mod tests {
         assert_eq!(foot_row(&rest).map_or(0.0, |(_, f)| f), 0.0);
     }
 
-    /// A window holding a card group with a parent row and a folding dependent child row.
+    /// A window holding a card group with an icon parent row, a no-icon card, a folding
+    /// dependent child row, a section header, and a summary card.
     struct GroupHost {
         shown: bool,
+        width: f32,
+        hyperlink_clicks: Rc<Cell<u32>>,
     }
 
     impl Render for GroupHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(gpui::px(500.0)).p_4().child(
-                CardGroup::new()
-                    .row(SettingsCard::new("parent", "Parent").test_selector("parent"))
-                    .row_if(
-                        SettingsCard::new("child", "Child")
-                            .dependent()
-                            .test_selector("child"),
-                        self.shown,
-                    ),
-            )
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = Rc::clone(&self.hyperlink_clicks);
+            div()
+                .flex()
+                .flex_col()
+                .gap(gpui::px(CARD_GAP))
+                .w(gpui::px(self.width))
+                .p_4()
+                .child(
+                    SummaryCard::new("sum", "Screenshot shortcut")
+                        .lead(summary_tile(glyph::KEYBOARD, cx))
+                        .test_selector("sum")
+                        .child(div().w(gpui::px(220.0)).h(gpui::px(32.0))),
+                )
+                .child(
+                    CardGroup::new()
+                        .row(
+                            SettingsCard::new("parent", "Parent")
+                                .icon(glyph::SETTINGS)
+                                .test_selector("parent"),
+                        )
+                        .row_if(
+                            SettingsCard::new("child", "Child")
+                                .dependent()
+                                .test_selector("child"),
+                            self.shown,
+                        ),
+                )
+                .child(section_header("Section", false, cx))
+                .child(SettingsCard::new("plain", "Plain").test_selector("plain"))
+                .child(
+                    SettingsCard::new("wrapped", "Shortcut row")
+                        .icon(glyph::KEYBOARD)
+                        .wrap_narrow()
+                        .test_selector("wrapped")
+                        .child(div().w(gpui::px(220.0)).h(gpui::px(32.0))),
+                )
+                .child(
+                    HyperlinkButton::new("hlink", "Reset all shortcuts")
+                        .test_selector("hlink")
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                )
         }
     }
 
-    /// Dependent cards paint a 1 px hairline guide at 33 px from the inner left edge, spanning
-    /// the row height, and fold cleanly inside a `CardGroup`; parent cards paint no guide.
+    /// Strict native WinUI 3 `SettingsCard` geometry:
+    /// - parent icon sits at x = 18, parent title at x = 58
+    /// - no-icon card title sits at x = 16
+    /// - dependent child has NO hairline guide, title aligns at x = 58, min-height 48 px
+    /// - section header has 30 px above and 6 px below (with `CARD_GAP = 4` between siblings)
+    /// - `SummaryCard` stays single-row when wide and wraps actions below header when narrow
+    /// - `HyperlinkButton` takes keyboard focus, shows focus ring, and activates on Enter/Space.
     #[gpui::test]
-    fn dependent_card_renders_hairline_guide_in_group_and_fold(cx: &mut TestAppContext) {
+    fn native_winui_card_geometry_section_header_wrap_and_hyperlink(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         let mut host_entity = None;
+        let clicks = Rc::new(Cell::new(0));
+        let clicks_for_host = Rc::clone(&clicks);
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| GroupHost { shown: true });
+            let host = cx.new(|_| GroupHost {
+                shown: true,
+                width: 600.0,
+                hyperlink_clicks: clicks_for_host,
+            });
             host_entity = Some(host.clone());
             Root::new(host, window, cx)
         });
         draw(cx);
+
+        // No hairline guide on either parent or child row.
+        assert!(cx.debug_bounds("parent.guide").is_none());
+        assert!(cx.debug_bounds("child.guide").is_none());
+
+        // Parent card with icon: icon at x = 18, title at x = 58, min-height 68.
+        let parent = cx
+            .debug_bounds("parent")
+            .unwrap_or_else(|| panic!("parent card rendered"));
+        let parent_icon = cx
+            .debug_bounds("parent.icon")
+            .unwrap_or_else(|| panic!("parent icon rendered"));
+        let parent_title = cx
+            .debug_bounds("parent.title")
+            .unwrap_or_else(|| panic!("parent title rendered"));
         assert!(
-            cx.debug_bounds("parent.guide").is_none(),
-            "parent row has no child guide"
+            (f32::from(parent_icon.left() - parent.left()) - 18.0).abs() < 0.01,
+            "icon left = {}",
+            f32::from(parent_icon.left() - parent.left())
         );
-        let card = cx
+        assert!(
+            (f32::from(parent_title.left() - parent.left()) - 58.0).abs() < 0.01,
+            "parent title left = {}",
+            f32::from(parent_title.left() - parent.left())
+        );
+        assert!(
+            (f32::from(parent.size.height) - 68.0).abs() < 0.01,
+            "parent height = {:?}",
+            parent.size.height
+        );
+
+        // Dependent child card: title strictly at x = 58, min-height 48 px.
+        let child = cx
             .debug_bounds("child")
             .unwrap_or_else(|| panic!("child card rendered"));
-        let guide = cx
-            .debug_bounds("child.guide")
-            .unwrap_or_else(|| panic!("child guide rendered"));
+        let child_title = cx
+            .debug_bounds("child.title")
+            .unwrap_or_else(|| panic!("child title rendered"));
         assert!(
-            (f32::from(guide.size.width) - 1.0).abs() < 0.01,
-            "{guide:?}"
+            (f32::from(child_title.left() - child.left()) - 58.0).abs() < 0.01,
+            "child title left = {}",
+            f32::from(child_title.left() - child.left())
         );
-        // 1 px left border + 33 px offset.
-        let offset = f32::from(guide.origin.x - card.origin.x);
-        assert!((offset - 34.0).abs() <= 1.0, "offset={offset}");
-        assert!(f32::from(guide.size.height) >= 40.0, "{guide:?}");
+        assert!(
+            (f32::from(child.size.height) - 48.0).abs() < 0.01,
+            "child height = {:?}",
+            child.size.height
+        );
 
-        // Toggling fold off and back on renders cleanly.
-        if let Some(host) = host_entity {
+        // Non-icon card: title at x = 16.
+        let plain = cx
+            .debug_bounds("plain")
+            .unwrap_or_else(|| panic!("plain card rendered"));
+        let plain_title = cx
+            .debug_bounds("plain.title")
+            .unwrap_or_else(|| panic!("plain title rendered"));
+        assert!(
+            (f32::from(plain_title.left() - plain.left()) - 16.0).abs() < 0.01,
+            "plain title left = {}",
+            f32::from(plain_title.left() - plain.left())
+        );
+
+        // Section header sits between child bottom and plain top:
+        // 30 px above (4 gap + 26 pt) + 20 px line-height + 6 px below (2 pb + 4 gap) = 56 px.
+        let section_span = f32::from(plain.top() - child.bottom());
+        assert!(
+            (section_span - 56.0).abs() < 0.5,
+            "section header span (30 + 20 + 6 = 56), got {section_span}"
+        );
+
+        // SummaryCard at wide width (600 px): title at x = 72 and actions on the same row.
+        let sum = cx
+            .debug_bounds("sum")
+            .unwrap_or_else(|| panic!("summary card rendered"));
+        let sum_title = cx
+            .debug_bounds("sum-title")
+            .unwrap_or_else(|| panic!("summary title rendered"));
+        let sum_actions = cx
+            .debug_bounds("sum-actions")
+            .unwrap_or_else(|| panic!("summary actions rendered"));
+        assert_eq!(f32::from(sum_title.left() - sum.left()), 72.0);
+        assert!(
+            sum_actions.top() < sum_title.bottom(),
+            "wide summary stays single-row: title={sum_title:?}, actions={sum_actions:?}"
+        );
+        let wrapped_title = cx
+            .debug_bounds("wrapped.title")
+            .unwrap_or_else(|| panic!("wide wrapped title"));
+        let wrapped_controls = cx
+            .debug_bounds("wrapped.controls")
+            .unwrap_or_else(|| panic!("wide wrapped controls"));
+        assert!(
+            wrapped_controls.top() < wrapped_title.bottom(),
+            "wide wrap_narrow card stays single-row"
+        );
+
+        // Narrow width (< 476 px card): SummaryCard and wrap_narrow SettingsCard wrap actions
+        // cleanly below their headers.
+        if let Some(host) = &host_entity {
+            cx.update(|_, cx| {
+                host.update(cx, |h, cx| {
+                    h.width = 450.0;
+                    cx.notify();
+                });
+            });
+            draw(cx);
+            let sum_title_n = cx
+                .debug_bounds("sum-title")
+                .unwrap_or_else(|| panic!("narrow summary title"));
+            let sum_actions_n = cx
+                .debug_bounds("sum-actions")
+                .unwrap_or_else(|| panic!("narrow summary actions"));
+            assert!(
+                sum_actions_n.top() >= sum_title_n.bottom(),
+                "narrow summary wraps actions below header: title={sum_title_n:?}, actions={sum_actions_n:?}"
+            );
+            let wrapped_title_n = cx
+                .debug_bounds("wrapped.title")
+                .unwrap_or_else(|| panic!("narrow wrapped title"));
+            let wrapped_controls_n = cx
+                .debug_bounds("wrapped.controls")
+                .unwrap_or_else(|| panic!("narrow wrapped controls"));
+            assert!(
+                wrapped_controls_n.top() >= wrapped_title_n.bottom(),
+                "narrow wrap_narrow card wraps controls below header: title={wrapped_title_n:?}, controls={wrapped_controls_n:?}"
+            );
+
+            // Folding child row off and back on stays clean with no guide.
             cx.update(|_, cx| {
                 host.update(cx, |h, cx| {
                     h.shown = false;
                     cx.notify();
-                })
+                });
             });
             draw(cx);
             cx.update(|_, cx| {
                 host.update(cx, |h, cx| {
                     h.shown = true;
                     cx.notify();
-                })
+                });
             });
             draw(cx);
-            assert!(cx.debug_bounds("child.guide").is_some());
+            assert!(cx.debug_bounds("child").is_some());
+            assert!(cx.debug_bounds("child.guide").is_none());
         }
+
+        // HyperlinkButton: 32 px height, Tab focus ring, Enter/Space activation.
+        let hlink = cx
+            .debug_bounds("hlink")
+            .unwrap_or_else(|| panic!("hyperlink rendered"));
+        assert!(
+            (f32::from(hlink.size.height) - 32.0).abs() < 0.5,
+            "hyperlink height = {:?}",
+            hlink.size.height
+        );
+        press(cx, "tab");
+        assert!(
+            cx.debug_bounds("hlink.focus").is_some(),
+            "hyperlink shows focus ring on Tab"
+        );
+        press(cx, "enter");
+        press(cx, "space");
+        assert_eq!(clicks.get(), 2);
     }
 }

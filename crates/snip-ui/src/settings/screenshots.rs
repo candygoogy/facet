@@ -23,6 +23,9 @@ use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
 use crate::widgets::icon::glyph;
 use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
 
+/// Distinct Segoe Fluent Icons glyph (`Crop`) for snapping selection edges to nearby borders.
+const SNAP_BORDERS_GLYPH: &str = "\u{E7A8}";
+
 /// The tool a capture starts with; the tools as the capture bar names them.
 const START_TOOLS: [(StartTool, &str); 6] = [
     (StartTool::Last, "Last used"),
@@ -82,6 +85,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .description(format!(
             "Select an area first, then copy, mark up, scan text or record it. {record_key} records as soon as you select an area."
         ))
+        .wrap_description()
         .into_any_element(),
         SettingsCard::new("screenshots.mode.card", "Snipping area")
             .icon(glyph::SELECT_AREA)
@@ -143,7 +147,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             false,
             cx,
         )
-        .icon(glyph::SELECT_AREA)
+        .icon(SNAP_BORDERS_GLYPH)
         .description("Snap edges to nearby borders; hold Ctrl to place by hand")
         .into_any_element(),
         SettingsCard::new("screenshots.start_tool.card", "Start with")

@@ -23,7 +23,7 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity, Hsla,
+    Animation, AnimationExt as _, AnyElement, App, Context, ElementId, Entity,
     InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
@@ -35,9 +35,9 @@ use tracing::warn;
 
 use super::{Model, open_off_thread, setting_selector, switch, switch_card};
 use crate::home::NOT_RUNNING;
-use crate::theme::{Palette, TypeRamp as _, palette};
+use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
-    CARD_GAP, CardGroup, SettingsCard, SummaryCard, section_header, summary_tile,
+    CARD_GAP, CardGroup, HyperlinkButton, SettingsCard, SummaryCard, section_header, summary_tile,
 };
 use crate::widgets::controls::{ButtonKind, PushButton, focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
@@ -619,8 +619,8 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let value = which.get(s);
     let default = which.default_shortcut();
     let off = !s.shortcuts.take_screenshot_key || m.paused == Some(true);
-    let inner: Option<AnyElement> = match rec_state {
-        Some(st) => Some(ListeningField::new(held_of(st)).into_any_element()),
+    let inner: AnyElement = match rec_state {
+        Some(st) => ListeningField::new(held_of(st)).into_any_element(),
         None => {
             let caps = div()
                 .debug_selector(move || setting_selector(&format!("{}.caps", which.key())))
@@ -630,7 +630,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
                         .big()
                         .dim(off),
                 );
-            Some(if m.keys_changed.contains(&which) {
+            if m.keys_changed.contains(&which) {
                 div()
                     .relative()
                     .child(caps)
@@ -642,7 +642,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
                     .into_any_element()
             } else {
                 caps.into_any_element()
-            })
+            }
         }
     };
     let stop = model.clone();
@@ -753,32 +753,8 @@ struct KeysButton {
     model: Entity<Model>,
     /// The inner is the listening field.
     listening: bool,
-    /// The caps or the listening field; none for the "Set shortcut" button.
-    inner: Option<AnyElement>,
-}
-
-/// The "Set shortcut" button inside a [`KeysButton`]: a standard button whose fill is
-/// `fill`.
-fn set_shortcut(fill: Hsla, p: &Palette) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(7.0))
-        .h(px(30.0))
-        .px(px(12.0))
-        .rounded(px(crate::theme::RADIUS_CONTROL))
-        .bg(fill)
-        .border_1()
-        .border_color(p.ctrl_stroke)
-        .shadow(vec![
-            BoxShadow::new(px(0.0), px(1.0), p.edge).inset(),
-            BoxShadow::new(px(0.0), px(-1.0), p.ctrl_stroke_bottom).inset(),
-        ])
-        .type_body()
-        .text_color(p.text)
-        .child(glyph(glyph::KEYBOARD, 14.0))
-        .child("Set shortcut")
-        .into_any_element()
+    /// The caps or the listening field.
+    inner: AnyElement,
 }
 
 impl RenderOnce for KeysButton {
@@ -812,22 +788,10 @@ impl RenderOnce for KeysButton {
             window,
             cx,
         );
-        // The "Set shortcut" button lights under the pointer as push buttons do (83 ms);
-        // skip its transition when the button displays keycaps or the listening field.
-        let inner = self.inner.unwrap_or_else(|| {
-            let set_fill = faded(
-                &id,
-                "set-fill",
-                if hovered { p.ctrl_hover } else { p.ctrl },
-                window,
-                cx,
-            );
-            set_shortcut(set_fill, &p)
-        });
         let inner = if shown < 1.0 {
-            div().opacity(shown).child(inner).into_any_element()
+            div().opacity(shown).child(self.inner).into_any_element()
         } else {
-            inner
+            self.inner
         };
         div()
             .id(id)
@@ -836,7 +800,7 @@ impl RenderOnce for KeysButton {
             .flex_none()
             .items_center()
             .p(px(3.0))
-            .rounded(px(8.0))
+            .rounded(px(RADIUS_CONTROL))
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(which.change_label())
@@ -849,7 +813,7 @@ impl RenderOnce for KeysButton {
                 model.update(cx, |m, cx| m.toggle_recording(which, cx));
             })
             .child(inner)
-            .when(ring, |this| this.child(focus_ring(8.0, &p)))
+            .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))
     }
 }
 
@@ -867,13 +831,31 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which) -> AnyElement {
     let value = which.get(s);
     let default = which.default_shortcut();
     let take = which.switch().map(|(key, get, set)| (key, get(s), set));
-    let left_to_windows =
-        take.is_some_and(|(_, on, _)| !on) || (which == Which::TextExtractor && !s.text.enabled);
+    let text_off = which == Which::TextExtractor && !s.text.enabled;
+    let left_to_windows = take.is_some_and(|(_, on, _)| !on) || text_off;
 
-    let inner: Option<AnyElement> = match state {
-        Some(state) => Some(ListeningField::new(held_of(state)).into_any_element()),
-        // An unset optional shortcut shows a standard "Set shortcut" button.
-        None if value.is_none() => None,
+    let recording = state.is_some();
+    let keys_control: AnyElement = match state {
+        Some(state) => KeysButton {
+            which,
+            model: model.clone(),
+            listening: true,
+            inner: ListeningField::new(held_of(state)).into_any_element(),
+        }
+        .into_any_element(),
+        // An unset optional shortcut shows a standard 32 px "Set shortcut" PushButton.
+        None if value.is_none() => {
+            let record_model = model.clone();
+            PushButton::new(ElementId::from((ElementId::from(which.key()), "keys")))
+                .icon(glyph::KEYBOARD)
+                .label("Set shortcut")
+                .accessible_label(which.change_label())
+                .setting_selector_suffix(which.key(), ".keys")
+                .on_click(move |_, _, cx| {
+                    record_model.update(cx, |m, cx| m.toggle_recording(which, cx));
+                })
+                .into_any_element()
+        }
         None => {
             let caps = div()
                 .debug_selector(move || setting_selector(&format!("{}.caps", which.key())))
@@ -882,7 +864,7 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which) -> AnyElement {
                         .id(ElementId::from((ElementId::from(which.key()), "caps")))
                         .dim(left_to_windows),
                 );
-            Some(if m.keys_changed.contains(&which) {
+            let inner = if m.keys_changed.contains(&which) {
                 // New keys drop into place.
                 div()
                     .relative()
@@ -895,11 +877,17 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which) -> AnyElement {
                     .into_any_element()
             } else {
                 caps.into_any_element()
-            })
+            };
+            KeysButton {
+                which,
+                model: model.clone(),
+                listening: false,
+                inner,
+            }
+            .into_any_element()
         }
     };
 
-    let recording = state.is_some();
     let stop = model.clone();
     // ✕ while it listens, Reset (↶) once the keys differ from the default: each unfolds
     // beside the keys as it comes and folds away as it goes.
@@ -937,12 +925,8 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which) -> AnyElement {
     )
     .icon(which.icon())
     .description(description)
-    .child(KeysButton {
-        which,
-        model: model.clone(),
-        listening: recording,
-        inner,
-    })
+    .wrap_narrow()
+    .child(keys_control)
     .child(InlineReveal::new(
         ElementId::from((ElementId::from(which.key()), "cancel-slot")),
         recording,
@@ -955,7 +939,7 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which) -> AnyElement {
     ));
     if let Some((key, on, set)) = take {
         let model = model.clone();
-        card = card.child(switch(key, which.title(), on, false, move |v, cx| {
+        card = card.child(switch(key, which.title(), on, text_off, move |v, cx| {
             model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
         }));
     }
@@ -994,11 +978,12 @@ fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
         .icon(glyph::SHIELD)
         .description(description)
         .wrap_description()
+        .wrap_narrow()
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .debug_selector(move || always_selector(state))
                 // Unfolds beside the switch while Windows needs the user, folds away after.
                 .child(
@@ -1030,7 +1015,8 @@ fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
         .into_any_element()
 }
 
-/// "Reset all shortcuts", a link at the page's foot; greyed while every key is its default.
+/// "Reset all shortcuts", a WinUI 3 `HyperlinkButton` at the page's foot; greyed while every
+/// key is its default.
 #[derive(IntoElement)]
 struct ResetAll {
     model: Entity<Model>,
@@ -1038,46 +1024,15 @@ struct ResetAll {
 }
 
 impl RenderOnce for ResetAll {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p = palette(cx);
-        let id = ElementId::Name("shortcuts.reset_all".into());
-        let focus = keyed_focus(&id, window, cx);
-        let ring = shows_focus(&focus, window);
-        let enabled = self.enabled;
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let model = self.model;
-        // The accent's text, greyed while there is nothing to reset, one into the other
-        // through a short fade (83 ms); the pointer underlines it.
-        let colour = faded(
-            &id,
-            "link-colour",
-            if enabled {
-                p.accent_text
-            } else {
-                p.text_disabled
-            },
-            window,
-            cx,
-        );
-        div().flex().pt(px(10.0)).pl(px(4.0)).child(
-            div()
-                .id(id)
-                .relative()
-                .rounded(px(4.0))
-                .type_body()
-                .role(Role::Button)
-                .aria_label("Reset all shortcuts")
-                .debug_selector(|| setting_selector("shortcuts.reset_all"))
-                .text_color(colour)
-                .when(enabled, |this| {
-                    this.cursor_pointer()
-                        .track_focus(&focus.tab_stop(true))
-                        .hover(|s| s.underline())
-                        .on_click(move |_, _, cx| {
-                            model.update(cx, |m, cx| m.reset_all_shortcuts(cx));
-                        })
-                })
-                .child("Reset all shortcuts")
-                .when(ring, |this| this.child(focus_ring(4.0, &p))),
+        div().flex().pt(px(8.0)).pl(px(5.0)).child(
+            HyperlinkButton::new("shortcuts.reset_all", "Reset all shortcuts")
+                .disabled(!self.enabled)
+                .setting_selector("shortcuts.reset_all")
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |m, cx| m.reset_all_shortcuts(cx));
+                }),
         )
     }
 }

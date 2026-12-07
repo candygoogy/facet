@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use super::{Model, open_off_thread, setting_selector, switch_card};
-use crate::theme::palette;
+use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CardGroup, SummaryCard, summary_tile};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
@@ -51,6 +51,7 @@ fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(8.0))
+        .tnum()
         .debug_selector(move || setting_selector(&format!("text.summary.{tag}")))
         .when_some(dot, |this, dot| {
             this.child(div().flex_none().size(px(8.0)).rounded(px(4.0)).bg(dot))
