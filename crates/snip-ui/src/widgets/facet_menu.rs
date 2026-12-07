@@ -39,9 +39,7 @@ use crate::widgets::controls::{Toggle, control_bevel, focus_ring, shows_focus};
 use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
-use crate::widgets::motion::{
-    FAST, HOVER_FADE, LIST, NORMAL, decelerate, faded, hover_state, list_reveal, set_hover,
-};
+use crate::widgets::motion::{FAST, HOVER_FADE, LIST, NORMAL, decelerate, faded, list_reveal};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 
@@ -206,6 +204,10 @@ pub(crate) struct PopupSlot {
     pub(crate) scroll: ScrollHandle,
     /// Closes the popup when the window loses activation.
     pub(crate) deactivation: Option<Subscription>,
+    /// Whether the trigger control is currently hovered by the pointer.
+    pub(crate) trigger_hovered: bool,
+    /// Whether the trigger control is currently pressed with the primary button.
+    pub(crate) trigger_pressed: bool,
     /// Cached measured text width for quiet selects: `(label, armed, scale_bits, text_width)`.
     quiet_width: Option<(SharedString, bool, u32, f32)>,
 }
@@ -223,6 +225,8 @@ impl PopupSlot {
             trigger_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             deactivation: None,
+            trigger_hovered: false,
+            trigger_pressed: false,
             quiet_width: None,
         }
     }
@@ -1057,22 +1061,27 @@ impl RenderOnce for FacetSelect {
             window.use_keyed_state(ElementId::from((id.clone(), "select-slot")), cx, |_, cx| {
                 PopupSlot::new(cx)
             });
-        let open = slot.read(cx).open;
-        let trigger_focus = slot.read(cx).trigger_focus.clone().tab_stop(true);
-        let bounds_cell = Rc::clone(&slot.read(cx).trigger_bounds);
+        let (open, shown, raw_hovered, raw_pressed, trigger_focus, bounds_cell) = {
+            let s = slot.read(cx);
+            (
+                s.open,
+                s.shown,
+                s.trigger_hovered,
+                s.trigger_pressed,
+                s.trigger_focus.clone().tab_stop(true),
+                Rc::clone(&s.trigger_bounds),
+            )
+        };
         let show_ring = shows_focus(&trigger_focus, window);
 
-        let hover = hover_state(&id, window, cx);
-        let hovered = (*hover.read(cx) || open) && !self.disabled;
-        let pressed_state = window.use_keyed_state(
-            ElementId::from((id.clone(), "select-pressed")),
-            cx,
-            |_, _| false,
-        );
-        if self.disabled && *pressed_state.read(cx) {
-            pressed_state.update(cx, |v, _| *v = false);
+        if self.disabled && (raw_pressed || raw_hovered) {
+            slot.update(cx, |s, _| {
+                s.trigger_pressed = false;
+                s.trigger_hovered = false;
+            });
         }
-        let is_pressed = !self.disabled && *pressed_state.read(cx);
+        let hovered = (raw_hovered || open) && !self.disabled;
+        let is_pressed = !self.disabled && raw_pressed;
         let armed = self.armed;
         let quiet = self.quiet;
         let metrics = if quiet {
@@ -1167,10 +1176,12 @@ impl RenderOnce for FacetSelect {
             self.width
         };
 
-        let shown = slot.read(cx).shown;
         let list_selector = shown.then(|| self.selector.clone()).flatten();
         let selected_ix = self.selected;
+        let slot_hover = slot.clone();
         let slot_click = slot.clone();
+        let slot_up = slot.clone();
+        let slot_out = slot.clone();
         let slot_key = slot.clone();
         let disabled = self.disabled;
         let tnum = self.tnum;
@@ -1187,9 +1198,6 @@ impl RenderOnce for FacetSelect {
             )
         };
         let edge = p.accent_edge.opacity(armed_mix);
-        let p_down = pressed_state.clone();
-        let p_up = pressed_state.clone();
-        let p_out = pressed_state;
         let trigger = div()
             .id(id.clone())
             .relative()
@@ -1233,32 +1241,35 @@ impl RenderOnce for FacetSelect {
             .when(!disabled, |this| {
                 this.cursor_pointer()
                     .track_focus(&trigger_focus)
-                    .on_hover(set_hover(hover))
+                    .on_hover(move |over, window, cx| {
+                        if slot_hover.read(cx).trigger_hovered != *over {
+                            slot_hover.update(cx, |s, _| s.trigger_hovered = *over);
+                            window.refresh();
+                        }
+                    })
                     .active(move |s| s.bg(pressed).shadow(Vec::new()))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
-                        if !*p_down.read(cx) {
-                            p_down.update(cx, |v, _| *v = true);
-                        }
                         let was_open = slot_click.read(cx).open;
-                        if was_open {
-                            slot_click.update(cx, |s, _| s.close());
-                        } else {
-                            slot_click.update(cx, |s, cx| {
-                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx)
-                            });
-                        }
+                        slot_click.update(cx, |s, cx| {
+                            s.trigger_pressed = true;
+                            if was_open {
+                                s.close();
+                            } else {
+                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx);
+                            }
+                        });
                         window.refresh();
                     })
                     .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                        if *p_up.read(cx) {
-                            p_up.update(cx, |v, _| *v = false);
+                        if slot_up.read(cx).trigger_pressed {
+                            slot_up.update(cx, |s, _| s.trigger_pressed = false);
                             window.refresh();
                         }
                     })
                     .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                        if *p_out.read(cx) {
-                            p_out.update(cx, |v, _| *v = false);
+                        if slot_out.read(cx).trigger_pressed {
+                            slot_out.update(cx, |s, _| s.trigger_pressed = false);
                             window.refresh();
                         }
                     })
@@ -1516,6 +1527,79 @@ mod tests {
         assert!(
             cx.debug_bounds("scroll-combo-list").is_some(),
             "scrollbar click must not trigger on_mouse_down_out to close the dropdown"
+        );
+    }
+
+    struct SelectStateHost {
+        disabled: bool,
+    }
+
+    impl gpui::Render for SelectStateHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div().p_4().size_full().child(
+                FacetSelect::new("slot-combo", "Consolidated slot combo")
+                    .selected(Some(0))
+                    .disabled(self.disabled)
+                    .items(vec![MenuItem::new("First"), MenuItem::new("Second")])
+                    .test_selector("slot-combo"),
+            )
+        }
+    }
+
+    /// `FacetSelect` stores trigger hover and press state on `PopupSlot`, stays idle at rest,
+    /// opens on press, and clears trigger state cleanly when disabled.
+    #[gpui::test]
+    fn facet_select_consolidated_popup_slot_hover_press_and_disable(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Modifiers};
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut host_entity = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| SelectStateHost { disabled: false });
+            host_entity = Some(host.clone());
+            gpui_component::Root::new(host, window, cx)
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(cx);
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "settled FacetSelect requests zero idle frames"
+        );
+        let trigger = cx
+            .debug_bounds("slot-combo")
+            .unwrap_or_else(|| panic!("slot-combo rendered"));
+        cx.simulate_mouse_move(trigger.center(), None, Modifiers::none());
+        draw(cx);
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("slot-combo-list").is_some(),
+            "click opens consolidated-slot FacetSelect"
+        );
+        if let Some(host) = host_entity {
+            cx.update(|_, cx| {
+                host.update(cx, |h, cx| {
+                    h.disabled = true;
+                    cx.notify();
+                });
+            });
+            draw(cx);
+        }
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "disabled FacetSelect settles with zero idle frames"
         );
     }
 }

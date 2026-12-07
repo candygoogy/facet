@@ -68,7 +68,9 @@ pub struct SettingsCard {
     child: bool,
     compact: bool,
     title_element: Option<AnyElement>,
-    disabled: bool,
+    /// `None` when `.disabled(...)` was never called on this card (fast-paths settled text
+    /// colours without allocating a keyed `"greyed"` transition entity).
+    disabled: Option<bool>,
     joint: Joint,
     /// How round its bottom corners are while it is not the last row (0 to 1): the row
     /// above a last row that unfolds or folds hands its rounded foot over gradually.
@@ -94,7 +96,7 @@ impl SettingsCard {
             child: false,
             compact: false,
             title_element: None,
-            disabled: false,
+            disabled: None,
             joint: Joint::Alone,
             foot: 0.0,
             description_in: false,
@@ -161,7 +163,7 @@ impl SettingsCard {
 
     /// Greyed: its text dims and it takes no hover.
     pub fn disabled(mut self, disabled: bool) -> SettingsCard {
-        self.disabled = disabled;
+        self.disabled = Some(disabled);
         self
     }
 
@@ -204,17 +206,24 @@ impl RenderOnce for SettingsCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let r = px(CARD_RADIUS);
-        let disabled = self.disabled;
-        // Greyed text fades in and out (167 ms, decelerate).
-        let grey: f32 = transition(
-            ElementId::from((self.id.clone(), "greyed")),
-            if disabled { 1.0_f32 } else { 0.0 },
-            Transition::new(FAST).easing(decelerate()),
-            window,
-            cx,
-        );
-        let title = mix(p.text, p.text_disabled, grey);
-        let secondary = mix(p.text_secondary, p.text_disabled, grey);
+        let (disabled, title, secondary) = match self.disabled {
+            Some(disabled) => {
+                // Greyed text fades in and out (167 ms, decelerate).
+                let grey: f32 = transition(
+                    ElementId::from((self.id.clone(), "greyed")),
+                    if disabled { 1.0_f32 } else { 0.0 },
+                    Transition::new(FAST).easing(decelerate()),
+                    window,
+                    cx,
+                );
+                (
+                    disabled,
+                    mix(p.text, p.text_disabled, grey),
+                    mix(p.text_secondary, p.text_disabled, grey),
+                )
+            }
+            None => (false, p.text, p.text_secondary),
+        };
         let joint = self.joint;
         let first = matches!(joint, Joint::Alone | Joint::First);
         let last = matches!(joint, Joint::Alone | Joint::Last);
@@ -1136,5 +1145,79 @@ mod tests {
         press(cx, "enter");
         press(cx, "space");
         assert_eq!(clicks.get(), 2);
+    }
+
+    struct DisabledCardHost {
+        disabled: bool,
+    }
+
+    impl Render for DisabledCardHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    SettingsCard::new("settled-card", "Always enabled")
+                        .description("Never calls .disabled(...)")
+                        .test_selector("settled-card"),
+                )
+                .child(
+                    SettingsCard::new("toggle-card", "Toggleable")
+                        .description("Calls .disabled(bool)")
+                        .disabled(self.disabled)
+                        .test_selector("toggle-card"),
+                )
+        }
+    }
+
+    /// Plain cards (without `.disabled(...)`) settle immediately with zero animation frames,
+    /// while cards using `.disabled(bool)` still run their greyed fade cleanly when toggled.
+    #[gpui::test]
+    fn settled_card_fast_path_and_disabled_fade(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let mut host_entity = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| DisabledCardHost { disabled: false });
+            host_entity = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("settled-card").is_some());
+        assert!(cx.debug_bounds("toggle-card").is_some());
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "settled cards request zero idle animation frames"
+        );
+
+        // Toggling `.disabled(true)` starts the 167 ms greyed fade and settles back to 0 frames.
+        if let Some(host) = host_entity {
+            cx.update(|_, cx| {
+                host.update(cx, |h, cx| {
+                    h.disabled = true;
+                    cx.notify();
+                });
+            });
+            draw(cx);
+            assert!(
+                cx.update(|window, cx| window.simulate_next_frame(cx)) > 0,
+                "disabled toggle fades smoothly"
+            );
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(250));
+            draw(cx);
+            cx.update(|window, cx| {
+                let _ = window.simulate_next_frame(cx);
+            });
+            draw(cx);
+            assert_eq!(
+                cx.update(|window, cx| window.simulate_next_frame(cx)),
+                0,
+                "zero frames after disabled fade settles"
+            );
+        }
     }
 }

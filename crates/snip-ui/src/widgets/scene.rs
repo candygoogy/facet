@@ -13,12 +13,13 @@
 //! With Windows' "Animation effects" off the dashes hold still (no steps run), and march
 //! again once they are on.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui::{
     Bounds, BoxShadow, Context, DispatchPhase, Div, ElementId, FillOptions, FillRule, Hsla,
-    InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, PathBuilder,
+    InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Path, PathBuilder,
     PathStyle, Pixels, Render, Styled as _, Subscription, Task, Window, WindowVisibility, canvas,
     div, fill, linear_color_stop, linear_gradient, point, px, size,
 };
@@ -68,6 +69,8 @@ const SETTLE: [Duration; 3] = [
 pub struct SelectionScene {
     phase: u8,
     mode: ModeName,
+    /// Whether the scene's host view (`Home`) is currently active in the window.
+    shown: bool,
     /// The steps' loop while it runs.
     ticking: Option<Task<()>>,
     /// When the pointer last moved over the window (or the window last showed).
@@ -83,13 +86,14 @@ impl SelectionScene {
     /// The scene, its dashes marching while `window` shows.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> SelectionScene {
         let visibility = cx.observe_window_visibility(window, |scene, visibility, window, cx| {
-            if visibility == WindowVisibility::Visible {
+            if visibility == WindowVisibility::Visible && scene.shown {
                 scene.stir(window, cx);
             }
         });
         let mut scene = SelectionScene {
             phase: 0,
             mode: ModeName::Rectangle,
+            shown: true,
             ticking: None,
             stirred: cx.background_executor().now(),
             settling: 0,
@@ -108,9 +112,32 @@ impl SelectionScene {
         }
     }
 
+    /// Marks whether the scene's host view is active in the window; hiding cancels the 64 ms
+    /// march timer immediately so background views (Settings) receive zero scene wakeups.
+    pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if shown {
+            self.stir(window, cx);
+        } else {
+            self.ticking = None;
+            self.settling = 0;
+        }
+    }
+
+    /// Whether the 64 ms march timer loop is currently running.
+    pub fn is_ticking(&self) -> bool {
+        self.ticking.is_some()
+    }
+
     /// The pointer moved over the window, or the window showed: the dashes march (again)
     /// at full pace.
     fn stir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shown {
+            return;
+        }
         self.stirred = cx.background_executor().now();
         self.settling = 0;
         self.start(window, cx);
@@ -128,7 +155,7 @@ impl SelectionScene {
     /// [`IDLE`] without the pointer moving, they stay at rest, as they would have come to
     /// rest meanwhile.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ticking.is_some() || cx.reduce_motion() || !self.marches() {
+        if !self.shown || self.ticking.is_some() || cx.reduce_motion() || !self.marches() {
             return;
         }
         let idle = cx
@@ -154,7 +181,7 @@ impl SelectionScene {
 
     /// One step of the march; the wait before the next, or `None` once the steps stop.
     fn step(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
-        if !window.is_visible() || cx.reduce_motion() || !self.marches() {
+        if !self.shown || !window.is_visible() || cx.reduce_motion() || !self.marches() {
             self.ticking = None;
             return None;
         }
@@ -409,13 +436,21 @@ fn rounded_outline() -> &'static [(f32, f32)] {
     })
 }
 
-/// Paints the freeform preview: an even-odd dim covering everything outside the smooth lasso,
-/// a dark contrast casing stroke, and crisp marching white dashes along the curve.
-fn paint_freeform(origin: gpui::Point<Pixels>, phase: u8, dark: bool, window: &mut Window) {
-    let pts = freeform_loop();
-    let shade = dim_colour(dark);
+/// Cached tessellated [`Path`]s (`Arc<[PathCurve]>`) for the Freeform preview at one scene
+/// `origin`, avoiding per-frame `lyon` / `tiny-skia` stroke and fill tessellation on the UI thread.
+struct FreeformCache {
+    origin: gpui::Point<Pixels>,
+    dim: Option<Path>,
+    casing: Option<Path>,
+    dashes: [Option<Path>; PERIOD as usize],
+    builds: usize,
+}
 
-    // 1. Even-odd dim mask: outer scene rect minus the inner lasso loop.
+thread_local! {
+    static FREEFORM_CACHE: RefCell<Option<FreeformCache>> = const { RefCell::new(None) };
+}
+
+fn build_freeform_dim(origin: gpui::Point<Pixels>, pts: &[(f32, f32)]) -> Option<Path> {
     let mut dim = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
         fill_rule: FillRule::EvenOdd,
     }));
@@ -428,8 +463,8 @@ fn paint_freeform(origin: gpui::Point<Pixels>, phase: u8, dark: bool, window: &m
         }
     }
     dim.close();
-    for (i, (x, y)) in pts.iter().enumerate() {
-        let pt = origin + point(px(*x), px(*y));
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        let pt = origin + point(px(x), px(y));
         if i == 0 {
             dim.move_to(pt);
         } else {
@@ -437,14 +472,13 @@ fn paint_freeform(origin: gpui::Point<Pixels>, phase: u8, dark: bool, window: &m
         }
     }
     dim.close();
-    if let Ok(path) = dim.build() {
-        window.paint_path(path, shade);
-    }
+    dim.build().ok()
+}
 
-    // 2. Dark casing stroke so the lasso reads sharply over light windows and wallpaper alike.
+fn build_freeform_casing(origin: gpui::Point<Pixels>, pts: &[(f32, f32)]) -> Option<Path> {
     let mut casing = PathBuilder::stroke(px(2.6));
-    for (i, (x, y)) in pts.iter().enumerate() {
-        let pt = origin + point(px(*x), px(*y));
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        let pt = origin + point(px(x), px(y));
         if i == 0 {
             casing.move_to(pt);
         } else {
@@ -452,11 +486,14 @@ fn paint_freeform(origin: gpui::Point<Pixels>, phase: u8, dark: bool, window: &m
         }
     }
     casing.close();
-    if let Ok(path) = casing.build() {
-        window.paint_path(path, Hsla::black().opacity(if dark { 0.55 } else { 0.42 }));
-    }
+    casing.build().ok()
+}
 
-    // 3. Crisp marching white dashes along the smooth curve.
+fn build_freeform_dashes(
+    origin: gpui::Point<Pixels>,
+    pts: &[(f32, f32)],
+    phase: u8,
+) -> Option<Path> {
     let mut dashes = PathBuilder::stroke(px(1.6)).dash_array(&[px(4.5), px(3.0)]);
     let shift = (phase as usize) % pts.len();
     for step in 0..=pts.len() {
@@ -468,7 +505,73 @@ fn paint_freeform(origin: gpui::Point<Pixels>, phase: u8, dark: bool, window: &m
             dashes.line_to(pt);
         }
     }
-    if let Ok(path) = dashes.build() {
+    dashes.build().ok()
+}
+
+/// Returns cached `(dim, casing, dashes)` [`Path`]s for `(origin, phase)`, building each curve
+/// at most once while `origin` stays unchanged.
+fn cached_freeform_paths(
+    origin: gpui::Point<Pixels>,
+    phase: u8,
+) -> (Option<Path>, Option<Path>, Option<Path>) {
+    let slot = usize::from(phase % PERIOD);
+    let pts = freeform_loop();
+    FREEFORM_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let entry = match guard.as_mut() {
+            Some(c) if c.origin == origin => c,
+            Some(c) => {
+                c.origin = origin;
+                c.dim = None;
+                c.casing = None;
+                c.dashes = std::array::from_fn(|_| None);
+                c
+            }
+            None => guard.insert(FreeformCache {
+                origin,
+                dim: None,
+                casing: None,
+                dashes: std::array::from_fn(|_| None),
+                builds: 0,
+            }),
+        };
+        if entry.dim.is_none() {
+            entry.dim = build_freeform_dim(origin, pts);
+            entry.builds += 1;
+        }
+        if entry.casing.is_none() {
+            entry.casing = build_freeform_casing(origin, pts);
+            entry.builds += 1;
+        }
+        if entry.dashes[slot].is_none() {
+            entry.dashes[slot] = build_freeform_dashes(origin, pts, phase);
+            entry.builds += 1;
+        }
+        (
+            entry.dim.clone(),
+            entry.casing.clone(),
+            entry.dashes[slot].clone(),
+        )
+    })
+}
+
+#[cfg(test)]
+fn freeform_cache_builds() -> usize {
+    FREEFORM_CACHE.with(|cell| cell.borrow().as_ref().map_or(0, |c| c.builds))
+}
+
+/// Paints the freeform preview: an even-odd dim covering everything outside the smooth lasso,
+/// a dark contrast casing stroke, and crisp marching white dashes along the curve.
+fn paint_freeform(origin: gpui::Point<Pixels>, phase: u8, dark: bool, window: &mut Window) {
+    let shade = dim_colour(dark);
+    let (dim, casing, dashes) = cached_freeform_paths(origin, phase);
+    if let Some(path) = dim {
+        window.paint_path(path, shade);
+    }
+    if let Some(path) = casing {
+        window.paint_path(path, Hsla::black().opacity(if dark { 0.55 } else { 0.42 }));
+    }
+    if let Some(path) = dashes {
         window.paint_path(path, Hsla::white());
     }
 }
@@ -666,25 +769,26 @@ pub fn overlay_selector(mode: ModeName) -> &'static str {
 impl Render for SelectionScene {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Animations turned back on redraw every window: the march picks up again, unless
-        // it came to rest for want of pointer activity.
-        if self.ticking.is_none() && !self.resting && window.is_visible() {
+        // it came to rest for want of pointer activity or Home is hidden behind Settings.
+        if self.shown && self.ticking.is_none() && !self.resting && window.is_visible() {
             self.start(window, cx);
         }
-        // Any pointer move over the window stirs the dashes (a listener for the whole
-        // window, so the controls over it don't hide the moves from it).
-        let me = cx.entity().downgrade();
-        let watch = canvas(
-            |_, _, _| (),
-            move |_, _, window, _| {
-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble {
-                        let _ = me.update(cx, |scene, cx| scene.stir(window, cx));
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_0();
+        // Any pointer move over the window stirs the dashes while Home is active.
+        let watch = self.shown.then(|| {
+            let me = cx.entity().downgrade();
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            let _ = me.update(cx, |scene, cx| scene.stir(window, cx));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         let p = palette(cx);
         let dark = p.dark;
         let phase = self.phase;
@@ -760,7 +864,7 @@ impl Render for SelectionScene {
                     .child(taskbar(dark))
                     .children(layers),
             )
-            .child(watch)
+            .when_some(watch, |this, watch| this.child(watch))
     }
 }
 
@@ -771,7 +875,7 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
     use snip_settings::ModeName;
 
-    use super::{IDLE, STEP, SelectionScene};
+    use super::{IDLE, PERIOD, STEP, SelectionScene, cached_freeform_paths, freeform_cache_builds};
 
     /// A scene shown for one second: the dashes march with Windows' "Animation effects" on,
     /// and hold still with them off.
@@ -834,6 +938,77 @@ mod tests {
         cx.executor().advance_clock(STEP);
         draw(cx);
         assert_ne!(scene.read_with(cx, |scene, _| scene.phase), before);
+    }
+
+    /// Hiding the scene's host view cancels the 64 ms march timer immediately, ignores pointer
+    /// moves while hidden, and resumes cleanly when shown again.
+    #[gpui::test]
+    fn hidden_scene_stops_ticking_and_resumes_when_shown(cx: &mut TestAppContext) {
+        let (scene, cx) = cx.add_window_view(SelectionScene::new);
+        draw(cx);
+        assert!(scene.read_with(cx, |s, _| s.is_ticking()));
+
+        cx.update(|window, cx| scene.update(cx, |s, cx| s.set_shown(false, window, cx)));
+        draw(cx);
+        let paused_phase = scene.read_with(cx, |s, _| {
+            assert!(!s.is_ticking(), "hidden scene stops ticking immediately");
+            s.phase
+        });
+        cx.simulate_mouse_move(point(px(30.0), px(30.0)), None, Modifiers::none());
+        cx.executor().advance_clock(STEP * 4);
+        draw(cx);
+        scene.read_with(cx, |s, _| {
+            assert!(
+                !s.is_ticking(),
+                "pointer moves while hidden do not restart ticking"
+            );
+            assert_eq!(s.phase, paused_phase, "phase stays frozen while hidden");
+        });
+
+        cx.update(|window, cx| scene.update(cx, |s, cx| s.set_shown(true, window, cx)));
+        cx.executor().advance_clock(STEP);
+        draw(cx);
+        assert!(scene.read_with(cx, |s, _| s.is_ticking()));
+        assert_ne!(scene.read_with(cx, |s, _| s.phase), paused_phase);
+    }
+
+    /// Freeform dim, casing, and per-phase dash [`Path`]s build once per origin and hit the
+    /// cache with zero extra tessellations on repeated frames; moving the origin invalidates.
+    #[test]
+    fn freeform_paths_cache_hits_on_same_origin_and_rebuilds_on_move() {
+        let a = point(px(10.0), px(20.0));
+        let b0 = freeform_cache_builds();
+        let (d0, c0, p0) = cached_freeform_paths(a, 0);
+        assert!(d0.is_some() && c0.is_some() && p0.is_some());
+        let after_first = freeform_cache_builds();
+        assert_eq!(after_first - b0, 3, "initial dim + casing + phase 0");
+
+        // Same origin & same phase (e.g. 240 Hz mode cross-fade frames): zero builds.
+        let _ = cached_freeform_paths(a, 0);
+        assert_eq!(freeform_cache_builds(), after_first);
+
+        // Next phase at same origin: only the new dash phase builds (dim + casing hit cache).
+        let _ = cached_freeform_paths(a, 1);
+        assert_eq!(freeform_cache_builds(), after_first + 1);
+
+        // Completing one full PERIOD cycle caches all 8 phases; second cycle does zero builds.
+        for phase in 0..PERIOD {
+            let _ = cached_freeform_paths(a, phase);
+        }
+        let after_cycle = freeform_cache_builds();
+        for phase in 0..PERIOD {
+            let _ = cached_freeform_paths(a, phase);
+        }
+        assert_eq!(
+            freeform_cache_builds(),
+            after_cycle,
+            "second cycle hits cache 100%"
+        );
+
+        // Moving to a new origin invalidates and rebuilds cleanly.
+        let b = point(px(40.0), px(60.0));
+        let _ = cached_freeform_paths(b, 0);
+        assert_eq!(freeform_cache_builds(), after_cycle + 3);
     }
 
     fn draw(cx: &mut VisualTestContext) {

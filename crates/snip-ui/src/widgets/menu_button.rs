@@ -19,7 +19,7 @@ use crate::widgets::controls::{
 };
 use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface};
 use crate::widgets::icon::glyph;
-use crate::widgets::motion::{faded, hover_state, set_hover};
+use crate::widgets::motion::faded;
 use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Builds a menu's entries whenever the menu is open.
@@ -239,19 +239,16 @@ impl RenderOnce for MenuButton {
             window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
                 PopupSlot::new(cx)
             });
-        let focus = self
-            .focus
-            .unwrap_or_else(|| slot.read(cx).trigger_focus.clone())
-            .tab_stop(true);
+        let (hovered, is_pressed, slot_focus) = {
+            let s = slot.read(cx);
+            (
+                s.trigger_hovered,
+                s.trigger_pressed,
+                s.trigger_focus.clone(),
+            )
+        };
+        let focus = self.focus.unwrap_or(slot_focus).tab_stop(true);
         let ring = shows_focus(&focus, window);
-        let hover = hover_state(&id, window, cx);
-        let hovered = *hover.read(cx);
-        let pressed_state = window.use_keyed_state(
-            ElementId::from((id.clone(), "menu-btn-pressed")),
-            cx,
-            |_, _| false,
-        );
-        let is_pressed = *pressed_state.read(cx);
         let open = self.open;
         let standard = self.kind == MenuButtonKind::Standard;
         let (radius, text, hover_fill, pressed, lit_fill): (f32, Hsla, Hsla, Hsla, Hsla) =
@@ -323,9 +320,10 @@ impl RenderOnce for MenuButton {
             0.0
         };
         let delay = tip_delay_in(cx);
-        let p_down = pressed_state.clone();
-        let p_up = pressed_state.clone();
-        let p_out = pressed_state.clone();
+        let s_hover = slot.clone();
+        let s_down = slot.clone();
+        let s_up = slot.clone();
+        let s_out = slot;
         let hc_lit = p.high_contrast
             && self.kind != MenuButtonKind::SplitAccent
             && (hovered || is_pressed || (standard && open));
@@ -360,22 +358,27 @@ impl RenderOnce for MenuButton {
                     .tooltip_show_delay(delay)
             })
             .track_focus(&focus)
-            .on_hover(set_hover(hover))
+            .on_hover(move |over, window, cx| {
+                if s_hover.read(cx).trigger_hovered != *over {
+                    s_hover.update(cx, |s, _| s.trigger_hovered = *over);
+                    window.refresh();
+                }
+            })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                if !*p_down.read(cx) {
-                    p_down.update(cx, |v, _| *v = true);
+                if !s_down.read(cx).trigger_pressed {
+                    s_down.update(cx, |s, _| s.trigger_pressed = true);
                     window.refresh();
                 }
             })
             .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                if *p_up.read(cx) {
-                    p_up.update(cx, |v, _| *v = false);
+                if s_up.read(cx).trigger_pressed {
+                    s_up.update(cx, |s, _| s.trigger_pressed = false);
                     window.refresh();
                 }
             })
             .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                if *p_out.read(cx) {
-                    p_out.update(cx, |v, _| *v = false);
+                if s_out.read(cx).trigger_pressed {
+                    s_out.update(cx, |s, _| s.trigger_pressed = false);
                     window.refresh();
                 }
             })

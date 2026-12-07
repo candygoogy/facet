@@ -339,27 +339,43 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
     settle(cx);
 }
 
-/// A turn fades and slides the views and glides the window's size; with Windows' animation
-/// effects off it is over at once.
+/// A turn animates the views and title bar while resizing the window in a single clean step
+/// (zero per-frame `SetWindowPos` / `ResizeBuffers` churn); with Windows' animation effects
+/// off it is over at once.
 #[gpui::test]
 fn a_turn_animates_and_is_immediate_with_reduced_motion(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "motion", Open::Home);
+    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 0);
+
     cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
     assert!(cx.update(|_, cx| main.read(cx).turning()), "the turn runs");
+    assert_eq!(
+        cx.update(|_, cx| main.read(cx).resize_count()),
+        1,
+        "single resize issued at turn start"
+    );
+    assert_eq!(window_size(cx), View::Settings.design_size());
     cx.executor().advance_clock(Duration::from_millis(100));
     draw(cx);
-    let mid = window_size(cx);
     assert!(
-        mid.width > px(660.0) && mid.width < px(1000.0),
-        "the window glides: {mid:?}"
+        cx.update(|_, cx| main.read(cx).turning()),
+        "internal drill still animating at 100 ms"
     );
+    assert_eq!(
+        cx.update(|_, cx| main.read(cx).resize_count()),
+        1,
+        "zero extra resizes during the 250 ms turn"
+    );
+    assert_eq!(window_size(cx), View::Settings.design_size());
     settle(cx);
     assert!(!cx.update(|_, cx| main.read(cx).turning()), "over");
+    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 1);
     assert_eq!(window_size(cx), View::Settings.design_size());
 
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
     assert!(!cx.update(|_, cx| main.read(cx).turning()), "nothing runs");
+    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 2);
     assert_eq!(window_size(cx), View::Home.design_size(), "sized at once");
 }
 
@@ -521,23 +537,31 @@ fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) 
 }
 
 /// Settings cards hold their settled 1000-DIP layout width and single-row height throughout the
-/// entire 660x488 -> 1000x700 window glide so text and SummaryCard actions never re-wrap or jump.
+/// entire Home -> Settings turn (even before `WM_SIZE` lands) with exactly one window resize.
 #[gpui::test]
 fn settings_cards_never_rewrap_during_home_to_settings_glide(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "no-rewrap", Open::Home);
     cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 1);
 
     let summary_sel = leak(setting_selector("general.summary"));
     let mut widths = Vec::new();
     let mut heights = Vec::new();
+    // Draw frame 0 before simulating WM_SIZE to confirm locked view_box prevents pre-resize wrap.
+    draw(cx);
+    let pre_resize = cx
+        .debug_bounds(summary_sel)
+        .expect("pre-resize summary card");
+    widths.push(f32::from(pre_resize.size.width));
+    heights.push(f32::from(pre_resize.size.height));
+
+    let target_size = window_size(cx);
+    assert_eq!(target_size, View::Settings.design_size());
+    cx.simulate_resize(target_size);
     for step_ms in [16_u64, 44, 60, 80, 70] {
         cx.executor().advance_clock(Duration::from_millis(step_ms));
         draw(cx);
-        // Sync GPUI TestWindow's simulated layout viewport with the glided window bounds (mirroring
-        // Win32 WM_SIZE) and redraw to verify intermediate viewports never shrink Settings cards.
-        let glided = window_size(cx);
-        cx.simulate_resize(glided);
-        draw(cx);
+        assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 1);
         let b = cx.debug_bounds(summary_sel).expect("General summary card");
         widths.push(f32::from(b.size.width));
         heights.push(f32::from(b.size.height));
@@ -566,8 +590,8 @@ fn settings_cards_never_rewrap_during_home_to_settings_glide(cx: &mut TestAppCon
 }
 
 /// The unified 38-DIP TitleBar morphs continuously across Home <-> Settings and reverses
-/// smoothly mid-flight (Esc or Back click) without jumping in progress or window size,
-/// requesting zero frames once settled.
+/// smoothly mid-flight (Esc or Back click) without jumping in progress or corrupting saved
+/// view sizes, resizing once per turn and requesting zero frames once settled.
 #[gpui::test]
 fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "mid-flight", Open::Home);
@@ -584,12 +608,13 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     cx.executor().advance_clock(Duration::from_millis(65));
     draw(cx);
     let mid_t = morph(cx);
-    let mid_size = window_size(cx);
     assert!(mid_t > 0.3 && mid_t < 0.85, "title bar mid-morph: {mid_t}");
-    assert!(
-        mid_size.width > px(660.0) && mid_size.width < px(1000.0),
-        "window mid-glide: {mid_size:?}"
+    assert_eq!(
+        window_size(cx),
+        View::Settings.design_size(),
+        "window resized once to Settings target"
     );
+    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 1);
 
     // Interrupt mid-flight with Escape!
     cx.simulate_keystrokes("escape");
@@ -599,12 +624,14 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
         (rev_t0 - mid_t).abs() < 1e-3,
         "reversal starts continuously at {mid_t}, got {rev_t0}"
     );
-    draw(cx);
-    let rev_size0 = window_size(cx);
-    assert!(
-        (f32::from(rev_size0.width) - f32::from(mid_size.width)).abs() < 1.0,
-        "window glide reverses without jumping: {rev_size0:?} vs {mid_size:?}"
+    assert_eq!(
+        cx.update(|_, cx| main.read(cx).size_for(View::Settings)),
+        View::Settings.design_size(),
+        "mid-turn interruption preserves Settings size"
     );
+    assert_eq!(window_size(cx), View::Home.design_size());
+    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 2);
+    draw(cx);
 
     cx.executor().advance_clock(Duration::from_millis(40));
     draw(cx);
@@ -663,4 +690,45 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
     assert_eq!(morph(cx), 0.0, "reduced motion snaps title morph instantly");
+}
+
+/// Drilling from Home into Settings immediately pauses Home's 64 ms stage march timer so
+/// Settings receives zero background wakeups during the dissolve or while active, and resumes
+/// cleanly when returning to Home.
+#[gpui::test]
+fn home_scene_stops_ticking_while_settings_is_shown(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "scene-pause", Open::Home);
+    let home = cx.update(|_, cx| main.read(cx).home_view().unwrap());
+    assert!(
+        cx.update(|_, cx| home.read(cx).scene_ticking(cx)),
+        "scene marches while Home is shown"
+    );
+
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    assert!(
+        !cx.update(|_, cx| home.read(cx).scene_ticking(cx)),
+        "scene stops immediately when leaving Home"
+    );
+
+    // Even during Home's 90 ms dissolve with pointer motion over the window, scene stays paused.
+    cx.executor().advance_clock(Duration::from_millis(45));
+    draw(cx);
+    cx.simulate_mouse_move(gpui::point(px(120.0), px(120.0)), None, Modifiers::none());
+    draw(cx);
+    assert!(
+        !cx.update(|_, cx| home.read(cx).scene_ticking(cx)),
+        "scene must not restart during dissolve or pointer moves in Settings"
+    );
+
+    settle(cx);
+    cx.simulate_mouse_move(gpui::point(px(300.0), px(200.0)), None, Modifiers::none());
+    draw(cx);
+    assert!(!cx.update(|_, cx| home.read(cx).scene_ticking(cx)));
+
+    // Returning to Home resumes the march timer cleanly.
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+    assert!(
+        cx.update(|_, cx| home.read(cx).scene_ticking(cx)),
+        "scene resumes when Home returns"
+    );
 }

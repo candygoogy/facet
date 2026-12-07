@@ -7,7 +7,8 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+    GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SetWindowPos,
 };
 
 /// A window's client area on the screen, in physical pixels.
@@ -137,7 +138,7 @@ pub fn set_client_rect(hwnd: isize, rect: ClientRect) -> bool {
             rect.top - edges.top,
             rect.width + edges.left + edges.right,
             rect.height + edges.top + edges.bottom,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
         )
     }
     .is_ok()

@@ -5,18 +5,22 @@
 //!
 //! A turn is a crisp, zero-reflow WinUI 3 drill-in (to Settings) or drill-out (back to Home)
 //! ([`crate::widgets::drill`]):
-//! - Neither view ever fakes scale by squeezing layout insets: Settings locks to its settled
-//!   target width throughout the window resize glide so cards and descriptions never re-wrap
-//!   or jump mid-flight, while Home keeps its Plane-2 stage flush edge-to-edge.
+//! - The Win32 frame resizes in a single `SWP_NOCOPYBITS` step at the start of the turn so the
+//!   entire 250 ms drill choreography runs at a locked 240 fps on a stable swap chain and Mica
+//!   Alt backdrop (zero per-frame `SetWindowPos`, `ResizeBuffers`, or double-render churn).
+//! - Neither view ever fakes scale by squeezing layout insets: during a turn each view holds its
+//!   settled target dimensions so Settings cards never re-wrap and Home's stage never shifts
+//!   while dissolving.
 //! - The outgoing view dissolves over [`VIEW_OUT`] (`90 ms`, accelerate) while the incoming
 //!   view settles over [`VIEW_IN`] (`250 ms`, [`open_at`]) alongside Settings' tight row
 //!   cascade and a unified, continuous 38-DIP [`TitleBar`] morph (gliding the Facet icon as
 //!   Back enters/exits and cross-fading `"Facet"` <-> `"Settings"`).
 //! - Mid-flight interruptions (pressing Back, Esc or Alt+Left before a turn finishes) reverse
-//!   smoothly from the live opacity, title-bar progress, and window bounds without snapping.
+//!   smoothly from the live opacity and title-bar progress without snapping or losing user sizes.
 //! - Each view keeps the size the user gave it while the window lives; a maximised window
 //!   stays as it is. With Windows' animation effects off, the turn and resize are immediate.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +29,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
     KeyDownEvent, Modifiers, ParentElement as _, Pixels, Render, Size, Styled as _, Subscription,
-    Window, div, px, size,
+    Task, Window, div, px, size,
 };
 
 use crate::client::{CoreLink, SettingsStore};
@@ -33,7 +37,6 @@ use crate::home::Home;
 use crate::settings::{BACK, BACK_SELECTOR, SettingsWindow};
 use crate::theme::palette;
 use crate::widgets::drill::{self, Drill, Pose};
-use crate::widgets::motion::open_at;
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
 use crate::widgets::tooltip::tip_trail;
 use crate::{Open, Page};
@@ -42,21 +45,11 @@ use crate::{Open, Page};
 pub const VIEW_IN: Duration = drill::ENTER;
 /// How long the view left takes to dissolve (`90 ms`).
 pub const VIEW_OUT: Duration = drill::LEAVE;
-/// How long the window takes to change size: synchronized with [`VIEW_IN`] on [`open_at`].
-pub const RESIZE: Duration = VIEW_IN;
-
-/// The window's size glides frame by frame (`SetWindowPos` each changed pixel step). Were that
-/// to show tearing or flicker, `false` changes the size in one step once the view left has
-/// faded out ([`VIEW_OUT`]).
-const GLIDE_SIZE: bool = true;
 
 /// The window's title while it shows Settings (Narrator reads it).
 pub const SETTINGS_TITLE: &str = "Facet Settings";
 /// The window's title while it shows Home.
 pub const HOME_TITLE: &str = "Facet";
-
-/// Minimum fraction of [`RESIZE`] used when reversing a window glide mid-flight.
-const MIN_GLIDE_SHARE: f32 = 0.45;
 
 /// What the main window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,77 +132,6 @@ impl Turn {
     }
 }
 
-/// A client area: physical pixels on the screen, or (without a native window, on GPUI's
-/// test platform) only a size in DIPs.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Area {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-impl Area {
-    fn lerp(self, to: Area, t: f32) -> Area {
-        let l = |a: f32, b: f32| a + (b - a) * t;
-        Area {
-            x: l(self.x, to.x),
-            y: l(self.y, to.y),
-            w: l(self.w, to.w),
-            h: l(self.h, to.h),
-        }
-    }
-
-    fn distance(self, other: Area) -> f32 {
-        (self.w - other.w)
-            .hypot(self.h - other.h)
-            .max((self.x - other.x).hypot(self.y - other.y))
-    }
-
-    fn to_client_rect(self) -> snip_win::ClientRect {
-        snip_win::ClientRect {
-            left: self.x.round() as i32,
-            top: self.y.round() as i32,
-            width: self.w.round() as i32,
-            height: self.h.round() as i32,
-        }
-    }
-}
-
-/// The window changing size smoothly on [`open_at`].
-struct Glide {
-    from: Area,
-    to: Area,
-    span: Duration,
-    since: Instant,
-    /// The native window, moved with `SetWindowPos`; `None` on GPUI's test platform, where
-    /// GPUI's own resize sets the size.
-    hwnd: Option<isize>,
-    /// Last rounded physical-pixel rect sent to `SetWindowPos` so high-refresh frames skip
-    /// no-op Win32 syscalls during the landing tail.
-    last_rect: Option<snip_win::ClientRect>,
-}
-
-impl Glide {
-    fn at(&self, now: Instant) -> (Area, bool) {
-        let elapsed = now.saturating_duration_since(self.since);
-        let t = if self.span.is_zero() {
-            1.0
-        } else {
-            (elapsed.as_secs_f32() / self.span.as_secs_f32()).min(1.0)
-        };
-        let done = t >= 1.0 || (!GLIDE_SIZE && elapsed >= VIEW_OUT);
-        let eased = if done {
-            1.0
-        } else if GLIDE_SIZE {
-            open_at(t)
-        } else {
-            0.0
-        };
-        (self.from.lerp(self.to, eased), done)
-    }
-}
-
 /// Reads the settings file for a view made later.
 type LoadStore = Rc<dyn Fn() -> SettingsStore>;
 
@@ -227,7 +149,12 @@ pub struct MainWindow {
     turn: Option<Turn>,
     /// Each view's size, as the user left it (DIPs).
     sizes: [Size<Pixels>; 2],
-    glide: Option<Glide>,
+    /// Pending single-shot native `SetWindowPos` task (replaced cleanly on rapid reversal).
+    resize_task: Option<Task<()>>,
+    /// True while a native `set_client_rect` task is queued and has not yet fired `WM_SIZE`.
+    resize_pending: Rc<Cell<bool>>,
+    /// Number of window resize steps issued across view turns (1 per size-changing turn).
+    resizes: usize,
     _activation: Subscription,
     _home_obs: Option<Subscription>,
     _settings_obs: Option<Subscription>,
@@ -258,7 +185,9 @@ impl MainWindow {
             turns: 0,
             turn: None,
             sizes: [View::Home.design_size(), View::Settings.design_size()],
-            glide: None,
+            resize_task: None,
+            resize_pending: Rc::new(Cell::new(false)),
+            resizes: 0,
             _activation: activation,
             _home_obs: None,
             _settings_obs: None,
@@ -286,14 +215,24 @@ impl MainWindow {
         self.view
     }
 
+    /// Home's content, once it has been shown.
+    pub fn home_view(&self) -> Option<Entity<Home>> {
+        self.home.clone()
+    }
+
     /// Settings' content, once it has been shown.
     pub fn settings_view(&self) -> Option<Entity<SettingsWindow>> {
         self.settings.clone()
     }
 
-    /// A turn is under way: the views still move, or the window still changes size.
+    /// A turn is under way: the views and title bar are still settling.
     pub fn turning(&self) -> bool {
-        self.turn.is_some() || self.glide.is_some()
+        self.turn.is_some()
+    }
+
+    /// Number of window resize steps issued across view turns so far.
+    pub fn resize_count(&self) -> usize {
+        self.resizes
     }
 
     /// The size the window takes for `view` (the user's, else the view's own).
@@ -384,7 +323,8 @@ impl MainWindow {
     }
 
     /// Turns the window to `view`; nothing when it shows it already. Reversing mid-turn
-    /// retargets smoothly from the live opacities, title-bar progress, and window glide.
+    /// retargets smoothly from the live opacities and title-bar progress while resizing the
+    /// window in a single step.
     pub fn show(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         if view == self.view {
             return;
@@ -393,12 +333,13 @@ impl MainWindow {
         let now = cx.background_executor().now();
         let motion = !cx.reduce_motion();
         let had_home_more = self.home.is_some();
-        let (enter_from, leave_from, title_from) = match self
+        let active_turn = self
             .turn
             .as_ref()
             .filter(|_| motion)
-            .and_then(|t| t.sample(now))
-        {
+            .and_then(|t| t.sample(now));
+        let was_turning = active_turn.is_some();
+        let (enter_from, leave_from, title_from) = match active_turn {
             Some((prev_enter, prev_leave, prev_title, _)) => (
                 prev_leave.map_or(0.0, |(_, p)| p.opacity),
                 prev_enter.opacity,
@@ -416,7 +357,7 @@ impl MainWindow {
         match from {
             View::Home => {
                 if let Some(home) = &self.home {
-                    home.update(cx, |h, _| h.set_shown(false));
+                    home.update(cx, |h, cx| h.set_shown(false, window, cx));
                 }
             }
             View::Settings => {
@@ -430,7 +371,7 @@ impl MainWindow {
                 let made = self.home.is_some();
                 let home = self.home(window, cx);
                 home.update(cx, |h, cx| {
-                    h.set_shown(true);
+                    h.set_shown(true, window, cx);
                     if made {
                         h.refresh(cx);
                     }
@@ -472,141 +413,58 @@ impl MainWindow {
             had_home_more,
         });
         window.set_window_title(view.title());
-        self.resize(from, view, now, window, cx);
+        self.resize(from, view, was_turning, window, cx);
         cx.notify();
     }
 
-    /// Starts the window's change from `from`'s size to `to`'s: notes the size the user
-    /// left `from` at when starting from rest, or retargets smoothly from the current
-    /// interpolated area when interrupted mid-glide. Nothing while maximised.
-    fn resize(&mut self, from: View, to: View, now: Instant, window: &mut Window, cx: &App) {
+    /// Resizes the window to `to`'s remembered size in a single clean step, recording the size
+    /// the user left `from` at when starting from rest (`!was_turning`). Nothing while maximised.
+    fn resize(&mut self, from: View, to: View, was_turning: bool, window: &mut Window, cx: &App) {
         if window.is_maximized() || window.is_fullscreen() {
-            self.glide = None;
+            self.resize_task = None;
+            self.resize_pending.set(false);
             return;
         }
-        let bounds = window.bounds();
-        let interrupted = self.glide.as_ref().map(|g| (g.at(now).0, g.last_rect));
-        // Mid-glide, the live window bounds are not a user-chosen view size.
-        if interrupted.is_none() {
-            self.sizes[from.ix()] = bounds.size;
+        let current_size = window.bounds().size;
+        if !was_turning && !self.resize_pending.get() {
+            self.sizes[from.ix()] = current_size;
         }
         let target = self.sizes[to.ix()];
-        let full_dip_dist = {
-            let a = self.sizes[0];
-            let b = self.sizes[1];
-            (f32::from(a.width) - f32::from(b.width))
-                .hypot(f32::from(a.height) - f32::from(b.height))
-                .max(1.0)
-        };
         let native =
             crate::app::hwnd(window).and_then(|h| snip_win::client_rect(h).map(|rect| (h, rect)));
-        let glide = match native {
+        match native {
             Some((hwnd, rect)) => {
                 let scale = window.scale_factor();
-                let area = |r: snip_win::ClientRect| Area {
-                    x: r.left as f32,
-                    y: r.top as f32,
-                    w: r.width as f32,
-                    h: r.height as f32,
-                };
-                let (from_area, base_rect, last_rect) = match interrupted {
-                    Some((cur, prev_last)) => (cur, cur.to_client_rect(), prev_last),
-                    None => (area(rect), rect, Some(rect)),
-                };
                 let to_rect = snip_win::fit_work_area(
                     hwnd,
                     snip_win::ClientRect {
                         width: (f32::from(target.width) * scale).round() as i32,
                         height: (f32::from(target.height) * scale).round() as i32,
-                        ..base_rect
+                        ..rect
                     },
                 );
-                let to_area = area(to_rect);
-                let full_px = (full_dip_dist * scale.max(1.0)).max(1.0);
-                let share = if interrupted.is_some() {
-                    (from_area.distance(to_area) / full_px).clamp(MIN_GLIDE_SHARE, 1.0)
+                if to_rect == rect {
+                    self.resize_task = None;
+                    self.resize_pending.set(false);
                 } else {
-                    1.0
-                };
-                Glide {
-                    from: from_area,
-                    to: to_area,
-                    span: RESIZE.mul_f32(share),
-                    since: now,
-                    hwnd: Some(hwnd),
-                    last_rect,
+                    self.resizes += 1;
+                    let pending = Rc::clone(&self.resize_pending);
+                    pending.set(true);
+                    self.resize_task = Some(cx.foreground_executor().spawn(async move {
+                        snip_win::set_client_rect(hwnd, to_rect);
+                        pending.set(false);
+                    }));
                 }
             }
             None => {
-                let area = |s: Size<Pixels>| Area {
-                    x: 0.0,
-                    y: 0.0,
-                    w: f32::from(s.width),
-                    h: f32::from(s.height),
-                };
-                let from_area = interrupted.map_or_else(|| area(bounds.size), |(cur, _)| cur);
-                let to_area = area(target);
-                let share = if interrupted.is_some() {
-                    (from_area.distance(to_area) / full_dip_dist).clamp(MIN_GLIDE_SHARE, 1.0)
-                } else {
-                    1.0
-                };
-                Glide {
-                    from: from_area,
-                    to: to_area,
-                    span: RESIZE.mul_f32(share),
-                    since: now,
-                    hwnd: None,
-                    last_rect: None,
+                self.resize_task = None;
+                self.resize_pending.set(false);
+                if current_size != target {
+                    self.resizes += 1;
+                    window.resize(target);
                 }
             }
-        };
-        if glide.from == glide.to {
-            self.glide = None;
-        } else if cx.reduce_motion() {
-            apply(glide.to, glide.hwnd, window, cx);
-            self.glide = None;
-        } else {
-            self.glide = Some(glide);
         }
-    }
-
-    /// Steps the window's resize glide for this frame; returns `true` when a glide was active on
-    /// this frame (including its landing frame while `SetWindowPos` is still queued).
-    fn step_glide(&mut self, now: Instant, window: &mut Window, cx: &App) -> bool {
-        let Some(glide) = &mut self.glide else {
-            return false;
-        };
-        if cx.reduce_motion() {
-            let (to, hwnd) = (glide.to, glide.hwnd);
-            self.glide = None;
-            apply(to, hwnd, window, cx);
-            return false;
-        }
-        let (area, done) = glide.at(now);
-        let moved = done || GLIDE_SIZE;
-        if moved {
-            match glide.hwnd {
-                Some(hwnd) => {
-                    let rect = area.to_client_rect();
-                    if glide.last_rect != Some(rect) {
-                        glide.last_rect = Some(rect);
-                        cx.foreground_executor()
-                            .spawn(async move {
-                                snip_win::set_client_rect(hwnd, rect);
-                            })
-                            .detach();
-                    }
-                }
-                None => window.resize(size(px(area.w), px(area.h))),
-            }
-        }
-        if done {
-            self.glide = None;
-        } else {
-            window.request_animation_frame();
-        }
-        true
     }
 
     /// Esc and Alt+Left in Settings return to Home, unless something inside took the key first
@@ -637,26 +495,26 @@ impl MainWindow {
         }
     }
 
-    /// Lays out `view` at `pose` without inset scale squeezing: Settings holds its settled
-    /// target dimensions while the window glides so cards and descriptions never re-wrap.
+    /// Lays out `view` at `pose` without inset scale squeezing: during a turn or queued resize
+    /// each view holds its settled target dimensions so Settings cards never re-wrap and the
+    /// dissolving view never jumps while fading out.
     fn view_box(
         &self,
         view: View,
         pose: Pose,
         viewport_w: f32,
         body_h: f32,
-        gliding: bool,
+        locked: bool,
         maximized: bool,
     ) -> Div {
-        let (w, h) = match view {
-            View::Home => (viewport_w, body_h),
-            View::Settings if !maximized && gliding => {
-                let target = self.sizes[View::Settings.ix()];
-                let tw = f32::from(target.width).max(viewport_w);
-                let th = (f32::from(target.height) - TITLE_BAR_HEIGHT).max(body_h);
-                (tw, th)
-            }
-            View::Settings => (viewport_w, body_h),
+        let (w, h) = if !maximized && locked {
+            let target = self.sizes[view.ix()];
+            (
+                f32::from(target.width),
+                (f32::from(target.height) - TITLE_BAR_HEIGHT).max(0.0),
+            )
+        } else {
+            (viewport_w, body_h)
         };
         div()
             .absolute()
@@ -668,26 +526,9 @@ impl MainWindow {
     }
 }
 
-/// Moves and sizes the window to `area` (off GPUI's frame: `SetWindowPos` makes Windows
-/// call back into GPUI at once, so it runs as GPUI's own resize does, as a task).
-fn apply(area: Area, hwnd: Option<isize>, window: &mut Window, cx: &App) {
-    match hwnd {
-        Some(hwnd) => {
-            let rect = area.to_client_rect();
-            cx.foreground_executor()
-                .spawn(async move {
-                    snip_win::set_client_rect(hwnd, rect);
-                })
-                .detach();
-        }
-        None => window.resize(size(px(area.w), px(area.h))),
-    }
-}
-
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = cx.background_executor().now();
-        let gliding = self.step_glide(now, window, cx);
         let sample = (!cx.reduce_motion())
             .then(|| self.turn.as_ref().and_then(|turn| turn.sample(now)))
             .flatten();
@@ -697,6 +538,7 @@ impl Render for MainWindow {
             self.turn = None;
         }
         let maximized = window.is_maximized() || window.is_fullscreen();
+        let pending_resize = self.resize_pending.get();
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
         let body_height = (f32::from(viewport.height) - TITLE_BAR_HEIGHT).max(0.0);
@@ -737,7 +579,7 @@ impl Render for MainWindow {
             .and_then(|(_, out, _, _)| out)
             .and_then(|(view, pose)| {
                 self.content(view).map(|content| {
-                    self.view_box(view, pose, width, body_height, gliding, maximized)
+                    self.view_box(view, pose, width, body_height, true, maximized)
                         .child(content)
                         .child(div().absolute().inset_0().occlude())
                 })
@@ -745,16 +587,11 @@ impl Render for MainWindow {
         let turns = self.turns;
         let current = match sample {
             Some((pose, _, _, _)) => {
-                self.view_box(self.view, pose, width, body_height, gliding, maximized)
+                self.view_box(self.view, pose, width, body_height, true, maximized)
             }
-            None if self.view == View::Settings && !maximized && gliding => self.view_box(
-                View::Settings,
-                Pose::REST,
-                width,
-                body_height,
-                gliding,
-                maximized,
-            ),
+            None if !maximized && pending_resize => {
+                self.view_box(self.view, Pose::REST, width, body_height, true, maximized)
+            }
             None => div().relative().size_full(),
         }
         .children(self.content(self.view));

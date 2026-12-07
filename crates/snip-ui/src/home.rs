@@ -415,9 +415,17 @@ impl Home {
         self.print_screen = k.take_print_screen;
     }
 
-    /// Whether the window shows this view; while it shows Settings, Ctrl+N is Settings'.
-    pub(crate) fn set_shown(&mut self, shown: bool) {
+    /// Whether the window shows this view; while it shows Settings, Ctrl+N is Settings' and
+    /// Home's 64 ms stage march timer is paused immediately.
+    pub(crate) fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = shown;
+        self.scene
+            .update(cx, |sc, cx| sc.set_shown(shown, window, cx));
+    }
+
+    /// Whether the stage scene's 64 ms march timer is currently active.
+    pub fn scene_ticking(&self, cx: &App) -> bool {
+        self.scene.read(cx).is_ticking()
     }
 
     /// Puts the keyboard focus on the "…" button (coming back from Settings, opened there).
