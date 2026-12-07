@@ -18,9 +18,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassExW, SW_HIDE,
-    SWP_NOACTIVATE, SetWindowPos, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IsWindowVisible,
+    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SetWindowPos, ShowWindow, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -46,6 +47,10 @@ pub fn take_theme_change() -> bool {
 /// The window class of every layer.
 const CLASS: PCWSTR = w!("FacetVideoLayer");
 
+/// Maximum consecutive vblanks a visible paced surface defers when its swap chain's
+/// waitable object has not signalled yet, preventing any occlusion/discard deadlock.
+pub(crate) const MAX_FRAME_DEFERS: u8 = 2;
+
 /// A see-through, click-through window with its swap chain. Dropping it destroys it.
 pub struct Layer {
     hwnd: HWND,
@@ -55,6 +60,7 @@ pub struct Layer {
     device: usize,
     shown: bool,
     alpha: u8,
+    deferred: u8,
     /// Shows the window ([`transient::show`]; a test replaces it so nothing shows).
     pub(crate) show_window: fn(HWND),
 }
@@ -78,6 +84,7 @@ impl Layer {
             device: renderer.device().as_raw() as usize,
             shown: false,
             alpha: 0,
+            deferred: 0,
             show_window: transient::show,
         })
     }
@@ -136,6 +143,8 @@ impl Layer {
         let Some(target) = self.target.as_mut() else {
             return Ok(());
         };
+        let _ = target.frame_ready();
+        self.deferred = 0;
         let painted = target.begin().and_then(|mut p| {
             p.clear([0, 0, 0, 0]);
             f(&mut p);
@@ -147,6 +156,33 @@ impl Layer {
             self.target = None;
         }
         presented
+    }
+
+    /// Paints and presents only if the visible swap chain's waitable object is ready (or
+    /// after [`MAX_FRAME_DEFERS`] consecutive defers), avoiding blocking `Present(1, 0)`
+    /// stalls on multi-window vblank ticks. Returns `Ok(false)` when deferred to next tick.
+    pub fn paint_if_ready(&mut self, f: impl FnOnce(&mut Painter<'_>)) -> Result<bool, WinError> {
+        let Some(target) = self.target.as_mut() else {
+            return Ok(true);
+        };
+        let ready = target.frame_ready();
+        // SAFETY: plain query on our own window handle.
+        let visible = self.shown && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        if visible && !ready && self.deferred < MAX_FRAME_DEFERS {
+            self.deferred += 1;
+            return Ok(false);
+        }
+        self.deferred = 0;
+        let painted = target.begin().and_then(|mut p| {
+            p.clear([0, 0, 0, 0]);
+            f(&mut p);
+            p.finish()
+        });
+        let presented = painted.and_then(|()| target.present());
+        if presented.is_err() {
+            self.target = None;
+        }
+        presented.map(|()| true)
     }
 
     /// Sets the whole window's opacity, 0 to 1.

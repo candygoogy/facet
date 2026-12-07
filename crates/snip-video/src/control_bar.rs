@@ -52,14 +52,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_STATECHANGE,
-    GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, STATE_SYSTEM_CHECKED,
-    STATE_SYSTEM_FOCUSED, SetForegroundWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    STATE_SYSTEM_CHECKED, STATE_SYSTEM_FOCUSED, SetForegroundWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::bar_swap::{Step, Swap};
-use crate::layer::{Layer, fade_due};
+use crate::layer::{Layer, MAX_FRAME_DEFERS, fade_due};
 
 /// The bar window's class.
 const CLASS: PCWSTR = w!("FacetRecordBar");
@@ -557,6 +557,8 @@ pub struct ControlBar {
     /// Pending morph-aligned reveal: pre-warmed at `alpha = 0.0` while the overlay finishes
     /// morphing its standing mark-up toolbar, then cross-faded in place.
     morph_reveal: Option<MorphReveal>,
+    /// Consecutive vblanks deferred while waiting for the visible swap chain's waitable.
+    deferred: u8,
 }
 
 /// Shows `hwnd`, at the top of the topmost windows, or directly under `under`.
@@ -662,6 +664,7 @@ impl ControlBar {
             slot_key: slot_fit_key(state.elapsed_ms, state.paused),
             settled: false,
             morph_reveal: None,
+            deferred: 0,
         })
     }
 
@@ -1461,7 +1464,7 @@ impl ControlBar {
                 // window is already live in DWM before any visible pixel appears.
                 self.state.elapsed_ms = elapsed_ms;
                 self.anims.update(&self.bar, None, now);
-                self.paint(now, 0)?;
+                let _ = self.paint(now, 0)?;
                 let hwnd = self.hwnd();
                 transient::set_click_through(hwnd, true);
                 transient::set_opacity(hwnd, 0.0);
@@ -1482,7 +1485,9 @@ impl ControlBar {
                 self.state.elapsed_ms = elapsed_ms;
                 self.stale = false;
                 self.anims.update(&self.bar, None, now);
-                self.paint(now, 0)?;
+                if !self.paint(now, 0)? {
+                    return Ok(());
+                }
                 self.settled = true;
                 self.morph_reveal = Some(MorphReveal::Waiting {
                     at,
@@ -1498,8 +1503,9 @@ impl ControlBar {
                     self.state.elapsed_ms = elapsed_ms;
                     self.stale = false;
                     self.anims.update(&self.bar, None, now);
-                    self.paint(now, 0)?;
-                    self.settled = true;
+                    if self.paint(now, 0)? {
+                        self.settled = true;
+                    }
                 }
                 return Ok(());
             }
@@ -1573,16 +1579,16 @@ impl ControlBar {
         if self.stale || !self.shown {
             self.stale = false;
             self.anims.update(&self.bar, None, now);
-            self.paint(now, since_ms)?;
+            let _ = self.paint(now, since_ms)?;
         } else if self.anims.running(now) || self.handover.is_some() {
-            self.paint(now, since_ms)?;
+            let _ = self.paint(now, since_ms)?;
         } else {
             let slot = now >= self.slot_due;
             let mic = self.meter_due.is_some_and(|t| now >= t)
                 && meter_step(self.meter.reach(now, self.animate), self.scale_percent)
                     != self.meter_drawn;
             if slot || mic {
-                self.paint(now, since_ms)?;
+                let _ = self.paint(now, since_ms)?;
             }
         }
         self.meter_due = self
@@ -1625,7 +1631,27 @@ impl ControlBar {
     /// Partial-present (`Present1` dirty rects) is deliberately avoided on this small
     /// (`<= 30 Hz`) `WS_EX_LAYERED` composition swap chain so DWM/driver moves, stalls, or
     /// 2-buffer rotation can never leave the bar blank outside the time slot.
-    fn paint(&mut self, now: Instant, since_ms: u64) -> Result<(), WinError> {
+    ///
+    /// Drains `target.frame_ready()` and defers up to [`MAX_FRAME_DEFERS`] vblanks when the
+    /// visible swap chain is still busy, preventing blocking `Present(1, 0)` stalls on
+    /// multi-window ticks. Returns `Ok(false)` when deferred (with `self.stale = true`).
+    fn paint(&mut self, now: Instant, since_ms: u64) -> Result<bool, WinError> {
+        let front = self.swap.front();
+        let hwnd = self.wins[front].host.hwnd();
+        let Some(target) = self.wins[front].host.target_mut() else {
+            self.broken = true;
+            return Ok(true);
+        };
+        let ready = target.frame_ready();
+        // SAFETY: plain query on our own window handle.
+        let visible = self.shown && unsafe { IsWindowVisible(hwnd) }.as_bool();
+        if visible && !ready && self.deferred < MAX_FRAME_DEFERS {
+            self.deferred += 1;
+            self.stale = true;
+            return Ok(false);
+        }
+        self.deferred = 0;
+
         let motion = self.anims.motion(now);
         // The first window looks like the Start bar until the change of windows.
         let handover = self
@@ -1649,10 +1675,9 @@ impl ControlBar {
         };
         let wait = time_slot_repaint_ms(&view);
         let drawn = meter_step(view.mic_level, self.scale_percent);
-        let front = self.swap.front();
         let Some(target) = self.wins[front].host.target_mut() else {
             self.broken = true;
-            return Ok(());
+            return Ok(true);
         };
         let painted = target.begin().and_then(|mut p| {
             p.clear([0, 0, 0, 0]);
@@ -1667,7 +1692,7 @@ impl ControlBar {
         }
         self.slot_due = now + Duration::from_millis(wait);
         self.meter_drawn = drawn;
-        presented
+        presented.map(|()| true)
     }
 
     /// The tooltip: shown once the pointer has rested for the hover time, faded in and out.

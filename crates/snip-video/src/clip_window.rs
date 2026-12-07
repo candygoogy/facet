@@ -28,10 +28,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use snip_geometry::{Point, PointF, Rect, RectF, Size, dip_to_px};
+use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Size, dip_to_px};
 use snip_media::{
-    GraphicsDevice, MediaError, Player, TICKS_PER_SECOND, TOO_SHORT, TrimRange, clip_is_fragmented,
-    remux_unless, time_of, trim, trimmed_name,
+    MediaError, Player, TICKS_PER_SECOND, TOO_SHORT, TrimRange, clip_is_fragmented, remux_unless,
+    strip_thumbnails, time_of, trim, trimmed_name,
 };
 use snip_output::unique_path;
 use snip_render::window::transient::work_area_for;
@@ -60,15 +60,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    MINMAXINFO, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    IsWindowVisible, MINMAXINFO, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
     WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
-use crate::layer::{Layer, fade_due};
+use crate::layer::{Layer, MAX_FRAME_DEFERS, fade_due};
 
 mod delete_ask;
 mod gif;
@@ -89,7 +89,7 @@ pub use trimming::{
     too_short_to_trim, trim_key, trim_progress, trim_readouts, trimmed_path, trimmed_path_with,
     trimming_text,
 };
-use trimming::{StripLoad, TrimEdit, TrimEnd, TrimJob, is_handle};
+use trimming::{TrimEdit, TrimEnd, TrimJob, is_handle};
 
 /// Observed values (as Snipping Tool): the clip opens paused on its first
 /// frame, at full volume, and a trim makes a new file beside the original.
@@ -734,8 +734,7 @@ pub fn load_clip(
             Err(e) => warn!("clip: the remux failed ({e}); it plays as it is"),
         }
     }
-    let g = GraphicsDevice::on(device)?;
-    Player::open(path, &g)
+    Player::open_isolated(path, device)
 }
 
 /// Where a player taken down by a graphics reset was.
@@ -757,9 +756,9 @@ enum Done {
     Saved(Option<bool>),
     /// Explorer opened on the file (or not).
     Folder(bool),
-    /// The trim strip's own player for the clip at the path (on the renderer's device of
-    /// that generation), or why there is none.
-    StripOpened(Result<Player, String>, u64, PathBuf),
+    /// The trim strip's decoded thumbnails for the clip at the path (decoded off-thread on
+    /// an isolated D3D11 device), or why there are none.
+    StripLoaded(Result<Vec<Bitmap>, String>, u64, PathBuf),
     /// Trim job `id` has done this percent.
     TrimProgress(u64, u32),
     /// Trim job `id` has ended.
@@ -856,6 +855,11 @@ impl OpenTrace {
         };
     }
 
+    fn due(&self) -> Option<Instant> {
+        self.since.map(|s| s + OPEN_TRACE)
+    }
+
+    #[cfg(test)]
     fn running(&self) -> bool {
         self.since.is_some()
     }
@@ -996,10 +1000,10 @@ struct State {
     /// The trim running (or, cancelled, winding down), and the next job's number.
     trim_job: Option<TrimJob>,
     jobs: u64,
-    /// The trim strip's frames: made (each an off-screen target and its picture), being
-    /// made, its player opening.
-    thumbs: Vec<(Target, Image)>,
-    strip: Option<StripLoad>,
+    /// The trim strip's frames (uploaded once from off-thread decoded bitmaps), and cancel
+    /// handle for an in-flight decode.
+    thumbs: Vec<Image>,
+    strip_cancel: Option<Arc<AtomicBool>>,
     strip_opening: bool,
     /// When the strip's frames were all there (they fade in from then).
     strip_since: Option<Instant>,
@@ -1040,6 +1044,8 @@ struct State {
     stopped_at: Option<Instant>,
     open_trace: OpenTrace,
     first_frame_logged: bool,
+    /// Consecutive vblanks deferred while waiting for the visible swap chain's waitable.
+    paint_deferred: u8,
     /// Which motion groups ran at the last frame.
     moving: Moving,
     closed: bool,
@@ -1318,9 +1324,7 @@ impl Drop for ClipWindow {
         if let Some(p) = s.player.take() {
             drop_elsewhere("facet-clip-close", p);
         }
-        if let Some(st) = s.strip.take() {
-            drop_elsewhere("facet-clip-close", st.player);
-        }
+        s.stop_strip();
         s.closing.store(true, Ordering::SeqCst);
         // A trim still running stops, leaving no file; so does a GIF's export.
         if let Some(j) = &s.trim_job {
@@ -1530,7 +1534,7 @@ impl State {
             trim_job: None,
             jobs: 0,
             thumbs: Vec::new(),
-            strip: None,
+            strip_cancel: None,
             strip_opening: false,
             strip_since: None,
             trim_presence: Presence::new(FLYOUT, animate),
@@ -1555,6 +1559,7 @@ impl State {
             stopped_at: None,
             open_trace: OpenTrace::default(),
             first_frame_logged: false,
+            paint_deferred: 0,
             moving: Moving::default(),
             closed: false,
         })
@@ -2982,7 +2987,7 @@ impl State {
         // The frame shown stays while the file is moved (and, should it stay, until the
         // player opened again shows its own).
         let player = self.player.take();
-        let strip = self.strip.take().map(|s| s.player);
+        self.stop_strip();
         if self.playing {
             self.playing = false;
             self.play_glyph.set(PLAY_ICON, now, self.animate);
@@ -2996,7 +3001,6 @@ impl State {
         let spawned = self.spawn("facet-clip-delete", move || {
             let release = move || {
                 drop(player);
-                drop(strip);
             };
             let remove = |p: &Path| std::fs::remove_file(p);
             let end = delete_clip(
@@ -3095,7 +3099,7 @@ impl State {
                 Done::Folder(true) => {}
                 Done::Folder(false) => self.show_toast(ToastKind::Problem, FOLDER_FAILED),
                 Done::Deleted(end, resume) => self.deleted(end, resume, now),
-                Done::StripOpened(r, generation, path) => self.strip_opened(r, generation, &path),
+                Done::StripLoaded(r, generation, path) => self.strip_loaded(r, generation, &path),
                 Done::TrimProgress(id, percent) => self.trim_percent(id, percent, now),
                 Done::Trimmed(id, end) => self.trimmed(id, end, now),
                 Done::GifEstimated(id, sizes) => self.gif_estimated(id, sizes, now),
@@ -3148,10 +3152,9 @@ impl State {
         });
         self.whole
             || !self.parts.is_empty()
-            || self.open_trace.running()
+            || self.open_trace.due().is_some_and(|t| now >= t)
             || self.playing
             || (self.awaiting && self.player.is_some())
-            || self.strip.is_some()
             || self.strip_fading(now)
             || trim_progress(&self.trim_presence, now) != self.layout_k
             || self.bar_moving(now)
@@ -3193,7 +3196,10 @@ impl State {
             .rest
             .filter(|_| !self.tip_presence.shown())
             .map(|(_, t)| t + self.hover_time);
-        [show, toast, tip].into_iter().flatten().min()
+        [show, toast, tip, self.open_trace.due()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn frame(&mut self, now: Instant) {
@@ -3213,7 +3219,6 @@ impl State {
             );
         }
         self.take_frame(now);
-        self.strip_step();
         self.follow_player(now);
         // Trim mode's strip coming or going: the plate gives way while the clip bar stays put.
         let k = trim_progress(&self.trim_presence, now);
@@ -3578,8 +3583,17 @@ impl State {
         let Some(mut target) = self.target.take() else {
             return;
         };
-        // A frame not waited for: the display's earlier signals do not count for it.
-        let _ = target.frame_ready();
+        // Drain swap-chain waitable signals and defer when visible and still busy so a
+        // multi-window tick never blocks on `Present(1, 0)`.
+        let ready = target.frame_ready();
+        // SAFETY: plain query on our own window handle.
+        let visible = self.shown && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        if visible && !ready && self.paint_deferred < MAX_FRAME_DEFERS {
+            self.paint_deferred += 1;
+            self.target = Some(target);
+            return;
+        }
+        self.paint_deferred = 0;
         let client = self.client_rect();
         let parts: Option<Vec<Rect>> =
             (!self.whole && target.can_present_parts()).then(|| merge(&self.parts, &client));
@@ -3730,7 +3744,7 @@ impl State {
         });
         // The strip's frames once all of them are there.
         let frames: Vec<&Image> = if strip.is_some() && self.thumbs.len() == STRIP_CELLS {
-            self.thumbs.iter().map(|(_, i)| i).collect()
+            self.thumbs.iter().collect()
         } else {
             Vec::new()
         };
@@ -4740,5 +4754,26 @@ mod tests {
         let mid = p.at(t0 + Duration::from_millis(83)).map(|a| a.opacity);
         assert!(mid.is_some_and(|o| o > 0.4 && o < 0.6), "{mid:?}");
         assert!(!p.running(t0 + Duration::from_millis(167)));
+    }
+
+    #[test]
+    fn open_trace_does_not_spin_before_due() {
+        let t0 = Instant::now();
+        let mut trace = OpenTrace::default();
+        assert_eq!(trace.due(), None);
+
+        trace.start(t0);
+        let due = trace.due().expect("open trace due time");
+        assert_eq!(due, t0 + OPEN_TRACE);
+        // Before `due`, the settled window does not need a frame (zero 240 Hz idle spin).
+        let mid = t0 + Duration::from_millis(200);
+        assert!(!trace.due().is_some_and(|t| mid >= t));
+        assert_eq!(trace.frame(mid), None);
+
+        // At `due`, a single timer wakeup fires and clears `due()`.
+        assert!(trace.due().is_some_and(|t| due >= t));
+        let summary = trace.frame(due);
+        assert!(summary.is_some());
+        assert_eq!(trace.due(), None);
     }
 }
