@@ -4447,7 +4447,8 @@ impl State {
         let locked = p.is_some_and(|p| locks_move(s, p));
         let selects_text = s.markup.scan_text_on();
         let handle = handle.filter(|h| {
-            !(*h == Handle::Body && (s.markup.drawing_tool() || selects_text || locked))
+            !(*h == Handle::Body
+                && ((!s.video && (s.markup.drawing_tool() || selects_text)) || locked))
         });
         if handle.is_none() && !on_controls {
             let dragging_text = self.words_interactive(s) && s.markup.selecting_text();
@@ -5852,7 +5853,11 @@ impl State {
             // The Record side copies, saves and draws nothing.
             v if ctrl
                 && s.video
-                && (v == u16::from(b'C') || v == u16::from(b'S') || v == u16::from(b'E')) => {}
+                && (v == u16::from(b'C')
+                    || v == u16::from(b'S')
+                    || v == u16::from(b'E')
+                    || v == u16::from(b'Z')
+                    || v == u16::from(b'Y')) => {}
             v if ctrl && v == u16::from(b'C') => {
                 if let Some(region) = region {
                     let drawing = capture_drawing(s);
@@ -5886,7 +5891,7 @@ impl State {
                 let effect = s.markup.redo();
                 self.drawn(effect, false);
             }
-            v if v == VK_DELETE.0 => {
+            v if v == VK_DELETE.0 && !s.video => {
                 if s.markup.delete_selected() {
                     self.drawn(Effect::Changed, true);
                 }

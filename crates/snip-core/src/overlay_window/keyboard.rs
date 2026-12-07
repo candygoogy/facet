@@ -36,7 +36,8 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
-        if !s.keeps_selection()
+        if s.video
+            || !s.keeps_selection()
             || s.press.is_some()
             || s.focus.is_some()
             || s.picker.is_some()

@@ -928,15 +928,16 @@ impl Markup {
     /// ([`Markup::route_pointer`]'s rule for the inside).
     pub(crate) fn press_moves(&self, sel: &Selection, p: Point) -> bool {
         inside(sel, p) == Some(Handle::Body)
-            && !self.scan_text_on()
-            && !self.drawing_tool()
-            && !self.tools.grabs(&self.doc, centre(p))
+            && (self.video
+                || (!self.scan_text_on()
+                    && !self.drawing_tool()
+                    && !self.tools.grabs(&self.doc, centre(p))))
     }
 
     /// Whether `p` is on a handle of the selected shape (its rotation handle can stand
-    /// outside the selection).
+    /// outside the selection). Never true on the Record side, where ink is hidden.
     pub(crate) fn on_shape_handle(&self, p: Point) -> bool {
-        self.tools.on_handle(&self.doc, centre(p))
+        !self.video && self.tools.on_handle(&self.doc, centre(p))
     }
 
     /// Whether a press is under way (the main button is held for markup).

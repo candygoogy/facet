@@ -692,14 +692,37 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
     overlay.state.borrow_mut().on_up(at(700, 500));
     settle_frames(&mut overlay);
 
-    // Draw an ink stroke on the selection.
-    let pen = toolbar_button(&overlay, ControlId::Pen);
-    click_at(&mut overlay, pen);
+    // Draw a shape (stays selected) and record its corner + a handle point.
+    let shapes = toolbar_button(&overlay, ControlId::Shapes);
+    click_at(&mut overlay, shapes);
     overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(420, 360), true);
-    overlay.state.borrow_mut().on_up(at(420, 360));
+    overlay.state.borrow_mut().on_move(at(500, 400), true);
+    overlay.state.borrow_mut().on_up(at(500, 400));
     settle_frames(&mut overlay);
     assert_eq!(objects(&overlay), 1);
+    let shape_origin = {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.markup.tools.selected().is_some());
+        match s.markup.doc.objects().last() {
+            Some((_, snip_draw::Object::Shape(sh))) => sh.a,
+            other => panic!("expected drawn shape, got {other:?}"),
+        }
+    };
+    let shape_handle = at(300, 300);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(
+            s.markup.on_shape_handle(shape_handle),
+            "shape handle is hit on the Photo side"
+        );
+        assert_eq!(
+            state.shape_at(Some(at(450, 350))),
+            Some(Shape::Arrow),
+            "drawing tool shows Arrow inside selection on Photo"
+        );
+    }
 
     // Activate Scan text mode on the standing selection.
     {
@@ -741,6 +764,15 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
             !super::super::misclick::has_work(s),
             "hidden ink must not block recording zone edits"
         );
+        assert!(
+            !s.markup.on_shape_handle(shape_handle),
+            "hidden shape handles must not intercept presses on Video"
+        );
+        assert_eq!(
+            state.shape_at(Some(at(450, 350))),
+            Some(Shape::SizeAll),
+            "cursor inside recording zone must be Move even with a drawing tool chosen"
+        );
         // Hover preserved on the rebuilt capture bar at last_pointer.
         let hovered_any = s
             .bar
@@ -758,8 +790,54 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
         assert!(m.toolbar_ghost.is_none());
         assert!(m.toolbar_morph.is_some());
     }
-    // Ink stays preserved in the document when switching back to Photo.
-    assert_eq!(objects(&overlay), 1);
+
+    // On Video, arrows nudge the recording rectangle (not the hidden shape),
+    // and Ctrl+Z / Ctrl+Y / Delete must not mutate or delete hidden ink.
+    let before_sel = selection_and_strip(&overlay).0;
+    assert_eq!(before_sel, Some(Region::Rect(rect(200, 200, 701, 501))));
+    let no_mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
+    let ctrl_mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    assert!(overlay.state.borrow_mut().on_key(VK_RIGHT.0, no_mods));
+    assert_eq!(
+        selection_and_strip(&overlay).0,
+        Some(Region::Rect(rect(201, 200, 702, 501))),
+        "Right arrow on Video must move the selection, not the hidden shape"
+    );
+    overlay
+        .state
+        .borrow_mut()
+        .on_key(u16::from(b'Z'), ctrl_mods);
+    overlay
+        .state
+        .borrow_mut()
+        .on_key(u16::from(b'Y'), ctrl_mods);
+    overlay.state.borrow_mut().on_key(VK_DELETE.0, no_mods);
+    assert_eq!(
+        objects(&overlay),
+        1,
+        "Ctrl+Z / Ctrl+Y / Delete on Video must not mutate hidden Photo ink"
+    );
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        match s.markup.doc.objects().last() {
+            Some((_, snip_draw::Object::Shape(sh))) => assert_eq!(
+                sh.a, shape_origin,
+                "hidden shape position must stay unchanged after Video arrow/undo/delete"
+            ),
+            other => panic!("expected hidden shape to remain intact, got {other:?}"),
+        }
+    }
+
+    // Ink and shape handles are restored when switching back to Photo.
     overlay.state.borrow_mut().switch_video(false);
     {
         let state = overlay.state.borrow();
@@ -769,8 +847,38 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
             super::super::misclick::has_work(s),
             "ink restored when returning to Photo"
         );
+        assert!(
+            s.markup.on_shape_handle(shape_handle),
+            "shape handle active again on Photo"
+        );
     }
     assert_eq!(objects(&overlay), 1);
+
+    // Also verify Pen tool active on Photo -> Video keeps Move cursor and ignores Ctrl+Z.
+    let pen = toolbar_button(&overlay, ControlId::Pen);
+    click_at(&mut overlay, pen);
+    overlay.state.borrow_mut().on_down(at(320, 320));
+    overlay.state.borrow_mut().on_move(at(420, 360), true);
+    overlay.state.borrow_mut().on_up(at(420, 360));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 2);
+    overlay.state.borrow_mut().switch_video(true);
+    assert_eq!(
+        overlay.state.borrow().shape_at(Some(at(450, 350))),
+        Some(Shape::SizeAll),
+        "cursor inside recording zone must be Move when Pen tool was active on Photo"
+    );
+    overlay
+        .state
+        .borrow_mut()
+        .on_key(u16::from(b'Z'), ctrl_mods);
+    assert_eq!(
+        objects(&overlay),
+        2,
+        "Ctrl+Z on Video must not undo hidden Pen stroke"
+    );
+    overlay.state.borrow_mut().switch_video(false);
+    assert_eq!(objects(&overlay), 2);
     overlay.cancel(CloseReason::DisplayChanged);
     let _ = overlay.take_result();
     settle_frames(&mut overlay);
