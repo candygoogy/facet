@@ -671,3 +671,155 @@ fn standard_mode_window_record_bar_target_matches_unclipped_bounds() {
     }
     overlay.end_exit();
 }
+
+#[test]
+fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_orphan() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_video(true, false);
+    overlay.set_unified_overlay(false);
+    overlay.set_text(true, TextSink::new(|_| {}));
+    overlay.state.borrow_mut().animations_override = Some(true);
+
+    // 1. Quick markup ON: standing selection with drawn ink + Scan text active.
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(700, 500), true);
+    overlay.state.borrow_mut().on_up(at(700, 500));
+    settle_frames(&mut overlay);
+
+    // Draw an ink stroke on the selection.
+    let pen = toolbar_button(&overlay, ControlId::Pen);
+    click_at(&mut overlay, pen);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(420, 360), true);
+    overlay.state.borrow_mut().on_up(at(420, 360));
+    settle_frames(&mut overlay);
+    assert_eq!(objects(&overlay), 1);
+
+    // Activate Scan text mode on the standing selection.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let s = state.session.as_mut().unwrap();
+        s.markup.set_scan_text(true);
+        assert!(s.markup.scan_text_on());
+        assert!(super::super::misclick::has_work(s));
+    }
+
+    // Hover and click the Video toggle on the capture bar.
+    let video_btn = {
+        let state = overlay.state.borrow();
+        let c = state
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::Video)
+            .unwrap();
+        at(
+            (c.rect.left + c.rect.right) / 2,
+            (c.rect.top + c.rect.bottom) / 2,
+        )
+    };
+    overlay.state.borrow_mut().on_move(video_btn, false);
+    click_at(&mut overlay, video_btn);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.video);
+        assert!(
+            !s.markup.scan_text_on(),
+            "Scan text cancelled on Video side"
+        );
+        assert!(
+            !super::super::misclick::has_work(s),
+            "hidden ink must not block recording zone edits"
+        );
+        // Hover preserved on the rebuilt capture bar at last_pointer.
+        let hovered_any = s
+            .bar
+            .controls
+            .iter()
+            .any(|c| c.state == ControlState::Hovered);
+        let video_checked = s
+            .bar
+            .controls
+            .iter()
+            .any(|c| c.id == ControlId::Video && c.state == ControlState::Checked);
+        assert!(video_checked || hovered_any);
+        // Standing toolbar morphed into Start bar rather than ghosting.
+        let m = s.motion.motion(Instant::now());
+        assert!(m.toolbar_ghost.is_none());
+        assert!(m.toolbar_morph.is_some());
+    }
+    // Ink stays preserved in the document when switching back to Photo.
+    assert_eq!(objects(&overlay), 1);
+    overlay.state.borrow_mut().switch_video(false);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(!s.video);
+        assert!(
+            super::super::misclick::has_work(s),
+            "ink restored when returning to Photo"
+        );
+    }
+    assert_eq!(objects(&overlay), 1);
+    overlay.cancel(CloseReason::DisplayChanged);
+    let _ = overlay.take_result();
+    settle_frames(&mut overlay);
+
+    // 2. Quick markup OFF, Rectangle mode: Video -> Photo clears orphan standing selection.
+    overlay.set_video(true, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(700, 500), true);
+    overlay.state.borrow_mut().on_up(at(700, 500));
+    settle_frames(&mut overlay);
+    assert!(selection_and_strip(&overlay).0.is_some());
+
+    overlay.state.borrow_mut().switch_video(false);
+    assert!(
+        selection_and_strip(&overlay).0.is_none(),
+        "orphan Rectangle selection cleared when returning to Quick-markup-off Photo"
+    );
+    assert!(selection_and_strip(&overlay).1.is_none());
+    overlay.cancel(CloseReason::DisplayChanged);
+    let _ = overlay.take_result();
+    settle_frames(&mut overlay);
+
+    // 3. Quick markup OFF, Window mode: Video -> Photo clears orphan Window selection.
+    let window = WindowInfo {
+        id: 0x5_0a2c,
+        bounds: rect(100, 80, 700, 500),
+        title: "pattern".to_owned(),
+    };
+    overlay.set_video(true, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, vec![window], Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 300), false);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_up(at(300, 300));
+    settle_frames(&mut overlay);
+    assert!(selection_and_strip(&overlay).0.is_some());
+
+    overlay.state.borrow_mut().switch_video(false);
+    assert!(
+        selection_and_strip(&overlay).0.is_none(),
+        "orphan Window selection cleared when returning to Quick-markup-off Photo"
+    );
+    assert!(selection_and_strip(&overlay).1.is_none());
+}

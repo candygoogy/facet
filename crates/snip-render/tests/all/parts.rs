@@ -100,6 +100,7 @@ struct Frame {
     snap_guides: Option<snip_render::SnapGuides>,
     exiting: bool,
     record_morph: Option<snip_render::RecordMorph>,
+    toolbar_morph: Option<snip_render::StripMorph>,
     exiting_marks_fade: Option<f32>,
 }
 
@@ -137,6 +138,7 @@ impl Frame {
             snap_guides: None,
             exiting: false,
             record_morph: None,
+            toolbar_morph: None,
             exiting_marks_fade: None,
         }
     }
@@ -191,6 +193,7 @@ impl Frame {
                 flyout_blends: self.flyout_blends.clone(),
                 knobs: self.knobs.clone(),
                 record_morph: self.record_morph.clone(),
+                toolbar_morph: self.toolbar_morph.clone(),
                 exiting_marks_fade: self.exiting_marks_fade,
                 ..Motion::SETTLED
             },
@@ -1634,6 +1637,65 @@ fn start_bar_record_morph_paints_identically_by_parts_and_keeps_shared_controls_
         pic_start.pixel(fill_x, fill_y),
         pic_end.pixel(fill_x, fill_y),
     );
+}
+
+#[test]
+fn standing_strip_morph_paints_identically_by_parts() {
+    use snip_render::{RecMic, RecordAction, StartBarState, StripMorph, TextTools, ToolbarKind};
+
+    let zone = Rect {
+        left: 160,
+        top: 120,
+        right: 680,
+        bottom: 420,
+    };
+    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(at(zone.left, zone.top)),
+        Pointer::Move(at(zone.right - 1, zone.bottom - 1)),
+        Pointer::Up(at(zone.right - 1, zone.bottom - 1)),
+    ]);
+    let markup = snip_render::markup_toolbar(
+        ToolbarKind::Overlay,
+        125,
+        snip_draw::Tool::Select,
+        &snip_draw::default_style(),
+        false,
+        false,
+        TextTools::Off,
+        RecordAction::Hidden,
+    );
+    let pos = snip_render::place_toolbar(zone, markup.rect.size(), MONITOR, 10);
+    let markup = Arc::new(markup.translate(pos.x, pos.y));
+    let start = snip_render::start_bar(
+        zone,
+        MONITOR,
+        125,
+        &StartBarState {
+            size: snip_geometry::Size { w: 520, h: 300 },
+            system_sound: true,
+            mic: RecMic::Off,
+        },
+    );
+
+    let frame_at = |t: f32| Frame {
+        strip: Some(start.clone()),
+        toolbar_morph: Some(StripMorph {
+            from: Arc::clone(&markup),
+            t,
+        }),
+        ..selected.clone()
+    };
+    let settled = Frame {
+        strip: Some(start.clone()),
+        toolbar_morph: None,
+        ..selected.clone()
+    };
+
+    let seq = [frame_at(0.0), frame_at(0.35), frame_at(0.70), settled];
+    for pair in seq.windows(2) {
+        let changed = check(&pair[0], &pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+    }
 }
 
 #[test]

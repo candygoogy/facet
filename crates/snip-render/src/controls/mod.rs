@@ -90,13 +90,13 @@ pub use menu::{BarResponse, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
     Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, LENS, LOUPE, MARKS_EXIT_MS, MENU, MORPH,
-    Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph, TIP, TOOLBAR_SLIDE_DIP,
-    flyout_opening, quick_leave, same_flyout,
+    Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph, StripMorph, TIP,
+    TOOLBAR_SLIDE_DIP, flyout_opening, quick_leave, same_flyout,
 };
 pub use paint::bar_appearing;
 pub(crate) use paint::{
     LABEL_SHADOW_PX, label_rect, paint_bar_moving, paint_main_bar, paint_passing_label,
-    paint_record_morph,
+    paint_record_morph, paint_strip_morph,
 };
 pub use paint::{paint_bar, paint_bar_with, paint_command_row};
 pub use record_bar::{

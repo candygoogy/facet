@@ -21,7 +21,7 @@ use crate::controls::{
     TextTools, ToolbarKind, Tooltip, WordLines, bar_appearing, glow_reach_px, label_rect,
     markup_toolbar, paint_bar_moving, paint_chip_in, paint_extractor_glow, paint_flyout_in,
     paint_hint_with, paint_key_tips, paint_main_bar, paint_passing_label, paint_record_morph,
-    paint_text_highlights, paint_tooltip_with, place_toolbar,
+    paint_strip_morph, paint_text_highlights, paint_tooltip_with, place_toolbar,
 };
 use crate::draw::{
     Backing, ViewTransform, in_order, paint_document, paint_objects, paint_selection_frame,
@@ -1113,38 +1113,37 @@ fn paint_overlay_in(
             });
         });
     }
-    if let Some(strip) = view.strip
-        && touches(grow_px(
-            strip.rect,
-            dip_to_px(BAR_REACH_DIP, strip.scale_percent),
-        ))
-    {
-        // The toolbar only blends its buttons; it has no menu to reveal, so the same motion
-        // serves. While it enters it fades in and slides from the selection's side; its
-        // acrylic is made where it ends and moves with it.
-        let paint = |p: &mut Painter<'_>| {
-            paint_bar_moving(
-                p,
-                strip,
-                view.dark,
-                accent,
-                view.focus,
-                m,
-                view.backdrop,
-                under,
-            );
-        };
-        match m.toolbar_entrance {
-            Some(e) if e.opacity <= 0.0 => {}
-            Some(e) => {
-                let dy = toolbar_offset(strip, drawing_clip(&shape), e.slide);
-                let reach = RectF::from(grow_px(
-                    strip.rect,
-                    dip_to_px(BAR_REACH_DIP, strip.scale_percent),
-                ));
-                p.translate(0.0, dy, |p| p.opacity_within(reach, e.opacity, paint));
+    if let Some(strip) = view.strip {
+        let strip_reach = dip_to_px(BAR_REACH_DIP, strip.scale_percent);
+        if let Some(morph) = &m.toolbar_morph {
+            if touches(grow_px(morph.from.rect.union(&strip.rect), strip_reach)) {
+                paint_strip_morph(p, morph, strip, view.dark, accent, view.backdrop, under);
             }
-            None => paint(p),
+        } else if touches(grow_px(strip.rect, strip_reach)) {
+            // The toolbar only blends its buttons; it has no menu to reveal, so the same motion
+            // serves. While it enters it fades in and slides from the selection's side; its
+            // acrylic is made where it ends and moves with it.
+            let paint = |p: &mut Painter<'_>| {
+                paint_bar_moving(
+                    p,
+                    strip,
+                    view.dark,
+                    accent,
+                    view.focus,
+                    m,
+                    view.backdrop,
+                    under,
+                );
+            };
+            match m.toolbar_entrance {
+                Some(e) if e.opacity <= 0.0 => {}
+                Some(e) => {
+                    let dy = toolbar_offset(strip, drawing_clip(&shape), e.slide);
+                    let reach = RectF::from(grow_px(strip.rect, strip_reach));
+                    p.translate(0.0, dy, |p| p.opacity_within(reach, e.opacity, paint));
+                }
+                None => paint(p),
+            }
         }
     }
     // A flyout that closed fades out and slides back, under the one open.
@@ -1990,10 +1989,17 @@ fn bar_areas(view: &OverlayView<'_>) -> [Option<Rect>; BAR_AREAS] {
         m.bar_morph
             .as_ref()
             .map(|morph| grow_px(morph.from.rect, reach)),
-        // Combined capture mode's standing mark-up toolbar morphing into the record bar.
+        // Combined capture mode's or standard mode's standing toolbar morphing into the record bar.
         m.record_morph
             .as_ref()
             .map(|morph| grow_px(morph.from.rect.union(&morph.to.rect), reach)),
+        // Standing toolbar morphing in place between Quick mark-up and Start bar.
+        m.toolbar_morph.as_ref().map(|morph| {
+            let area = view
+                .strip
+                .map_or(morph.from.rect, |s| morph.from.rect.union(&s.rect));
+            grow_px(area, reach)
+        }),
     ]
 }
 
@@ -2009,7 +2015,7 @@ fn picker_rect(monitor: &Monitor) -> Rect {
 }
 
 /// How many areas [`bar_areas`] tells.
-const BAR_AREAS: usize = 14;
+const BAR_AREAS: usize = 15;
 
 /// Where a QR chip paints, shadow included.
 fn chip_area(c: &Chip) -> Rect {
@@ -2099,6 +2105,10 @@ pub fn motion_hash(m: &Motion, h: &mut DefaultHasher) {
                 morph.t.to_bits(),
             )
         })
+        .hash(h);
+    m.toolbar_morph
+        .as_ref()
+        .map(|morph| (morph.from.rect, morph.t.to_bits()))
         .hash(h);
     m.exiting_marks_fade.map(f32::to_bits).hash(h);
 }
