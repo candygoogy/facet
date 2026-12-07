@@ -190,7 +190,34 @@ type ReplySink = Box<dyn FnOnce(Result<VideoReply, IpcError>, Option<u32>) + Sen
 struct Job {
     pipe: String,
     request: VideoRequest,
+    enqueued: Instant,
     reply: ReplySink,
+}
+
+/// Decrements a morph-aligned `bar_reveal_delay_ms` by `elapsed_ms` while preserving a
+/// non-zero minimum (`1` ms) whenever a morph reveal was originally requested, so a slow
+/// helper launch still uses `MorphReveal` (1-frame prime + in-place cross-fade) without
+/// pushing reveal past the overlay's hold deadline.
+pub(crate) fn adjust_reveal_delay(delay_ms: u32, elapsed_ms: u32) -> u32 {
+    if delay_ms == 0 {
+        0
+    } else {
+        delay_ms.saturating_sub(elapsed_ms).max(1)
+    }
+}
+
+/// Returns `request` with any `Start` job's `bar_reveal_delay_ms` adjusted by `elapsed`
+/// spent waiting for the helper's pipe to appear.
+fn request_after_wait(request: &VideoRequest, elapsed: Duration) -> VideoRequest {
+    match request {
+        VideoRequest::Start { job } if job.bar_reveal_delay_ms > 0 => {
+            let mut adjusted = job.clone();
+            let wait_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+            adjusted.bar_reveal_delay_ms = adjust_reveal_delay(job.bar_reveal_delay_ms, wait_ms);
+            VideoRequest::Start { job: adjusted }
+        }
+        other => other.clone(),
+    }
 }
 
 /// The one worker that sends to the helper: requests go out in the order they were made
@@ -209,6 +236,7 @@ pub fn send_to_helper(
     let job = Job {
         pipe: video_pipe_name(core_pipe),
         request: r,
+        enqueued: Instant::now(),
         reply: Box::new(reply),
     };
     let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
@@ -252,18 +280,14 @@ fn deliver(job: Job) {
         VideoRequest::OpenClip { .. } | VideoRequest::Stop
     );
     let result = loop {
-        let sent = send_as_with::<VideoProtocol>(
-            &job.pipe,
-            &job.request,
-            send_timeout_ms(&job.request),
-            |pid| {
-                server = Some(pid);
-                if front {
-                    // SAFETY: plain call; it fails harmlessly when Core holds no such right.
-                    let _ = unsafe { AllowSetForegroundWindow(pid) };
-                }
-            },
-        );
+        let req = request_after_wait(&job.request, job.enqueued.elapsed());
+        let sent = send_as_with::<VideoProtocol>(&job.pipe, &req, send_timeout_ms(&req), |pid| {
+            server = Some(pid);
+            if front {
+                // SAFETY: plain call; it fails harmlessly when Core holds no such right.
+                let _ = unsafe { AllowSetForegroundWindow(pid) };
+            }
+        });
         match sent {
             Err(IpcError::NoServer) if Instant::now() < until => std::thread::sleep(PIPE_RETRY),
             other => break other,
@@ -311,5 +335,49 @@ mod tests {
         let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(r, Err(IpcError::NoServer));
         assert!(started.elapsed() >= PIPE_APPEARS);
+    }
+
+    #[test]
+    fn pipe_wait_subtracts_elapsed_time_from_reveal_delay_and_clamps_to_one() {
+        assert_eq!(adjust_reveal_delay(0, 50), 0);
+        assert_eq!(adjust_reveal_delay(195, 45), 150);
+        assert_eq!(adjust_reveal_delay(195, 195), 1);
+        assert_eq!(adjust_reveal_delay(195, 400), 1);
+
+        let job = snip_ipc::RecordJob {
+            target: snip_ipc::Target::Zone {
+                monitor: snip_ipc::PixelRect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                rect: snip_ipc::PixelRect {
+                    left: 100,
+                    top: 100,
+                    right: 740,
+                    bottom: 460,
+                },
+            },
+            fps: 60,
+            system_sound: true,
+            microphone: false,
+            pointer: true,
+            countdown: true,
+            out_path: PathBuf::from(r"D:\Recordings\clip.mp4"),
+            thumbnail_path: PathBuf::from(r"D:\Data\clip.png"),
+            review: true,
+            from_start_bar: true,
+            bar_reveal_delay_ms: 195,
+        };
+        let req = VideoRequest::Start { job };
+        match request_after_wait(&req, Duration::from_millis(60)) {
+            VideoRequest::Start { job } => assert_eq!(job.bar_reveal_delay_ms, 135),
+            other => panic!("expected Start, got {other:?}"),
+        }
+        match request_after_wait(&req, Duration::from_millis(260)) {
+            VideoRequest::Start { job } => assert_eq!(job.bar_reveal_delay_ms, 1),
+            other => panic!("expected Start, got {other:?}"),
+        }
     }
 }

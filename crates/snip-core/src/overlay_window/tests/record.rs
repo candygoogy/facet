@@ -522,3 +522,152 @@ fn cancel_record_hold_ends_morph_immediately_without_waiting_min_hold() {
     }
     overlay.end_exit();
 }
+
+#[test]
+fn standard_mode_start_bar_uses_record_morph_and_reveal_delay() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_video(true, true);
+    overlay.set_unified_overlay(false);
+    overlay.set_record_countdown(true);
+    overlay.state.borrow_mut().animations_override = Some(true);
+
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert!(overlay.on_record_side());
+
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+
+    let start_btn = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start_btn);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Record(_), _))
+    ));
+    assert!(overlay.take_record_from_start_bar());
+    assert_eq!(overlay.take_record_bar_reveal_delay_ms(), 195);
+    {
+        let state = overlay.state.borrow();
+        let exit = state.exit.as_ref().expect("record hand-off exit");
+        assert!(exit.record_handoff);
+        assert!(exit.held.is_some());
+        assert!(exit.min_hold.is_some());
+        let morph = exit.record_morph.as_ref().expect("Start bar pill morph");
+        assert!(
+            morph
+                .from
+                .controls
+                .iter()
+                .any(|c| c.id == ControlId::RecStart)
+        );
+        assert!(morph.to.controls.iter().any(|c| c.id == ControlId::RecStop));
+        assert!(exit.marks_exit.is_some());
+    }
+
+    // Countdown arriving early clamps held to min_hold (220 ms) rather than cutting off
+    // exiting_marks_fade (167 ms) or the pill morph.
+    overlay.release_record_hold();
+    {
+        let state = overlay.state.borrow();
+        let exit = state.exit.as_ref().expect("still holding through morph");
+        assert!(exit.held.is_some());
+        assert_eq!(exit.held, exit.min_hold);
+    }
+
+    // On failure, cancel_record_hold clears the morph immediately.
+    overlay.cancel_record_hold();
+    if let Some(exit) = overlay.state.borrow().exit.as_ref() {
+        assert!(exit.held.is_none());
+        assert!(exit.record_morph.is_none());
+    }
+    overlay.end_exit();
+
+    // With animations off, Start hides immediately with reveal delay 0 and leaves WDA alone.
+    overlay.state.borrow_mut().animations_override = Some(false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+    let start_btn = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start_btn);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Record(_), _))
+    ));
+    assert_eq!(overlay.take_record_bar_reveal_delay_ms(), 0);
+    let state = overlay.state.borrow();
+    assert!(state.exit.is_none());
+    for w in &state.windows {
+        assert_eq!(affinity(w.hwnd), WDA_NONE.0);
+    }
+}
+
+#[test]
+fn standard_mode_window_record_bar_target_matches_unclipped_bounds() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_video(true, true);
+    overlay.set_unified_overlay(false);
+    overlay.set_record_countdown(true);
+    overlay.state.borrow_mut().animations_override = Some(true);
+
+    // Overhanging window (extends slightly past monitor's left edge, e.g. maximized frame).
+    let overhang = rect(-8, 80, 700, 500);
+    let window = WindowInfo {
+        id: 0x5_0a2c,
+        bounds: overhang,
+        title: "overhanging".to_owned(),
+    };
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, vec![window], Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 300), false);
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_up(at(300, 300));
+    settle_frames(&mut overlay);
+
+    let start_btn = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start_btn);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((
+            OverlayResult::Record(crate::record_flow::RecordSelection::Window { .. }),
+            _
+        ))
+    ));
+    let expected = snip_render::record_bar_counting(
+        overhang,
+        rect(0, 0, 1280, 720),
+        100,
+        &snip_render::RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: snip_render::RecMic::Off,
+        },
+    );
+    {
+        let state = overlay.state.borrow();
+        let morph = state
+            .exit
+            .as_ref()
+            .and_then(|e| e.record_morph.as_ref())
+            .expect("window recording morph");
+        assert_eq!(
+            morph.to.rect, expected.rect,
+            "Window morph target must use unclipped bounds matching facet-video's geo_of"
+        );
+    }
+    overlay.end_exit();
+}

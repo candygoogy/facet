@@ -150,9 +150,10 @@ impl State {
             return;
         };
         let from_start_bar = s.video && !s.unified_overlay;
-        let morph_target = (!from_start_bar && s.markup.shown_toolbar().is_some()).then(|| {
+        let is_window = matches!(selection, RecordSelection::Window { .. });
+        let morph_target = s.markup.shown_toolbar().is_some().then(|| {
             s.markup
-                .record_bar_target(&self.layout, region_bounds(&region))
+                .record_bar_target(&self.layout, region_bounds(&region), is_window)
         });
         if old_exclusion_asked(std::env::var(POPUP_BISECT_VAR).ok().as_deref()) {
             tracing::info!("record: {POPUP_BISECT_VAR}=exclude: the overlay left out of captures");
@@ -162,11 +163,7 @@ impl State {
             }
         }
         self.record_from_start_bar = from_start_bar;
-        self.finish_record_handoff(
-            OverlayResult::Record(selection),
-            from_start_bar,
-            morph_target,
-        );
+        self.finish_record_handoff(OverlayResult::Record(selection), morph_target);
     }
 
     /// A sound switch of the Start bar (`id`) was clicked: it turns over, the job made at

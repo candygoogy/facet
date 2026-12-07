@@ -79,19 +79,19 @@ impl State {
 
     /// Closes the overlay into a recording: when counting down with animations enabled, holds
     /// the dim while:
-    /// - in combined capture mode with a standing mark-up toolbar (`morph_target` `Some`),
-    ///   morphing that toolbar's acrylic pill smoothly into the counting record bar over
-    ///   [`snip_render::RECORD_MORPH_MS`] (220 ms) while retracting/fading the selection frame
-    ///   over [`snip_render::MARKS_EXIT_MS`] (167 ms), and delaying `facet-video.exe`'s
-    ///   settled record bar by [`RECORD_BAR_REVEAL_DELAY_MS`] so it lands pixel-for-pixel;
-    /// - otherwise (dedicated Start bar or instant-record selection), retracting/fading the
-    ///   selection frame into the arriving accent border while fading out the capture bar.
+    /// - with a standing overlay toolbar (`morph_target` `Some` — either combined capture
+    ///   mode's mark-up toolbar or standard mode's Start bar), morphing that toolbar's acrylic
+    ///   pill smoothly into the counting record bar over [`snip_render::RECORD_MORPH_MS`]
+    ///   (220 ms) while retracting/fading the selection frame over
+    ///   [`snip_render::MARKS_EXIT_MS`] (167 ms), and delaying `facet-video.exe`'s settled
+    ///   record bar by [`RECORD_BAR_REVEAL_DELAY_MS`] so it lands pixel-for-pixel;
+    /// - otherwise (instant-record selection without a standing toolbar), retracting/fading
+    ///   the selection frame into the arriving accent border while fading out the capture bar.
     ///
     /// Without a countdown or animations, hides immediately as [`State::finish`].
     pub(super) fn finish_record_handoff(
         &mut self,
         result: OverlayResult,
-        from_start_bar: bool,
         morph_target: Option<(snip_render::Bar, snip_render::RecordBarState)>,
     ) {
         let should_hold = self
@@ -112,8 +112,7 @@ impl State {
         }
         let now = Instant::now();
         let show_capture_bar = !super::misclick::bar_away(&session);
-        let morph = if !from_start_bar
-            && let Some(from) = session.markup.shown_toolbar()
+        let morph = if let Some(from) = session.markup.shown_toolbar()
             && let Some((to, state)) = morph_target
         {
             Some(super::RecordMorphExit {
@@ -130,11 +129,7 @@ impl State {
             Duration::from_millis(snip_render::RECORD_MORPH_MS)
         } else {
             self.record_bar_reveal_delay_ms = 0;
-            if from_start_bar {
-                snip_render::QUICK_LEAVE
-            } else {
-                Duration::from_millis(snip_render::MARKS_EXIT_MS)
-            }
+            Duration::from_millis(snip_render::MARKS_EXIT_MS)
         };
         self.start_exit(
             session,

@@ -1117,12 +1117,17 @@ impl Markup {
     }
 
     /// The counting-down record bar and state at the exact rectangle `facet-video.exe`'s
-    /// `ControlBar` will occupy for `bounds`, used as the target of combined capture mode's
-    /// standing-toolbar morph animation.
+    /// `ControlBar` will occupy for `bounds`, used as the target of the overlay's
+    /// standing-toolbar (mark-up toolbar or Start bar) morph animation.
+    ///
+    /// For `is_window` (`Target::Window`), keeps `bounds` unclipped on the dominant monitor
+    /// to match `facet-video.exe`'s `geo_of` placement even when a window overhangs a screen
+    /// edge.
     pub(crate) fn record_bar_target(
         &self,
         layout: &Layout,
         bounds: Rect,
+        is_window: bool,
     ) -> (Bar, snip_render::RecordBarState) {
         let corner = Point {
             x: bounds.right - 1,
@@ -1131,7 +1136,11 @@ impl Markup {
         let m = layout.nearest(corner);
         let monitors: Vec<Rect> = layout.monitors().iter().map(|m| m.bounds).collect();
         let (m, zone) = match recording_zone(bounds, &monitors) {
-            Some((i, part)) => (layout.monitors().get(i).unwrap_or(m), part),
+            Some((i, part)) => {
+                let m = layout.monitors().get(i).unwrap_or(m);
+                let zone = if is_window { bounds } else { part };
+                (m, zone)
+            }
             None => (m, bounds),
         };
         let area = (self.work_area)(m.bounds);

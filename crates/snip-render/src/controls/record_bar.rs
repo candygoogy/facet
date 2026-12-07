@@ -621,6 +621,205 @@ pub(crate) fn paint_record_bar_insides(
     paint_insides(p, &view);
 }
 
+/// Paints a Start bar (`from`) morphing in place into the counting record bar (`to`) inside
+/// the already-clipped morphing acrylic pill `panel` at eased progress `t` (`0.0..=1.0`).
+///
+/// Shared right-anchored controls (`RecSystemSound`, `RecMicrophone`, dividers, disabled
+/// `RecPause`) and the accent fill of the `Start`/`Stop` button stay at 100 % opacity with
+/// zero mid-morph dip; only the front slot (`RecZoneSize` -> `RecTime`), `Close` -> `Discard`,
+/// and the `Start` -> `Stop` glyph/label cross-fade.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders a partitioned Start-to-Record pill morph frame"
+)]
+pub(crate) fn paint_start_to_record_morph(
+    p: &mut Painter<'_>,
+    from: &Bar,
+    to: &Bar,
+    state: &RecordBarState,
+    panel: RectF,
+    t: f32,
+    dark: bool,
+    accent: [u8; 4],
+) -> bool {
+    let cell = |bar: &Bar, id: ControlId| {
+        bar.controls
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| RectF::from(c.rect))
+    };
+    let (Some(slot), Some(discard), Some(stop)) = (
+        cell(to, ControlId::RecTime),
+        cell(to, ControlId::RecDiscard),
+        cell(to, ControlId::RecStop),
+    ) else {
+        return false;
+    };
+    let Some(stop_ctrl) = to.controls.iter().find(|c| c.id == ControlId::RecStop) else {
+        return false;
+    };
+    let Some(start_ctrl) = from.controls.iter().find(|c| c.id == ControlId::RecStart) else {
+        return false;
+    };
+    let zone_slot = from
+        .controls
+        .iter()
+        .find(|c| matches!(c.id, ControlId::RecZoneSize(_)))
+        .map(|c| RectF::from(c.rect));
+
+    let out_alpha = (1.0 - t * 2.1).clamp(0.0, 1.0);
+    let in_alpha = ((t - 0.28) / 0.72).clamp(0.0, 1.0);
+    let from_dx = panel.right - from.rect.right as f32;
+    let from_dy = panel.top - from.rect.top as f32;
+    let to_dx = panel.right - to.rect.right as f32;
+    let to_dy = panel.top - to.rect.top as f32;
+    let from_left_dx = panel.left - from.rect.left as f32;
+    let to_left_dx = panel.left - to.rect.left as f32;
+
+    let slot_right = slot.right + to_dx;
+    let discard_left = discard.left + to_dx;
+    let stop_left = stop.left + to_dx;
+
+    let front = RectF {
+        left: panel.left,
+        top: panel.top,
+        right: slot_right,
+        bottom: panel.bottom,
+    };
+    let shared = RectF {
+        left: slot_right,
+        top: panel.top,
+        right: discard_left,
+        bottom: panel.bottom,
+    };
+    let swap = RectF {
+        left: discard_left,
+        top: panel.top,
+        right: stop_left,
+        bottom: panel.bottom,
+    };
+    let button = RectF {
+        left: stop_left,
+        top: panel.top,
+        right: panel.right,
+        bottom: panel.bottom,
+    };
+
+    let view = RecordBarView {
+        bar: to,
+        state,
+        since_ms: 0,
+        changed: false,
+        dark,
+        accent,
+        surface: Surface::Solid,
+        focus: None,
+        motion: &Motion::SETTLED,
+        animate: false,
+        handover: None,
+        mic_level: 0.0,
+    };
+    let from_look = Insides {
+        dark,
+        accent,
+        focus: None,
+        motion: &Motion::SETTLED,
+        glyph_fade: None,
+        mark_reach: None,
+    };
+
+    // 1. Shared switches, dividers and disabled Pause stay at 100% opacity anchored to right.
+    p.clip(shared, |p| {
+        p.translate(to_dx, to_dy, |p| paint_insides(p, &view));
+    });
+
+    // 2. Front slot: outgoing zone dimensions and incoming 0:00 clock track the morphing left edge.
+    p.clip(front, |p| {
+        if out_alpha > 0.0
+            && let Some(zone_rect) = zone_slot
+        {
+            p.translate(from_left_dx, from_dy, |p| {
+                p.clip(zone_rect, |p| {
+                    if out_alpha >= 1.0 {
+                        paint_bar_insides(p, from, &from_look);
+                    } else {
+                        p.opacity_within(zone_rect, out_alpha, |p| {
+                            paint_bar_insides(p, from, &from_look);
+                        });
+                    }
+                });
+            });
+        }
+        if in_alpha > 0.0 {
+            p.translate(to_left_dx, to_dy, |p| {
+                if in_alpha >= 1.0 {
+                    paint_time(p, &view, slot, 1.0);
+                } else {
+                    p.opacity_within(slot, in_alpha, |p| {
+                        paint_time(p, &view, slot, 1.0);
+                    });
+                }
+            });
+        }
+    });
+
+    // 3. Close -> Discard button cell cross-fades cleanly in place.
+    p.clip(swap, |p| {
+        if out_alpha > 0.0 {
+            if out_alpha >= 1.0 {
+                p.translate(from_dx, from_dy, |p| paint_bar_insides(p, from, &from_look));
+            } else {
+                p.opacity_within(swap, out_alpha, |p| {
+                    p.translate(from_dx, from_dy, |p| paint_bar_insides(p, from, &from_look));
+                });
+            }
+        }
+        if in_alpha > 0.0 {
+            if in_alpha >= 1.0 {
+                p.translate(to_dx, to_dy, |p| paint_insides(p, &view));
+            } else {
+                p.opacity_within(swap, in_alpha, |p| {
+                    p.translate(to_dx, to_dy, |p| paint_insides(p, &view));
+                });
+            }
+        }
+    });
+
+    // 4. Start -> Stop: keep the accent pill fill at 100% opacity, cross-fading glyph & label only.
+    let scale = to.scale_percent;
+    let stop_shifted = RectF {
+        left: stop.left + to_dx,
+        top: stop.top + to_dy,
+        right: stop.right + to_dx,
+        bottom: stop.bottom + to_dy,
+    };
+    let fill = labelled_fill(stop_shifted, scale);
+    p.clip(button, |p| {
+        let ink =
+            paint_accent_button_from(p, fill, None, ControlState::Normal, accent, dark, scale);
+        if out_alpha > 0.0 {
+            if out_alpha >= 1.0 {
+                paint_labelled_insides(p, fill, start_ctrl.icon, START_LABEL, ink, scale);
+            } else {
+                p.opacity_within(button, out_alpha, |p| {
+                    paint_labelled_insides(p, fill, start_ctrl.icon, START_LABEL, ink, scale);
+                });
+            }
+        }
+        if in_alpha > 0.0 {
+            if in_alpha >= 1.0 {
+                paint_labelled_insides(p, fill, stop_ctrl.icon, STOP_LABEL, ink, scale);
+            } else {
+                p.opacity_within(button, in_alpha, |p| {
+                    paint_labelled_insides(p, fill, stop_ctrl.icon, STOP_LABEL, ink, scale);
+                });
+            }
+        }
+    });
+
+    true
+}
+
 /// The record bar of `view` over its surface: its buttons and the time slot.
 fn paint_insides(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
     let bar = view.bar;

@@ -17,7 +17,8 @@ use super::motion::{
     Entrance, Morph, Motion, RecordMorph, TOOLBAR_SLIDE_DIP, menu_item_state, shown_state,
 };
 use super::record_bar::{
-    STOP_LABEL, paint_instant_record_badge, paint_record_bar_insides, paint_zone_size,
+    STOP_LABEL, paint_instant_record_badge, paint_record_bar_insides, paint_start_to_record_morph,
+    paint_zone_size,
 };
 use super::{Bar, Control, ControlId, ControlState, Menu, paint_copy_glyph};
 use crate::painter::{
@@ -798,10 +799,12 @@ fn switch_span(controls: &[Control]) -> Option<(&Control, &Control)> {
     Some((first, last))
 }
 
-/// Paints the standing mark-up toolbar morphing smoothly into the counting record bar
+/// Paints a standing overlay toolbar (Quick mark-up toolbar in combined capture mode, or
+/// the dedicated Start bar in standard mode) morphing smoothly into the counting record bar
 /// (`morph.t`: 0.0 at `morph.from` to 1.0 at `morph.to`): the acrylic pill interpolates its
-/// bounds using the wider cached shadow/blur, while the right-edge controls stay anchored to
-/// the morphing right edge so the accent "Record" button cross-fades directly into "Stop".
+/// bounds using the wider cached shadow/blur. When morphing from a Start bar, shared right-
+/// anchored controls and the accent fill stay at 100 % opacity while only the front slot,
+/// `Close` -> `Discard`, and `Start` -> `Stop` glyph/label cross-fade.
 #[allow(
     clippy::too_many_arguments,
     reason = "renders a bar morph frame with theme, backdrop and acrylic context"
@@ -834,25 +837,32 @@ pub(crate) fn paint_record_morph(
     painter.morphing_panel(p, panel, wide);
 
     let t = morph.t.clamp(0.0, 1.0);
-    // Outgoing mark-up controls fade cleanly over the first half; incoming record controls
-    // emerge smoothly over the second half, reaching full opacity on landing.
-    let out_alpha = (1.0 - t * 2.1).clamp(0.0, 1.0);
-    let in_alpha = ((t - 0.28) / 0.72).clamp(0.0, 1.0);
-    let from_dx = panel.right - from.rect.right as f32;
-    let from_dy = panel.top - from.rect.top as f32;
-    let to_dx = panel.right - to.rect.right as f32;
-    let to_dy = panel.top - to.rect.top as f32;
-
-    let from_look = Insides {
-        dark,
-        accent,
-        focus: None,
-        motion: &Motion::SETTLED,
-        glyph_fade: None,
-        mark_reach: None,
-    };
+    let from_start_bar = from.controls.iter().any(|c| c.id == ControlId::RecStart);
 
     p.clip(panel, |p| {
+        if from_start_bar
+            && paint_start_to_record_morph(p, from, to, &morph.state, panel, t, dark, accent)
+        {
+            return;
+        }
+        // Outgoing mark-up controls fade cleanly over the first half; incoming record controls
+        // emerge smoothly over the second half, reaching full opacity on landing.
+        let out_alpha = (1.0 - t * 2.1).clamp(0.0, 1.0);
+        let in_alpha = ((t - 0.28) / 0.72).clamp(0.0, 1.0);
+        let from_dx = panel.right - from.rect.right as f32;
+        let from_dy = panel.top - from.rect.top as f32;
+        let to_dx = panel.right - to.rect.right as f32;
+        let to_dy = panel.top - to.rect.top as f32;
+
+        let from_look = Insides {
+            dark,
+            accent,
+            focus: None,
+            motion: &Motion::SETTLED,
+            glyph_fade: None,
+            mark_reach: None,
+        };
+
         if out_alpha > 0.0 {
             let reach = RectF::from(from.rect).grow(painter.px(SHADOW_REACH_DIP));
             p.translate(from_dx, from_dy, |p| {

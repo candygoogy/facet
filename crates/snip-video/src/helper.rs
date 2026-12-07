@@ -14,7 +14,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use snip_geometry::Rect;
-use snip_geometry::video::even_size;
 use snip_ipc::{
     JobError, RecState, RecordJob, Server, StopReason, Target, VideoProtocol, VideoReply,
     VideoRequest, clip_path_allowed, validate, video_pipe_name,
@@ -24,7 +23,7 @@ use snip_media::{
     TOO_SHORT, Ticks,
 };
 use snip_render::window::transient;
-use snip_render::{Backend, RecMic, RecordBarState, Renderer, StartBarState};
+use snip_render::{Backend, RecordBarState, Renderer};
 use snip_win::{Launch as InstanceLaunch, single_instance};
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WPARAM};
@@ -991,20 +990,37 @@ impl App {
             );
             w.close();
         }
+        let entering_countdown = matches!(
+            (&before, &after),
+            (RecState::Idle, RecState::Countdown { .. })
+        );
+        let countdown_now = entering_countdown.then(Instant::now);
+        if let Some(now) = countdown_now {
+            // Create border, countdown and pre-warmed record bar before reporting Countdown
+            // so Core never releases the overlay hand-off hold before the windows exist.
+            self.begin_windows(now);
+        }
         if !quiet || mic_of(&before) != mic_of(&after) {
             link::report(&after);
         }
         if !quiet {
             info!(state = ?after, "state");
         }
-        self.enter(&before, &after);
+        if let Some(now) = countdown_now {
+            self.begin_prepare(now);
+        } else {
+            self.enter(&before, &after);
+        }
         Ok(after)
     }
 
     fn enter(&mut self, before: &RecState, after: &RecState) {
         let now = Instant::now();
         match (before, after) {
-            (RecState::Idle, RecState::Countdown { .. }) => self.begin(now),
+            (RecState::Idle, RecState::Countdown { .. }) => {
+                self.begin_windows(now);
+                self.begin_prepare(now);
+            }
             (RecState::Countdown { .. }, RecState::Recording { .. }) => self.record(now),
             (RecState::Paused { .. }, RecState::Recording { .. }) => {
                 if let Rec::Running(r) = &mut self.rec {
@@ -1033,8 +1049,9 @@ impl App {
         }
     }
 
-    /// A job began: the border and the countdown show, the recorder is prepared.
-    fn begin(&mut self, now: Instant) {
+    /// Creates the border, countdown and record bar windows for a starting job before Core
+    /// hears `RecState::Countdown`.
+    fn begin_windows(&mut self, now: Instant) {
         let Some(job) = self.job.clone() else {
             return;
         };
@@ -1071,33 +1088,36 @@ impl App {
                 }
             }
         }
-        // Coming from the dedicated Start bar, take its place at once and swap into the
-        // record bar; coming from combined capture mode's standing mark-up toolbar, glide
-        // directly in as the counting record bar so no Start bar flashes in between.
+        // Unified MorphReveal hand-off for both standard mode (Start bar) and combined capture
+        // mode: pre-warm the single record-bar window invisibly at alpha 0.0 and reveal in
+        // place as the overlay's 220 ms pill morph settles — zero second-window swap on start
+        // and zero blank first-show acrylic frame.
         self.bar_ready();
-        if let (Some(b), Some(g)) = (&mut self.bar, self.geo) {
-            if job.from_start_bar {
-                let start = StartBarState {
-                    size: even_size(g.zone.size()),
-                    system_sound: job.system_sound,
-                    mic: if job.microphone {
-                        RecMic::On
-                    } else {
-                        RecMic::Off
-                    },
-                };
-                b.take_over(start, now);
-            } else if job.bar_reveal_delay_ms > 0 {
+        if let Some(b) = &mut self.bar {
+            if job.bar_reveal_delay_ms > 0 {
                 b.enter_counting_after(
                     Duration::from_millis(u64::from(job.bar_reveal_delay_ms)),
                     now,
                 );
             } else if job.countdown {
-                b.enter_counting(now);
+                if job.from_start_bar || !self.look.animate {
+                    b.enter_counting_after(Duration::ZERO, now);
+                } else {
+                    b.enter_counting(now);
+                }
+            } else if job.from_start_bar || !self.look.animate {
+                b.show_primed(now);
             } else {
                 b.show(now);
             }
         }
+    }
+
+    /// Starts the countdown clock and spawns the worker thread that prepares the recorder.
+    fn begin_prepare(&mut self, now: Instant) {
+        let Some(job) = self.job.clone() else {
+            return;
+        };
         self.count_start = job.countdown.then_some(now);
         self.ticks = 0;
         self.job_id += 1;
