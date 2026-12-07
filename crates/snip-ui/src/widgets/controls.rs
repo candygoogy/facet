@@ -54,42 +54,23 @@ pub fn shows_focus(handle: &FocusHandle, window: &Window) -> bool {
     handle.is_focused(window) && window.last_input_was_keyboard()
 }
 
-/// One-edge compensated elevation overlay (`ControlElevationBorderBrush` on standard controls:
-/// top edge in dark mode, bottom edge in light mode) stacked over `border_1(p.ctrl_stroke)` so
-/// the combined 1 px edge equals `ControlStrokeColorSecondary` without doubling border thickness.
-pub(crate) fn elevation_overlay(radius: f32, p: &Palette) -> Div {
-    let base = div()
-        .absolute()
-        .top(px(-1.0))
-        .left(px(-1.0))
-        .right(px(-1.0))
-        .bottom(px(-1.0))
-        .rounded(px(radius))
-        .border_color(p.ctrl_elevation_overlay);
-    if p.dark {
-        base.border_t_1()
+/// Lifted tactile bevel on standard controls (`PushButton`, `MenuButton`, `FacetSelect`):
+/// a 1 px top highlight (`p.edge`) and 1 px bottom lip (`p.ctrl_stroke_bottom`) inset inside
+/// `border_1(p.ctrl_stroke)`, flattened to empty on press, disabled, or High Contrast.
+pub(crate) fn control_bevel(p: &Palette) -> Vec<BoxShadow> {
+    if p.high_contrast {
+        Vec::new()
     } else {
-        base.border_b_1()
+        vec![
+            BoxShadow::new(px(0.0), px(1.0), p.edge).inset(),
+            BoxShadow::new(px(0.0), px(-1.0), p.ctrl_stroke_bottom).inset(),
+        ]
     }
 }
 
-/// Bottom-edge overlay for `AccentControlElevationBorderBrush` (`ControlStrokeColorOnAccentSecondary`
-/// along the bottom 1 px in both dark and light modes).
-pub(crate) fn accent_elevation_overlay(radius: f32, p: &Palette) -> Div {
-    div()
-        .absolute()
-        .top(px(-1.0))
-        .left(px(-1.0))
-        .right(px(-1.0))
-        .bottom(px(-1.0))
-        .rounded(px(radius))
-        .border_b_1()
-        .border_color(p.on_accent_elevation_overlay)
-}
-
 /// The accent's surface, the one main action's (a [`ButtonKind::Accent`] push button, home's
-/// split New): WinUI's AccentButton, as the renderer paints it. The flat accent, a faint
-/// 1 px edge and a darker 1 px line along its bottom; no shadow and no glow.
+/// split New): flat accent, a faint 1 px edge and a crisp 1 px darker bevel along its bottom
+/// (omitted in Windows High Contrast).
 pub fn accent_surface<E: Styled>(this: E, p: &Palette) -> E {
     this.bg(p.accent)
         .border_1()
@@ -97,9 +78,13 @@ pub fn accent_surface<E: Styled>(this: E, p: &Palette) -> E {
         .shadow(accent_lip(p))
 }
 
-/// The darker line along the bottom of an accent surface.
+/// The darker line along the bottom of an accent surface (empty in High Contrast).
 fn accent_lip(p: &Palette) -> Vec<BoxShadow> {
-    vec![BoxShadow::new(px(0.0), px(-1.0), p.on_accent_bottom).inset()]
+    if p.high_contrast {
+        Vec::new()
+    } else {
+        vec![BoxShadow::new(px(0.0), px(-1.0), p.on_accent_bottom).inset()]
+    }
 }
 
 /// The veil an accent surface's hover fades in over its gradient, at [`ACCENT_HOVER`] when
@@ -787,10 +772,8 @@ impl RenderOnce for PushButton {
         };
         let veil = accent_veil(&p);
         let veiled = self.kind == ButtonKind::Accent && live && !pressed && lit > 0.0;
-        let show_std_elev =
-            self.kind == ButtonKind::Standard && !disabled && !pressed && !p.high_contrast;
-        let show_accent_elev =
-            self.kind == ButtonKind::Accent && !disabled && !pressed && !p.high_contrast;
+        let show_std_bevel = self.kind == ButtonKind::Standard && !disabled && !pressed;
+        let show_accent_bevel = self.kind == ButtonKind::Accent && !disabled && !pressed;
         div()
             .id(self.id.clone())
             .relative()
@@ -829,8 +812,13 @@ impl RenderOnce for PushButton {
                 ButtonKind::Standard => this
                     .bg(if pressed { p.ctrl_pressed } else { fill })
                     .border_color(p.ctrl_stroke)
+                    .when(show_std_bevel, |this| this.shadow(control_bevel(&p)))
                     .when(live, |this| {
-                        this.active(move |s| s.bg(p.ctrl_pressed).text_color(pressed_std_text))
+                        this.active(move |s| {
+                            s.bg(p.ctrl_pressed)
+                                .shadow(Vec::new())
+                                .text_color(pressed_std_text)
+                        })
                     }),
                 ButtonKind::Accent if disabled => this
                     .bg(p.toggle_on_disabled)
@@ -842,10 +830,12 @@ impl RenderOnce for PushButton {
                     } else {
                         p.on_accent_edge
                     })
+                    .when(show_accent_bevel, |this| this.shadow(accent_lip(&p)))
                     .when(live, |this| {
                         this.active(|s| {
                             s.bg(p.accent_pressed)
                                 .border_color(gpui::transparent_black())
+                                .shadow(Vec::new())
                                 .text_color(p.on_accent_pressed)
                         })
                     })
@@ -870,12 +860,6 @@ impl RenderOnce for PushButton {
                     .when(live, |this| {
                         this.active(move |s| s.bg(p.subtle_pressed).text_color(pressed_link_text))
                     }),
-            })
-            .when(show_std_elev, |this| {
-                this.child(elevation_overlay(radius, &p))
-            })
-            .when(show_accent_elev, |this| {
-                this.child(accent_elevation_overlay(radius, &p))
             })
             .when_some(hover, |this, hover| this.on_hover(set_hover(hover)))
             .when_some(pressed_state.as_ref().filter(|_| live), |this, ps| {

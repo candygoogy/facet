@@ -782,15 +782,13 @@ extra_screenshot = \"F9\"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The navigation is 280 DIPs wide at window widths >= 860 with 4-DIP horizontal pane insets,
-/// 36-DIP items on a 40-DIP pitch, a 3×16 accent pill, and 36-DIP horizontal page padding.
-/// Below 860 DIPs it collapses into `LeftMinimal`: inline nav hides, the page takes full width,
-/// and the 40×36 Hamburger button in the 48-DIP title bar opens a 280-DIP overlay nav pane
-/// that dismisses on Esc or picking a page.
+/// The navigation pane keeps a fixed 220-DIP width below the integrated 48-DIP title bar,
+/// with 40-DIP items (42-DIP pitch), a gliding `NavSelection` card, a 3×16 vertical accent
+/// pill, and 36-DIP horizontal page padding inside the layer (including at narrow widths).
 #[gpui::test]
-fn the_navigation_matches_winui_metrics_and_responsive_width(cx: &mut TestAppContext) {
-    use snip_ui::settings::{NAV_OVERLAY_SELECTOR, NAV_PILL_SELECTOR};
-    use snip_ui::widgets::title_bar::{HAMBURGER_SELECTOR, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR};
+fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContext) {
+    use snip_ui::settings::{NAV_PILL_SELECTOR, NAV_SELECTION_SELECTOR};
+    use snip_ui::widgets::title_bar::{TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR};
 
     let core = FakeCore::start();
     let (dir, path) = scratch("nav-width", None);
@@ -801,26 +799,29 @@ fn the_navigation_matches_winui_metrics_and_responsive_width(cx: &mut TestAppCon
         .debug_bounds(TITLE_BAR_SELECTOR)
         .expect("integrated 48-DIP title bar");
     assert_eq!(f32::from(tb.size.height), TITLE_BAR_HEIGHT);
-    assert!(
-        cx.debug_bounds(HAMBURGER_SELECTOR).is_none(),
-        "no hamburger when expanded (>= 860)"
-    );
 
-    // At 1000 DIPs (>= 860): 280-DIP pane with 4-DIP insets -> item spans 4..276, below 48-DIP bar.
+    // Fixed 220-DIP pane with 10-DIP insets -> item spans 10..210, below 48-DIP bar,
+    // 40-DIP item height, 42-DIP pitch, gliding NavSelection card, 3×16 accent pill.
     let general = cx
         .debug_bounds(leak(nav_selector(Page::General)))
         .expect("a General item");
     let keys = cx
         .debug_bounds(leak(nav_selector(Page::Shortcuts)))
         .expect("a Shortcuts item");
-    assert_eq!(f32::from(general.left()), 4.0);
-    assert_eq!(f32::from(general.right()), 276.0);
+    assert_eq!(f32::from(general.left()), 10.0);
+    assert_eq!(f32::from(general.right()), 210.0);
     assert!(
         f32::from(general.top()) >= TITLE_BAR_HEIGHT,
         "nav starts below 48-DIP title bar: {general:?}"
     );
-    assert_eq!(f32::from(general.size.height), 36.0);
-    assert_eq!(f32::from(keys.top() - general.top()), 40.0);
+    assert_eq!(f32::from(general.size.height), 40.0);
+    assert_eq!(f32::from(keys.top() - general.top()), 42.0);
+
+    let sel = cx
+        .debug_bounds(NAV_SELECTION_SELECTOR)
+        .expect("the gliding navigation selection card");
+    assert_eq!(sel.top(), general.top());
+    assert_eq!(f32::from(sel.size.height), 40.0);
 
     let pill = cx
         .debug_bounds(NAV_PILL_SELECTOR)
@@ -828,96 +829,46 @@ fn the_navigation_matches_winui_metrics_and_responsive_width(cx: &mut TestAppCon
     assert_eq!(f32::from(pill.size.width), 3.0);
     assert_eq!(f32::from(pill.size.height), 16.0);
 
-    // Page padding is 36 DIPs inside the layer (1-DIP left border at x = 280).
+    // Page padding is 36 DIPs inside the layer (1-DIP left border at x = 220).
     let title = cx
         .debug_bounds(leak(page_selector(Page::General)))
         .expect("the General title block");
-    assert_eq!(f32::from(title.left()), 281.0);
+    assert_eq!(f32::from(title.left()), 221.0);
     let summary = cx
         .debug_bounds(leak(setting_selector("general.summary.card")))
         .or_else(|| cx.debug_bounds(leak(setting_selector("general.tray_icon"))));
     if let Some(card) = summary {
         assert!(
-            f32::from(card.left()) >= 281.0 + 36.0,
+            f32::from(card.left()) >= 221.0 + 36.0,
             "content respects 36-DIP page padding: {card:?}"
         );
     }
 
-    // Below 860 DIPs: LeftMinimal collapses inline nav; page takes full width (left == 0);
-    // hamburger appears in the title bar and opens the 280-DIP overlay nav pane.
+    // Narrow window (760 DIPs): sidebar stays visible at 220 DIPs (no LeftMinimal collapse).
     cx.simulate_resize(size(px(760.0), px(700.0)));
     draw(cx);
-    assert!(
-        cx.debug_bounds(leak(nav_selector(Page::General))).is_none(),
-        "inline nav collapses below 860 DIPs"
-    );
-    let minimal_title = cx
+    let general_narrow = cx
+        .debug_bounds(leak(nav_selector(Page::General)))
+        .expect("fixed 220-DIP nav stays visible at 760 DIPs");
+    assert_eq!(f32::from(general_narrow.left()), 10.0);
+    assert_eq!(f32::from(general_narrow.right()), 210.0);
+    let narrow_title = cx
         .debug_bounds(leak(page_selector(Page::General)))
-        .expect("General title in LeftMinimal");
-    assert_eq!(
-        f32::from(minimal_title.left()),
-        0.0,
-        "layer spans full width in LeftMinimal"
-    );
-    let ham = cx
-        .debug_bounds(HAMBURGER_SELECTOR)
-        .expect("hamburger button in LeftMinimal title bar");
-    cx.simulate_click(ham.center(), Modifiers::default());
-    draw(cx);
-    let overlay = cx
-        .debug_bounds(NAV_OVERLAY_SELECTOR)
-        .expect("overlay nav pane opens on hamburger click");
-    assert_eq!(f32::from(overlay.size.width), 280.0);
+        .expect("General title stays beside fixed 220-DIP nav");
+    assert_eq!(f32::from(narrow_title.left()), 221.0);
 
-    // Clicking the scrim directly over a visible switch on General closes the overlay pane
-    // WITHOUT bleeding through to toggle that switch.
-    assert!(!path.exists(), "no settings written before scrim click");
-    let tray_switch = cx
-        .debug_bounds(leak(setting_selector("general.tray_icon")))
-        .expect("tray icon switch behind scrim");
-    assert!(
-        f32::from(tray_switch.center().x) > 280.0,
-        "tray icon switch sits in the scrim region to the right of the 280-DIP overlay pane"
-    );
-    cx.simulate_click(tray_switch.center(), Modifiers::default());
-    cx.executor().advance_clock(Duration::from_millis(200));
-    draw(cx);
-    assert!(
-        cx.debug_bounds(NAV_OVERLAY_SELECTOR).is_none(),
-        "clicking scrim dismisses overlay nav pane"
-    );
-    assert!(
-        !path.exists(),
-        "scrim click must not bleed through to toggle the switch behind it"
-    );
-
-    // Re-open, then Esc dismisses the overlay pane.
-    cx.simulate_click(ham.center(), Modifiers::default());
-    cx.executor().advance_clock(Duration::from_millis(200));
-    draw(cx);
-    assert!(cx.debug_bounds(NAV_OVERLAY_SELECTOR).is_some());
-    cx.simulate_keystrokes("escape");
-    draw(cx);
-    assert!(
-        cx.debug_bounds(NAV_OVERLAY_SELECTOR).is_none(),
-        "Esc dismisses overlay nav pane"
-    );
-
-    // Re-open and pick Shortcuts: switches page and dismisses overlay pane.
-    cx.simulate_click(ham.center(), Modifiers::default());
-    cx.executor().advance_clock(Duration::from_millis(200));
-    draw(cx);
+    // Picking Shortcuts switches page and glides both NavSelection and NavPill to Shortcuts.
     let shortcuts_item = cx
         .debug_bounds(leak(nav_selector(Page::Shortcuts)))
-        .expect("Shortcuts item inside overlay nav");
+        .expect("Shortcuts nav item");
     cx.simulate_click(shortcuts_item.center(), Modifiers::default());
-    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.executor().advance_clock(Duration::from_millis(350));
     draw(cx);
     assert!(shown(cx, Page::Shortcuts), "picking item switches page");
-    assert!(
-        cx.debug_bounds(NAV_OVERLAY_SELECTOR).is_none(),
-        "picking item closes overlay nav pane"
-    );
+    let sel_after = cx
+        .debug_bounds(NAV_SELECTION_SELECTOR)
+        .expect("gliding nav selection after switch");
+    assert_eq!(sel_after.top(), shortcuts_item.top());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

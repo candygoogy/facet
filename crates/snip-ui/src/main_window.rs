@@ -28,7 +28,7 @@ use gpui::{
 
 use crate::client::{CoreLink, SettingsStore};
 use crate::home::Home;
-use crate::settings::{BACK, BACK_SELECTOR, SettingsWindow, is_nav_minimal};
+use crate::settings::{BACK, BACK_SELECTOR, SettingsWindow};
 use crate::theme::palette;
 use crate::widgets::drill::{self, Drill, Pose};
 use crate::widgets::motion::decelerate_at;
@@ -321,13 +321,6 @@ impl MainWindow {
                 }
             }
         }
-        let target_width = f32::from(self.sizes[view.ix()].width);
-        let resize_will_widen = !window.is_maximized() && !window.is_fullscreen();
-        let settings_width = if resize_will_widen {
-            target_width
-        } else {
-            f32::from(window.viewport_size().width)
-        };
         match view {
             View::Home => {
                 let made = self.home.is_some();
@@ -347,9 +340,7 @@ impl MainWindow {
                     if made {
                         s.entered(window, cx);
                     }
-                    if !is_nav_minimal(settings_width) {
-                        s.focus_nav(window, cx);
-                    }
+                    s.focus_nav(window, cx);
                     s.drill_in(motion.then_some(now), cx);
                 });
             }
@@ -463,25 +454,21 @@ impl MainWindow {
         }
     }
 
-    /// Esc and Alt+Left in Settings: dismiss an open `LeftMinimal` overlay pane first;
-    /// otherwise return to Home, unless something inside took the key first (an open menu closes
-    /// on Esc and keeps it) or a shortcut is being recorded.
+    /// Esc and Alt+Left in Settings return to Home, unless something inside took the key first
+    /// (an open menu closes on Esc and keeps it) or a shortcut is being recorded.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
-        let is_esc = k.key == "escape" && k.modifiers == Modifiers::none();
-        let back = is_esc || (k.key == "left" && k.modifiers == Modifiers::alt());
+        let back = (k.key == "escape" && k.modifiers == Modifiers::none())
+            || (k.key == "left" && k.modifiers == Modifiers::alt());
         if !back || self.view != View::Settings {
             return;
         }
-        if let Some(settings) = &self.settings {
-            if settings.read(cx).recording(cx) {
-                return;
-            }
-            if is_esc && settings.read(cx).is_pane_open() {
-                cx.stop_propagation();
-                settings.update(cx, |s, cx| s.close_pane(cx));
-                return;
-            }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.read(cx).recording(cx))
+        {
+            return;
         }
         cx.stop_propagation();
         self.show(View::Home, window, cx);
@@ -514,17 +501,6 @@ fn apply(area: Area, hwnd: Option<isize>, window: &mut Window, cx: &App) {
                 .detach();
         }
         None => window.resize(size(px(area.w), px(area.h))),
-    }
-}
-
-/// Converts a window-resize glide's target width back to DIPs. Native Win32 glides store
-/// `Area` in physical client pixels (`(dip * scale).round()`), whereas headless test glides
-/// store DIPs directly.
-fn glide_target_dip_width(glide: &Glide, scale_factor: f32) -> f32 {
-    if glide.hwnd.is_some() {
-        glide.to.w / scale_factor.max(1.0)
-    } else {
-        glide.to.w
     }
 }
 
@@ -564,31 +540,6 @@ impl Render for MainWindow {
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
         let body_height = (f32::from(viewport.height) - TITLE_BAR_HEIGHT).max(0.0);
-        // On real Windows windows `viewport_size()` is always the client DIP width (matching
-        // `Settings`); on GPUI's headless `TestPlatform`, `window.resize()` updates `bounds()`
-        // without firing a viewport resize event, so fall back to `bounds().size.width` there.
-        let layout_w = if crate::app::hwnd(window).is_some() {
-            width
-        } else {
-            f32::from(window.bounds().size.width)
-        };
-        // While a window-size glide is still growing the window up to Settings' width, judge
-        // LeftMinimal against the final DIP width so Settings doesn't flash collapsed during
-        // drill-in (nor falsely stay expanded at 125%–200% DPI when `g.to.w` is in physical px).
-        let scale = window.scale_factor();
-        let effective_width = self
-            .glide
-            .as_ref()
-            .filter(|_| self.view == View::Settings)
-            .map_or(layout_w, |g| layout_w.max(glide_target_dip_width(g, scale)));
-        if let Some(settings) = &self.settings {
-            let override_w = if self.view == View::Settings {
-                Some(effective_width)
-            } else {
-                None
-            };
-            settings.update(cx, |s, _| s.set_min_width_override(override_w));
-        }
         let p = palette(cx);
 
         // Fixed 48-DIP TitleBar outside the drill-in inset pose so chrome never shifts/scales.
@@ -603,21 +554,11 @@ impl Render for MainWindow {
             }),
             View::Settings => NATIVE_CAPTION.then(|| {
                 let me_back = cx.weak_entity();
-                let mut bar = TitleBar::new("main-title-bar-settings", "Settings").back(
-                    BACK,
-                    BACK_SELECTOR,
-                    move |_, window, cx| {
+                TitleBar::new("main-title-bar-settings", "Settings")
+                    .back(BACK, BACK_SELECTOR, move |_, window, cx| {
                         let _ = me_back.update(cx, |this, cx| this.show(View::Home, window, cx));
-                    },
-                );
-                if is_nav_minimal(effective_width)
-                    && let Some(settings) = self.settings.clone()
-                {
-                    bar = bar.hamburger(move |_, window, cx| {
-                        settings.update(cx, |s, cx| s.toggle_pane(window, cx));
-                    });
-                }
-                bar.into_any_element()
+                    })
+                    .into_any_element()
             }),
         };
 
@@ -661,53 +602,5 @@ impl Render for MainWindow {
                     .child(current),
             )
             .child(tip_trail())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glide_target_dip_width_converts_physical_pixels_at_high_dpi() {
-        let now = Instant::now();
-        let native_150 = Glide {
-            from: Area {
-                x: 0.0,
-                y: 0.0,
-                w: 990.0,
-                h: 660.0,
-            },
-            to: Area {
-                x: 0.0,
-                y: 0.0,
-                w: 1050.0, // 700 DIP at 150 % DPI
-                h: 1050.0,
-            },
-            since: now,
-            hwnd: Some(1),
-        };
-        assert_eq!(glide_target_dip_width(&native_150, 1.5), 700.0);
-        assert!(is_nav_minimal(glide_target_dip_width(&native_150, 1.5)));
-
-        let native_200 = Glide {
-            to: Area {
-                w: 1400.0, // 700 DIP at 200 % DPI
-                ..native_150.to
-            },
-            ..native_150
-        };
-        assert_eq!(glide_target_dip_width(&native_200, 2.0), 700.0);
-        assert!(is_nav_minimal(glide_target_dip_width(&native_200, 2.0)));
-
-        let headless = Glide {
-            to: Area {
-                w: 1000.0, // DIPs directly when hwnd is None
-                ..native_150.to
-            },
-            hwnd: None,
-            ..native_150
-        };
-        assert_eq!(glide_target_dip_width(&headless, 2.0), 1000.0);
     }
 }

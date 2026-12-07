@@ -233,13 +233,9 @@ pub struct Palette {
     pub ctrl_disabled: Hsla,
     /// A control's edge (`ControlStrokeColorDefault`).
     pub ctrl_stroke: Hsla,
-    /// A control's elevation stroke (`ControlStrokeColorSecondary`: top in dark, bottom in light).
-    pub ctrl_stroke_2: Hsla,
-    /// Compensated 1 px overlay colour stacked over [`Palette::ctrl_stroke`] to reproduce
-    /// `ControlElevationBorderBrush` (`border_t_1` in dark, `border_b_1` in light) without
-    /// doubling border thickness: `(a2 - a1) / (1 - a1)` = white `0.0252` dark, black `0.1085` light.
-    pub ctrl_elevation_overlay: Hsla,
-    /// A control's secondary bottom stroke (still used by dashed empty keycaps).
+    /// A control's top inner highlight (`BoxShadow` inset bevel at rest/hover).
+    pub edge: Hsla,
+    /// A control's bottom inner bevel (`BoxShadow` inset bevel at rest/hover; also dashed keycaps).
     pub ctrl_stroke_bottom: Hsla,
     /// Focused text/input field fill (`ControlFillColorInputActive`).
     pub input_active: Hsla,
@@ -268,8 +264,6 @@ pub struct Palette {
     pub on_accent_edge: Hsla,
     /// The 1 px darker line along an accent button's bottom (`ControlStrokeColorOnAccentSecondary`).
     pub on_accent_bottom: Hsla,
-    /// Overlay colour for the bottom 1 px of `AccentControlElevationBorderBrush` (`border_b_1`).
-    pub on_accent_elevation_overlay: Hsla,
     /// The edge of a field the accent marks (an armed delay).
     pub accent_edge: Hsla,
     /// The accent fill under the pointer (`AccentFillColorSecondary`).
@@ -408,14 +402,13 @@ impl Palette {
                 cap_stroke: rgba_u8(keycap::DARK.edge),
                 cap_lip: rgba_u8(keycap::DARK.lip),
                 cap_text: rgba_u8(keycap::DARK.text),
-                ctrl: argb(0x0FFF_FFFF),
-                ctrl_hover: argb(0x15FF_FFFF),
-                ctrl_pressed: argb(0x08FF_FFFF),
+                ctrl: white(0.065),
+                ctrl_hover: white(0.085),
+                ctrl_pressed: white(0.035),
                 ctrl_disabled: argb(0x0BFF_FFFF),
-                ctrl_stroke: argb(0x12FF_FFFF),
-                ctrl_stroke_2: argb(0x18FF_FFFF),
-                ctrl_elevation_overlay: white(0.0252),
-                ctrl_stroke_bottom: white(0.045),
+                ctrl_stroke: white(0.075),
+                edge: white(0.11),
+                ctrl_stroke_bottom: black(0.32),
                 input_active: argb(0xB31E_1E1E),
                 strong_fill: argb(0x8BFF_FFFF),
                 subtle: argb(0x0FFF_FFFF),
@@ -431,7 +424,6 @@ impl Palette {
                 accent: accent_hsla,
                 on_accent_edge: argb(0x14FF_FFFF),
                 on_accent_bottom: argb(0x2300_0000),
-                on_accent_elevation_overlay: argb(0x2300_0000),
                 accent_edge: accent_hsla.opacity(0.34),
                 accent_hover: accent_hsla.opacity(0.9),
                 accent_pressed: accent_hsla.opacity(0.8),
@@ -441,7 +433,7 @@ impl Palette {
                 accent_text_hover,
                 accent_text_pressed,
                 accent_soft: accent_hsla.opacity(0.14),
-                toggle_stroke: argb(0x8BFF_FFFF),
+                toggle_stroke: white(0.64),
                 toggle_knob_off: argb(0xC5FF_FFFF),
                 toggle_off_fill: argb(0x1900_0000),
                 toggle_off_hover: argb(0x0BFF_FFFF),
@@ -482,14 +474,13 @@ impl Palette {
                 cap_stroke: rgba_u8(keycap::LIGHT.edge),
                 cap_lip: rgba_u8(keycap::LIGHT.lip),
                 cap_text: rgba_u8(keycap::LIGHT.text),
-                ctrl: argb(0xB3FF_FFFF),
-                ctrl_hover: argb(0x80F9_F9F9),
-                ctrl_pressed: argb(0x4DF9_F9F9),
+                ctrl: white(0.75),
+                ctrl_hover: rgb_a(0xf9f9f9, 0.60),
+                ctrl_pressed: rgb_a(0xf9f9f9, 0.30),
                 ctrl_disabled: argb(0x4DF9_F9F9),
-                ctrl_stroke: argb(0x0F00_0000),
-                ctrl_stroke_2: argb(0x2900_0000),
-                ctrl_elevation_overlay: black(0.1085),
-                ctrl_stroke_bottom: argb(0x2900_0000),
+                ctrl_stroke: black(0.06),
+                edge: white(0.95),
+                ctrl_stroke_bottom: black(0.16),
                 input_active: argb(0xFFFF_FFFF),
                 strong_fill: argb(0x7200_0000),
                 subtle: argb(0x0900_0000),
@@ -505,7 +496,6 @@ impl Palette {
                 accent: accent_hsla,
                 on_accent_edge: argb(0x14FF_FFFF),
                 on_accent_bottom: argb(0x6600_0000),
-                on_accent_elevation_overlay: argb(0x6600_0000),
                 accent_edge: accent_hsla.opacity(0.34),
                 accent_hover: accent_hsla.opacity(0.9),
                 accent_pressed: accent_hsla.opacity(0.8),
@@ -515,7 +505,7 @@ impl Palette {
                 accent_text_hover,
                 accent_text_pressed,
                 accent_soft: accent_hsla.opacity(0.11),
-                toggle_stroke: argb(0x7200_0000),
+                toggle_stroke: black(0.48),
                 toggle_knob_off: argb(0x9E00_0000),
                 toggle_off_fill: argb(0x0600_0000),
                 toggle_off_hover: argb(0x0F00_0000),
@@ -577,8 +567,7 @@ impl Palette {
             ctrl_pressed: highlight,
             ctrl_disabled: btn_face,
             ctrl_stroke: btn_text,
-            ctrl_stroke_2: btn_text,
-            ctrl_elevation_overlay: none,
+            edge: none,
             ctrl_stroke_bottom: btn_text,
             input_active: window,
             strong_fill: btn_text,
@@ -593,7 +582,6 @@ impl Palette {
             accent: highlight,
             on_accent_edge: btn_text,
             on_accent_bottom: btn_text,
-            on_accent_elevation_overlay: none,
             accent_edge: highlight,
             accent_hover: highlight,
             accent_pressed: highlight,
@@ -725,12 +713,13 @@ mod tests {
         assert_eq!(to_argb(dark.card_pressed), 0x08FF_FFFF);
         assert_eq!(to_argb(dark.card_child), 0x08FF_FFFF);
         assert_eq!(to_argb(dark.card_stroke), 0x1900_0000);
-        assert_eq!(to_argb(dark.ctrl), 0x0FFF_FFFF);
-        assert_eq!(to_argb(dark.ctrl_hover), 0x15FF_FFFF);
-        assert_eq!(to_argb(dark.ctrl_pressed), 0x08FF_FFFF);
+        assert_eq!(to_argb(dark.ctrl), to_argb(white(0.065)));
+        assert_eq!(to_argb(dark.ctrl_hover), to_argb(white(0.085)));
+        assert_eq!(to_argb(dark.ctrl_pressed), to_argb(white(0.035)));
         assert_eq!(to_argb(dark.ctrl_disabled), 0x0BFF_FFFF);
-        assert_eq!(to_argb(dark.ctrl_stroke), 0x12FF_FFFF);
-        assert_eq!(to_argb(dark.ctrl_stroke_2), 0x18FF_FFFF);
+        assert_eq!(to_argb(dark.ctrl_stroke), to_argb(white(0.075)));
+        assert_eq!(to_argb(dark.edge), to_argb(white(0.11)));
+        assert_eq!(to_argb(dark.ctrl_stroke_bottom), to_argb(black(0.32)));
         assert_eq!(to_argb(dark.input_active), 0xB31E_1E1E);
         assert_eq!(to_argb(dark.strong_fill), 0x8BFF_FFFF);
         assert_eq!(to_argb(dark.flyout_stroke), 0x3300_0000);
@@ -743,13 +732,12 @@ mod tests {
         assert_eq!(to_argb(dark.text_disabled), 0x5DFF_FFFF);
         assert_eq!(to_argb(dark.on_accent_edge), 0x14FF_FFFF);
         assert_eq!(to_argb(dark.on_accent_bottom), 0x2300_0000);
-        assert_eq!(to_argb(dark.on_accent_elevation_overlay), 0x2300_0000);
         assert_eq!(to_argb(dark.on_accent), 0xFF00_0000);
         assert_eq!(to_argb(dark.on_accent_pressed), 0x8000_0000);
         assert_eq!(to_argb(dark.accent_text), 0xFF99_EBFF);
         assert_eq!(to_argb(dark.accent_text_hover), 0xFF99_EBFF);
         assert_eq!(to_argb(dark.accent_text_pressed), 0xFF4C_C2FF);
-        assert_eq!(to_argb(dark.toggle_stroke), 0x8BFF_FFFF);
+        assert_eq!(to_argb(dark.toggle_stroke), to_argb(white(0.64)));
         assert_eq!(to_argb(dark.toggle_knob_off), 0xC5FF_FFFF);
         assert_eq!(to_argb(dark.toggle_off_fill), 0x1900_0000);
         assert_eq!(to_argb(dark.toggle_off_hover), 0x0BFF_FFFF);
@@ -761,10 +749,6 @@ mod tests {
         assert_eq!(to_argb(dark.focus_inner), 0xB300_0000);
         assert_eq!(to_argb(dark.ok), 0xFF6C_CB5F);
         assert_eq!(to_argb(dark.warn), 0xFFFC_E100);
-        // Stacked top overlay reproduces ControlStrokeColorSecondary (#18FFFFFF).
-        let dark_stacked =
-            dark.ctrl_stroke.a + dark.ctrl_elevation_overlay.a * (1.0 - dark.ctrl_stroke.a);
-        assert!((dark_stacked - (0x18 as f32 / 255.0)).abs() < 0.002);
 
         let light = Palette::new(Theme::standard(false, [0x00, 0x5f, 0xb8]));
         assert!(!light.dark);
@@ -776,12 +760,13 @@ mod tests {
         assert_eq!(to_argb(light.card_pressed), 0x4DF9_F9F9);
         assert_eq!(to_argb(light.card_child), 0x80F6_F6F6);
         assert_eq!(to_argb(light.card_stroke), 0x0F00_0000);
-        assert_eq!(to_argb(light.ctrl), 0xB3FF_FFFF);
-        assert_eq!(to_argb(light.ctrl_hover), 0x80F9_F9F9);
-        assert_eq!(to_argb(light.ctrl_pressed), 0x4DF9_F9F9);
+        assert_eq!(to_argb(light.ctrl), to_argb(white(0.75)));
+        assert_eq!(to_argb(light.ctrl_hover), to_argb(rgb_a(0xf9f9f9, 0.60)));
+        assert_eq!(to_argb(light.ctrl_pressed), to_argb(rgb_a(0xf9f9f9, 0.30)));
         assert_eq!(to_argb(light.ctrl_disabled), 0x4DF9_F9F9);
-        assert_eq!(to_argb(light.ctrl_stroke), 0x0F00_0000);
-        assert_eq!(to_argb(light.ctrl_stroke_2), 0x2900_0000);
+        assert_eq!(to_argb(light.ctrl_stroke), to_argb(black(0.06)));
+        assert_eq!(to_argb(light.edge), to_argb(white(0.95)));
+        assert_eq!(to_argb(light.ctrl_stroke_bottom), to_argb(black(0.16)));
         assert_eq!(to_argb(light.input_active), 0xFFFF_FFFF);
         assert_eq!(to_argb(light.strong_fill), 0x7200_0000);
         assert_eq!(to_argb(light.flyout_stroke), 0x0F00_0000);
@@ -794,13 +779,12 @@ mod tests {
         assert_eq!(to_argb(light.text_disabled), 0x5C00_0000);
         assert_eq!(to_argb(light.on_accent_edge), 0x14FF_FFFF);
         assert_eq!(to_argb(light.on_accent_bottom), 0x6600_0000);
-        assert_eq!(to_argb(light.on_accent_elevation_overlay), 0x6600_0000);
         assert_eq!(to_argb(light.on_accent), 0xFFFF_FFFF);
         assert_eq!(to_argb(light.on_accent_pressed), 0xB3FF_FFFF);
         assert_eq!(to_argb(light.accent_text), 0xFF00_3E92);
         assert_eq!(to_argb(light.accent_text_hover), 0xFF00_1A68);
         assert_eq!(to_argb(light.accent_text_pressed), 0xFF00_5FB8);
-        assert_eq!(to_argb(light.toggle_stroke), 0x7200_0000);
+        assert_eq!(to_argb(light.toggle_stroke), to_argb(black(0.48)));
         assert_eq!(to_argb(light.toggle_knob_off), 0x9E00_0000);
         assert_eq!(to_argb(light.toggle_off_fill), 0x0600_0000);
         assert_eq!(to_argb(light.toggle_off_hover), 0x0F00_0000);
@@ -812,10 +796,6 @@ mod tests {
         assert_eq!(to_argb(light.focus_inner), 0xB3FF_FFFF);
         assert_eq!(to_argb(light.ok), 0xFF0F_7B0F);
         assert_eq!(to_argb(light.warn), 0xFF9D_5D00);
-        // Stacked bottom overlay reproduces ControlStrokeColorSecondary (#29000000).
-        let light_stacked =
-            light.ctrl_stroke.a + light.ctrl_elevation_overlay.a * (1.0 - light.ctrl_stroke.a);
-        assert!((light_stacked - (0x29 as f32 / 255.0)).abs() < 0.002);
     }
 
     #[test]
@@ -840,7 +820,7 @@ mod tests {
         assert_eq!(to_argb(p.on_accent), 0xFF00_0000);
         assert_eq!(to_argb(p.text_disabled), 0xFF3F_F23F);
         assert_eq!(to_argb(p.accent_text), 0xFFFF_FF00);
-        assert_eq!(to_argb(p.ctrl_elevation_overlay), 0x0000_0000);
+        assert_eq!(to_argb(p.edge), 0x0000_0000);
 
         let hc_light = HighContrastColors {
             window: [0xFF, 0xFF, 0xFF],

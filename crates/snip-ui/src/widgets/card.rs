@@ -30,6 +30,14 @@ use crate::widgets::motion::{
 pub const CARD_GAP: f32 = 4.0;
 /// A card's corners (WinUI 3 `ControlCornerRadius`).
 pub const CARD_RADIUS: f32 = 4.0;
+/// Left padding inside a normal `SettingsCard`'s 1 px left border (`1 + 15 = 16` outer inset).
+const CARD_PL: f32 = 15.0;
+/// Leading icon horizontal margin (`16 + 2 = 18` outer left) and glyph box width (`20×20`).
+const CARD_ICON_ML: f32 = 2.0;
+const CARD_ICON_SIZE: f32 = 20.0;
+/// Left inset (from the padding box, inside the 1 px left border) of a 1-DIP vertical guide
+/// centred directly under the parent card's 20-DIP icon (`15 + 2 + 20/2 = 27`, outer x = `28`).
+const CARD_GUIDE_LEFT: f32 = CARD_PL + CARD_ICON_ML + CARD_ICON_SIZE / 2.0;
 /// Action chevron for link cards (Segoe Fluent Icons `ChevronRightMed`, `SettingsCard` `ActionIcon`).
 const CHEVRON_RIGHT_ACTION: &str = "\u{E974}";
 
@@ -218,6 +226,7 @@ impl RenderOnce for SettingsCard {
         let name = self.title.clone();
         let ring_selector = show_ring.then(|| self.selector.clone()).flatten();
         let icon_selector = self.selector.clone();
+        let guide_selector = self.selector.clone();
         let title_selector = self.selector.clone();
         let controls_selector = self.selector.clone();
         // Authentic WinUI 3 SettingsCard: only clickable/link cards respond to hover.
@@ -256,12 +265,12 @@ impl RenderOnce for SettingsCard {
                 this.child(
                     div()
                         .flex_none()
-                        .ml(px(2.0))
+                        .ml(px(CARD_ICON_ML))
                         .mr(px(20.0))
                         .when_some(icon_selector, |this, s| {
                             this.debug_selector(move || s.format_with(".icon"))
                         })
-                        .child(glyph(code, 20.0).text_color(title)),
+                        .child(glyph(code, CARD_ICON_SIZE).text_color(title)),
                 )
             })
             .child(
@@ -318,7 +327,7 @@ impl RenderOnce for SettingsCard {
             .pt(px(pt_px))
             .pb(px(pb_px))
             .pr(px(15.0))
-            .pl(px(if self.child { 57.0 } else { 15.0 }))
+            .pl(px(if self.child { 57.0 } else { CARD_PL }))
             .bg(fill)
             .border_color(p.card_stroke)
             .border_l_1()
@@ -351,6 +360,20 @@ impl RenderOnce for SettingsCard {
                 this.track_focus(&focus.tab_stop(true))
                     .role(Role::Button)
                     .aria_label(name)
+            })
+            .when(self.child, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(CARD_GUIDE_LEFT))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(px(1.0))
+                        .bg(p.divider)
+                        .when_some(guide_selector, |this, s| {
+                            this.debug_selector(move || s.format_with(".guide"))
+                        }),
+                )
             })
             .child(header)
             .when(!self.controls.is_empty(), |this| {
@@ -589,8 +612,8 @@ pub struct SummaryCard {
     selector: Option<DebugSelector>,
 }
 
-/// A summary card's native WinUI 3 lead glyph: a crisp 28-DIP Segoe Fluent glyph in primary
-/// text colour, centred in a 40-DIP slot so summary titles line up with the About app icon.
+/// A summary card's accent-tinted lead icon tile: a 40×40 rounded square with `p.accent_soft`
+/// fill, a 1 px `p.card_stroke` border, and a crisp 20-DIP Segoe Fluent glyph in `p.accent_text`.
 pub fn summary_tile(code: &'static str, cx: &App) -> gpui::Div {
     let p = palette(cx);
     div()
@@ -599,7 +622,11 @@ pub fn summary_tile(code: &'static str, cx: &App) -> gpui::Div {
         .items_center()
         .justify_center()
         .size(px(40.0))
-        .child(glyph(code, 28.0).text_color(p.text))
+        .rounded(px(CARD_RADIUS))
+        .bg(p.accent_soft)
+        .border_1()
+        .border_color(p.card_stroke)
+        .child(glyph(code, 20.0).text_color(p.accent_text))
 }
 
 impl SummaryCard {
@@ -940,9 +967,8 @@ mod tests {
         });
         draw(cx);
 
-        // No hairline guide on either parent or child row.
+        // Parent rows carry no hairline guide; dependent child rows carry one under the icon.
         assert!(cx.debug_bounds("parent.guide").is_none());
-        assert!(cx.debug_bounds("child.guide").is_none());
 
         // Parent card with icon: icon at x = 18, title at x = 58, min-height 68.
         let parent = cx
@@ -970,18 +996,29 @@ mod tests {
             parent.size.height
         );
 
-        // Dependent child card: title strictly at x = 58, min-height 48 px.
+        // Dependent child card: title strictly at x = 58, min-height 48 px, vertical guide
+        // centred directly under the parent row's 20-DIP icon centre (x = 28).
         let child = cx
             .debug_bounds("child")
             .unwrap_or_else(|| panic!("child card rendered"));
         let child_title = cx
             .debug_bounds("child.title")
             .unwrap_or_else(|| panic!("child title rendered"));
+        let child_guide = cx
+            .debug_bounds("child.guide")
+            .unwrap_or_else(|| panic!("child vertical guide rendered"));
         assert!(
             (f32::from(child_title.left() - child.left()) - 58.0).abs() < 0.01,
             "child title left = {}",
             f32::from(child_title.left() - child.left())
         );
+        let parent_icon_center_x = f32::from(parent_icon.center().x - parent.left());
+        let guide_left_x = f32::from(child_guide.left() - child.left());
+        assert!(
+            (guide_left_x - parent_icon_center_x).abs() <= 0.5,
+            "child guide x = {guide_left_x} must align with parent icon centre {parent_icon_center_x}"
+        );
+        assert_eq!(f32::from(child_guide.size.width), 1.0);
         assert!(
             (f32::from(child.size.height) - 48.0).abs() < 0.01,
             "child height = {:?}",
@@ -1066,7 +1103,7 @@ mod tests {
                 "narrow wrap_narrow card wraps controls below header: title={wrapped_title_n:?}, controls={wrapped_controls_n:?}"
             );
 
-            // Folding child row off and back on stays clean with no guide.
+            // Folding child row off and back on restores the card and its vertical guide cleanly.
             cx.update(|_, cx| {
                 host.update(cx, |h, cx| {
                     h.shown = false;
@@ -1082,7 +1119,7 @@ mod tests {
             });
             draw(cx);
             assert!(cx.debug_bounds("child").is_some());
-            assert!(cx.debug_bounds("child.guide").is_none());
+            assert!(cx.debug_bounds("child.guide").is_some());
         }
 
         // Hyperlink PushButton: 32 px height, Tab focus, Enter/Space activation.

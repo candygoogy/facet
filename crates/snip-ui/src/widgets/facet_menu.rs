@@ -35,7 +35,7 @@ use snip_geometry::design::menu as m;
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_CONTROL, TypeRamp as _, palette, text_width};
 use crate::widgets::DebugSelector;
-use crate::widgets::controls::{Toggle, elevation_overlay, focus_ring, shows_focus};
+use crate::widgets::controls::{Toggle, control_bevel, focus_ring, shows_focus};
 use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
@@ -1163,7 +1163,7 @@ impl RenderOnce for FacetSelect {
         let slot_click = slot.clone();
         let slot_key = slot.clone();
         let disabled = self.disabled;
-        let show_std_elev = !quiet && !disabled && !is_pressed && !p.high_contrast;
+        let show_std_bevel = !quiet && !disabled && !is_pressed;
         let edge = p.accent_edge.opacity(armed_mix);
         let p_down = pressed_state.clone();
         let p_up = pressed_state.clone();
@@ -1199,10 +1199,8 @@ impl RenderOnce for FacetSelect {
                         .pr(px(10.0))
                         .border_1()
                         .border_color(p.ctrl_stroke)
+                        .when(show_std_bevel, |this| this.shadow(control_bevel(&p)))
                 }
-            })
-            .when(show_std_elev, |this| {
-                this.child(elevation_overlay(RADIUS_CONTROL, &p))
             })
             .role(Role::ComboBox)
             .aria_label(self.name)
@@ -1214,7 +1212,7 @@ impl RenderOnce for FacetSelect {
                 this.cursor_pointer()
                     .track_focus(&trigger_focus)
                     .on_hover(set_hover(hover))
-                    .active(move |s| s.bg(pressed))
+                    .active(move |s| s.bg(pressed).shadow(Vec::new()))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
                         if !*p_down.read(cx) {

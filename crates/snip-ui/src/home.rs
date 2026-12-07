@@ -43,8 +43,8 @@ use tracing::warn;
 use crate::client::{CoreLink, SettingsStore};
 use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::controls::{
-    ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_elevation_overlay, accent_veil,
-    focus_ring, shows_focus,
+    ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_surface, accent_veil, focus_ring,
+    shows_focus,
 };
 use crate::widgets::dial::delay_fraction;
 use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
@@ -700,21 +700,14 @@ impl Home {
             keys: self.menu_keys.clone(),
             paused: self.paused == Some(true),
         };
-        // WinUI 3 AccentButton surface: flat accent, 1 px on_accent_edge, single compensated
-        // bottom elevation overlay (`AccentControlElevationBorderBrush`), NORMAL weight text.
-        div()
+        // Accent surface with crisp bottom bevel (`accent_surface`) and NORMAL weight text.
+        accent_surface(div(), &p)
             .relative()
             .flex()
             .flex_none()
             .h(px(32.0))
             .rounded(px(RADIUS_CONTROL))
-            .bg(p.accent)
-            .border_1()
-            .border_color(p.on_accent_edge)
             .text_color(p.on_accent)
-            .when(!p.high_contrast, |this| {
-                this.child(accent_elevation_overlay(RADIUS_CONTROL, &p))
-            })
             .child(
                 div()
                     .id("new")

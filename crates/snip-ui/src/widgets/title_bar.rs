@@ -3,8 +3,7 @@
 //! Layout (`TitleBar_themeresources.xaml` / `NavigationBackButton_themeresources.xaml`):
 //! - Height: `48` DIPs (`TITLE_BAR_HEIGHT`).
 //! - Left padding: `2` DIPs (`TitleBarLeftPaddingWidth`).
-//! - Optional Back button (`40×36`, `E72B` 16 px glyph, radius 4, subtle hover/press) and
-//!   optional Hamburger button (`40×36`, `E700` 16 px glyph, shown in `LeftMinimal` below 860 DIPs).
+//! - Optional Back button (`40×36`, `E72B` 16 px glyph, radius 4, subtle hover/press).
 //! - Standard header: `16×16` Facet vector app icon (`AppIcon::new(16.0)`), `16` px gap,
 //!   `CaptionTextBlock` (`12/16` Small optical size) title — OR custom left content (Home's
 //!   48-DIP toolbar, sitting directly in the title row like Snipping Tool).
@@ -39,7 +38,7 @@ pub const NATIVE_CAPTION: bool = true;
 
 /// WinUI 3 `TitleBarExpandedHeight`, in DIPs.
 pub const TITLE_BAR_HEIGHT: f32 = 48.0;
-/// WinUI 3 `NavigationBackButtonWidth` / `TitleBarBackButtonWidth` / `TitleBarPaneToggleButtonWidth`.
+/// WinUI 3 `NavigationBackButtonWidth` / `TitleBarBackButtonWidth`.
 pub const NAV_BUTTON_WIDTH: f32 = 40.0;
 /// WinUI 3 `NavigationBackButtonHeight`.
 pub const NAV_BUTTON_HEIGHT: f32 = 36.0;
@@ -55,21 +54,16 @@ pub const TITLE_BAR_SELECTOR: &str = "winui-title-bar";
 /// See [`TITLE_BAR_SELECTOR`].
 pub const TITLE_TEXT_SELECTOR: &str = "winui-title-text";
 /// See [`TITLE_BAR_SELECTOR`].
-pub const HAMBURGER_SELECTOR: &str = "settings-hamburger";
-/// See [`TITLE_BAR_SELECTOR`].
 pub const CAPTION_MIN_SELECTOR: &str = "caption-minimize";
 /// See [`TITLE_BAR_SELECTOR`].
 pub const CAPTION_MAX_SELECTOR: &str = "caption-maximize";
 /// See [`TITLE_BAR_SELECTOR`].
 pub const CAPTION_CLOSE_SELECTOR: &str = "caption-close";
 
-/// Tooltip and accessible name for the hamburger button.
-pub const OPEN_NAV_LABEL: &str = "Open navigation";
-
 /// Click handler for a title-bar navigation button.
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// Optional leading navigation button (Back or Hamburger) in the title bar.
+/// Optional leading Back button in the title bar.
 struct NavButton {
     id: ElementId,
     icon: &'static str,
@@ -85,7 +79,6 @@ pub struct TitleBar {
     title: Option<SharedString>,
     show_icon: bool,
     back: Option<NavButton>,
-    hamburger: Option<NavButton>,
     custom_left: Option<AnyElement>,
     resizable: bool,
 }
@@ -98,7 +91,6 @@ impl TitleBar {
             title: Some(title.into()),
             show_icon: true,
             back: None,
-            hamburger: None,
             custom_left: None,
             resizable: true,
         }
@@ -112,7 +104,6 @@ impl TitleBar {
             title: None,
             show_icon: false,
             back: None,
-            hamburger: None,
             custom_left: Some(content.into_any_element()),
             resizable: true,
         }
@@ -135,21 +126,6 @@ impl TitleBar {
         self
     }
 
-    /// Adds the 40×36 WinUI 3 Hamburger button (`E700`) beside Back in `LeftMinimal` mode.
-    pub fn hamburger(
-        mut self,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> TitleBar {
-        self.hamburger = Some(NavButton {
-            id: ElementId::from("titlebar-hamburger"),
-            icon: glyph::HAMBURGER,
-            label: SharedString::new_static(OPEN_NAV_LABEL),
-            selector: HAMBURGER_SELECTOR,
-            on_click: Rc::new(on_click),
-        });
-        self
-    }
-
     /// Whether the Maximize / Restore caption button is shown (false for fixed-size Welcome).
     pub fn resizable(mut self, resizable: bool) -> TitleBar {
         self.resizable = resizable;
@@ -157,7 +133,7 @@ impl TitleBar {
     }
 }
 
-/// Renders a 40×36 subtle WinUI 3 title-bar button (Back or Hamburger).
+/// Renders a 40×36 subtle WinUI 3 title-bar Back button.
 fn render_nav_button(btn: NavButton, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     let focus = keyed_focus(&btn.id, window, cx).tab_stop(true);
     let show_ring = shows_focus(&focus, window);
@@ -383,7 +359,7 @@ impl RenderOnce for TitleBar {
         let active = window.is_window_active();
         let maximized = window.is_maximized();
         let deactivated = if active { 1.0 } else { DEACTIVATED_OPACITY };
-        let has_leading_btn = self.back.is_some() || self.hamburger.is_some();
+        let has_leading_btn = self.back.is_some();
         let scale = window.scale_factor();
         let bar_h = snap_px(TITLE_BAR_HEIGHT, scale);
 
@@ -441,9 +417,6 @@ impl RenderOnce for TitleBar {
                 .items_center()
                 .pl(px(2.0))
                 .when_some(self.back, |this, btn| {
-                    this.child(render_nav_button(btn, &p, window, cx))
-                })
-                .when_some(self.hamburger, |this, btn| {
                     this.child(render_nav_button(btn, &p, window, cx))
                 })
                 .child(
@@ -507,8 +480,8 @@ mod tests {
 
     use super::{
         CAPTION_BUTTON_WIDTH, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR, CAPTION_MIN_SELECTOR,
-        HAMBURGER_SELECTOR, NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT,
-        TITLE_BAR_SELECTOR, TitleBar, snap_px,
+        NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR, TitleBar,
+        snap_px,
     };
 
     struct BarHost {
@@ -520,9 +493,7 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let mut bar = TitleBar::new("test-bar", "Settings").resizable(self.resizable);
             if self.with_nav {
-                bar = bar
-                    .back("Back", "test-back", |_, _, _| {})
-                    .hamburger(|_, _, _| {});
+                bar = bar.back("Back", "test-back", |_, _, _| {});
             }
             div().w(px(1000.0)).h(px(200.0)).child(bar)
         }
@@ -563,12 +534,6 @@ mod tests {
             .unwrap_or_else(|| panic!("back button rendered"));
         assert_eq!(f32::from(back.size.width), NAV_BUTTON_WIDTH);
         assert_eq!(f32::from(back.size.height), NAV_BUTTON_HEIGHT);
-
-        let ham = cx
-            .debug_bounds(HAMBURGER_SELECTOR)
-            .unwrap_or_else(|| panic!("hamburger rendered"));
-        assert_eq!(f32::from(ham.size.width), NAV_BUTTON_WIDTH);
-        assert_eq!(f32::from(ham.size.height), NAV_BUTTON_HEIGHT);
 
         for sel in [
             CAPTION_MIN_SELECTOR,

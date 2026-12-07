@@ -95,8 +95,6 @@ pub mod glyph {
     pub const SHIELD: &str = "\u{EA18}";
     /// A stopwatch (`Stopwatch`): the countdown.
     pub const STOPWATCH: &str = "\u{E916}";
-    /// Global navigation hamburger button (`GlobalNavButton`).
-    pub const HAMBURGER: &str = "\u{E700}";
     /// Window caption: minimize (`ChromeMinimize`).
     pub const CHROME_MINIMIZE: &str = "\u{E921}";
     /// Window caption: maximize (`ChromeMaximize`).

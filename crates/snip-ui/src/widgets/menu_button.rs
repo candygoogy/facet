@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::controls::{
-    ACCENT_HOVER, ACCENT_PRESS, elevation_overlay, focus_ring, shows_focus,
+    ACCENT_HOVER, ACCENT_PRESS, control_bevel, focus_ring, shows_focus,
 };
 use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface};
 use crate::widgets::icon::glyph;
@@ -309,7 +309,7 @@ impl RenderOnce for MenuButton {
                 cx,
             )
         };
-        let show_std_elev = standard && !is_pressed && !p.high_contrast;
+        let show_std_bevel = standard && !is_pressed;
         let p_down = pressed_state.clone();
         let p_up = pressed_state.clone();
         let p_out = pressed_state.clone();
@@ -366,9 +366,10 @@ impl RenderOnce for MenuButton {
                     window.refresh();
                 }
             })
-            .when(standard, |this| this.border_1().border_color(p.ctrl_stroke))
-            .when(show_std_elev, |this| {
-                this.child(elevation_overlay(radius, &p))
+            .when(standard, |this| {
+                this.border_1()
+                    .border_color(p.ctrl_stroke)
+                    .when(show_std_bevel, |this| this.shadow(control_bevel(&p)))
             })
             .map(|this| {
                 if standard || fill.a > 0.0 {
@@ -378,10 +379,13 @@ impl RenderOnce for MenuButton {
                 }
             })
             .active(move |s| {
+                let s = s.bg(pressed).shadow(Vec::new());
                 if self.kind == MenuButtonKind::SplitAccent {
-                    s.bg(pressed)
+                    s
+                } else if p.high_contrast {
+                    s.text_color(p.on_accent)
                 } else {
-                    s.bg(pressed).text_color(p.text_secondary)
+                    s.text_color(p.text_secondary)
                 }
             })
             .child(glyph(self.glyph, self.glyph_size))
