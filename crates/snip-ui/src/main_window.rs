@@ -22,15 +22,18 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    KeyDownEvent, Modifiers, ParentElement as _, Pixels, Render, Size, Styled as _, Window, div,
-    px, size,
+    KeyDownEvent, Modifiers, ParentElement as _, Pixels, Render, Size, Styled as _, Subscription,
+    Window, div, px, size,
 };
 
 use crate::client::{CoreLink, SettingsStore};
 use crate::home::Home;
-use crate::settings::SettingsWindow;
+use crate::settings::{BACK, BACK_SELECTOR, SettingsWindow, is_nav_minimal};
+use crate::theme::palette;
 use crate::widgets::drill::{self, Drill, Pose};
 use crate::widgets::motion::decelerate_at;
+use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
+use crate::widgets::tooltip::tip_trail;
 use crate::{Open, Page};
 
 /// How long the view that comes takes to settle in.
@@ -158,6 +161,9 @@ pub struct MainWindow {
     /// Each view's size, as the user left it (DIPs).
     sizes: [Size<Pixels>; 2],
     glide: Option<Glide>,
+    _activation: Subscription,
+    _home_obs: Option<Subscription>,
+    _settings_obs: Option<Subscription>,
 }
 
 impl MainWindow {
@@ -172,6 +178,9 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> MainWindow {
         let view = View::of(open);
+        let activation = cx.observe_window_activation(window, |_, _, cx| {
+            cx.notify();
+        });
         let mut this = MainWindow {
             core,
             first_store: Some(store),
@@ -183,6 +192,9 @@ impl MainWindow {
             turn: None,
             sizes: [View::Home.design_size(), View::Settings.design_size()],
             glide: None,
+            _activation: activation,
+            _home_obs: None,
+            _settings_obs: None,
         };
         match view {
             View::Home => {
@@ -231,7 +243,7 @@ impl MainWindow {
         let core = Arc::clone(&self.core);
         let me = cx.weak_entity();
         let home = cx.new(|cx| {
-            Home::new(
+            let mut h = Home::new(
                 core,
                 store,
                 move |window, cx| {
@@ -243,8 +255,11 @@ impl MainWindow {
                 },
                 window,
                 cx,
-            )
+            );
+            h.set_own_title_bar(false);
+            h
         });
+        self._home_obs = Some(cx.observe(&home, |_, _, cx| cx.notify()));
         self.home = Some(home.clone());
         home
     }
@@ -259,11 +274,13 @@ impl MainWindow {
         let me = cx.weak_entity();
         let settings = cx.new(|cx| {
             let mut s = SettingsWindow::new(core, store, None, window, cx);
+            s.set_own_title_bar(false);
             s.on_back(move |window, cx| {
                 let _ = me.update(cx, |this, cx| this.show(View::Home, window, cx));
             });
             s
         });
+        self._settings_obs = Some(cx.observe(&settings, |_, _, cx| cx.notify()));
         self.settings = Some(settings.clone());
         settings
     }
@@ -304,6 +321,13 @@ impl MainWindow {
                 }
             }
         }
+        let target_width = f32::from(self.sizes[view.ix()].width);
+        let resize_will_widen = !window.is_maximized() && !window.is_fullscreen();
+        let settings_width = if resize_will_widen {
+            target_width
+        } else {
+            f32::from(window.viewport_size().width)
+        };
         match view {
             View::Home => {
                 let made = self.home.is_some();
@@ -322,7 +346,8 @@ impl MainWindow {
                 settings.update(cx, |s, cx| {
                     if made {
                         s.entered(window, cx);
-                    } else {
+                    }
+                    if !is_nav_minimal(settings_width) {
                         s.focus_nav(window, cx);
                     }
                     s.drill_in(motion.then_some(now), cx);
@@ -438,21 +463,25 @@ impl MainWindow {
         }
     }
 
-    /// Esc and Alt+Left in Settings: back to Home, unless something inside took the key
-    /// first (an open menu closes on Esc and keeps it) or a shortcut is being recorded.
+    /// Esc and Alt+Left in Settings: dismiss an open `LeftMinimal` overlay pane first;
+    /// otherwise return to Home, unless something inside took the key first (an open menu closes
+    /// on Esc and keeps it) or a shortcut is being recorded.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
-        let back = (k.key == "escape" && k.modifiers == Modifiers::none())
-            || (k.key == "left" && k.modifiers == Modifiers::alt());
+        let is_esc = k.key == "escape" && k.modifiers == Modifiers::none();
+        let back = is_esc || (k.key == "left" && k.modifiers == Modifiers::alt());
         if !back || self.view != View::Settings {
             return;
         }
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|s| s.read(cx).recording(cx))
-        {
-            return;
+        if let Some(settings) = &self.settings {
+            if settings.read(cx).recording(cx) {
+                return;
+            }
+            if is_esc && settings.read(cx).is_pane_open() {
+                cx.stop_propagation();
+                settings.update(cx, |s, cx| s.close_pane(cx));
+                return;
+            }
         }
         cx.stop_propagation();
         self.show(View::Home, window, cx);
@@ -521,19 +550,67 @@ impl Render for MainWindow {
         } else {
             self.turn = None;
         }
-        let viewport = window.viewport_size();
-        let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
+        let viewport = window.bounds().size;
+        let width = f32::from(viewport.width);
+        let body_height = (f32::from(viewport.height) - TITLE_BAR_HEIGHT).max(0.0);
+        // While a window-size glide is still growing the window up to Settings' width, judge
+        // LeftMinimal against the final width so Settings doesn't flash collapsed during drill-in.
+        let effective_width = self
+            .glide
+            .as_ref()
+            .filter(|_| self.view == View::Settings)
+            .map_or(width, |g| width.max(g.to.w));
+        if let Some(settings) = &self.settings {
+            let override_w = if self.view == View::Settings {
+                Some(effective_width)
+            } else {
+                None
+            };
+            settings.update(cx, |s, _| s.set_min_width_override(override_w));
+        }
+        let p = palette(cx);
+
+        // Fixed 48-DIP TitleBar outside the drill-in inset pose so chrome never shifts/scales.
+        let title_bar = match self.view {
+            View::Home => self.home.as_ref().map(|home| {
+                let strip = home.update(cx, |h, cx| h.toolbar_strip(window, cx));
+                if NATIVE_CAPTION {
+                    TitleBar::custom("main-title-bar-home", strip).into_any_element()
+                } else {
+                    strip
+                }
+            }),
+            View::Settings => NATIVE_CAPTION.then(|| {
+                let me_back = cx.weak_entity();
+                let mut bar = TitleBar::new("main-title-bar-settings", "Settings").back(
+                    BACK,
+                    BACK_SELECTOR,
+                    move |_, window, cx| {
+                        let _ = me_back.update(cx, |this, cx| this.show(View::Home, window, cx));
+                    },
+                );
+                if is_nav_minimal(effective_width)
+                    && let Some(settings) = self.settings.clone()
+                {
+                    bar = bar.hamburger(move |_, window, cx| {
+                        settings.update(cx, |s, cx| s.toggle_pane(window, cx));
+                    });
+                }
+                bar.into_any_element()
+            }),
+        };
+
         // The view left, deaf to the pointer, under the one that comes.
         let leaving = poses.and_then(|(_, out)| out).and_then(|(view, pose)| {
             self.content(view).map(|content| {
-                posed(div(), pose, width, height)
+                posed(div(), pose, width, body_height)
                     .child(content)
                     .child(div().absolute().inset_0().occlude())
             })
         });
         let turns = self.turns;
         let current = match poses {
-            Some((pose, _)) => posed(div(), pose, width, height),
+            Some((pose, _)) => posed(div(), pose, width, body_height),
             None => div().relative().size_full(),
         }
         .children(self.content(self.view));
@@ -546,9 +623,22 @@ impl Render for MainWindow {
         div()
             .id("main-window")
             .relative()
+            .flex()
+            .flex_col()
             .size_full()
+            .when(p.high_contrast, |this| this.bg(p.layer))
             .on_key_down(cx.listener(Self::on_key))
-            .when_some(leaving, |this, leaving| this.child(leaving))
-            .child(current)
+            .when_some(title_bar, |this, bar| this.child(bar))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when_some(leaving, |this, leaving| this.child(leaving))
+                    .child(current),
+            )
+            .child(tip_trail())
     }
 }

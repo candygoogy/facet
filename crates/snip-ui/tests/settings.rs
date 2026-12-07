@@ -782,18 +782,31 @@ extra_screenshot = \"F9\"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The navigation is 280 DIPs wide at window widths >= 860 and 220 below 860, with 4-DIP
-/// horizontal pane insets, 36-DIP items on a 40-DIP pitch, a 3×16 accent pill, and 36-DIP
-/// horizontal page padding.
+/// The navigation is 280 DIPs wide at window widths >= 860 with 4-DIP horizontal pane insets,
+/// 36-DIP items on a 40-DIP pitch, a 3×16 accent pill, and 36-DIP horizontal page padding.
+/// Below 860 DIPs it collapses into `LeftMinimal`: inline nav hides, the page takes full width,
+/// and the 40×36 Hamburger button in the 48-DIP title bar opens a 280-DIP overlay nav pane
+/// that dismisses on Esc or picking a page.
 #[gpui::test]
 fn the_navigation_matches_winui_metrics_and_responsive_width(cx: &mut TestAppContext) {
-    use snip_ui::settings::NAV_PILL_SELECTOR;
+    use snip_ui::settings::{NAV_OVERLAY_SELECTOR, NAV_PILL_SELECTOR};
+    use snip_ui::widgets::title_bar::{HAMBURGER_SELECTOR, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR};
 
     let core = FakeCore::start();
     let (dir, path) = scratch("nav-width", None);
     let (_, cx) = open(cx, &core, &path, None);
 
-    // At 1000 DIPs (>= 860): 280-DIP pane with 4-DIP insets -> item spans 4..276.
+    // Integrated 48-DIP title bar sits above the nav and layer.
+    let tb = cx
+        .debug_bounds(TITLE_BAR_SELECTOR)
+        .expect("integrated 48-DIP title bar");
+    assert_eq!(f32::from(tb.size.height), TITLE_BAR_HEIGHT);
+    assert!(
+        cx.debug_bounds(HAMBURGER_SELECTOR).is_none(),
+        "no hamburger when expanded (>= 860)"
+    );
+
+    // At 1000 DIPs (>= 860): 280-DIP pane with 4-DIP insets -> item spans 4..276, below 48-DIP bar.
     let general = cx
         .debug_bounds(leak(nav_selector(Page::General)))
         .expect("a General item");
@@ -802,6 +815,10 @@ fn the_navigation_matches_winui_metrics_and_responsive_width(cx: &mut TestAppCon
         .expect("a Shortcuts item");
     assert_eq!(f32::from(general.left()), 4.0);
     assert_eq!(f32::from(general.right()), 276.0);
+    assert!(
+        f32::from(general.top()) >= TITLE_BAR_HEIGHT,
+        "nav starts below 48-DIP title bar: {general:?}"
+    );
     assert_eq!(f32::from(general.size.height), 36.0);
     assert_eq!(f32::from(keys.top() - general.top()), 40.0);
 
@@ -826,14 +843,55 @@ fn the_navigation_matches_winui_metrics_and_responsive_width(cx: &mut TestAppCon
         );
     }
 
-    // Below 860 DIPs: 220-DIP pane with 4-DIP insets -> item spans 4..216.
+    // Below 860 DIPs: LeftMinimal collapses inline nav; page takes full width (left == 0);
+    // hamburger appears in the title bar and opens the 280-DIP overlay nav pane.
     cx.simulate_resize(size(px(760.0), px(700.0)));
     draw(cx);
-    let narrow = cx
-        .debug_bounds(leak(nav_selector(Page::General)))
-        .expect("a General item at narrow width");
-    assert_eq!(f32::from(narrow.left()), 4.0);
-    assert_eq!(f32::from(narrow.right()), 216.0);
+    assert!(
+        cx.debug_bounds(leak(nav_selector(Page::General))).is_none(),
+        "inline nav collapses below 860 DIPs"
+    );
+    let minimal_title = cx
+        .debug_bounds(leak(page_selector(Page::General)))
+        .expect("General title in LeftMinimal");
+    assert_eq!(
+        f32::from(minimal_title.left()),
+        0.0,
+        "layer spans full width in LeftMinimal"
+    );
+    let ham = cx
+        .debug_bounds(HAMBURGER_SELECTOR)
+        .expect("hamburger button in LeftMinimal title bar");
+    cx.simulate_click(ham.center(), Modifiers::default());
+    draw(cx);
+    let overlay = cx
+        .debug_bounds(NAV_OVERLAY_SELECTOR)
+        .expect("overlay nav pane opens on hamburger click");
+    assert_eq!(f32::from(overlay.size.width), 280.0);
+
+    // Esc dismisses the overlay pane.
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(
+        cx.debug_bounds(NAV_OVERLAY_SELECTOR).is_none(),
+        "Esc dismisses overlay nav pane"
+    );
+
+    // Re-open and pick Shortcuts: switches page and dismisses overlay pane.
+    cx.simulate_click(ham.center(), Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(200));
+    draw(cx);
+    let shortcuts_item = cx
+        .debug_bounds(leak(nav_selector(Page::Shortcuts)))
+        .expect("Shortcuts item inside overlay nav");
+    cx.simulate_click(shortcuts_item.center(), Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(200));
+    draw(cx);
+    assert!(shown(cx, Page::Shortcuts), "picking item switches page");
+    assert!(
+        cx.debug_bounds(NAV_OVERLAY_SELECTOR).is_none(),
+        "picking item closes overlay nav pane"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -31,7 +31,7 @@ use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, ElementId,
     Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeystrokeEvent,
     Modifiers, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, WeakEntity, Window, div, px,
+    Styled as _, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
 use gpui_base::{Transition, transition};
 use snip_geometry::design::keycap;
@@ -43,8 +43,8 @@ use tracing::warn;
 use crate::client::{CoreLink, SettingsStore};
 use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::controls::{
-    ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_surface, accent_veil, focus_ring,
-    shows_focus,
+    ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_elevation_overlay, accent_veil,
+    focus_ring, shows_focus,
 };
 use crate::widgets::dial::delay_fraction;
 use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
@@ -56,6 +56,7 @@ use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
 use crate::widgets::motion::{hover_fade, set_hover};
 use crate::widgets::scene::{SCENE_H, SelectionScene};
 use crate::widgets::segmented::{Segment, Segmented};
+use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
 use crate::widgets::tooltip::{tip, tip_delay, tip_trail};
 
 /// How long the window has been gone before the request is sent, so that it is not in the
@@ -299,6 +300,10 @@ pub struct Home {
     scene: Entity<SelectionScene>,
     /// How New takes the window out of the picture.
     hide: Arc<dyn Hide>,
+    /// Whether `Home` renders its own integrated 48-DIP TitleBar (standalone mode);
+    /// `MainWindow` sets this to `false` because `MainWindow` hosts the fixed TitleBar above
+    /// the drill-in content box.
+    own_title_bar: bool,
     _activation: Subscription,
     _ctrl_n: Subscription,
 }
@@ -365,6 +370,7 @@ impl Home {
             print_screen: false,
             scene,
             hide: Arc::new(Dwm),
+            own_title_bar: true,
             _activation: activation,
             _ctrl_n: ctrl_n,
         };
@@ -602,6 +608,85 @@ impl Home {
         );
     }
 
+    /// Tells Home whether it owns the window's TitleBar (`false` when hosted by `MainWindow`).
+    pub(crate) fn set_own_title_bar(&mut self, own: bool) {
+        self.own_title_bar = own;
+    }
+
+    /// Home's interactive toolbar controls (New, mode, delay, flexible drag spacer, More),
+    /// placed directly inside the 48-DIP title row like Snipping Tool.
+    pub(crate) fn toolbar_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let shown = self.shown_mode();
+        let selected = MODES.iter().position(|(m, _)| *m == shown).unwrap_or(0);
+        let home = cx.entity().downgrade();
+        let modes = MODES.iter().fold(
+            Segmented::new("modes", MODE_NAME).selected(selected),
+            |seg, (m, label)| {
+                seg.segment(Segment {
+                    icon: mode_icon(*m),
+                    label,
+                    selector: mode_selector(*m),
+                })
+            },
+        );
+        let modes = modes.on_select(move |ix, _, cx| {
+            if let Some((m, _)) = MODES.get(ix) {
+                let _ = home.update(cx, |h, cx| h.choose_mode(*m, cx));
+            }
+        });
+        let new = self.new_button(window, cx);
+        let delay = self.delay_combo(cx);
+        let more = self.more_button(cx);
+        // Empty gaps in the title row are draggable (`WindowControlArea::Drag`); interactive
+        // controls are not, so clicks always reach them while empty space drags the window.
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h(px(TITLE_BAR_HEIGHT))
+            .items_center()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(12.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(new)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(8.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(8.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(delay)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(8.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(more)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(8.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .into_any_element()
+    }
+
     /// New, split: the accent button and the chevron that opens New's options.
     fn new_button(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
@@ -615,14 +700,21 @@ impl Home {
             keys: self.menu_keys.clone(),
             paused: self.paused == Some(true),
         };
-        // The accent's surface, as every accent button's; each half lights on its own.
-        accent_surface(div(), &p)
+        // WinUI 3 AccentButton surface: flat accent, 1 px on_accent_edge, single compensated
+        // bottom elevation overlay (`AccentControlElevationBorderBrush`), NORMAL weight text.
+        div()
             .relative()
             .flex()
             .flex_none()
             .h(px(32.0))
             .rounded(px(RADIUS_CONTROL))
+            .bg(p.accent)
+            .border_1()
+            .border_color(p.on_accent_edge)
             .text_color(p.on_accent)
+            .when(!p.high_contrast, |this| {
+                this.child(accent_elevation_overlay(RADIUS_CONTROL, &p))
+            })
             .child(
                 div()
                     .id("new")
@@ -631,11 +723,10 @@ impl Home {
                     .items_center()
                     .gap(px(8.0))
                     .h_full()
-                    .pl(px(12.0))
-                    .pr(px(12.0))
+                    .pl(px(11.0))
+                    .pr(px(11.0))
                     .rounded_l(px(RADIUS_CONTROL))
                     .type_body()
-                    .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .role(Role::Button)
                     .aria_label(NEW_NAME)
@@ -1159,50 +1250,24 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let shown = self.shown_mode();
-        let selected = MODES.iter().position(|(m, _)| *m == shown).unwrap_or(0);
-        let home = cx.entity().downgrade();
-        let modes = MODES.iter().fold(
-            Segmented::new("modes", MODE_NAME).selected(selected),
-            |seg, (m, label)| {
-                seg.segment(Segment {
-                    icon: mode_icon(*m),
-                    label,
-                    selector: mode_selector(*m),
-                })
-            },
-        );
-        let modes = modes.on_select(move |ix, _, cx| {
-            if let Some((m, _)) = MODES.get(ix) {
-                let _ = home.update(cx, |h, cx| h.choose_mode(*m, cx));
+        let stage = self.stage(window, cx);
+        let top_bar = self.own_title_bar.then(|| {
+            let strip = self.toolbar_strip(window, cx);
+            if NATIVE_CAPTION {
+                TitleBar::custom("home-title-bar", strip).into_any_element()
+            } else {
+                strip
             }
         });
-        let new = self.new_button(window, cx);
-        let delay = self.delay_combo(cx);
-        let more = self.more_button(cx);
-        let stage = self.stage(window, cx);
         div()
             .flex()
             .flex_col()
             .size_full()
+            .when(p.high_contrast, |this| this.bg(p.layer))
             .text_color(p.text)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(16.0))
-                    .pt(px(4.0))
-                    .pb(px(12.0))
-                    .child(new)
-                    .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes))
-                    .child(delay)
-                    .child(div().flex_1())
-                    .child(more),
-            )
+            .when_some(top_bar, |this, bar| this.child(bar))
             .child(stage)
-            .child(tip_trail())
+            .when(self.own_title_bar, |this| this.child(tip_trail()))
     }
 }
 

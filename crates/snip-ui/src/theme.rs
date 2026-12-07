@@ -649,7 +649,11 @@ pub fn apply(theme: Theme, cx: &mut App) {
     KitTheme::update(cx, |t| {
         t.font_family = SharedString::new_static(FONT_TEXT);
         let c = &mut t.colors;
-        c.background = transparent_black();
+        c.background = if p.high_contrast {
+            p.layer
+        } else {
+            transparent_black()
+        };
         c.primary = accent;
         c.primary_hover = hover;
         c.primary_active = pressed;

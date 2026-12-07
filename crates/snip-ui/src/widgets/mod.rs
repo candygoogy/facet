@@ -32,6 +32,7 @@ pub mod nav;
 pub mod scrollbar;
 pub mod shortcut_recorder;
 pub mod smooth_scroll;
+pub mod title_bar;
 pub mod tooltip;
 
 // Home and Welcome widgets.

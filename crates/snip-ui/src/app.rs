@@ -302,14 +302,33 @@ fn watch_colours(tx: UnboundedSender<Event>) -> Option<ColourWatch> {
     }
 }
 
-/// Reads Windows' theme again and applies it if it changed.
+/// The window backdrop for `theme`: opaque in Windows High Contrast mode, Mica otherwise.
+pub(crate) fn window_backdrop(theme: Theme) -> WindowBackgroundAppearance {
+    if theme.high_contrast.is_some() {
+        WindowBackgroundAppearance::Opaque
+    } else {
+        WindowBackgroundAppearance::MicaBackdrop
+    }
+}
+
+/// Reads Windows' theme again and applies it if it changed, updating every open window's
+/// backdrop (Mica <-> Opaque) when High Contrast toggles.
 fn follow_theme(cx: &mut App) {
     let now = theme_from_system();
-    if cx.global::<State>().theme == now {
+    let prev = cx.global::<State>().theme;
+    if prev == now {
         return;
     }
     cx.global_mut::<State>().theme = now;
     theme::apply(now, cx);
+    if prev.high_contrast.is_some() != now.high_contrast.is_some() {
+        let backdrop = window_backdrop(now);
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| {
+                window.set_background_appearance(backdrop);
+            });
+        }
+    }
 }
 
 /// Brings the window `open` asks for forward (the main window turned to Home or Settings),
@@ -443,12 +462,14 @@ fn open_window(
     let (width, height, resizable) = layout(open, store.as_ref());
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     let mut main = None;
+    let backdrop = window_backdrop(cx.global::<State>().theme);
     let handle = cx
         .open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(open.title().into()),
+                    appears_transparent: crate::widgets::title_bar::NATIVE_CAPTION,
                     ..Default::default()
                 }),
                 focus: true,
@@ -456,8 +477,8 @@ fn open_window(
                 is_resizable: resizable,
                 // Home's size; Settings' navigation and a page beside it fit in it too.
                 window_min_size: resizable.then(main_window::min_size),
-                // Mica behind every window; the theme's background is clear.
-                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                // Mica behind every window in standard modes; opaque system window in High Contrast.
+                window_background: backdrop,
                 // An unfocused window's fades and smooth scrolling run at the screen's rate,
                 // not GPUI's 30 fps default (frames still come only when something changed).
                 // Energy saver and thermal pressure keep their default limits.
@@ -496,12 +517,13 @@ fn open_window(
                     Open::FirstRun => cx.new(|cx| FirstRunPage::new(store, window, cx)).into(),
                 };
                 let root = cx.new(|cx| Root::new(content, window, cx));
-                // Windows' "Animation effects" read again each time a window comes forward
-                // (gpui-base reads it once at start and Windows sends GPUI no change): a
-                // switch turned in Settings counts from the next look at snip.
+                // Windows' "Animation effects" and High Contrast state read again each time a
+                // window comes forward (Windows sends GPUI no change for reduce-motion or
+                // High Contrast): a switch turned in Settings counts from the next look at snip.
                 root.update(cx, |_, cx| {
                     cx.observe_window_activation(window, |_, window, cx| {
                         if window.is_window_active() {
+                            follow_theme(cx);
                             gpui_base::apply_system_reduce_motion(cx);
                             crate::widgets::tooltip::refresh_tip_delay();
                         }

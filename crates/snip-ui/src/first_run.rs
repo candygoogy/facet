@@ -27,7 +27,7 @@ use gpui::{
     AnyElement, Context, ElementId, FocusHandle, FontWeight, HighlightStyle,
     InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Render,
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Window, div, px,
+    Subscription, Window, div, px,
 };
 use snip_settings::{Edit, Settings};
 use tracing::warn;
@@ -47,6 +47,8 @@ use crate::widgets::keycaps::{Keycaps, keys_of_shortcut};
 use crate::widgets::motion::{Fold, kept};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
+use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
+use crate::widgets::tooltip::tip_trail;
 
 /// The page's title.
 pub const TITLE: &str = "Welcome to Facet";
@@ -92,11 +94,17 @@ const BASE_HEIGHT: f32 = 682.0;
 /// The header's height: 28 above, the title (36) and its two lines (40), 20 below.
 const HEADER_H: f32 = 124.0;
 
-/// The window's height for `s`: the page fits it without scrolling.
+/// The window's height for `s`: the page fits it without scrolling (including the 48-DIP
+/// integrated WinUI 3 title bar when [`NATIVE_CAPTION`] is enabled).
 pub fn window_height(s: &Settings) -> f32 {
     #[allow(clippy::cast_precision_loss)]
     let extra = key_rows(s).count().saturating_sub(2) as f32;
-    BASE_HEIGHT + extra * (68.0 + CARD_GAP)
+    let bar = if NATIVE_CAPTION {
+        TITLE_BAR_HEIGHT
+    } else {
+        0.0
+    };
+    BASE_HEIGHT + bar + extra * (68.0 + CARD_GAP)
 }
 /// The page's sides.
 const PAD_X: f32 = 36.0;
@@ -144,6 +152,7 @@ pub struct FirstRunPage {
     /// When the entrance began: `None` before the first frame, `Some(None)` when there is
     /// none (Animation effects off).
     entered: Option<Option<Instant>>,
+    _activation: Subscription,
 }
 
 impl FirstRunPage {
@@ -160,6 +169,9 @@ impl FirstRunPage {
             let _ = page.update(cx, |page, _| page.write_on_close());
             true
         });
+        let activation = cx.observe_window_activation(window, |_, _, cx| {
+            cx.notify();
+        });
         FirstRunPage {
             store,
             choices,
@@ -168,6 +180,7 @@ impl FirstRunPage {
             problem: None,
             written: false,
             entered: None,
+            _activation: activation,
         }
     }
 
@@ -407,6 +420,8 @@ impl Render for FirstRunPage {
             window,
             cx,
         );
+        let title_bar =
+            NATIVE_CAPTION.then(|| TitleBar::new("first-run-title-bar", "Facet").resizable(false));
         div()
             .id("first-run-page")
             // Esc ends the page as the close button does: the choices are taken.
@@ -422,111 +437,126 @@ impl Render for FirstRunPage {
             .flex_col()
             .size_full()
             .overflow_hidden()
+            .when(p.high_contrast, |this| this.bg(p.layer))
             .text_color(p.text)
-            .bg(p.layer)
-            .border_t_1()
-            .border_color(p.layer_stroke)
-            .child(staggered(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(16.0))
-                    .h(px(HEADER_H))
-                    .px(px(PAD_X))
-                    .pt(px(28.0))
-                    .pb(px(20.0))
-                    .child(AppIcon::new(48.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(div().type_title().text_color(p.text).child(TITLE))
-                            .child(div().type_body().text_color(p.text_secondary).child(INTRO)),
-                    ),
-                0,
-                since,
-            ))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(SmoothScroll::new(
-                        "first-run-scroll",
-                        &self.body_scroll,
-                        div()
-                            .id("first-run-body")
-                            .debug_selector(|| BODY_SELECTOR.into())
-                            .relative()
-                            .size_full()
-                            .track_scroll(&self.body_scroll)
-                            .overflow_y_scroll()
-                            .child(
-                                div()
-                                    .debug_selector(|| CONTENT_SELECTOR.into())
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(CARD_GAP))
-                                    .px(px(PAD_X))
-                                    .pb(px(16.0))
-                                    .children(
-                                        keys.into_iter()
-                                            .chain(everywhere)
-                                            .enumerate()
-                                            .map(|(ix, row)| staggered(row, ix + 1, since)),
-                                    ),
-                            ),
-                    ))
-                    .child(ScrollBar::vertical(
-                        "first-run-scrollbar",
-                        &self.body_scroll,
-                    )),
-            )
+            .when_some(title_bar, |this, bar| this.child(bar))
             .child(
                 div()
                     .relative()
                     .flex()
                     .flex_col()
-                    .flex_none()
-                    .gap(px(12.0))
-                    .px(px(PAD_X))
-                    .py(px(16.0))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .bg(p.layer)
                     .border_t_1()
-                    .border_color(p.divider)
-                    .child(
-                        Fold::new(
-                            "first-run-problem",
-                            showing,
-                            problem.map(|problem| {
+                    .border_color(p.layer_stroke)
+                    .child(staggered(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(16.0))
+                            .h(px(HEADER_H))
+                            .px(px(PAD_X))
+                            .pt(px(28.0))
+                            .pb(px(20.0))
+                            .child(AppIcon::new(48.0))
+                            .child(
                                 div()
-                                    .when(showing, |this| {
-                                        this.debug_selector(|| PROBLEM_SELECTOR.into())
-                                    })
-                                    .child(InfoBar::new(Severity::Critical, problem))
-                                    .into_any_element()
-                            }),
-                        )
-                        .gap(12.0),
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(div().type_title().text_color(p.text).child(TITLE))
+                                    .child(
+                                        div().type_body().text_color(p.text_secondary).child(INTRO),
+                                    ),
+                            ),
+                        0,
+                        since,
+                    ))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(SmoothScroll::new(
+                                "first-run-scroll",
+                                &self.body_scroll,
+                                div()
+                                    .id("first-run-body")
+                                    .debug_selector(|| BODY_SELECTOR.into())
+                                    .relative()
+                                    .size_full()
+                                    .track_scroll(&self.body_scroll)
+                                    .overflow_y_scroll()
+                                    .child(
+                                        div()
+                                            .debug_selector(|| CONTENT_SELECTOR.into())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(CARD_GAP))
+                                            .px(px(PAD_X))
+                                            .pb(px(16.0))
+                                            .children(
+                                                keys.into_iter()
+                                                    .chain(everywhere)
+                                                    .enumerate()
+                                                    .map(|(ix, row)| staggered(row, ix + 1, since)),
+                                            ),
+                                    ),
+                            ))
+                            .child(ScrollBar::vertical(
+                                "first-run-scrollbar",
+                                &self.body_scroll,
+                            )),
                     )
                     .child(
                         div()
+                            .relative()
                             .flex()
-                            .items_center()
-                            .gap(px(16.0))
+                            .flex_col()
+                            .flex_none()
+                            .gap(px(12.0))
+                            .px(px(PAD_X))
+                            .py(px(16.0))
+                            .border_t_1()
+                            .border_color(p.divider)
+                            .child(
+                                Fold::new(
+                                    "first-run-problem",
+                                    showing,
+                                    problem.map(|problem| {
+                                        div()
+                                            .when(showing, |this| {
+                                                this.debug_selector(|| PROBLEM_SELECTOR.into())
+                                            })
+                                            .child(InfoBar::new(Severity::Critical, problem))
+                                            .into_any_element()
+                                    }),
+                                )
+                                .gap(12.0),
+                            )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .type_caption()
-                                    .text_color(p.text_secondary)
-                                    .child(UNDONE),
-                            )
-                            .child(done),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .type_caption()
+                                            .text_color(p.text_secondary)
+                                            .child(UNDONE),
+                                    )
+                                    .child(done),
+                            ),
                     ),
             )
+            .child(tip_trail())
     }
 }

@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, ElementId,
-    Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, Div,
+    ElementId, Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use gpui_base::{Transition, transition};
 use gpui_component::v_flex;
@@ -42,15 +42,15 @@ use crate::client::{Change, CoreLink, SettingsStore, unknown_folder, write_chang
 use crate::home::{pause_shortcuts, reach};
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CARD_GAP, SettingsCard};
-use crate::widgets::controls::{ButtonKind, PushButton, Toggle};
+use crate::widgets::controls::Toggle;
 use crate::widgets::drill::{self, staggered};
-use crate::widgets::icon::{Tile, glyph};
+use crate::widgets::icon::Tile;
 use crate::widgets::info_bar::{InfoBar, Severity};
-use crate::widgets::motion::{Fold, kept};
+use crate::widgets::motion::{FAST, Fold, accelerate_at, decelerate_at, kept};
 use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
-use crate::widgets::tooltip::{tip, tip_delay};
+use crate::widgets::title_bar::{NATIVE_CAPTION, TitleBar};
 
 pub(crate) use general::{START_AT_SIGN_IN, START_AT_SIGN_IN_DESCRIPTION};
 pub use shortcuts::{
@@ -59,20 +59,16 @@ pub use shortcuts::{
 };
 pub(crate) use shortcuts::{PRINT_SCREEN_DESCRIPTION, PRINT_SCREEN_TITLE, Which, spaced};
 
-/// Navigation pane width at wide window sizes (`>= NAV_WIDE_MIN_WINDOW`), matching Windows Settings.
-const NAV_WIDTH_WIDE: f32 = 280.0;
-/// Navigation pane width below [`NAV_WIDE_MIN_WINDOW`] so the 660-DIP minimum window stays roomy.
-const NAV_WIDTH_NARROW: f32 = 220.0;
-/// Window width threshold (in DIPs) above which the navigation pane widens to [`NAV_WIDTH_WIDE`].
-const NAV_WIDE_MIN_WINDOW: f32 = 860.0;
+/// Navigation pane width (both expanded inline at `>= NAV_MINIMAL_THRESHOLD` and floating
+/// overlay in `LeftMinimal` below `NAV_MINIMAL_THRESHOLD`), matching Windows Settings.
+pub const NAV_WIDTH: f32 = 280.0;
+/// Window width threshold (in DIPs) below which Settings collapses the inline navigation pane
+/// into `LeftMinimal` mode (hamburger button in the title bar opening an overlay nav pane).
+pub const NAV_MINIMAL_THRESHOLD: f32 = 860.0;
 
-/// Navigation pane width for a window of `window_width` DIPs.
-fn nav_width(window_width: f32) -> f32 {
-    if window_width >= NAV_WIDE_MIN_WINDOW {
-        NAV_WIDTH_WIDE
-    } else {
-        NAV_WIDTH_NARROW
-    }
+/// Whether Settings is in `LeftMinimal` mode for a window of `window_width` DIPs.
+pub fn is_nav_minimal(window_width: f32) -> bool {
+    window_width < NAV_MINIMAL_THRESHOLD
 }
 /// The width of every drop-down, in DIPs.
 const SELECT_WIDTH: f32 = 200.0;
@@ -113,6 +109,12 @@ pub const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";
 
 /// Test lookup of the navigation's vertical accent selection indicator pill.
 pub const NAV_PILL_SELECTOR: &str = "settings-nav-pill";
+
+/// Test lookup of the floating overlay navigation pane in `LeftMinimal` mode.
+pub const NAV_OVERLAY_SELECTOR: &str = "settings-nav-overlay";
+
+/// Test lookup of the scrim behind the floating overlay navigation pane.
+pub const NAV_SCRIM_SELECTOR: &str = "settings-nav-scrim";
 
 /// Test lookup of the page's vertical overlay scrollbar.
 pub const PAGE_SCROLLBAR_SELECTOR: &str = "settings-page-scrollbar";
@@ -642,6 +644,17 @@ pub struct SettingsWindow {
     nav_focus: Vec<FocusHandle>,
     /// The back button's action, when Settings shares the window with Home.
     back: Option<Back>,
+    /// Whether the floating overlay navigation pane is open in `LeftMinimal` mode.
+    pane_open: bool,
+    /// Overlay navigation pane slide-in/slide-out state (`Some((since, opening))`).
+    pane_anim: Option<(Instant, bool)>,
+    /// Whether `SettingsWindow` renders its own integrated 48-DIP TitleBar (standalone mode);
+    /// `MainWindow` sets this to `false` because `MainWindow` hosts the fixed TitleBar above
+    /// the drill-in content box.
+    own_title_bar: bool,
+    /// Target width override while `MainWindow` glides from Home's narrow size to Settings'
+    /// wide size, preventing a transient `LeftMinimal` flash during drill-in.
+    min_width_override: Option<f32>,
     /// The drill in under way: when it began, and the page change it showed (its page's
     /// rows rise in only while that page shows).
     drilled: Option<(Instant, usize)>,
@@ -689,6 +702,10 @@ impl SettingsWindow {
             page_scroll: ScrollHandle::new(),
             nav_focus: shown_pages().map(|_| cx.focus_handle()).collect(),
             back: None,
+            pane_open: false,
+            pane_anim: None,
+            own_title_bar: true,
+            min_width_override: None,
             drilled: None,
             quiet_switches: 0,
             _subscriptions: vec![observe, activation],
@@ -701,21 +718,70 @@ impl SettingsWindow {
         self.model.update(cx, |m, _| m.key_source = source);
     }
 
-    /// Shows a back button above the navigation that does `back` (Settings in Home's
-    /// window).
+    /// Shows a back button in the title bar that does `back` (Settings in Home's window).
     pub fn on_back(&mut self, back: impl Fn(&mut Window, &mut App) + 'static) {
         self.back = Some(Rc::new(back));
+    }
+
+    /// Tells Settings that an enclosing window (`MainWindow`) owns the fixed TitleBar.
+    pub(crate) fn set_own_title_bar(&mut self, own: bool) {
+        self.own_title_bar = own;
+    }
+
+    /// Supplies the target window width while `MainWindow` glides to Settings' width, or
+    /// `None` once the glide completes.
+    pub(crate) fn set_min_width_override(&mut self, width: Option<f32>) {
+        self.min_width_override = width;
+    }
+
+    /// Whether the floating `LeftMinimal` navigation pane is open.
+    pub fn is_pane_open(&self) -> bool {
+        self.pane_open
+    }
+
+    /// Toggles the floating `LeftMinimal` navigation pane.
+    pub fn toggle_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_open {
+            self.close_pane(cx);
+        } else {
+            self.open_pane(window, cx);
+        }
+    }
+
+    /// Opens the floating `LeftMinimal` navigation pane (167 ms decelerate slide-in).
+    pub fn open_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_open {
+            return;
+        }
+        self.pane_open = true;
+        self.pane_anim = (!cx.reduce_motion()).then(|| (cx.background_executor().now(), true));
+        self.focus_nav(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the floating `LeftMinimal` navigation pane (167 ms accelerate slide-out).
+    pub fn close_pane(&mut self, cx: &mut Context<Self>) {
+        if !self.pane_open {
+            return;
+        }
+        self.pane_open = false;
+        self.pane_anim = (!cx.reduce_motion()).then(|| (cx.background_executor().now(), false));
+        cx.notify();
     }
 
     /// The window turned to this view again: the settings file and Core's state are read
     /// again, as on the window's activation, and the focus goes to the page's item.
     pub(crate) fn entered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_open = false;
+        self.pane_anim = None;
         self.model.update(cx, |m, cx| {
             m.reload(cx);
             m.ask_status(false, cx);
             m.check_notified(cx);
         });
-        self.focus_nav(window, cx);
+        if !is_nav_minimal(f32::from(window.viewport_size().width)) {
+            self.focus_nav(window, cx);
+        }
     }
 
     /// The window turned to this view: its page shows without a page entrance of its own
@@ -740,8 +806,11 @@ impl SettingsWindow {
         }
     }
 
-    /// The window turns away from this view: a shortcut being recorded stops.
+    /// The window turns away from this view: a shortcut being recorded stops and any open
+    /// overlay navigation pane closes.
     pub(crate) fn left(&mut self, cx: &mut Context<Self>) {
+        self.pane_open = false;
+        self.pane_anim = None;
         self.model.update(cx, |m, cx| m.stop_recording(cx));
     }
 
@@ -755,8 +824,11 @@ impl SettingsWindow {
         self.choose(page_index(Some(page)), cx);
     }
 
-    /// Shows the page at `ix` in the list.
+    /// Shows the page at `ix` in the list, closing the `LeftMinimal` overlay pane if open.
     fn choose(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.pane_open {
+            self.close_pane(cx);
+        }
         if ix != self.page_ix {
             self.leaving = (!cx.reduce_motion()).then(|| LeavingPage {
                 ix: self.page_ix,
@@ -774,8 +846,13 @@ impl SettingsWindow {
     }
 
     /// The arrows in the navigation: the next or previous page, chosen and focused, as in
-    /// Windows' Settings.
+    /// Windows' Settings. Esc dismisses an open `LeftMinimal` overlay pane.
     fn on_nav_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_open && event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            self.close_pane(cx);
+            return;
+        }
         let count = self.nav_focus.len();
         let Some(at) = self.nav_focus.iter().position(|f| f.is_focused(window)) else {
             return;
@@ -828,11 +905,10 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// The navigation, on the Mica: the pages and the two-phase accent pill; `since` into the
-    /// drill in, the back button and the items rise into place one after the other.
-    fn nav(
+    /// The navigation list items and two-phase accent pill; shared by both the expanded inline
+    /// pane and the `LeftMinimal` floating overlay pane.
+    fn nav_list(
         &self,
-        pane_width: f32,
         since: Option<Duration>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -867,50 +943,129 @@ impl SettingsWindow {
                     .into_any_element()
             }
         };
+        div()
+            .id("settings-nav-list")
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(NAV_ITEM_GAP))
+            .children(items)
+            .child(pill)
+    }
+
+    /// Expanded inline navigation pane on the Mica (`>= 860` DIPs).
+    fn nav(&self, since: Option<Duration>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         v_flex()
             .id("settings-nav")
             .flex_none()
-            .w(px(pane_width))
+            .w(px(NAV_WIDTH))
             .h_full()
-            .pt(px(6.0))
+            .pt(px(2.0))
             .px(px(4.0))
             .on_key_down(cx.listener(Self::on_nav_key))
-            .when_some(self.back.clone(), |this, back| {
-                this.child(staggered(
+            .child(self.nav_list(since, cx))
+    }
+
+    /// Floating `LeftMinimal` overlay navigation pane (`< 860` DIPs): `280` px wide, `p.fly`
+    /// surface with 8 px right corners, 1 px `p.flyout_stroke` border, flyout shadow, 167 ms
+    /// decelerate slide-in / 167 ms accelerate slide-out, dismissed by scrim click, Esc, or pick.
+    fn overlay_nav(
+        &mut self,
+        now: Instant,
+        reduced: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let progress = match self.pane_anim {
+            Some((since, opening)) if !reduced => {
+                let raw = (now.saturating_duration_since(since).as_secs_f32() / FAST.as_secs_f32())
+                    .clamp(0.0, 1.0);
+                if raw >= 1.0 {
+                    self.pane_anim = None;
+                    if opening { 1.0 } else { 0.0 }
+                } else {
+                    window.request_animation_frame();
+                    if opening {
+                        decelerate_at(raw)
+                    } else {
+                        1.0 - accelerate_at(raw)
+                    }
+                }
+            }
+            _ => {
+                self.pane_anim = None;
+                if self.pane_open { 1.0 } else { 0.0 }
+            }
+        };
+        if !self.pane_open && progress <= 0.001 {
+            return None;
+        }
+        let p = palette(cx);
+        let [far, near] = p.fly_shadow;
+        let shadows = if p.high_contrast {
+            Vec::new()
+        } else {
+            vec![
+                BoxShadow::new(px(4.0), px(0.0), Hsla::black().opacity(far * progress))
+                    .blur_radius(px(16.0)),
+                BoxShadow::new(px(1.0), px(0.0), Hsla::black().opacity(near * progress))
+                    .blur_radius(px(4.0)),
+            ]
+        };
+        let slide_x = -NAV_WIDTH * (1.0 - progress);
+        let scrim_alpha = if p.high_contrast {
+            0.0
+        } else {
+            0.22 * progress
+        };
+        Some(
+            div()
+                .id("settings-nav-overlay-root")
+                .absolute()
+                .inset_0()
+                .on_key_down(cx.listener(Self::on_nav_key))
+                .child(
                     div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .h(px(40.0))
-                        .mb(px(4.0))
-                        .child(
-                            div()
-                                .id("settings-back-tip")
-                                .tooltip(tip(BACK))
-                                .tooltip_show_delay(tip_delay())
-                                .child(
-                                    PushButton::new("settings-back")
-                                        .kind(ButtonKind::Subtle)
-                                        .icon(glyph::BACK)
-                                        .accessible_label(BACK)
-                                        .test_selector(BACK_SELECTOR)
-                                        .on_click(move |_, window, cx| back(window, cx)),
-                                ),
+                        .id("settings-nav-scrim")
+                        .absolute()
+                        .inset_0()
+                        .when(self.pane_open, |this| {
+                            this.debug_selector(|| NAV_SCRIM_SELECTOR.into())
+                        })
+                        .bg(Hsla::black().opacity(scrim_alpha))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_pane(cx);
+                            }),
                         ),
-                    0,
-                    since,
-                ))
-            })
-            .child(
-                div()
-                    .id("settings-nav-list")
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .gap(px(NAV_ITEM_GAP))
-                    .children(items)
-                    .child(pill),
-            )
+                )
+                .child(
+                    v_flex()
+                        .id("settings-nav-overlay-pane")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(slide_x))
+                        .w(px(NAV_WIDTH))
+                        .pt(px(6.0))
+                        .px(px(4.0))
+                        .bg(p.fly)
+                        .rounded_r(px(crate::theme::RADIUS_SURFACE))
+                        .border_t_1()
+                        .border_r_1()
+                        .border_b_1()
+                        .border_color(p.flyout_stroke)
+                        .shadow(shadows)
+                        .occlude()
+                        .when(self.pane_open, |this| {
+                            this.debug_selector(|| NAV_OVERLAY_SELECTOR.into())
+                        })
+                        .child(self.nav_list(None, cx)),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -962,8 +1117,18 @@ impl Render for SettingsWindow {
         // The bar keeps its words while it folds away.
         let problem = kept(&ElementId::from("settings-problem"), problem, window, cx);
         let p = palette(cx);
-        let pane_width = nav_width(f32::from(window.viewport_size().width));
-        let nav = self.nav(pane_width, since, cx);
+        let viewport_w = f32::from(window.viewport_size().width);
+        let minimal = is_nav_minimal(self.min_width_override.unwrap_or(viewport_w));
+        if !minimal && (self.pane_open || self.pane_anim.is_some()) {
+            self.pane_open = false;
+            self.pane_anim = None;
+        }
+        let inline_nav = (!minimal).then(|| self.nav(since, cx));
+        let overlay_nav = if minimal {
+            self.overlay_nav(now, reduced, window, cx)
+        } else {
+            None
+        };
         let content = SmoothScroll::new(
             ("settings-page-scroll", self.page_ix),
             &self.page_scroll,
@@ -1038,7 +1203,8 @@ impl Render for SettingsWindow {
                 None
             }
         };
-        // The page on its layer: lighter than the Mica, rounded top-left corner.
+        // The page on its layer: lighter than the Mica; in LeftMinimal (no inline pane),
+        // spans full width with only a top border (`NavigationViewMinimalContentGridBorderThickness`).
         let layer = v_flex()
             .relative()
             .flex_1()
@@ -1046,9 +1212,11 @@ impl Render for SettingsWindow {
             .h_full()
             .bg(p.layer)
             .border_t_1()
-            .border_l_1()
+            .when(!minimal, |this| {
+                this.border_l_1()
+                    .rounded_tl(px(crate::theme::RADIUS_SURFACE))
+            })
             .border_color(p.layer_stroke)
-            .rounded_tl(px(crate::theme::RADIUS_SURFACE))
             .overflow_hidden()
             .children(leaving)
             // While first run isn't done, Home's bar, unfolding above the page's title and
@@ -1098,13 +1266,38 @@ impl Render for SettingsWindow {
                         .into_any_element()
                 }),
             ));
+        let title_bar = (self.own_title_bar && NATIVE_CAPTION).then(|| {
+            let mut bar = TitleBar::new("settings-title-bar", "Settings");
+            if let Some(back) = self.back.clone() {
+                bar = bar.back(BACK, BACK_SELECTOR, move |_, window, cx| back(window, cx));
+            }
+            if minimal {
+                bar = bar.hamburger(cx.listener(|this, _, window, cx| {
+                    this.toggle_pane(window, cx);
+                }));
+            }
+            bar
+        });
+        let main_row = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .children(inline_nav)
+            .child(layer)
+            .when_some(overlay_nav, |this, nav| this.child(nav));
         div()
             .flex()
+            .flex_col()
             .size_full()
+            .when(p.high_contrast, |this| this.bg(p.layer))
             .text_color(p.text)
-            .child(nav)
-            .child(layer)
-            .child(crate::widgets::tooltip::tip_trail())
+            .when_some(title_bar, |this, bar| this.child(bar))
+            .child(main_row)
+            .when(self.own_title_bar, |this| {
+                this.child(crate::widgets::tooltip::tip_trail())
+            })
     }
 }
 

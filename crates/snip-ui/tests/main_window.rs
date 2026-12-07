@@ -281,6 +281,55 @@ fn the_settings_word_turns_the_open_window(cx: &mut TestAppContext) {
     );
 }
 
+/// Home's integrated 48-DIP title row hosts New, mode, delay, More and the 46×48 caption
+/// buttons; Settings' 48-DIP title bar hosts the 40×36 Back button (removed from the sidebar)
+/// and stays fixed at `y = 0` throughout the drill-in turn.
+#[gpui::test]
+fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppContext) {
+    use snip_ui::widgets::title_bar::{
+        CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR, CAPTION_MIN_SELECTOR, NAV_BUTTON_HEIGHT,
+        NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR,
+    };
+
+    let (main, cx, _core) = open(cx, "titlebar", Open::Home);
+    let bar = cx
+        .debug_bounds(TITLE_BAR_SELECTOR)
+        .expect("Home integrated title bar");
+    assert_eq!(f32::from(bar.top()), 0.0);
+    assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
+    let new_btn = cx.debug_bounds(home::NEW_SELECTOR).expect("New button");
+    assert!(
+        f32::from(new_btn.bottom()) <= TITLE_BAR_HEIGHT,
+        "Home toolbar sits inside the 48-DIP title row: {new_btn:?}"
+    );
+    for sel in [
+        CAPTION_MIN_SELECTOR,
+        CAPTION_MAX_SELECTOR,
+        CAPTION_CLOSE_SELECTOR,
+    ] {
+        let cap = cx.debug_bounds(sel).expect("caption button");
+        assert_eq!(f32::from(cap.size.height), TITLE_BAR_HEIGHT);
+    }
+
+    // Turn to Settings: mid-drill, the title bar stays fixed at y=0, height 48, hosting Back 40×36.
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    cx.executor().advance_clock(Duration::from_millis(80));
+    draw(cx);
+    let mid_bar = cx
+        .debug_bounds(TITLE_BAR_SELECTOR)
+        .expect("Settings title bar mid-drill");
+    assert_eq!(f32::from(mid_bar.top()), 0.0);
+    assert_eq!(f32::from(mid_bar.size.height), TITLE_BAR_HEIGHT);
+    let back = cx.debug_bounds(BACK_SELECTOR).expect("Back in title bar");
+    assert_eq!(f32::from(back.size.width), NAV_BUTTON_WIDTH);
+    assert_eq!(f32::from(back.size.height), NAV_BUTTON_HEIGHT);
+    assert!(
+        f32::from(back.bottom()) <= TITLE_BAR_HEIGHT,
+        "Back lives in the title bar, not the sidebar: {back:?}"
+    );
+    settle(cx);
+}
+
 /// A turn fades and slides the views and glides the window's size; with Windows' animation
 /// effects off it is over at once.
 #[gpui::test]
