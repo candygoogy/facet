@@ -3,8 +3,8 @@
 
 use snip_geometry::{Bitmap, Size};
 
-/// Cool-slate scrim colour (`#070A10`) in RGB order.
-pub const DIM_RGB: [u8; 3] = [7, 10, 16];
+/// Cool-slate scrim colour (`#07090C`) in RGB order.
+pub const DIM_RGB: [u8; 3] = [7, 9, 12];
 
 /// Center scrim opacity in dark theme.
 pub const DIM_DARK_CENTER: f32 = 0.48;
@@ -191,7 +191,7 @@ mod tests {
         assert!(light_c > dark_c);
         assert!(dark_corner > dark_c);
         assert!(light_corner > dark_corner);
-        assert_eq!(dim_bgra(128), [16, 10, 7, 128]);
+        assert_eq!(dim_bgra(128), [12, 9, 7, 128]);
     }
 
     #[test]
