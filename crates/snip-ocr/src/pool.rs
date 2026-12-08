@@ -7,15 +7,17 @@
 //! 250 ms; `memory_returns_after_idle` in `tests/recognise.rs`, 2026-11-26, provisional).
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, Once, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
+use snip_geometry::Bitmap;
 use snip_text::Recognised;
 use windows::Graphics::Imaging::SoftwareBitmap;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
 use crate::OcrError;
+use crate::tiles::Tile;
 
 /// How long a thread waits for more work before it ends.
 const IDLE: Duration = Duration::from_secs(30);
@@ -117,24 +119,42 @@ fn keep_apartment() {
     });
 }
 
-/// A band to recognise, margin included, and where its words go.
+/// What a helper thread recognises for one [`Task`].
+pub(crate) enum TaskWork {
+    /// Already prepared with margin; helper returns words in the prepared bitmap's pixels.
+    Prepared(SoftwareBitmap),
+    /// Shared source bitmap + tile; helper prepares, recognises and strips the margin in parallel.
+    Shared {
+        bitmap: Arc<Bitmap>,
+        tile: Tile,
+        max_side: u32,
+    },
+}
+
+/// A band or tile to recognise and where its words go.
 pub(crate) struct Task {
-    /// The band.
-    pub(crate) bitmap: SoftwareBitmap,
-    /// Gets the band's words, in the bitmap's pixels.
+    /// The work for the helper.
+    pub(crate) work: TaskWork,
+    /// Gets the words.
     pub(crate) reply: Sender<Result<Recognised, OcrError>>,
 }
 
-/// The helpers that recognise bands, each with its own engine.
+/// The helpers that recognise bands and tiles, each with its own engine.
 static HELPERS: Workers<Task> = Workers::new("snip-ocr-band");
 
 /// Hands `task` to helper `index`, starting it when it is not running. Gives the task back
 /// when the helper cannot start.
 pub(crate) fn send(index: usize, task: Task) -> Result<(), Task> {
     HELPERS.send(index, task, |task| {
+        let found = match task.work {
+            TaskWork::Prepared(ref bitmap) => crate::recognise::recognise_prepared(bitmap),
+            TaskWork::Shared {
+                ref bitmap,
+                ref tile,
+                max_side,
+            } => crate::recognise::recognise_tile_for_pool(bitmap, tile, max_side),
+        };
         // The asker may have stopped waiting, so a failed send is fine.
-        let _ = task
-            .reply
-            .send(crate::recognise::recognise_prepared(&task.bitmap));
+        let _ = task.reply.send(found);
     })
 }

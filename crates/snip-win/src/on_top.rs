@@ -176,9 +176,7 @@ fn foreground_changed() {
     // SAFETY: plain call.
     let foreground = unsafe { GetForegroundWindow() }.0 as isize;
     let ours = OURS.with(Cell::get);
-    if !raises_over(foreground, ours, || {
-        crate::full_screen_game_monitor().is_full_screen_app()
-    }) {
+    if !raises_over(foreground, ours, crate::is_full_screen_app) {
         return;
     }
     for &hwnd in &windows {

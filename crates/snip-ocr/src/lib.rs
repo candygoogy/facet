@@ -22,7 +22,7 @@ pub use recognise::recognise_in_bands;
 pub use recognise::{OcrError, error_message, languages, recognise};
 #[cfg(feature = "test-support")]
 pub use thread::calls;
-pub use thread::{Done, Job, submit};
+pub use thread::{Done, Job, submit, submit_opaque};
 pub use tiles::{Tile, merge_tiles, plan_tiles};
 
 /// A QR code found in a picture.

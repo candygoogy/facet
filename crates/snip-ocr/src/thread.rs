@@ -9,7 +9,7 @@ use snip_geometry::{Bitmap, Rect};
 use snip_text::Recognised;
 
 use crate::pool::Workers;
-use crate::{OcrError, QrHit, read_qr, recognise};
+use crate::{OcrError, QrHit, read_qr};
 
 /// Recognitions and QR reads so far in this process.
 static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -36,6 +36,12 @@ impl Job {
     /// (outside a freeform shape, between monitors). Borrows the picture when it is read
     /// whole and has no such pixel; `None` when the crop does not lie inside the picture.
     pub fn part(&self) -> Option<Cow<'_, Bitmap>> {
+        self.part_assuming_opaque(false)
+    }
+
+    /// Like [`Job::part`], skipping the full-bitmap transparency scan when `opaque` is true
+    /// (for example, a rectangular single-monitor capture whose pixels are known opaque).
+    pub fn part_assuming_opaque(&self, opaque: bool) -> Option<Cow<'_, Bitmap>> {
         let whole = Rect {
             left: 0,
             top: 0,
@@ -46,6 +52,9 @@ impl Job {
             Some(r) if r != whole => Cow::Owned(self.picture.crop(r)?),
             _ => Cow::Borrowed(&*self.picture),
         };
+        if opaque {
+            return Some(part);
+        }
         let transparent = |px: &[u8; 4]| px[3] == 0;
         match &mut part {
             Cow::Owned(owned) => {
@@ -87,15 +96,22 @@ pub struct Done {
     pub qr: Vec<QrHit>,
 }
 
-/// A job and what to do with its result.
-type Work = (Job, Box<dyn FnOnce(Done) + Send>);
+/// A job, whether the source bitmap is known opaque, and what to do with its result.
+type Work = (Job, bool, Box<dyn FnOnce(Done) + Send>);
 
 /// Queues `job` on the recognition thread, starting the thread when it is not running. `done` is
 /// called there with the result, so it must not touch a window: it should post the result
 /// on to the window's thread. False when the thread cannot start.
 pub fn submit(job: Job, done: Box<dyn FnOnce(Done) + Send>) -> bool {
+    submit_opaque(job, false, done)
+}
+
+/// Like [`submit`], skipping the full-bitmap transparency scan when `opaque` is true.
+pub fn submit_opaque(job: Job, opaque: bool, done: Box<dyn FnOnce(Done) + Send>) -> bool {
     WORKER
-        .send(0, (job, done), |(job, done)| done(work(job, recognise)))
+        .send(0, (job, opaque, done), |(job, opaque, done)| {
+            done(work_shared(job, opaque, crate::recognise::recognise_shared))
+        })
         .is_ok()
 }
 
@@ -117,8 +133,12 @@ static WORKER: Workers<Work> = Workers::new("snip-ocr");
 /// Reads `job`'s words with `recognise` and, when the job asks for them, its QR codes on a
 /// second thread at the same time (a 4K picture costs ~110 ms of QR reading, which would
 /// otherwise add to recognition's time). The codes are read even when the words cannot be.
-fn work(job: Job, recognise: impl FnOnce(&Bitmap) -> Result<Recognised, OcrError>) -> Done {
-    let Some(part) = job.part() else {
+fn work_shared(
+    job: Job,
+    opaque: bool,
+    recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
+) -> Done {
+    let Some(part) = job.part_assuming_opaque(opaque) else {
         return Done {
             token: job.token,
             text: Err(OcrError::Failed(snip_win::WinError::new(
@@ -128,7 +148,11 @@ fn work(job: Job, recognise: impl FnOnce(&Bitmap) -> Result<Recognised, OcrError
             qr: Vec::new(),
         };
     };
-    let picture: &Bitmap = &part;
+    let shared: Arc<Bitmap> = match part {
+        Cow::Borrowed(_) => Arc::clone(&job.picture),
+        Cow::Owned(owned) => Arc::new(owned),
+    };
+    let picture: &Bitmap = &shared;
     let (text, qr) = std::thread::scope(|s| {
         let qr_thread = job
             .qr
@@ -139,7 +163,7 @@ fn work(job: Job, recognise: impl FnOnce(&Bitmap) -> Result<Recognised, OcrError
                     .ok()
             })
             .flatten();
-        let text = recognise(picture);
+        let text = recognise(&shared);
         let qr = match qr_thread {
             Some(t) => t.join().unwrap_or_default(),
             // No second thread: read here, after the words, rather than not at all.
@@ -153,6 +177,11 @@ fn work(job: Job, recognise: impl FnOnce(&Bitmap) -> Result<Recognised, OcrError
         text,
         qr,
     }
+}
+
+#[cfg(test)]
+fn work(job: Job, recognise: impl FnOnce(&Bitmap) -> Result<Recognised, OcrError>) -> Done {
+    work_shared(job, false, |b| recognise(b))
 }
 
 #[cfg(test)]
@@ -276,5 +305,32 @@ mod tests {
         assert!(outside.part().is_none());
         let done = work(outside, |_| Ok(Recognised::default()));
         assert!(matches!(done.text, Err(OcrError::Failed(_))));
+    }
+
+    #[test]
+    fn opaque_fast_path_skips_transparency_scan_and_shares_arc() {
+        let mut with_zero_alpha = Bitmap::new(Size { w: 4, h: 4 });
+        with_zero_alpha.bgra[0..4].copy_from_slice(&[10, 20, 30, 0]);
+        let picture = Arc::new(with_zero_alpha);
+        let job = Job {
+            token: 6,
+            picture: Arc::clone(&picture),
+            crop: None,
+            qr: false,
+        };
+        // Default path detects alpha==0 and copies/whitens.
+        assert!(matches!(job.part(), Some(Cow::Owned(_))));
+        // Opaque fast path borrows directly without scanning or copying.
+        assert!(matches!(
+            job.part_assuming_opaque(true),
+            Some(Cow::Borrowed(_))
+        ));
+        let same_arc = std::sync::atomic::AtomicBool::new(false);
+        let done = work_shared(job, true, |shared| {
+            same_arc.store(Arc::ptr_eq(shared, &picture), Ordering::Relaxed);
+            Ok(Recognised::default())
+        });
+        assert!(done.text.is_ok());
+        assert!(same_arc.load(Ordering::Relaxed));
     }
 }
