@@ -95,7 +95,7 @@ const BASE_HEIGHT: f32 = 682.0;
 /// The header's height: 28 above, the title (36) and its two lines (40), 20 below.
 const HEADER_H: f32 = 124.0;
 
-/// The window's height for `s`: the page fits it without scrolling (including the 38-DIP
+/// The window's height for `s`: the page fits it without scrolling (including the 32-DIP
 /// integrated WinUI 3 title bar when [`NATIVE_CAPTION`] is enabled).
 pub fn window_height(s: &Settings) -> f32 {
     #[allow(clippy::cast_precision_loss)]

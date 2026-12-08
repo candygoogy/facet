@@ -595,10 +595,10 @@ fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppCo
     let new = cx.debug_bounds(home::NEW_SELECTOR).expect("a New button");
     assert!(delay.size.width > narrow, "the field grows to its label");
     assert!(
-        delay.left() >= modes.right() + px(10.0),
+        delay.left() >= modes.right() + px(8.0),
         "breathing room between Modes and right-aligned Delay: {modes:?} vs {delay:?}"
     );
-    let needed = f32::from(modes.right() - new.left()) + 10.0 + f32::from(delay.size.width) + 32.0;
+    let needed = f32::from(modes.right() - new.left()) + 8.0 + f32::from(delay.size.width) + 32.0;
     assert!(needed <= 660.0, "the bar needs {needed} DIPs");
     assert!(
         (f32::from(delay.right()) - (660.0 - 16.0)).abs() < 1.0,
@@ -772,12 +772,12 @@ fn the_delay_list_opens_over_its_field(cx: &mut TestAppContext) {
     );
 }
 
-/// Home's unified `LayerOnMicaBaseAlt` sheet sits directly beneath the 38-DIP title bar,
-/// hosting the balanced 52-DIP command bar (left `[+ New v]` + `[Modes]`, right `[No delay v]`)
-/// and the stage inside one continuous surface.
+/// Home's unified `LayerOnMicaBaseAlt` sheet sits directly beneath the 32-DIP title bar,
+/// hosting the balanced 44-DIP command bar (left `[+ New v]` + `[Modes]`, right `[No delay v]`)
+/// and the 404-DIP stage inside one continuous flat-edged surface.
 #[gpui::test]
-fn unified_sheet_and_balanced_52px_command_bar_layout(cx: &mut TestAppContext) {
-    use snip_ui::widgets::title_bar::{TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR};
+fn unified_sheet_and_balanced_44px_command_bar_layout(cx: &mut TestAppContext) {
+    use snip_ui::widgets::title_bar::{CAPTION_MIN_SELECTOR, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR};
 
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("unified-sheet", false));
@@ -786,22 +786,34 @@ fn unified_sheet_and_balanced_52px_command_bar_layout(cx: &mut TestAppContext) {
 
     let title = cx
         .debug_bounds(TITLE_BAR_SELECTOR)
-        .expect("38-DIP title bar");
+        .expect("32-DIP title bar");
+    let more = cx.debug_bounds(home::MORE_SELECTOR).expect("More button");
+    let min_cap = cx
+        .debug_bounds(CAPTION_MIN_SELECTOR)
+        .expect("Minimize caption");
     let sheet = cx
         .debug_bounds(home::SHEET_SELECTOR)
         .expect("unified LayerOnMicaBaseAlt sheet");
     let bar = cx
         .debug_bounds(home::COMMAND_BAR_SELECTOR)
-        .expect("52-DIP command bar");
+        .expect("44-DIP command bar");
     let new = cx.debug_bounds(home::NEW_SELECTOR).expect("New button");
     let modes = cx.debug_bounds(home::MODE_SELECTOR).expect("Modes");
     let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("Delay");
 
+    assert_eq!(TITLE_BAR_HEIGHT, 32.0);
+    assert_eq!(home::BAR_H, 44.0);
+    assert_eq!(home::HOME_HEIGHT, 482.0);
     assert_eq!(f32::from(title.size.height), TITLE_BAR_HEIGHT);
+    assert_eq!(f32::from(more.size.height), 28.0);
+    assert_eq!(f32::from(more.center().y), 16.0);
+    assert_eq!(more.center().y, min_cap.center().y);
     assert_eq!(f32::from(sheet.top()), TITLE_BAR_HEIGHT);
     assert_eq!(f32::from(sheet.bottom()), home::HOME_HEIGHT);
     assert_eq!(f32::from(bar.size.height), home::BAR_H);
     assert_eq!(f32::from(bar.top()), TITLE_BAR_HEIGHT + 1.0);
+    assert_eq!(f32::from(modes.top()), TITLE_BAR_HEIGHT + 1.0 + 6.0);
+    assert_eq!(f32::from(delay.top()), TITLE_BAR_HEIGHT + 1.0 + 6.0);
     assert!(new.top() >= bar.top() && new.bottom() <= bar.bottom());
     assert!(modes.top() >= bar.top() && modes.bottom() <= bar.bottom());
     assert!(delay.top() >= bar.top() && delay.bottom() <= bar.bottom());

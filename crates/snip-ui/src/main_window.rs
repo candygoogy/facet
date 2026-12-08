@@ -13,7 +13,7 @@
 //!   while dissolving.
 //! - The outgoing view dissolves over [`VIEW_OUT`] (`90 ms`, accelerate) while the incoming
 //!   view settles over [`VIEW_IN`] (`250 ms`, [`open_at`]) alongside Settings' tight row
-//!   cascade and a unified, continuous 38-DIP [`TitleBar`] morph (gliding the Facet icon as
+//!   cascade and a unified, continuous 32-DIP [`TitleBar`] morph (gliding the Facet icon as
 //!   Back enters/exits and cross-fading `"Facet"` <-> `"Settings"`).
 //! - Mid-flight interruptions (pressing Back, Esc or Alt+Left before a turn finishes) reverse
 //!   smoothly from the live opacity and title-bar progress without snapping or losing user sizes.
@@ -544,7 +544,7 @@ impl Render for MainWindow {
         let body_height = (f32::from(viewport.height) - TITLE_BAR_HEIGHT).max(0.0);
         let p = palette(cx);
 
-        // Unified 38-DIP TitleBar across Home and Settings: stable element ID preserves caption
+        // Unified 32-DIP TitleBar across Home and Settings: stable element ID preserves caption
         // button states while Back, app icon, title text, and `…` morph smoothly in sync.
         let title_bar = NATIVE_CAPTION
             .then(|| match self.view {

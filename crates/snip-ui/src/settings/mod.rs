@@ -882,7 +882,7 @@ impl SettingsWindow {
             .flex_none()
             .w(px(NAV_WIDTH))
             .h_full()
-            .pt(px(6.0))
+            .pt(px(8.0))
             .px(px(10.0))
             .on_key_down(cx.listener(Self::on_nav_key))
             .child(

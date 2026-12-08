@@ -782,7 +782,7 @@ extra_screenshot = \"F9\"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The navigation pane keeps a fixed 220-DIP width below the integrated 38-DIP title bar,
+/// The navigation pane keeps a fixed 220-DIP width below the integrated 32-DIP title bar,
 /// with 40-DIP items (42-DIP pitch), a gliding `NavSelection` card, a 3×16 vertical accent
 /// pill, and 36-DIP horizontal page padding inside the layer (including at narrow widths).
 #[gpui::test]
@@ -794,14 +794,15 @@ fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContex
     let (dir, path) = scratch("nav-width", None);
     let (_, cx) = open(cx, &core, &path, None);
 
-    // Integrated 38-DIP title bar sits above the nav and layer.
+    // Integrated 32-DIP title bar sits above the nav and layer.
     let tb = cx
         .debug_bounds(TITLE_BAR_SELECTOR)
-        .expect("integrated 38-DIP title bar");
+        .expect("integrated 32-DIP title bar");
     assert_eq!(f32::from(tb.size.height), TITLE_BAR_HEIGHT);
+    assert_eq!(TITLE_BAR_HEIGHT, 32.0);
 
-    // Fixed 220-DIP pane with 10-DIP insets -> item spans 10..210, below 38-DIP bar,
-    // 40-DIP item height, 42-DIP pitch, gliding NavSelection card, 3×16 accent pill.
+    // Fixed 220-DIP pane with 10-DIP side insets and 8-DIP top inset -> item spans 10..210,
+    // starting at y = 40 below the 32-DIP bar, 40-DIP item height, 42-DIP pitch.
     let general = cx
         .debug_bounds(leak(nav_selector(Page::General)))
         .expect("a General item");
@@ -810,9 +811,10 @@ fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContex
         .expect("a Shortcuts item");
     assert_eq!(f32::from(general.left()), 10.0);
     assert_eq!(f32::from(general.right()), 210.0);
-    assert!(
-        f32::from(general.top()) >= TITLE_BAR_HEIGHT,
-        "nav starts below 38-DIP title bar: {general:?}"
+    assert_eq!(
+        f32::from(general.top()),
+        TITLE_BAR_HEIGHT + 8.0,
+        "nav starts 8 DIPs below 32-DIP title bar: {general:?}"
     );
     assert_eq!(f32::from(general.size.height), 40.0);
     assert_eq!(f32::from(keys.top() - general.top()), 42.0);
