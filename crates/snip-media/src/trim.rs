@@ -4,41 +4,38 @@
 
 #![allow(unsafe_code)]
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
 use snip_geometry::Size;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, ID3D11DeviceContext,
-    ID3D11Texture2D,
-};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer, IMF2DBuffer2,
-    IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
-    IMFVideoSampleAllocatorEx, MF_E_SAMPLEALLOCATOR_EMPTY, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer2, IMFMediaType,
+    IMFSample, IMFSinkWriter, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
-    MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
     MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-    MFCreateVideoSampleAllocatorEx, MFMediaType_Audio, MFMediaType_Video,
-    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
-    MFVideoFormat_NV12, eAVEncH264VProfile_High,
+    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
+    eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
 
+use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, video_type};
 use crate::remux::temporary_path;
 use crate::timeline::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, bitrate_bps, fps_from_ratio, frame_count,
     nearest_frame, time_of, valid_trim,
 };
-use crate::{GraphicsDevice, MediaError};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -46,6 +43,8 @@ const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const AUDIO_LEAD: Ticks = TICKS_PER_SECOND / 5;
 /// The AAC rates (bytes a second) the encoder takes; others become the recorder's 192 kbit/s.
 const AAC_BYTES: [u32; 4] = [12_000, 16_000, 20_000, 24_000];
+/// Decoded NV12 frames buffered between the decoder thread and the encoder thread.
+const DECODE_QUEUE: usize = 4;
 
 /// The trimmed copy's name: " (trimmed)" before the extension.
 pub fn trimmed_name(original: &str) -> String {
@@ -67,22 +66,21 @@ pub fn trim(
     dst: &Path,
     progress: impl Fn(f32) -> bool,
 ) -> Result<(), MediaError> {
+    // Keep one Media Foundation session alive across the stream-copy probe and transcode so
+    // a non-IDR fallback never pays an `MFShutdown` + `MFStartup` cycle.
+    let _mf = MfRuntime::start()?;
     let temp = temporary_path(dst);
-    let mut result = match try_stream_copy(src, range, &temp, &progress) {
-        Ok(true) => Ok(()),
-        Err(MediaError::Cancelled) => Err(MediaError::Cancelled),
-        Ok(false) | Err(_) => {
-            let _ = std::fs::remove_file(&temp);
-            let mut hardware_failed = false;
-            let mut r = encode(src, range, &temp, &progress, true, &mut hardware_failed);
-            if hardware_failed && let Err(MediaError::Encoder(e)) = &r {
-                // The hardware encoder failed mid-way: once more with Windows' software one.
-                tracing::warn!("trim: the hardware encoder failed ({e}); again in software");
+    let mut result = if mp4_might_have_keyframe_at(src, range.first) {
+        match try_stream_copy(src, range, &temp, &progress) {
+            Ok(true) => Ok(()),
+            Err(MediaError::Cancelled) => Err(MediaError::Cancelled),
+            Ok(false) | Err(_) => {
                 let _ = std::fs::remove_file(&temp);
-                r = encode(src, range, &temp, &progress, false, &mut hardware_failed);
+                transcode_with_fallback(src, range, &temp, &progress)
             }
-            r
         }
+    } else {
+        transcode_with_fallback(src, range, &temp, &progress)
     };
     result = result.and_then(|()| {
         std::fs::OpenOptions::new()
@@ -101,6 +99,307 @@ pub fn trim(
     result
 }
 
+fn transcode_with_fallback(
+    src: &Path,
+    range: TrimRange,
+    temp: &Path,
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<(), MediaError> {
+    let mut hardware_failed = false;
+    let mut r = encode(src, range, temp, progress, true, &mut hardware_failed);
+    if hardware_failed && let Err(MediaError::Encoder(e)) = &r {
+        // The hardware encoder failed mid-way: once more with Windows' software one.
+        tracing::warn!("trim: the hardware encoder failed ({e}); again in software");
+        let _ = std::fs::remove_file(temp);
+        r = encode(src, range, temp, progress, false, &mut hardware_failed);
+    }
+    r
+}
+
+/// Fast pure-Rust ISO BMFF (`stss` + `stts` + `mdhd`) check that skips `try_stream_copy`'s
+/// `IMFSourceReader` open/seek (~110 ms) when `frame` is provably not a sync sample.
+/// Fails open (`true`) for `frame == 0`, fragmented MP4s, B-frame (`ctts`) clips, missing
+/// `stss`, or any unexpected/truncated box layout.
+fn mp4_might_have_keyframe_at(path: &Path, frame: u64) -> bool {
+    if frame == 0 {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return true;
+    };
+    mp4_reader_might_have_keyframe_at(&mut file, len, frame).unwrap_or(true)
+}
+
+fn read_box_header<R: Read + Seek>(r: &mut R, limit: u64) -> Option<(u64, [u8; 4], u64, u64)> {
+    let start = r.stream_position().ok()?;
+    if start + 8 > limit {
+        return None;
+    }
+    let mut hdr = [0u8; 8];
+    r.read_exact(&mut hdr).ok()?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let (total, hdr_len) = match size32 {
+        0 => (limit.saturating_sub(start), 8u64),
+        1 => {
+            if start + 16 > limit {
+                return None;
+            }
+            let mut ext = [0u8; 8];
+            r.read_exact(&mut ext).ok()?;
+            (u64::from_be_bytes(ext), 16u64)
+        }
+        n => (u64::from(n), 8u64),
+    };
+    if total < hdr_len || start.checked_add(total)? > limit {
+        return None;
+    }
+    Some((start, kind, start + hdr_len, start + total))
+}
+
+fn mp4_reader_might_have_keyframe_at<R: Read + Seek>(
+    r: &mut R,
+    len: u64,
+    frame: u64,
+) -> Option<bool> {
+    const MAX_BOXES: usize = 256;
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let mut moov: Option<(u64, u64)> = None;
+    let mut pos = 0u64;
+    for _ in 0..MAX_BOXES {
+        if pos >= len {
+            break;
+        }
+        r.seek(SeekFrom::Start(pos)).ok()?;
+        let (_, kind, body, end) = read_box_header(r, len)?;
+        if kind == *b"moof" {
+            // Fragmented MP4: sync samples live inside fragments, not `moov/stss`.
+            return Some(true);
+        }
+        if kind == *b"moov" {
+            moov = Some((body, end));
+        }
+        pos = end;
+    }
+    let (moov_body, moov_end) = moov?;
+    if find_child_box(r, moov_body, moov_end, *b"mvex").is_some() {
+        return Some(true);
+    }
+    let mut pos = moov_body;
+    for _ in 0..MAX_BOXES {
+        if pos >= moov_end {
+            break;
+        }
+        r.seek(SeekFrom::Start(pos)).ok()?;
+        let (_, kind, body, end) = read_box_header(r, moov_end)?;
+        if kind == *b"trak"
+            && let Some(hit) = check_video_trak(r, body, end, frame)
+        {
+            return Some(hit);
+        }
+        pos = end;
+    }
+    None
+}
+
+fn check_video_trak<R: Read + Seek>(
+    r: &mut R,
+    trak_body: u64,
+    trak_end: u64,
+    frame: u64,
+) -> Option<bool> {
+    let (mdia_body, mdia_end) = find_child_box(r, trak_body, trak_end, *b"mdia")?;
+    let (hdlr_body, hdlr_end) = find_child_box(r, mdia_body, mdia_end, *b"hdlr")?;
+    if hdlr_end.saturating_sub(hdlr_body) < 12 {
+        return None;
+    }
+    r.seek(SeekFrom::Start(hdlr_body + 8)).ok()?;
+    let mut handler = [0u8; 4];
+    r.read_exact(&mut handler).ok()?;
+    if handler != *b"vide" {
+        return None;
+    }
+
+    // Parse mdhd timescale.
+    let (mdhd_body, mdhd_end) = find_child_box(r, mdia_body, mdia_end, *b"mdhd")?;
+    let timescale = parse_mdhd_timescale(r, mdhd_body, mdhd_end)?;
+    if timescale == 0 {
+        return Some(true);
+    }
+
+    let (minf_body, minf_end) = find_child_box(r, mdia_body, mdia_end, *b"minf")?;
+    let (stbl_body, stbl_end) = find_child_box(r, minf_body, minf_end, *b"stbl")?;
+    if find_child_box(r, stbl_body, stbl_end, *b"ctts").is_some() {
+        // Composition time offsets (B-frames): fail open to `try_stream_copy`.
+        return Some(true);
+    }
+    let Some((stss_body, stss_end)) = find_child_box(r, stbl_body, stbl_end, *b"stss") else {
+        // No `stss` box means every sample is a sync sample in ISO BMFF.
+        return Some(true);
+    };
+    let (stts_body, stts_end) = find_child_box(r, stbl_body, stbl_end, *b"stts")?;
+    let stts = parse_stts(r, stts_body, stts_end)?;
+    let stss = parse_stss(r, stss_body, stss_end)?;
+    if stts.is_empty() || stss.is_empty() {
+        return Some(true);
+    }
+
+    // Compute fps from the first non-zero `stts` entry (constant-rate Facet recordings have
+    // one entry, or all entries with the same nominal frame delta). If variable-rate, check
+    // actual sync sample presentation times against both the nominal fps and sample index.
+    let mut total_samples = 0u64;
+    let mut total_dur = 0u64;
+    for &(count, delta) in &stts {
+        total_samples = total_samples.checked_add(u64::from(count))?;
+        total_dur = total_dur.checked_add(u64::from(count).checked_mul(u64::from(delta))?)?;
+    }
+    if total_samples == 0 || total_dur == 0 {
+        return Some(true);
+    }
+    // Check if the track's average frame rate resolves cleanly to an integer fps.
+    let avg_num = total_samples.checked_mul(u64::from(timescale))?;
+    let fps_rounded = (avg_num + total_dur / 2) / total_dur;
+    let Ok(fps) = u8::try_from(fps_rounded) else {
+        return Some(true);
+    };
+    if fps == 0 {
+        return Some(true);
+    }
+    // Check both sample-index match (exact for CFR) and timestamp match via `stts`.
+    let wanted_1based = frame.saturating_add(1);
+    if stss
+        .binary_search(&u32::try_from(wanted_1based).unwrap_or(u32::MAX))
+        .is_ok()
+    {
+        return Some(true);
+    }
+    // Walk `stts` to map each `stss` 1-based sample number to its presentation time in 100 ns
+    // ticks; if any sync sample lands on `nearest_frame(time, fps) == frame`, return true.
+    let mut stss_idx = 0usize;
+    let mut sample_1based = 1u64;
+    let mut pts_units = 0u64;
+    for &(count, delta) in &stts {
+        let run_end = sample_1based.saturating_add(u64::from(count));
+        while stss_idx < stss.len() {
+            let sync = u64::from(stss[stss_idx]);
+            if sync < sample_1based {
+                stss_idx += 1;
+                continue;
+            }
+            if sync >= run_end {
+                break;
+            }
+            let offset = sync - sample_1based;
+            let sync_units = pts_units.checked_add(offset.checked_mul(u64::from(delta))?)?;
+            let ticks = (i128::from(sync_units) * i128::from(TICKS_PER_SECOND)
+                + i128::from(timescale) / 2)
+                / i128::from(timescale);
+            if let Ok(t) = Ticks::try_from(ticks)
+                && nearest_frame(t, fps) == frame
+            {
+                return Some(true);
+            }
+            stss_idx += 1;
+        }
+        if stss_idx >= stss.len() {
+            break;
+        }
+        pts_units = pts_units.checked_add(u64::from(count).checked_mul(u64::from(delta))?)?;
+        sample_1based = run_end;
+    }
+    Some(false)
+}
+
+fn find_child_box<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    wanted: [u8; 4],
+) -> Option<(u64, u64)> {
+    const MAX_BOXES: usize = 256;
+    let mut pos = start;
+    for _ in 0..MAX_BOXES {
+        if pos >= end {
+            break;
+        }
+        r.seek(SeekFrom::Start(pos)).ok()?;
+        let (_, kind, body, next) = read_box_header(r, end)?;
+        if kind == wanted {
+            return Some((body, next));
+        }
+        pos = next;
+    }
+    None
+}
+
+fn parse_mdhd_timescale<R: Read + Seek>(r: &mut R, body: u64, end: u64) -> Option<u32> {
+    if end.saturating_sub(body) < 24 {
+        return None;
+    }
+    r.seek(SeekFrom::Start(body)).ok()?;
+    let mut ver = [0u8; 4];
+    r.read_exact(&mut ver).ok()?;
+    let offset = match ver[0] {
+        0 => 8u64,
+        1 => 16u64,
+        _ => return None,
+    };
+    if body + 4 + offset + 4 > end {
+        return None;
+    }
+    r.seek(SeekFrom::Start(body + 4 + offset)).ok()?;
+    let mut ts = [0u8; 4];
+    r.read_exact(&mut ts).ok()?;
+    Some(u32::from_be_bytes(ts))
+}
+
+fn parse_stss<R: Read + Seek>(r: &mut R, body: u64, end: u64) -> Option<Vec<u32>> {
+    const MAX_ENTRIES: usize = 100_000;
+    if end.saturating_sub(body) < 8 {
+        return None;
+    }
+    r.seek(SeekFrom::Start(body + 4)).ok()?;
+    let mut cnt = [0u8; 4];
+    r.read_exact(&mut cnt).ok()?;
+    let count = u32::from_be_bytes(cnt) as usize;
+    if count > MAX_ENTRIES || body + 8 + (count as u64) * 4 > end {
+        return None;
+    }
+    let mut raw = vec![0u8; count * 4];
+    r.read_exact(&mut raw).ok()?;
+    let mut out = Vec::with_capacity(count);
+    for &c in raw.as_chunks::<4>().0 {
+        out.push(u32::from_be_bytes(c));
+    }
+    Some(out)
+}
+
+fn parse_stts<R: Read + Seek>(r: &mut R, body: u64, end: u64) -> Option<Vec<(u32, u32)>> {
+    const MAX_ENTRIES: usize = 100_000;
+    if end.saturating_sub(body) < 8 {
+        return None;
+    }
+    r.seek(SeekFrom::Start(body + 4)).ok()?;
+    let mut cnt = [0u8; 4];
+    r.read_exact(&mut cnt).ok()?;
+    let count = u32::from_be_bytes(cnt) as usize;
+    if count > MAX_ENTRIES || body + 8 + (count as u64) * 8 > end {
+        return None;
+    }
+    let mut raw = vec![0u8; count * 8];
+    r.read_exact(&mut raw).ok()?;
+    let mut out = Vec::with_capacity(count);
+    for &c in raw.as_chunks::<8>().0 {
+        let n = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        let d = u32::from_be_bytes([c[4], c[5], c[6], c[7]]);
+        out.push((n, d));
+    }
+    Some(out)
+}
+
 /// Lossless compressed H.264 stream-copy fast-path when `range.first` lands directly on a
 /// true IDR keyframe (e.g. `range.first == 0` tail trims or 1 s GOP boundaries on Facet's
 /// 0-B-frame recordings). Returns `Ok(true)` when the trimmed file was written losslessly,
@@ -111,7 +410,6 @@ fn try_stream_copy(
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<bool, MediaError> {
-    let _mf = MfRuntime::start()?;
     let url = HSTRING::from(src.as_os_str());
     let reader = only_stream(&url, VIDEO)?;
     // SAFETY: plain Media Foundation queries on `reader` owned by this function.
@@ -260,102 +558,256 @@ fn audio_cut(
     (to > from).then_some((from, to - from))
 }
 
+/// Free-threaded system-memory `IMFSample` handed from the decode/repack thread to the
+/// encoder thread.
+struct SendSample(IMFSample);
+
+// SAFETY: `IMFSample` built from `MFCreateSample` + `MFCreateMemoryBuffer` is a free-threaded
+// Media Foundation COM object with no apartment affinity, used on MTA threads (`MfRuntime`).
+unsafe impl Send for SendSample {}
+
+/// Video stream metadata discovered on the decode thread so the encoder thread can initialise
+/// `AudioIn` and `IMFSinkWriter` (the hardware H.264 MFT) in parallel with `start_at` and the
+/// initial decoded frames.
+struct VideoMeta {
+    fps: u8,
+    bitrate: u32,
+    predicted_out: Size,
+}
+
+/// One repacked video frame ready to hand to `Writer::video`.
+struct ReadyFrame {
+    at: Ticks,
+    duration: Ticks,
+    until: Ticks,
+    sample: SendSample,
+    out_size: Size,
+}
+
 /// Decodes and encodes again into `out`. Every Media Foundation object is released before it
 /// returns, so the file at `out` is closed. `hardware_failed` tells whether a failure came
 /// from a hardware encoder taking or finishing the frames (worth a try in software).
 fn encode(
     src: &Path,
     range: TrimRange,
-    out: &Path,
+    out_path: &Path,
     progress: &dyn Fn(f32) -> bool,
     hardware: bool,
     hardware_failed: &mut bool,
 ) -> Result<(), MediaError> {
     *hardware_failed = false;
-    let _mf = MfRuntime::start()?;
     let url = HSTRING::from(src.as_os_str());
-    // When hardware transcoding is requested, attach a fresh isolated `GraphicsDevice` to
-    // both `IMFSourceReader` and `IMFSinkWriter` so decoded NV12 GPU surfaces pass straight
-    // to the hardware H.264 encoder without 4K CPU NV12 allocation/memcpy churn.
-    let device = hardware.then(GraphicsDevice::new).and_then(Result::ok);
-    let mut video = VideoIn::open(&url, device.as_ref().map(GraphicsDevice::manager))?;
-    let fps = video.fps;
-    if !valid_trim(range, frame_count(video.duration, fps)) {
-        return Err(MediaError::Unsupported(
-            "the trim range is outside the clip",
-        ));
-    }
-    let t0 = time_of(range.first, fps);
-    let t1 = time_of(range.last.saturating_add(1), fps);
-    if t1 - t0 < TOO_SHORT {
-        return Err(MediaError::TooShort);
-    }
-    let span = t1 - t0;
-    let mut audio = AudioIn::open(&url, t0)?;
+    let cancelled = AtomicBool::new(false);
+    let (meta_tx, meta_rx) = mpsc::sync_channel::<Result<VideoMeta, MediaError>>(1);
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<ReadyFrame, MediaError>>(DECODE_QUEUE);
 
-    // The frame shown at `range.first`, then the first frame after it.
-    let (first, mut next) = video.start_at(range.first, t0)?;
-    let size = video.out;
-    let bitrate = video.bitrate.max(bitrate_bps(size, fps));
-    let mut out = Writer::create(
-        out,
-        size,
-        fps,
-        bitrate,
-        audio.as_ref(),
-        hardware,
-        device.as_ref().map(GraphicsDevice::manager),
-    )?;
-    let gpu_passthrough = out.hardware && device.is_some();
-    let mut cropper = if gpu_passthrough && let Some(dev) = device.as_ref() {
-        GpuCropper::new(dev, size, fps).ok()
-    } else {
-        None
-    };
+    std::thread::scope(|scope| {
+        let url_ref = &url;
+        let cancel_ref = &cancelled;
+        let producer = scope.spawn(move || {
+            let _mf = match MfRuntime::start() {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = meta_tx.send(Err(e));
+                    return;
+                }
+            };
+            let mut video = match VideoIn::open(url_ref) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = meta_tx.send(Err(e));
+                    return;
+                }
+            };
+            let fps = video.fps;
+            if !valid_trim(range, frame_count(video.duration, fps)) {
+                let _ = meta_tx.send(Err(MediaError::Unsupported(
+                    "the trim range is outside the clip",
+                )));
+                return;
+            }
+            let t0 = time_of(range.first, fps);
+            let t1 = time_of(range.last.saturating_add(1), fps);
+            if t1 - t0 < TOO_SHORT {
+                let _ = meta_tx.send(Err(MediaError::TooShort));
+                return;
+            }
+            let span = t1 - t0;
+            let meta = VideoMeta {
+                fps,
+                bitrate: video.bitrate,
+                predicted_out: video.predicted_out,
+            };
+            if meta_tx.send(Ok(meta)).is_err() {
+                return;
+            }
+            if cancel_ref.load(Ordering::Acquire) {
+                return;
+            }
 
-    let result = (|| -> Result<(), MediaError> {
-        // Each frame is written once the next one gives its duration.
-        let mut cur = Some((
-            0,
-            video.prepare_sample(&first, gpu_passthrough, cropper.as_mut())?,
-            first.time + first.duration - t0,
-        ));
-        while let Some((at, sample, end)) = cur.take() {
-            let (following, continues) = match next.take() {
-                Some(f) if nearest_frame(f.time, fps) <= range.last => (Some(f), true),
-                Some(_) => (None, true),
-                None => (None, false),
+            // Decode and repack frames in parallel with `Writer::create` and `WriteSample`.
+            let (first, mut next_frame) = match video.start_at(range.first, t0) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = frame_tx.send(Err(e));
+                    return;
+                }
             };
-            let until = match &following {
-                Some(f) => f.time - t0,
-                // The source goes on past `last` (or gives the frame no duration): the last
-                // frame lasts to the end of the range, as the sound does.
-                None if continues || end <= at => span,
-                None => end.min(span),
+            let mut cur = match video.repack(&first) {
+                Ok(s) => Some((0i64, s, first.time + first.duration - t0, video.out)),
+                Err(e) => {
+                    let _ = frame_tx.send(Err(e));
+                    return;
+                }
             };
-            out.video(&sample, at, (until - at).max(1))?;
-            if let Some(a) = &mut audio {
-                a.copy_until(&mut out, until.min(span), t0, t1)?;
+            while let Some((at, sample, end, out_size)) = cur.take() {
+                if cancel_ref.load(Ordering::Acquire) {
+                    return;
+                }
+                let (following, continues) = match next_frame.take() {
+                    Some(f) if nearest_frame(f.time, fps) <= range.last => (Some(f), true),
+                    Some(_) => (None, true),
+                    None => (None, false),
+                };
+                let until = match &following {
+                    Some(f) => f.time - t0,
+                    // The source goes on past `last` (or gives the frame no duration): the last
+                    // frame lasts to the end of the range, as the sound does.
+                    None if continues || end <= at => span,
+                    None => end.min(span),
+                };
+                let ready = ReadyFrame {
+                    at,
+                    duration: (until - at).max(1),
+                    until,
+                    sample: SendSample(sample),
+                    out_size,
+                };
+                if frame_tx.send(Ok(ready)).is_err() {
+                    return;
+                }
+                if let Some(f) = following {
+                    if cancel_ref.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let repacked = match video.repack(&f) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = frame_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    cur = Some((f.time - t0, repacked, f.time + f.duration - t0, video.out));
+                    next_frame = match video.read() {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = frame_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                }
             }
-            if !progress((until as f64 / span as f64).clamp(0.0, 1.0) as f32) {
-                return Err(MediaError::Cancelled);
+        });
+
+        let main_result = (|| -> Result<(), MediaError> {
+            let meta = meta_rx
+                .recv()
+                .map_err(|_| MediaError::Encoder("trim: decoder thread stopped".into()))??;
+            let fps = meta.fps;
+            let t0 = time_of(range.first, fps);
+            let t1 = time_of(range.last.saturating_add(1), fps);
+            let span = t1 - t0;
+            let mut audio = AudioIn::open(&url, t0)?;
+
+            // Open the writer using the native display aperture in parallel with the decoder
+            // seeking and producing the first frames. If frame 0 reports a different actual
+            // size, recreate the writer before writing any sample.
+            let mut writer_size = meta.predicted_out;
+            let mut out = if writer_size.w > 0 && writer_size.h > 0 {
+                let bitrate = meta.bitrate.max(bitrate_bps(writer_size, fps));
+                Some(Writer::create(
+                    out_path,
+                    writer_size,
+                    fps,
+                    bitrate,
+                    audio.as_ref(),
+                    hardware,
+                )?)
+            } else {
+                None
+            };
+
+            let mut loop_result: Result<(), MediaError> = Ok(());
+            for item in &frame_rx {
+                let frame = match item {
+                    Ok(f) => f,
+                    Err(e) => {
+                        loop_result = Err(e);
+                        break;
+                    }
+                };
+                if out.is_none() || writer_size != frame.out_size {
+                    drop(out.take());
+                    let _ = std::fs::remove_file(out_path);
+                    writer_size = frame.out_size;
+                    let bitrate = meta.bitrate.max(bitrate_bps(writer_size, fps));
+                    out = Some(Writer::create(
+                        out_path,
+                        writer_size,
+                        fps,
+                        bitrate,
+                        audio.as_ref(),
+                        hardware,
+                    )?);
+                }
+                let Some(writer) = out.as_mut() else {
+                    loop_result = Err(MediaError::Unsupported("the clip's picture is empty"));
+                    break;
+                };
+                if let Err(e) = writer.video(&frame.sample.0, frame.at, frame.duration) {
+                    loop_result = Err(e);
+                    break;
+                }
+                if let Some(a) = &mut audio
+                    && let Err(e) = a.copy_until(writer, frame.until.min(span), t0, t1)
+                {
+                    loop_result = Err(e);
+                    break;
+                }
+                if !progress((frame.until as f64 / span as f64).clamp(0.0, 1.0) as f32) {
+                    cancelled.store(true, Ordering::Release);
+                    loop_result = Err(MediaError::Cancelled);
+                    break;
+                }
             }
-            if let Some(f) = following {
-                cur = Some((
-                    f.time - t0,
-                    video.prepare_sample(&f, gpu_passthrough, cropper.as_mut())?,
-                    f.time + f.duration - t0,
-                ));
-                next = video.read()?;
+            drop(frame_rx);
+
+            if loop_result.is_ok() {
+                if let Some(writer) = out.as_mut() {
+                    if let Some(a) = &mut audio {
+                        loop_result = a.copy_until(writer, span, t0, t1);
+                    }
+                    if loop_result.is_ok() {
+                        loop_result = writer.finalize();
+                    }
+                } else {
+                    loop_result = Err(MediaError::Encoder(
+                        "trim: no video frame in the range".into(),
+                    ));
+                }
+            } else {
+                cancelled.store(true, Ordering::Release);
             }
-        }
-        if let Some(a) = &mut audio {
-            a.copy_until(&mut out, span, t0, t1)?;
-        }
-        out.finalize()
-    })();
-    *hardware_failed = out.hardware && out.failed;
-    result
+            if let Some(writer) = out.as_ref() {
+                *hardware_failed = writer.hardware && writer.failed;
+            }
+            loop_result
+        })();
+
+        cancelled.store(true, Ordering::Release);
+        let _ = producer.join();
+        main_result
+    })
 }
 
 /// The decoded picture's buffer size, shown size and default stride.
@@ -370,12 +822,38 @@ struct Frame {
     layout: Layout,
 }
 
+/// Reads the display aperture (or full frame size) from a video media type, rounded down to even.
+fn even_shown_size(t: &IMFMediaType) -> Option<Size> {
+    // SAFETY: plain getters on a live media type.
+    unsafe {
+        let s = t.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        let full = Size {
+            w: (s >> 32) as u32,
+            h: s as u32,
+        };
+        let mut area = [0u8; 16];
+        let shown = match t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) {
+            Ok(()) => Size {
+                w: u32::from_le_bytes([area[8], area[9], area[10], area[11]]).min(full.w),
+                h: u32::from_le_bytes([area[12], area[13], area[14], area[15]]).min(full.h),
+            },
+            Err(_) => full,
+        };
+        Some(Size {
+            w: shown.w & !1,
+            h: shown.h & !1,
+        })
+    }
+}
+
 /// The source's video, decoded to NV12 in memory.
 struct VideoIn {
     reader: IMFSourceReader,
     fps: u8,
     duration: Ticks,
     bitrate: u32,
+    /// Predicted even output size from the native stream header (confirmed on frame 0).
+    predicted_out: Size,
     /// The size written: the shown picture, made even.
     out: Size,
     /// The current type's layout; `None` until read, and again after a type change.
@@ -383,13 +861,14 @@ struct VideoIn {
 }
 
 impl VideoIn {
-    fn open(url: &HSTRING, manager: Option<&IMFDXGIDeviceManager>) -> Result<VideoIn, MediaError> {
-        let reader = only_stream_with(url, VIDEO, manager)?;
+    fn open(url: &HSTRING) -> Result<VideoIn, MediaError> {
+        let reader = only_stream(url, VIDEO)?;
         // SAFETY: plain Media Foundation calls on objects this function owns.
         unsafe {
             let native = reader
                 .GetNativeMediaType(VIDEO, 0)
                 .map_err(mf("GetNativeMediaType video"))?;
+            let predicted_out = even_shown_size(&native).unwrap_or_default();
             let rate = native
                 .GetUINT64(&MF_MT_FRAME_RATE)
                 .map_err(mf("frame rate"))?;
@@ -415,6 +894,7 @@ impl VideoIn {
                 fps,
                 duration,
                 bitrate,
+                predicted_out,
                 out: Size::default(),
                 layout: None,
             })
@@ -514,48 +994,27 @@ impl VideoIn {
         }
     }
 
-    /// Returns a GPU `IMFSample` when `gpu_passthrough` is enabled: zero-copy passthrough
-    /// when decoded surface dimensions already equal `self.out`, or a GPU-only NV12
-    /// `CopySubresourceRegion` crop via `cropper` when DXVA padded the surface to macroblock
-    /// multiples (e.g. `1920x1088 -> 1920x1080`). Falls back to CPU [`VideoIn::repack`].
-    fn prepare_sample(
-        &self,
-        f: &Frame,
-        gpu_passthrough: bool,
-        cropper: Option<&mut GpuCropper>,
-    ) -> Result<IMFSample, MediaError> {
-        if gpu_passthrough {
-            if f.layout.0 == self.out
-                && let Some(sample) = dxgi_sample_passthrough(&f.sample)
-            {
-                return Ok(sample);
-            }
-            if f.layout.0.w >= self.out.w
-                && f.layout.0.h >= self.out.h
-                && let Some(c) = cropper
-                && let Some(sample) = c.crop(&f.sample)
-            {
-                return Ok(sample);
-            }
-        }
-        self.repack(f)
-    }
-
     /// `f` as a tight NV12 sample of the written size (the decoder's padding rows and columns
-    /// left out).
+    /// left out). Uses O(1) plane-bounds validation and 1- or 2-plane contiguous copies when
+    /// `stride == out.w` (including macroblock-padded `1920x1088 -> 1920x1080`).
     fn repack(&self, f: &Frame) -> Result<IMFSample, MediaError> {
         let (full, shown, stride) = f.layout;
         let out = self.out;
-        if shown.w < out.w || shown.h < out.h {
+        if shown.w < out.w || shown.h < out.h || full.h < out.h {
             return Err(MediaError::Encoder(
                 "trim: the clip's picture size changed".into(),
             ));
         }
         let (w, h) = (out.w as usize, out.h as usize);
-        let bytes = w * h * 3 / 2;
+        let full_h = full.h as usize;
+        let y_bytes = w * h;
+        let uv_rows = h / 2;
+        let uv_bytes = w * uv_rows;
+        let bytes = y_bytes + uv_bytes;
         let len = u32::try_from(bytes).map_err(|_| MediaError::Unsupported("picture too large"))?;
-        // SAFETY: the source buffer stays locked while read and every row read is checked to
-        // lie inside it (`within`); the new buffer is locked for `bytes` bytes while written.
+        // SAFETY: the source buffer stays locked while read and the luma and chroma plane
+        // spans are validated against `[begin, end]` before any copy; the new buffer is locked
+        // for `bytes` bytes while written.
         unsafe {
             let src = f
                 .sample
@@ -585,27 +1044,36 @@ impl VideoIn {
                 Some(b) => b.Unlock2D().map_err(mf("Unlock2D")),
                 None => src.Unlock().map_err(mf("Unlock")),
             };
-            let pitch_u = usize::try_from(pitch).ok();
+            let stride_u = usize::try_from(pitch).ok();
             let begin = start as usize;
             let end = begin.checked_add(length as usize);
-            let row_offset = |y: usize, stride_u: usize| -> Option<usize> {
-                let line = if y < h { y } else { full.h as usize + (y - h) };
-                let off = line.checked_mul(stride_u)?;
-                (first as usize).checked_add(off)
-            };
+            let uv_offset = stride_u.and_then(|s| full_h.checked_mul(s));
             let valid = !first.is_null()
                 && !start.is_null()
-                && pitch_u.is_some_and(|p| p >= w)
+                && stride_u.is_some_and(|s| s >= w)
+                && (first as usize) >= begin
                 && end.is_some_and(|end| {
-                    let stride_u = pitch_u.unwrap_or(0);
-                    (0..h + h / 2).all(|y| {
-                        row_offset(y, stride_u)
-                            .and_then(|addr| {
-                                addr.checked_add(w)
-                                    .map(|r_end| addr >= begin && r_end <= end)
-                            })
-                            .unwrap_or(false)
-                    })
+                    let Some(s) = stride_u else {
+                        return false;
+                    };
+                    let Some(uv_off) = uv_offset else {
+                        return false;
+                    };
+                    // Last byte of the luma plane (row `h - 1`, col `w`) and last byte of the
+                    // chroma plane (row `full_h + uv_rows - 1`, col `w`). Because `s >= w` and
+                    // `first >= begin`, every interior row lies within `[begin, end]`.
+                    let y_last_end = h
+                        .checked_sub(1)
+                        .and_then(|r| r.checked_mul(s))
+                        .and_then(|o| o.checked_add(w))
+                        .and_then(|o| (first as usize).checked_add(o));
+                    let uv_last_end = uv_rows
+                        .checked_sub(1)
+                        .and_then(|r| r.checked_mul(s))
+                        .and_then(|o| uv_off.checked_add(o))
+                        .and_then(|o| o.checked_add(w))
+                        .and_then(|o| (first as usize).checked_add(o));
+                    y_last_end.is_some_and(|e| e <= end) && uv_last_end.is_some_and(|e| e <= end)
                 });
             if !valid {
                 let _ = unlock();
@@ -613,16 +1081,31 @@ impl VideoIn {
                     "trim: the decoded picture's layout is unexpected".into(),
                 ));
             }
-            let stride_u = pitch_u.unwrap_or(0);
+            let stride_u = stride_u.unwrap_or(0);
+            let uv_off = uv_offset.unwrap_or(0);
             let copied = MFCreateMemoryBuffer(len).and_then(|buf| {
                 let mut p = std::ptr::null_mut();
                 buf.Lock(&mut p, None, None)?;
-                if stride_u == w && full.h as usize == h {
+                if stride_u == w && full_h == h {
                     std::ptr::copy_nonoverlapping(first, p, bytes);
+                } else if stride_u == w {
+                    // Tightly packed rows with vertical macroblock padding (e.g. 1920x1088 ->
+                    // 1920x1080): copy luma and chroma planes in 2 contiguous calls instead of
+                    // `h + h/2` per-row copies.
+                    std::ptr::copy_nonoverlapping(first, p, y_bytes);
+                    std::ptr::copy_nonoverlapping(first.add(uv_off), p.add(y_bytes), uv_bytes);
                 } else {
-                    for y in 0..h + h / 2 {
-                        let line = if y < h { y } else { full.h as usize + (y - h) };
-                        std::ptr::copy_nonoverlapping(first.add(line * stride_u), p.add(y * w), w);
+                    for y in 0..h {
+                        std::ptr::copy_nonoverlapping(first.add(y * stride_u), p.add(y * w), w);
+                    }
+                    let src_uv = first.add(uv_off);
+                    let dst_uv = p.add(y_bytes);
+                    for y in 0..uv_rows {
+                        std::ptr::copy_nonoverlapping(
+                            src_uv.add(y * stride_u),
+                            dst_uv.add(y * w),
+                            w,
+                        );
                     }
                 }
                 buf.Unlock()?;
@@ -799,186 +1282,12 @@ impl AudioIn {
     }
 }
 
-/// GPU-only NV12 cropper for DXVA macroblock-padded surfaces (e.g. `1920x1088 -> 1920x1080`,
-/// `960x544 -> 960x540`, or non-16-aligned zones): copies the top-left even `out` box from
-/// the decoder's `IMFDXGIBuffer` into a pooled GPU NV12 sample via `CopySubresourceRegion`,
-/// avoiding CPU readback/repack on 95%+ of real hardware trims.
-struct GpuCropper {
-    ctx: ID3D11DeviceContext,
-    alloc: IMFVideoSampleAllocatorEx,
-    out: Size,
-    nv12_len: Option<u32>,
-}
-
-impl GpuCropper {
-    fn new(device: &GraphicsDevice, out: Size, fps: u8) -> Result<GpuCropper, MediaError> {
-        const POOL_SAMPLES: u32 = 10;
-        let mut p = std::ptr::null_mut();
-        // SAFETY: IID and out pointer match; `from_raw` adopts the COM reference.
-        let alloc = unsafe {
-            MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut p)
-                .map_err(mf("MFCreateVideoSampleAllocatorEx"))?;
-            IMFVideoSampleAllocatorEx::from_raw(p)
-        };
-        let a = attributes(1)?;
-        // SAFETY: plain COM calls on live objects owned by this function / `device`.
-        unsafe {
-            alloc
-                .SetDirectXManager(device.manager())
-                .map_err(mf("SetDirectXManager"))?;
-            a.SetUINT32(
-                &MF_SA_D3D11_BINDFLAGS,
-                (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
-            )
-            .map_err(mf("MF_SA_D3D11_BINDFLAGS"))?;
-            alloc
-                .InitializeSampleAllocatorEx(
-                    POOL_SAMPLES / 2,
-                    POOL_SAMPLES,
-                    &a,
-                    &video_type(&MFVideoFormat_NV12, out, fps)?,
-                )
-                .map_err(mf("InitializeSampleAllocatorEx"))?;
-        }
-        // SAFETY: plain getter on a live device.
-        let ctx = unsafe { device.device().GetImmediateContext() }.map_err(|e| {
-            MediaError::Device(snip_win::WinError::new("GetImmediateContext", e.code().0))
-        })?;
-        Ok(GpuCropper {
-            ctx,
-            alloc,
-            out,
-            nv12_len: None,
-        })
-    }
-
-    fn crop(&mut self, src: &IMFSample) -> Option<IMFSample> {
-        // SAFETY: plain COM queries on a live decoded `IMFSample`, live allocator, and
-        // same-device NV12 textures with even `self.out` dimensions (`w & !1`, `h & !1`).
-        unsafe {
-            if src.GetBufferCount().ok()? != 1 {
-                return None;
-            }
-            let src_dxgi: IMFDXGIBuffer = src.GetBufferByIndex(0).ok()?.cast().ok()?;
-            let mut src_raw = std::ptr::null_mut();
-            src_dxgi
-                .GetResource(&ID3D11Texture2D::IID, &mut src_raw)
-                .ok()?;
-            let src_tex = ID3D11Texture2D::from_raw(src_raw);
-            let src_sub = src_dxgi.GetSubresourceIndex().ok()?;
-
-            let mut dst_sample = None;
-            for _ in 0..50 {
-                match self.alloc.AllocateSample() {
-                    Ok(s) => {
-                        dst_sample = Some(s);
-                        break;
-                    }
-                    Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    Err(_) => return None,
-                }
-            }
-            let dst_sample = dst_sample?;
-            let dst_buf = dst_sample.GetBufferByIndex(0).ok()?;
-            let len = match self.nv12_len {
-                Some(n) => n,
-                None => {
-                    let n = dst_buf
-                        .cast::<IMF2DBuffer>()
-                        .and_then(|b2| b2.GetContiguousLength())
-                        .ok()?;
-                    self.nv12_len = Some(n);
-                    n
-                }
-            };
-            dst_buf.SetCurrentLength(len).ok()?;
-            let dst_dxgi: IMFDXGIBuffer = dst_buf.cast().ok()?;
-            let mut dst_raw = std::ptr::null_mut();
-            dst_dxgi
-                .GetResource(&ID3D11Texture2D::IID, &mut dst_raw)
-                .ok()?;
-            let dst_tex = ID3D11Texture2D::from_raw(dst_raw);
-            let dst_sub = dst_dxgi.GetSubresourceIndex().ok()?;
-
-            let region = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: self.out.w,
-                bottom: self.out.h,
-                back: 1,
-            };
-            self.ctx.CopySubresourceRegion(
-                &dst_tex,
-                dst_sub,
-                0,
-                0,
-                0,
-                &src_tex,
-                src_sub,
-                Some(&region),
-            );
-            Some(dst_sample)
-        }
-    }
-}
-
-/// Wraps an already-DXGI `IMFSample`'s first buffer into a fresh `IMFSample` with zero GPU
-/// or CPU copy so `IMFSinkWriter::WriteSample` receives clean timestamps without mutating
-/// the reader's sample. Returns `None` when the sample does not hold an `IMFDXGIBuffer`.
-fn dxgi_sample_passthrough(src: &IMFSample) -> Option<IMFSample> {
-    // SAFETY: plain COM queries on a live decoded `IMFSample`.
-    unsafe {
-        if src.GetBufferCount().ok()? != 1 {
-            return None;
-        }
-        let buf = src.GetBufferByIndex(0).ok()?;
-        let _dxgi: IMFDXGIBuffer = buf.cast().ok()?;
-        if let Ok(b2) = buf.cast::<IMF2DBuffer>()
-            && let Ok(len) = b2.GetContiguousLength()
-            && len > 0
-        {
-            let _ = buf.SetCurrentLength(len);
-        }
-        let s = MFCreateSample().ok()?;
-        s.AddBuffer(&buf).ok()?;
-        Some(s)
-    }
-}
-
 /// A source reader giving only `stream`.
 fn only_stream(url: &HSTRING, stream: u32) -> Result<IMFSourceReader, MediaError> {
-    only_stream_with(url, stream, None)
-}
-
-/// A source reader giving only `stream`, optionally attached to a DXGI device manager so
-/// hardware decoders keep NV12 frames on the GPU.
-fn only_stream_with(
-    url: &HSTRING,
-    stream: u32,
-    manager: Option<&IMFDXGIDeviceManager>,
-) -> Result<IMFSourceReader, MediaError> {
-    let attrs = match manager {
-        Some(m) => {
-            let a = attributes(2)?;
-            // SAFETY: `a` and `m` are live Media Foundation objects; the caller keeps the
-            // owning `GraphicsDevice` alive for the reader's lifetime.
-            unsafe {
-                a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m)
-                    .map_err(mf("MF_SOURCE_READER_D3D_MANAGER"))?;
-                a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
-                    .map_err(mf("MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS"))?;
-            }
-            Some(a)
-        }
-        None => None,
-    };
     // SAFETY: plain Media Foundation calls on objects this function owns.
     unsafe {
-        let r = MFCreateSourceReaderFromURL(url, attrs.as_ref())
-            .map_err(mf("MFCreateSourceReaderFromURL"))?;
+        let r =
+            MFCreateSourceReaderFromURL(url, None).map_err(mf("MFCreateSourceReaderFromURL"))?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .map_err(mf("SetStreamSelection"))?;
         r.SetStreamSelection(stream, true)
@@ -1048,7 +1357,7 @@ impl Writer {
         unsafe {
             let set = |r: windows::core::Result<()>| r.map_err(mf("sink writer attributes"));
             set(a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4))?;
-            set(a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1))?;
+            set(a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0))?;
             let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
                 .map_err(mf("MFCreateSinkWriterFromURL"))?;
             let video = w.AddStream(native_video).map_err(mf("AddStream video"))?;
@@ -1089,14 +1398,13 @@ impl Writer {
         bitrate: u32,
         audio: Option<&AudioIn>,
         hardware: bool,
-        manager: Option<&IMFDXGIDeviceManager>,
     ) -> Result<Writer, MediaError> {
-        match Writer::open(path, size, fps, bitrate, audio, hardware, manager) {
+        match Writer::open(path, size, fps, bitrate, audio, hardware) {
             Ok(w) => Ok(w),
             Err(e) if hardware => {
                 tracing::warn!("trim: hardware encoding unavailable ({e}); using software");
                 let _ = std::fs::remove_file(path);
-                Writer::open(path, size, fps, bitrate, audio, false, None)
+                Writer::open(path, size, fps, bitrate, audio, false)
             }
             Err(e) => Err(e),
         }
@@ -1109,23 +1417,19 @@ impl Writer {
         bitrate: u32,
         audio: Option<&AudioIn>,
         hardware: bool,
-        manager: Option<&IMFDXGIDeviceManager>,
     ) -> Result<Writer, MediaError> {
-        let a = attributes(3)?;
+        let a = attributes(2)?;
         // SAFETY: plain attribute and sink writer calls on objects this function owns; the
         // strings and types outlive the calls.
         unsafe {
             let set = |r: windows::core::Result<()>| r.map_err(mf("sink writer attributes"));
             set(a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4))?;
-            // Throttling stays on: frames and sound go in by time from this one thread, so
-            // a blocked write only waits for the encoder (which bounds the memory used).
+            // Throttling stays on: frames and sound go in by time from this thread, so a
+            // blocked write only waits for the encoder (which bounds the memory used).
             set(a.SetUINT32(
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                 u32::from(hardware),
             ))?;
-            if hardware && let Some(m) = manager {
-                set(a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m))?;
-            }
             let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
                 .map_err(mf("MFCreateSinkWriterFromURL"))?;
 
@@ -1215,7 +1519,52 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let len = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn synthetic_mp4(stss_entries: Option<&[u32]>, fragmented: bool) -> Vec<u8> {
+        let mut mdhd = vec![0u8; 24];
+        mdhd[12..16].copy_from_slice(&60_000u32.to_be_bytes()); // timescale = 60000
+        let mut hdlr = vec![0u8; 16];
+        hdlr[8..12].copy_from_slice(b"vide");
+        // stts: 180 frames, delta = 1000 (60 fps at timescale 60000).
+        let mut stts = vec![0u8; 16];
+        stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stts[8..12].copy_from_slice(&180u32.to_be_bytes());
+        stts[12..16].copy_from_slice(&1000u32.to_be_bytes());
+
+        let mut stbl_body = mp4_box(b"stts", &stts);
+        if let Some(entries) = stss_entries {
+            let mut stss = vec![0u8; 8 + entries.len() * 4];
+            stss[4..8].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+            for (i, &e) in entries.iter().enumerate() {
+                stss[8 + i * 4..12 + i * 4].copy_from_slice(&e.to_be_bytes());
+            }
+            stbl_body.extend_from_slice(&mp4_box(b"stss", &stss));
+        }
+        let minf = mp4_box(b"minf", &mp4_box(b"stbl", &stbl_body));
+        let mut mdia_body = mp4_box(b"mdhd", &mdhd);
+        mdia_body.extend_from_slice(&mp4_box(b"hdlr", &hdlr));
+        mdia_body.extend_from_slice(&minf);
+        let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mdia_body));
+        let mut moov_body = trak;
+        if fragmented {
+            moov_body.extend_from_slice(&mp4_box(b"mvex", &[0u8; 8]));
+        }
+        let mut file = mp4_box(b"ftyp", b"isom\0\0\0\0");
+        file.extend_from_slice(&mp4_box(b"moov", &moov_body));
+        file
+    }
 
     #[test]
     fn audio_cut_keeps_the_span() {
@@ -1227,5 +1576,32 @@ mod tests {
         );
         assert_eq!(audio_cut(s, 1024, 48_000, 0, s + s / 100), Some((0, 480)));
         assert_eq!(audio_cut(s, 1024, 48_000, 2 * s, 3 * s), None);
+    }
+
+    #[test]
+    fn stss_keyframe_precheck_skips_mid_gop_and_keeps_idr() {
+        let bytes = synthetic_mp4(Some(&[1, 61, 121]), false);
+        let check = |frame| {
+            let mut cur = Cursor::new(&bytes);
+            mp4_reader_might_have_keyframe_at(&mut cur, bytes.len() as u64, frame)
+        };
+        assert_eq!(check(0), Some(true));
+        assert_eq!(check(60), Some(true));
+        assert_eq!(check(120), Some(true));
+        assert_eq!(check(30), Some(false));
+        assert_eq!(check(59), Some(false));
+        assert_eq!(check(61), Some(false));
+
+        // Missing `stss` or fragmented MP4 must fail open (`true`).
+        let no_stss = synthetic_mp4(None, false);
+        assert_eq!(
+            mp4_reader_might_have_keyframe_at(&mut Cursor::new(&no_stss), no_stss.len() as u64, 30),
+            Some(true)
+        );
+        let frag = synthetic_mp4(Some(&[1]), true);
+        assert_eq!(
+            mp4_reader_might_have_keyframe_at(&mut Cursor::new(&frag), frag.len() as u64, 30),
+            Some(true)
+        );
     }
 }
