@@ -24,7 +24,7 @@ pub fn scrgb_to_srgb8(rgba: [f32; 4], sdr_white_nits: f32) -> [u8; 4] {
 }
 
 /// The scRGB value that is SDR white.
-fn white_scale(sdr_white_nits: f32) -> f32 {
+pub(crate) fn white_scale(sdr_white_nits: f32) -> f32 {
     if sdr_white_nits.is_finite() && sdr_white_nits > 0.0 {
         sdr_white_nits / SCRGB_ONE_NITS
     } else {

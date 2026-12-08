@@ -27,7 +27,9 @@ pub struct Readback {
     region: Region,
     /// Each monitor's part of the selection not taken yet, and where the card copies it.
     parts: Vec<(Rect, Staged)>,
-    out: Bitmap,
+    /// Allocated lazily when the first part maps so `start_read` never zero-faults a 4K buffer
+    /// on the UI thread before the GPU finishes copying.
+    out: Option<Bitmap>,
     /// A pixel taken so far is not black.
     lit: bool,
 }
@@ -53,7 +55,7 @@ pub fn start_read(frozen: &Frozen, region: &Region) -> Result<Readback, CaptureE
         bounds,
         region: region.clone(),
         parts,
-        out: Bitmap::new(bounds.size()),
+        out: None,
         lit: false,
     })
 }
@@ -73,16 +75,29 @@ impl Readback {
 
     fn step(&mut self, wait: bool) -> Result<Option<Picture>, CaptureError> {
         while let Some((part, staged)) = self.parts.last() {
-            let (part, bounds, out) = (*part, self.bounds, &mut self.out);
-            let Some(lit) =
-                staged.map_rows(wait, |data, pitch| paste(out, bounds, part, data, pitch))?
+            let (part, bounds) = (*part, self.bounds);
+            let full_direct = self.out.is_none() && self.parts.len() == 1 && part == bounds;
+            let out = &mut self.out;
+            let Some(lit) = staged.map_rows(wait, |data, pitch| {
+                if full_direct {
+                    let (bitmap, lit) = paste_direct(bounds, data, pitch);
+                    *out = Some(bitmap);
+                    lit
+                } else {
+                    let dst = out.get_or_insert_with(|| Bitmap::new(bounds.size()));
+                    paste(dst, bounds, part, data, pitch)
+                }
+            })?
             else {
                 return Ok(None);
             };
             self.lit |= lit;
             self.parts.pop();
         }
-        let mut bitmap = std::mem::replace(&mut self.out, Bitmap::new(Size { w: 0, h: 0 }));
+        let mut bitmap = self
+            .out
+            .take()
+            .unwrap_or_else(|| Bitmap::new(self.bounds.size()));
         // TODO(F7 observe): Freeform: result outside the shape (here: transparent).
         let all_black = match &self.region {
             Region::Rect(_) => !self.lit,
@@ -254,6 +269,35 @@ pub fn is_all_black(b: &Bitmap) -> bool {
         .0
         .iter()
         .all(|p| u32::from_le_bytes(*p) & RGB_MASK == 0)
+}
+
+/// Copies a single full-bounds monitor readback directly into an unzeroed `Vec` row-by-row
+/// (L1-resident copy + opaque alpha OR), avoiding upfront 33 MB zero-faulting at 4K.
+fn paste_direct(bounds: Rect, pixels: &[u8], pitch: usize) -> (Bitmap, bool) {
+    let size = bounds.size();
+    let row = size.w as usize * 4;
+    let total = row.saturating_mul(size.h as usize);
+    let mut bgra = Vec::with_capacity(total);
+    const ALPHA: u32 = 0xff00_0000;
+    let mut colour = 0u32;
+    if row > 0 && pitch >= row {
+        for i in 0..size.h as usize {
+            let Some(src) = pixels.get(i * pitch..i * pitch + row) else {
+                break;
+            };
+            let start = bgra.len();
+            bgra.extend_from_slice(src);
+            for px in bgra[start..].as_chunks_mut::<4>().0 {
+                let v = u32::from_le_bytes(*px);
+                colour |= v;
+                *px = (v | ALPHA).to_le_bytes();
+            }
+        }
+    }
+    if bgra.len() < total {
+        bgra.resize(total, 0);
+    }
+    (Bitmap { size, bgra }, colour & !ALPHA != 0)
 }
 
 /// Copies `pixels`, BGRA rows covering `part` and `pitch` bytes apart, into `out`, which

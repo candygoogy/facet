@@ -43,7 +43,8 @@ use snip_output::{Kind, LocalTime, SaveOutcome, auto_save, file_name, unique_pat
 use snip_render::window::Toast;
 use snip_render::window::transient::{HostSlot, primary_work_area};
 use snip_render::{
-    PreviewAction, PreviewNote, Renderer, ToastSays, TrayItem, flatten, flatten_parts,
+    Flattening, PreviewAction, PreviewNote, Renderer, ToastSays, TrayItem, flatten,
+    start_flatten_parts,
 };
 use snip_settings::{
     FirstRun, ImageFormat, ModeName, Notification, Screenshots, Settings, Shortcut, ToolName,
@@ -1167,16 +1168,14 @@ fn drawing_outcome(
 }
 
 /// Quick markup's drawing `doc` painted into `region` of `frozen` on the graphics card,
-/// straight from the frozen monitors' textures, and read back once: the
-/// picture makes no trip to the processor and back before the drawing goes in. The pixels
-/// are those of the region read back and then flattened ([`flatten`]); the all-black flag
-/// is the flattened picture's.
-fn flatten_frozen(
+/// straight from the frozen monitors' textures, starting an asynchronous read-back so the UI
+/// thread never stalls the overlay's exit fade waiting for the GPU copy.
+fn start_flatten_frozen(
     r: &Renderer,
     frozen: &Frozen,
     doc: &Document,
     region: &Region,
-) -> Result<Picture, WinError> {
+) -> Result<Flattening, WinError> {
     let bounds = region_bounds(region);
     let mut images = Vec::new();
     for m in frozen.layout().monitors() {
@@ -1189,7 +1188,20 @@ fn flatten_frozen(
         }
     }
     let parts: Vec<_> = images.iter().map(|(image, at)| (image, *at)).collect();
-    let bitmap = flatten_parts(r, &parts, doc, region)?;
+    start_flatten_parts(r, &parts, doc, region, None)
+}
+
+#[cfg(test)]
+fn flatten_frozen(
+    r: &Renderer,
+    frozen: &Frozen,
+    doc: &Document,
+    region: &Region,
+) -> Result<Picture, WinError> {
+    let mut work = start_flatten_frozen(r, frozen, doc, region)?;
+    let bitmap = work
+        .wait()?
+        .unwrap_or_else(|| Bitmap::new(region_bounds(region).size()));
     let all_black = snip_capture::is_all_black(&bitmap);
     Ok(Picture { bitmap, all_black })
 }
@@ -1510,8 +1522,13 @@ struct Reading {
 enum Coming {
     /// Copied back from the graphics card, taken once it is there.
     Read(Readback),
-    /// Already back with the drawing painted in ([`flatten_frozen`]).
-    Flattened(Picture),
+    /// Flattened on the graphics card ([`start_flatten_frozen`]), read back asynchronously
+    /// so annotated confirms never block the overlay's exit fade.
+    Flattened {
+        work: Flattening,
+        objects: usize,
+        started: Instant,
+    },
 }
 
 /// The wait between two looks at a readback when nothing animates to turn the loop. The
@@ -2886,6 +2903,8 @@ impl App {
         if !self.idle_trim.on_timer(self.renderer_in_use()) {
             return;
         }
+        self.kept.trim_idle();
+        snip_capture::trim_idle();
         if let Some(renderer) = self.renderer.as_ref() {
             let started = Instant::now();
             renderer.trim_idle(0, true);
@@ -4214,15 +4233,9 @@ impl App {
         let flattened = match (&drawing, &self.overlay) {
             (Some(doc), Some(overlay)) => {
                 let started = Instant::now();
-                match flatten_frozen(&overlay.renderer(), &frozen, doc, &region) {
-                    Ok(picture) => {
-                        info!(
-                            objects = doc.objects().count(),
-                            ms = ms_since(started),
-                            "capture: drawing flattened"
-                        );
-                        Some(picture)
-                    }
+                let objects = doc.objects().count();
+                match start_flatten_frozen(&overlay.renderer(), &frozen, doc, &region) {
+                    Ok(work) => Some((work, objects, started)),
                     Err(e) => {
                         warn!("capture: cannot paint the drawing in on the graphics card: {e}");
                         None
@@ -4232,7 +4245,14 @@ impl App {
             _ => None,
         };
         let (coming, drawing) = match flattened {
-            Some(picture) => (Coming::Flattened(picture), None),
+            Some((work, objects, started)) => (
+                Coming::Flattened {
+                    work,
+                    objects,
+                    started,
+                },
+                None,
+            ),
             None => match start_read(&frozen, &region) {
                 Ok(r) => (Coming::Read(r), drawing),
                 Err(e) => {
@@ -4274,16 +4294,32 @@ impl App {
         let Some(r) = self.reading.as_mut() else {
             return;
         };
-        let result = match &mut r.coming {
-            Coming::Flattened(picture) => {
-                let empty = Picture {
-                    bitmap: Bitmap::new(snip_geometry::Size { w: 0, h: 0 }),
-                    all_black: false,
-                };
-                Ok(Some(std::mem::replace(picture, empty)))
+        let result: Result<Option<Picture>, String> = match &mut r.coming {
+            Coming::Flattened {
+                work,
+                objects,
+                started,
+            } => {
+                let block = wait || r.started.elapsed() >= READ_LIMIT;
+                let taken = if block { work.wait() } else { work.poll() };
+                match taken {
+                    Ok(Some(bitmap)) => {
+                        info!(
+                            objects = *objects,
+                            ms = ms_since(*started),
+                            "capture: drawing flattened"
+                        );
+                        let all_black = snip_capture::is_all_black(&bitmap);
+                        Ok(Some(Picture { bitmap, all_black }))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                }
             }
-            Coming::Read(rb) if wait || r.started.elapsed() >= READ_LIMIT => rb.wait().map(Some),
-            Coming::Read(rb) => rb.poll(),
+            Coming::Read(rb) if wait || r.started.elapsed() >= READ_LIMIT => {
+                rb.wait().map(Some).map_err(|e| e.to_string())
+            }
+            Coming::Read(rb) => rb.poll().map_err(|e| e.to_string()),
         };
         match result {
             Ok(None) => {}

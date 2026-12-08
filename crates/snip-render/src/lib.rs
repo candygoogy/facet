@@ -98,12 +98,17 @@ pub use controls::{
     TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
     TrayResponse, paint_tray_menu, place_tray_menu, tray_menu,
 };
-pub use draw::{Backing, ViewTransform, paint_document, paint_selection_frame};
+pub use draw::{
+    Backing, PaintList, ViewTransform, paint_document, paint_document_list, paint_list,
+    paint_selection_frame,
+};
 pub use easing::{
     CubicCurve, CubicPiece, accelerate, cubic_bezier, decelerate, decelerate_inverse, move_curve,
     open, open_inverse, snipping_dim, snipping_dim_curve, snipping_reveal,
 };
-pub use flatten::{Flattening, flatten, flatten_image, flatten_parts, start_flatten_image};
+pub use flatten::{
+    Flattening, flatten, flatten_image, flatten_parts, start_flatten_image, start_flatten_parts,
+};
 pub use overlay::{
     Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, MarkupView,
     OverlayView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts, dim_alpha, dim_bands,

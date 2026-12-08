@@ -10,7 +10,7 @@
 //! one replaces it when it arrives ([`Frozen::take_clean`], [`Frozen::settle`]).
 
 use std::fmt;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Layout, MonitorId, Rect};
@@ -1171,7 +1171,16 @@ fn graphics_capture_with(
     cache: &mut WgcCache,
 ) -> Result<Shot, CaptureError> {
     let err = |context: &'static str| move |e: windows::core::Error| capture_error(context, &e);
-    if !GraphicsCaptureSession::IsSupported().map_err(err("GraphicsCaptureSession"))? {
+    static WGC_SUPPORTED: OnceLock<bool> = OnceLock::new();
+    let supported = match WGC_SUPPORTED.get() {
+        Some(&v) => v,
+        None => {
+            let v = GraphicsCaptureSession::IsSupported().map_err(err("GraphicsCaptureSession"))?;
+            let _ = WGC_SUPPORTED.set(v);
+            v
+        }
+    };
+    if !supported {
         return Err(CaptureError::Unsupported);
     }
     let item = cache.item(screen, bounds)?;
@@ -1459,6 +1468,15 @@ fn keep(
             cursor_drawn: false,
         })
     } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        let nits = sdr_white_nits(screen);
+        if let Some(texture) = crate::hdr_gpu::convert_hdr_to_sdr(gpu, src, w, h, nits, wait) {
+            return Ok(Shot {
+                texture,
+                hdr: true,
+                pointer: None,
+                cursor_drawn: false,
+            });
+        }
         let area = D3D11_BOX {
             left: 0,
             top: 0,
@@ -1473,7 +1491,7 @@ fn keep(
         // Waited for here, not in Map: on the worker, a Map that waits would hold the
         // protected context's lock, and the UI thread's drawing with it, until the copy is done.
         gpu.wait()?;
-        let table = HalfToSrgb8::for_white_level(sdr_white_nits(screen));
+        let table = HalfToSrgb8::for_white_level(nits);
         let dst_row = (w as usize)
             .checked_mul(4)
             .ok_or(CaptureError::Unsupported)?;
@@ -1523,9 +1541,50 @@ pub fn sdr_white_level(monitor: isize) -> f32 {
     })
 }
 
+/// Cached SDR white levels per monitor GDI device name, invalidated on display changes
+/// ([`forget_sdr_white_levels`]).
+static SDR_WHITE_CACHE: Mutex<Vec<([u16; 32], f32)>> = Mutex::new(Vec::new());
+
+/// Clears cached SDR white levels when the display layout or settings change.
+pub(crate) fn forget_sdr_white_levels() {
+    SDR_WHITE_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// Releases cached GPU HDR conversion buffers when idle so zero VRAM stays resident.
+pub fn trim_idle() {
+    crate::hdr_gpu::trim_idle();
+}
+
 /// The monitor's SDR white level in nits ("SDR content brightness"), or 80 when it cannot be
-/// read.
+/// read. Cached per monitor device name until [`forget_sdr_white_levels`].
 fn sdr_white_nits(screen: &Screen) -> f32 {
+    {
+        let cache = SDR_WHITE_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(&(_, nits)) = cache.iter().find(|(dev, _)| same_name(dev, &screen.device)) {
+            return nits;
+        }
+    }
+    let nits = query_sdr_white_nits(screen);
+    let mut cache = SDR_WHITE_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = cache
+        .iter_mut()
+        .find(|(dev, _)| same_name(dev, &screen.device))
+    {
+        entry.1 = nits;
+    } else {
+        cache.push((screen.device, nits));
+    }
+    nits
+}
+
+fn query_sdr_white_nits(screen: &Screen) -> f32 {
     let Some(paths) = active_paths() else {
         return DEFAULT_SDR_WHITE_NITS;
     };
@@ -1623,7 +1682,8 @@ fn same_name(a: &[u16], b: &[u16]) -> bool {
 // Graphics card helpers
 
 /// What a texture is for.
-enum Use {
+#[derive(Clone, Copy)]
+pub(crate) enum Use {
     /// Kept and drawn: default usage, shader-resource binding.
     Shown,
     /// Read back by the CPU.
@@ -1637,7 +1697,7 @@ pub(crate) struct Gpu<'a> {
 
 impl Gpu<'_> {
     /// A new texture of `w` x `h`, optionally filled from packed rows.
-    fn texture(
+    pub(crate) fn texture(
         &self,
         w: u32,
         h: u32,
@@ -1690,7 +1750,7 @@ impl Gpu<'_> {
     }
 
     /// Waits until the graphics card has finished the work submitted so far.
-    fn wait(&self) -> Result<(), CaptureError> {
+    pub(crate) fn wait(&self) -> Result<(), CaptureError> {
         let desc = D3D11_QUERY_DESC {
             Query: D3D11_QUERY_EVENT,
             MiscFlags: 0,
@@ -1739,7 +1799,7 @@ impl Gpu<'_> {
 
     /// Has the graphics card copy `area` of `src` into a new staging texture, for
     /// [`Staged::map_rows`]. Only queues the copy (not even flushed); `None` for an empty area.
-    fn stage(
+    pub(crate) fn stage(
         &self,
         src: &ID3D11Texture2D,
         area: &D3D11_BOX,

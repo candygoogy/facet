@@ -465,6 +465,7 @@ impl Renderer {
     /// driver keeps for the device's next work (`IDXGIDevice3::Trim`, after unbinding the
     /// immediate context's state as it requires). For a renderer with nothing on screen.
     pub fn trim_idle(&self, unused_ms: u32, driver: bool) {
+        self.shared_formats.borrow_mut().trim_passing();
         let dev = self.dev();
         // SAFETY: live devices of this thread; plain calls that only release memory.
         unsafe {
@@ -850,6 +851,7 @@ impl Renderer {
             size,
             bitmap,
             Some(Window {
+                media: swap.cast::<IDXGISwapChainMedia>().ok(),
                 swap,
                 alpha,
                 flags,
@@ -1579,6 +1581,9 @@ struct Composition {
 
 struct Window {
     swap: IDXGISwapChain1,
+    /// Cached `IDXGISwapChainMedia` interface for [`Target::presentation_mode`], queried once
+    /// when the swap chain is created to avoid per-frame COM `QueryInterface` calls.
+    media: Option<IDXGISwapChainMedia>,
     alpha: D2D1_ALPHA_MODE,
     /// The swap chain's flags, which `ResizeBuffers` must repeat.
     flags: DXGI_SWAP_CHAIN_FLAG,
@@ -1871,6 +1876,17 @@ impl Target {
     /// presented. Fails for a target where [`Target::can_present_parts`] is false; does
     /// nothing for an off-screen one.
     pub fn present_parts(&mut self, parts: &[Rect]) -> Result<(), WinError> {
+        self.present_parts_with(parts, 1)
+    }
+
+    /// Like [`Target::present_parts`], but without waiting for the next vblank
+    /// (`SyncInterval = 0`). For paced windows that share a UI thread with other animated
+    /// swap chains.
+    pub fn present_parts_immediate(&mut self, parts: &[Rect]) -> Result<(), WinError> {
+        self.present_parts_with(parts, 0)
+    }
+
+    fn present_parts_with(&mut self, parts: &[Rect], sync_interval: u32) -> Result<(), WinError> {
         self.pending.map_or(Ok(()), Err)?;
         self.dev.check()?;
         if self.surface.is_some() {
@@ -1932,7 +1948,7 @@ impl Target {
         };
         // SAFETY: a live swap chain; painting has ended; `params` points at `dirty`, which
         // outlives the call.
-        let hr = unsafe { w.swap.Present1(1, DXGI_PRESENT(0), &params) };
+        let hr = unsafe { w.swap.Present1(sync_interval, DXGI_PRESENT(0), &params) };
         if is_loss(hr.0) {
             self.dev.mark_lost();
         }
@@ -1945,8 +1961,7 @@ impl Target {
     /// `None` for an off-screen target or when Windows cannot tell (before the first frame
     /// was shown, for example). For the log.
     pub fn presentation_mode(&self) -> Option<&'static str> {
-        let w = self.window.as_ref()?;
-        let media: IDXGISwapChainMedia = w.swap.cast().ok()?;
+        let media = self.window.as_ref()?.media.as_ref()?;
         let mut stats = DXGI_FRAME_STATISTICS_MEDIA::default();
         // SAFETY: `stats` is a live local the call fills in.
         unsafe { media.GetFrameStatisticsMedia(&mut stats) }.ok()?;

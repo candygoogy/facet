@@ -505,6 +505,9 @@ struct Window {
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
     veiled: bool,
+    /// The marks swap chain was presented transparent and flushed to DWM on the previous
+    /// normal exit (`clear_marks`), so the next `show()` can skip `veiled` + `wait_for_drawn`.
+    marks_clean: bool,
     /// While `veiled`: the waits for the graphics card to finish the frame that brings the
     /// marks made so far, which ran out ([`paint::UNVEIL_TRIES`]), and how long they took.
     unveil_tries: u32,
@@ -2770,6 +2773,7 @@ impl State {
                 stale: false,
                 fade: None,
                 veiled: false,
+                marks_clean: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
                 signal_taken: false,
@@ -3180,9 +3184,10 @@ impl State {
         // with `paint_hidden()`'s single `Commit()` per window.
         for w in &mut self.windows {
             w.stack.set_dim(if animating { 0.0 } else { 1.0 })?;
-            w.stack.set_marks(0.0)?;
+            let unveil = !w.marks_clean;
+            w.stack.set_marks(if unveil { 0.0 } else { 1.0 })?;
             w.commit_pending = true;
-            w.veiled = true;
+            w.veiled = unveil;
             w.unveil_tries = 0;
             w.unveil_waited = Duration::ZERO;
         }
@@ -6614,19 +6619,36 @@ fn pointer_shape(on_controls: bool, handle: Option<Handle>, starts: bool) -> Sha
 }
 
 /// Windows' cursor for `shape` (shared, never destroyed), or `None` if it cannot be loaded.
+/// Cached once per process so `WM_SETCURSOR` at 1-8 kHz never repeats `LoadCursorW`.
 fn system_cursor(shape: Shape) -> Option<HCURSOR> {
-    let id = match shape {
-        Shape::Arrow => IDC_ARROW,
-        Shape::Cross => IDC_CROSS,
-        Shape::IBeam => IDC_IBEAM,
-        Shape::SizeNs => IDC_SIZENS,
-        Shape::SizeWe => IDC_SIZEWE,
-        Shape::SizeNesw => IDC_SIZENESW,
-        Shape::SizeNwse => IDC_SIZENWSE,
-        Shape::SizeAll => IDC_SIZEALL,
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<[isize; 8]> = OnceLock::new();
+    let handles = CACHE.get_or_init(|| {
+        const IDS: [PCWSTR; 8] = [
+            IDC_ARROW,
+            IDC_CROSS,
+            IDC_IBEAM,
+            IDC_SIZENS,
+            IDC_SIZEWE,
+            IDC_SIZENESW,
+            IDC_SIZENWSE,
+            IDC_SIZEALL,
+        ];
+        // SAFETY: shared system cursors; plain calls; handles live for the process.
+        IDS.map(|id| unsafe { LoadCursorW(None, id) }.map_or(0, |h| h.0 as isize))
+    });
+    let idx = match shape {
+        Shape::Arrow => 0,
+        Shape::Cross => 1,
+        Shape::IBeam => 2,
+        Shape::SizeNs => 3,
+        Shape::SizeWe => 4,
+        Shape::SizeNesw => 5,
+        Shape::SizeNwse => 6,
+        Shape::SizeAll => 7,
     };
-    // SAFETY: a system cursor; a plain call.
-    unsafe { LoadCursorW(None, id) }.ok()
+    let raw = handles[idx];
+    (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
 }
 
 /// The foreground window, 0 for none.

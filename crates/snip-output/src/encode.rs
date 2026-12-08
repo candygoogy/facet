@@ -239,6 +239,7 @@ fn fast_png(b: &Bitmap, colour: png::ColorType, stop: &impl Fn() -> bool) -> Res
     encoder.set_color(colour);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Sub);
     let mut writer = encoder.write_header()?;
     let mut stream = writer.stream_writer_with_size(CHUNK_BYTES)?;
     let mut px = vec![0u8; band_out];
@@ -265,8 +266,12 @@ fn fast_png(b: &Bitmap, colour: png::ColorType, stop: &impl Fn() -> bool) -> Res
     }
     stream.finish()?;
     writer.finish()?;
-    // Kept until a program asks for it, maybe for hours: no spare capacity.
-    out.shrink_to_fit();
+    // Kept until a program asks for it, maybe for hours: trim large excess capacity without
+    // triggering a second buffer allocation when spare capacity is already small.
+    let spare = out.capacity().saturating_sub(out.len());
+    if spare > (out.len() / 4).max(64 * 1024) {
+        out.shrink_to_fit();
+    }
     Ok(out)
 }
 

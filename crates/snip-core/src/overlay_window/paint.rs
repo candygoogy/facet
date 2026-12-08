@@ -625,6 +625,7 @@ impl State {
                         layer.shown_key = None;
                         marks_presented = Some(Instant::now());
                         presented_marks = true;
+                        w.marks_clean = false;
                         match &changed {
                             Changed::Whole => layer.target.present()?,
                             Changed::Parts(parts) => {
@@ -881,7 +882,9 @@ impl State {
             }
             if let Some(drag) = drag {
                 let stretch = drag.record_swap(index, sample);
-                drag.record_mode(w.marks.target.presentation_mode());
+                if trace_on || drag.should_sample_mode() {
+                    drag.record_mode(w.marks.target.presentation_mode());
+                }
                 if let Some(stretch) = stretch.filter(|_| latching) {
                     self.latch.margin.observe(stretch);
                 }
@@ -919,6 +922,32 @@ impl State {
         let frame_driven = self.frame_driven();
         for w in &mut self.windows {
             w.stale = true;
+        }
+        // Fast-path during paced drags (`frame_driven`): on 1-8 kHz mice, most `WM_MOUSEMOVE`
+        // calls arrive while every window is waiting for its next frame signal. Skip building
+        // `Motion` snapshots, `dim_bands`, and `frame_key()` hashes when no window can present
+        // now; `on_frame` will paint once at the swap chain signal with the latest state.
+        if frame_driven && !self.windows.is_empty() {
+            let now = Instant::now();
+            let all_wait = self.windows.iter().all(|w| {
+                let shown_yet = w.picture_shown || w.marks.presented.is_some();
+                let held = w.latch.is_some_and(|l| !l.due);
+                let input_due = !held
+                    && w.vblank.input_frame_due(
+                        w.presented_at.map(|at| now.saturating_duration_since(at)),
+                    );
+                shown_yet
+                    && !w.signal_taken
+                    && !w.commit_pending
+                    && w.marks.target.frame_waitable().is_some()
+                    && !input_due
+            });
+            if all_wait {
+                if let Some(s) = self.session.as_mut() {
+                    s.motion.set_bar_away(bar_away(s), now);
+                }
+                return;
+            }
         }
         let painted = self.paint_windows(
             Taker::Input,
