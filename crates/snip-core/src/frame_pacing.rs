@@ -284,6 +284,14 @@ impl DragFrames {
         self.modes.record(mode);
     }
 
+    /// Whether this drag frame should query `IDXGISwapChainMedia::GetFrameStatisticsMedia`:
+    /// frame 0 and every 64th frame thereafter, avoiding 240 DWM kernel queries per second
+    /// while still capturing composition-mode diagnostics for every drag.
+    pub(crate) fn should_sample_mode(&self) -> bool {
+        let n = self.paint_ms.len();
+        n == 1 || (n & 63) == 0
+    }
+
     /// Counts the frame statistics of window `window`'s swap chain, taken after one of its
     /// frames of the drag was presented ([`RefreshTally::push`], whose answer it returns).
     pub(crate) fn record_swap(

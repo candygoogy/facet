@@ -37,21 +37,22 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1ColorMatrix, CLSID_D2D1ConvolveMatrix, CLSID_D2D1Crop, CLSID_D2D1GaussianBlur,
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BRUSH_PROPERTIES, D2D1_BUFFER_PRECISION_16BPC_FLOAT, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
-    D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
-    D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_CONVOLVEMATRIX_PROP_DIVISOR,
-    D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX, D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET,
-    D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X, D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y,
-    D2D1_CROP_PROP_BORDER_MODE, D2D1_CROP_PROP_RECT, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE, D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM,
-    D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_UINT32,
-    D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_PROPERTY_TYPE_VECTOR2, D2D1_PROPERTY_TYPE_VECTOR4,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext,
-    ID2D1Effect, ID2D1GradientStopCollection, ID2D1Image, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_BUFFER_PRECISION_16BPC_FLOAT,
+    D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
+    D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE,
+    D2D1_CONVOLVEMATRIX_PROP_DIVISOR, D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX,
+    D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET, D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X,
+    D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y, D2D1_CROP_PROP_BORDER_MODE, D2D1_CROP_PROP_RECT,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE,
+    D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
+    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_UINT32, D2D1_PROPERTY_TYPE_UNKNOWN,
+    D2D1_PROPERTY_TYPE_VECTOR2, D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext, ID2D1Effect, ID2D1Image,
+    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::GUID;
@@ -80,13 +81,23 @@ const SLACK: i32 = 32;
 /// How many stops approximate smoothstep in the feather band's gradients.
 const FEATHER_STOPS: u16 = 9;
 
+/// Reusable COM brushes and geometry for [`Painter::feather_band`]: zero COM
+/// allocations per blur per frame.
+#[derive(Clone)]
+struct FeatherRes {
+    bitmap: ID2D1BitmapBrush1,
+    linear: ID2D1LinearGradientBrush,
+    radial: ID2D1RadialGradientBrush,
+    fill: ID2D1RectangleGeometry,
+}
+
 /// The scratch bitmaps and effects a target keeps for blurs.
 #[derive(Default)]
 pub(crate) struct Scratch {
     free: Vec<ID2D1Bitmap1>,
     effects: Option<Effects>,
-    /// Constant 9-stop smoothstep gradient collection for [`Painter::feather_band`].
-    feather_stops: Option<ID2D1GradientStopCollection>,
+    /// Reusable brushes and fill geometry for [`Painter::feather_band`].
+    feather: Option<FeatherRes>,
     /// Blur results kept between frames, most recently used last ([`Painter::keep_blur`]).
     results: Vec<Kept>,
     /// How many blur results were made: for tests that check they are kept.
@@ -123,10 +134,10 @@ impl Scratch {
         self.created
     }
 
-    /// How many free bitmaps are kept.
+    /// How many scratch bitmaps (free pool + cached blur results) are kept.
     #[cfg(feature = "test-support")]
     pub(crate) fn free_count(&self) -> usize {
-        self.free.len()
+        self.free.len() + self.results.len()
     }
 }
 
@@ -566,19 +577,62 @@ impl Painter<'_> {
         }
         let ctx = self.target.res.ctx.clone();
         let rt: &ID2D1RenderTarget = &ctx;
-        let collection: ID2D1GradientStopCollection =
-            if let Some(c) = &self.target.res.scratch.feather_stops {
-                c.clone()
-            } else {
-                let stops = feather_stops();
-                // SAFETY: plain call on a live device context; `stops` outlives the call.
-                let made = unsafe {
-                    rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
-                };
-                self.target.res.scratch.feather_stops = Some(made.clone());
-                made
+        let feather = if let Some(f) = &self.target.res.scratch.feather {
+            f.clone()
+        } else {
+            let stops = feather_stops();
+            let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
             };
+            let huge = D2D_RECT_F {
+                left: -1e6,
+                top: -1e6,
+                right: 1e6,
+                bottom: 1e6,
+            };
+            // SAFETY: plain calls on live device context and factory; `stops` and `huge`
+            // outlive the calls that read them.
+            let made = unsafe {
+                let collection = rt.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
+                let bitmap = ctx.CreateBitmapBrush(None, Some(&brush_props), None)?;
+                let linear = rt.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: vec2!(0.0, 0.0),
+                        endPoint: vec2!(1.0, 0.0),
+                    },
+                    None,
+                    &collection,
+                )?;
+                let radial = rt.CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: vec2!(0.0, 0.0),
+                        gradientOriginOffset: vec2!(0.0, 0.0),
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    },
+                    None,
+                    &collection,
+                )?;
+                let fill = self.target.res.factory.CreateRectangleGeometry(&huge)?;
+                FeatherRes {
+                    bitmap,
+                    linear,
+                    radial,
+                    fill,
+                }
+            };
+            self.target.res.scratch.feather = Some(made.clone());
+            made
+        };
         // SAFETY: plain calls on live objects of this device between BeginDraw and EndDraw.
+        // The bitmap is detached from the cached brush immediately after drawing so old
+        // blur bitmaps are never retained.
         unsafe {
             let mut transform = D2D1_BRUSH_PROPERTIES {
                 opacity: 1.0,
@@ -588,14 +642,10 @@ impl Painter<'_> {
             transform.transform.M22 = o.dest.height() as f32 / o.used.h.max(1) as f32;
             transform.transform.M31 = o.dest.left as f32;
             transform.transform.M32 = o.dest.top as f32;
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                interpolationMode: mode,
-            };
-            let blurred: ID2D1Brush = ctx
-                .CreateBitmapBrush(&o.bitmap, Some(&props), Some(&transform))?
-                .into();
+            feather.bitmap.SetBitmap(&o.bitmap);
+            feather.bitmap.SetInterpolationMode1(mode);
+            feather.bitmap.SetTransform(&transform.transform);
+            let blurred: &ID2D1Brush = &feather.bitmap.clone().into();
             let (l, t, r, bo) = (b.left, b.top, b.right, b.bottom);
             let (lf, tf, rf, bf, wf) = (l as f32, t as f32, r as f32, bo as f32, width);
             let point = |x: f32, y: f32| vec2!(x, y);
@@ -646,20 +696,11 @@ impl Painter<'_> {
                 let Some(band) = band.intersect(&o.shown) else {
                     continue;
                 };
-                let mask = rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: start,
-                        endPoint: end,
-                    },
-                    None,
-                    &collection,
-                )?;
-                let geometry = self
-                    .target
-                    .res
-                    .factory
-                    .CreateRectangleGeometry(&rect(RectF::from(band)))?;
-                ctx.FillGeometry(&geometry, &blurred, &mask);
+                feather.linear.SetStartPoint(start);
+                feather.linear.SetEndPoint(end);
+                ctx.PushAxisAlignedClip(&rect(RectF::from(band)), D2D1_ANTIALIAS_MODE_ALIASED);
+                ctx.FillGeometry(&feather.fill, blurred, &feather.linear);
+                ctx.PopAxisAlignedClip();
             }
             // Each corner: its square and the corner of the box, the gradient's centre.
             let corners = [
@@ -700,27 +741,18 @@ impl Painter<'_> {
                     point(rf, bf),
                 ),
             ];
+            feather.radial.SetRadiusX(wf);
+            feather.radial.SetRadiusY(wf);
             for (square, centre) in corners {
                 let Some(square) = square.intersect(&o.shown) else {
                     continue;
                 };
-                let mask = rt.CreateRadialGradientBrush(
-                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        center: centre,
-                        gradientOriginOffset: point(0.0, 0.0),
-                        radiusX: wf,
-                        radiusY: wf,
-                    },
-                    None,
-                    &collection,
-                )?;
-                let geometry = self
-                    .target
-                    .res
-                    .factory
-                    .CreateRectangleGeometry(&rect(RectF::from(square)))?;
-                ctx.FillGeometry(&geometry, &blurred, &mask);
+                feather.radial.SetCenter(centre);
+                ctx.PushAxisAlignedClip(&rect(RectF::from(square)), D2D1_ANTIALIAS_MODE_ALIASED);
+                ctx.FillGeometry(&feather.fill, blurred, &feather.radial);
+                ctx.PopAxisAlignedClip();
             }
+            feather.bitmap.SetBitmap(None);
         }
         Ok(())
     }

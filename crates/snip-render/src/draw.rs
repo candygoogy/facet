@@ -100,6 +100,33 @@ impl ViewTransform {
     }
 }
 
+/// Ordered drawing list built once per frame so multi-dirty-rect passes avoid rebuilding
+/// the object order vector for each dirty rectangle.
+pub struct PaintList<'a>(Vec<Drawn<'a>>);
+
+/// Builds the back-to-front object list for [`paint_document_list`].
+pub fn paint_list<'a>(
+    doc: &'a Document,
+    in_progress: Option<&'a Object>,
+    hidden: Option<ObjectId>,
+) -> PaintList<'a> {
+    PaintList(in_order(doc, in_progress, hidden))
+}
+
+/// Paints a pre-built [`PaintList`], culling objects wholly outside `cull` (in picture
+/// pixels) when `Some`.
+pub fn paint_document_list(
+    p: &mut Painter<'_>,
+    backing: Option<&Backing<'_>>,
+    list: &PaintList<'_>,
+    view: ViewTransform,
+    cull: Option<RectF>,
+) {
+    p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
+        paint_objects(p, backing, &list.0, cull);
+    });
+}
+
 /// Paints the document's objects back to front, the one being moved (`hidden`) in its
 /// place as `in_progress` shows it, or else `in_progress` on top. Blurs hide `backing` (the
 /// picture, already painted under the objects or not) and the objects before them; with no
@@ -112,10 +139,8 @@ pub fn paint_document(
     hidden: Option<ObjectId>,
     view: ViewTransform,
 ) {
-    let objects = in_order(doc, in_progress, hidden);
-    p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
-        paint_objects(p, backing, &objects, None);
-    });
+    let list = paint_list(doc, in_progress, hidden);
+    paint_document_list(p, backing, &list, view, None);
 }
 
 /// An object to paint, with its stamp in the document ([`Document::stamped`]) when it is
@@ -289,6 +314,29 @@ fn under_pass(
     shown: &[Shown],
 ) -> Vec<Option<Obscured>> {
     let mut results: Vec<Option<Obscured>> = Vec::new();
+    // Fast path: a single blur over plain backing with no prior non-blur objects touching
+    // its input area reads directly from the backing bitmap, avoiding a scratch bitmap
+    // allocation, clear, and full-area GPU copy.
+    if let [s] = shown
+        && let Some(b) = backing
+        && let Object::Blur(blur) = objects[s.index].object
+    {
+        let input_f = RectF::from(s.input);
+        let any_prior = objects[..s.index]
+            .iter()
+            .any(|&d| !matches!(d.object, Object::Blur(_)) && touches(bounds_of(p, d), input_f));
+        if !any_prior {
+            let under: ID2D1Image = match b.image.bitmap.cast() {
+                Ok(i) => i,
+                Err(e) => {
+                    p.fail(win("render: blur input")(e));
+                    return vec![None];
+                }
+            };
+            let made = paint_obscured(p, &under, b.origin, blur, s.out);
+            return vec![made];
+        }
+    }
     let Some(area) = shown.iter().map(|s| s.input).reduce(|a, b| a.union(&b)) else {
         return results;
     };

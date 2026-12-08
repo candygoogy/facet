@@ -144,6 +144,8 @@ struct State {
     source: Option<ID2D1Bitmap1>,
     surfaces: Vec<Surface>,
     shadows: Vec<Shadow>,
+    /// Monotonic access counter for zero-shift LRU tracking in `surfaces` and `shadows`.
+    tick: u64,
     /// The brush repeating the noise tile.
     noise: Option<ID2D1BitmapBrush1>,
     /// How many blurred backdrops were made since the last [`Backdrop::clear`].
@@ -187,12 +189,14 @@ struct Surface {
     offset: (f32, f32),
     plain: Option<ID2D1BitmapBrush1>,
     dimmed: Option<ID2D1BitmapBrush1>,
+    used: u64,
 }
 
 struct Shadow {
     key: (u32, u32, f32, Vec<ShadowLayer>),
     margin: f32,
     bitmap: ID2D1Bitmap1,
+    used: u64,
 }
 
 impl Backdrop {
@@ -682,28 +686,36 @@ fn surface(
         s.surfaces.clear();
         s.source = Some(source.clone());
     }
-    // The most recently used last, so a panel that moves (the strip following its
-    // selection) pushes out its own old places, not the backdrop of one that stays.
+    // Zero-shift LRU via monotonic `tick`: a panel that moves pushes out its own oldest
+    // slot, not the backdrop of one that stays.
+    s.tick = s.tick.wrapping_add(1);
+    let now_tick = s.tick;
     let idx = if let Some(i) = s.surfaces.iter().position(|x| x.key == key) {
-        let last = s.surfaces.len() - 1;
-        if i != last {
-            let entry = s.surfaces.remove(i);
-            s.surfaces.push(entry);
-        }
-        last
+        s.surfaces[i].used = now_tick;
+        i
     } else {
-        if s.surfaces.len() >= KEEP {
-            s.surfaces.remove(0);
-        }
-        s.surfaces.push(Surface {
+        let fresh = Surface {
             key,
             scale: 1.0,
             offset: (0.0, 0.0),
             plain: None,
             dimmed: None,
-        });
+            used: now_tick,
+        };
         s.made += 1;
-        s.surfaces.len() - 1
+        if s.surfaces.len() >= KEEP {
+            let evict = s
+                .surfaces
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, x)| x.used)
+                .map_or(0, |(i, _)| i);
+            s.surfaces[evict] = fresh;
+            evict
+        } else {
+            s.surfaces.push(fresh);
+            s.surfaces.len() - 1
+        }
     };
     let build_plain = need_plain && s.surfaces[idx].plain.is_none();
     let build_dimmed = need_dimmed && s.surfaces[idx].dimmed.is_none();
@@ -1139,14 +1151,14 @@ fn shadow(
     outline: (u32, u32, f32),
     layers: &[ShadowLayer],
 ) -> Result<(ID2D1Bitmap1, f32), WinError> {
-    // Kept most recently used last: tooltips of many widths share the list with the bars'
-    // shadows, which a frame uses again and again, so the one dropped is the oldest used.
+    // Zero-shift LRU via monotonic `tick`: tooltips of many widths share the list with the
+    // bars' shadows, which a frame uses again and again, so the one dropped is the oldest used.
+    s.tick = s.tick.wrapping_add(1);
+    let now_tick = s.tick;
     let kept = |x: &Shadow| (x.key.0, x.key.1, x.key.2) == outline && x.key.3 == layers;
     if let Some(i) = s.shadows.iter().position(kept) {
-        let found = s.shadows.remove(i);
-        let made = (found.bitmap.clone(), found.margin);
-        s.shadows.push(found);
-        return Ok(made);
+        s.shadows[i].used = now_tick;
+        return Ok((s.shadows[i].bitmap.clone(), s.shadows[i].margin));
     }
     let ctx = own_context(s)?;
     let (w, h, radius) = &outline;
@@ -1209,14 +1221,23 @@ fn shadow(
     }
     .map_err(win("render: soft shadow"))?;
     s.shadows_made += 1;
-    if s.shadows.len() >= KEEP_SHADOWS {
-        s.shadows.remove(0);
-    }
-    s.shadows.push(Shadow {
+    let entry = Shadow {
         key: (outline.0, outline.1, outline.2, layers.to_vec()),
         margin,
         bitmap: made.clone(),
-    });
+        used: now_tick,
+    };
+    if s.shadows.len() >= KEEP_SHADOWS {
+        let evict = s
+            .shadows
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, x)| x.used)
+            .map_or(0, |(i, _)| i);
+        s.shadows[evict] = entry;
+    } else {
+        s.shadows.push(entry);
+    }
     Ok((made, margin))
 }
 

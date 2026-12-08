@@ -39,7 +39,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use snip_draw::{Effect, Mods, Style, Tool, default_style};
@@ -55,16 +56,16 @@ use snip_render::window::{
 };
 use snip_render::{
     Appearing, Backend, Backing, Bar, BarAnimations, BarLooks, BarResponse, BarToast, Behind,
-    COMMAND_ROW_DIP, Chip, ColorFormat, ControlId, ControlState, CopiedCheck, CopyFades,
+    COMMAND_ROW_DIP, Chip, ColorFormat, ControlId, ControlState, CopiedCheck, CopyFade, CopyFades,
     Flattening, FlyoutKind, FlyoutLooks, Highlights, Image, MAGNIFIER_CELLS, Magnifier, Motion,
-    Painter, Renderer, TEXT_LAYER_REACH_PX, Target, TextMenuItem, ToastAnchor, ToastKind,
-    ToastMessage, ToastSide, ToastText, Tooltip, ViewTransform, WordLines, bar_appearing,
-    bar_toast, cells_around, chip_tooltip, command_row_min_height, command_row_min_width,
-    crop_marks_reach, editor_picker_bar, flatten_image, magnifier, measure_toast_text,
-    paint_bar_toast, paint_bar_with, paint_canvas, paint_chip_with, paint_command_row, paint_crop,
-    paint_document, paint_flyout_with, paint_magnifier, paint_picture_edge, paint_selection_frame,
-    paint_text_layer_faded, paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves,
-    toast_moving, tooltip_for,
+    PaintList, Painter, Renderer, TEXT_LAYER_REACH_PX, Target, TextMenuItem, ToastAnchor,
+    ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, ViewTransform, WordLines,
+    bar_appearing, bar_toast, cells_around, chip_tooltip, command_row_min_height,
+    command_row_min_width, crop_marks_reach, editor_picker_bar, flatten_image, magnifier,
+    measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas, paint_chip_with,
+    paint_command_row, paint_crop, paint_document_list, paint_flyout_with, paint_list,
+    paint_magnifier, paint_picture_edge, paint_selection_frame, paint_text_layer_faded,
+    paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves, toast_moving, tooltip_for,
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
@@ -78,16 +79,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HTCLIENT,
-    IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    IsIconic, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, SW_RESTORE, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WM_APP, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HCURSOR,
+    HTCLIENT, IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, IsIconic, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, SW_RESTORE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_EX_APPWINDOW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -298,6 +299,9 @@ struct PaintedKey {
 /// recognition thread; the window reads them at its next message.
 #[derive(Default)]
 struct Answers {
+    /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding two mutex locks on
+    /// every Win32 message (1-8 kHz `WM_MOUSEMOVE` / `WM_SETCURSOR`) when idle.
+    pending: AtomicBool,
     /// `(by_hand, copied)` for each answer not yet read.
     list: Mutex<Vec<(bool, bool)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
@@ -480,6 +484,9 @@ struct State {
     whole: bool,
     /// A frame waits for the display.
     deferred: bool,
+    /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
+    /// re-hash `shown_now()` until the swap chain's next frame signal.
+    schedule_pending: bool,
     /// The message being handled is the wheel's ([`State::driven`]).
     wheeled: bool,
     /// A burst of wheel messages (zoom or scroll) goes on: the picture is drawn with
@@ -825,6 +832,7 @@ impl Editor {
             parts: Vec::new(),
             whole: true,
             deferred: false,
+            schedule_pending: false,
             wheeled: false,
             wheeling: false,
             ink: None,
@@ -1535,7 +1543,7 @@ impl State {
 
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         self.sync_handle_scale();
-        self.read_answers();
+        self.read_answers(msg == WM_EDITOR_WAKE);
         self.poll_copy();
         if let Some(result) = self.question_message(msg, wp, lp) {
             if !self.closed {
@@ -3490,6 +3498,7 @@ impl State {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((by_hand, result.is_ok()));
+                answers.pending.store(true, Ordering::Release);
                 // SAFETY: posting to a window handle is safe from any thread; a window gone
                 // meanwhile only makes the call fail.
                 let _ = unsafe {
@@ -3515,6 +3524,7 @@ impl State {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(done);
+            answers.pending.store(true, Ordering::Release);
             // SAFETY: posting to a window handle is safe from any thread; a window gone
             // meanwhile only makes the call fail.
             let _ = unsafe {
@@ -3532,7 +3542,13 @@ impl State {
     /// clipboard", or [`COPY_FAILED`] when it failed); an automatic one lets the newest
     /// wanted copy go. Finished recognitions go to the text state, which keeps only the one
     /// still running.
-    fn read_answers(&mut self) {
+    fn read_answers(&mut self, force: bool) {
+        if !force && !self.answers.pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if force {
+            self.answers.pending.store(false, Ordering::Release);
+        }
         let texts: Vec<Done> = std::mem::take(
             &mut *self
                 .answers
@@ -3823,8 +3839,8 @@ impl State {
                 IDC_ARROW
             }
         };
-        // SAFETY: a system cursor.
-        unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
+        // SAFETY: shared cached system cursor handle.
+        unsafe { SetCursor(cached_system_cursor(shape)) };
     }
 
     // ---------- Toast ----------
@@ -4255,6 +4271,33 @@ impl State {
     /// Collects what changed since the last frame and paints it now if the display can
     /// take a frame, else when it can ([`Editor::on_frame`]).
     fn schedule(&mut self) {
+        let driven = self.driven();
+        // During a paced drag or wheel burst on a shown window, `presents_now` always defers
+        // to the swap chain's next frame signal: coalesce `shown_now()` diffing to once per
+        // frame in `paint_now` instead of running on every 1-8 kHz mouse move.
+        if driven && self.show && self.last.is_some() {
+            self.schedule_pending = true;
+            self.deferred = true;
+            return;
+        }
+        self.schedule_pending = false;
+        self.collect_changes();
+        if !self.whole && self.parts.is_empty() {
+            return;
+        }
+        let target = &mut self.target;
+        if presents_now(self.show, driven, || {
+            target.as_mut().is_some_and(Target::frame_ready)
+        }) {
+            self.paint_logged();
+        } else {
+            self.deferred = true;
+        }
+    }
+
+    /// Computes what changed since [`State::last`] and appends the touched window rectangles
+    /// to [`State::parts`].
+    fn collect_changes(&mut self) {
         self.place_chips();
         self.sync_picker();
         self.mark_copied();
@@ -4372,18 +4415,6 @@ impl State {
                 self.parts.push(r);
             }
         }
-        if !self.whole && self.parts.is_empty() {
-            return;
-        }
-        let driven = self.driven();
-        let target = &mut self.target;
-        if presents_now(self.show, driven, || {
-            target.as_mut().is_some_and(Target::frame_ready)
-        }) {
-            self.paint_logged();
-        } else {
-            self.deferred = true;
-        }
     }
 
     /// Whether the pointer or the wheel drives the picture: a markup drag (a stroke, a
@@ -4458,6 +4489,12 @@ impl State {
     /// Paints what waits ([`State::parts`], or everything) and presents it.
     fn paint_now(&mut self) -> Result<(), WinError> {
         self.deferred = false;
+        if std::mem::take(&mut self.schedule_pending) {
+            self.collect_changes();
+            if !self.whole && self.parts.is_empty() {
+                return Ok(());
+            }
+        }
         #[cfg(test)]
         {
             let (lose, tried) = &mut self.lose_paints;
@@ -4740,7 +4777,7 @@ impl State {
                 };
                 p.fill_rect(RectF::from(area), base);
                 // As it is once the highlights and chips have faded in or out.
-                self.paint_canvas_layer(p, None);
+                self.paint_canvas_layer(p, None, None, None);
             });
             p.finish()?;
         }
@@ -4805,17 +4842,29 @@ impl State {
             Some(p) => p.iter().filter_map(|r| r.intersect(&client)).collect(),
             None => vec![client],
         };
+        let now = Instant::now();
+        let frame = CanvasFrame {
+            now,
+            objects: paint_list(
+                &self.markup.doc,
+                self.markup.tools.in_progress(),
+                self.markup.tools.hidden(),
+            ),
+            highlights: self.shown_highlights(),
+            fades: self.chip_copies.fades(now),
+        };
         let mut p = target.begin()?;
         for area in areas {
             p.clip(RectF::from(area), |p| {
                 p.clear([0, 0, 0, 0]);
-                self.paint_scene(p, area);
+                self.paint_scene(p, area, &frame);
             });
         }
         p.finish()
     }
 
-    fn paint_scene(&self, p: &mut Painter<'_>, area: Rect) {
+    fn paint_scene(&self, p: &mut Painter<'_>, area: Rect, frame: &CanvasFrame<'_>) {
+        let now = frame.now;
         if !self.mica {
             let base = if self.dark {
                 MICA_BASE_DARK
@@ -4827,10 +4876,10 @@ impl State {
         let canvas = self.canvas();
         let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
         if area.intersect(&canvas).is_some() {
-            self.paint_canvas_layer(p, Some(Instant::now()));
+            self.paint_canvas_layer(p, Some(now), Some(area), Some(frame));
             // Scan text's glow round the picture while it reads.
             p.clip(RectF::from(canvas), |p| {
-                self.paint_scan_glow(p, Instant::now());
+                self.paint_scan_glow(p, now);
             });
             // A message's toast over the canvas, under the command row: it comes out from under
             // the row.
@@ -4855,7 +4904,6 @@ impl State {
         {
             // Turning into the crop bar or back: the old buttons blend into the new, inside
             // the row.
-            let now = Instant::now();
             p.clip(RectF::from(bar.rect), |p| {
                 if let Some((ghost, a)) = self.row_motion.ghost(now) {
                     bar_appearing(p, ghost.scale_percent, Some(a.into()), |p| {
@@ -4872,10 +4920,7 @@ impl State {
             });
         }
         // The colour picker's bar that went, fading out and sliding up over its acrylic.
-        if let Some((ghost, e)) = self
-            .picker_leaving
-            .as_ref()
-            .and_then(|m| m.bar_ghost(Instant::now()))
+        if let Some((ghost, e)) = self.picker_leaving.as_ref().and_then(|m| m.bar_ghost(now))
             && area.intersect(&grow(ghost.rect, reach)).is_some()
         {
             let scene = self
@@ -4921,7 +4966,7 @@ impl State {
                 self.dark,
                 self.accent,
                 k.focus,
-                &k.motion.motion(Instant::now()),
+                &k.motion.motion(now),
                 &self.picker_backdrop,
                 behind,
             );
@@ -4932,7 +4977,13 @@ impl State {
     /// The canvas with the picture, its drawing, the selected shape's frame and the crop:
     /// what the flyouts' acrylic shows blurred. Scan text's highlights and chips as they
     /// fade in and out at `at`; settled with `None` (for the acrylic's picture).
-    fn paint_canvas_layer(&self, p: &mut Painter<'_>, at: Option<Instant>) {
+    fn paint_canvas_layer(
+        &self,
+        p: &mut Painter<'_>,
+        at: Option<Instant>,
+        area: Option<Rect>,
+        frame: Option<&CanvasFrame<'_>>,
+    ) {
         let words_ghost = at
             .and_then(|now| self.words_motion.ghost(now))
             .map(|(h, a)| (h, a.opacity));
@@ -4969,19 +5020,48 @@ impl State {
                         let place = self.words_view(g.origin);
                         paint_text_layer_faded(p, g, place, self.accent, *opacity);
                     }
-                    if let Some(h) = self.shown_highlights() {
+                    let owned_highlights;
+                    let highlights = match frame {
+                        Some(f) => f.highlights.as_ref(),
+                        None => {
+                            owned_highlights = self.shown_highlights();
+                            owned_highlights.as_ref()
+                        }
+                    };
+                    if let Some(h) = highlights {
                         let place = self.words_view(h.origin);
                         let opacity = words_fade.unwrap_or(1.0);
-                        paint_text_layer_faded(p, &h, place, self.accent, opacity);
+                        paint_text_layer_faded(p, h, place, self.accent, opacity);
                     }
-                    paint_document(
-                        p,
-                        Some(&backing),
-                        &self.markup.doc,
-                        self.markup.tools.in_progress(),
-                        self.markup.tools.hidden(),
-                        view,
-                    );
+                    let cull = area.and_then(|a| a.intersect(&canvas)).map(|vis| {
+                        let tl = view.to_picture(PointF {
+                            x: (vis.left - 1) as f32,
+                            y: (vis.top - 1) as f32,
+                        });
+                        let br = view.to_picture(PointF {
+                            x: (vis.right + 1) as f32,
+                            y: (vis.bottom + 1) as f32,
+                        });
+                        RectF {
+                            left: tl.x.min(br.x),
+                            top: tl.y.min(br.y),
+                            right: tl.x.max(br.x),
+                            bottom: tl.y.max(br.y),
+                        }
+                    });
+                    let owned_list;
+                    let list = match frame {
+                        Some(f) => &f.objects,
+                        None => {
+                            owned_list = paint_list(
+                                &self.markup.doc,
+                                self.markup.tools.in_progress(),
+                                self.markup.tools.hidden(),
+                            );
+                            &owned_list
+                        }
+                    };
+                    paint_document_list(p, Some(&backing), list, view, cull);
                 });
             }
             paint_picture_edge(p, shown_px, self.dark, self.scale);
@@ -4991,12 +5071,19 @@ impl State {
             if let Some(c) = self.crop_on_screen() {
                 paint_crop(p, shown_px, c, self.scale);
             }
-            let fades = self.chip_copies.fades(Instant::now());
+            let owned_fades;
+            let fades: &[CopyFade] = match frame {
+                Some(f) => &f.fades,
+                None => {
+                    owned_fades = self.chip_copies.fades(at.unwrap_or_else(Instant::now));
+                    &owned_fades
+                }
+            };
             // Chips that went fade out, under those shown, which fade in: each in a layer
             // while it fades, opaque once in.
             let chip = |p: &mut Painter<'_>, c: &Chip, hovered: Option<ControlId>| {
                 let (dark, accent) = (self.dark, self.accent);
-                paint_chip_with(p, c, hovered, dark, accent, &self.backdrop, None, &fades);
+                paint_chip_with(p, c, hovered, dark, accent, &self.backdrop, None, fades);
             };
             if let Some((ghost, opacity)) = &chips_ghost {
                 for c in ghost.iter() {
@@ -5106,6 +5193,14 @@ fn presents_now(show: bool, driven: bool, ready: impl FnOnce() -> bool) -> bool 
     !show || (!driven && ready())
 }
 
+/// Per-frame canvas data hoisted once before painting multiple dirty rectangles.
+struct CanvasFrame<'a> {
+    now: Instant,
+    objects: PaintList<'a>,
+    highlights: Option<Highlights>,
+    fades: Vec<CopyFade>,
+}
+
 /// The resize cursor of a crop handle.
 fn cursor_of(h: Handle) -> PCWSTR {
     match h {
@@ -5115,6 +5210,31 @@ fn cursor_of(h: Handle) -> PCWSTR {
         Handle::E | Handle::W => IDC_SIZEWE,
         Handle::Body => IDC_SIZEALL,
     }
+}
+
+/// Cached shared system cursor handle for `shape` (`IDC_*`), loaded once per process so
+/// `WM_SETCURSOR` on 1-8 kHz mice never repeats `LoadCursorW`.
+fn cached_system_cursor(shape: PCWSTR) -> Option<HCURSOR> {
+    const IDS: [PCWSTR; 7] = [
+        IDC_ARROW,
+        IDC_IBEAM,
+        IDC_SIZEALL,
+        IDC_SIZENESW,
+        IDC_SIZENS,
+        IDC_SIZENWSE,
+        IDC_SIZEWE,
+    ];
+    static CACHE: OnceLock<[isize; 7]> = OnceLock::new();
+    let handles = CACHE.get_or_init(|| {
+        // SAFETY: shared system cursors; plain calls; handles live for the process.
+        IDS.map(|id| unsafe { LoadCursorW(None, id) }.map_or(0, |h| h.0 as isize))
+    });
+    if let Some(i) = IDS.iter().position(|id| id.0 == shape.0) {
+        let raw = handles[i];
+        return (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void));
+    }
+    // SAFETY: a system cursor; plain call.
+    unsafe { LoadCursorW(None, shape) }.ok()
 }
 
 /// [`snip_output::copy_image_then`].

@@ -19,10 +19,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINE_JOIN_MITER_OR_BEVEL, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1BitmapBrush1,
-    ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink,
-    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
+    D2D1_LINE_JOIN_MITER_OR_BEVEL, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext,
+    ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -198,13 +199,15 @@ pub(crate) struct SharedFormats {
     fitted: Vec<((TextStyle, Fit), IDWriteTextFormat)>,
     /// Stroke styles for [`Painter::polyline_dashed`].
     dashed: Vec<([u32; 3], ID2D1StrokeStyle)>,
-    /// Text laid out for [`Painter::text`] and its kin, the most recently used last.
-    layouts: Vec<(LayoutKey, IDWriteTextLayout)>,
-    /// Text laid out for [`Painter::text_passing`], the most recently used last: kept
+    /// Text laid out for [`Painter::text`] and its kin, zero-shift LRU via `tick`.
+    layouts: Vec<(LayoutKey, IDWriteTextLayout, u64)>,
+    /// Text laid out for [`Painter::text_passing`], zero-shift LRU via `tick`: kept
     /// apart, so a value passing by each frame never pushes out a bar's label.
-    passing: Vec<(LayoutKey, IDWriteTextLayout)>,
-    /// Geometries of [`Painter::geometry`], the most recently used last.
-    geometries: Vec<(GeometryKey, ID2D1Geometry)>,
+    passing: Vec<(LayoutKey, IDWriteTextLayout, u64)>,
+    /// Geometries of [`Painter::geometry`], zero-shift LRU via `tick`.
+    geometries: Vec<(GeometryKey, ID2D1Geometry, u64)>,
+    /// Monotonic access counter for zero-shift LRU eviction.
+    tick: u64,
 }
 
 impl SharedFormats {
@@ -218,7 +221,14 @@ impl SharedFormats {
             layouts: Vec::new(),
             passing: Vec::new(),
             geometries: Vec::new(),
+            tick: 0,
         }
+    }
+
+    /// Drops transient passing-text layouts (`Painter::text_passing`) while idle; steady
+    /// bar/control labels in `layouts` stay warm.
+    pub(crate) fn trim_passing(&mut self) {
+        self.passing.clear();
     }
 
     /// The layout of `s` in `style` in a box of `max_w` by `max_h` pixels: on one line
@@ -234,6 +244,8 @@ impl SharedFormats {
         passing: bool,
     ) -> Result<IDWriteTextLayout, WinError> {
         let max = [max_w.to_bits(), max_h.to_bits()];
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
         let (list, keep) = if passing {
             (&mut self.passing, PASSING)
         } else {
@@ -241,16 +253,10 @@ impl SharedFormats {
         };
         let found = list
             .iter()
-            .position(|(k, _)| k.text == s && k.style == *style && k.fit == fit && k.max == max);
+            .position(|(k, _, _)| k.text == s && k.style == *style && k.fit == fit && k.max == max);
         if let Some(i) = found {
-            // The most recently used last, so passing values push out each other, not the
-            // labels a frame uses again and again.
-            let last = list.len() - 1;
-            if i != last {
-                let entry = list.remove(i);
-                list.push(entry);
-            }
-            return Ok(list[last].1.clone());
+            list[i].2 = now_tick;
+            return Ok(list[i].1.clone());
         }
         let format = match fit {
             None => self.get(style)?,
@@ -277,16 +283,23 @@ impl SharedFormats {
         } else {
             &mut self.layouts
         };
-        if list.len() >= keep {
-            list.remove(0);
-        }
         let key = LayoutKey {
             text: s.to_owned(),
             style: *style,
             fit,
             max,
         };
-        list.push((key, layout.clone()));
+        let entry = (key, layout.clone(), now_tick);
+        if list.len() >= keep {
+            let evict = list
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map_or(0, |(i, _)| i);
+            list[evict] = entry;
+        } else {
+            list.push(entry);
+        }
         Ok(layout)
     }
 
@@ -297,19 +310,25 @@ impl SharedFormats {
         key: GeometryKey,
         make: impl FnOnce(&ID2D1Factory1) -> windows::core::Result<ID2D1Geometry>,
     ) -> Result<ID2D1Geometry, WinError> {
-        if let Some(i) = self.geometries.iter().position(|(k, _)| *k == key) {
-            let last = self.geometries.len() - 1;
-            if i != last {
-                let entry = self.geometries.remove(i);
-                self.geometries.push(entry);
-            }
-            return Ok(self.geometries[last].1.clone());
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        if let Some(i) = self.geometries.iter().position(|(k, _, _)| *k == key) {
+            self.geometries[i].2 = now_tick;
+            return Ok(self.geometries[i].1.clone());
         }
         let made = make(factory).map_err(win("render: geometry"))?;
+        let entry = (key, made.clone(), now_tick);
         if self.geometries.len() >= GEOMETRIES {
-            self.geometries.remove(0);
+            let evict = self
+                .geometries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map_or(0, |(i, _)| i);
+            self.geometries[evict] = entry;
+        } else {
+            self.geometries.push(entry);
         }
-        self.geometries.push((key, made.clone()));
         Ok(made)
     }
 
@@ -467,6 +486,17 @@ impl SharedFormats {
     }
 }
 
+/// Cached linear + radial gradient brush pair for [`Painter::glow_around_rect`].
+#[derive(Clone)]
+pub(crate) struct GlowBrushes {
+    pub(crate) linear: ID2D1LinearGradientBrush,
+    pub(crate) radial: ID2D1RadialGradientBrush,
+}
+
+type GlowKey = ([u8; 3], Vec<(u32, u32)>);
+
+const GLOW_BRUSHES: usize = 8;
+
 /// Device-independent cache (shared across the renderer) plus device-dependent brushes
 /// made so far by one target, so each is made once.
 pub(crate) struct FormatCache {
@@ -476,7 +506,11 @@ pub(crate) struct FormatCache {
     /// The Text extractor's conic gradient as a bitmap brush ([`FormatCache::conic`]).
     conic: Option<ID2D1BitmapBrush1>,
     /// Cached two-stop linear gradient brushes for [`Painter::fill_round_rect_vertical`].
-    vgrads: Vec<(VGradKey, ID2D1LinearGradientBrush)>,
+    vgrads: Vec<(VGradKey, ID2D1LinearGradientBrush, u64)>,
+    /// Cached linear/radial gradient brushes for [`Painter::glow_around_rect`].
+    glow_brushes: Vec<(GlowKey, GlowBrushes, u64)>,
+    /// Monotonic access counter for zero-shift LRU eviction.
+    tick: u64,
 }
 
 impl FormatCache {
@@ -486,6 +520,8 @@ impl FormatCache {
             dash_tiles: Vec::new(),
             conic: None,
             vgrads: Vec::new(),
+            glow_brushes: Vec::new(),
+            tick: 0,
         }
     }
 
@@ -553,13 +589,11 @@ impl FormatCache {
         bottom: [u8; 4],
     ) -> windows::core::Result<ID2D1LinearGradientBrush> {
         let key = (top, bottom);
-        if let Some(i) = self.vgrads.iter().position(|(k, _)| *k == key) {
-            let last = self.vgrads.len() - 1;
-            if i != last {
-                let entry = self.vgrads.remove(i);
-                self.vgrads.push(entry);
-            }
-            return Ok(self.vgrads[last].1.clone());
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        if let Some(i) = self.vgrads.iter().position(|(k, _, _)| *k == key) {
+            self.vgrads[i].2 = now_tick;
+            return Ok(self.vgrads[i].1.clone());
         }
         let rt: &ID2D1RenderTarget = ctx;
         let stops = [
@@ -585,11 +619,110 @@ impl FormatCache {
                 &collection,
             )?
         };
+        let entry = (key, brush.clone(), now_tick);
         if self.vgrads.len() >= VGRADS {
-            self.vgrads.remove(0);
+            let evict = self
+                .vgrads
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map_or(0, |(i, _)| i);
+            self.vgrads[evict] = entry;
+        } else {
+            self.vgrads.push(entry);
         }
-        self.vgrads.push((key, brush.clone()));
         Ok(brush)
+    }
+
+    /// Cached linear + radial gradient brush pair for [`Painter::glow_around_rect`], keyed
+    /// by exact `(rgb, stops)` bit patterns so 240 Hz pulse animations allocate zero COM
+    /// objects per frame.
+    pub(crate) fn glow_brushes(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        rgb: [u8; 3],
+        stops: &[(f32, f32)],
+    ) -> windows::core::Result<GlowBrushes> {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        let matches = |k: &GlowKey| {
+            k.0 == rgb
+                && k.1.len() == stops.len()
+                && k.1
+                    .iter()
+                    .zip(stops)
+                    .all(|(&(pb, ab), &(p, a))| pb == p.to_bits() && ab == a.to_bits())
+        };
+        if let Some(i) = self.glow_brushes.iter().position(|(k, _, _)| matches(k)) {
+            self.glow_brushes[i].2 = now_tick;
+            return Ok(self.glow_brushes[i].1.clone());
+        }
+        let rt: &ID2D1RenderTarget = ctx;
+        let [r_c, g_c, b_c] = rgb.map(|c| f32::from(c) / 255.0);
+        let to_stop = |&(position, alpha): &(f32, f32)| D2D1_GRADIENT_STOP {
+            position: position.clamp(0.0, 1.0),
+            color: D2D1_COLOR_F {
+                r: r_c,
+                g: g_c,
+                b: b_c,
+                a: alpha.clamp(0.0, 1.0),
+            },
+        };
+        let mut stack_stops = [D2D1_GRADIENT_STOP::default(); 20];
+        let heap_stops: Vec<D2D1_GRADIENT_STOP>;
+        let d2d_stops: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack_stops.len() {
+            for (dst, s) in stack_stops.iter_mut().zip(stops) {
+                *dst = to_stop(s);
+            }
+            &stack_stops[..stops.len()]
+        } else {
+            heap_stops = stops.iter().map(to_stop).collect();
+            &heap_stops
+        };
+        // SAFETY: live device context; `d2d_stops` outlive `CreateGradientStopCollection`.
+        let brushes = unsafe {
+            let collection =
+                rt.CreateGradientStopCollection(d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let linear = rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: vec2!(0.0, 0.0),
+                    endPoint: vec2!(1.0, 0.0),
+                },
+                None,
+                &collection,
+            )?;
+            let radial = rt.CreateRadialGradientBrush(
+                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: vec2!(0.0, 0.0),
+                    gradientOriginOffset: vec2!(0.0, 0.0),
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                },
+                None,
+                &collection,
+            )?;
+            GlowBrushes { linear, radial }
+        };
+        let key: GlowKey = (
+            rgb,
+            stops
+                .iter()
+                .map(|&(p, a)| (p.to_bits(), a.to_bits()))
+                .collect(),
+        );
+        let entry = (key, brushes.clone(), now_tick);
+        if self.glow_brushes.len() >= GLOW_BRUSHES {
+            let evict = self
+                .glow_brushes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map_or(0, |(i, _)| i);
+            self.glow_brushes[evict] = entry;
+        } else {
+            self.glow_brushes.push(entry);
+        }
+        Ok(brushes)
     }
 
     /// The brushes repeating `dash` pixels of `bgra` then `gap` clear ones, across and

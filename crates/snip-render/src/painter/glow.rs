@@ -14,14 +14,11 @@ use std::mem::ManuallyDrop;
 
 use snip_geometry::{PointF, Rect, RectF};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE,
-    D2D1_GRADIENT_STOP,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, ID2D1Brush,
-    ID2D1Geometry, ID2D1GradientStopCollection, ID2D1RenderTarget, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_ELLIPSE,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, ID2D1Brush, ID2D1Geometry, ID2D1StrokeStyle,
 };
 use windows::core::Interface;
 
@@ -135,65 +132,29 @@ impl Painter<'_> {
             return;
         }
         let ctx = self.target.res.ctx.clone();
-        let rt: &ID2D1RenderTarget = &ctx;
-        let [r_c, g_c, b_c] = rgb.map(|c| f32::from(c) / 255.0);
-        let to_stop = |&(position, alpha): &(f32, f32)| D2D1_GRADIENT_STOP {
-            position: position.clamp(0.0, 1.0),
-            color: D2D1_COLOR_F {
-                r: r_c,
-                g: g_c,
-                b: b_c,
-                a: alpha.clamp(0.0, 1.0),
-            },
-        };
-        let mut stack_stops = [D2D1_GRADIENT_STOP::default(); 20];
-        let heap_stops: Vec<D2D1_GRADIENT_STOP>;
-        let stops: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack_stops.len() {
-            for (dst, s) in stack_stops.iter_mut().zip(stops) {
-                *dst = to_stop(s);
+        let brushes = match self.target.res.formats.glow_brushes(&ctx, rgb, stops) {
+            Ok(b) => b,
+            Err(e) => {
+                self.fail(win("render: glow")(e));
+                return;
             }
-            &stack_stops[..stops.len()]
-        } else {
-            heap_stops = stops.iter().map(to_stop).collect();
-            &heap_stops
         };
-        // SAFETY: plain calls on live objects of this device between BeginDraw and EndDraw;
-        // the stops outlive the call that copies them.
-        let drawn = unsafe {
-            (|| -> windows::core::Result<()> {
-                let collection: ID2D1GradientStopCollection =
-                    rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-                for &(band, start, end) in &sides_vis[..sides_len] {
-                    let brush = rt.CreateLinearGradientBrush(
-                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: start,
-                            endPoint: end,
-                        },
-                        None,
-                        &collection,
-                    )?;
-                    brush.SetOpacity(opacity.min(1.0));
-                    ctx.FillRectangle(&rect(RectF::from(band)), &brush);
-                }
-                for &(square, centre) in &corners_vis[..corners_len] {
-                    let brush = rt.CreateRadialGradientBrush(
-                        &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                            center: centre,
-                            gradientOriginOffset: vec2!(0.0, 0.0),
-                            radiusX: f(w),
-                            radiusY: f(w),
-                        },
-                        None,
-                        &collection,
-                    )?;
-                    brush.SetOpacity(opacity.min(1.0));
-                    ctx.FillRectangle(&rect(RectF::from(square)), &brush);
-                }
-                Ok(())
-            })()
-        };
-        if let Err(e) = drawn {
-            self.fail(win("render: glow")(e));
+        let alpha = opacity.min(1.0);
+        // SAFETY: plain calls on live cached brushes of this device between BeginDraw and EndDraw.
+        unsafe {
+            brushes.linear.SetOpacity(alpha);
+            for &(band, start, end) in &sides_vis[..sides_len] {
+                brushes.linear.SetStartPoint(start);
+                brushes.linear.SetEndPoint(end);
+                ctx.FillRectangle(&rect(RectF::from(band)), &brushes.linear);
+            }
+            brushes.radial.SetOpacity(alpha);
+            brushes.radial.SetRadiusX(f(w));
+            brushes.radial.SetRadiusY(f(w));
+            for &(square, centre) in &corners_vis[..corners_len] {
+                brushes.radial.SetCenter(centre);
+                ctx.FillRectangle(&rect(RectF::from(square)), &brushes.radial);
+            }
         }
     }
 

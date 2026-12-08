@@ -6614,19 +6614,36 @@ fn pointer_shape(on_controls: bool, handle: Option<Handle>, starts: bool) -> Sha
 }
 
 /// Windows' cursor for `shape` (shared, never destroyed), or `None` if it cannot be loaded.
+/// Cached once per process so `WM_SETCURSOR` at 1-8 kHz never repeats `LoadCursorW`.
 fn system_cursor(shape: Shape) -> Option<HCURSOR> {
-    let id = match shape {
-        Shape::Arrow => IDC_ARROW,
-        Shape::Cross => IDC_CROSS,
-        Shape::IBeam => IDC_IBEAM,
-        Shape::SizeNs => IDC_SIZENS,
-        Shape::SizeWe => IDC_SIZEWE,
-        Shape::SizeNesw => IDC_SIZENESW,
-        Shape::SizeNwse => IDC_SIZENWSE,
-        Shape::SizeAll => IDC_SIZEALL,
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<[isize; 8]> = OnceLock::new();
+    let handles = CACHE.get_or_init(|| {
+        const IDS: [PCWSTR; 8] = [
+            IDC_ARROW,
+            IDC_CROSS,
+            IDC_IBEAM,
+            IDC_SIZENS,
+            IDC_SIZEWE,
+            IDC_SIZENESW,
+            IDC_SIZENWSE,
+            IDC_SIZEALL,
+        ];
+        // SAFETY: shared system cursors; plain calls; handles live for the process.
+        IDS.map(|id| unsafe { LoadCursorW(None, id) }.map_or(0, |h| h.0 as isize))
+    });
+    let idx = match shape {
+        Shape::Arrow => 0,
+        Shape::Cross => 1,
+        Shape::IBeam => 2,
+        Shape::SizeNs => 3,
+        Shape::SizeWe => 4,
+        Shape::SizeNesw => 5,
+        Shape::SizeNwse => 6,
+        Shape::SizeAll => 7,
     };
-    // SAFETY: a system cursor; a plain call.
-    unsafe { LoadCursorW(None, id) }.ok()
+    let raw = handles[idx];
+    (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
 }
 
 /// The foreground window, 0 for none.
