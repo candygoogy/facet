@@ -164,6 +164,14 @@ fn main() -> ExitCode {
         }
         Ok(Launch::First(guard)) => guard,
         Err(e) => {
+            // If a plain start raced or could not see the running copy's message window
+            // (for example across desktops or tokens), check whether Core's IPC pipe is
+            // healthy before surfacing a startup error.
+            if command == Command::Start
+                && send_to_core(&Request::Status, Command::Start) == Some(ExitCode::SUCCESS)
+            {
+                return ExitCode::SUCCESS;
+            }
             if !restarted {
                 message(&format!("Facet could not start: {e}"));
             }

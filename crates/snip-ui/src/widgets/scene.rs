@@ -242,14 +242,13 @@ pub fn glow(x: f32, y: f32, r: f32, colour: Hsla) -> Div {
         ])
 }
 
-/// The wallpaper: the prism's hues (blue, violet, rose).
+/// The wallpaper: calm cool-slate studio gradient with soft teal and slate-blue ambient glows.
 fn wallpaper(dark: bool) -> Div {
     let c = |hex: u32| -> Hsla { gpui::rgb(hex).into() };
-    let (from, to, mid, at) = if dark {
-        // `radial-gradient(at 12% 100%, #2a61e6, #4a32b4 44%, #17182e)`.
-        (c(0x2a61e6), c(0x17182e), c(0x4a32b4), (0.3, 0.75, 200.0))
+    let (from, to, glow_a, glow_b) = if dark {
+        (c(0x203144), c(0x0E1621), c(0x2B7A96), c(0x2C5282))
     } else {
-        (c(0x6fa6f7), c(0xdf86bd), c(0x8f7df0), (0.52, 0.5, 260.0))
+        (c(0x2A3F57), c(0x162332), c(0x3289A3), c(0x3B6EA8))
     };
     div()
         .absolute()
@@ -258,20 +257,36 @@ fn wallpaper(dark: bool) -> Div {
         .rounded(px(RADIUS_SCENE))
         .overflow_hidden()
         .bg(linear_gradient(
-            if dark { 45.0 } else { 140.0 },
+            145.0,
             linear_color_stop(from, 0.0),
-            linear_color_stop(to, if dark { 0.7 } else { 1.0 }),
+            linear_color_stop(to, 1.0),
         ))
-        .child(glow(SCENE_W * at.0, SCENE_H * at.1, at.2, mid.opacity(0.8)))
+        .child(glow(
+            SCENE_W * 0.22,
+            SCENE_H * 0.20,
+            190.0,
+            glow_a.opacity(if dark { 0.34 } else { 0.42 }),
+        ))
+        .child(glow(
+            SCENE_W * 0.80,
+            SCENE_H * 0.82,
+            210.0,
+            glow_b.opacity(if dark { 0.30 } else { 0.38 }),
+        ))
 }
 
 /// A window of the small desktop: a 13-DIP title bar with two dots, lines of text.
-fn app_window((x, y, w, h): (f32, f32, f32, f32), widths: [f32; 4], dark: bool) -> Div {
+fn app_window(
+    (x, y, w, h): (f32, f32, f32, f32),
+    widths: [f32; 4],
+    accent_first: bool,
+    dark: bool,
+) -> Div {
     let c = |hex: u32| -> Hsla { gpui::rgb(hex).into() };
-    let (face, bar, line) = if dark {
-        (c(0x2b2d36), c(0x353844), c(0x474b5a))
+    let (face, bar, line, accent) = if dark {
+        (c(0x262A33), c(0x303542), c(0x464C5C), c(0x4EA1D3))
     } else {
-        (c(0xfcfcfe), c(0xe9ebf2), c(0xd3d7e2))
+        (c(0xF8FAFC), c(0xE8EDF3), c(0xCFD7E2), c(0x357CA5))
     };
     let dot = |right: f32| {
         div()
@@ -292,18 +307,22 @@ fn app_window((x, y, w, h): (f32, f32, f32, f32), widths: [f32; 4], dark: bool) 
         .overflow_hidden()
         .bg(face)
         .shadow(vec![
-            BoxShadow::new(px(0.0), px(6.0), Hsla::black().opacity(0.22)).blur_radius(px(16.0)),
-            BoxShadow::new(px(0.0), px(0.0), Hsla::black().opacity(0.2)).spread_radius(px(0.5)),
+            BoxShadow::new(px(0.0), px(6.0), Hsla::black().opacity(0.26)).blur_radius(px(16.0)),
+            BoxShadow::new(px(0.0), px(0.0), Hsla::black().opacity(0.22)).spread_radius(px(0.5)),
         ])
         .child(div().h(px(13.0)).bg(bar).child(dot(8.0)).child(dot(16.0)))
-        .children(widths.map(|share| {
+        .children(widths.into_iter().enumerate().map(|(ix, share)| {
             div()
                 .mt(px(9.0))
                 .mx(px(12.0))
                 .w(px((w - 24.0) * share))
                 .h(px(5.0))
                 .rounded(px(2.5))
-                .bg(line)
+                .bg(if accent_first && ix == 0 {
+                    accent.opacity(if dark { 0.82 } else { 0.72 })
+                } else {
+                    line
+                })
         }))
 }
 
@@ -333,9 +352,9 @@ fn taskbar(dark: bool) -> Div {
         }))
 }
 
-/// The overlay's dim.
+/// The overlay's Studio Vignette scrim (`#07090C`), matching Facet's capture backdrop.
 fn dim_colour(dark: bool) -> Hsla {
-    gpui::rgba(if dark { 0x00000685 } else { 0x080a1c66 }).into()
+    gpui::rgba(if dark { 0x07090C85 } else { 0x07090C75 }).into()
 }
 
 /// The overlay's dim around `(rx, ry, rw, rh)`, as four bands, so the selection stays clear.
@@ -595,8 +614,8 @@ fn paint_freeform(origin: gpui::Point<Pixels>, phase: u8, dark: bool, window: &m
     }
 }
 
-/// The overlay's size chip: 19 high, 11 px, white on a dark plate, naming the selection's
-/// size or mode.
+/// The overlay's size chip: 19 high, 11 px, white on a dark Studio Vignette plate, naming the
+/// selection's size or mode.
 fn scene_badge(text: &'static str, x: f32, y: f32) -> Div {
     div()
         .absolute()
@@ -605,9 +624,9 @@ fn scene_badge(text: &'static str, x: f32, y: f32) -> Div {
         .h(px(19.0))
         .px(px(7.0))
         .rounded(px(4.0))
-        .bg(gpui::rgba(0x202024eb))
+        .bg(gpui::rgba(0x14181FEB))
         .border_1()
-        .border_color(Hsla::white().opacity(0.1))
+        .border_color(Hsla::white().opacity(0.14))
         .font_family(FONT_TEXT)
         .font_features(crate::theme::tabular_numerals())
         .text_size(px(11.0))
@@ -706,6 +725,18 @@ fn overlay(mode: ModeName, phase: u8, p: &Palette) -> Div {
             .absolute()
             .inset_0()
             .child(dim_rect(SEL_X, SEL_Y, SEL_W, SEL_H, dark))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SEL_X))
+                    .top(px(SEL_Y))
+                    .w(px(SEL_W))
+                    .h(px(SEL_H))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.0), px(4.0), Hsla::black().opacity(0.28))
+                            .blur_radius(px(14.0)),
+                    ]),
+            )
             .child(
                 canvas(
                     |_, _, _| (),
@@ -867,8 +898,8 @@ impl Render for SelectionScene {
                 BoxShadow::new(px(0.0), px(0.0), Hsla::black().opacity(0.10))
                     .spread_radius(px(1.0)),
                 BoxShadow::new(px(0.0), px(1.0), Hsla::black().opacity(0.10)).blur_radius(px(2.0)),
-                BoxShadow::new(px(0.0), px(14.0), gpui::rgba(0x14183c47).into())
-                    .blur_radius(px(30.0))
+                BoxShadow::new(px(0.0), px(14.0), Hsla::black().opacity(0.22))
+                    .blur_radius(px(28.0))
                     .spread_radius(px(-8.0)),
             ]
         };
@@ -887,11 +918,11 @@ impl Render for SelectionScene {
                     .overflow_hidden()
                     .child(wallpaper(dark))
                     .child(
-                        app_window(WINDOW_A, [0.5, 0.72, 0.6, 0.38], dark)
+                        app_window(WINDOW_A, [0.5, 0.72, 0.6, 0.38], false, dark)
                             .debug_selector(|| WINDOW_SELECTORS[0].into()),
                     )
                     .child(
-                        app_window(WINDOW_B, [0.58, 0.8, 0.66, 0.44], dark)
+                        app_window(WINDOW_B, [0.58, 0.8, 0.66, 0.44], true, dark)
                             .debug_selector(|| WINDOW_SELECTORS[1].into()),
                     )
                     .child(taskbar(dark))

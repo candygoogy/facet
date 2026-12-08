@@ -33,9 +33,6 @@ const CARD_PL: f32 = 15.0;
 /// Leading icon horizontal margin (`16 + 2 = 18` outer left) and glyph box width (`20×20`).
 const CARD_ICON_ML: f32 = 2.0;
 const CARD_ICON_SIZE: f32 = 20.0;
-/// Left inset (from the padding box, inside the 1 px left border) of a 1-DIP vertical guide
-/// centred directly under the parent card's 20-DIP icon (`15 + 2 + 20/2 = 27`, outer x = `28`).
-const CARD_GUIDE_LEFT: f32 = CARD_PL + CARD_ICON_ML + CARD_ICON_SIZE / 2.0;
 /// Action chevron for link cards (Segoe Fluent Icons `ChevronRightMed`, `SettingsCard` `ActionIcon`).
 const CHEVRON_RIGHT_ACTION: &str = "\u{E974}";
 
@@ -233,7 +230,6 @@ impl RenderOnce for SettingsCard {
         let name = self.title.clone();
         let ring_selector = show_ring.then(|| self.selector.clone()).flatten();
         let icon_selector = self.selector.clone();
-        let guide_selector = self.selector.clone();
         let title_selector = self.selector.clone();
         let controls_selector = self.selector.clone();
         // Authentic WinUI 3 SettingsCard: only clickable/link cards respond to hover.
@@ -256,11 +252,12 @@ impl RenderOnce for SettingsCard {
         } else {
             (title, secondary)
         };
-        // Account for the 1 px outer border so outer-edge spacing matches exact WinUI 3 metrics:
-        // normal card = 16 px padding, min_h 68; child row = (58, 8, 16, 8), min_h 48.
+        // Account for the 1 px outer border so outer-edge spacing matches native WinUI 3
+        // SettingsExpander metrics: normal card = 16 px padding, min_h 68; child row =
+        // (58, 12, 16, 12), min_h 56.
         let (pt_px, pb_px) = match (self.compact, self.child) {
             (true, _) => (if first { 9.0 } else { 10.0 }, 9.0),
-            (false, true) => (if first { 7.0 } else { 8.0 }, 7.0),
+            (false, true) => (if first { 11.0 } else { 12.0 }, 11.0),
             (false, false) => (if first { 15.0 } else { 16.0 }, 15.0),
         };
         let header = div()
@@ -329,7 +326,7 @@ impl RenderOnce for SettingsCard {
             .w_full()
             .min_h(px(match (self.compact, self.child) {
                 (true, _) => 40.0,
-                (false, true) => 48.0,
+                (false, true) => 56.0,
                 (false, false) => 68.0,
             }))
             .pt(px(pt_px))
@@ -368,20 +365,6 @@ impl RenderOnce for SettingsCard {
                 this.track_focus(&focus.tab_stop(true))
                     .role(Role::Button)
                     .aria_label(name)
-            })
-            .when(self.child, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(CARD_GUIDE_LEFT))
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .w(px(1.0))
-                        .bg(p.divider)
-                        .when_some(guide_selector, |this, s| {
-                            this.debug_selector(move || s.format_with(".guide"))
-                        }),
-                )
             })
             .child(header)
             .when(!self.controls.is_empty(), |this| {
@@ -426,8 +409,8 @@ pub struct CardGroup {
 }
 
 /// The height a folding row is taken to have on the first frame it ever unfolds, before it
-/// has been measured (a dependent row is 48–52 px); from then on it moves over its own height.
-const FOLD_GUESS: f32 = 52.0;
+/// has been measured (a dependent row is 56–60 px); from then on it moves over its own height.
+const FOLD_GUESS: f32 = 56.0;
 
 impl CardGroup {
     /// An empty group.
@@ -950,7 +933,7 @@ mod tests {
     /// Strict native WinUI 3 `SettingsCard` geometry:
     /// - parent icon sits at x = 18, parent title at x = 58
     /// - no-icon card title sits at x = 16
-    /// - dependent child has NO hairline guide, title aligns at x = 58, min-height 48 px
+    /// - dependent child has NO hairline guide, title aligns at x = 58, min-height 56 px
     /// - section header has 30 px above and 6 px below (with `CARD_GAP = 4` between siblings)
     /// - `SummaryCard` stays single-row when wide and wraps actions below header when narrow
     /// - `HyperlinkButton` takes keyboard focus, shows focus ring, and activates on Enter/Space.
@@ -967,8 +950,10 @@ mod tests {
         let host_entity = Some(host);
         draw(cx);
 
-        // Parent rows carry no hairline guide; dependent child rows carry one under the icon.
+        // Neither parent nor dependent child rows carry a vertical hairline guide (native
+        // WinUI 3 `SettingsExpander` relies on clean x = 58 alignment and subtle fill contrast).
         assert!(cx.debug_bounds("parent.guide").is_none());
+        assert!(cx.debug_bounds("child.guide").is_none());
 
         // Parent card with icon: icon at x = 18, title at x = 58, min-height 68.
         let parent = cx
@@ -996,31 +981,20 @@ mod tests {
             parent.size.height
         );
 
-        // Dependent child card: title strictly at x = 58, min-height 48 px, vertical guide
-        // centred directly under the parent row's 20-DIP icon centre (x = 28).
+        // Dependent child card: title strictly at x = 58, min-height 56 px, no vertical guide.
         let child = cx
             .debug_bounds("child")
             .unwrap_or_else(|| panic!("child card rendered"));
         let child_title = cx
             .debug_bounds("child.title")
             .unwrap_or_else(|| panic!("child title rendered"));
-        let child_guide = cx
-            .debug_bounds("child.guide")
-            .unwrap_or_else(|| panic!("child vertical guide rendered"));
         assert!(
             (f32::from(child_title.left() - child.left()) - 58.0).abs() < 0.01,
             "child title left = {}",
             f32::from(child_title.left() - child.left())
         );
-        let parent_icon_center_x = f32::from(parent_icon.center().x - parent.left());
-        let guide_left_x = f32::from(child_guide.left() - child.left());
         assert!(
-            (guide_left_x - parent_icon_center_x).abs() <= 0.5,
-            "child guide x = {guide_left_x} must align with parent icon centre {parent_icon_center_x}"
-        );
-        assert_eq!(f32::from(child_guide.size.width), 1.0);
-        assert!(
-            (f32::from(child.size.height) - 48.0).abs() < 0.01,
+            (f32::from(child.size.height) - 56.0).abs() < 0.01,
             "child height = {:?}",
             child.size.height
         );
@@ -1103,7 +1077,7 @@ mod tests {
                 "narrow wrap_narrow card wraps controls below header: title={wrapped_title_n:?}, controls={wrapped_controls_n:?}"
             );
 
-            // Folding child row off and back on restores the card and its vertical guide cleanly.
+            // Folding child row off and back on restores the card cleanly without any vertical guide.
             cx.update(|_, cx| {
                 host.update(cx, |h, cx| {
                     h.shown = false;
@@ -1119,7 +1093,7 @@ mod tests {
             });
             draw(cx);
             assert!(cx.debug_bounds("child").is_some());
-            assert!(cx.debug_bounds("child.guide").is_some());
+            assert!(cx.debug_bounds("child.guide").is_none());
         }
 
         // Hyperlink PushButton: 32 px height, Tab focus, Enter/Space activation.

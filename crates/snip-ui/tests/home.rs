@@ -800,12 +800,12 @@ fn unified_sheet_and_balanced_44px_command_bar_layout(cx: &mut TestAppContext) {
     assert_eq!(f32::from(more.size.height), 28.0);
     assert_eq!(f32::from(more.center().y), 16.0);
     assert_eq!(more.center().y, min_cap.center().y);
-    assert_eq!(f32::from(sheet.top()), TITLE_BAR_HEIGHT);
-    assert_eq!(f32::from(sheet.bottom()), home::HOME_HEIGHT);
     assert_eq!(f32::from(bar.size.height), home::BAR_H);
-    assert_eq!(f32::from(bar.top()), TITLE_BAR_HEIGHT + 1.0);
-    assert_eq!(f32::from(modes.top()), TITLE_BAR_HEIGHT + 1.0 + 6.0);
-    assert_eq!(f32::from(delay.top()), TITLE_BAR_HEIGHT + 1.0 + 6.0);
+    assert_eq!(f32::from(bar.top()), TITLE_BAR_HEIGHT);
+    assert_eq!(f32::from(sheet.top()), TITLE_BAR_HEIGHT + home::BAR_H);
+    assert_eq!(f32::from(sheet.bottom()), home::HOME_HEIGHT);
+    assert_eq!(f32::from(modes.top()), TITLE_BAR_HEIGHT + 6.0);
+    assert_eq!(f32::from(delay.top()), TITLE_BAR_HEIGHT + 6.0);
     assert!(new.top() >= bar.top() && new.bottom() <= bar.bottom());
     assert!(modes.top() >= bar.top() && modes.bottom() <= bar.bottom());
     assert!(delay.top() >= bar.top() && delay.bottom() <= bar.bottom());

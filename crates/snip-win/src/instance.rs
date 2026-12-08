@@ -65,10 +65,48 @@ thread_local! {
 
 /// Claims the instance `name` for this user session, or, if another copy holds it, sends it
 /// `args` and returns [`Launch::Forwarded`].
+///
+/// Retries claiming the mutex while waiting for the running copy's message window so a launch
+/// that races an exiting copy promotes cleanly to [`Launch::First`] instead of failing once
+/// the old window closes.
 pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> {
     let safe = safe_name(name);
     let mutex_name = wide(&format!("Local\\snip-instance-{safe}"));
     let class = wide(&format!("snip-instance-{safe}"));
+    let data = encode(args);
+    let size = u32::try_from(data.len())
+        .ok()
+        .filter(|n| *n <= MAX_BYTES)
+        .ok_or(WinError::failed("single instance: arguments too long"))?;
+    let deadline = Instant::now() + FIND_TIMEOUT;
+    loop {
+        if let Some(mutex) = try_claim_mutex(&mutex_name)? {
+            return InstanceGuard::start(class, mutex).map(Launch::First);
+        }
+        if let Some(hwnd) = instance_window(&class) {
+            match send_to_window(hwnd, &data, size) {
+                Ok(()) => return Ok(Launch::Forwarded),
+                Err(e) if Instant::now() >= deadline => return Err(e),
+                Err(_) => {
+                    // The running copy may have closed its window right as we sent; retry
+                    // claiming the mutex or finding its successor until `deadline`.
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(WinError::failed(
+                "single instance: timed out waiting for the running copy",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Attempts to create and own the named instance mutex. Returns `Ok(Some(mutex))` if this
+/// call created it, or `Ok(None)` if another copy already holds it.
+fn try_claim_mutex(mutex_name: &[u16]) -> Result<Option<OwnedHandle>, WinError> {
     // SAFETY: `mutex_name` is NUL-terminated and outlives the call.
     let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) }
         .map_err(|e| WinError::from_win("CreateMutexW", &e))?;
@@ -78,10 +116,9 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
     let mutex = unsafe { OwnedHandle::from_raw_handle(handle.0) };
     if existed {
         drop(mutex);
-        forward(&class, args, FIND_TIMEOUT)?;
-        return Ok(Launch::Forwarded);
+        return Ok(None);
     }
-    InstanceGuard::start(class, mutex).map(Launch::First)
+    Ok(Some(mutex))
 }
 
 /// Hands `args` to the copy that holds the instance `name`, as a later launch of it would,
@@ -330,11 +367,18 @@ fn forward(class: &[u16], args: &[String], find: Duration) -> Result<(), WinErro
         match instance_window(class) {
             Some(h) => break h,
             None if Instant::now() >= deadline => {
-                return Err(WinError::last("single instance: find the running copy"));
+                return Err(WinError::failed(
+                    "single instance: timed out waiting for the running copy",
+                ));
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
+    send_to_window(hwnd, &data, size)
+}
+
+/// Delivers encoded `data` (`size` bytes) to `hwnd` via `WM_COPYDATA`.
+fn send_to_window(hwnd: HWND, data: &[u8], size: u32) -> Result<(), WinError> {
     // This launch may hold the right to bring a window to the front (Windows started it for
     // a key press: the `ms-screenclip:` link); hand it to the running copy, whose
     // overlay must take the focus, also over an administrator window.
@@ -443,6 +487,29 @@ mod tests {
         assert!(
             !forward_to_running(&name, &words).unwrap(),
             "the copy ended"
+        );
+    }
+
+    /// Reproduces the shutdown race where Copy 1 has closed its `HWND_MESSAGE` while still
+    /// holding the named instance mutex: Copy 2 sees `ERROR_ALREADY_EXISTS`, retries claiming
+    /// the mutex while waiting, and promotes cleanly to `Launch::First` once Copy 1 exits.
+    #[test]
+    fn second_launch_claims_instance_when_first_exits_during_wait() {
+        let name = format!("shutdown-race-test-{}", std::process::id());
+        let safe = safe_name(&name);
+        let mutex_name = wide(&format!("Local\\snip-instance-{safe}"));
+        let held = try_claim_mutex(&mutex_name)
+            .unwrap()
+            .expect("fresh test mutex should be unclaimed");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(held);
+        });
+        let launch = single_instance(&name, &[]).unwrap();
+        releaser.join().unwrap();
+        assert!(
+            matches!(launch, Launch::First(_)),
+            "second launch should promote to First once exiting copy drops the mutex"
         );
     }
 }

@@ -455,7 +455,7 @@ impl Palette {
                 card: argb(0xB3FF_FFFF),
                 card_hover: argb(0x80F9_F9F9),
                 card_pressed: argb(0x4DF9_F9F9),
-                card_child: argb(0x80F6_F6F6),
+                card_child: argb(0xCCF7_F8FA),
                 card_stroke: argb(0x0F00_0000),
                 fly: argb(0xFFF9_F9F9),
                 fly_stroke: black(0.08),
@@ -473,13 +473,13 @@ impl Palette {
                 cap_stroke: rgba_u8(keycap::LIGHT.edge),
                 cap_lip: rgba_u8(keycap::LIGHT.lip),
                 cap_text: rgba_u8(keycap::LIGHT.text),
-                ctrl: white(0.75),
-                ctrl_hover: rgb_a(0xf9f9f9, 0.60),
-                ctrl_pressed: rgb_a(0xf9f9f9, 0.30),
+                ctrl: white(0.85),
+                ctrl_hover: rgb_a(0xf9f9f9, 0.72),
+                ctrl_pressed: rgb_a(0xf9f9f9, 0.42),
                 ctrl_disabled: argb(0x4DF9_F9F9),
-                ctrl_stroke: black(0.06),
+                ctrl_stroke: black(0.08),
                 edge: white(0.95),
-                ctrl_stroke_bottom: black(0.16),
+                ctrl_stroke_bottom: black(0.18),
                 input_active: argb(0xFFFF_FFFF),
                 strong_fill: argb(0x7200_0000),
                 subtle: argb(0x0900_0000),
@@ -711,15 +711,15 @@ mod tests {
         assert_eq!(to_argb(light.card), 0xB3FF_FFFF);
         assert_eq!(to_argb(light.card_hover), 0x80F9_F9F9);
         assert_eq!(to_argb(light.card_pressed), 0x4DF9_F9F9);
-        assert_eq!(to_argb(light.card_child), 0x80F6_F6F6);
+        assert_eq!(to_argb(light.card_child), 0xCCF7_F8FA);
         assert_eq!(to_argb(light.card_stroke), 0x0F00_0000);
-        assert_eq!(to_argb(light.ctrl), to_argb(white(0.75)));
-        assert_eq!(to_argb(light.ctrl_hover), to_argb(rgb_a(0xf9f9f9, 0.60)));
-        assert_eq!(to_argb(light.ctrl_pressed), to_argb(rgb_a(0xf9f9f9, 0.30)));
+        assert_eq!(to_argb(light.ctrl), to_argb(white(0.85)));
+        assert_eq!(to_argb(light.ctrl_hover), to_argb(rgb_a(0xf9f9f9, 0.72)));
+        assert_eq!(to_argb(light.ctrl_pressed), to_argb(rgb_a(0xf9f9f9, 0.42)));
         assert_eq!(to_argb(light.ctrl_disabled), 0x4DF9_F9F9);
-        assert_eq!(to_argb(light.ctrl_stroke), to_argb(black(0.06)));
+        assert_eq!(to_argb(light.ctrl_stroke), to_argb(black(0.08)));
         assert_eq!(to_argb(light.edge), to_argb(white(0.95)));
-        assert_eq!(to_argb(light.ctrl_stroke_bottom), to_argb(black(0.16)));
+        assert_eq!(to_argb(light.ctrl_stroke_bottom), to_argb(black(0.18)));
         assert_eq!(to_argb(light.input_active), 0xFFFF_FFFF);
         assert_eq!(to_argb(light.strong_fill), 0x7200_0000);
         assert_eq!(to_argb(light.flyout_stroke), 0x0F00_0000);

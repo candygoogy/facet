@@ -1150,7 +1150,12 @@ impl RenderOnce for FacetSelect {
             0.0
         };
         let (rest, lit, pressed) = if quiet && !lifted {
-            (p.quiet, p.quiet_hover, p.quiet_pressed)
+            let rest = if p.high_contrast {
+                p.quiet
+            } else {
+                gpui::transparent_black()
+            };
+            (rest, p.subtle_hover, p.subtle_pressed)
         } else if self.disabled {
             (p.ctrl_disabled, p.ctrl_disabled, p.ctrl_disabled)
         } else {
