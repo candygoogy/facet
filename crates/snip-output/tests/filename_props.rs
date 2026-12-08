@@ -148,7 +148,7 @@ proptest! {
         let suffix = format!(".{ext}");
         prop_assert!(name.ends_with(&suffix));
 
-        let dir = Path::new(r"D:\Workspace\Shots");
+        let dir = Path::new(r"X:\Captures\Shots");
         let path = unique_path(dir, &name, |_| false);
         prop_assert!(stays_directly_in_dir(dir, &path), "escaped dir: {path:?}");
 
@@ -192,7 +192,7 @@ proptest! {
         base_taken in any::<bool>(),
         taken_nums in prop::collection::btree_set(2u32..=24, 0..=16),
     ) {
-        let dir = Path::new(r"D:\Workspace\Shots");
+        let dir = Path::new(r"X:\Captures\Shots");
         let name = file_name(kind, when, ext);
         let stem = name.strip_suffix(&format!(".{ext}")).unwrap();
 
@@ -228,7 +228,7 @@ proptest! {
         raw in adversarial_name(),
         reject_first in 0usize..=8,
     ) {
-        let dir = Path::new(r"D:\Workspace\Shots");
+        let dir = Path::new(r"X:\Captures\Shots");
         let seen = RefCell::new(BTreeSet::new());
         let chosen = unique_path(dir, &raw, |p| {
             let mut set = seen.borrow_mut();
