@@ -98,6 +98,12 @@ pub struct RecordJob {
     /// exact rectangle. `0` (default) shows immediately.
     #[serde(default)]
     pub bar_reveal_delay_ms: u32,
+    /// True when recording a full-screen game monitor: the helper omits topmost chrome
+    /// (`Border`, `Countdown`, `ControlBar`) so Direct Flip / MPO stays intact and no stray
+    /// cursor or accidental clicks hit a floating bar, and never steals foreground with the
+    /// clip review window at Stop. Absent: false.
+    #[serde(default)]
+    pub quiet_game: bool,
 }
 
 fn default_true() -> bool {

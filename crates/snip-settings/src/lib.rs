@@ -12,9 +12,9 @@ mod write;
 
 pub use paths::{data_dir, legacy_data_dir, legacy_settings_dir, settings_file};
 pub use schema::{
-    AfterStop, FirstRun, General, ImageFormat, MagnifierMode, MenuKeys, ModeName, Notification,
-    PickerCopyFormat, Recording, Screenshots, Settings, SettingsError, Shortcuts, StartTool,
-    TextRecognition, ToolName, first_run, parse, remove_value, set_value, to_toml,
+    AfterStop, FirstRun, GameHudMode, General, ImageFormat, MagnifierMode, MenuKeys, ModeName,
+    Notification, PickerCopyFormat, Recording, Screenshots, Settings, SettingsError, Shortcuts,
+    StartTool, TextRecognition, ToolName, first_run, parse, remove_value, set_value, to_toml,
 };
 pub use shortcut::{Key, Shortcut, ShortcutError};
 pub use write::{Edit, WriteError, edits_between, write_values};

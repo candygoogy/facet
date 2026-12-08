@@ -4,8 +4,9 @@
 //! not seen it within 2 s. Not when the hook has seen other keys since the last time: it
 //! is alive then, and the user's typing gets no injected key in between. It also re-installs the hook on every unlock, resume from sleep
 //! and display change without waiting for a self-test. No self-test runs while the session
-//! is locked, another desktop has the input, or an elevated window has the focus: injected
-//! input cannot reach the hook then. Nor while a modifier key is held, so a self-test never
+//! is locked, another desktop has the input, an elevated window has the focus, or a
+//! full-screen app is in front: injected input cannot reach the hook then or would needlessly
+//! hit a game / anti-cheat while idle. Nor while a modifier key is held, so a self-test never
 //! lands between the user's Win down and Win up.
 
 use std::cell::RefCell;
@@ -35,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::hook::{HookShared, KeyboardHook, SELFTEST_TAG, send_tagged_key};
 use super::machine::{DUMMY_VK, is_modifier};
 use crate::system::{create_window, run_message_loop, wide};
-use crate::{desktop_is_interactive, lock};
+use crate::{desktop_is_interactive, full_screen_game_monitor, lock};
 
 const SELFTEST_EVERY_MS: u32 = 30_000;
 const SELFTEST_WAIT_MS: u32 = 2_000;
@@ -213,6 +214,7 @@ struct Now {
     session_locked: fn() -> bool,
     desktop_interactive: fn() -> bool,
     foreground_elevated: fn() -> bool,
+    full_screen_app: fn() -> bool,
     modifier_held: fn() -> bool,
 }
 
@@ -220,21 +222,30 @@ const NOW: Now = Now {
     session_locked: session_is_locked,
     desktop_interactive: desktop_is_interactive,
     foreground_elevated: foreground_is_elevated,
+    full_screen_app: foreground_is_full_screen,
     modifier_held,
 };
 
 /// Whether a self-test key may go out: none is out yet (`pending`), no lock notice came
 /// (`locked`), and, asked again each time, the session is not locked, the input desktop is
-/// the user's, no elevated window has the focus and no modifier is held. The lock screen
-/// still reports the "Default" input desktop, so a missed lock notice would let the key
-/// through and keep the display on.
+/// the user's, no elevated window or full-screen app has the focus and no modifier is held.
+/// The lock screen still reports the "Default" input desktop, so a missed lock notice would
+/// let the key through and keep the display on.
 fn may_selftest(pending: bool, locked: bool, now: &Now) -> bool {
     !pending
         && !locked
         && !(now.session_locked)()
         && (now.desktop_interactive)()
         && !(now.foreground_elevated)()
+        && !(now.full_screen_app)()
         && !(now.modifier_held)()
+}
+
+/// Whether `SendInput` accepted both the key-down and key-up of the self-test key.
+/// When UIPI or an anti-cheat driver blocks `SendInput` (returning 0, or fewer than 2),
+/// the self-test is skipped rather than tearing down and reinstalling the hook in a loop.
+fn selftest_sent(events_sent: u32) -> bool {
+    events_sent == 2
 }
 
 /// What the check after a self-test does.
@@ -274,7 +285,9 @@ fn start_selftest(hwnd: HWND) {
         return;
     }
     let before = with_dog(|d| d.shared.selftests_seen.load(Ordering::Acquire));
-    if send_tagged_key(DUMMY_VK, SELFTEST_TAG) != 2 {
+    let sent = send_tagged_key(DUMMY_VK, SELFTEST_TAG);
+    if !selftest_sent(sent) {
+        tracing::debug!(sent, "keyboard hook self-test skipped: SendInput blocked");
         return;
     }
     with_dog(|d| d.pending = Some(before));
@@ -319,6 +332,11 @@ fn reinstall(hwnd: HWND) {
             (d.on_reinstall)();
         }
     });
+}
+
+/// True when a full-screen app (such as a game) is in front.
+fn foreground_is_full_screen() -> bool {
+    full_screen_game_monitor().is_full_screen_app()
 }
 
 /// True when any Win, Ctrl, Alt or Shift key is down.
@@ -437,6 +455,7 @@ mod tests {
         session_locked: || false,
         desktop_interactive: || true,
         foreground_elevated: || false,
+        full_screen_app: || false,
         modifier_held: || false,
     };
 
@@ -461,6 +480,10 @@ mod tests {
                 ..CLEAR
             },
             Now {
+                full_screen_app: || true,
+                ..CLEAR
+            },
+            Now {
                 modifier_held: || true,
                 ..CLEAR
             },
@@ -468,6 +491,16 @@ mod tests {
         for (i, now) in stopped.iter().enumerate() {
             assert!(!may_selftest(false, false, now), "check {i}");
         }
+    }
+
+    #[test]
+    fn blocked_send_input_skips_the_selftest_without_reinstalling() {
+        assert!(!selftest_sent(0));
+        assert!(!selftest_sent(1));
+        assert!(selftest_sent(2));
+        // Because `pending` stays `None` when SendInput is blocked, `after_check` does not
+        // ask for a reinstall.
+        assert_eq!(after_check(None, 0), Outcome::Ok);
     }
 
     #[test]

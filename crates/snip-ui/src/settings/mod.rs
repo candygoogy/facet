@@ -230,9 +230,16 @@ pub fn nav_selector(page: Page) -> String {
 /// Cached derived display strings for a folder summary card: `(source_path, title, path)`.
 type FolderCache = RefCell<Option<(String, SharedString, SharedString)>>;
 
-/// Cached derived descriptions keyed by `settings.shortcuts.record`:
-/// `(record_shortcut, combined_capture_desc, recording_enabled_desc)`.
-type RecordKeyCache = RefCell<Option<(Shortcut, SharedString, SharedString)>>;
+/// Cached derived descriptions keyed by `(shortcuts.record, shortcuts.extra_record)`:
+/// `(keys, combined_capture_desc, recording_enabled_desc, game_mode_desc)`.
+type RecordKeyCache = RefCell<
+    Option<(
+        (Shortcut, Option<Shortcut>),
+        SharedString,
+        SharedString,
+        SharedString,
+    )>,
+>;
 
 /// The settings, Core's state and what the pages show besides.
 pub(crate) struct Model {
@@ -655,22 +662,34 @@ impl Model {
         Self::cached_folder_display(&self.recordings_folder_cache, source)
     }
 
-    fn record_key_descriptions(&self) -> (SharedString, SharedString) {
-        let current = self.settings().shortcuts.record;
-        if let Some((cached, combined, enabled)) = self.record_key_cache.borrow().as_ref()
+    fn record_key_descriptions(&self) -> (SharedString, SharedString, SharedString) {
+        let shortcuts = &self.settings().shortcuts;
+        let current = (shortcuts.record, shortcuts.extra_record);
+        if let Some((cached, combined, enabled, game_mode)) =
+            self.record_key_cache.borrow().as_ref()
             && *cached == current
         {
-            return (combined.clone(), enabled.clone());
+            return (combined.clone(), enabled.clone(), game_mode.clone());
         }
-        let record_key = spaced(&current.to_string());
+        let record_key = spaced(&current.0.to_string());
+        let active_key = recording::active_record_key(shortcuts);
         let combined: SharedString = format!(
             "Select an area first, then copy, mark up, scan text or record it. {record_key} records as soon as you select an area."
         )
         .into();
         let enabled: SharedString =
             format!("Off hides recording and leaves {record_key} to Windows").into();
-        *self.record_key_cache.borrow_mut() = Some((current, combined.clone(), enabled.clone()));
-        (combined, enabled)
+        let game_mode: SharedString = format!(
+            "Records full-screen games right away with {active_key}; browsers keep the overlay"
+        )
+        .into();
+        *self.record_key_cache.borrow_mut() = Some((
+            current,
+            combined.clone(),
+            enabled.clone(),
+            game_mode.clone(),
+        ));
+        (combined, enabled, game_mode)
     }
 
     /// Cached description for `screenshots.unified_overlay` (avoids per-frame `format!`).
@@ -681,6 +700,11 @@ impl Model {
     /// Cached description for `recording.enabled` (avoids per-frame `format!`).
     pub(super) fn recording_enabled_description(&self) -> SharedString {
         self.record_key_descriptions().1
+    }
+
+    /// Cached description for `recording.game_mode` (avoids per-frame `format!`).
+    pub(super) fn recording_game_mode_description(&self) -> SharedString {
+        self.record_key_descriptions().2
     }
 }
 

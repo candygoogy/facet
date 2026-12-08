@@ -433,8 +433,9 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     ));
     settle_frames(&mut overlay);
 
-    // 2. Video overlay: refused foreground keeps Unfocused with re-armed CursorTrap and
-    //    working hook Esc instead of capturing a screenshot.
+    // 2. Video overlay: refused foreground falls back to instant full-monitor quiet
+    //    recording (`quiet_game = true`, `countdown = false`) instead of re-arming
+    //    CursorTrap in an infinite loop.
     let (mut overlay, layout) = hidden_overlay(monitor_bounds, false);
     {
         let mut state = overlay.state.borrow_mut();
@@ -459,26 +460,19 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     overlay.set_on_activation_change(move |a| vlog.borrow_mut().push(a));
 
     overlay.state.borrow_mut().promote_to_focused();
-    assert!(overlay.is_open());
-    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_some()
-    );
-    assert_eq!(*video_changes.borrow(), vec![Activation::Unfocused]);
-    overlay.on_hook_key(snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
     assert!(!overlay.is_open());
+    assert!(video_changes.borrow().is_empty());
+    let (result, _) = overlay
+        .take_result()
+        .expect("video fallback must deliver Record result");
+    assert!(matches!(
+        result,
+        OverlayResult::Record(crate::record_flow::RecordSelection::Zone { zone, .. })
+            if zone == monitor_bounds
+    ));
+    assert!(!overlay.take_record_from_start_bar());
+    assert!(overlay.take_record_quiet_game());
+    assert_eq!(overlay.take_record_countdown_override(), Some(false));
     settle_frames(&mut overlay);
 
     // 3. Text extractor overlay: refused foreground keeps Unfocused + CursorTrap + Esc.
@@ -778,5 +772,117 @@ fn closing_while_windows_hidden_skips_exit_fade() {
             "cancelling while windows are still hidden must hide at once without an invisible exit fade"
         );
     }
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_handoff() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    };
+
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static RESTORED: Cell<isize> = const { Cell::new(0) };
+        static CLIPS_FREED: Cell<u32> = const { Cell::new(0) };
+    }
+    fn current_fg() -> isize {
+        FG.get()
+    }
+    fn take_fg_ok(hwnd: isize) -> bool {
+        FG.set(hwnd);
+        true
+    }
+    fn take_fg_fail(_hwnd: isize) -> bool {
+        false
+    }
+    fn record_restore(hwnd: isize) {
+        RESTORED.set(hwnd);
+    }
+    fn count_free_clip() {
+        CLIPS_FREED.set(CLIPS_FREED.get() + 1);
+    }
+
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = current_fg;
+        state.take_foreground = take_fg_ok;
+        state.restore_foreground = record_restore;
+        state.free_clip = count_free_clip;
+    }
+    overlay.set_video(true, true);
+    overlay.set_record_countdown(true);
+
+    // 1. Focused open records GAME as shown_over BEFORE take_foreground overwrites FG with
+    //    the overlay's own HWND, and calls free_clip once.
+    FG.set(GAME);
+    RESTORED.set(0);
+    CLIPS_FREED.set(0);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Focused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
+    assert_eq!(FG.get(), overlay_hwnd.0 as isize);
+    assert_eq!(
+        overlay.state.borrow().session.as_ref().unwrap().shown_over,
+        GAME,
+        "shown_over must hold the previous foreground window, not the overlay's own HWND"
+    );
+    assert_eq!(CLIPS_FREED.get(), 1);
+
+    // Entering recording handoff exit immediately sets WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+    // and restores foreground to GAME at 0 ms.
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+    let start = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Record(_), _))
+    ));
+    assert_eq!(
+        RESTORED.get(),
+        GAME,
+        "recording handoff must restore foreground to shown_over immediately"
+    );
+    let style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
+    assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0);
+    assert_ne!(style & WS_EX_NOACTIVATE.0 as isize, 0);
+
+    // Next show() clears WS_EX_TRANSPARENT cleanly, and a refused take_foreground skips
+    // free_clip so the foreground app's clip rect is undisturbed.
+    overlay.end_exit();
+    overlay.state.borrow_mut().take_foreground = take_fg_fail;
+    FG.set(GAME);
+    CLIPS_FREED.set(0);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Focused,
+        )
+        .unwrap();
+    let style_after = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
+    assert_eq!(style_after & WS_EX_TRANSPARENT.0 as isize, 0);
+    assert_eq!(
+        CLIPS_FREED.get(),
+        0,
+        "free_clip must not run when take_foreground failed"
+    );
+    overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 }

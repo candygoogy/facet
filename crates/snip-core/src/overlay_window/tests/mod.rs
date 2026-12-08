@@ -232,6 +232,7 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.desktop_check = || true;
     state.full_screen_check = || false;
     state.take_foreground = |_| true;
+    state.restore_foreground = |_| {};
     state.free_clip = || {};
     // The warm-up's show and hide are recorded, never made.
     state.place = record_place;

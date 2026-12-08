@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIResource;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::core::{HSTRING, Interface};
+use windows::core::{HSTRING, Interface, w};
 
 use crate::audio::{
     self, AudioCapture, AudioSourceState, Endpoints, MicLevel, READ_BEHIND, Silent,
@@ -1358,6 +1358,7 @@ fn frame_thread(
     ctx: Ctx,
     ready: Sender<Result<EncoderKind, MediaError>>,
 ) -> Result<Summary, MediaError> {
+    let mmcss = audio::MmcssGuard::enter(w!("Capture"));
     // This thread uses the writer the encoder thread makes: in the same (multithreaded) COM
     // apartment, with Media Foundation started for as long as it runs.
     let _mf = match MfRuntime::start() {
@@ -1370,7 +1371,7 @@ fn frame_thread(
     let prepared = GraphicsDevice::on(&device).and_then(|g| {
         // Capture starts first; the encoder is made on a thread of its own meanwhile, while
         // this one keeps the capture pool drained (see `prime`).
-        let mut source = Source::open(&job.target, job.pointer, &g)?;
+        let mut source = Source::open_paced(&job.target, job.pointer, Some(job.fps), &g)?;
         let size = source.video_size();
         let done = AtomicBool::new(false);
         let (made, primed) = std::thread::scope(|s| {
@@ -1448,6 +1449,8 @@ fn frame_thread(
     let ending = || ctx.ending.load(Ordering::SeqCst);
     let thumbnail = out.thumbnail.take();
     drop(out);
+    // Capture and encoding are finished; release MMCSS priority before disk-bound remuxing.
+    drop(mmcss);
     // Discarded while the clip was being finished: no remux, no thumbnail.
     if ending() == DISCARD || ctx.rx.try_iter().any(|m| matches!(m, ToFrames::Discard)) {
         remove_clip(&job.out_path);

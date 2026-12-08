@@ -405,6 +405,7 @@ mod tests {
             review: true,
             from_start_bar: true,
             bar_reveal_delay_ms: 195,
+            quiet_game: false,
         };
         let req = VideoRequest::Start { job };
         match request_after_wait(&req, Duration::from_millis(60)) {

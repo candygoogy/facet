@@ -34,6 +34,7 @@ fn job(countdown: bool) -> RecordJob {
         review: false,
         from_start_bar: true,
         bar_reveal_delay_ms: 0,
+        quiet_game: false,
     }
 }
 
@@ -241,4 +242,53 @@ fn a_review_is_known_at_the_stop() {
     assert!(!s.will_review(), "the file is closed: to_review takes over");
     assert!(!stopped(false, Cmd::Stop).will_review());
     assert!(!stopped(true, Cmd::StoppedByItself(StopReason::DiskFull)).will_review());
+}
+
+/// Quiet game recordings suppress automatic post-Stop review (leaving `opened: false`)
+/// and still drive the full countdown/recording/pause/stop state machine cleanly even when
+/// `countdown` is enabled and no chrome windows are created.
+#[test]
+fn quiet_game_suppresses_review_and_runs_state_machine_smoothly() {
+    let mut s = Session::new();
+    s.on(Cmd::Start(RecordJob {
+        review: true,
+        quiet_game: true,
+        ..job(true)
+    }))
+    .unwrap();
+    assert_eq!(s.state(), &RecState::Countdown { seconds_left: 3 });
+    s.on(Cmd::Prepared).unwrap();
+    for left in [2, 1] {
+        assert_eq!(
+            s.on(Cmd::CountdownTick),
+            Ok(RecState::Countdown { seconds_left: left })
+        );
+    }
+    assert_eq!(s.on(Cmd::CountdownTick), Ok(recording(0)));
+    assert_eq!(
+        s.on(Cmd::Pause),
+        Ok(RecState::Paused {
+            elapsed_ms: 0,
+            mic: MicState::Off,
+        })
+    );
+    assert_eq!(s.on(Cmd::Resume), Ok(recording(0)));
+    assert_eq!(s.on(Cmd::Stop), Ok(RecState::Finishing));
+    assert!(!s.will_review(), "quiet game jobs never pre-open review");
+    assert_eq!(
+        s.on(Cmd::Finished(summary())),
+        Ok(RecState::Finished {
+            path: PathBuf::from(r"C:\v\Screen Recording.mp4"),
+            duration_ms: 4000,
+            stopped: StopReason::User,
+            without_sound: false,
+            thumbnail: Some(PathBuf::from(r"C:\d\notifications\t.png")),
+            opened: false,
+        })
+    );
+    assert_eq!(s.to_review(), None);
+    assert!(matches!(
+        s.opened(),
+        RecState::Finished { opened: false, .. }
+    ));
 }

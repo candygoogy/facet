@@ -13,6 +13,7 @@ mod countdown;
 mod editor;
 mod extractor;
 mod flyout;
+mod game_hud;
 mod gif_panel;
 mod key_tips;
 mod layout;
@@ -65,6 +66,11 @@ pub(crate) use flyout::paint_flyout_in;
 pub use flyout::{
     Behind, Flyout, FlyoutKind, ZOOM_SLIDER_END, flyout, flyout_offset, paint_flyout,
     paint_flyout_with,
+};
+pub use game_hud::{
+    GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
+    GameHudClock, GameHudFrame, GameHudMetrics, GameHudOutcome, GameHudPhase, measure_game_hud,
+    paint_game_hud, paint_game_hud_with,
 };
 pub use gif_panel::{
     GIF_TOO_LONG_MESSAGE, GIF_TOO_LONG_TITLE, GIF_WIDTHS, GifPanelState, format_size, gif_panel,

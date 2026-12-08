@@ -334,10 +334,12 @@ impl KeyMachine {
     /// Replaces the held modifiers with what `is_down(vk)` reports for each left and right
     /// modifier code. The hook calls this before each key-down of another key, with
     /// Windows' own key state, so a key-up the hook never saw (during a lock, or while an
-    /// elevated window had the focus) cannot leave a modifier stuck. Other keys handed on
-    /// whose key-up was missed that way are forgotten too.
+    /// elevated or anti-cheat window had the focus) cannot leave a modifier stuck or a key
+    /// permanently swallowed. Passed and swallowed keys whose key-up was missed that way are
+    /// forgotten too.
     pub fn sync_modifiers(&mut self, is_down: impl Fn(u16) -> bool) {
         self.passed.retain(|vk| is_down(*vk));
+        self.swallowing.retain(|&vk| is_down(vk));
         self.held = SIDED
             .iter()
             .filter(|(vk, _)| is_down(*vk))
@@ -505,6 +507,26 @@ mod tests {
         // Win's key-up happened on the lock screen; only Shift is still down.
         m.sync_modifiers(|vk| vk == VK_LSHIFT);
         assert_eq!(m.on_event(down(S)), Pass);
+    }
+
+    #[test]
+    fn sync_prunes_stale_swallowed_keys_and_win_fired_after_missed_key_ups() {
+        let mut m = machine();
+        assert_eq!(
+            run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT), down(S)]),
+            [Pass, Pass, SwallowAndTrigger(Trigger::Screenshot)]
+        );
+        // S is still physically down: sync keeps it swallowed so auto-repeat does not leak.
+        m.sync_modifiers(|vk| matches!(vk, VK_LWIN | VK_LSHIFT | S));
+        assert_eq!(m.on_event(down(S)), Swallow);
+
+        // Key-ups for S, Shift and Win were missed over an elevated / anti-cheat transition.
+        m.sync_modifiers(|_| false);
+        // Plain S now passes to the game instead of staying permanently swallowed.
+        assert_eq!(m.on_event(down(S)), Pass);
+        assert_eq!(m.on_event(up(S)), Pass);
+        // win_fired was cleared too, so a plain Win tap does not inject a dummy key.
+        assert_eq!(run(&mut m, &[down(VK_LWIN), up(VK_LWIN)]), [Pass, Pass]);
     }
 
     const PRT_SCN: u16 = 0x2C;

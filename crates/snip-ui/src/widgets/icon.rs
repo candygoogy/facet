@@ -103,6 +103,8 @@ pub mod glyph {
     pub const CHROME_RESTORE: &str = "\u{E923}";
     /// Window caption: close (`ChromeClose`).
     pub const CHROME_CLOSE: &str = "\u{E8BB}";
+    /// A game controller (`Game`): full-screen game mode.
+    pub const GAME: &str = "\u{E7FC}";
 }
 
 /// A glyph of Segoe Fluent Icons, `size` px square, in the text colour around it.

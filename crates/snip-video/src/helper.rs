@@ -23,7 +23,8 @@ use snip_media::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks,
 };
 use snip_render::window::transient;
-use snip_render::{Backend, RecordBarState, Renderer};
+use snip_render::{Backend, GameHudOutcome, RecordBarState, Renderer};
+use snip_settings::{GameHudMode, Settings};
 use snip_win::{Launch as InstanceLaunch, single_instance};
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WAIT_TIMEOUT, WPARAM};
@@ -42,7 +43,9 @@ use crate::clip_window::ClipWindow;
 use crate::border::Border;
 use crate::control_bar::{BarAction, ControlBar, Look, MicSwitch, mic_state, rec_mic};
 use crate::countdown::Countdown;
+use crate::cue::{self, Cue};
 use crate::follow::{self, Follow, Screen, Spot};
+use crate::game_hud::GameHud;
 use crate::link;
 use crate::session::{ALREADY_RUNNING, Cmd, Session};
 
@@ -147,6 +150,36 @@ const LOOK_MS: u32 = 1000;
 /// A recording stopped within this much of [`TOO_SHORT`] may still be too short to keep: its
 /// clip window shows only once the clip is there, so that it never shows only to go.
 const STAND_IN_MARGIN: Ticks = TICKS_PER_SECOND / 10;
+
+/// Formats the active recording shortcut (`extra_record` if configured, else `record`) as
+/// individual keycap labels for the game HUD Start pill.
+fn shortcut_caps_for(settings: &Settings) -> Vec<String> {
+    let shortcut = settings
+        .shortcuts
+        .extra_record
+        .unwrap_or(settings.shortcuts.record);
+    shortcut
+        .to_string()
+        .split('+')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether the post-Stop clip review window must be suppressed (neither pre-opened at Stop
+/// nor opened at Finished): always for quiet game recordings, or when a full-screen app is
+/// currently in front (`is_full_screen`).
+fn suppress_review(quiet_game: bool, is_full_screen: impl FnOnce() -> bool) -> bool {
+    quiet_game || is_full_screen()
+}
+
+/// Whether a recording stopped at `elapsed` ticks is long enough to pre-open its clip
+/// window (which takes the foreground) at Stop: anything below [`TOO_SHORT`] is likely to
+/// end as `TooShort` and must not steal focus. Should a borderline clip still finish,
+/// `open_review` opens it normally once the file is closed.
+fn should_review_ahead(elapsed: Ticks) -> bool {
+    elapsed >= TOO_SHORT
+}
 
 /// The loop's wait while nothing moves, in milliseconds: until `due` (from now), at least
 /// 1 ms. While `quiet` (nothing can change without waking the loop) it waits for exactly
@@ -524,6 +557,9 @@ struct App {
     countdown: Option<Countdown>,
     border: Option<Border>,
     bar: Option<ControlBar>,
+    game_hud: Option<GameHud>,
+    /// Play the stop chime when the current quiet-game recording ends.
+    game_sound_cue: bool,
     follow: Option<Follow>,
     /// When the recording stopped, until the record bar and the border are gone (the log).
     stopped_at: Option<Instant>,
@@ -557,6 +593,13 @@ struct App {
     ready_at: Instant,
     /// When the last job came, until its record bar's first frame shows.
     job_at: Option<Instant>,
+    /// True once review for the current job was suppressed (quiet game mode or full-screen
+    /// app active at Stop/Finished), so `ClipWindow` is never created or focused.
+    review_suppressed: bool,
+    /// True when `App::frame` already ran during this loop turn (e.g., to paint the initial
+    /// frame of newly created windows before reporting state to Core), avoiding a duplicate
+    /// back-to-back present in the same turn.
+    framed: bool,
     cold_start_logged: bool,
     /// Isolated `(MfRuntime, GraphicsDevice)` pre-warmed ahead of `Start` so `begin_prepare`
     /// skips cold D3D11 + Media Foundation setup while keeping the recorder decoupled from
@@ -586,6 +629,8 @@ impl App {
             countdown: None,
             border: None,
             bar: None,
+            game_hud: None,
+            game_sound_cue: false,
             follow: None,
             stopped_at: None,
             finishing_since: None,
@@ -610,6 +655,8 @@ impl App {
             main_started,
             ready_at: Instant::now(),
             job_at: None,
+            review_suppressed: false,
+            framed: false,
             cold_start_logged: false,
             prewarmed: None,
             quit: false,
@@ -670,10 +717,13 @@ impl App {
             if !self.pump() {
                 break;
             }
+            self.framed = false;
             self.drain();
             self.turn();
             let now_needs = !animating && self.needs_frame(Instant::now());
-            if should_run_frame(animating, woke, handles.len(), signalled, now_needs) {
+            if !self.framed
+                && should_run_frame(animating, woke, handles.len(), signalled, now_needs)
+            {
                 self.frame();
             }
             if self.should_exit() {
@@ -703,6 +753,9 @@ impl App {
         }
         if let Some(b) = &mut self.bar {
             b.set_theme(dark, accent);
+        }
+        if let Some(h) = &mut self.game_hud {
+            h.repaint();
         }
     }
 
@@ -839,9 +892,29 @@ impl App {
         let _ = reply.send(answer);
     }
 
+    /// Whether the active job runs in quiet game mode (no recording chrome windows, no
+    /// automatic post-Stop clip review).
+    fn quiet_game(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.quiet_game)
+    }
+
+    /// Elapsed recording duration in ticks at Stop time, read from the live recorder when
+    /// available and falling back to the session's last reported progress.
+    fn recorded_elapsed(&self, before: &RecState) -> Ticks {
+        match &self.rec {
+            Rec::Running(r) => r.elapsed(),
+            _ => elapsed_of(before)
+                .and_then(|ms| Ticks::try_from(ms).ok())
+                .map_or(0, |ms| ms.saturating_mul(TICKS_PER_SECOND / 1000)),
+        }
+    }
+
     /// Makes the clip window of the recording the user just stopped, hidden, and brings it to
     /// the foreground while the Stop still allows it ([`ClipWindow::open_ahead`]).
     fn review_ahead(&mut self) {
+        if self.review_suppressed || self.quiet_game() {
+            return;
+        }
         let Some(path) = self.job.as_ref().map(|j| j.out_path.clone()) else {
             return;
         };
@@ -875,6 +948,11 @@ impl App {
     /// Opens the clip the user stopped for review: in the window made at the Stop when it is
     /// this clip's, otherwise as any clip ([`App::open_clip`]).
     fn open_review(&mut self, path: PathBuf) -> VideoReply {
+        if self.review_suppressed || self.quiet_game() {
+            return VideoReply::Refused {
+                reason: "Review suppressed for full-screen application".into(),
+            };
+        }
         match self.ahead.take() {
             // Shown at the Stop and closed by the user before the clip was there: not again.
             Some(w) if w.closed() && w.shown() => {
@@ -954,8 +1032,11 @@ impl App {
             // The last recording is over and its windows are still leaving: a new one may
             // start (the session itself takes a Start only when idle).
             self.session = Session::new();
+            self.border = None;
             self.bar = None;
             self.countdown = None;
+            self.game_hud = None;
+            self.game_sound_cue = false;
         }
         if !matches!(self.session.state(), RecState::Idle) {
             return VideoReply::Refused {
@@ -999,185 +1080,291 @@ impl App {
         if let Some(dir) = job.thumbnail_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        let quiet_game = job.quiet_game;
         self.job = Some(job.clone());
+        self.review_suppressed = false;
         self.system_sound = job.system_sound;
         self.mic = MicSwitch::new(job.microphone);
         self.idle_exit = None;
+        self.job_at = (!quiet_game).then_some(now);
         match self.apply(Cmd::Start(job)) {
-            Ok(state) => {
-                self.job_at = Some(now);
-                VideoReply::State { state }
+            Ok(state) => VideoReply::State { state },
+            Err(reason) => {
+                self.job_at = None;
+                VideoReply::Refused {
+                    reason: reason.into(),
+                }
             }
-            Err(reason) => VideoReply::Refused {
-                reason: reason.into(),
-            },
         }
     }
 
-    /// Applies `cmd` to the session, tells Core, and does what the new state needs.
+    /// Applies `cmd` to the session, enters the new state (setting up and painting any
+    /// chrome before Core is told), and reports it to Core.
     fn apply(&mut self, cmd: Cmd) -> Result<RecState, &'static str> {
         let before = self.session.state().clone();
         let quiet = matches!(cmd, Cmd::Progress { .. });
         let mut after = self.session.on(cmd)?;
         if self.session.will_review() && self.ahead.is_none() && !self.quitting.waiting() {
-            self.review_ahead();
+            if self.review_suppressed
+                || suppress_review(self.quiet_game(), || {
+                    link::settings().recording.game_mode
+                        && snip_win::full_screen_game_monitor().is_full_screen_game()
+                })
+            {
+                self.review_suppressed = true;
+                info!(
+                    quiet_game = self.quiet_game(),
+                    "clip: review suppressed at Stop (full-screen game or quiet game)"
+                );
+            } else if should_review_ahead(self.recorded_elapsed(&before)) {
+                self.review_ahead();
+            } else {
+                info!("clip: skipping review_ahead (recording below TOO_SHORT)");
+            }
         }
         // A clip the user stopped opens here, in this process, before Core hears of it:
         // Core then shows no notice, and this helper stays for the window. Not while Core
-        // quits. Should the window not open, Core's notice shows at once.
+        // quits, and not when quiet game mode or a full-screen game suppresses review.
+        // Should the window not open, Core's notice shows at once.
         if let Some(path) = self.session.to_review().map(PathBuf::from)
             && !self.quitting.waiting()
         {
-            let answer = self.open_review(path);
-            info!(?answer, "the clip opens for review");
-            if matches!(answer, VideoReply::Ok) {
-                after = self.session.opened();
+            if self.review_suppressed
+                || suppress_review(self.quiet_game(), || {
+                    link::settings().recording.game_mode
+                        && snip_win::full_screen_game_monitor().is_full_screen_game()
+                })
+            {
+                self.review_suppressed = true;
+                info!(
+                    quiet_game = self.quiet_game(),
+                    "clip: review suppressed at finish; reporting opened = false"
+                );
+            } else {
+                let answer = self.open_review(path);
+                info!(?answer, "the clip opens for review");
+                if matches!(answer, VideoReply::Ok) {
+                    after = self.session.opened();
+                }
             }
         }
         if !self.session.will_review()
             && let Some(w) = self.ahead.take()
         {
-            // Too short, failed, or Core quits: no review after all. One already shown leaves
-            // as the user's close does: hidden (Windows' close motion), then dropped.
+            // Too short, failed, suppressed, or Core quits: no review after all. One already
+            // shown leaves as the user's close does: hidden (Windows' close motion), then
+            // dropped.
             info!(
                 shown = w.shown(),
                 "clip: the window made at the Stop is not needed"
             );
             w.close();
         }
-        let entering_countdown = matches!(
-            (&before, &after),
-            (RecState::Idle, RecState::Countdown { .. })
-        );
-        let countdown_now = entering_countdown.then(Instant::now);
-        if let Some(now) = countdown_now {
-            // Create border, countdown and pre-warmed record bar before reporting Countdown
-            // so Core never releases the overlay hand-off hold before the windows exist.
-            self.begin_windows(now);
-        }
+        // Run state entry (creating/showing windows and painting their first frame on Start
+        // and Record) BEFORE reporting to Core so Core never releases its overlay hold
+        // before facet-video's chrome is in place.
+        let follow_up = self.enter(&before, &after);
         if !quiet || mic_of(&before) != mic_of(&after) {
             link::report(&after);
         }
         if !quiet {
             info!(state = ?after, "state");
         }
-        if let Some(now) = countdown_now {
-            self.begin_prepare(now);
-        } else {
-            self.enter(&before, &after);
+        if let Some(next) = follow_up {
+            let _ = self.apply(next);
         }
         Ok(after)
     }
 
-    fn enter(&mut self, before: &RecState, after: &RecState) {
+    fn enter(&mut self, before: &RecState, after: &RecState) -> Option<Cmd> {
         let now = Instant::now();
-        match (before, after) {
-            (RecState::Idle, RecState::Countdown { .. }) => {
-                self.begin_windows(now);
-                self.begin_prepare(now);
+        let follow_up = match (before, after) {
+            (RecState::Idle, RecState::Countdown { .. }) => self.begin(now),
+            (RecState::Countdown { .. }, RecState::Recording { .. }) => {
+                self.record(now);
+                None
             }
-            (RecState::Countdown { .. }, RecState::Recording { .. }) => self.record(now),
             (RecState::Paused { .. }, RecState::Recording { .. }) => {
                 if let Rec::Running(r) = &mut self.rec {
                     r.resume();
                 }
                 self.paused_look(false, now);
+                None
             }
             (RecState::Recording { .. }, RecState::Paused { .. }) => {
                 if let Rec::Running(r) = &mut self.rec {
                     r.pause();
                 }
                 self.paused_look(true, now);
+                None
             }
             (_, RecState::Finishing) => {
                 self.stopped_at = Some(now);
                 self.finishing_since = Some(now);
-                self.windows_leave(now);
-                self.stop_recorder();
+                // If `review_ahead` just focused a clip window, do not let `ControlBar::leave`
+                // steal the foreground right back to the previous window.
+                self.windows_leave(now, self.ahead.is_none());
+                self.stop_recorder()
             }
-            (_, RecState::Discarded | RecState::Failed { .. }) => {
-                self.windows_leave(now);
-                let keep = matches!(after, RecState::Failed { .. });
-                self.end_recorder(keep);
+            (_, RecState::Finished { path, .. }) => {
+                if self.game_sound_cue {
+                    cue::play(Cue::Stop);
+                }
+                self.game_sound_cue = false;
+                if let Some(hud) = &mut self.game_hud {
+                    let temporary = link::data_dir()
+                        .is_some_and(|data| snip_ipc::is_temporary_clip(path, &data));
+                    let outcome = if temporary {
+                        GameHudOutcome::Copied
+                    } else if !link::settings().recording.auto_save {
+                        GameHudOutcome::SavedAndCopied
+                    } else {
+                        GameHudOutcome::Saved
+                    };
+                    hud.finish(outcome, now);
+                }
+                None
             }
-            _ => {}
-        }
+            (_, RecState::TooShort) => {
+                if self.game_sound_cue {
+                    cue::play(Cue::Stop);
+                }
+                self.game_sound_cue = false;
+                if let Some(hud) = &mut self.game_hud {
+                    hud.finish(GameHudOutcome::TooShort, now);
+                }
+                None
+            }
+            (_, RecState::Failed { .. }) => {
+                self.windows_leave(now, true);
+                self.end_recorder(true);
+                if self.game_sound_cue {
+                    cue::play(Cue::Stop);
+                }
+                self.game_sound_cue = false;
+                if let Some(hud) = &mut self.game_hud {
+                    hud.finish(GameHudOutcome::Stopped, now);
+                }
+                None
+            }
+            (_, RecState::Discarded) => {
+                self.windows_leave(now, true);
+                self.end_recorder(false);
+                self.game_sound_cue = false;
+                if let Some(hud) = &mut self.game_hud {
+                    hud.finish(GameHudOutcome::Discarded, now);
+                }
+                None
+            }
+            _ => None,
+        };
         // Replenish the pre-warmed isolated recorder device if the helper stays alive for
         // open clip windows so a subsequent recording starts just as fast.
         if self.session.is_over() && !self.clips.is_empty() {
             self.spawn_prewarm();
         }
+        follow_up
     }
 
-    /// Creates the border, countdown and record bar windows for a starting job before Core
-    /// hears `RecState::Countdown`.
-    fn begin_windows(&mut self, now: Instant) {
-        let Some(job) = self.job.clone() else {
-            return;
-        };
-        self.geo = geo_of(&job);
+    /// A job began: the border, countdown and record bar (or quiet game HUD) show before
+    /// Core hears `RecState::Countdown`, and the recorder is prepared on a worker thread.
+    fn begin(&mut self, now: Instant) -> Option<Cmd> {
+        let job = self.job.clone()?;
         self.away = false;
-        if let Target::Window { hwnd, .. } = job.target {
-            self.follow = Follow::start(hwnd);
-        }
-        if let Some(g) = self.geo {
-            let scale = g.screen.scale_percent;
-            match Border::new(
-                &self.renderer,
-                g.zone,
-                g.screen.monitor,
-                scale,
-                self.look.animate,
-            ) {
-                Ok(mut b) => {
-                    if job.countdown {
-                        b.set_counting();
-                    }
-                    b.show(now);
-                    self.border = Some(b);
-                }
-                Err(e) => warn!("no border: {e}"),
+        if job.quiet_game {
+            self.geo = geo_of(&job);
+            self.follow = None;
+            self.border = None;
+            self.countdown = None;
+            self.bar = None;
+            let settings = link::settings();
+            self.game_sound_cue = settings.recording.game_sound_cue;
+            if self.game_sound_cue {
+                cue::play(Cue::Start);
             }
-            if job.countdown {
-                match Countdown::new(&self.renderer, g.zone, scale, self.look.animate) {
-                    Ok(mut c) => {
-                        c.start(now);
-                        self.countdown = Some(c);
+            self.game_hud = match settings.recording.game_hud {
+                GameHudMode::Indicator | GameHudMode::Toast => self.geo.and_then(|g| {
+                    let keep_dot = settings.recording.game_hud == GameHudMode::Indicator;
+                    match GameHud::new(
+                        &self.renderer,
+                        g.screen.monitor,
+                        g.screen.scale_percent,
+                        shortcut_caps_for(&settings),
+                        keep_dot,
+                        self.look.animate,
+                    ) {
+                        Ok(mut hud) => {
+                            hud.start(now);
+                            Some(hud)
+                        }
+                        Err(e) => {
+                            warn!("no game hud: {e}");
+                            None
+                        }
                     }
-                    Err(e) => warn!("no countdown: {e}"),
+                }),
+                GameHudMode::Off => None,
+            };
+        } else {
+            self.game_hud = None;
+            self.game_sound_cue = false;
+            self.geo = geo_of(&job);
+            if let Target::Window { hwnd, .. } = job.target {
+                self.follow = Follow::start(hwnd);
+            }
+            if let Some(g) = self.geo {
+                let scale = g.screen.scale_percent;
+                match Border::new(
+                    &self.renderer,
+                    g.zone,
+                    g.screen.monitor,
+                    scale,
+                    self.look.animate,
+                ) {
+                    Ok(mut b) => {
+                        if job.countdown {
+                            b.set_counting();
+                        }
+                        b.show(now);
+                        self.border = Some(b);
+                    }
+                    Err(e) => warn!("no border: {e}"),
+                }
+                if job.countdown {
+                    match Countdown::new(&self.renderer, g.zone, scale, self.look.animate) {
+                        Ok(mut c) => {
+                            c.start(now);
+                            self.countdown = Some(c);
+                        }
+                        Err(e) => warn!("no countdown: {e}"),
+                    }
                 }
             }
-        }
-        // Unified MorphReveal hand-off for both standard mode (Start bar) and combined capture
-        // mode: pre-warm the single record-bar window invisibly at alpha 0.0 and reveal in
-        // place as the overlay's 220 ms pill morph settles — zero second-window swap on start
-        // and zero blank first-show acrylic frame.
-        self.bar_ready();
-        if let Some(b) = &mut self.bar {
-            if job.bar_reveal_delay_ms > 0 {
-                b.enter_counting_after(
-                    Duration::from_millis(u64::from(job.bar_reveal_delay_ms)),
-                    now,
-                );
-            } else if job.countdown {
-                if job.from_start_bar || !self.look.animate {
-                    b.enter_counting_after(Duration::ZERO, now);
+            // Unified MorphReveal hand-off for both standard mode (Start bar) and combined
+            // capture mode: pre-warm the single record-bar window invisibly at alpha 0.0 and
+            // reveal in place as the overlay's 220 ms pill morph settles — zero second-window
+            // swap on start and zero blank first-show acrylic frame.
+            self.bar_ready();
+            if let Some(b) = &mut self.bar {
+                if job.bar_reveal_delay_ms > 0 {
+                    b.enter_counting_after(
+                        Duration::from_millis(u64::from(job.bar_reveal_delay_ms)),
+                        now,
+                    );
+                } else if job.countdown {
+                    if job.from_start_bar || !self.look.animate {
+                        b.enter_counting_after(Duration::ZERO, now);
+                    } else {
+                        b.enter_counting(now);
+                    }
+                } else if job.from_start_bar || !self.look.animate {
+                    b.show_primed(now);
                 } else {
-                    b.enter_counting(now);
+                    b.show(now);
                 }
-            } else if job.from_start_bar || !self.look.animate {
-                b.show_primed(now);
-            } else {
-                b.show(now);
             }
         }
-    }
-
-    /// Starts the countdown clock and spawns the worker thread that prepares the recorder.
-    fn begin_prepare(&mut self, now: Instant) {
-        let Some(job) = self.job.clone() else {
-            return;
-        };
+        let quiet_game = job.quiet_game;
         self.count_start = job.countdown.then_some(now);
         self.ticks = 0;
         self.job_id += 1;
@@ -1205,13 +1392,20 @@ impl App {
                 let _ = tx.send(Event::Prepared(id, r));
                 waker.wake();
             });
-        match spawned {
-            Ok(_) => self.workers += 1,
+        let follow_up = match spawned {
+            Ok(_) => {
+                self.workers += 1;
+                None
+            }
             Err(e) => {
                 warn!("no prepare thread: {e}");
-                let _ = self.apply(Cmd::Failed(StopReason::EncoderFailed));
+                Some(Cmd::Failed(StopReason::EncoderFailed))
             }
+        };
+        if (!quiet_game || self.game_hud.is_some()) && follow_up.is_none() {
+            self.frame();
         }
+        follow_up
     }
 
     /// The prepare of job `job` came back. Only the job counting down now takes it, and
@@ -1277,14 +1471,17 @@ impl App {
         if let Some(b) = &mut self.bar {
             b.show(Instant::now());
         }
+        if !self.quiet_game() {
+            self.frame();
+        }
     }
 
-    /// Makes the record bar, hidden, unless it is made already: at the Start, where the
-    /// Start bar was ([`ControlBar::take_over`]); should that fail, again once the recorder
-    /// is ready, so the window is not made at time 0 and its entrance starts on its first
-    /// frame.
+    /// Makes the record bar, hidden, unless it is made already (or suppressed in quiet game
+    /// mode): at the Start, where the Start bar was ([`ControlBar::take_over`]); should that
+    /// fail, again once the recorder is ready, so the window is not made at time 0 and its
+    /// entrance starts on its first frame.
     fn bar_ready(&mut self) {
-        if self.bar.is_some() {
+        if self.quiet_game() || self.bar.is_some() {
             return;
         }
         let Some(g) = self.geo else {
@@ -1314,6 +1511,9 @@ impl App {
         let state = self.bar_state();
         if let Some(b) = &mut self.bar {
             b.set_state(state, now);
+        }
+        if let Some(h) = &mut self.game_hud {
+            h.set_paused(paused, now);
         }
     }
 
@@ -1350,10 +1550,9 @@ impl App {
 
     /// Stops the recorder on a worker: `stop` (finish and remux), or for Core's `Finish` a
     /// drop (the file finished, not remuxed, bounded), so Core is answered quickly.
-    fn stop_recorder(&mut self) {
+    fn stop_recorder(&mut self) -> Option<Cmd> {
         let Rec::Running(recorder) = std::mem::replace(&mut self.rec, Rec::None) else {
-            let _ = self.apply(Cmd::Failed(StopReason::EncoderFailed));
-            return;
+            return Some(Cmd::Failed(StopReason::EncoderFailed));
         };
         let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
         let for_quit = self.quitting.stop_kind() == StopKind::DropForQuit;
@@ -1388,12 +1587,15 @@ impl App {
                 waker.wake();
             });
         match spawned {
-            Ok(_) => self.workers += 1,
+            Ok(_) => {
+                self.workers += 1;
+                None
+            }
             Err(e) => {
                 // The recorder went with the closure that could not run: dropped, its file
                 // finished as it was. Never stuck in Finishing.
                 warn!("no stop thread ({e}); the clip is kept as it is");
-                let _ = self.apply(Cmd::Failed(StopReason::EncoderFailed));
+                Some(Cmd::Failed(StopReason::EncoderFailed))
             }
         }
     }
@@ -1431,7 +1633,7 @@ impl App {
         self.clips.iter().chain(self.ahead.as_ref())
     }
 
-    fn windows_leave(&mut self, now: Instant) {
+    fn windows_leave(&mut self, now: Instant, give_focus_back: bool) {
         if let Some(c) = &mut self.countdown {
             c.cancel(now);
         }
@@ -1439,7 +1641,11 @@ impl App {
             b.leave(now);
         }
         if let Some(b) = &mut self.bar {
-            b.leave(now);
+            if give_focus_back {
+                b.leave(now);
+            } else {
+                b.leave_keeping_foreground(now);
+            }
         }
         self.follow = None;
         self.away = false;
@@ -1569,6 +1775,7 @@ impl App {
         self.countdown.as_ref().is_some_and(|c| c.needs_frame(now))
             || self.border.as_ref().is_some_and(|b| b.needs_frame(now))
             || self.bar.as_ref().is_some_and(|b| b.needs_frame(now))
+            || self.game_hud.as_ref().is_some_and(|h| h.needs_frame(now))
             || self.clip_windows().any(|c| c.needs_frame(now))
     }
 
@@ -1582,6 +1789,7 @@ impl App {
         [
             tick,
             self.bar.as_ref().and_then(ControlBar::next_due),
+            self.game_hud.as_ref().and_then(|h| h.next_due(now)),
             self.idle_exit,
             // The recording's progress (the microphone's state) is looked at twice a second.
             matches!(self.rec, Rec::Running(_)).then(|| now + SECOND / 2),
@@ -1594,6 +1802,7 @@ impl App {
 
     /// One frame of each window that needs one.
     fn frame(&mut self) {
+        self.framed = true;
         let now = Instant::now();
         let mut failed = false;
         if let Some(c) = &mut self.countdown
@@ -1637,6 +1846,13 @@ impl App {
             && let Err(e) = b.frame(&self.renderer, now, elapsed, mic_peak)
         {
             warn!("record bar: {e}");
+            failed = true;
+        }
+        if let Some(h) = &mut self.game_hud
+            && h.needs_frame(now)
+            && let Err(e) = h.frame(now, self.look.dark)
+        {
+            warn!("game hud: {e}");
             failed = true;
         }
         if let Some(job_at) = self.job_at
@@ -1707,6 +1923,13 @@ impl App {
             .is_some_and(|c| !c.usable_with(renderer))
         {
             self.countdown = None;
+        }
+        if self
+            .game_hud
+            .as_ref()
+            .is_some_and(|h| !h.usable_with(renderer))
+        {
+            self.game_hud = None;
         }
         if self.bar.as_ref().is_some_and(|b| !b.usable_with(renderer)) {
             // One made during the countdown waits hidden, as the one it replaces did.
@@ -1785,6 +2008,7 @@ impl App {
             && self.countdown.as_ref().is_none_or(|c| !c.running())
             && self.border.as_ref().is_none_or(|b| b.gone(now))
             && self.bar.as_ref().is_none_or(|b| b.gone(now))
+            && self.game_hud.as_ref().is_none_or(|h| h.is_gone(now))
             && temp_work_running() == 0
             && notices_open() == 0
     }
@@ -1807,6 +2031,7 @@ impl App {
             && self.border.as_ref().is_none_or(|b| b.gone(now))
             && self.bar.as_ref().is_none_or(|b| b.gone(now))
             && self.countdown.as_ref().is_none_or(|c| !c.running())
+            && self.game_hud.as_ref().is_none_or(|h| h.is_gone(now))
     }
 
     /// The loop ended: anything still recording is finished and kept.
@@ -1818,6 +2043,11 @@ impl App {
         self.bar = None;
         self.border = None;
         self.countdown = None;
+        if let Some(h) = &mut self.game_hud {
+            h.hide();
+        }
+        self.game_hud = None;
+        self.game_sound_cue = false;
         self.follow = None;
         self.ahead = None;
         self.clips.clear();
@@ -2086,6 +2316,43 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         q.ask(tx);
         assert!(q.answer(false));
+    }
+
+    #[test]
+    fn review_suppression_blocks_quiet_game_and_fullscreen_apps() {
+        let mut probed = false;
+        assert!(suppress_review(true, || {
+            probed = true;
+            false
+        }));
+        assert!(
+            !probed,
+            "quiet_game short-circuits without probing the foreground app"
+        );
+        assert!(suppress_review(false, || true));
+        assert!(!suppress_review(false, || false));
+    }
+
+    #[test]
+    fn short_recordings_below_too_short_skip_review_ahead() {
+        assert!(!should_review_ahead(0));
+        assert!(!should_review_ahead(TOO_SHORT - 1));
+        assert!(should_review_ahead(TOO_SHORT));
+        assert!(should_review_ahead(TOO_SHORT + STAND_IN_MARGIN));
+    }
+
+    #[test]
+    fn shortcut_caps_uses_extra_record_when_set_else_record() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            shortcut_caps_for(&settings),
+            vec!["Win".to_owned(), "Shift".to_owned(), "R".to_owned()]
+        );
+        settings.shortcuts.extra_record = Some("Alt+F9".parse().unwrap());
+        assert_eq!(
+            shortcut_caps_for(&settings),
+            vec!["Alt".to_owned(), "F9".to_owned()]
+        );
     }
 
     #[test]

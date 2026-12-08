@@ -173,6 +173,7 @@ fn job(target: Target, files: &Files) -> RecordJob {
         review: false,
         from_start_bar: true,
         bar_reveal_delay_ms: 0,
+        quiet_game: false,
     }
 }
 

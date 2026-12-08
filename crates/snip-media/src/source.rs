@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::video::even_size;
 use snip_geometry::{Rect, Size};
 use snip_ipc::Target;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -48,7 +48,7 @@ use windows::core::{IInspectable, Interface};
 
 use crate::convert::{Converter, shader_view, target_view, texture_desc};
 use crate::device::{GraphicsDevice, MediaError, SourceFrame, dev_err};
-use crate::timeline::Ticks;
+use crate::timeline::{TICKS_PER_SECOND, Ticks};
 
 /// Frames handed out before a texture is drawn into again: a frame's texture stays as it is
 /// while the next `RING - 1` frames are made. Copy it to keep it longer. Three slots hold
@@ -63,6 +63,11 @@ const CHECK_EVERY: Duration = Duration::from_millis(50);
 /// While recording is paused, keep `latest` fresh at most this often so paused GPU
 /// copy/HDR-shader bandwidth drops ~97% without losing a static screen change on Resume.
 const PAUSED_KEEP_EVERY: Duration = Duration::from_millis(500);
+/// How often a running capture re-checks whether HDR toggled on its monitor.
+const COLOUR_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// Lower bound for `GraphicsCaptureSession::SetMinUpdateInterval` (1 ms in 100 ns ticks):
+/// values below ~1 ms can make DWM fall back to default throttling on Windows 11 24H2+.
+const MIN_UPDATE_INTERVAL_TICKS: i64 = 10_000;
 /// SDR white in scRGB frames of a normal monitor: scRGB 1.0, 80 nits.
 const SDR_WHITE_ON_NORMAL: f32 = 80.0;
 
@@ -77,8 +82,8 @@ pub enum SourceEvent {
     TargetMinimised,
     /// The recorded window came back from minimised.
     TargetRestored,
-    /// The monitor being recorded went away or changed mode, or the graphics card was
-    /// reset. Reported again on every later call.
+    /// The monitor being recorded went away, or the graphics card was reset. Reported again
+    /// on every later call.
     DisplayLost,
 }
 
@@ -138,6 +143,94 @@ pub(crate) fn place(content: Size, video: Size) -> Option<Placement> {
     })
 }
 
+/// Where a zone of `monitor` (`crop`, monitor-relative pixels) goes in a video frame of
+/// size `video` when the monitor currently delivers `shown` pixels.
+///
+/// When `shown` still matches `monitor` and `crop` fits with size `video`, the zone is
+/// copied 1:1 with no scaling. After a display mode switch (for example a stretched 4:3
+/// exclusive full-screen game or an Alt-Tab), the proportional region (or the whole frame
+/// when recording the full monitor) is fitted into `video` while preserving its aspect
+/// ratio (letterboxed or pillarboxed, scaled up or down to fill the constraining side).
+pub(crate) fn zone_placement(
+    monitor: Size,
+    crop: Rect,
+    shown: Size,
+    video: Size,
+) -> Option<Placement> {
+    if monitor.w == 0
+        || monitor.h == 0
+        || shown.w == 0
+        || shown.h == 0
+        || video.w == 0
+        || video.h == 0
+    {
+        return None;
+    }
+    let whole = rect_at(0, 0, shown);
+    if shown == monitor && crop.intersect(&whole) == Some(crop) && crop.size() == video {
+        return Some(Placement {
+            src: crop,
+            dst: rect_at(0, 0, video),
+        });
+    }
+    // `even_size` trims at most 1 pixel from an odd monitor edge at open time.
+    let full_monitor = crop.left == 0
+        && crop.top == 0
+        && crop.right >= monitor.w.saturating_sub(1) as i32
+        && crop.bottom >= monitor.h.saturating_sub(1) as i32;
+    let src = if full_monitor {
+        whole
+    } else {
+        let map = |v: i32, from: u32, to: u32| {
+            ((f64::from(v) * f64::from(to) / f64::from(from)).round() as i32).clamp(0, to as i32)
+        };
+        let left = map(crop.left, monitor.w, shown.w).min(shown.w as i32 - 1);
+        let top = map(crop.top, monitor.h, shown.h).min(shown.h as i32 - 1);
+        let right = map(crop.right, monitor.w, shown.w)
+            .max(left + 1)
+            .min(shown.w as i32);
+        let bottom = map(crop.bottom, monitor.h, shown.h)
+            .max(top + 1)
+            .min(shown.h as i32);
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    };
+    let src_size = src.size();
+    let scale = (f64::from(video.w) / f64::from(src_size.w))
+        .min(f64::from(video.h) / f64::from(src_size.h));
+    let side = |c: u32, v: u32| ((f64::from(c) * scale).round() as u32).clamp(1, v);
+    let dst_size = Size {
+        w: side(src_size.w, video.w),
+        h: side(src_size.h, video.h),
+    };
+    Some(Placement {
+        src,
+        dst: rect_at(
+            (video.w - dst_size.w) / 2,
+            (video.h - dst_size.h) / 2,
+            dst_size,
+        ),
+    })
+}
+
+/// Best-effort WGC `MinUpdateInterval` for a target recording rate `fps`.
+///
+/// Half of one target frame period (`1 / (2 * fps)`, clamped to at least 1 ms):
+/// - For any monitor refresh period `r >= 1 / (2 * fps)` (including 60, 75, 90, 100 Hz and
+///   VRR/FreeSync dips), every vblank passes so the capture never undershoots `fps`.
+/// - For faster refresh rates (`r < 1 / (2 * fps)`, such as 144, 165, 240, 360 Hz), DWM
+///   delivers every `ceil((1 / (2 * fps)) / r)` vblanks, whose period is strictly below
+///   `1 / fps`, cutting 240 Hz capture work by 2-3x at 60 fps (4-5x at 30 fps) without
+///   starving VFR frame slots.
+pub(crate) fn min_update_interval(fps: u8) -> TimeSpan {
+    let ticks = (TICKS_PER_SECOND / (i64::from(fps.max(1)) * 2)).max(MIN_UPDATE_INTERVAL_TICKS);
+    TimeSpan { Duration: ticks }
+}
+
 /// How a capture asks for its colours.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Colours {
@@ -179,7 +272,7 @@ fn scrgb_white(c: Colours) -> f32 {
 pub(crate) struct Observed {
     /// Graphics Capture said the item closed.
     pub(crate) item_closed: bool,
-    /// The window still exists, or the monitor still has its size and place.
+    /// The window still exists, or the monitor handle is still valid.
     pub(crate) target_present: bool,
     /// The window is minimised (always false for a zone).
     pub(crate) minimised: bool,
@@ -254,11 +347,12 @@ impl Watch {
 
 /// What is recorded, as the source needs it.
 enum Kind {
-    /// `crop` is the zone in the monitor's own pixels; `monitor` its place on the desktop.
+    /// `on` is the monitor being recorded; `monitor` its initial bounds on the desktop and
+    /// `crop` the zone in its initial pixels.
     Zone {
+        on: HMONITOR,
         monitor: Rect,
         crop: Rect,
-        mode_changed: bool,
     },
     /// `on` is the monitor the window was last seen on.
     Window { hwnd: HWND, on: HMONITOR },
@@ -284,6 +378,8 @@ pub struct Source {
     kind: Kind,
     /// What the pool asks for now.
     colours: Colours,
+    /// When `colours_of` was last polled for mid-recording HDR changes.
+    last_colour_check: Instant,
     pool_size: SizeInt32,
     video: Size,
     /// The frame textures with their render-target views.
@@ -371,6 +467,17 @@ impl Source {
         pointer: bool,
         device: &GraphicsDevice,
     ) -> Result<Source, MediaError> {
+        Self::open_paced(target, pointer, None, device)
+    }
+
+    /// Starts capturing `target`, pacing WGC updates to `fps` when provided and supported
+    /// by Windows (`GraphicsCaptureSession::SetMinUpdateInterval`).
+    pub(crate) fn open_paced(
+        target: &Target,
+        pointer: bool,
+        fps: Option<u8>,
+        device: &GraphicsDevice,
+    ) -> Result<Source, MediaError> {
         let err = |context: &'static str| move |e: windows::core::Error| dev_err(context, &e);
         if !GraphicsCaptureSession::IsSupported().map_err(err("GraphicsCaptureSession"))? {
             return Err(MediaError::Unsupported("Windows Graphics Capture"));
@@ -395,9 +502,9 @@ impl Source {
                 let item: GraphicsCaptureItem =
                     unsafe { interop.CreateForMonitor(handle) }.map_err(err("CreateForMonitor"))?;
                 let kind = Kind::Zone {
+                    on: handle,
                     monitor,
                     crop,
-                    mode_changed: false,
                 };
                 (kind, item, video, colours_of(handle))
             }
@@ -462,6 +569,16 @@ impl Source {
         }
         if session.SetIsCursorCaptureEnabled(pointer).is_err() {
             tracing::warn!("the pointer setting was refused (asked {pointer})");
+        }
+        if let Some(fps) = fps {
+            let interval = min_update_interval(fps);
+            if session.SetMinUpdateInterval(interval).is_err() {
+                tracing::debug!(
+                    fps,
+                    ticks = interval.Duration,
+                    "MinUpdateInterval unavailable"
+                );
+            }
         }
         // SAFETY: a plain getter on a live device.
         let context = match unsafe { d3d.GetImmediateContext() } {
@@ -528,6 +645,7 @@ impl Source {
             closed,
             kind,
             colours,
+            last_colour_check: Instant::now(),
             pool_size,
             video,
             ring,
@@ -653,16 +771,8 @@ impl Source {
 
     fn check(&mut self) -> Option<Notice> {
         let closed = self.closed.load(Ordering::Acquire);
-        let mode_changed = matches!(
-            self.kind,
-            Kind::Zone {
-                mode_changed: true,
-                ..
-            }
-        );
         let now = Instant::now();
         if !closed
-            && !mode_changed
             && self
                 .last_check
                 .is_some_and(|t| now.saturating_duration_since(t) < CHECK_EVERY)
@@ -673,11 +783,7 @@ impl Source {
         // SAFETY: a plain getter on a live device.
         let device_lost = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
         let (target_present, minimised) = match &self.kind {
-            Kind::Zone {
-                monitor,
-                mode_changed,
-                ..
-            } => (!mode_changed && monitor_at(*monitor).is_some(), false),
+            Kind::Zone { on, .. } => (monitor_rect(*on).is_some(), false),
             Kind::Window { hwnd, .. } => {
                 // SAFETY: plain queries; a closed window's handle only gives false.
                 let alive = unsafe { IsWindow(Some(*hwnd)) }.as_bool();
@@ -718,25 +824,42 @@ impl Source {
         Ok(made)
     }
 
-    /// After a frame: the window's monitor may need other colours, the content another size.
+    /// After a frame: the monitor's HDR state or the content's size may have changed.
     fn follow(&mut self, content: SizeInt32) -> Result<(), MediaError> {
-        let mut want = self.colours;
-        if let Kind::Window { hwnd, on } = &mut self.kind {
-            // SAFETY: a plain query.
-            let now_on = unsafe { MonitorFromWindow(*hwnd, MONITOR_DEFAULTTONEAREST) };
-            if now_on != *on {
-                *on = now_on;
-                want = colours_of(now_on);
-            }
-        }
         let size = if content.Width > 0 && content.Height > 0 {
             content
         } else {
             self.pool_size
         };
+        let size_changed = size != self.pool_size;
+        let periodic = self.last_colour_check.elapsed() >= COLOUR_CHECK_EVERY;
+        let mut want = self.colours;
+        match &mut self.kind {
+            Kind::Zone { on, .. } => {
+                if size_changed || periodic {
+                    self.last_colour_check = Instant::now();
+                    want = colours_of(*on);
+                }
+            }
+            Kind::Window { hwnd, on } => {
+                // SAFETY: a plain query.
+                let now_on = unsafe { MonitorFromWindow(*hwnd, MONITOR_DEFAULTTONEAREST) };
+                if now_on != *on || size_changed || periodic {
+                    *on = now_on;
+                    self.last_colour_check = Instant::now();
+                    want = colours_of(now_on);
+                }
+            }
+        }
         let format_changes = pixel_format(want) != pixel_format(self.colours);
         self.colours = want;
-        if size != self.pool_size || format_changes {
+        if size_changed || format_changes {
+            tracing::info!(
+                width = size.Width,
+                height = size.Height,
+                hdr = matches!(want, Colours::Scrgb { .. }),
+                "recreating capture frame pool"
+            );
             // Later frames get the new size whole and the new format.
             self.pool
                 .Recreate(&self.winrt_device, pixel_format(want), POOL_BUFFERS, size)
@@ -759,21 +882,11 @@ impl Source {
             h: (content.Height as u32).min(desc.Height),
         };
         let full = rect_at(0, 0, self.video);
-        let p = match &mut self.kind {
-            Kind::Zone {
-                monitor,
-                crop,
-                mode_changed,
-            } => {
-                let whole = rect_at(0, 0, shown);
-                if size_of_rect(*monitor) != shown || crop.intersect(&whole) != Some(*crop) {
-                    // The monitor changed mode under the zone: `check` reports it.
-                    *mode_changed = true;
-                    return Ok(None);
-                }
-                Placement {
-                    src: *crop,
-                    dst: full,
+        let p = match &self.kind {
+            Kind::Zone { monitor, crop, .. } => {
+                match zone_placement(size_of_rect(*monitor), *crop, shown, self.video) {
+                    Some(p) => p,
+                    None => return Ok(None),
                 }
             }
             Kind::Window { .. } => match place(shown, self.video) {
@@ -1035,5 +1148,53 @@ mod tests {
         let mut w = Watch::new(true);
         assert_eq!(w.update(seen(true, true)), Some(Notice::Minimised));
         assert_eq!(w.update(seen(false, false)), Some(Notice::Closed));
+    }
+
+    #[test]
+    fn zone_placement_uses_fast_copy_at_native_resolution_and_fits_after_mode_switch() {
+        let monitor = sz(2560, 1440);
+        let full_crop = r(0, 0, 2560, 1440);
+        let video = sz(2560, 1440);
+
+        // Steady state: 1:1 copy, unscaled.
+        let p = zone_placement(monitor, full_crop, monitor, video).unwrap();
+        assert_eq!((p.src, p.dst), (full_crop, full_crop));
+        assert!(!p.scaled());
+
+        // Stretched 4:3 FSE game (1280x960) on a 16:9 monitor: full frame, pillarboxed to full height.
+        let p = zone_placement(monitor, full_crop, sz(1280, 960), video).unwrap();
+        assert_eq!(p.src, r(0, 0, 1280, 960));
+        assert_eq!(p.dst, r(320, 0, 2240, 1440));
+        assert!(p.scaled());
+
+        // Same-aspect lower or higher resolution fills the locked video frame.
+        let p = zone_placement(monitor, full_crop, sz(1920, 1080), video).unwrap();
+        assert_eq!((p.src, p.dst), (r(0, 0, 1920, 1080), full_crop));
+        let p = zone_placement(monitor, full_crop, sz(3840, 2160), video).unwrap();
+        assert_eq!((p.src, p.dst), (r(0, 0, 3840, 2160), full_crop));
+
+        // Partial zone: proportional crop across mode switch, letterboxed into locked zone video.
+        let partial = r(640, 360, 1920, 1080);
+        let partial_video = sz(1280, 720);
+        let p = zone_placement(monitor, partial, monitor, partial_video).unwrap();
+        assert_eq!((p.src, p.dst), (partial, r(0, 0, 1280, 720)));
+        assert!(!p.scaled());
+
+        let p = zone_placement(monitor, partial, sz(1280, 960), partial_video).unwrap();
+        assert_eq!(p.src, r(320, 240, 960, 720));
+        assert_eq!(p.dst, r(160, 0, 1120, 720));
+        assert!(p.scaled());
+
+        // Empty shown frame is skipped cleanly.
+        assert_eq!(zone_placement(monitor, full_crop, sz(0, 960), video), None);
+    }
+
+    #[test]
+    fn min_update_interval_paces_capture_without_undershooting_target_fps() {
+        assert_eq!(min_update_interval(60).Duration, 83_333);
+        assert_eq!(min_update_interval(30).Duration, 166_666);
+        assert!(min_update_interval(240).Duration >= MIN_UPDATE_INTERVAL_TICKS);
+        // Defensive: fps = 0 never panics or divides by zero.
+        assert_eq!(min_update_interval(0).Duration, TICKS_PER_SECOND / 2);
     }
 }

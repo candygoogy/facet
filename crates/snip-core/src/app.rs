@@ -102,7 +102,8 @@ use crate::overlay_window::{
 };
 use crate::preview_window::Preview;
 use crate::record_flow::{
-    ALREADY_RUNNING, Ending, RECORDING_OFF, RecordRefusal, RecordSelection, Recorder, VideoEvent,
+    ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
+    Recorder, VideoEvent,
 };
 use crate::text_actions::TextSink;
 use crate::tool_memory::ToolMemory;
@@ -1350,6 +1351,26 @@ fn should_defer_clean(check: Option<&FullScreenCheck>) -> bool {
     !check.is_some_and(FullScreenCheck::is_full_screen_app)
 }
 
+/// The game monitor to start recording immediately (skipping the freeze, overlay and
+/// countdown) when `Start::Record(_)` fires while a full-screen game is in front and
+/// `[recording] game_mode` is on.
+fn instant_game_record_monitor(
+    start: Start,
+    check: Option<&FullScreenCheck>,
+    recording_active: bool,
+    recording_offered: bool,
+    game_mode: bool,
+) -> Option<Rect> {
+    if !matches!(start, Start::Record(_)) || recording_active || !recording_offered || !game_mode {
+        return None;
+    }
+    let check = check?;
+    check
+        .is_full_screen_game()
+        .then_some(check.monitor)
+        .flatten()
+}
+
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
 /// opens. Only plain PrtScn with `print_screen_full_screen` on takes the whole virtual screen
 /// of `layout` (gaps between monitors come out transparent); overlay keys always open the
@@ -1731,6 +1752,9 @@ pub struct App {
     display_hold: DisplayHoldFn,
     /// The display is held on ([`App::sync_display_hold`]).
     display_held: bool,
+    /// Reads whether a full-screen app/game is in front ([`snip_win::full_screen_game_monitor`];
+    /// tests replace it).
+    full_screen_check: fn() -> FullScreenCheck,
     quit: bool,
 }
 
@@ -1933,6 +1957,7 @@ impl App {
             copy_file,
             display_hold,
             display_held: false,
+            full_screen_check: snip_win::full_screen_game_monitor,
             quit: false,
         };
         app.install_keys();
@@ -3311,7 +3336,9 @@ impl App {
                 snip_ipc::RecState::Countdown { .. } | snip_ipc::RecState::Recording { .. } => {
                     o.release_record_hold();
                 }
-                snip_ipc::RecState::Failed { .. } => {
+                snip_ipc::RecState::Failed { .. }
+                | snip_ipc::RecState::Discarded
+                | snip_ipc::RecState::TooShort => {
                     o.cancel_record_hold();
                 }
                 _ => {}
@@ -3328,25 +3355,21 @@ impl App {
         &mut self,
         selection: RecordSelection,
     ) -> Result<(), RecordRefusal> {
-        self.start_recording_with(selection, true, 0)
+        self.start_recording_with(selection, RecordOptions::default())
     }
 
-    /// Starts recording `selection`, noting whether it came from the dedicated Record Start
-    /// bar (`from_start_bar = true`) or combined capture mode, plus any `bar_reveal_delay_ms`
-    /// while the overlay morphs its mark-up toolbar into the counting record bar.
+    /// Starts recording `selection` with per-start [`RecordOptions`].
     pub(crate) fn start_recording_with(
         &mut self,
         selection: RecordSelection,
-        from_start_bar: bool,
-        bar_reveal_delay_ms: u32,
+        options: RecordOptions,
     ) -> Result<(), RecordRefusal> {
         let started = self.recorder.start(
             &self.settings,
             &self.data_dir,
             &self.session,
             selection,
-            from_start_bar,
-            bar_reveal_delay_ms,
+            options,
         );
         self.sync_display_hold();
         match started {
@@ -3367,6 +3390,7 @@ impl App {
             }
             Err(RecordRefusal::Off | RecordRefusal::ZoneTooSmall) => {}
         }
+        self.sync_key_routing();
         started
     }
 
@@ -3442,6 +3466,7 @@ impl App {
     }
 
     fn on_video_event(&mut self, event: VideoEvent) {
+        let was_active = self.recorder.active();
         let endings = match event {
             VideoEvent::Exited { child, code } => self.recorder.on_exit(child, code),
             VideoEvent::Launched { child, result } => self.recorder.on_launched(child, result),
@@ -3453,6 +3478,12 @@ impl App {
                 server,
             } => self.recorder.on_reply(child, start, clip, reply, server),
         };
+        if was_active
+            && !self.recorder.active()
+            && let Some(o) = &mut self.overlay
+        {
+            o.cancel_record_hold();
+        }
         self.sync_display_hold();
         self.show_endings(endings);
         self.sync_key_routing();
@@ -3471,7 +3502,7 @@ impl App {
         let mut untold = false;
         for ending in endings {
             match ending {
-                Ending::Copy { path } => {
+                Ending::Copy { path, temporary } => {
                     let ok = match (self.copy_file)(&path) {
                         Ok(()) => true,
                         Err(e) => {
@@ -3479,11 +3510,27 @@ impl App {
                             false
                         }
                     };
-                    info!(ok, "record: the clip copied (auto-save off)");
-                    copied = Some(ok);
-                    untold = true;
+                    if temporary {
+                        info!(ok, "record: the clip copied (auto-save off)");
+                        copied = Some(ok);
+                        untold = true;
+                    } else {
+                        info!(ok, "record: saved game clip also copied to clipboard");
+                    }
                 }
-                Ending::Toast { problem, text } => {
+                Ending::Toast {
+                    problem,
+                    text,
+                    quiet_game,
+                } => {
+                    if !problem
+                        && text == crate::record_flow::TOO_SHORT
+                        && quiet_game
+                        && self.settings.recording.game_hud != snip_settings::GameHudMode::Off
+                    {
+                        info!("record: too-short toast suppressed (game HUD shows it)");
+                        continue;
+                    }
                     let kind = if problem {
                         snip_render::ToastKind::Problem
                     } else {
@@ -3496,6 +3543,7 @@ impl App {
                     path,
                     thumbnail,
                     mut warning,
+                    quiet_game,
                 } => {
                     if copied == Some(false) {
                         // A warning that says the clip was copied no longer does; the
@@ -3523,7 +3571,24 @@ impl App {
                     // A clip that is neither saved nor copied has no plain notice: the
                     // toast says the copy failed.
                     let plain_but_not_copied = copied == Some(false) && warning.is_none();
-                    if plain_but_not_copied || !preview_wanted(&note(warning), screenshots) {
+                    if plain_but_not_copied {
+                        continue;
+                    }
+                    if warning.is_none()
+                        && (quiet_game
+                            || (self.settings.recording.game_mode
+                                && (self.full_screen_check)().is_full_screen_game()))
+                    {
+                        info!("record: notification suppressed for full-screen game");
+                        if copied == Some(true)
+                            && quiet_game
+                            && self.settings.recording.game_hud != snip_settings::GameHudMode::Off
+                        {
+                            untold = false;
+                        }
+                        continue;
+                    }
+                    if !preview_wanted(&note(warning), screenshots) {
                         continue;
                     }
                     let id = self.next_clip;
@@ -3745,6 +3810,7 @@ impl App {
                 } else {
                     crate::record_flow::CLIP_ELSEWHERE
                 },
+                quiet_game: false,
             }]);
             return;
         }
@@ -3790,29 +3856,67 @@ impl App {
             return;
         }
         self.captures_started += 1;
-        let Some(overlay) = self.overlay.as_mut() else {
+        if self.overlay.is_none() {
             info!("capture: no windows in this run");
             return;
-        };
+        }
         if !snip_win::desktop_is_interactive() {
             info!("capture: the desktop is not the user's (lock screen?); nothing happens");
             return;
         }
         // The last overlay may still be fading out: it goes first, so neither the game check
         // nor the freeze sees it.
-        overlay.end_exit();
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.end_exit();
+        }
         // Read before the freeze, while the game is still the foreground window. Plain
         // PrtScn opens no overlay, so it needs no look.
         let check = matches!(
             start,
             Start::Overlay(_) | Start::TextExtractor | Start::Record(_)
         )
-        .then(snip_win::full_screen_game_monitor);
+        .then(self.full_screen_check);
         // The toast would sit over the capture bar, which takes the same place; a new
         // capture's toast replaces it anyway. An open tray menu goes at once.
         self.toast = None;
         self.tray_menu = None;
         self.waiting.toast = None;
+        if let Some(monitor) = instant_game_record_monitor(
+            start,
+            check.as_ref(),
+            self.recorder.active(),
+            self.settings.recording_offered(),
+            self.settings.recording.game_mode,
+        ) {
+            let monitors = snip_win::monitors()
+                .map(|l| l.monitors().iter().map(|m| m.bounds).collect::<Vec<_>>())
+                .ok()
+                .filter(|ms| ms.contains(&monitor))
+                .unwrap_or_else(|| vec![monitor]);
+            info!(
+                ?monitor,
+                "capture: full-screen game in front; starting quiet recording at once"
+            );
+            let options = RecordOptions {
+                from_start_bar: false,
+                bar_reveal_delay_ms: 0,
+                countdown_override: Some(false),
+                quiet_game: true,
+            };
+            if let Err(why) = self.start_recording_with(
+                RecordSelection::Zone {
+                    zone: monitor,
+                    monitors,
+                },
+                options,
+            ) {
+                info!(?why, "record: instant game recording not started");
+            }
+            return;
+        }
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
         let freeze_started = Instant::now();
         let warm_sessions = warm.as_ref().map_or(0, WarmDuplication::len);
         let defer_clean = should_defer_clean(check.as_ref());
@@ -3836,14 +3940,15 @@ impl App {
             .as_ref()
             .map_or(Activation::Focused, overlay_activation);
         // What the game check read, for the log lines below.
-        let (quns, covers_monitor, pointer_hidden, pointer_clipped) = match check {
+        let (quns, covers_monitor, pointer_hidden, pointer_clipped, non_game_app) = match check {
             Some(c) => (
                 c.state.to_string(),
                 c.covers_monitor,
                 c.pointer_hidden,
                 c.pointer_clipped,
+                c.non_game_app,
             ),
-            None => (String::new(), false, false, false),
+            None => (String::new(), false, false, false, false),
         };
         if let Some(region) = instant_region(start, frozen.layout()) {
             info!(
@@ -3896,6 +4001,14 @@ impl App {
             remove_line_breaks: t.extractor_remove_line_breaks,
         });
         overlay.set_tool_memory(&self.tools);
+        overlay.set_full_screen_app(if self.settings.recording.game_mode {
+            check
+                .as_ref()
+                .filter(|c| c.is_full_screen_game())
+                .map(|c| c.monitor)
+        } else {
+            None
+        });
         offer_video(overlay, &self.settings, start);
         let shown = if start == Start::TextExtractor {
             let options = ExtractorOptions {
@@ -3926,6 +4039,7 @@ impl App {
                 covers_monitor,
                 pointer_hidden,
                 pointer_clipped,
+                non_game_app,
                 ?activation,
                 clean_pending,
                 text_extractor = start == Start::TextExtractor,
@@ -3974,16 +4088,22 @@ impl App {
         let (region, drawing, save_as) = match result {
             OverlayResult::Cancelled => return,
             OverlayResult::Record(selection) => {
-                let (from_start_bar, bar_reveal_delay_ms) =
-                    self.overlay.as_mut().map_or((true, 0), |o| {
+                let (from_start_bar, bar_reveal_delay_ms, quiet_game, countdown_override) =
+                    self.overlay.as_mut().map_or((true, 0, false, None), |o| {
                         (
                             o.take_record_from_start_bar(),
                             o.take_record_bar_reveal_delay_ms(),
+                            o.take_record_quiet_game(),
+                            o.take_record_countdown_override(),
                         )
                     });
-                if let Err(why) =
-                    self.start_recording_with(selection, from_start_bar, bar_reveal_delay_ms)
-                {
+                let options = RecordOptions {
+                    from_start_bar,
+                    bar_reveal_delay_ms,
+                    countdown_override,
+                    quiet_game,
+                };
+                if let Err(why) = self.start_recording_with(selection, options) {
                     if let Some(o) = &mut self.overlay {
                         o.cancel_record_hold();
                     }
@@ -6265,6 +6385,7 @@ mod tests {
             covers_monitor: covers,
             pointer_hidden: hidden,
             pointer_clipped: clipped,
+            non_game_app: false,
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
@@ -6333,6 +6454,61 @@ mod tests {
         assert!(should_warm_duplication(true, false));
         assert!(!should_warm_duplication(false, false));
         assert!(!should_warm_duplication(false, true));
+    }
+
+    #[test]
+    fn instant_game_record_monitor_requires_game_mode() {
+        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
+        let locked = check(RunningD3dFullScreen, true, true, true);
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, true),
+            locked.monitor
+        );
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, false),
+            None
+        );
+        // Valorant lobby / menu (D3D full-screen with visible cursor) and RTS / MOBA games
+        // (QUNS_BUSY covering monitor with visible cursor and non_game_app = false) both
+        // trigger instant quiet game recording.
+        let d3d_lobby = check(RunningD3dFullScreen, true, false, false);
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&d3d_lobby), false, true, true),
+            d3d_lobby.monitor
+        );
+        let busy_rts = check(Busy, true, false, false);
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&busy_rts), false, true, true),
+            busy_rts.monitor
+        );
+        // F11 browser (QUNS_BUSY covering monitor, non_game_app = true) stays on the normal
+        // overlay instead of instant game recording.
+        let f11_browser = FullScreenCheck {
+            non_game_app: true,
+            ..check(Busy, true, false, false)
+        };
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&f11_browser), false, true, true),
+            None
+        );
+        // Non-covering desktop window returns None.
+        let windowed = check(Busy, false, false, false);
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&windowed), false, true, true),
+            None
+        );
+        assert_eq!(
+            instant_game_record_monitor(Start::Overlay(None), Some(&locked), false, true, true),
+            None
+        );
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&locked), true, true, true),
+            None
+        );
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&locked), false, false, true),
+            None
+        );
     }
 
     #[test]
@@ -7406,6 +7582,7 @@ enabled = false
             covers_monitor,
             pointer_hidden: false,
             pointer_clipped: false,
+            non_game_app: false,
         };
         // Full-screen game/app: never defer live-screen WGC clean capture.
         assert!(!should_defer_clean(Some(&check(Busy, true))));
@@ -7524,5 +7701,286 @@ enabled = false
             read_poll_mode(Some(Duration::from_millis(10))),
             ReadPoll::Sleep(READ_POLL)
         );
+    }
+
+    #[test]
+    fn win_shift_r_over_locked_fullscreen_game_starts_quiet_instant_recording() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let dir = root
+            .join("target")
+            .join("tmp")
+            .join(format!("snip-core-game-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let videos = dir.join("videos");
+        let videos_toml = videos.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &path,
+            format!("[recording]\nenabled = true\ncountdown = true\nfolder = \"{videos_toml}\"\n"),
+        )
+        .unwrap();
+
+        let core_pipe = format!(r"\\.\pipe\snip-core-game-rec-{}", std::process::id());
+        let (req_tx, requests) = mpsc::channel();
+        let req_tx = std::sync::Mutex::new(req_tx);
+        let _server = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+            &snip_ipc::video_pipe_name(&core_pipe),
+            move |r| {
+                let _ = req_tx.lock().unwrap().send(r);
+                snip_ipc::VideoReply::Ok
+            },
+        )
+        .unwrap();
+
+        let freeze_called = Arc::new(AtomicBool::new(false));
+        let freeze_flag = Arc::clone(&freeze_called);
+        let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let exits_ref = Arc::clone(&exits);
+        let options = Options {
+            keys: false,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(move |_, _, _, _| {
+                freeze_flag.store(true, Ordering::SeqCst);
+                Err(CaptureError::Unsupported)
+            }),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(move |_| {
+                let (tx, rx) = mpsc::channel();
+                exits_ref.lock().unwrap().push(tx);
+                Ok(crate::video_helper::VideoChild::simulated(rx))
+            }),
+            core_pipe,
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+        };
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.overlay.as_mut().unwrap().hide_for_tests();
+        let game_monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        app.full_screen_check = || FullScreenCheck {
+            state: snip_win::NotificationState::RunningD3dFullScreen,
+            covers_monitor: true,
+            pointer_hidden: true,
+            pointer_clipped: true,
+            non_game_app: false,
+            monitor: Some(Rect {
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1440,
+            }),
+        };
+
+        // First Win+Shift+R: skips freeze + overlay, starts quiet instant recording immediately.
+        app.on_trigger(Trigger::Record);
+        assert!(
+            !freeze_called.load(Ordering::SeqCst),
+            "instant game recording must not freeze the screen"
+        );
+        assert!(
+            !app.overlay.as_ref().unwrap().is_open(),
+            "instant game recording must not open the overlay"
+        );
+        assert!(app.recording());
+        let first = requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Start request must reach the helper");
+        match first {
+            snip_ipc::VideoRequest::Start { job } => {
+                assert!(job.quiet_game, "game recording must set quiet_game = true");
+                assert!(
+                    !job.countdown,
+                    "instant game recording must override countdown to false"
+                );
+                assert!(!job.from_start_bar);
+                assert_eq!(job.bar_reveal_delay_ms, 0);
+                assert_eq!(
+                    job.target,
+                    snip_ipc::Target::Zone {
+                        monitor: game_monitor.into(),
+                        rect: game_monitor.into(),
+                    }
+                );
+            }
+            other => panic!("expected Start job, got {other:?}"),
+        }
+
+        // Second Win+Shift+R: toggles Stop cleanly.
+        app.on_trigger(Trigger::Record);
+        let second = requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Stop request must reach the helper");
+        assert_eq!(second, snip_ipc::VideoRequest::Stop);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_game_stop_copies_clip_suppresses_notification_and_keeps_copy_failure_warning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SpyNotifier {
+            shown: Arc<Mutex<Vec<ClipNotice>>>,
+        }
+        impl Notifier for SpyNotifier {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, notice: Notice) {
+                if let Some(clip) = notice.clip {
+                    self.shown.lock().unwrap().push(clip);
+                }
+            }
+            fn withdraw(&mut self, _capture: u64) {}
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let dir = root
+            .join("target")
+            .join("tmp")
+            .join(format!("snip-core-quiet-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[screenshots]\nnotification = \"windows\"\n[recording]\nenabled = true\nauto_save = false\ngame_mode = true\ngame_hud = \"indicator\"\n",
+        )
+        .unwrap();
+
+        let copied_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let copy_fail = Arc::new(AtomicBool::new(false));
+        let shown: Arc<Mutex<Vec<ClipNotice>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let copied_ref = Arc::clone(&copied_paths);
+        let fail_ref = Arc::clone(&copy_fail);
+        let shown_ref = Arc::clone(&shown);
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.system_changes = false;
+        options.first_run_page = false;
+        options.notifier = Box::new(move |_, _, _, _| {
+            Some(Box::new(SpyNotifier {
+                shown: Arc::clone(&shown_ref),
+            }))
+        });
+        options.copy_file = Box::new(move |p| {
+            copied_ref.lock().unwrap().push(p.to_path_buf());
+            if fail_ref.load(Ordering::SeqCst) {
+                Err(snip_output::ClipError::Win(WinError::new("copy failed", 1)))
+            } else {
+                Ok(())
+            }
+        });
+
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.full_screen_check = || FullScreenCheck {
+            state: snip_win::NotificationState::AcceptsNotifications,
+            covers_monitor: false,
+            pointer_hidden: false,
+            pointer_clipped: false,
+            non_game_app: false,
+            monitor: None,
+        };
+
+        let clip = dir.join("data").join("temporary").join("clip-1.mp4");
+
+        // 1. Quiet game stop with auto-save off and successful copy:
+        //    clip goes on the clipboard, interactive notification & duplicate toast are suppressed.
+        app.show_endings(vec![
+            Ending::Copy {
+                path: clip.clone(),
+                temporary: true,
+            },
+            Ending::Saved {
+                path: clip.clone(),
+                thumbnail: None,
+                warning: None,
+                quiet_game: true,
+            },
+        ]);
+        assert_eq!(*copied_paths.lock().unwrap(), vec![clip.clone()]);
+        assert!(
+            shown.lock().unwrap().is_empty(),
+            "quiet_game success must suppress Windows notification"
+        );
+        assert!(
+            app.clip_card().is_none(),
+            "quiet_game success must suppress Corner Preview Card"
+        );
+        assert!(
+            app.toasts_said.is_empty(),
+            "quiet_game with GameHud enabled must not emit a duplicate Copied toast"
+        );
+
+        // 2. Quiet game stop when clipboard copy FAILS: warning must still be shown.
+        copy_fail.store(true, Ordering::SeqCst);
+        app.show_endings(vec![
+            Ending::Copy {
+                path: clip.clone(),
+                temporary: true,
+            },
+            Ending::Saved {
+                path: clip.clone(),
+                thumbnail: None,
+                warning: None,
+                quiet_game: true,
+            },
+        ]);
+        let notices = shown.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1, "copy failure warning must not be hidden");
+        match &notices[0] {
+            ClipNotice::Saved { warning, .. } => {
+                assert_eq!(
+                    *warning,
+                    Some(snip_render::ClipWarning::new(
+                        crate::record_flow::COPY_FAILED_TITLE,
+                        crate::record_flow::COPY_FAILED,
+                    ))
+                );
+            }
+            other => panic!("expected ClipNotice::Saved with COPY_FAILED, got {other:?}"),
+        }
+
+        // 3. TooShort during quiet game: suppressed when GameHud is on, shown when GameHud is off.
+        app.toasts_said.clear();
+        app.show_endings(vec![Ending::Toast {
+            problem: false,
+            text: crate::record_flow::TOO_SHORT,
+            quiet_game: true,
+        }]);
+        assert!(
+            app.toasts_said.is_empty(),
+            "GameHud already shows TooShort when enabled"
+        );
+        app.settings.recording.game_hud = snip_settings::GameHudMode::Off;
+        app.show_endings(vec![Ending::Toast {
+            problem: false,
+            text: crate::record_flow::TOO_SHORT,
+            quiet_game: true,
+        }]);
+        assert_eq!(app.toasts_said, [crate::record_flow::TOO_SHORT]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

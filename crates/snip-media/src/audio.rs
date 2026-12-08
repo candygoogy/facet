@@ -29,9 +29,11 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread,
+    GetThreadPriority, SetEvent, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
-use windows::core::{PCWSTR, implement};
+use windows::core::{PCWSTR, implement, w};
 
 use crate::timeline::{TICKS_PER_SECOND, Ticks};
 
@@ -678,6 +680,59 @@ impl Endpoints for WasapiEndpoints {
     }
 }
 
+/// `GetThreadPriority` return value on failure (`THREAD_PRIORITY_ERROR_RETURN`).
+const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
+
+/// Best-effort MMCSS thread registration (e.g. `"Capture"` or `"Pro Audio"`), falling back
+/// to `THREAD_PRIORITY_ABOVE_NORMAL` when MMCSS refuses or is unavailable. Reverts on drop
+/// on the same thread.
+pub(crate) struct MmcssGuard {
+    mmcss: Option<HANDLE>,
+    prev_priority: Option<THREAD_PRIORITY>,
+}
+
+impl MmcssGuard {
+    /// Registers the current thread with the MMCSS `task` name, or raises its priority to
+    /// Above Normal as a fallback. Never fails.
+    pub(crate) fn enter(task: PCWSTR) -> MmcssGuard {
+        let mut index = 0u32;
+        // SAFETY: `task` is a NUL-terminated static wide string; `index` is a valid out pointer.
+        if let Ok(handle) = unsafe { AvSetMmThreadCharacteristicsW(task, &mut index) } {
+            return MmcssGuard {
+                mmcss: Some(handle),
+                prev_priority: None,
+            };
+        }
+        // SAFETY: pseudo-handle of the current thread; plain calls.
+        let prev_priority = unsafe {
+            let thread = GetCurrentThread();
+            let was = GetThreadPriority(thread);
+            (was != THREAD_PRIORITY_ERROR_RETURN && was < THREAD_PRIORITY_ABOVE_NORMAL.0)
+                .then_some(THREAD_PRIORITY(was))
+                .filter(|_| SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL).is_ok())
+        };
+        MmcssGuard {
+            mmcss: None,
+            prev_priority,
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.mmcss` was returned by `AvSetMmThreadCharacteristicsW` on this
+        // thread; `GetCurrentThread()` is this thread's pseudo-handle.
+        unsafe {
+            if let Some(h) = self.mmcss.take() {
+                let _ = AvRevertMmThreadCharacteristics(h);
+            }
+            if let Some(p) = self.prev_priority.take() {
+                let _ = SetThreadPriority(GetCurrentThread(), p);
+            }
+        }
+    }
+}
+
 /// COM for the current thread (multithreaded apartment), undone on drop if it was done.
 struct Com(bool);
 
@@ -1008,6 +1063,7 @@ fn capture_thread(
     stop_event: &WinEvent,
 ) {
     let _com = Com::mta();
+    let _mmcss = MmcssGuard::enter(w!("Pro Audio"));
     let (client, capture, data_event) = match open_client(source) {
         Ok(c) => c,
         Err(why) => {

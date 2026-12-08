@@ -7,11 +7,11 @@
 //! Facet's.
 
 use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString};
-use snip_settings::AfterStop;
+use snip_settings::{AfterStop, GameHudMode, Shortcuts};
 
 use super::screenshots::{FolderCard, folder_card, select_control};
 use super::{Model, switch_card, switch_card_disabled};
-use crate::widgets::card::{SettingsCard, section_header};
+use crate::widgets::card::{CardGroup, SettingsCard, section_header};
 use crate::widgets::icon::glyph;
 
 /// Distinct Segoe Fluent Icons glyph (`View`) for choosing what opens after a recording stops.
@@ -26,10 +26,38 @@ const AFTER_STOP: [(AfterStop, &str); 2] = [
     (AfterStop::Notify, "Show a notification"),
 ];
 
+/// On-screen indicator modes during a full-screen game recording.
+const GAME_HUD_MODES: [(GameHudMode, &str); 3] = [
+    (GameHudMode::Indicator, "Corner badge"),
+    (GameHudMode::Toast, "Start and stop only"),
+    (GameHudMode::Off, "Off"),
+];
+
+/// The recording shortcut shown in descriptions: the user's extra record key when set,
+/// otherwise the primary record shortcut.
+pub(super) fn active_record_key(shortcuts: &Shortcuts) -> String {
+    match shortcuts.extra_record {
+        Some(extra) => super::spaced(&extra.to_string()),
+        None => super::spaced(&shortcuts.record.to_string()),
+    }
+}
+
+/// Description for the selected full-screen game indicator mode.
+fn game_hud_description(mode: GameHudMode) -> &'static str {
+    match mode {
+        GameHudMode::Indicator => {
+            "Top-right pill on start and stop, then a corner badge while recording"
+        }
+        GameHudMode::Toast => "Top-right pill on start and stop, then hide while playing",
+        GameHudMode::Off => "No on-screen indicator while recording a game",
+    }
+}
+
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let r = &m.settings().recording;
     let off = !r.enabled;
+    let show_game_children = r.game_mode;
     // `fps` is checked to be 30 or 60 when the file is read; this only keeps the list honest.
     let odd_rate = (!FRAME_RATES.iter().any(|(v, _)| *v == r.fps))
         .then(|| SharedString::from(format!("{} frames/second", r.fps)));
@@ -43,10 +71,12 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             title,
             path,
             custom,
-            // `SettingTitle_AutoSaveRecordingsLocation`; with auto-save off, as the
-            // Screenshots page says it.
+            // `SettingTitle_AutoSaveRecordingsLocation`; with auto-save off, reflect when
+            // full-screen game clips still save to the folder.
             line: if r.auto_save {
                 SharedString::new_static("Screen recordings save here")
+            } else if r.game_mode && r.game_always_save {
+                SharedString::new_static("Auto-save is off: only full-screen game clips save here")
             } else {
                 SharedString::new_static("Auto-save is off: recordings are only copied")
             },
@@ -56,19 +86,39 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     );
 
-    // `AutoSaveRecordingsToggle`, disabled when screen recording is off.
-    let auto_save = switch_card_disabled(
-        model,
-        "recording.auto_save",
-        "Automatically save screen recordings",
-        |s| s.recording.auto_save,
-        |s, v| s.recording.auto_save = v,
-        off,
-        cx,
-    )
-    .icon(glyph::SAVE)
-    .tnum()
-    .description("Save to the folder above; off copies to the clipboard for 24 hours");
+    // `AutoSaveRecordingsToggle`. Beside the folder, as Snipping Tool has it; when
+    // auto-save is off and full-screen game mode is on, its game-clips override folds out
+    // directly beneath it so all saving choices live together.
+    let show_game_save = !r.auto_save && r.game_mode;
+    let auto_save = CardGroup::new()
+        .row(
+            switch_card_disabled(
+                model,
+                "recording.auto_save",
+                "Automatically save screen recordings",
+                |s| s.recording.auto_save,
+                |s, v| s.recording.auto_save = v,
+                off,
+                cx,
+            )
+            .icon(glyph::SAVE)
+            .tnum()
+            .description("Save to the folder above; off copies to the clipboard for 24 hours"),
+        )
+        .row_if(
+            switch_card_disabled(
+                model,
+                "recording.game_always_save",
+                "Save full-screen game clips",
+                |s| s.recording.game_always_save,
+                |s, v| s.recording.game_always_save = v,
+                off || !show_game_save,
+                cx,
+            )
+            .dependent()
+            .description("Save game clips to the folder above and copy them; off only copies"),
+            show_game_save,
+        );
 
     let enabled = switch_card(
         model,
@@ -168,6 +218,53 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             off,
         ));
 
+    let game_mode = CardGroup::new()
+        .row(
+            switch_card_disabled(
+                model,
+                "recording.game_mode",
+                "Instant recording in full-screen games",
+                |s| s.recording.game_mode,
+                |s, v| s.recording.game_mode = v,
+                off,
+                cx,
+            )
+            .icon(glyph::GAME)
+            .description(m.recording_game_mode_description()),
+        )
+        .row_if(
+            SettingsCard::new("recording.game_hud.card", "On-screen indicator")
+                .dependent()
+                .disabled(off || !r.game_mode)
+                .description(game_hud_description(r.game_hud))
+                .child(select_control(
+                    model,
+                    "recording.game_hud",
+                    "On-screen indicator",
+                    &GAME_HUD_MODES,
+                    r.game_hud,
+                    |s, v| s.recording.game_hud = v,
+                    None,
+                    None,
+                    off || !r.game_mode,
+                )),
+            show_game_children,
+        )
+        .row_if(
+            switch_card_disabled(
+                model,
+                "recording.game_sound_cue",
+                "Audio cue",
+                |s| s.recording.game_sound_cue,
+                |s, v| s.recording.game_sound_cue = v,
+                off || !r.game_mode,
+                cx,
+            )
+            .dependent()
+            .description("Play a soft tone when recording starts and stops"),
+            show_game_children,
+        );
+
     vec![
         folder,
         enabled.into_any_element(),
@@ -180,5 +277,39 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         pointer.into_any_element(),
         countdown.into_any_element(),
         after_stop.into_any_element(),
+        section_header("Full-screen games", false, cx),
+        game_mode.into_any_element(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use snip_settings::{GameHudMode, Shortcuts};
+
+    use super::{active_record_key, game_hud_description};
+
+    #[test]
+    fn active_record_key_prefers_extra_record_when_set() {
+        let mut shortcuts = Shortcuts::default();
+        assert_eq!(active_record_key(&shortcuts), "Win + Shift + R");
+
+        shortcuts.extra_record = Some("Ctrl+Alt+F10".parse().expect("valid shortcut"));
+        assert_eq!(active_record_key(&shortcuts), "Ctrl + Alt + F10");
+    }
+
+    #[test]
+    fn game_hud_descriptions_match_each_mode() {
+        assert_eq!(
+            game_hud_description(GameHudMode::Indicator),
+            "Top-right pill on start and stop, then a corner badge while recording"
+        );
+        assert_eq!(
+            game_hud_description(GameHudMode::Toast),
+            "Top-right pill on start and stop, then hide while playing"
+        );
+        assert_eq!(
+            game_hud_description(GameHudMode::Off),
+            "No on-screen indicator while recording a game"
+        );
+    }
 }

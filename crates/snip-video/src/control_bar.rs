@@ -523,6 +523,9 @@ pub struct ControlBar {
     tip: Option<(Tooltip, Layer)>,
     tip_presence: Presence,
     tip_backdrop: Backdrop,
+    /// One more paint once the tooltip layer is shown (a flip-model swap chain may show
+    /// nothing presented while its window was hidden).
+    tip_stale: bool,
     hover_time: Duration,
     /// Out while the recorded window is minimised: it leaves and enters again as a bar
     /// ([`BAR`]), gone for input at once.
@@ -655,6 +658,7 @@ impl ControlBar {
             tip: None,
             tip_presence: Presence::new(TIP, look.animate),
             tip_backdrop: Backdrop::new(0.0),
+            tip_stale: false,
             hover_time: snip_win::mouse_hover_time(),
             away: false,
             here: Presence::shown_at_once(BAR, look.animate),
@@ -808,6 +812,8 @@ impl ControlBar {
             if let Err(e) = layer.paint(|p| paint_tooltip_with(p, tip, dark, scale, 1.0, backdrop))
             {
                 tracing::warn!("record bar: tooltip: {e}");
+            } else if layer.shown() {
+                self.tip_stale = false;
             }
         }
         self.stale = true;
@@ -831,13 +837,28 @@ impl ControlBar {
         self.stale = true;
     }
 
-    /// It leaves from `now`.
+    /// It leaves from `now`, returning keyboard focus to the window that had it before.
     pub fn leave(&mut self, now: Instant) {
+        self.leave_with_focus(now, true);
+    }
+
+    /// It leaves from `now`, clearing its own keyboard focus without calling
+    /// `SetForegroundWindow` on the previous window (used when another Facet window, such as
+    /// the clip window, just took the foreground).
+    pub fn leave_keeping_foreground(&mut self, now: Instant) {
+        self.leave_with_focus(now, false);
+    }
+
+    fn leave_with_focus(&mut self, now: Instant, give_focus_back: bool) {
         self.cancel_morph_reveal(true);
         self.presence.set(false, now);
         self.tip_presence.set(false, now);
         self.pressed = None;
-        self.give_back();
+        if give_focus_back {
+            self.give_back();
+        } else {
+            let _ = self.clear_focus();
+        }
     }
 
     /// Whether its window shows (its first visible frame is on screen).
@@ -1043,8 +1064,10 @@ impl ControlBar {
         let spare = &mut self.wins[self.swap.other()];
         spare.surface = spare.host.place(rect, 0.0, NAME, dark)?;
         spare.rect = rect;
-        // It may have been the old window of the last change, which let the pointer through.
-        transient::set_click_through(spare.host.hwnd(), false);
+        // Keep the spare click-through while it shows at alpha 0.0 under the front window;
+        // `Step::Reveal` clears `WS_EX_TRANSPARENT` once the new window actually becomes
+        // visible.
+        transient::set_click_through(spare.host.hwnd(), true);
         if let Some(Step::Prepare { new, under }) = self.swap.begin() {
             let (hwnd, above) = (self.wins[new].host.hwnd(), self.wins[under].host.hwnd());
             (self.show_window)(hwnd, Some(above));
@@ -1068,6 +1091,7 @@ impl ControlBar {
                 Step::Prepare { .. } => {}
                 Step::Reveal(i) => {
                     if let Some(h) = hwnd_of(i) {
+                        transient::set_click_through(h, false);
                         transient::set_opacity(h, f32::from(self.placed.alpha) / 255.0);
                     }
                 }
@@ -1096,6 +1120,7 @@ impl ControlBar {
         };
         transient::set_click_through(old, true);
         let front = self.hwnd();
+        transient::set_click_through(front, false);
         if let Some((_, d)) = self.told {
             announce::describe(front, &d.description(), None);
         }
@@ -1354,22 +1379,30 @@ impl ControlBar {
         self.stale = true;
     }
 
-    /// Gives the keyboard focus back to the window that had it before, if the bar has it:
-    /// on Esc, at its leave, or when it goes away with a minimised window (which is not
-    /// brought back: Windows then picks the next window itself).
-    fn give_back(&mut self) {
+    /// Clears the bar's keyboard focus and returns the window that had the foreground
+    /// before, if any.
+    fn clear_focus(&mut self) -> Option<HWND> {
         let previous = self.previous.take();
-        if self.focus.take().is_none() {
-            return;
-        }
+        self.focus.take()?;
         self.stale = true;
         self.narrate();
-        if let Some(w) = previous {
-            // SAFETY: plain calls; `w` may have closed since, which IsWindow tells.
-            unsafe {
-                if IsWindow(Some(w)).as_bool() && !IsIconic(w).as_bool() {
-                    let _ = SetForegroundWindow(w);
-                }
+        previous
+    }
+
+    /// Gives the keyboard focus back to the window that had it before, if the bar still has
+    /// the foreground: on Esc, at its leave, or when it goes away with a minimised window
+    /// (which is not brought back: Windows then picks the next window itself).
+    fn give_back(&mut self) {
+        let Some(w) = self.clear_focus() else {
+            return;
+        };
+        if !self.ours_in_front() {
+            return;
+        }
+        // SAFETY: plain calls; `w` may have closed since, which IsWindow tells.
+        unsafe {
+            if IsWindow(Some(w)).as_bool() && !IsIconic(w).as_bool() {
+                let _ = SetForegroundWindow(w);
             }
         }
     }
@@ -1415,6 +1448,7 @@ impl ControlBar {
         let tip_on_screen = self.tip.as_ref().is_some_and(|(_, l)| l.shown());
         fade_due(self.shown, &[&self.presence, &self.here], now)
             || fade_due(tip_on_screen, &[&self.tip_presence], now)
+            || self.tip_stale
             || on
                 && !self.away
                 && (self.stale
@@ -1559,6 +1593,7 @@ impl ControlBar {
             self.front().host.hide();
             self.shown = false;
             self.tip = None;
+            self.tip_stale = false;
             return Ok(());
         };
         let (opacity, slide) = (opacity * here_opacity * handover_alpha, slide * here_slide);
@@ -1742,6 +1777,7 @@ impl ControlBar {
                 let (dark, scale, backdrop) = (self.dark, self.scale_percent, &self.tip_backdrop);
                 layer.paint(|p| paint_tooltip_with(p, &local, dark, scale, 1.0, backdrop))?;
                 self.tip = Some((local, layer));
+                self.tip_stale = false;
                 self.tip_presence.set(true, now);
             } else {
                 self.rest = None;
@@ -1752,12 +1788,25 @@ impl ControlBar {
             None if self.tip_presence.shown() => 1.0,
             None => 0.0,
         };
-        if let Some((_, layer)) = self.tip.as_mut() {
+        if let Some((local, layer)) = self.tip.as_mut() {
             if opacity <= 0.0 {
                 layer.hide();
+                self.tip_stale = false;
             } else {
+                if self.tip_stale && layer.shown() {
+                    self.tip_stale = false;
+                    let (dark, scale, backdrop) =
+                        (self.dark, self.scale_percent, &self.tip_backdrop);
+                    layer.paint(|p| paint_tooltip_with(p, local, dark, scale, 1.0, backdrop))?;
+                }
+                let first = !layer.shown();
                 layer.set_opacity(opacity);
                 layer.show();
+                if first {
+                    // Once more at the next frame now that it shows: a flip-model swap
+                    // chain may show nothing presented while its window was hidden.
+                    self.tip_stale = true;
+                }
             }
         }
         Ok(())
@@ -2141,12 +2190,19 @@ mod tests {
         assert!(bar.frame(renderer, at(0), elapsed_ms, 0.0).is_ok());
         assert_eq!(bar.swap.front(), 1 - old, "prepared and painted");
         let (new_hwnd, old_hwnd) = (bar.wins[1 - old].host.hwnd(), bar.wins[old].host.hwnd());
-        assert!(!click_through(new_hwnd) && !click_through(old_hwnd));
+        assert!(
+            click_through(new_hwnd) && !click_through(old_hwnd),
+            "the transparent spare stays click-through until Reveal"
+        );
         assert_eq!(bar.wins[old].rect.right, bar.wins[1 - old].rect.right);
-        for ms in [4, 8] {
-            assert!(bar.needs_frame(at(ms)));
-            assert!(bar.frame(renderer, at(ms), elapsed_ms, 0.0).is_ok());
-        }
+        assert!(bar.needs_frame(at(4)));
+        assert!(bar.frame(renderer, at(4), elapsed_ms, 0.0).is_ok());
+        assert!(
+            !click_through(new_hwnd) && !click_through(old_hwnd),
+            "Reveal clears click-through once the new window is visible"
+        );
+        assert!(bar.needs_frame(at(8)));
+        assert!(bar.frame(renderer, at(8), elapsed_ms, 0.0).is_ok());
         assert!(
             click_through(old_hwnd),
             "the pointer goes to the new window"
@@ -2782,5 +2838,75 @@ mod tests {
             assert!(bar.frame(&renderer, t, ms - 3_000, 0.0).is_ok());
             assert_controls_painted(&mut bar, &format!("slot tick {tick}"));
         }
+    }
+
+    /// The frame that first shows a tooltip asks for one more paint on the next frame (so
+    /// its flip-model swap chain does not stay blank after presenting while hidden); after
+    /// that repaint it settles. Nothing shows: both windows keep a no-op show hook.
+    #[test]
+    fn the_frame_that_shows_a_tooltip_asks_for_a_paint_after_it() {
+        use snip_render::Backend;
+        let Ok(renderer) = Renderer::new(Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let zone = Rect {
+            left: 100,
+            top: 100,
+            right: 1380,
+            bottom: 820,
+        };
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let state = RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: rec_mic(MicState::Off),
+        };
+        let look = Look {
+            dark: true,
+            accent: [215, 120, 0, 255],
+            animate: false,
+        };
+        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
+            panic!("no record bar");
+        };
+        bar.show_window = |_, _| {};
+        let t0 = Instant::now();
+        bar.show(t0);
+        // Show and settle the bar itself first.
+        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        // Prepare a tooltip layer with a no-op show hook so nothing shows on the desktop.
+        let tip_window = Rect {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 40,
+        };
+        let Ok(mut layer) = Layer::new(&renderer, w!("Facet test tooltip"), tip_window) else {
+            panic!("no tooltip layer");
+        };
+        layer.show_window = |_| {};
+        bar.tip = Some((
+            Tooltip {
+                text: "".into(),
+                rect: tip_window,
+            },
+            layer,
+        ));
+        bar.rest = Some((ControlId::RecStop, t0));
+        let hover_at = t0 + bar.hover_time;
+        assert!(bar.tip_due(hover_at));
+        assert!(bar.tip_frame(&renderer, hover_at).is_ok());
+        assert!(bar.tip.as_ref().is_some_and(|(_, l)| l.shown()));
+        assert!(bar.tip_stale, "one more paint once the tooltip shows");
+        assert!(bar.needs_frame(hover_at));
+        assert!(bar.tip_frame(&renderer, hover_at).is_ok());
+        assert!(!bar.tip_stale);
     }
 }

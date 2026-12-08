@@ -94,6 +94,11 @@ pub use controls::{
     paint_volume_flyout, timeline_bar, volume_flyout,
 };
 pub use controls::{DialogContent, content_dialog, paint_content_dialog};
+pub use controls::{
+    GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
+    GameHudClock, GameHudFrame, GameHudMetrics, GameHudOutcome, GameHudPhase, measure_game_hud,
+    paint_game_hud, paint_game_hud_with,
+};
 pub use controls::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
 pub use controls::{
     SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
