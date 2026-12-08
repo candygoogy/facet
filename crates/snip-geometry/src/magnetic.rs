@@ -2,7 +2,6 @@
 //!
 //! Pure geometry and contrast sampling: no unsafe code, no Windows calls.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -365,219 +364,6 @@ fn can_reach_ratio(hits: u32, total: u32, rem: u32, num: u32, den: u32) -> bool 
         >= u64::from(non_hits) * u64::from(num)
 }
 
-/// Maximum cell count for the thread-local generation-stamped luma memo table used during
-/// [`probe_start_axis`] (32,768 `u32` entries = 128 KB max per thread).
-const MAX_AXIS_CACHE_CELLS: usize = 32_768;
-
-/// Thread-local generation-stamped memo table so [`probe_start_axis`] avoids re-sampling the
-/// same pixels across adjacent candidate columns and overlapping strong/subtle/rounded rays
-/// without zero-initializing or heap-allocating on every cursor move.
-struct AxisLumaCache {
-    generation: u16,
-    cells: Vec<u32>,
-}
-
-impl AxisLumaCache {
-    const fn new() -> Self {
-        Self {
-            generation: 0,
-            cells: Vec::new(),
-        }
-    }
-
-    fn prepare(&mut self, len: usize) -> (u32, &mut [u32]) {
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.generation = 1;
-            self.cells.fill(0);
-        }
-        if self.cells.len() < len {
-            self.cells.resize(len, 0);
-        }
-        (u32::from(self.generation) << 16, &mut self.cells[..len])
-    }
-}
-
-thread_local! {
-    static AXIS_LUMA_CACHE: RefCell<AxisLumaCache> = const { RefCell::new(AxisLumaCache::new()) };
-}
-
-/// Memoizing wrapper around `sample_at(b, s)` backed by a generation-stamped 2D slice indexed
-/// by `(s - s_min) * width + (b - b_min)` so adjacent columns `b-3..=b+1` share a cache line.
-struct LumaMemo<'a, F> {
-    b_min: i64,
-    s_min: i64,
-    width: usize,
-    height: usize,
-    gen_tag: u32,
-    cells: Option<&'a mut [u32]>,
-    sample_at: F,
-}
-
-impl<F: Fn(i32, i32) -> Option<u8>> LumaMemo<'_, F> {
-    #[inline]
-    fn sample(&mut self, b: i32, s: i32) -> Option<u8> {
-        if let Some(cells) = self.cells.as_deref_mut() {
-            let ib = i64::from(b) - self.b_min;
-            let is = i64::from(s) - self.s_min;
-            if ib >= 0 && is >= 0 {
-                let (ux, uy) = (ib as usize, is as usize);
-                if ux < self.width && uy < self.height {
-                    let idx = uy * self.width + ux;
-                    let entry = cells[idx];
-                    if (entry & 0xFFFF_0000) == self.gen_tag {
-                        let val = entry & 0xFFFF;
-                        return if val == 0 {
-                            None
-                        } else {
-                            Some((val - 1) as u8)
-                        };
-                    }
-                    let sampled = (self.sample_at)(b, s);
-                    let encoded = match sampled {
-                        Some(v) => u32::from(v) + 1,
-                        None => 0,
-                    };
-                    cells[idx] = self.gen_tag | encoded;
-                    return sampled;
-                }
-            }
-        }
-        (self.sample_at)(b, s)
-    }
-}
-
-#[inline]
-fn strong_strip<F: Fn(i32, i32) -> Option<u8>>(
-    memo: &mut LumaMemo<'_, F>,
-    b: i32,
-    start: i32,
-    len: i32,
-    num: u32,
-    den: u32,
-    strong_thresh: i16,
-) -> bool {
-    let mut pos: u32 = 0;
-    let mut neg: u32 = 0;
-    let mut total: u32 = 0;
-    let step = (len / 48).max(1);
-    let end = start.saturating_add(len);
-    if end <= start {
-        return false;
-    }
-    let max_iters = ((i64::from(end) - i64::from(start) - 1) / i64::from(step) + 1) as u32;
-    if max_iters < 4 {
-        return false;
-    }
-    let prev_b = b.saturating_sub(1);
-    let mut s = start;
-    let mut done: u32 = 0;
-    while s < end {
-        done += 1;
-        if let (Some(a), Some(prev)) = (memo.sample(b, s), memo.sample(prev_b, s)) {
-            total += 1;
-            let diff = i16::from(a) - i16::from(prev);
-            if diff >= strong_thresh {
-                pos += 1;
-            } else if diff <= -strong_thresh {
-                neg += 1;
-            }
-        }
-        let rem = max_iters - done;
-        if total + rem < 4
-            || (!can_reach_ratio(pos, total, rem, num, den)
-                && !can_reach_ratio(neg, total, rem, num, den))
-        {
-            return false;
-        }
-        match s.checked_add(step) {
-            Some(next) => s = next,
-            None => break,
-        }
-    }
-    let coherent = pos.max(neg);
-    total >= 4 && coherent.saturating_mul(den) >= total.saturating_mul(num)
-}
-
-#[inline]
-fn subtle_strip<F: Fn(i32, i32) -> Option<u8>>(
-    memo: &mut LumaMemo<'_, F>,
-    b: i32,
-    start: i32,
-    len: i32,
-    subtle_thresh: i16,
-) -> Option<bool> {
-    let probes = i64::from(len).min(i64::from(SPAN_SUBTLE_SAMPLES));
-    if probes < 8 {
-        return None;
-    }
-    let probes_u = probes as u32;
-    let prev_b = b.saturating_sub(1);
-    let far_b = b.saturating_sub(2);
-    let far3_b = b.saturating_sub(3);
-    let next_b = b.saturating_add(1);
-    let mut pos: u32 = 0;
-    let mut neg: u32 = 0;
-    let mut ridges: u32 = 0;
-    let mut total: u32 = 0;
-    for i in 0..probes {
-        let s = (i64::from(start) + i * (i64::from(len) - 1) / (probes - 1)) as i32;
-        if let (Some(a), Some(prev)) = (memo.sample(b, s), memo.sample(prev_b, s)) {
-            total += 1;
-            let diff1 = i16::from(a) - i16::from(prev);
-            if diff1.abs() >= subtle_thresh {
-                let far = memo.sample(far_b, s);
-                let outer_calm =
-                    far.is_none_or(|f| (i16::from(prev) - i16::from(f)).abs() <= SUBTLE_FLAT_MAX);
-                let is_ridge = memo.sample(next_b, s).is_some_and(|next| {
-                    let back = i16::from(a) - i16::from(next);
-                    back.signum() == diff1.signum() && back.abs() >= subtle_thresh / 2
-                });
-                if outer_calm || is_ridge {
-                    if diff1 > 0 {
-                        pos += 1;
-                    } else {
-                        neg += 1;
-                    }
-                    if is_ridge {
-                        ridges += 1;
-                    }
-                }
-            } else if diff1 != 0
-                && let Some(f) = memo.sample(far_b, s)
-            {
-                let diff2 = i16::from(a) - i16::from(f);
-                let monotonic = (a < prev && prev < f) || (a > prev && prev > f);
-                if monotonic && diff2.abs() >= subtle_thresh {
-                    let far3 = memo.sample(far3_b, s);
-                    let outer_calm = far3
-                        .is_none_or(|f3| (i16::from(f) - i16::from(f3)).abs() <= SUBTLE_FLAT_MAX);
-                    if outer_calm {
-                        if diff2 > 0 {
-                            pos += 1;
-                        } else {
-                            neg += 1;
-                        }
-                    }
-                }
-            }
-        }
-        let rem = probes_u - 1 - i as u32;
-        if total + rem < 8
-            || (!can_reach_ratio(pos, total, rem, 17, 20)
-                && !can_reach_ratio(neg, total, rem, 17, 20))
-        {
-            return None;
-        }
-    }
-    let coherent = pos.max(neg);
-    if total >= 8 && coherent.saturating_mul(20) >= total.saturating_mul(17) {
-        Some(ridges.saturating_mul(2) >= coherent)
-    } else {
-        None
-    }
-}
-
 /// Probes one axis around `coord` for a direct start-point edge (strong or subtle) and, as a
 /// fallback, a rounded-corner offset ray.
 fn probe_start_axis(
@@ -595,156 +381,201 @@ fn probe_start_axis(
     let skip = (sample_len / 2).max(4);
     let subtle_len = (sample_len.saturating_mul(5) / 2).max(20);
 
-    let s_half = i64::from(subtle_len).max(i64::from(skip) + i64::from(sample_len));
-    let b_min = i64::from(coord) - i64::from(reach) - 3;
-    let b_max = i64::from(coord) + i64::from(reach) + 2;
-    let s_min = i64::from(along) - s_half;
-    let s_max = i64::from(along) + s_half;
-    let width = usize::try_from(b_max - b_min + 1).unwrap_or(0);
-    let height = usize::try_from(s_max - s_min + 1).unwrap_or(0);
-    let total_cells = width.saturating_mul(height);
-
-    AXIS_LUMA_CACHE.with(|cache_cell| {
-        let mut cache_borrow = (total_cells > 0 && total_cells <= MAX_AXIS_CACHE_CELLS)
-            .then(|| cache_cell.try_borrow_mut().ok())
-            .flatten();
-        let (gen_tag, cells) = match cache_borrow.as_deref_mut() {
-            Some(cache) => {
-                let (tag, slice) = cache.prepare(total_cells);
-                (tag, Some(slice))
-            }
-            None => (0, None),
-        };
-        let mut memo = LumaMemo {
-            b_min,
-            s_min,
-            width,
-            height,
-            gen_tag,
-            cells,
-            sample_at,
-        };
-
-        // Scan outward by increasing distance from `coord` (`coord - d`, then `coord + d + 1`,
-        // both at distance `d` with the smaller boundary winning ties) so the first strong hit
-        // is guaranteed optimal and we can skip subtle/rounded scans as soon as a closer match
-        // exists.
-        let mut best_subtle: Option<StartHit> = None;
-        let mut best_rounded: Option<StartHit> = None;
-
-        for d in 0..=reach {
-            let cands = [
-                coord.checked_sub(d),
-                coord.checked_add(d).and_then(|v| v.checked_add(1)),
-            ];
-            for b in cands.into_iter().flatten() {
-                // Direct strong edge: centered, forward (+ray), or backward (-ray). Require 80%
-                // coherence so short text strokes and stray icons do not grab the hover preview.
-                let fwd = strong_strip(&mut memo, b, along, sample_len, 4, 5, strong_thresh);
-                let bwd = strong_strip(
-                    &mut memo,
-                    b,
-                    along.saturating_sub(sample_len),
-                    sample_len,
-                    4,
-                    5,
-                    strong_thresh,
-                );
-                let mid = !fwd
-                    && !bwd
-                    && strong_strip(
-                        &mut memo,
-                        b,
-                        along.saturating_sub(half),
-                        sample_len,
-                        4,
-                        5,
-                        strong_thresh,
-                    );
-                if fwd || bwd || mid {
-                    let ray_dir = match (fwd, bwd) {
-                        (true, false) => 1,
-                        (false, true) => -1,
-                        _ => 0,
-                    };
-                    return (
-                        Some(StartHit {
-                            boundary: b,
-                            ray_dir,
-                            is_ridge: false,
-                        }),
-                        None,
-                    );
+    let strong_strip = |b: i32, start: i32, len: i32, num: u32, den: u32| -> bool {
+        let mut pos: u32 = 0;
+        let mut neg: u32 = 0;
+        let mut total: u32 = 0;
+        let step = (len / 48).max(1);
+        let end = start.saturating_add(len);
+        if end <= start {
+            return false;
+        }
+        let max_iters = ((i64::from(end) - i64::from(start) - 1) / i64::from(step) + 1) as u32;
+        if max_iters < 4 {
+            return false;
+        }
+        let prev_b = b.saturating_sub(1);
+        let mut s = start;
+        let mut done: u32 = 0;
+        while s < end {
+            done += 1;
+            if let (Some(a), Some(prev)) = (sample_at(b, s), sample_at(prev_b, s)) {
+                total += 1;
+                let diff = i16::from(a) - i16::from(prev);
+                if diff >= strong_thresh {
+                    pos += 1;
+                } else if diff <= -strong_thresh {
+                    neg += 1;
                 }
+            }
+            let rem = max_iters - done;
+            if total + rem < 4
+                || (!can_reach_ratio(pos, total, rem, num, den)
+                    && !can_reach_ratio(neg, total, rem, num, den))
+            {
+                return false;
+            }
+            match s.checked_add(step) {
+                Some(next) => s = next,
+                None => break,
+            }
+        }
+        let coherent = pos.max(neg);
+        total >= 4 && coherent.saturating_mul(den) >= total.saturating_mul(num)
+    };
 
-                if best_subtle.is_none() {
-                    // Direct subtle UI hairline / divider (centered, forward, or backward).
-                    let sfwd = subtle_strip(&mut memo, b, along, subtle_len, subtle_thresh);
-                    let sbwd = subtle_strip(
-                        &mut memo,
-                        b,
-                        along.saturating_sub(subtle_len),
-                        subtle_len,
-                        subtle_thresh,
-                    );
-                    let smid = if sfwd.is_none() && sbwd.is_none() {
-                        subtle_strip(
-                            &mut memo,
-                            b,
-                            along.saturating_sub(subtle_len / 2),
-                            subtle_len,
-                            subtle_thresh,
-                        )
-                    } else {
-                        None
-                    };
-                    if sfwd.is_some() || sbwd.is_some() || smid.is_some() {
-                        let ray_dir = match (sfwd.is_some(), sbwd.is_some()) {
-                            (true, false) => 1,
-                            (false, true) => -1,
-                            _ => 0,
-                        };
-                        let is_ridge =
-                            sfwd.unwrap_or(false) || sbwd.unwrap_or(false) || smid.unwrap_or(false);
-                        best_subtle = Some(StartHit {
-                            boundary: b,
-                            ray_dir,
-                            is_ridge,
+    let subtle_strip = |b: i32, start: i32, len: i32| -> Option<bool> {
+        let probes = i64::from(len).min(i64::from(SPAN_SUBTLE_SAMPLES));
+        if probes < 8 {
+            return None;
+        }
+        let probes_u = probes as u32;
+        let prev_b = b.saturating_sub(1);
+        let far_b = b.saturating_sub(2);
+        let far3_b = b.saturating_sub(3);
+        let next_b = b.saturating_add(1);
+        let mut pos: u32 = 0;
+        let mut neg: u32 = 0;
+        let mut ridges: u32 = 0;
+        let mut total: u32 = 0;
+        for i in 0..probes {
+            let s = (i64::from(start) + i * (i64::from(len) - 1) / (probes - 1)) as i32;
+            if let (Some(a), Some(prev)) = (sample_at(b, s), sample_at(prev_b, s)) {
+                total += 1;
+                let diff1 = i16::from(a) - i16::from(prev);
+                if diff1.abs() >= subtle_thresh {
+                    let far = sample_at(far_b, s);
+                    let outer_calm = far
+                        .is_none_or(|f| (i16::from(prev) - i16::from(f)).abs() <= SUBTLE_FLAT_MAX);
+                    let is_ridge = sample_at(next_b, s).is_some_and(|next| {
+                        let back = i16::from(a) - i16::from(next);
+                        back.signum() == diff1.signum() && back.abs() >= subtle_thresh / 2
+                    });
+                    if outer_calm || is_ridge {
+                        if diff1 > 0 {
+                            pos += 1;
+                        } else {
+                            neg += 1;
+                        }
+                        if is_ridge {
+                            ridges += 1;
+                        }
+                    }
+                } else if diff1 != 0
+                    && let Some(f) = sample_at(far_b, s)
+                {
+                    let diff2 = i16::from(a) - i16::from(f);
+                    let monotonic = (a < prev && prev < f) || (a > prev && prev > f);
+                    if monotonic && diff2.abs() >= subtle_thresh {
+                        let far3 = sample_at(far3_b, s);
+                        let outer_calm = far3.is_none_or(|f3| {
+                            (i16::from(f) - i16::from(f3)).abs() <= SUBTLE_FLAT_MAX
                         });
-                    } else if best_rounded.is_none() {
-                        // Rounded-corner offset ray: skips up to `skip` px of corner arc.
-                        let rfwd = strong_strip(
-                            &mut memo,
-                            b,
-                            along.saturating_add(skip),
-                            sample_len,
-                            4,
-                            5,
-                            strong_thresh,
-                        );
-                        let rbwd = strong_strip(
-                            &mut memo,
-                            b,
-                            along.saturating_sub(skip).saturating_sub(sample_len),
-                            sample_len,
-                            4,
-                            5,
-                            strong_thresh,
-                        );
-                        if rfwd ^ rbwd {
-                            best_rounded = Some(StartHit {
-                                boundary: b,
-                                ray_dir: if rfwd { 1 } else { -1 },
-                                is_ridge: false,
-                            });
+                        if outer_calm {
+                            if diff2 > 0 {
+                                pos += 1;
+                            } else {
+                                neg += 1;
+                            }
                         }
                     }
                 }
             }
+            let rem = probes_u - 1 - i as u32;
+            if total + rem < 8
+                || (!can_reach_ratio(pos, total, rem, 17, 20)
+                    && !can_reach_ratio(neg, total, rem, 17, 20))
+            {
+                return None;
+            }
         }
+        let coherent = pos.max(neg);
+        if total >= 8 && coherent.saturating_mul(20) >= total.saturating_mul(17) {
+            Some(ridges.saturating_mul(2) >= coherent)
+        } else {
+            None
+        }
+    };
 
-        (best_subtle, best_rounded)
-    })
+    // Scan outward by increasing distance from `coord` (`coord - d`, then `coord + d + 1`,
+    // both at distance `d` with the smaller boundary winning ties) so the first strong hit
+    // is guaranteed optimal and we can skip subtle/rounded scans as soon as a closer match
+    // exists.
+    let mut best_subtle: Option<StartHit> = None;
+    let mut best_rounded: Option<StartHit> = None;
+
+    for d in 0..=reach {
+        let cands = [
+            coord.checked_sub(d),
+            coord.checked_add(d).and_then(|v| v.checked_add(1)),
+        ];
+        for b in cands.into_iter().flatten() {
+            // Direct strong edge: centered, forward (+ray), or backward (-ray). Require 80%
+            // coherence so short text strokes and stray icons do not grab the hover preview.
+            let fwd = strong_strip(b, along, sample_len, 4, 5);
+            let bwd = strong_strip(b, along.saturating_sub(sample_len), sample_len, 4, 5);
+            let mid = !fwd && !bwd && strong_strip(b, along.saturating_sub(half), sample_len, 4, 5);
+            if fwd || bwd || mid {
+                let ray_dir = match (fwd, bwd) {
+                    (true, false) => 1,
+                    (false, true) => -1,
+                    _ => 0,
+                };
+                return (
+                    Some(StartHit {
+                        boundary: b,
+                        ray_dir,
+                        is_ridge: false,
+                    }),
+                    None,
+                );
+            }
+
+            if best_subtle.is_none() {
+                // Direct subtle UI hairline / divider (centered, forward, or backward).
+                let sfwd = subtle_strip(b, along, subtle_len);
+                let sbwd = subtle_strip(b, along.saturating_sub(subtle_len), subtle_len);
+                let smid = if sfwd.is_none() && sbwd.is_none() {
+                    subtle_strip(b, along.saturating_sub(subtle_len / 2), subtle_len)
+                } else {
+                    None
+                };
+                if sfwd.is_some() || sbwd.is_some() || smid.is_some() {
+                    let ray_dir = match (sfwd.is_some(), sbwd.is_some()) {
+                        (true, false) => 1,
+                        (false, true) => -1,
+                        _ => 0,
+                    };
+                    let is_ridge =
+                        sfwd.unwrap_or(false) || sbwd.unwrap_or(false) || smid.unwrap_or(false);
+                    best_subtle = Some(StartHit {
+                        boundary: b,
+                        ray_dir,
+                        is_ridge,
+                    });
+                } else if best_rounded.is_none() {
+                    // Rounded-corner offset ray: skips up to `skip` px of corner arc.
+                    let rfwd = strong_strip(b, along.saturating_add(skip), sample_len, 4, 5);
+                    let rbwd = strong_strip(
+                        b,
+                        along.saturating_sub(skip).saturating_sub(sample_len),
+                        sample_len,
+                        4,
+                        5,
+                    );
+                    if rfwd ^ rbwd {
+                        best_rounded = Some(StartHit {
+                            boundary: b,
+                            ray_dir: if rfwd { 1 } else { -1 },
+                            is_ridge: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    (best_subtle, best_rounded)
 }
 
 /// Nearest vertical edge (`left` or `right - 1`) of any non-empty window whose vertical span
@@ -1740,29 +1571,5 @@ mod tests {
             make_luma(16),
         );
         assert_eq!(fail.x, None);
-    }
-
-    #[test]
-    fn start_probe_memoizes_each_pixel_at_most_once_per_axis() {
-        use std::cell::Cell;
-        use std::collections::HashSet;
-
-        let calls = Cell::new(0usize);
-        let unique = RefCell::new(HashSet::<(i32, i32)>::new());
-        // Flat image: exercises every candidate column across all strong, subtle, and rounded
-        // rays without early-returning on a hit.
-        let hit = probe_start_axis(200, 200, 10, 42, |b, s| {
-            calls.set(calls.get() + 1);
-            unique.borrow_mut().insert((b, s));
-            Some(220)
-        });
-        assert!(hit.0.is_none() && hit.1.is_none());
-        let unique_count = unique.borrow().len();
-        assert!(unique_count > 0);
-        assert_eq!(
-            calls.get(),
-            unique_count,
-            "every pixel in the axis probe window should be sampled at most once"
-        );
     }
 }
