@@ -49,6 +49,10 @@ impl DeleteAsk {
         }
     }
 
+    pub(super) fn visible(&self) -> bool {
+        self.bar.is_some()
+    }
+
     /// Whether the question shows (not closing).
     pub(super) fn asking(&self) -> bool {
         self.resume.is_some() && self.shown.shown()

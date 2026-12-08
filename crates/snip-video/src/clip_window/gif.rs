@@ -145,6 +145,10 @@ impl GifUi {
         self.dialog_backdrop = Backdrop::new(0.0);
     }
 
+    pub(super) fn has_visible_ui(&self) -> bool {
+        self.bar.is_some() || self.dialog.is_some()
+    }
+
     fn running(&self, now: Instant, animate: bool) -> bool {
         self.shown.running(now)
             || self.dialog_shown.running(now)

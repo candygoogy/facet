@@ -23,7 +23,7 @@
 //! after Windows' hover time; the greyed microphone's (its reason) comes from this module's
 //! own hit test, since `Bar::hover` skips it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use snip_geometry::video::even_size;
@@ -396,6 +396,9 @@ thread_local! {
     /// What the bar's windows' procedure heard, for the loop, with the window that heard
     /// it (its handle's value).
     static INPUT: RefCell<Vec<(isize, Input)>> = const { RefCell::new(Vec::new()) };
+    /// The bar HWND currently registered for `WM_MOUSELEAVE` via `TrackMouseEvent` (0 = none),
+    /// avoiding a kernel syscall on every `WM_MOUSEMOVE` (1,000-4,000 Hz on gaming mice).
+    static TRACKING_LEAVE: Cell<isize> = const { Cell::new(0) };
 }
 
 fn point(lp: LPARAM) -> Point {
@@ -414,17 +417,27 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     crate::layer::note_theme_change(msg, lp.0);
     let input = match msg {
         WM_MOUSEMOVE => {
-            let mut track = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our own window.
-            let _ = unsafe { TrackMouseEvent(&mut track) };
+            let raw = hwnd.0 as isize;
+            if TRACKING_LEAVE.with(Cell::get) != raw {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our own window.
+                if unsafe { TrackMouseEvent(&mut track) }.is_ok() {
+                    TRACKING_LEAVE.with(|c| c.set(raw));
+                }
+            }
             Some(Input::Move(point(lp)))
         }
-        WM_MOUSELEAVE => Some(Input::Leave),
+        WM_MOUSELEAVE => {
+            if TRACKING_LEAVE.with(Cell::get) == hwnd.0 as isize {
+                TRACKING_LEAVE.with(|c| c.set(0));
+            }
+            Some(Input::Leave)
+        }
         WM_LBUTTONDOWN => Some(Input::Down(point(lp))),
         WM_LBUTTONUP => Some(Input::Up(point(lp))),
         WM_KEYDOWN => {
@@ -1684,7 +1697,13 @@ impl ControlBar {
             paint_record_bar(&mut p, &view);
             p.finish()
         });
-        let presented = painted.and_then(|()| target.present());
+        let presented = painted.and_then(|()| {
+            if visible && ready {
+                target.present_immediate()
+            } else {
+                target.present()
+            }
+        });
         if presented.is_err() {
             self.broken = true;
         } else if self.shown {

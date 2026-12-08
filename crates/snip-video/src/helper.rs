@@ -1485,9 +1485,12 @@ impl App {
         if let Rec::Running(r) = &self.rec {
             let elapsed_ms = u64::try_from(r.elapsed() / (TICKS_PER_SECOND / 1000)).unwrap_or(0);
             let mic = self.mic.heard(mic_state(r.mic_state()));
-            let changed = mic_of(self.session.state()) != Some(mic);
-            let _ = self.apply(Cmd::Progress { elapsed_ms, mic });
-            if changed {
+            let mic_changed = mic_of(self.session.state()) != Some(mic);
+            let elapsed_changed = elapsed_of(self.session.state()) != Some(elapsed_ms);
+            if mic_changed || elapsed_changed {
+                let _ = self.apply(Cmd::Progress { elapsed_ms, mic });
+            }
+            if mic_changed {
                 let state = self.bar_state();
                 if let Some(b) = &mut self.bar {
                     b.set_state(state, now);
