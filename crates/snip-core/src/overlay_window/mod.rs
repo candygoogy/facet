@@ -92,7 +92,8 @@ mod scan;
 mod shell;
 mod slow_pointer;
 use shell::{
-    DismissMethod, DismissStep, DismissView, Handover, ShellCheck, ShellDismiss, dismiss_step,
+    DismissMethod, DismissStep, DismissView, Handover, ShellAnimHold, ShellCheck, ShellDismiss,
+    dismiss_step,
 };
 mod access_keys;
 mod toolbar_keys;
@@ -1239,6 +1240,8 @@ struct Session {
     /// The dismissal of a shell surface (Start, Search...) the overlay opened under
     /// ([`State::on_shell_timer`]).
     shell: ShellCheck,
+    /// Temporary suppression of Windows' client-area animations while a shell surface closes.
+    shell_anim: Option<ShellAnimHold>,
     /// After that dismissal brought the overlay in front, while the shell hands the
     /// foreground back; ended by [`shell::HANDOVER_GRACE`] or the user's first press or key.
     handover: Option<Handover>,
@@ -3074,6 +3077,7 @@ impl State {
             _priority: priority,
             gpu_priority_before,
             shell: ShellCheck::Idle,
+            shell_anim: None,
             handover: None,
             cursor_trap: (activation == Activation::Unfocused).then(cursor_trap::CursorTrap::new),
             last_pointer: cursor,
@@ -3105,6 +3109,18 @@ impl State {
         let mut focus_window = self.windows.first().map(|w| w.hwnd);
         let unfocused = activation == Activation::Unfocused;
         let showing = Instant::now();
+        let shell_before = (!unfocused && !self.test_mode)
+            .then(|| {
+                let fg_before = (self.foreground)();
+                (fg_before != 0)
+                    .then(|| snip_win::shell_surface_of(fg_before))
+                    .flatten()
+                    .filter(|_| DismissMethod::from_env() != DismissMethod::Off)
+            })
+            .flatten();
+        let mut shell_anim = shell_before.and_then(|_| {
+            snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
+        });
         let show_flags = if unfocused {
             SWP_SHOWWINDOW | SWP_NOACTIVATE
         } else {
@@ -3162,9 +3178,31 @@ impl State {
                 s.shell = ShellCheck::Pending {
                     target: target.0 as isize,
                 };
+                s.shell_anim = shell_anim.take();
                 // SAFETY: our own window; no callback, so WM_TIMER is posted to it. If it
                 // fails, the overlay stays as before, its keys from the hook.
-                unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) };
+                if unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) }
+                    == 0
+                {
+                    s.shell_anim = None;
+                }
+            } else if let Some(mut hold) = shell_anim.take()
+                && let Some(target) = focus_window
+            {
+                let settle_now = Instant::now();
+                hold.settle_from(settle_now);
+                let ms = hold.remaining_ms(settle_now).unwrap_or(1);
+                s.shell_anim = Some(hold);
+                // SAFETY: our own window; no callback, so WM_TIMER is posted to it.
+                if unsafe { SetTimer(Some(target), SHELL_TIMER, ms, None) } == 0 {
+                    s.shell_anim = None;
+                } else {
+                    info!(
+                        surface = shell_before.map(snip_win::ShellSurface::name),
+                        settle_ms = ms,
+                        "overlay: suppressed client-area animations for direct shell-surface dismissal"
+                    );
+                }
             }
         }
         let foreground_done = Instant::now();
@@ -3862,7 +3900,23 @@ impl State {
         let mut notify_activation: Option<Activation> = None;
         let mut d = match s.shell {
             ShellCheck::Idle => {
-                stop();
+                if let Some(hold) = &s.shell_anim {
+                    if hold.ready_to_release(now) {
+                        s.shell_anim = None;
+                        stop();
+                    } else if let Some(ms) = hold.remaining_ms(now) {
+                        // SAFETY: our own window; no callback, so WM_TIMER is posted to it.
+                        if unsafe { SetTimer(Some(hwnd), SHELL_TIMER, ms, None) } == 0 {
+                            s.shell_anim = None;
+                            stop();
+                        }
+                    } else {
+                        s.shell_anim = None;
+                        stop();
+                    }
+                } else {
+                    stop();
+                }
                 return;
             }
             ShellCheck::Pending { target } => {
@@ -3878,6 +3932,7 @@ impl State {
                         );
                     }
                     s.shell = ShellCheck::Idle;
+                    s.shell_anim = None;
                     stop();
                     if !ours {
                         // Refused the foreground over a non-shell window (e.g. an elevated
@@ -3887,9 +3942,14 @@ impl State {
                     }
                     return;
                 };
+                if s.shell_anim.is_none() {
+                    s.shell_anim = snip_win::suppress_client_area_animation()
+                        .map(ShellAnimHold::while_dismissing);
+                }
                 info!(
                     surface = surface.name(),
                     ?method,
+                    anim_suppressed = s.shell_anim.is_some(),
                     "overlay: opened under a shell surface; dismissing it"
                 );
                 // Its keys come from the hook until it is in front ([`watch_step`]'s
@@ -3980,7 +4040,17 @@ impl State {
                     target: d.target,
                     since: now,
                 });
-                stop();
+                if let Some(hold) = s.shell_anim.as_mut() {
+                    hold.settle_from(now);
+                    let ms = hold.remaining_ms(now).unwrap_or(1);
+                    // SAFETY: our own window; no callback, so WM_TIMER is posted to it.
+                    if unsafe { SetTimer(Some(hwnd), SHELL_TIMER, ms, None) } == 0 {
+                        s.shell_anim = None;
+                        stop();
+                    }
+                } else {
+                    stop();
+                }
                 info!(
                     surface = d.surface.name(),
                     method = ?d.method,
@@ -3997,6 +4067,7 @@ impl State {
                     s.shown_over = foreground;
                 }
                 s.shell = ShellCheck::Idle;
+                s.shell_anim = None;
                 stop();
                 info!(
                     surface = d.surface.name(),

@@ -176,3 +176,46 @@ pub(super) struct ShellDismiss {
     /// When the surface was first seen gone (another window, or none, in front).
     pub(super) gone: Option<std::time::Instant>,
 }
+
+/// How long after a shell surface is dismissed (or focus is taken directly from it)
+/// client-area animations stay suppressed, giving `StartMenuExperienceHost.exe` time to
+/// handle its async `WM_ACTIVATE(WA_INACTIVE)` or `VK_ESCAPE` before animations come back.
+pub(super) const ANIMATION_SETTLE: Duration = Duration::from_millis(150);
+
+/// Holds a client-area animation suppression guard across shell-surface dismissal and its
+/// post-dismissal settle grace ([`ANIMATION_SETTLE`]).
+#[derive(Debug)]
+pub(super) struct ShellAnimHold<G = snip_win::ClientAreaAnimationGuard> {
+    _guard: G,
+    restore_at: Option<std::time::Instant>,
+}
+
+impl<G> ShellAnimHold<G> {
+    /// Holds `guard` while a shell-surface dismissal is still running.
+    pub(super) fn while_dismissing(guard: G) -> Self {
+        Self {
+            _guard: guard,
+            restore_at: None,
+        }
+    }
+
+    /// Starts the [`ANIMATION_SETTLE`] grace window from `now`.
+    pub(super) fn settle_from(&mut self, now: std::time::Instant) {
+        self.restore_at = Some(now + ANIMATION_SETTLE);
+    }
+
+    /// Whether the settle grace has elapsed and the guard may be dropped.
+    pub(super) fn ready_to_release(&self, now: std::time::Instant) -> bool {
+        self.restore_at.is_some_and(|at| now >= at)
+    }
+
+    /// Milliseconds remaining until the settle deadline, clamped to at least 1 ms for
+    /// `SetTimer`, or `None` while still dismissing without a deadline.
+    pub(super) fn remaining_ms(&self, now: std::time::Instant) -> Option<u32> {
+        self.restore_at.map(|at| {
+            u32::try_from(at.saturating_duration_since(now).as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1)
+        })
+    }
+}

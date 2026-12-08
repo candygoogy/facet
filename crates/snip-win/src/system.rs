@@ -93,8 +93,12 @@ pub fn set_dpi_awareness() -> Result<(), WinError> {
     }
 }
 
-/// Windows' "Animation effects" setting. True when it cannot be read.
+/// Windows' "Animation effects" setting. True when it cannot be read, or while
+/// [`crate::ClientAreaAnimationGuard`] is temporarily suppressing it on Windows' side.
 pub fn animations_enabled() -> bool {
+    if crate::shell_surface::is_client_area_animation_suppressed() {
+        return true;
+    }
     let mut on = BOOL(1);
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the pointer, which is valid.
     let read = unsafe {

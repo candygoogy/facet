@@ -225,6 +225,8 @@ impl State {
     /// longer handled. The windows still show it.
     fn end_session(&mut self) -> Option<Session> {
         let mut session = self.session.take()?;
+        // Restore client-area animations at once instead of holding them across the exit fade.
+        session.shell_anim = None;
         self.end_slow_pointer();
         self.hover_watch = None;
         // Its words go with it; a result still to come is dropped.
