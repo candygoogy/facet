@@ -199,7 +199,8 @@ pub(crate) fn paint_hint_with(
     if opacity >= 1.0 {
         paint(p);
     } else {
-        p.opacity(opacity, paint);
+        let bounds = RectF::from(t.rect).grow(dip_to_px(48.0, scale_percent) as f32);
+        p.opacity_within(bounds, opacity, paint);
     }
 }
 

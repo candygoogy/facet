@@ -77,6 +77,7 @@ pub(super) struct GainEstimate {
 impl GainEstimate {
     /// A relative report of `dx`, `dy` counts, the pointer at `cursor` as it came; `stuck`
     /// when the pointer is against the desktop's edge in the report's direction.
+    #[cfg(test)]
     pub(super) fn feed(&mut self, dx: i32, dy: i32, cursor: Point, stuck: bool) {
         let Some(from) = self.from.filter(|_| !stuck) else {
             self.restart(cursor);
@@ -94,6 +95,48 @@ impl GainEstimate {
             self.measured = Some(self.measured.map_or(gain, |m| (m + gain) / 2.0));
         }
         self.restart(cursor);
+    }
+
+    /// Whether a gain has been measured for this session.
+    pub(super) fn calibrated(&self) -> bool {
+        self.measured.is_some()
+    }
+
+    /// Like [`GainEstimate::feed`], but queries `cursor` only when starting a span or at a
+    /// [`GAIN_SPAN`] boundary, avoiding per-packet `GetCursorPos` calls on 1-8 kHz mice.
+    pub(super) fn feed_lazy(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        stuck: bool,
+        cursor: impl FnOnce() -> Option<Point>,
+    ) {
+        if stuck {
+            self.forget();
+            return;
+        }
+        let Some(from) = self.from else {
+            if let Some(c) = cursor() {
+                self.restart(c);
+            }
+            return;
+        };
+        self.raw.0 += f64::from(dx);
+        self.raw.1 += f64::from(dy);
+        let raw = self.raw.0.hypot(self.raw.1);
+        if raw < GAIN_SPAN {
+            return;
+        }
+        let Some(c) = cursor() else {
+            self.forget();
+            return;
+        };
+        let moved = f64::from(c.x - from.x).hypot(f64::from(c.y - from.y));
+        let gain = moved / raw;
+        if (GAIN_MIN..=GAIN_MAX).contains(&gain) {
+            self.measured = Some(self.measured.map_or(gain, |m| (m + gain) / 2.0));
+        }
+        self.restart(c);
     }
 
     /// The pointer moved by other means than the mouse (a nudge, slow mode): the span so
@@ -528,18 +571,20 @@ impl State {
         match self.slow.raw(m, ctrl_held) {
             RawStep::Ignore => {}
             RawStep::Measure => {
-                if m.dx == 0 && m.dy == 0 {
+                if (m.dx == 0 && m.dy == 0) || self.slow.gain.calibrated() {
                     return;
                 }
-                let Some(cursor) = (self.pointer_now)() else {
-                    return;
-                };
-                let ahead = Point {
-                    x: cursor.x + m.dx.signum(),
-                    y: cursor.y + m.dy.signum(),
-                };
-                let stuck = self.layout.monitor_at(ahead).is_none();
-                self.slow.gain.feed(m.dx, m.dy, cursor, stuck);
+                let cached = self.session.as_ref().and_then(|s| s.last_pointer);
+                let stuck = cached.is_some_and(|c| {
+                    let ahead = Point {
+                        x: c.x + m.dx.signum(),
+                        y: c.y + m.dy.signum(),
+                    };
+                    self.layout.monitor_at(ahead).is_none()
+                });
+                self.slow
+                    .gain
+                    .feed_lazy(m.dx, m.dy, stuck, self.pointer_now);
             }
             RawStep::Release { ctrl_up } => {
                 self.release_slow();
@@ -669,6 +714,39 @@ mod tests {
         g.forget();
         g.feed(200, 0, Point { x: 9000, y: 0 }, false);
         assert!((g.gain() - 1.0).abs() < 1e-9, "{}", g.gain());
+    }
+
+    #[test]
+    fn lazy_gain_only_queries_cursor_at_span_boundaries() {
+        let mut g = GainEstimate::default();
+        let mut calls = 0u32;
+        let mut cursor = AT;
+        assert!(!g.calibrated());
+        // First packet starts the span (1 query).
+        g.feed_lazy(10, 0, false, || {
+            calls += 1;
+            Some(cursor)
+        });
+        assert_eq!(calls, 1);
+        // 19 intermediate packets stay below GAIN_SPAN (0 queries).
+        for _ in 0..19 {
+            cursor.x += 15;
+            g.feed_lazy(10, 0, false, || {
+                calls += 1;
+                Some(cursor)
+            });
+        }
+        assert_eq!(calls, 1);
+        assert!(!g.calibrated());
+        // 20th packet hits GAIN_SPAN = 200 (1 query -> calibrated at 1.5).
+        cursor.x += 15;
+        g.feed_lazy(10, 0, false, || {
+            calls += 1;
+            Some(cursor)
+        });
+        assert_eq!(calls, 2);
+        assert!(g.calibrated());
+        assert!((g.gain() - 1.5).abs() < 1e-9, "{}", g.gain());
     }
 
     #[test]

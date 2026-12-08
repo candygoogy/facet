@@ -32,7 +32,7 @@ use gpui::{
 use snip_settings::{Edit, Settings};
 use tracing::warn;
 
-use crate::client::SettingsStore;
+use crate::client::{SettingsStore, unknown_folder};
 use crate::settings::{
     PRINT_SCREEN_DESCRIPTION, PRINT_SCREEN_TITLE, START_AT_SIGN_IN, START_AT_SIGN_IN_DESCRIPTION,
     Which, spaced, switch,
@@ -147,6 +147,8 @@ pub struct FirstRunPage {
     body_scroll: ScrollHandle,
     /// Why "Done" could not write the choices.
     problem: Option<SharedString>,
+    /// A "Done" write is currently running on the background executor.
+    writing: bool,
     /// The choices were written: the window's closing writes nothing more.
     written: bool,
     /// When the entrance began: `None` before the first frame, `Some(None)` when there is
@@ -178,6 +180,7 @@ impl FirstRunPage {
             done_focus,
             body_scroll: ScrollHandle::new(),
             problem: None,
+            writing: false,
             written: false,
             entered: None,
             _activation: activation,
@@ -229,21 +232,46 @@ impl FirstRunPage {
         edits
     }
 
-    /// "Done": writes the choices and closes the window; if they cannot be written, says
-    /// so and stays.
+    /// "Done": writes the choices off the UI thread and closes the window; if they cannot be
+    /// written, says so and stays.
     fn done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let edits = self.edits();
-        match self.store.write(&edits, |s| s.general.first_run_done) {
-            Ok(()) => {
-                self.written = true;
-                window.remove_window();
-            }
-            Err(e) => {
-                warn!("first run: choices not written: {e}");
-                self.problem = Some(format!("Couldn\u{2019}t save your choices: {e}").into());
-                cx.notify();
-            }
+        if self.written || self.writing {
+            return;
         }
+        let Some(path) = self.store.path() else {
+            let e = unknown_folder();
+            warn!("first run: choices not written: {e}");
+            self.problem = Some(format!("Couldn\u{2019}t save your choices: {e}").into());
+            cx.notify();
+            return;
+        };
+        let edits = self.edits();
+        self.writing = true;
+        cx.spawn_in(window, async move |page, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    snip_settings::write_values(&path, &edits, |s| s.general.first_run_done)
+                })
+                .await;
+            let _ = page.update_in(cx, |p, window, cx| {
+                p.writing = false;
+                match result {
+                    Ok(written) => {
+                        p.store.settle(Some(written), &[]);
+                        p.store.tell_changed();
+                        p.written = true;
+                        window.remove_window();
+                    }
+                    Err(e) => {
+                        warn!("first run: choices not written: {e}");
+                        p.problem = Some(format!("Couldn\u{2019}t save your choices: {e}").into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// A switch bound to one choice.

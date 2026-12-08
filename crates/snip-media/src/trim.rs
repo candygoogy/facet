@@ -4,6 +4,7 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +12,8 @@ use std::sync::mpsc;
 
 use snip_geometry::Size;
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer2, IMFMediaType,
-    IMFSample, IMFSinkWriter, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer2, IMFMediaBuffer,
+    IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_PD_DURATION,
@@ -45,6 +46,9 @@ const AUDIO_LEAD: Ticks = TICKS_PER_SECOND / 5;
 const AAC_BYTES: [u32; 4] = [12_000, 16_000, 20_000, 24_000];
 /// Decoded NV12 frames buffered between the decoder thread and the encoder thread.
 const DECODE_QUEUE: usize = 4;
+/// Maximum pooled NV12 memory buffers kept across padded `repack` frames (covers `DECODE_QUEUE`
+/// plus async hardware encoder MFT in-flight buffers without unbounded VRAM/RAM growth).
+const REPACK_POOL_CAP: usize = 16;
 
 /// The trimmed copy's name: " (trimmed)" before the extension.
 pub fn trimmed_name(original: &str) -> String {
@@ -846,6 +850,22 @@ fn even_shown_size(t: &IMFMediaType) -> Option<Size> {
     }
 }
 
+/// Returns `true` when `buf` has COM reference count 1, meaning neither a queued `ReadyFrame`
+/// nor the sink writer's async encoder MFT still holds a reference to it.
+///
+/// # Safety
+/// `buf` must be a live `IMFMediaBuffer` created by `MFCreateMemoryBuffer` (atomic refcount).
+unsafe fn is_unique_buffer(buf: &IMFMediaBuffer) -> bool {
+    // SAFETY: `buf` is a live COM interface; `AddRef` followed immediately by `Release` leaves
+    // the atomic refcount unchanged and returns the exact remaining count.
+    unsafe {
+        let raw = buf.as_raw();
+        let vtbl = &buf.vtable().base__;
+        (vtbl.AddRef)(raw);
+        (vtbl.Release)(raw) == 1
+    }
+}
+
 /// The source's video, decoded to NV12 in memory.
 struct VideoIn {
     reader: IMFSourceReader,
@@ -858,11 +878,25 @@ struct VideoIn {
     out: Size,
     /// The current type's layout; `None` until read, and again after a type change.
     layout: Option<Layout>,
+    /// Pooled system-memory NV12 buffers reused once their COM refcount drops back to 1.
+    repack_pool: VecDeque<(u32, IMFMediaBuffer)>,
 }
 
 impl VideoIn {
+    /// Opens the video decoder, preferring hardware MFTs (`MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`)
+    /// and falling back to Windows' software decoder if hardware setup fails.
     fn open(url: &HSTRING) -> Result<VideoIn, MediaError> {
-        let reader = only_stream(url, VIDEO)?;
+        match Self::open_with(url, true) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                tracing::warn!("trim: hardware video decode unavailable ({e}); using software");
+                Self::open_with(url, false)
+            }
+        }
+    }
+
+    fn open_with(url: &HSTRING, hardware: bool) -> Result<VideoIn, MediaError> {
+        let reader = only_stream_with_hw(url, VIDEO, hardware)?;
         // SAFETY: plain Media Foundation calls on objects this function owns.
         unsafe {
             let native = reader
@@ -897,6 +931,7 @@ impl VideoIn {
                 predicted_out,
                 out: Size::default(),
                 layout: None,
+                repack_pool: VecDeque::new(),
             })
         }
     }
@@ -994,10 +1029,27 @@ impl VideoIn {
         }
     }
 
+    /// Acquires a pooled `IMFMediaBuffer` of `len` bytes that is no longer referenced by the
+    /// encoder thread or async MFT, or allocates a fresh one when all pooled buffers are in use.
+    fn acquire_repack_buffer(&mut self, len: u32) -> windows::core::Result<IMFMediaBuffer> {
+        // Drop any stale buffers from an earlier picture size.
+        self.repack_pool.retain(|(size, _)| *size == len);
+        if let Some(pos) = self.repack_pool.iter().position(|(_, buf)| {
+            // SAFETY: every buffer in `repack_pool` was created by `MFCreateMemoryBuffer`.
+            unsafe { is_unique_buffer(buf) }
+        }) && let Some((_, buf)) = self.repack_pool.remove(pos)
+        {
+            return Ok(buf);
+        }
+        // SAFETY: plain Media Foundation allocation for `len` bytes.
+        unsafe { MFCreateMemoryBuffer(len) }
+    }
+
     /// `f` as a tight NV12 sample of the written size (the decoder's padding rows and columns
-    /// left out). Uses O(1) plane-bounds validation and 1- or 2-plane contiguous copies when
-    /// `stride == out.w` (including macroblock-padded `1920x1088 -> 1920x1080`).
-    fn repack(&self, f: &Frame) -> Result<IMFSample, MediaError> {
+    /// left out). Zero-copy wraps already tight-packed buffers (`stride == out.w && full_h ==
+    /// out.h && first == start`) when `GetCurrentLength() == len`, and reuses pooled buffers
+    /// across padded frames instead of allocating per frame.
+    fn repack(&mut self, f: &Frame) -> Result<IMFSample, MediaError> {
         let (full, shown, stride) = f.layout;
         let out = self.out;
         if shown.w < out.w || shown.h < out.h || full.h < out.h {
@@ -1013,8 +1065,8 @@ impl VideoIn {
         let bytes = y_bytes + uv_bytes;
         let len = u32::try_from(bytes).map_err(|_| MediaError::Unsupported("picture too large"))?;
         // SAFETY: the source buffer stays locked while read and the luma and chroma plane
-        // spans are validated against `[begin, end]` before any copy; the new buffer is locked
-        // for `bytes` bytes while written.
+        // spans are validated against `[begin, end]` before any copy; the pooled or new buffer
+        // is uniquely owned and locked for `bytes` bytes while written.
         unsafe {
             let src = f
                 .sample
@@ -1083,7 +1135,20 @@ impl VideoIn {
             }
             let stride_u = stride_u.unwrap_or(0);
             let uv_off = uv_offset.unwrap_or(0);
-            let copied = MFCreateMemoryBuffer(len).and_then(|buf| {
+            // Zero-copy fast-path: when the decoded NV12 buffer is already tightly packed
+            // from byte 0 with exact length `len`, wrap it in a fresh sample without
+            // allocating or copying `bytes` (12.4 MB at 4K).
+            if stride_u == w
+                && full_h == h
+                && first == start
+                && src.GetCurrentLength().ok() == Some(len)
+            {
+                unlock()?;
+                let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
+                s.AddBuffer(&src).map_err(mf("AddBuffer"))?;
+                return Ok(s);
+            }
+            let copied = self.acquire_repack_buffer(len).and_then(|buf| {
                 let mut p = std::ptr::null_mut();
                 buf.Lock(&mut p, None, None)?;
                 if stride_u == w && full_h == h {
@@ -1116,6 +1181,9 @@ impl VideoIn {
             let buf = copied.map_err(mf("NV12 copy"))?;
             let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
             s.AddBuffer(&buf).map_err(mf("AddBuffer"))?;
+            if self.repack_pool.len() < REPACK_POOL_CAP {
+                self.repack_pool.push_back((len, buf));
+            }
             Ok(s)
         }
     }
@@ -1284,10 +1352,30 @@ impl AudioIn {
 
 /// A source reader giving only `stream`.
 fn only_stream(url: &HSTRING, stream: u32) -> Result<IMFSourceReader, MediaError> {
+    only_stream_with_hw(url, stream, false)
+}
+
+/// A source reader giving only `stream`, enabling hardware transforms when `hardware` is true.
+fn only_stream_with_hw(
+    url: &HSTRING,
+    stream: u32,
+    hardware: bool,
+) -> Result<IMFSourceReader, MediaError> {
+    let attrs = if hardware {
+        let a = attributes(1)?;
+        // SAFETY: plain attribute call on an object this function owns.
+        unsafe {
+            a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+                .map_err(mf("source reader attributes"))?;
+        }
+        Some(a)
+    } else {
+        None
+    };
     // SAFETY: plain Media Foundation calls on objects this function owns.
     unsafe {
-        let r =
-            MFCreateSourceReaderFromURL(url, None).map_err(mf("MFCreateSourceReaderFromURL"))?;
+        let r = MFCreateSourceReaderFromURL(url, attrs.as_ref())
+            .map_err(mf("MFCreateSourceReaderFromURL"))?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .map_err(mf("SetStreamSelection"))?;
         r.SetStreamSelection(stream, true)

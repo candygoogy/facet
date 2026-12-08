@@ -57,10 +57,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
     WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -447,13 +448,15 @@ fn hidden_scan_worker() -> Option<&'static mpsc::Sender<HiddenScanJob>> {
 
 /// Whether handling `msg` may change what UI Automation sees of the overlay (its bars,
 /// the focus, the selection), so the provider's model syncs after it. Not after a
-/// `WM_GETOBJECT` (it syncs as it answers), nor after the messages every mouse movement
-/// brings that change nothing it shows: `WM_INPUT` (the slow pointer's raw reports, which
-/// only move the pointer: the `WM_MOUSEMOVE` that follows syncs) and `WM_SETCURSOR` (the
-/// pointer's shape). Up to thousands a second with a fast mouse, each would rebuild the
-/// model while a client listens.
+/// `WM_GETOBJECT` (it syncs as it answers), nor after high-frequency or paint messages that
+/// never rebuild the element tree (`WM_INPUT`, `WM_SETCURSOR`, `WM_MOUSEMOVE`, `WM_TIMER`,
+/// `WM_PAINT`, `WM_NCHITTEST`). Drag-size notifications and Window-mode highlight focus on
+/// `WM_MOUSEMOVE` run through [`State::sync_uia_move`] without rebuilding the tree per packet.
 fn uia_may_change(msg: u32) -> bool {
-    !matches!(msg, WM_GETOBJECT | WM_INPUT | WM_SETCURSOR)
+    !matches!(
+        msg,
+        WM_GETOBJECT | WM_INPUT | WM_SETCURSOR | WM_MOUSEMOVE | WM_TIMER | WM_PAINT | WM_NCHITTEST
+    )
 }
 
 /// The overlay: hidden windows kept ready, shown over a frozen screen.
@@ -1739,6 +1742,9 @@ struct State {
     /// The pointer shape the overlay last set, so a redraw that leaves it as it is skips
     /// asking Windows what is under the pointer.
     cursor_set: Cell<Option<Shape>>,
+    /// True right after `WM_SETCURSOR` updated the cursor so the immediately following
+    /// `WM_MOUSEMOVE`'s `redraw()` skips a duplicate `refresh_cursor()`.
+    cursor_fresh: Cell<bool>,
     /// When the compositor's fades under way are over: [`FADE_TIMER`] ends them then.
     fade_end: Option<Instant>,
     /// How many layers have been painted: for tests, which count the frames a fade costs.
@@ -1878,6 +1884,10 @@ struct State {
     open_address: fn(&str) -> bool,
     /// Shift was held with the last mouse message (`MK_SHIFT`).
     mouse_shift: bool,
+    /// Ctrl state tracked from messages (`MK_CONTROL`, `WM_KEYDOWN`/`WM_KEYUP`, `WM_ACTIVATE`)
+    /// when `selection_magnifier == MagnifierMode::Off` so magnetic snapping never polls
+    /// `GetAsyncKeyState` per `WM_MOUSEMOVE`.
+    mouse_ctrl: bool,
     /// Text recognition: off until Core turns it on from `[text] enabled`. One
     /// for the overlay's life, so a late result of an earlier capture never passes for a
     /// later one's.
@@ -1970,6 +1980,7 @@ impl Overlay {
             session: None,
             exit: None,
             cursor_set: Cell::new(None),
+            cursor_fresh: Cell::new(false),
             fade_end: None,
             paints: 0,
             test_mode: false,
@@ -2043,6 +2054,7 @@ impl Overlay {
             copy_text: |t| copy_text_now("overlay", t),
             open_address: |a| open_address_now("overlay", a),
             mouse_shift: false,
+            mouse_ctrl: false,
             text: TextActions::new(false),
             text_sink: None,
             marks_px: 0,
@@ -3347,6 +3359,7 @@ impl State {
         );
         // Another program may have set the pointer's shape since the last session.
         self.cursor_set.set(None);
+        self.cursor_fresh.set(false);
         let session_mode = match extractor {
             Some(options) => SessionMode::Extractor {
                 options,
@@ -3392,6 +3405,8 @@ impl State {
         // entire desktop including the frozen shell surface dims together instead of leaving
         // a bright cutout that pops dark.
         let defer_entrance = shell_before.is_some();
+        let ctrl_at_open = (self.ctrl_now)();
+        self.mouse_ctrl = ctrl_at_open;
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
             frozen: Some(frozen),
@@ -3404,7 +3419,7 @@ impl State {
             lens: LensMotion::new(self.lens_zoom, animating),
             magnetic,
             loupe_pace: loupe::Pace::default(),
-            ctrl: loupe::CtrlHold::opened((self.ctrl_now)(), Instant::now()),
+            ctrl: loupe::CtrlHold::opened(ctrl_at_open, Instant::now()),
             nudged_until: None,
             lens_pointer: None,
             keyboard_corner: loupe::KeyCorner::default(),
@@ -4345,6 +4360,7 @@ impl State {
             self.start_slow_pointer();
             self.set_activation(Activation::Focused);
             self.cursor_set.set(None);
+            self.cursor_fresh.set(false);
             self.set_cursor();
             info!("overlay: pointer trapped by foreground app; taking focus");
             return;
@@ -4893,11 +4909,20 @@ impl State {
     /// A message to one of the windows; then the slow pointer starts or ends as the
     /// overlay now is.
     fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if !matches!(msg, WM_SETCURSOR | WM_MOUSEMOVE) {
+            self.cursor_fresh.set(false);
+        }
         let result = self.handle_message(hwnd, msg, wp, lp);
-        self.update_slow_pointer();
+        if !matches!(msg, WM_INPUT | WM_SETCURSOR | WM_NCHITTEST | WM_PAINT) {
+            self.update_slow_pointer();
+        }
         // Narrator, once a client asked: a release or a key's end says the size held back.
-        if self.uia.served() && uia_may_change(msg) {
-            self.sync_uia(matches!(msg, WM_LBUTTONUP | WM_KEYUP | WM_SYSKEYUP));
+        if self.uia.served() {
+            if uia_may_change(msg) {
+                self.sync_uia(matches!(msg, WM_LBUTTONUP | WM_KEYUP | WM_SYSKEYUP));
+            } else if msg == WM_MOUSEMOVE {
+                self.sync_uia_move();
+            }
         }
         result
     }
@@ -4997,6 +5022,7 @@ impl State {
             }
             // Activated: Ctrl may have been let go while the overlay had no key messages.
             WM_ACTIVATE => {
+                self.mouse_ctrl = (self.ctrl_now)();
                 self.sync_ctrl();
                 return None;
             }
@@ -5077,11 +5103,15 @@ impl State {
         }
         match msg {
             WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
-                self.set_cursor();
+                if self.set_cursor().is_some() {
+                    self.cursor_fresh.set(true);
+                }
                 Some(LRESULT(1))
             }
             WM_MOUSEMOVE => {
-                self.on_move(at(lp), wp.0 & MK_LBUTTON != 0);
+                let ctrl = wp.0 & MK_CONTROL.0 as usize != 0;
+                self.on_move_with_ctrl(at(lp), wp.0 & MK_LBUTTON != 0, Some(ctrl));
+                self.cursor_fresh.set(false);
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
@@ -5112,6 +5142,7 @@ impl State {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wp.0 as u16;
                 if is_ctrl(vk) {
+                    self.mouse_ctrl = true;
                     self.on_ctrl(true);
                 }
                 if is_alt(vk) {
@@ -5130,6 +5161,7 @@ impl State {
             // Windows enters no menu mode.
             WM_KEYUP | WM_SYSKEYUP => {
                 if is_ctrl(wp.0 as u16) {
+                    self.mouse_ctrl = false;
                     self.on_ctrl(false);
                 }
                 (is_alt(wp.0 as u16) && self.on_alt_up()).then_some(LRESULT(0))
@@ -5232,7 +5264,9 @@ impl State {
         if s.press.is_some() {
             return;
         }
-        let Some(p) = cursor_pos() else { return };
+        let Some(p) = s.last_pointer.or_else(cursor_pos) else {
+            return;
+        };
         let Some(shape) = self.shape_at(Some(p)) else {
             return;
         };
@@ -5254,11 +5288,30 @@ impl State {
     /// message's position may be older than what the compositor's clock last read, and
     /// would bring back the highlight before it), and the pointer is watched on the
     /// compositor's clock from here while it keeps moving ([`State::watch_pointer`]).
+    #[cfg(test)]
     fn on_move(&mut self, p: Point, button_down: bool) {
-        // A release of Ctrl the overlay never saw (a focus loss, or no focus at all) hides
-        // the lens with the next move; a Ctrl held then shows it at once.
-        self.sync_ctrl();
+        self.on_move_with_ctrl(p, button_down, None);
+    }
+
+    fn on_move_with_ctrl(&mut self, p: Point, button_down: bool, msg_ctrl: Option<bool>) {
         let now = Instant::now();
+        // When unfocused, the overlay receives no key messages so poll Ctrl directly. When
+        // focused on a real `WM_MOUSEMOVE`, `MK_CONTROL` in `wParam` gives the live Ctrl state
+        // without calling `GetAsyncKeyState`; direct test calls (`msg_ctrl == None`) still sync.
+        let unfocused = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.activation == Activation::Unfocused);
+        if unfocused {
+            self.sync_ctrl();
+        } else if let Some(ctrl) = msg_ctrl {
+            self.mouse_ctrl = ctrl;
+            if self.session.as_ref().is_some_and(|s| s.ctrl.held() != ctrl) {
+                self.set_ctrl(ctrl, now);
+            }
+        } else {
+            self.sync_ctrl();
+        }
         if self
             .session
             .as_mut()
@@ -5714,8 +5767,9 @@ impl State {
         let now = Instant::now();
         let scale = self.layout.nearest(raw).scale_percent;
         let bounds = self.layout.virtual_bounds();
-        let ctrl_now = (self.ctrl_now)();
         let test_mode = self.test_mode;
+        let magnifier_off = self.selection_magnifier == MagnifierMode::Off;
+        let mouse_ctrl = self.mouse_ctrl;
         let Some(s) = &mut self.session else {
             return (raw, false);
         };
@@ -5724,7 +5778,11 @@ impl State {
             return (raw, changed);
         }
         s.magnetic.last_raw = Some(raw);
-        let ctrl_held = ctrl_now || s.ctrl.held();
+        let ctrl_held = if magnifier_off {
+            mouse_ctrl
+        } else {
+            s.ctrl.held()
+        };
         match trigger {
             SnapTrigger::Move => s.magnetic.gate.record_move(raw, scale, now),
             SnapTrigger::Recheck | SnapTrigger::Release => {
@@ -5974,13 +6032,18 @@ impl State {
         let now = Instant::now();
         let scale = self.layout.nearest(raw).scale_percent;
         let bounds = self.layout.virtual_bounds();
-        let ctrl_now = (self.ctrl_now)();
         let move_cursor = self.move_cursor;
         let test_mode = self.test_mode;
+        let magnifier_off = self.selection_magnifier == MagnifierMode::Off;
+        let mouse_ctrl = self.mouse_ctrl;
         let Some(s) = &mut self.session else {
             return false;
         };
-        let ctrl_held = ctrl_now || s.ctrl.held();
+        let ctrl_held = if magnifier_off {
+            mouse_ctrl
+        } else {
+            s.ctrl.held()
+        };
         if !allow || ctrl_held {
             let changed =
                 s.magnetic.guides.take().is_some() | s.magnetic.hover_visual.take().is_some();
@@ -6166,6 +6229,7 @@ impl State {
         let scale = self.layout.nearest(raw).scale_percent;
         let bounds = self.layout.virtual_bounds();
         let ctrl_now = (self.ctrl_now)();
+        self.mouse_ctrl = ctrl_now;
         let test_mode = self.test_mode;
         let Some(s) = &mut self.session else {
             return raw;
@@ -6429,6 +6493,7 @@ impl State {
     /// Ends a press whose release never came, with the pointer at `p`: a drag of the selection
     /// ends there, as if released, and so does a stroke; a press on a control clicks nothing.
     fn on_lost_release(&mut self, p: Point) {
+        self.cursor_fresh.set(false);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
         let press = s.press.take();
@@ -7082,6 +7147,12 @@ impl State {
                     unified_overlay,
                 } => {
                     if !(quick_markup || unified_overlay) {
+                        if let Some(Ok(found)) =
+                            s.hidden_scan.as_ref().map(mpsc::Receiver::try_recv)
+                        {
+                            s.hidden_scan = None;
+                            s.hidden_scan_clear = found.is_none();
+                        }
                         let drawing = capture_drawing(s);
                         self.finish(OverlayResult::Copy(region, drawing));
                         return;

@@ -42,7 +42,9 @@ use crate::device::{GraphicsDevice, MediaError, SourceFrame, dev_err};
 use crate::encoder::{EncoderKind, MfRuntime, VideoWriter};
 use crate::remux::remux_unless;
 use crate::source::{Interrupter, Source, SourceEvent};
-use crate::timeline::{PauseClock, TICKS_PER_SECOND, TOO_SHORT, Ticks, frame_duration};
+use crate::timeline::{
+    PauseClock, TICKS_PER_SECOND, TOO_SHORT, Ticks, frame_duration, last_time_of,
+};
 
 /// Under this much free space on the clip's disk the recording stops by itself (`DiskFull`).
 pub const MIN_FREE_BYTES: u64 = 500 * 1024 * 1024;
@@ -179,6 +181,11 @@ struct Stamper {
     clock: PauseClock,
     /// Media time at the last pause.
     held: Ticks,
+    /// Mirrors `PauseClock::paused_since` so `capture_time_for_media` can invert media time
+    /// without widening `PauseClock`'s API.
+    paused_since: Option<Ticks>,
+    /// Mirrors `PauseClock::paused_total`.
+    paused_total: Ticks,
     pending: VecDeque<(Ticks, Toggle)>,
     last_event: Ticks,
 }
@@ -189,6 +196,8 @@ impl Stamper {
             start,
             clock: PauseClock::start(start),
             held: 0,
+            paused_since: None,
+            paused_total: 0,
             pending: VecDeque::new(),
             last_event: start,
         }
@@ -216,11 +225,33 @@ impl Stamper {
                     if let Some(m) = self.clock.media_time(at) {
                         self.held = m;
                     }
+                    if self.paused_since.is_none() {
+                        self.paused_since = Some(at.max(self.start));
+                    }
                     self.clock.pause(at);
                 }
-                Toggle::Resume => self.clock.resume(at),
+                Toggle::Resume => {
+                    if let Some(since) = self.paused_since.take() {
+                        self.paused_total += (at - since).max(0);
+                    }
+                    self.clock.resume(at);
+                }
             }
         }
+    }
+
+    /// Earliest capture time whose media time reaches `min_media`, or `None` while paused or
+    /// when pause/resume events are still pending.
+    fn capture_time_for_media(&self, min_media: Ticks) -> Option<Ticks> {
+        if self.clock.is_paused() || !self.pending.is_empty() || min_media < 0 {
+            return None;
+        }
+        let t = self
+            .start
+            .checked_add(self.paused_total)?
+            .checked_add(min_media)?;
+        debug_assert_eq!(self.clock.media_time(t), Some(min_media));
+        Some(t)
     }
 
     /// Media time of capture time `t`; `None` before the start or while paused.
@@ -402,6 +433,16 @@ enum Event<F> {
 trait Feed {
     type Frame;
     fn next(&mut self, timeout_ms: u32) -> Option<Event<Self::Frame>>;
+    /// Like [`Feed::next`], letting the source skip GPU work for frames earlier than
+    /// `min_capture_time`; defaults to `next` for test scripts.
+    fn next_after(
+        &mut self,
+        timeout_ms: u32,
+        min_capture_time: Option<Ticks>,
+    ) -> Option<Event<Self::Frame>> {
+        let _ = min_capture_time;
+        self.next(timeout_ms)
+    }
     /// Like [`Feed::next`] while recording is paused; defaults to `next` for test scripts.
     fn next_paused(&mut self, timeout_ms: u32) -> Option<Event<Self::Frame>> {
         self.next(timeout_ms)
@@ -414,6 +455,14 @@ impl Feed for Source {
 
     fn next(&mut self, timeout_ms: u32) -> Option<Event<SourceFrame>> {
         Source::next(self, timeout_ms).map(map_source_event)
+    }
+
+    fn next_after(
+        &mut self,
+        timeout_ms: u32,
+        min_capture_time: Option<Ticks>,
+    ) -> Option<Event<SourceFrame>> {
+        Source::next_after(self, timeout_ms, min_capture_time).map(map_source_event)
     }
 
     fn next_paused(&mut self, timeout_ms: u32) -> Option<Event<SourceFrame>> {
@@ -692,14 +741,18 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     let on_error = |e: &MediaError| stop_by_itself(failed(e));
     let mut stop: Option<(Ticks, StopReason)> = gone.and_then(&stop_by_itself);
     // Writes one frame at most once per frame slot, as the writer would.
-    let mut write = |out: &mut O, f: &F::Frame, media: Ticks| -> Result<(), MediaError> {
+    let mut write = |out: &mut O,
+                     last_slot: &mut Option<i64>,
+                     f: &F::Frame,
+                     media: Ticks|
+     -> Result<(), MediaError> {
         let slot = ((i128::from(media.max(0)) * fps + tps / 2) / tps) as i64;
         if last_slot.is_some_and(|l| slot <= l) {
             return Ok(());
         }
         if out.frame(f, media)? {
             written += 1;
-            last_slot = Some(slot);
+            *last_slot = Some(slot);
             first_frame_at.get_or_insert(F::capture_time(f) - start);
         } else {
             dropped += 1;
@@ -713,7 +766,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     let mut late_media: Ticks = 0;
     if let Some(h) = held.take() {
         opened = true;
-        if let Err(e) = write(out, &h, 0)
+        if let Err(e) = write(out, &mut last_slot, &h, 0)
             && stop.is_none()
         {
             stop = stop_by_itself(failed(&e));
@@ -746,7 +799,21 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         let event = if st.clock.is_paused() {
             feed.next_paused(timeout_ms)
         } else {
-            feed.next(timeout_ms)
+            // Once frame 0 is written and a post-start frame has been seen, frames earlier
+            // than the next open slot's minimum capture time would only be dropped by
+            // `slot <= last_slot` below; pass that floor so `Source` skips their GPU work.
+            let min_capture_time = if opened
+                && ctx.fps > 0
+                && latest.as_ref().is_some_and(|l| F::capture_time(l) >= start)
+            {
+                last_slot
+                    .and_then(|last| u64::try_from(last).ok())
+                    .and_then(|last| last_time_of(last, ctx.fps).checked_add(1))
+                    .and_then(|next_media| st.capture_time_for_media(next_media))
+            } else {
+                None
+            };
+            feed.next_after(timeout_ms, min_capture_time)
         };
         // A pause, resume or stop asked while the source waited counts before this frame is
         // stamped.
@@ -769,7 +836,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
                 } else if !opened {
                     // No frame had come by the start: this one is frame 0.
                     opened = true;
-                    let wrote = write(out, &f, 0);
+                    let wrote = write(out, &mut last_slot, &f, 0);
                     latest = Some(f);
                     wrote
                 } else if t < start {
@@ -778,7 +845,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
                     // start, so it follows frame 0 at the next frame slot. Older ones go.
                     if latest.as_ref().is_some_and(|l| F::capture_time(l) < t) {
                         late_media += frame_ticks;
-                        let wrote = write(out, &f, late_media);
+                        let wrote = write(out, &mut last_slot, &f, late_media);
                         latest = Some(f);
                         wrote
                     } else {
@@ -786,7 +853,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
                     }
                 } else {
                     let wrote = match st.media_time(t) {
-                        Some(m) => write(out, &f, m),
+                        Some(m) => write(out, &mut last_slot, &f, m),
                         None => Ok(()),
                     };
                     latest = Some(f);
@@ -817,7 +884,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     let duration = st.elapsed_at(at);
     if !st.clock.is_paused()
         && let Some(f) = latest
-        && let Err(e) = write(out, &f, (duration - frame_ticks).max(0))
+        && let Err(e) = write(out, &mut last_slot, &f, (duration - frame_ticks).max(0))
     {
         tracing::warn!("the last frame was not written: {e}");
     }
@@ -1834,6 +1901,40 @@ mod tests {
         let mut paused = Stamper::new(0);
         paused.push(2 * S, Toggle::Pause);
         assert_eq!(paused.elapsed_at(5 * S), 2 * S);
+    }
+
+    #[test]
+    fn stamper_capture_time_for_media_matches_next_slot_boundary_across_pauses() {
+        let start = 10 * S;
+        let mut st = Stamper::new(start);
+        let fps = 60u8;
+        let fps_i = i128::from(fps);
+        let tps = i128::from(TICKS_PER_SECOND);
+        let slot_of = |m: Ticks| ((i128::from(m.max(0)) * fps_i + tps / 2) / tps) as i64;
+
+        // Running with no pauses: exact boundary for slot 0 -> slot 1.
+        let min_m = last_time_of(0, fps) + 1;
+        let min_t = st.capture_time_for_media(min_m).unwrap();
+        assert_eq!(slot_of(st.media_time(min_t - 1).unwrap()), 0);
+        assert_eq!(slot_of(st.media_time(min_t).unwrap()), 1);
+
+        // Pending pause disables pre-skip until applied.
+        st.push(start + 2 * S, Toggle::Pause);
+        assert_eq!(st.capture_time_for_media(min_m), None);
+
+        // While paused, returns None.
+        assert_eq!(st.media_time(start + 3 * S), None);
+        assert_eq!(st.capture_time_for_media(min_m), None);
+
+        // After a 2 s pause is resumed and applied, capture_time_for_media shifts by +2 s.
+        st.push(start + 4 * S, Toggle::Resume);
+        assert_eq!(st.media_time(start + 5 * S), Some(3 * S));
+        let slot = slot_of(3 * S);
+        let next_m = last_time_of(slot as u64, fps) + 1;
+        let next_t = st.capture_time_for_media(next_m).unwrap();
+        assert_eq!(next_t, start + 2 * S + next_m);
+        assert_eq!(slot_of(st.media_time(next_t - 1).unwrap()), slot);
+        assert_eq!(slot_of(st.media_time(next_t).unwrap()), slot + 1);
     }
 
     /// Sound devices that are all off, on a clock the test sets.

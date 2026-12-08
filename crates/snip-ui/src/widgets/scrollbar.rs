@@ -498,6 +498,28 @@ impl ScrollBarState {
             next_deadline,
         }
     }
+
+    /// Returns a read-only snapshot when all animation ramps are settled (zero active
+    /// interpolation), letting [`ScrollBar::render`] avoid mutating its entity on idle frames.
+    fn settled_snapshot(&self) -> Option<ScrollBarSnapshot> {
+        if self.visibility.started.is_some()
+            || self.expand.started.is_some()
+            || self.chrome_opacity.started.is_some()
+        {
+            return None;
+        }
+        let next_deadline = [self.expand_at, self.contract_at, self.hide_at]
+            .into_iter()
+            .flatten()
+            .min();
+        Some(ScrollBarSnapshot {
+            visibility: self.visibility.to,
+            expand: self.expand.to,
+            chrome_opacity: self.chrome_opacity.to,
+            is_animating: false,
+            next_deadline,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,58 +685,98 @@ impl RenderOnce for ScrollBar {
             return div().id(self.id).size_0();
         }
 
-        let now = cx.background_executor().now();
-        let reduced = cx.reduce_motion();
         let handle_h = f32::from(self.handle.bounds().size.height);
 
-        let (snapshot, bounds_h, hover_part, interaction) = model.update(cx, |m, cx| {
-            if m.epoch != self.reset_key {
-                m.reset(self.reset_key, Some(offset_y));
-            }
-
-            match m.last_offset {
-                None => m.last_offset = Some(offset_y),
-                Some(prev) if (offset_y - prev).abs() > OFFSET_EPSILON => {
-                    m.last_offset = Some(offset_y);
-                    m.state.on_scroll(now, reduced);
-                }
-                Some(_) => {}
-            }
-
-            let snap = m.state.sample(now, reduced);
-
-            // Schedule one single wakeup timer if waiting on a delay (never per-frame polling).
-            if snap.is_animating {
-                m.timer_task = None;
-                m.timer_deadline = None;
-            } else if let Some(deadline) = snap.next_deadline {
-                let needs_new =
-                    m.timer_deadline.is_none_or(|d| deadline < d) || m.timer_task.is_none();
-                if needs_new {
-                    let wait = deadline.saturating_duration_since(now);
-                    m.timer_deadline = Some(deadline);
-                    m.timer_task = Some(cx.spawn_in(window, async move |weak, cx| {
-                        cx.background_executor().timer(wait).await;
-                        let _ = weak.update_in(cx, |m, window, _| {
-                            m.timer_deadline = None;
-                            m.timer_task = None;
-                            window.refresh();
-                        });
-                    }));
-                }
+        // Read-only fast-path when epoch, scroll offset, animations and scheduled timer are
+        // unchanged: avoids unconditional `model.update()` mutations on idle renders.
+        let fast = {
+            let m = model.read(cx);
+            if m.epoch == self.reset_key
+                && m.last_offset
+                    .is_some_and(|prev| (offset_y - prev).abs() <= OFFSET_EPSILON)
+            {
+                m.state.settled_snapshot().and_then(|snap| {
+                    let timer_ok = match snap.next_deadline {
+                        None => m.timer_task.is_none() && m.timer_deadline.is_none(),
+                        Some(deadline) => {
+                            let now = cx.background_executor().now();
+                            now < deadline
+                                && m.timer_task.is_some()
+                                && m.timer_deadline.is_some_and(|d| d <= deadline)
+                        }
+                    };
+                    if timer_ok {
+                        let measured_h = f32::from(m.bounds.size.height);
+                        let h = if measured_h > 0.0 {
+                            measured_h
+                        } else {
+                            handle_h
+                        };
+                        Some((snap, h, m.hover_part, m.interaction))
+                    } else {
+                        None
+                    }
+                })
             } else {
-                m.timer_task = None;
-                m.timer_deadline = None;
+                None
             }
+        };
 
-            let measured_h = f32::from(m.bounds.size.height);
-            let h = if measured_h > 0.0 {
-                measured_h
-            } else {
-                handle_h
-            };
-            (snap, h, m.hover_part, m.interaction)
-        });
+        let (snapshot, bounds_h, hover_part, interaction) = match fast {
+            Some(values) => values,
+            None => {
+                let now = cx.background_executor().now();
+                let reduced = cx.reduce_motion();
+                model.update(cx, |m, cx| {
+                    if m.epoch != self.reset_key {
+                        m.reset(self.reset_key, Some(offset_y));
+                    }
+
+                    match m.last_offset {
+                        None => m.last_offset = Some(offset_y),
+                        Some(prev) if (offset_y - prev).abs() > OFFSET_EPSILON => {
+                            m.last_offset = Some(offset_y);
+                            m.state.on_scroll(now, reduced);
+                        }
+                        Some(_) => {}
+                    }
+
+                    let snap = m.state.sample(now, reduced);
+
+                    // Schedule one single wakeup timer if waiting on a delay (never per-frame polling).
+                    if snap.is_animating {
+                        m.timer_task = None;
+                        m.timer_deadline = None;
+                    } else if let Some(deadline) = snap.next_deadline {
+                        let needs_new =
+                            m.timer_deadline.is_none_or(|d| deadline < d) || m.timer_task.is_none();
+                        if needs_new {
+                            let wait = deadline.saturating_duration_since(now);
+                            m.timer_deadline = Some(deadline);
+                            m.timer_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                                cx.background_executor().timer(wait).await;
+                                let _ = weak.update_in(cx, |m, window, _| {
+                                    m.timer_deadline = None;
+                                    m.timer_task = None;
+                                    window.refresh();
+                                });
+                            }));
+                        }
+                    } else {
+                        m.timer_task = None;
+                        m.timer_deadline = None;
+                    }
+
+                    let measured_h = f32::from(m.bounds.size.height);
+                    let h = if measured_h > 0.0 {
+                        measured_h
+                    } else {
+                        handle_h
+                    };
+                    (snap, h, m.hover_part, m.interaction)
+                })
+            }
+        };
 
         if max_scroll <= SCROLLABLE_EPSILON {
             return div().id(self.id).size_0();

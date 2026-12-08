@@ -217,6 +217,9 @@ impl Painter<'_> {
             Ok(g) => g,
             Err(e) => return self.fail(win("render: glow outline")(e)),
         };
+        let Some(outline) = self.build_polylines(&[points], true) else {
+            return;
+        };
         let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: rect(around),
             geometricMask: ManuallyDrop::new(Some(outside)),
@@ -236,7 +239,7 @@ impl Painter<'_> {
         for &(half, alpha) in bands {
             let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
             if a > 0 && half > 0.0 {
-                self.polyline(points, 2.0 * half, [b, g, r, a], true);
+                self.stroke_path_round(&outline, 2.0 * half, [b, g, r, a]);
             }
         }
         self.layers -= 1;

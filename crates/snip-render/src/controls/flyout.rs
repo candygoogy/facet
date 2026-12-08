@@ -762,7 +762,8 @@ pub(crate) fn paint_flyout_in(
                 return;
             }
             let dy = flyout_offset(f, slide);
-            p.translate(0.0, dy, |p| p.opacity(opacity, paint));
+            let bounds = RectF::from(f.rect).grow(dip_to_px(48.0, f.scale_percent) as f32);
+            p.translate(0.0, dy, |p| p.opacity_within(bounds, opacity, paint));
         }
         None => paint(p),
     }

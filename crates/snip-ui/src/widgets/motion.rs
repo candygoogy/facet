@@ -696,7 +696,7 @@ impl RenderOnce for InlineReveal {
 
 /// `now` while there is one, else the value last given under `id`: what a block that goes
 /// keeps showing while it folds or fades away.
-pub fn kept<T: Clone + 'static>(
+pub fn kept<T: Clone + PartialEq + 'static>(
     id: &ElementId,
     now: Option<T>,
     window: &mut Window,
@@ -705,7 +705,9 @@ pub fn kept<T: Clone + 'static>(
     let last = window.use_keyed_state(ElementId::from((id.clone(), "kept")), cx, |_, _| None::<T>);
     match now {
         Some(value) => {
-            last.update(cx, |last, _| *last = Some(value.clone()));
+            if last.read(cx).as_ref() != Some(&value) {
+                last.update(cx, |last, _| *last = Some(value.clone()));
+            }
             Some(value)
         }
         None => last.read(cx).clone(),

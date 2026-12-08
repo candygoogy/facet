@@ -178,7 +178,7 @@ pub(crate) struct Element {
     /// Its shortcut, from the tooltip's brackets ("Ctrl + C").
     pub accelerator: Option<&'static str>,
     /// Its access key, as Windows writes a key tip sequence ("Alt, E, R").
-    pub access_key: Option<String>,
+    pub access_key: Option<&'static str>,
     pub role: Role,
     /// For a toggle or a menu item: on or not.
     pub checked: Option<bool>,
@@ -316,13 +316,27 @@ fn role_of(c: &Control, group: Group, dropdown: bool) -> (Role, Option<bool>) {
 }
 
 /// An access key as Windows writes a key tip sequence: "Alt, Q", "Alt, E, R".
-fn access_key_text(keys: &str) -> String {
-    let mut s = String::from("Alt");
-    for k in keys.chars() {
-        s.push_str(", ");
-        s.push(k);
+fn access_key_text(keys: &str) -> Option<&'static str> {
+    match keys {
+        "A" => Some("Alt, A"),
+        "B" => Some("Alt, B"),
+        "C" => Some("Alt, C"),
+        "ER" => Some("Alt, E, R"),
+        "H" => Some("Alt, H"),
+        "M" => Some("Alt, M"),
+        "P" => Some("Alt, P"),
+        "Q" => Some("Alt, Q"),
+        "R" => Some("Alt, R"),
+        "S" => Some("Alt, S"),
+        "TC" => Some("Alt, T, C"),
+        "TE" => Some("Alt, T, E"),
+        "TQ" => Some("Alt, T, Q"),
+        "TY" => Some("Alt, T, Y"),
+        "U" => Some("Alt, U"),
+        "V" => Some("Alt, V"),
+        "X" => Some("Alt, X"),
+        _ => None,
     }
-    s
 }
 
 fn element(c: &Control, group: Group, parent: usize, video: bool, bar: &Bar) -> Element {
@@ -341,7 +355,7 @@ fn element(c: &Control, group: Group, parent: usize, video: bool, bar: &Bar) -> 
         help: (c.id == ControlId::QuickMarkup).then_some("Use shortcut"),
         accelerator,
         access_key: (group != Group::Menu)
-            .then(|| access_keys(c.id).map(access_key_text))
+            .then(|| access_keys(c.id).and_then(access_key_text))
             .flatten(),
         role,
         checked,
@@ -902,9 +916,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 UIA_NamePropertyId => variant_str(&e.name),
                 UIA_HelpTextPropertyId => e.help.map(variant_str).unwrap_or_default(),
                 UIA_AcceleratorKeyPropertyId => e.accelerator.map(variant_str).unwrap_or_default(),
-                UIA_AccessKeyPropertyId => {
-                    e.access_key.as_deref().map(variant_str).unwrap_or_default()
-                }
+                UIA_AccessKeyPropertyId => e.access_key.map(variant_str).unwrap_or_default(),
                 UIA_AutomationIdPropertyId => variant_str(&automation_id(e.key)),
                 UIA_IsEnabledPropertyId => variant_bool(e.enabled),
                 UIA_IsKeyboardFocusablePropertyId => variant_bool(e.role.focusable() && e.enabled),
@@ -1166,6 +1178,32 @@ impl Uia {
         false
     }
 
+    /// The window id last announced as focused in Window mode, if any.
+    pub(crate) fn focused_window_id(&self) -> Option<u64> {
+        match self.said.focus {
+            Some(Key::Window(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Announces the selection size during a pointer drag at most once per [`ANNOUNCE_EVERY`],
+    /// without rebuilding the element tree or locking the shared model.
+    pub(crate) fn update_size(&mut self, size: Option<SelSize>, now: Instant) {
+        let Some(s) = self.sizes.changed(size, now) else {
+            return;
+        };
+        let Some((_, r)) = self.roots.first() else {
+            return;
+        };
+        notify(
+            r,
+            &s.text(),
+            NotificationKind_Other,
+            NotificationProcessing_MostRecent,
+            "SelectionAreaChanged",
+        );
+    }
+
     /// The key of the element `uid` names now, for a [`WM_UIA_ACT`].
     pub(crate) fn key_of(&self, uid: i32) -> Option<Key> {
         let m = self.shared.lock().ok()?;
@@ -1402,7 +1440,7 @@ mod tests {
         assert!(t.elements[1..].iter().all(|e| e.parent == Some(0)));
         let mode = get(&t, "Snipping Area Drop-down Menu");
         assert_eq!((mode.role, mode.expanded), (Role::ComboBox, Some(false)));
-        assert_eq!(mode.access_key.as_deref(), Some("Alt, A"));
+        assert_eq!(mode.access_key, Some("Alt, A"));
         let quick = get(&t, "Quick mark-up");
         assert_eq!((quick.role, quick.checked), (Role::Toggle, Some(true)));
         assert_eq!(quick.accelerator, Some("Ctrl + E"));
@@ -1418,7 +1456,7 @@ mod tests {
             .unwrap();
         assert_eq!((close.role, close.rect), (Role::Button, drawn.rect));
         assert_eq!(close.accelerator, Some("Esc"));
-        assert_eq!(close.access_key.as_deref(), Some("Alt, X"));
+        assert_eq!(close.access_key, Some("Alt, X"));
         assert_eq!(t.focus, None);
     }
 
@@ -1506,8 +1544,8 @@ mod tests {
         assert_eq!(t.elements[top].name, MARKUP_TOOLBAR);
         let pen = get(&t, "Ballpoint pen");
         assert_eq!((pen.role, pen.checked), (Role::Toggle, Some(true)));
-        assert_eq!(pen.access_key.as_deref(), Some("Alt, B"));
-        assert_eq!(get(&t, "Eraser").access_key.as_deref(), Some("Alt, E, R"));
+        assert_eq!(pen.access_key, Some("Alt, B"));
+        assert_eq!(get(&t, "Eraser").access_key, Some("Alt, E, R"));
         assert_eq!(get(&t, "Highlighter").checked, Some(false));
         let undo = get(&t, "Undo");
         assert_eq!((undo.enabled, undo.accelerator), (false, Some("Ctrl + Z")));
@@ -1540,7 +1578,7 @@ mod tests {
             .expect("Start recording button in UIA tree");
         assert_eq!(t.elements[rec].name, "Start recording");
         assert_eq!(t.elements[rec].role, Role::Button);
-        assert_eq!(t.elements[rec].access_key.as_deref(), Some("Alt, V"));
+        assert_eq!(t.elements[rec].access_key, Some("Alt, V"));
         assert!(t.elements[rec].enabled);
     }
 
@@ -1677,7 +1715,7 @@ mod tests {
         let t = tree(&inputs(Some(&cap), None, false));
         let btn = get(&t, "Text extractor");
         assert_eq!(btn.role, Role::Button);
-        assert_eq!(btn.access_key.as_deref(), Some("Alt, T, E"));
+        assert_eq!(btn.access_key, Some("Alt, T, E"));
 
         let ext = snip_render::extractor_bar(&monitor(), false, true, false, true);
         let t = tree(&inputs(Some(&ext), None, false));

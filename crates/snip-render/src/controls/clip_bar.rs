@@ -731,7 +731,31 @@ pub(crate) fn opening_above(
                 return;
             }
             let dy = ((1.0 - slide.clamp(0.0, 1.0)) * px_f(FLYOUT_SLIDE_DIP, scale)).round();
-            p.translate(0.0, dy, |p| p.opacity(opacity, paint));
+            p.translate(0.0, dy, |p| {
+                let bounds = RectF::from(p.area_shown().unwrap_or_default());
+                p.opacity_within(bounds, opacity, paint);
+            });
+        }
+    }
+}
+
+/// Like [`opening_above`], bounding the opacity layer to `bounds`.
+fn opening_above_within(
+    p: &mut Painter<'_>,
+    bounds: RectF,
+    motion: &Motion,
+    scale: u32,
+    paint: impl FnOnce(&mut Painter<'_>),
+) {
+    match motion.flyout_parts() {
+        None => paint(p),
+        Some((opacity, slide)) => {
+            let opacity = opacity.clamp(0.0, 1.0);
+            if opacity <= 0.0 {
+                return;
+            }
+            let dy = ((1.0 - slide.clamp(0.0, 1.0)) * px_f(FLYOUT_SLIDE_DIP, scale)).round();
+            p.translate(0.0, dy, |p| p.opacity_within(bounds, opacity, paint));
         }
     }
 }
@@ -773,7 +797,8 @@ impl VolumeFlyout {
     ) {
         let scale = self.bar.scale_percent;
         let fades = glyph_fade.into_iter().collect::<Vec<_>>();
-        opening_above(p, look.motion, scale, |p| {
+        let bounds = RectF::from(self.bar.rect).grow(px_f(48.0, scale));
+        opening_above_within(p, bounds, look.motion, scale, |p| {
             let t = theme(look.dark);
             paint_panel(p, self.bar.rect, scale, look);
             for c in &self.bar.controls {

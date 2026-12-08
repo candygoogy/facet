@@ -63,8 +63,6 @@ const CHECK_EVERY: Duration = Duration::from_millis(50);
 /// While recording is paused, keep `latest` fresh at most this often so paused GPU
 /// copy/HDR-shader bandwidth drops ~97% without losing a static screen change on Resume.
 const PAUSED_KEEP_EVERY: Duration = Duration::from_millis(500);
-/// How often a running capture re-checks whether HDR toggled on its monitor.
-const COLOUR_CHECK_EVERY: Duration = Duration::from_millis(500);
 /// Lower bound for `GraphicsCaptureSession::SetMinUpdateInterval` (1 ms in 100 ns ticks):
 /// values below ~1 ms can make DWM fall back to default throttling on Windows 11 24H2+.
 const MIN_UPDATE_INTERVAL_TICKS: i64 = 10_000;
@@ -267,6 +265,24 @@ fn scrgb_white(c: Colours) -> f32 {
     }
 }
 
+/// Whether `follow()` should re-query display HDR state (`colours_of`, which runs
+/// `QueryDisplayConfig`): only when the capture's size changed or a captured window moved
+/// onto a different monitor, never on a periodic timer on the capture thread.
+pub(crate) fn should_recheck_colours(size_changed: bool, monitor_changed: bool) -> bool {
+    size_changed || monitor_changed
+}
+
+/// Whether a captured frame at `frame_time` can skip GPU copy / HDR shader work because it
+/// falls before the recorder's next open frame slot (`min_capture_time`). The first frame
+/// (`!has_last`) is never skipped.
+pub(crate) fn should_skip_frame(
+    has_last: bool,
+    min_capture_time: Option<Ticks>,
+    frame_time: Ticks,
+) -> bool {
+    has_last && min_capture_time.is_some_and(|min| frame_time < min)
+}
+
 /// What the source sees of its target at one check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Observed {
@@ -378,8 +394,6 @@ pub struct Source {
     kind: Kind,
     /// What the pool asks for now.
     colours: Colours,
-    /// When `colours_of` was last polled for mid-recording HDR changes.
-    last_colour_check: Instant,
     pool_size: SizeInt32,
     video: Size,
     /// The frame textures with their render-target views.
@@ -645,7 +659,6 @@ impl Source {
             closed,
             kind,
             colours,
-            last_colour_check: Instant::now(),
             pool_size,
             video,
             ring,
@@ -669,18 +682,35 @@ impl Source {
     /// window is minimised, captured frames are dropped and a wait that ends gives the last
     /// frame again.
     pub fn next(&mut self, timeout_ms: u32) -> Option<SourceEvent> {
+        self.next_after(timeout_ms, None)
+    }
+
+    /// Like [`Source::next`], skipping GPU copy and HDR shader work for frames whose
+    /// `SystemRelativeTime` is earlier than `min_capture_time` (duplicate frame slots that
+    /// the recorder would drop), while still closing each frame and tracking resizes and
+    /// monitor moves. The first frame is never skipped.
+    pub(crate) fn next_after(
+        &mut self,
+        timeout_ms: u32,
+        min_capture_time: Option<Ticks>,
+    ) -> Option<SourceEvent> {
         self.last_paused_copy = None;
-        self.next_inner(timeout_ms, false)
+        self.next_inner(timeout_ms, false, min_capture_time)
     }
 
     /// Like [`Source::next`] while recording is paused: drains the WGC pool and tracks
     /// window/monitor changes while skipping GPU copy and HDR shader passes on almost all
     /// frames (keeping at most 1 snapshot per [`PAUSED_KEEP_EVERY`]).
     pub(crate) fn next_paused(&mut self, timeout_ms: u32) -> Option<SourceEvent> {
-        self.next_inner(timeout_ms, true)
+        self.next_inner(timeout_ms, true, None)
     }
 
-    fn next_inner(&mut self, timeout_ms: u32, paused: bool) -> Option<SourceEvent> {
+    fn next_inner(
+        &mut self,
+        timeout_ms: u32,
+        paused: bool,
+        min_capture_time: Option<Ticks>,
+    ) -> Option<SourceEvent> {
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
             if let Some(notice) = self.check() {
@@ -697,21 +727,35 @@ impl Source {
                     let _ = frame.Close();
                     continue;
                 }
+                let content = frame.ContentSize();
                 if paused
                     && self
                         .last_paused_copy
                         .is_some_and(|t| t.elapsed() < PAUSED_KEEP_EVERY)
                 {
-                    let content = frame.ContentSize().ok();
                     let _ = frame.Close();
-                    if let Some(c) = content
+                    if let Ok(c) = content
                         && let Err(e) = self.follow(c)
                     {
                         tracing::warn!("paused frame pool follow failed: {e}");
                     }
                     continue;
                 }
-                let made = self.take(&frame);
+                let time = frame.SystemRelativeTime();
+                if !paused
+                    && time.as_ref().is_ok_and(|t| {
+                        should_skip_frame(self.last.is_some(), min_capture_time, t.Duration)
+                    })
+                {
+                    let _ = frame.Close();
+                    if let Ok(c) = content
+                        && let Err(e) = self.follow(c)
+                    {
+                        tracing::warn!("skipped frame pool follow failed: {e}");
+                    }
+                    continue;
+                }
+                let made = self.take(&frame, content, time);
                 let _ = frame.Close();
                 match made {
                     Ok(Some(f)) => {
@@ -802,13 +846,15 @@ impl Source {
 
     /// Makes a video frame of a captured one (`None` when it holds nothing to show), then
     /// remakes the pool if the content's size or the window's monitor changed.
-    fn take(&mut self, frame: &Direct3D11CaptureFrame) -> Result<Option<SourceFrame>, MediaError> {
+    fn take(
+        &mut self,
+        frame: &Direct3D11CaptureFrame,
+        content: windows::core::Result<SizeInt32>,
+        time: windows::core::Result<TimeSpan>,
+    ) -> Result<Option<SourceFrame>, MediaError> {
         let err = |context: &'static str| move |e: windows::core::Error| dev_err(context, &e);
-        let content = frame.ContentSize().map_err(err("ContentSize"))?;
-        let time = frame
-            .SystemRelativeTime()
-            .map_err(err("SystemRelativeTime"))?
-            .Duration;
+        let content = content.map_err(err("ContentSize"))?;
+        let time = time.map_err(err("SystemRelativeTime"))?.Duration;
         let surface = frame.Surface().map_err(err("Surface"))?;
         let access: IDirect3DDxgiInterfaceAccess = surface
             .cast()
@@ -826,7 +872,7 @@ impl Source {
         Ok(made)
     }
 
-    /// After a frame: the monitor's HDR state or the content's size may have changed.
+    /// After a frame: the content's size or a captured window's monitor may have changed.
     fn follow(&mut self, content: SizeInt32) -> Result<(), MediaError> {
         let size = if content.Width > 0 && content.Height > 0 {
             content
@@ -834,21 +880,19 @@ impl Source {
             self.pool_size
         };
         let size_changed = size != self.pool_size;
-        let periodic = self.last_colour_check.elapsed() >= COLOUR_CHECK_EVERY;
         let mut want = self.colours;
         match &mut self.kind {
             Kind::Zone { on, .. } => {
-                if size_changed || periodic {
-                    self.last_colour_check = Instant::now();
+                if should_recheck_colours(size_changed, false) {
                     want = colours_of(*on);
                 }
             }
             Kind::Window { hwnd, on } => {
                 // SAFETY: a plain query.
                 let now_on = unsafe { MonitorFromWindow(*hwnd, MONITOR_DEFAULTTONEAREST) };
-                if now_on != *on || size_changed || periodic {
+                let monitor_changed = now_on != *on;
+                if should_recheck_colours(size_changed, monitor_changed) {
                     *on = now_on;
-                    self.last_colour_check = Instant::now();
                     want = colours_of(now_on);
                 }
             }
@@ -1198,5 +1242,26 @@ mod tests {
         assert!(min_update_interval(240).Duration >= MIN_UPDATE_INTERVAL_TICKS);
         // Defensive: fps = 0 never panics or divides by zero.
         assert_eq!(min_update_interval(0).Duration, TICKS_PER_SECOND / 2);
+    }
+
+    #[test]
+    fn duplicate_slot_skip_never_drops_first_frame_and_respects_boundary() {
+        // First frame (`has_last == false`) is never skipped even if earlier than min time.
+        assert!(!should_skip_frame(false, Some(100_000), 0));
+        assert!(!should_skip_frame(false, Some(100_000), 99_999));
+        // Without a slot floor, nothing is skipped.
+        assert!(!should_skip_frame(true, None, 0));
+        // Duplicate-slot frames strictly before `min_capture_time` skip GPU copy/shader work.
+        assert!(should_skip_frame(true, Some(100_000), 99_999));
+        assert!(!should_skip_frame(true, Some(100_000), 100_000));
+        assert!(!should_skip_frame(true, Some(100_000), 120_000));
+    }
+
+    #[test]
+    fn colour_recheck_only_triggers_on_size_or_monitor_change() {
+        assert!(!should_recheck_colours(false, false));
+        assert!(should_recheck_colours(true, false));
+        assert!(should_recheck_colours(false, true));
+        assert!(should_recheck_colours(true, true));
     }
 }

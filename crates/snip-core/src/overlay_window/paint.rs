@@ -951,7 +951,9 @@ impl State {
     /// ([`vblank_guard::VblankClock::input_frame_due`]): there the move presents as other
     /// input does, so the display, which refreshes when the frame comes, follows the mouse.
     pub(super) fn redraw(&mut self) {
-        self.refresh_cursor();
+        if !self.cursor_fresh.replace(false) {
+            self.refresh_cursor();
+        }
         let frame_driven = self.frame_driven();
         for w in &mut self.windows {
             w.stale = true;

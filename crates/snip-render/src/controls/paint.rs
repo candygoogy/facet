@@ -71,6 +71,9 @@ const SELECTED_BAR_DIP: (f32, f32, f32) = (10.0, 3.0, 16.0);
 /// How far a panel's shadow reaches past its edges, in DIPs: the part of the menu's shadow
 /// shown while it is revealed.
 pub(super) const SHADOW_REACH_DIP: f32 = 32.0;
+/// Generous layer reach around a panel (shadow + focus ring + stroke), in DIPs, for
+/// bounding [`Painter::opacity_within`] layers.
+const PANEL_LAYER_REACH_DIP: f32 = 48.0;
 
 /// One shadow layer in DIPs: down, blur standard deviation (half the CSS blur), colour.
 pub(crate) type ShadowDip = (f32, f32, [u8; 4]);
@@ -569,10 +572,71 @@ pub fn bar_appearing(
             if e.opacity >= 1.0 {
                 p.translate(0.0, dy, paint);
             } else {
-                p.translate(0.0, dy, |p| p.opacity(e.opacity.clamp(0.0, 1.0), paint));
+                p.translate(0.0, dy, |p| {
+                    let bounds = RectF::from(p.area_shown().unwrap_or_default());
+                    p.opacity_within(bounds, e.opacity.clamp(0.0, 1.0), paint);
+                });
             }
         }
     }
+}
+
+/// Like [`bar_appearing`], bounding the opacity layer to `bounds` (the bar's panel and
+/// shadow/menu reach) so Direct2D allocates a panel-sized layer instead of a full-target one.
+fn bar_appearing_within(
+    p: &mut Painter<'_>,
+    bounds: RectF,
+    scale_percent: u32,
+    e: Option<Entrance>,
+    paint: impl FnOnce(&mut Painter<'_>),
+) {
+    match e {
+        None => paint(p),
+        Some(e) if e.opacity <= 0.0 => {}
+        Some(e) => {
+            let slide = dip_to_px(TOOLBAR_SLIDE_DIP, scale_percent) as f32;
+            let dy = -((1.0 - e.slide.clamp(0.0, 1.0)) * slide).round();
+            if e.opacity >= 1.0 {
+                p.translate(0.0, dy, paint);
+            } else {
+                p.translate(0.0, dy, |p| {
+                    p.opacity_within(bounds, e.opacity.clamp(0.0, 1.0), paint);
+                });
+            }
+        }
+    }
+}
+
+/// Conservative layer bounds for `bar` (panel, any active morph/menu/menu-ghost, and shadow).
+fn bar_layer_bounds(bar: &Bar, motion: &Motion) -> RectF {
+    let mut r = RectF::from(bar.rect);
+    if let Some(morph) = motion.bar_morph.as_ref().filter(|mo| mo.of(bar)) {
+        let p = morph.panel(bar);
+        r = RectF {
+            left: r.left.min(p.left),
+            top: r.top.min(p.top),
+            right: r.right.max(p.right),
+            bottom: r.bottom.max(p.bottom),
+        };
+    }
+    if bar.menu.open {
+        let m = RectF::from(bar.menu.rect);
+        r = RectF {
+            left: r.left.min(m.left),
+            top: r.top.min(m.top),
+            right: r.right.max(m.right),
+            bottom: r.bottom.max(m.bottom),
+        };
+    } else if let Some((ghost, _)) = &motion.menu_ghost {
+        let m = RectF::from(ghost.rect);
+        r = RectF {
+            left: r.left.min(m.left),
+            top: r.top.min(m.top),
+            right: r.right.max(m.right),
+            bottom: r.bottom.max(m.bottom),
+        };
+    }
+    r.grow(dip_to_px(PANEL_LAYER_REACH_DIP, bar.scale_percent) as f32)
 }
 
 /// A window's own bar (the capture bar, the colour picker's) at a moment of `motion`: the
@@ -590,7 +654,8 @@ pub(crate) fn paint_main_bar(
     under: Option<&Under<'_>>,
 ) {
     if let Some((ghost, e)) = &motion.bar_ghost {
-        bar_appearing(p, ghost.scale_percent, Some(*e), |p| {
+        let bounds = bar_layer_bounds(ghost, &Motion::SETTLED);
+        bar_appearing_within(p, bounds, ghost.scale_percent, Some(*e), |p| {
             paint_bar_moving(
                 p,
                 ghost,
@@ -606,7 +671,8 @@ pub(crate) fn paint_main_bar(
     if motion.bar_away {
         return;
     }
-    bar_appearing(p, bar.scale_percent, motion.bar_entrance, |p| {
+    let bounds = bar_layer_bounds(bar, motion);
+    bar_appearing_within(p, bounds, bar.scale_percent, motion.bar_entrance, |p| {
         paint_bar_moving(p, bar, dark, accent, focus, motion, backdrop, under);
     });
 }
@@ -1266,7 +1332,8 @@ impl Painting<'_> {
             None => self.menu(p, menu, icon_style),
         };
         if opacity < 1.0 {
-            p.opacity(opacity, paint);
+            let bounds = RectF::from(menu.rect).grow(self.px(PANEL_LAYER_REACH_DIP));
+            p.opacity_within(bounds, opacity, paint);
         } else {
             paint(p);
         }

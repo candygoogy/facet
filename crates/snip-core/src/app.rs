@@ -81,9 +81,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, KillTimer, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PBT_APMSUSPEND,
     PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
     RegisterClassExW, SetTimer, SetWindowTextW, TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT,
-    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_QUIT, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1564,6 +1564,12 @@ const FAST_READ_POLL_WINDOW: Duration = Duration::from_millis(2);
 /// returns at once or reports the lost device.
 const READ_LIMIT: Duration = Duration::from_secs(1);
 
+/// High-frequency pointer messages whose per-packet `App::drain()` is deferred to the end of
+/// the `PeekMessageW` burst loop in [`App::animation_turn`] and [`App::pump`].
+fn is_high_freq_pointer_msg(msg: u32) -> bool {
+    matches!(msg, WM_INPUT | WM_MOUSEMOVE | WM_SETCURSOR)
+}
+
 /// How `App::run` paces between non-blocking GPU readback polls when nothing is animating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadPoll {
@@ -2626,13 +2632,23 @@ impl App {
         }
         let mut msg = MSG::default();
         let mut messages = 0u32;
+        let mut needs_drain = false;
         // SAFETY: `msg` is a live local; messages of this thread only.
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             if msg.message == WM_QUIT {
                 return false;
             }
-            self.handle_message(&msg);
+            self.dispatch_message(&msg);
+            if is_high_freq_pointer_msg(msg.message) {
+                needs_drain = true;
+            } else {
+                self.drain();
+                needs_drain = false;
+            }
             messages = messages.saturating_add(1);
+        }
+        if needs_drain {
+            self.drain();
         }
         let handling = woke.elapsed();
         if messages_only || self.quit {
@@ -2683,7 +2699,10 @@ impl App {
             if msg.message == WM_QUIT {
                 return false;
             }
-            self.handle_message(&msg);
+            self.dispatch_message(&msg);
+            if !is_high_freq_pointer_msg(msg.message) {
+                self.drain();
+            }
         }
         self.drain();
         true
@@ -2818,7 +2837,7 @@ impl App {
         MAILBOX.set(None);
     }
 
-    fn handle_message(&mut self, msg: &MSG) {
+    fn dispatch_message(&mut self, msg: &MSG) {
         let ours = msg.hwnd == self.hwnd;
         let wake = ours && msg.message == WM_SNIP_WAKE;
         if ours && msg.message == WM_TIMER && msg.wParam.0 == WARM_TIMER {
@@ -2838,6 +2857,10 @@ impl App {
                 DispatchMessageW(msg);
             }
         }
+    }
+
+    fn handle_message(&mut self, msg: &MSG) {
+        self.dispatch_message(msg);
         self.drain();
     }
 
@@ -4058,42 +4081,35 @@ impl App {
     }
 
     fn finish_capture(&mut self, result: OverlayResult, frozen: Frozen) {
-        if let Some(choices) = self.overlay.as_ref().and_then(Overlay::last_choices) {
-            self.remembered = Some(choices);
-            self.write_choices(choices);
-        }
-        if let Some(on) = self
+        let choices = self.overlay.as_ref().and_then(Overlay::last_choices);
+        let copy_on_click = self
             .overlay
             .as_mut()
-            .and_then(Overlay::take_copy_on_click_change)
-        {
-            self.remember_copy_on_click(on);
-        }
-        if let Some(options) = self
+            .and_then(Overlay::take_copy_on_click_change);
+        let extractor = self
             .overlay
             .as_mut()
-            .and_then(Overlay::take_extractor_change)
-        {
-            self.remember_extractor(options);
-        }
-        // Before the recording's job is made from the settings.
-        if let Some(sound) = self
+            .and_then(Overlay::take_extractor_change);
+        let record_sound = self
             .overlay
             .as_mut()
-            .and_then(Overlay::take_record_sound_change)
-        {
-            self.remember_record_sound(sound);
-        }
-        if let Some(times) = self
+            .and_then(Overlay::take_record_sound_change);
+        let magnifier_hint = self
             .overlay
             .as_mut()
-            .and_then(Overlay::take_magnifier_hint_change)
-        {
-            self.remember_magnifier_hint(times);
-        }
-        let (region, drawing, save_as) = match result {
-            OverlayResult::Cancelled => return,
+            .and_then(Overlay::take_magnifier_hint_change);
+        let skip_hidden_scan = self
+            .overlay
+            .as_ref()
+            .is_some_and(Overlay::hidden_scan_was_clear);
+
+        match result {
+            OverlayResult::Cancelled => {}
             OverlayResult::Record(selection) => {
+                // Before the recording's job is made from the settings.
+                if let Some(sound) = record_sound {
+                    self.remember_record_sound(sound);
+                }
                 let (from_start_bar, bar_reveal_delay_ms, quiet_game, countdown_override) =
                     self.overlay.as_mut().map_or((true, 0, false, None), |o| {
                         (
@@ -4115,24 +4131,62 @@ impl App {
                     }
                     info!(?why, "record: not started");
                 }
+                self.persist_overlay_choices(
+                    choices,
+                    copy_on_click,
+                    extractor,
+                    None,
+                    magnifier_hint,
+                );
                 return;
             }
-            OverlayResult::Copy(r, d) => (r, d, false),
-            OverlayResult::SaveAs(r, d) => (r, d, true),
+            OverlayResult::Copy(region, drawing) => {
+                self.deliver(region, drawing, false, frozen, true, skip_hidden_scan);
+            }
+            OverlayResult::SaveAs(region, drawing) => {
+                self.deliver(region, drawing, true, frozen, true, skip_hidden_scan);
+            }
             OverlayResult::ColorCopied { text, at } => {
                 self.copy_colour(&text, at);
-                return;
             }
             OverlayResult::TextCopied { text, at } => {
                 self.copy_extracted_text(&text, at);
-                return;
             }
-        };
-        let skip_hidden_scan = self
-            .overlay
-            .as_ref()
-            .is_some_and(Overlay::hidden_scan_was_clear);
-        self.deliver(region, drawing, save_as, frozen, true, skip_hidden_scan);
+        }
+        // Defer synchronous TOML settings writes until after GPU readback / clipboard handoff.
+        self.persist_overlay_choices(
+            choices,
+            copy_on_click,
+            extractor,
+            record_sound,
+            magnifier_hint,
+        );
+    }
+
+    fn persist_overlay_choices(
+        &mut self,
+        choices: Option<(Mode, bool)>,
+        copy_on_click: Option<bool>,
+        extractor: Option<ExtractorOptions>,
+        record_sound: Option<(bool, bool)>,
+        magnifier_hint: Option<u8>,
+    ) {
+        if let Some(choices) = choices {
+            self.remembered = Some(choices);
+            self.write_choices(choices);
+        }
+        if let Some(on) = copy_on_click {
+            self.remember_copy_on_click(on);
+        }
+        if let Some(options) = extractor {
+            self.remember_extractor(options);
+        }
+        if let Some(sound) = record_sound {
+            self.remember_record_sound(sound);
+        }
+        if let Some(times) = magnifier_hint {
+            self.remember_magnifier_hint(times);
+        }
     }
 
     /// The colour picker's "Copy on click" toggle changed (on the overlay's bar or an
@@ -4597,24 +4651,12 @@ impl App {
             ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
         ));
         self.preview = None;
-        let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
-        // Once the copy is under way, so it waits for nothing. Skip when the overlay's
-        // background monitor scan already confirmed no capture-hiding windows on the desktop.
-        last.hidden = if r.skip_hidden_scan {
-            None
-        } else {
-            hidden_from_capture(r.bounds)
-        };
+        let last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
         self.last = Some(last);
         let format = self.settings.screenshots.format;
+        let ask_where = matches!(plan, FilePlan::AskWhere);
         match plan {
-            FilePlan::Nothing => {}
-            FilePlan::AskWhere => {
-                let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
-                if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
-                    self.queue_save(id, SaveTarget::Exact(path), format);
-                }
-            }
+            FilePlan::Nothing | FilePlan::AskWhere => {}
             FilePlan::AutoInto(folder) => {
                 let name = file_name(Kind::Screenshot, local_now(), extension(format));
                 self.queue_save(id, SaveTarget::Auto { folder, name }, format);
@@ -4624,6 +4666,20 @@ impl App {
                 if let Some(last) = &mut self.last {
                     last.save_failed = Some((SaveFailure::FolderMissing, reason));
                 }
+            }
+        }
+        // Once the copy and any auto-save are under way, so neither waits for window enumeration.
+        // Skip when the overlay's background monitor scan already confirmed no capture-hiding
+        // windows on the desktop.
+        if !r.skip_hidden_scan
+            && let Some(last) = self.last.as_mut().filter(|l| l.id == id)
+        {
+            last.hidden = hidden_from_capture(r.bounds);
+        }
+        if ask_where {
+            let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
+            if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
+                self.queue_save(id, SaveTarget::Exact(path), format);
             }
         }
         self.show_preview();

@@ -1155,10 +1155,36 @@ fn a_new_dim_or_no_earlier_frame_paints_everything() {
     let m = frame.motion();
     let now = footprint(&frame.view(&backdrop, &m));
     assert_eq!(changed_parts(None, &now), Changed::Whole);
+    // With DComp handling the rectangular dim bands (`painted_dim == false`), a dim fade
+    // dirties only the marks-layer panels/shadows that depend on dim, not the whole monitor.
     let mut dimmer = frame.view(&backdrop, &m);
     dimmer.dim = 0.3;
+    let dim_change = changed_parts(Some(&footprint(&dimmer)), &now);
+    let Changed::Parts(dim_parts) = dim_change else {
+        panic!("expected partial dirty rects on DComp dim fade, got {dim_change:?}");
+    };
+    assert!(!dim_parts.is_empty());
+    assert!(
+        dim_parts
+            .iter()
+            .all(|p| p.intersect(&frame.bar.rect).is_some()),
+        "only the acrylic capture bar should dirty on a no-selection dim fade: {dim_parts:?}"
+    );
+    // With a selected freeform shape (`painted_dim == true`), dim is painted into the marks
+    // layer so changing dim still repaints the whole monitor.
+    let freeform = Frame::new(Mode::Freeform, Vec::new()).pointer(&[
+        Pointer::Down(at(300, 300)),
+        Pointer::Move(at(600, 280)),
+        Pointer::Move(at(700, 500)),
+        Pointer::Move(at(400, 600)),
+        Pointer::Up(at(280, 450)),
+    ]);
+    let fm = freeform.motion();
+    let freeform_now = footprint(&freeform.view(&backdrop, &fm));
+    let mut freeform_dimmer = freeform.view(&backdrop, &fm);
+    freeform_dimmer.dim = 0.3;
     assert_eq!(
-        changed_parts(Some(&footprint(&dimmer)), &now),
+        changed_parts(Some(&footprint(&freeform_dimmer)), &freeform_now),
         Changed::Whole
     );
 }

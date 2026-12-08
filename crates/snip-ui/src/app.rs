@@ -220,13 +220,21 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
                         let Some((open, attach)) = cx.update(|cx| take_ask(ask, cx)) else {
                             continue;
                         };
-                        if let Some(attach) = attach {
+                        let settings = if let Some(attach) = attach {
+                            let read = cx.background_executor().spawn(async {
+                                let read = SettingsStore::read_ahead();
+                                measure::stamp("settings_read");
+                                read
+                            });
                             if let Err(e) = attach.await {
                                 warn!("window: cannot take the GPU back: {e:#}");
                             }
                             measure::stamp("gpu_attached");
-                        }
-                        cx.update(|cx| show(open, measure, None, cx));
+                            Some(read.await)
+                        } else {
+                            None
+                        };
+                        cx.update(|cx| show(open, measure, settings, cx));
                     }
                     Event::Colours => cx.update(|cx| {
                         follow_theme(cx);
@@ -326,7 +334,7 @@ fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
     if std::mem::replace(&mut state.windowed, true) {
         return None;
     }
-    follow_theme(cx);
+    follow_theme_on_activate(cx);
     crate::widgets::motion::apply_system_reduce_motion(cx);
     crate::widgets::tooltip::refresh_tip_delay();
     Some(cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())))
@@ -537,7 +545,7 @@ fn open_window(
     cx: &mut App,
 ) -> Result<Opened, String> {
     // Each window reads the settings file as it opens (Core may have changed it while the
-    // program was idle); only the program's first window takes the read made ahead.
+    // program was idle), reusing a read started ahead (cold start or wake from idle) when given.
     let core = Arc::clone(&cx.global::<State>().core);
     let mut store = Some(settings.map_or_else(
         || SettingsStore::load_with(Box::new((*core).clone())),

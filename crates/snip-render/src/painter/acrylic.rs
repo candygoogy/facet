@@ -526,26 +526,36 @@ impl Painter<'_> {
         if !self.visible(r) {
             return;
         }
-        let moved = RectF {
-            top: r.top + shift,
-            bottom: r.bottom + shift,
-            ..r
+        let w = (r.right - r.left).max(0.0);
+        let h = (r.bottom - r.top).max(0.0);
+        let local = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: w,
+            bottom: h,
         };
-        // Kept by the target: the same button's band every frame.
+        let moved = RectF {
+            left: 0.0,
+            top: shift,
+            right: w,
+            bottom: h + shift,
+        };
+        // Keyed by local size so a gliding switch pill (Photo<->Video morph) reuses one
+        // cached geometry across every X position instead of rebuilding it each frame.
         let key = [
             BAND_GEOMETRY,
-            r.left.to_bits(),
-            r.top.to_bits(),
-            r.right.to_bits(),
-            r.bottom.to_bits(),
+            w.to_bits(),
+            h.to_bits(),
             radius.to_bits(),
             shift.to_bits(),
+            0,
+            0,
             0,
         ];
         let band = self.geometry(key, |factory| {
             // SAFETY: geometries are made, combined and closed before they are used.
             unsafe {
-                let whole = factory.CreateRoundedRectangleGeometry(&rounded(r, radius))?;
+                let whole = factory.CreateRoundedRectangleGeometry(&rounded(local, radius))?;
                 let cut = factory.CreateRoundedRectangleGeometry(&rounded(moved, radius))?;
                 let band = factory.CreatePathGeometry()?;
                 let sink = band.Open()?;
@@ -561,7 +571,7 @@ impl Painter<'_> {
             }
         });
         if let Some(band) = band {
-            self.fill_geometry(&band, bgra);
+            self.translate(r.left, r.top, |p| p.fill_geometry(&band, bgra));
         }
     }
 }

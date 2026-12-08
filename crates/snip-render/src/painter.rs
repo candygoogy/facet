@@ -119,6 +119,8 @@ pub(crate) const DASHED_MITER_LIMIT: f32 = 10.0;
 const DASH_STYLES: usize = 16;
 /// How many two-stop vertical gradient brushes a target keeps for [`Painter::fill_round_rect_vertical`].
 const VGRADS: usize = 8;
+/// How many multi-stop linear gradient brushes a target keeps for [`Painter::fill_rect_gradient`].
+const LINEAR_GRADS: usize = 16;
 /// How many radial vignette brushes a target keeps for [`Painter::fill_vignette_rect`] and its kin.
 const VIGNETTES: usize = 4;
 /// Normalized radial distances where the 9-stop vignette brush samples [`crate::backdrop::vignette_t`].
@@ -146,6 +148,10 @@ pub(crate) const CONIC_SIDE: u32 = 256;
 
 /// What a two-stop vertical gradient brush is made for: top and bottom colours.
 type VGradKey = ([u8; 4], [u8; 4]);
+
+/// What a multi-stop linear gradient brush is made for: per stop `(position bits, [b, g, r],
+/// normalized alpha bits)`.
+type LinearGradKey = Vec<(u32, [u8; 3], u32)>;
 
 /// What a dash tile is made for: dash and gap in pixels, and colour.
 type DashKey = ([u32; 2], [u8; 4]);
@@ -511,10 +517,13 @@ pub(crate) struct FormatCache {
     conic: Option<ID2D1BitmapBrush1>,
     /// Cached two-stop linear gradient brushes for [`Painter::fill_round_rect_vertical`].
     vgrads: Vec<(VGradKey, ID2D1LinearGradientBrush, u64)>,
+    /// Cached multi-stop linear gradient brushes for [`Painter::fill_rect_gradient`].
+    linear_grads: Vec<(LinearGradKey, ID2D1LinearGradientBrush, u64)>,
     /// Cached linear/radial gradient brushes for [`Painter::glow_around_rect`].
     glow_brushes: Vec<(GlowKey, GlowBrushes, u64)>,
-    /// Cached 9-stop radial vignette brushes keyed by `(center.to_bits(), edge.to_bits())`.
-    vignettes: Vec<([u32; 2], ID2D1RadialGradientBrush, u64)>,
+    /// Cached scale-normalized 9-stop radial vignette brushes keyed by quantized
+    /// `(center / scale, edge / scale)` in `0..=65535`, storing `(key, base_scale, brush, tick)`.
+    vignettes: Vec<([u32; 2], f32, ID2D1RadialGradientBrush, u64)>,
     /// Monotonic access counter for zero-shift LRU eviction.
     tick: u64,
 }
@@ -526,6 +535,7 @@ impl FormatCache {
             dash_tiles: Vec::new(),
             conic: None,
             vgrads: Vec::new(),
+            linear_grads: Vec::new(),
             glow_brushes: Vec::new(),
             vignettes: Vec::new(),
             tick: 0,
@@ -732,25 +742,127 @@ impl FormatCache {
         Ok(brushes)
     }
 
-    /// Cached 9-stop radial vignette brush for `(center, edge)` in [`crate::backdrop::DIM_RGB`].
+    /// Cached multi-stop linear gradient brush for [`Painter::fill_rect_gradient`], with stop
+    /// alphas normalized by `max_a` (`> 0`) so callers scale intensity via `SetOpacity`.
+    fn linear_grad(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        stops: &[(f32, [u8; 4])],
+        max_a: u8,
+    ) -> windows::core::Result<ID2D1LinearGradientBrush> {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        let inv_max = 1.0 / f32::from(max_a);
+        let norm_alpha = |a: u8| (f32::from(a) * inv_max).clamp(0.0, 1.0);
+        let matches = |k: &LinearGradKey| {
+            k.len() == stops.len()
+                && k.iter().zip(stops).all(|(&(pb, bgr, ab), &(p, bgra))| {
+                    pb == p.to_bits()
+                        && bgr == [bgra[0], bgra[1], bgra[2]]
+                        && ab == norm_alpha(bgra[3]).to_bits()
+                })
+        };
+        if let Some(i) = self.linear_grads.iter().position(|(k, _, _)| matches(k)) {
+            self.linear_grads[i].2 = now_tick;
+            return Ok(self.linear_grads[i].1.clone());
+        }
+        let rt: &ID2D1RenderTarget = ctx;
+        let to_stop = |&(position, bgra): &(f32, [u8; 4])| {
+            let mut c = color(bgra);
+            c.a = norm_alpha(bgra[3]);
+            D2D1_GRADIENT_STOP { position, color: c }
+        };
+        let mut stack = [D2D1_GRADIENT_STOP::default(); 8];
+        let heap: Vec<D2D1_GRADIENT_STOP>;
+        let d2d_stops: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack.len() {
+            for (dst, s) in stack.iter_mut().zip(stops) {
+                *dst = to_stop(s);
+            }
+            &stack[..stops.len()]
+        } else {
+            heap = stops.iter().map(to_stop).collect();
+            &heap
+        };
+        // SAFETY: live device context; `d2d_stops` outlive `CreateGradientStopCollection`.
+        let brush = unsafe {
+            let collection =
+                rt.CreateGradientStopCollection(d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: vec2!(0.0, 0.0),
+                    endPoint: vec2!(1.0, 0.0),
+                },
+                None,
+                &collection,
+            )?
+        };
+        let key: LinearGradKey = stops
+            .iter()
+            .map(|&(p, bgra)| {
+                (
+                    p.to_bits(),
+                    [bgra[0], bgra[1], bgra[2]],
+                    norm_alpha(bgra[3]).to_bits(),
+                )
+            })
+            .collect();
+        let entry = (key, brush.clone(), now_tick);
+        if self.linear_grads.len() >= LINEAR_GRADS {
+            let evict = self
+                .linear_grads
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map_or(0, |(i, _)| i);
+            self.linear_grads[evict] = entry;
+        } else {
+            self.linear_grads.push(entry);
+        }
+        Ok(brush)
+    }
+
+    /// Cached 9-stop radial vignette brush for `(center, edge)` in [`crate::backdrop::DIM_RGB`],
+    /// keyed by scale-normalized `(center / scale, edge / scale)` so proportional fade frames
+    /// share a single COM brush via `SetOpacity(scale / base_scale)`.
+    ///
+    /// First use for a ratio builds stops at the requested `(center, edge)` with `opacity = 1.0`
+    /// (preserving bit-exact 8-bit LUT values for steady-state and single-frame renders); fading
+    /// down reuses that brush directly, and fading up upgrades the slot in place to a
+    /// unit-scaled (`base_scale = 1.0`) brush so every remaining fade frame hits cache.
     fn vignette(
         &mut self,
         ctx: &ID2D1DeviceContext,
         center: f32,
         edge: f32,
-    ) -> windows::core::Result<ID2D1RadialGradientBrush> {
-        let key = [center.to_bits(), edge.to_bits()];
+    ) -> windows::core::Result<(ID2D1RadialGradientBrush, f32)> {
+        let scale = center.max(edge);
+        let quant = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u32;
+        let norm_center = (center / scale).clamp(0.0, 1.0);
+        let norm_edge = (edge / scale).clamp(0.0, 1.0);
+        let key = [quant(norm_center), quant(norm_edge)];
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
-        if let Some(i) = self.vignettes.iter().position(|(k, _, _)| *k == key) {
-            self.vignettes[i].2 = now_tick;
-            return Ok(self.vignettes[i].1.clone());
+        let existing = self.vignettes.iter().position(|(k, _, _, _)| *k == key);
+        if let Some(i) = existing {
+            let base_scale = self.vignettes[i].1;
+            if scale <= base_scale + 1e-6 {
+                self.vignettes[i].3 = now_tick;
+                let opacity = (scale / base_scale).clamp(0.0, 1.0);
+                return Ok((self.vignettes[i].2.clone(), opacity));
+            }
         }
+        // First build for this ratio keeps exact stops (`opacity = 1.0`); an upward fade
+        // upgrades the existing slot to unit scale (`base_scale = 1.0`) once.
+        let (stop_center, stop_edge, base_scale, opacity) = if existing.is_some() && scale <= 1.0 {
+            (norm_center, norm_edge, 1.0, scale)
+        } else {
+            (center.clamp(0.0, 1.0), edge.clamp(0.0, 1.0), scale, 1.0)
+        };
         let rt: &ID2D1RenderTarget = ctx;
         let [r, g, b] = crate::backdrop::DIM_RGB.map(|c| f32::from(c) / 255.0);
         let stops = VIGNETTE_STOP_DISTANCES.map(|d| {
             let t = crate::backdrop::vignette_t(0.50 + d * 0.84, 0.48);
-            let a = (center + (edge - center) * t).clamp(0.0, 1.0);
+            let a = (stop_center + (stop_edge - stop_center) * t).clamp(0.0, 1.0);
             D2D1_GRADIENT_STOP {
                 position: d,
                 color: D2D1_COLOR_F { r, g, b, a },
@@ -771,19 +883,21 @@ impl FormatCache {
                 &collection,
             )?
         };
-        let entry = (key, brush.clone(), now_tick);
-        if self.vignettes.len() >= VIGNETTES {
+        let entry = (key, base_scale, brush.clone(), now_tick);
+        if let Some(i) = existing {
+            self.vignettes[i] = entry;
+        } else if self.vignettes.len() >= VIGNETTES {
             let evict = self
                 .vignettes
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, (_, _, used))| *used)
+                .min_by_key(|(_, (_, _, _, used))| *used)
                 .map_or(0, |(i, _)| i);
             self.vignettes[evict] = entry;
         } else {
             self.vignettes.push(entry);
         }
-        Ok(brush)
+        Ok((brush, opacity))
     }
 
     /// The brushes repeating `dash` pixels of `bgra` then `gap` clear ones, across and
@@ -1247,46 +1361,22 @@ impl<'a> Painter<'a> {
         if stops.is_empty() || !self.visible(r) {
             return;
         }
-        let ctx = self.target.res.ctx.clone();
-        let rt: &ID2D1RenderTarget = &ctx;
-        let to_stop = |&(position, bgra): &(f32, [u8; 4])| D2D1_GRADIENT_STOP {
-            position,
-            color: color(bgra),
+        let max_a = stops.iter().map(|(_, bgra)| bgra[3]).max().unwrap_or(0);
+        if max_a == 0 {
+            return;
+        }
+        let res = &mut self.target.res;
+        let brush = match res.formats.linear_grad(&res.ctx, stops, max_a) {
+            Ok(b) => b,
+            Err(e) => return self.fail(win("render: gradient")(e)),
         };
-        let mut stack = [D2D1_GRADIENT_STOP::default(); 8];
-        let heap: Vec<D2D1_GRADIENT_STOP>;
-        let d2d_stops: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack.len() {
-            for (dst, s) in stack.iter_mut().zip(stops) {
-                *dst = to_stop(s);
-            }
-            &stack[..stops.len()]
-        } else {
-            heap = stops.iter().map(to_stop).collect();
-            &heap
-        };
-        // SAFETY: plain calls on live objects of this device between BeginDraw and EndDraw;
-        // `d2d_stops` outlives `CreateGradientStopCollection` which copies them.
-        let drawn = unsafe {
-            (|| -> windows::core::Result<()> {
-                let collection = rt.CreateGradientStopCollection(
-                    d2d_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                )?;
-                let brush = rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: vec2!(start.x, start.y),
-                        endPoint: vec2!(end.x, end.y),
-                    },
-                    None,
-                    &collection,
-                )?;
-                ctx.FillRectangle(&rect(r), &brush);
-                Ok(())
-            })()
-        };
-        if let Err(e) = drawn {
-            self.fail(win("render: gradient")(e));
+        let opacity = f32::from(max_a) / 255.0;
+        // SAFETY: plain values into a live cached brush of this device between BeginDraw and EndDraw.
+        unsafe {
+            brush.SetStartPoint(vec2!(start.x, start.y));
+            brush.SetEndPoint(vec2!(end.x, end.y));
+            brush.SetOpacity(opacity);
+            res.ctx.FillRectangle(&rect(r), &brush);
         }
     }
 
@@ -1564,11 +1654,11 @@ impl<'a> Painter<'a> {
         edge: f32,
     ) -> Option<ID2D1RadialGradientBrush> {
         let (w, h) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
-        if w <= 0.0 || h <= 0.0 || (center <= 0.0 && edge <= 0.0) {
+        if w <= 0.0 || h <= 0.0 || center.max(edge) <= 0.0 {
             return None;
         }
         let res = &mut self.target.res;
-        let brush = match res.formats.vignette(&res.ctx, center, edge) {
+        let (brush, opacity) = match res.formats.vignette(&res.ctx, center, edge) {
             Ok(b) => b,
             Err(e) => {
                 self.fail(win("render: vignette brush")(e));
@@ -1580,6 +1670,7 @@ impl<'a> Painter<'a> {
             brush.SetCenter(vec2!(monitor.left + 0.50 * w, monitor.top + 0.48 * h));
             brush.SetRadiusX(0.84 * w);
             brush.SetRadiusY(0.82 * h);
+            brush.SetOpacity(opacity);
         }
         Some(brush)
     }
@@ -2379,6 +2470,71 @@ mod tests {
             });
         }
         assert_eq!(p.target.res.formats.shared.borrow().geometries.len(), 1);
+        p.finish().unwrap();
+    }
+
+    #[test]
+    fn fill_round_band_reuses_one_geometry_across_positions() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut t = r.offscreen(Size { w: 256, h: 128 }).unwrap();
+        let mut p = t.begin().unwrap();
+        for i in 0..8 {
+            let x = (i * 11) as f32;
+            let pill = RectF {
+                left: x,
+                top: 12.0,
+                right: x + 36.0,
+                bottom: 44.0,
+            };
+            p.fill_round_band(pill, 4.0, 1.0, [0xff, 0xff, 0xff, 0x17]);
+        }
+        assert_eq!(p.target.res.formats.shared.borrow().geometries.len(), 1);
+        p.finish().unwrap();
+    }
+
+    #[test]
+    fn fill_rect_gradient_caches_brushes_across_positions() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut t = r.offscreen(Size { w: 256, h: 128 }).unwrap();
+        let mut p = t.begin().unwrap();
+        let stops = [
+            (0.0, [0xd4, 0x78, 0x00, 0xc0]),
+            (0.5, [0xd4, 0x78, 0x00, 0x60]),
+            (1.0, [0xd4, 0x78, 0x00, 0x00]),
+        ];
+        for i in 0..8 {
+            let x = (i * 16) as f32;
+            let box_r = RectF {
+                left: x,
+                top: 10.0,
+                right: x + 12.0,
+                bottom: 90.0,
+            };
+            p.fill_rect_gradient(box_r, PointF { x, y: 10.0 }, PointF { x, y: 90.0 }, &stops);
+        }
+        assert_eq!(p.target.res.formats.linear_grads.len(), 1);
+        p.finish().unwrap();
+    }
+
+    #[test]
+    fn vignette_fade_reuses_one_cached_brush() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut t = r.offscreen(Size { w: 128, h: 128 }).unwrap();
+        let mut p = t.begin().unwrap();
+        let monitor = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 128.0,
+            bottom: 128.0,
+        };
+        let full_c = crate::backdrop::DIM_DARK_CENTER;
+        let full_e = crate::backdrop::dim_edge(full_c);
+        // Fade up from 5% to 100%, then back down to 5%: all steps share one cached slot.
+        for step in (1..=20).chain((1..20).rev()) {
+            let k = step as f32 / 20.0;
+            p.fill_vignette_rect(monitor, monitor, full_c * k, full_e * k);
+        }
+        assert_eq!(p.target.res.formats.vignettes.len(), 1);
         p.finish().unwrap();
     }
 }

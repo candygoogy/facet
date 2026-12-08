@@ -9,8 +9,8 @@ use snip_geometry::{Mode, Region, Selection};
 use snip_render::MenuKey;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
-use super::State;
 use super::misclick::bar_away;
+use super::{Press, State};
 use crate::uia::{Act, Group, Inputs, Key, SelSize, View, tree};
 
 /// The selection's size as announced: the rectangle's (as its size label shows it), or the
@@ -95,6 +95,27 @@ impl State {
             },
         };
         self.uia.update(view, Instant::now(), settle);
+    }
+
+    /// Lightweight UIA update on `WM_MOUSEMOVE`: avoids rebuilding the UIA element tree on
+    /// every pointer packet while keeping the 500 ms drag-size announcement and Window-mode
+    /// highlight focus announcements working when a client listens.
+    pub(super) fn sync_uia_move(&mut self) {
+        if !self.uia.served() {
+            return;
+        }
+        let now = Instant::now();
+        if !self.uia.keep(now, self.session.is_some()) {
+            return;
+        }
+        let Some(s) = &self.session else { return };
+        if s.press == Some(Press::Selection) {
+            self.uia.update_size(selection_size(&s.selection), now);
+        } else if s.selection.mode() == Mode::Window
+            && s.selection.hover_window().map(|w| w.id) != self.uia.focused_window_id()
+        {
+            self.sync_uia(false);
+        }
     }
 
     /// A provider's [`crate::uia::WM_UIA_ACT`]: `act` on the element `uid` names, as a key
