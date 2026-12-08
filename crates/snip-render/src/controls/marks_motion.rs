@@ -80,6 +80,12 @@ impl Spring {
                 (x, v) = (self.to[i], 0.0);
             }
             let d = to[i] - x;
+            // Keep momentum when continuing toward the new target, but zero opposing
+            // velocity on mid-flight reversals so fast Window-mode sweeps turn immediately
+            // instead of continuing away from the hovered window for a refresh or two.
+            if v * d < 0.0 {
+                v = 0.0;
+            }
             let most = self.omega * d.abs();
             v += KICK * self.omega * d;
             v = if d >= 0.0 { v.min(most) } else { v.max(-most) };
@@ -720,6 +726,22 @@ mod tests {
         // Seated: on the window (`None` paints both at the selection's window).
         assert!(seated.is_some());
         assert!(!a.running(moved + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_mid_flight_reversal_turns_towards_the_new_target_immediately() {
+        let now = Instant::now();
+        let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 100.0, 100.0), now);
+        s.retarget(r(1000.0, 0.0, 1100.0, 100.0), now);
+        let turn = now + Duration::from_millis(25);
+        let at_turn = s.edge(0, turn).0;
+        assert!(at_turn > 300.0, "moving right before reversal: {at_turn}");
+        s.retarget(r(200.0, 0.0, 300.0, 100.0), turn);
+        let next = s.at(turn + FRAME).left;
+        assert!(
+            next < at_turn - 10.0 && next >= 200.0,
+            "first frame after reversal must move immediately toward 200 (at_turn={at_turn}, next={next})"
+        );
     }
 
     #[test]

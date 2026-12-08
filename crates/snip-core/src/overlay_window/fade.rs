@@ -55,11 +55,17 @@ impl State {
         }
         let fade = !session.windows_hidden
             && fades_out(how, &result, session.animations, self.record_fades);
+        let restore_now = !matches!(
+            result,
+            OverlayResult::Copy(..)
+                | OverlayResult::ColorCopied { .. }
+                | OverlayResult::TextCopied { .. }
+        );
         if let Some(frozen) = session.frozen.take() {
             self.result = Some((result, frozen));
         }
         if fade {
-            self.start_exit(session, None, None, false, false, None, false);
+            self.start_exit(session, None, None, false, false, None, false, restore_now);
         } else {
             self.hide(session);
         }
@@ -93,7 +99,7 @@ impl State {
         if let Some(frozen) = session.frozen.take() {
             self.result = Some((result, frozen));
         }
-        self.start_exit(session, Some(until), None, false, true, None, false);
+        self.start_exit(session, Some(until), None, false, true, None, false, false);
     }
 
     /// Closes the overlay into a recording: when counting down with animations enabled, holds
@@ -163,6 +169,7 @@ impl State {
             true,
             show_capture_bar,
             morph,
+            true,
             true,
         );
     }
@@ -340,7 +347,9 @@ impl State {
             unsafe {
                 let _ = ShowWindow(w.hwnd, SW_HIDE);
             }
-            super::set_click_through(w.hwnd, false);
+            // Reset style bits while hidden (off the next open's hot path) so the next
+            // focused `show_with()` needs zero `SetWindowLongPtrW` syscalls.
+            super::set_ex_style(w.hwnd, false, false);
         };
         for (i, w) in self.windows.iter_mut().enumerate() {
             if Some(i) != fg_index {
@@ -387,15 +396,19 @@ impl State {
         leave_bar: bool,
         record_morph: Option<super::RecordMorphExit>,
         fade_marks: bool,
+        restore_now: bool,
     ) {
         session.pacing = Some(FramePacing::default());
-        // Make every overlay window click-through and non-activating immediately at 0 ms and
-        // return foreground to the previous window while the dim/handoff finishes fading out.
+        // Make every overlay window click-through and non-activating immediately at 0 ms so
+        // clicks reach the app beneath right away. Synchronous `SetForegroundWindow` runs
+        // immediately for cancels and recording handoffs, and right after clipboard delivery
+        // for screenshot/colour/text copies so it never adds ~4-5 ms in front of clipboard.
         for w in &self.windows {
-            super::set_no_activate(w.hwnd, true);
-            super::set_click_through(w.hwnd, true);
+            super::set_ex_style(w.hwnd, true, true);
         }
-        self.restore_foreground_if_ours(&mut session);
+        if restore_now {
+            self.restore_foreground_if_ours(&mut session);
+        }
         let now = Instant::now();
         let from = super::session_dim_opacity(&session, now);
         let leaving = (held.is_some() && leave_bar && session.animations)

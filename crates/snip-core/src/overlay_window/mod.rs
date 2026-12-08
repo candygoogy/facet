@@ -1302,6 +1302,12 @@ struct Session {
     /// The selection's marks in motion: the line over a window flying after its hole, the
     /// handles growing, what goes fading. Hit-testing and the capture never read them.
     marks_motion: SelectionAnimations,
+    /// One-refresh display scanout lead applied when sampling [`Session::marks_motion`] so
+    /// the first presented frame after a Window-mode hover switch already moves visibly.
+    marks_lead: Duration,
+    /// Last display timestamp painted for [`Session::marks_motion`], keeping sub-refresh
+    /// retargets strictly continuous with what was just presented.
+    last_marks_at: Option<Instant>,
     /// The open flyout's rows, swatches and switch knobs blending into their looks.
     flyout_looks: FlyoutLooks,
     dark: bool,
@@ -2387,6 +2393,14 @@ impl Overlay {
         }
     }
 
+    /// Restores foreground to the window the overlay opened over if an exit fade deferred
+    /// foreground handoff until after clipboard delivery completed.
+    pub(crate) fn restore_pending_foreground(&mut self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.restore_pending_foreground();
+        }
+    }
+
     /// How the open overlay was shown; `None` when it is closed.
     pub fn activation(&self) -> Option<Activation> {
         self.state.borrow().session.as_ref().map(|s| s.activation)
@@ -2861,6 +2875,31 @@ fn release_cursor_clip() {
     let _ = unsafe { ClipCursor(None) };
 }
 
+/// Sets `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT` on `hwnd` in a single `GWL_EXSTYLE`
+/// round-trip, skipping `SetWindowLongPtrW` entirely when the bits already match.
+pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) {
+    // SAFETY: our own window, on its thread; plain values.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let na = WS_EX_NOACTIVATE.0 as isize;
+        let ct = WS_EX_TRANSPARENT.0 as isize;
+        let mut wanted = style;
+        if no_activate {
+            wanted |= na;
+        } else {
+            wanted &= !na;
+        }
+        if click_through {
+            wanted |= ct;
+        } else {
+            wanted &= !ct;
+        }
+        if wanted != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+        }
+    }
+}
+
 /// Gives `hwnd` the `WS_EX_NOACTIVATE` style, or takes it away: a window with it is not
 /// activated by a click (with `WM_MOUSEACTIVATE` answered `MA_NOACTIVATE`).
 pub(super) fn set_no_activate(hwnd: HWND, on: bool) {
@@ -2868,20 +2907,6 @@ pub(super) fn set_no_activate(hwnd: HWND, on: bool) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let flag = WS_EX_NOACTIVATE.0 as isize;
-        let wanted = if on { style | flag } else { style & !flag };
-        if wanted != style {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
-        }
-    }
-}
-
-/// Gives `hwnd` the `WS_EX_TRANSPARENT` style (hit-testing passes straight through to
-/// windows beneath it), or takes it away.
-pub(super) fn set_click_through(hwnd: HWND, on: bool) {
-    // SAFETY: our own window, on its thread; plain values.
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let flag = WS_EX_TRANSPARENT.0 as isize;
         let wanted = if on { style | flag } else { style & !flag };
         if wanted != style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
@@ -3407,6 +3432,19 @@ impl State {
         let defer_entrance = shell_before.is_some();
         let ctrl_at_open = (self.ctrl_now)();
         self.mouse_ctrl = ctrl_at_open;
+        let marks_lead = self
+            .windows
+            .get_mut(bar_window)
+            .and_then(|w| {
+                let hwnd = w.hwnd;
+                *w.refresh_hz
+                    .get_or_insert_with(|| late_latch::monitor_hz(hwnd))
+            })
+            .filter(|hz| hz.is_finite() && *hz > 0.0)
+            .map_or(Duration::from_micros(4_167), |hz| {
+                Duration::from_secs_f64(1.0 / hz)
+                    .clamp(Duration::from_micros(2_000), Duration::from_micros(5_000))
+            });
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
             frozen: Some(frozen),
@@ -3463,6 +3501,8 @@ impl State {
             animations: animating,
             motion: BarAnimations::new(animating),
             marks_motion: SelectionAnimations::new(animating),
+            marks_lead,
+            last_marks_at: None,
             flyout_looks: FlyoutLooks::new(animating),
             dark,
             accent: look.accent,
@@ -3565,8 +3605,7 @@ impl State {
                 SWP_SHOWWINDOW
             };
             for w in &mut self.windows {
-                set_click_through(w.hwnd, false);
-                set_no_activate(w.hwnd, unfocused);
+                set_ex_style(w.hwnd, unfocused, false);
                 let b = w.monitor.bounds;
                 if !self.test_mode {
                     // SAFETY: our own window.
@@ -4306,6 +4345,16 @@ impl State {
         }
     }
 
+    /// Restores foreground for an active exit fade whose foreground handoff was deferred
+    /// past clipboard delivery.
+    pub(super) fn restore_pending_foreground(&mut self) {
+        let Some(mut exit) = self.exit.take() else {
+            return;
+        };
+        self.restore_foreground_if_ours(&mut exit.session);
+        self.exit = Some(exit);
+    }
+
     /// Breaks out of a foreground game's cursor lock: clears `WS_EX_NOACTIVATE`, attempts to
     /// take the foreground, and releases any `ClipCursor` once focus is acquired.
     ///
@@ -4707,8 +4756,7 @@ impl State {
         s.windows_hidden = false;
         if !self.test_mode {
             for w in &mut self.windows {
-                set_click_through(w.hwnd, false);
-                set_no_activate(w.hwnd, false);
+                set_ex_style(w.hwnd, false, false);
                 let b = w.monitor.bounds;
                 // SAFETY: our own window; shown without activating so Esc reaches the shell
                 // surface immediately after.

@@ -4148,9 +4148,15 @@ impl App {
             }
             OverlayResult::ColorCopied { text, at } => {
                 self.copy_colour(&text, at);
+                if let Some(o) = &mut self.overlay {
+                    o.restore_pending_foreground();
+                }
             }
             OverlayResult::TextCopied { text, at } => {
                 self.copy_extracted_text(&text, at);
+                if let Some(o) = &mut self.overlay {
+                    o.restore_pending_foreground();
+                }
             }
         }
         // Defer synchronous TOML settings writes until after GPU readback / clipboard handoff.
@@ -4437,6 +4443,9 @@ impl App {
                 Ok(r) => (Coming::Read(r), drawing),
                 Err(e) => {
                     error!("capture: cannot read the selection back: {e}");
+                    if let Some(o) = &mut self.overlay {
+                        o.restore_pending_foreground();
+                    }
                     return;
                 }
             },
@@ -4513,6 +4522,9 @@ impl App {
                 self.reading = None;
                 self.stage = Stage::Idle;
                 self.waiting.timing = None;
+                if let Some(o) = &mut self.overlay {
+                    o.restore_pending_foreground();
+                }
             }
         }
     }
@@ -4689,6 +4701,9 @@ impl App {
     /// The clipboard's thread placed the picture of `capture` at `at`, or could not: the
     /// sound plays, and the toast and the card may show.
     fn on_copied(&mut self, capture: u64, result: Result<(), snip_output::ClipError>, at: Instant) {
+        if let Some(o) = &mut self.overlay {
+            o.restore_pending_foreground();
+        }
         let copy_failed = result.is_err();
         let Some(stage) = self.stage.answer(capture, !copy_failed) else {
             if let Err(e) = result {

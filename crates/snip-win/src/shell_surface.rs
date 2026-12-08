@@ -85,6 +85,13 @@ impl ShellSurface {
     }
 }
 
+/// Small LRU cache of `(hwnd, pid) -> Option<ShellSurface>` so repeated overlay opens over
+/// the same desktop window skip `OpenProcess` + `QueryFullProcessImageNameW` (and any AV
+/// kernel `ObRegisterCallbacks` overhead on `OpenProcess`). A live `HWND` owned by `pid`
+/// keeps the same executable image; if either `hwnd` or `pid` changes, it misses cleanly.
+static SHELL_SURFACE_CACHE: Mutex<[(isize, u32, Option<ShellSurface>); 8]> =
+    Mutex::new([(0, 0, None); 8]);
+
 /// The shell surface window `hwnd` belongs to, from its process's program file; `None` for
 /// any other window, or one whose process cannot be queried.
 pub fn shell_surface_of(hwnd: isize) -> Option<ShellSurface> {
@@ -97,6 +104,28 @@ pub fn shell_surface_of(hwnd: isize) -> Option<ShellSurface> {
     if pid == 0 {
         return None;
     }
+    {
+        let mut cache = crate::lock(&SHELL_SURFACE_CACHE);
+        if let Some(pos) = cache.iter().position(|&(h, p, _)| h == hwnd && p == pid) {
+            let entry = cache[pos];
+            if pos > 0 {
+                cache.copy_within(0..pos, 1);
+                cache[0] = entry;
+            }
+            return entry.2;
+        }
+    }
+    let surface = query_shell_surface_pid(pid);
+    {
+        let mut cache = crate::lock(&SHELL_SURFACE_CACHE);
+        let last = cache.len() - 1;
+        cache.copy_within(0..last, 1);
+        cache[0] = (hwnd, pid, surface);
+    }
+    surface
+}
+
+fn query_shell_surface_pid(pid: u32) -> Option<ShellSurface> {
     // SAFETY: plain call; the handle is owned below. Query access only, which any process
     // of this user's session (packaged ones included) grants.
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;

@@ -13,6 +13,7 @@
 //!   another window is activated.
 //! - `off`: nothing; the overlay takes its keys from the hook, as before.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// How a shell surface is dismissed.
@@ -35,7 +36,10 @@ impl DismissMethod {
     }
 
     pub(super) fn from_env() -> DismissMethod {
-        DismissMethod::parse(std::env::var("SNIP_START_DISMISS").ok().as_deref())
+        static METHOD: OnceLock<DismissMethod> = OnceLock::new();
+        *METHOD.get_or_init(|| {
+            DismissMethod::parse(std::env::var("SNIP_START_DISMISS").ok().as_deref())
+        })
     }
 }
 

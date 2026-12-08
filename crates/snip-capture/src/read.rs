@@ -271,28 +271,47 @@ pub fn is_all_black(b: &Bitmap) -> bool {
         .all(|p| u32::from_le_bytes(*p) & RGB_MASK == 0)
 }
 
-/// Copies a single full-bounds monitor readback directly into an unzeroed `Vec` row-by-row
-/// (L1-resident copy + opaque alpha OR), avoiding upfront 33 MB zero-faulting at 4K.
+/// Copies a single full-bounds monitor readback directly into an unzeroed `Vec` in one pass
+/// (copy + opaque alpha OR + non-black check), avoiding upfront 33 MB zero-faulting and
+/// redundant readback memory traffic.
 fn paste_direct(bounds: Rect, pixels: &[u8], pitch: usize) -> (Bitmap, bool) {
     let size = bounds.size();
-    let row = size.w as usize * 4;
-    let total = row.saturating_mul(size.h as usize);
-    let mut bgra = Vec::with_capacity(total);
+    let w = size.w as usize;
+    let h = size.h as usize;
+    let row = w * 4;
+    let total = row.saturating_mul(h);
+    let mut bgra: Vec<u8> = Vec::with_capacity(total);
     const ALPHA: u32 = 0xff00_0000;
     let mut colour = 0u32;
+    let mut written = 0usize;
     if row > 0 && pitch >= row {
-        for i in 0..size.h as usize {
+        let spare = bgra.spare_capacity_mut();
+        for i in 0..h {
             let Some(src) = pixels.get(i * pitch..i * pitch + row) else {
                 break;
             };
-            let start = bgra.len();
-            bgra.extend_from_slice(src);
-            for px in bgra[start..].as_chunks_mut::<4>().0 {
-                let v = u32::from_le_bytes(*px);
+            let Some(dst) = spare.get_mut(written..written + row) else {
+                break;
+            };
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                let v = u32::from_le_bytes(*s);
                 colour |= v;
-                *px = (v | ALPHA).to_le_bytes();
+                let bytes = (v | ALPHA).to_le_bytes();
+                d[0].write(bytes[0]);
+                d[1].write(bytes[1]);
+                d[2].write(bytes[2]);
+                d[3].write(bytes[3]);
             }
+            written += row;
         }
+        // SAFETY: `written` bytes in `bgra`'s spare capacity (starting at 0, bounded by
+        // `total <= bgra.capacity()`) were just initialised above.
+        unsafe { bgra.set_len(written) };
     }
     if bgra.len() < total {
         bgra.resize(total, 0);

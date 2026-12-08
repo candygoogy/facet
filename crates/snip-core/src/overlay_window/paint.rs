@@ -173,6 +173,7 @@ impl State {
             }
             _ => None,
         };
+        let mut marks_sample_at: Option<Instant> = None;
         let (motion, moving) = if exiting {
             let moving = leaving.is_some() || morph_moving || marks_fade.is_some();
             let motion = Motion {
@@ -254,13 +255,20 @@ impl State {
             let looks_moving = s.flyout_looks.running(now);
             // The selection's marks set off after what the selection shows now; nothing
             // reads them back. The colour picker shows none of them, and the Text
-            // extractor's thin outline stands still.
+            // extractor's thin outline stands still. Sample one refresh ahead (strictly
+            // monotonic against `last_marks_at`) so the first presented frame after a
+            // Window-mode hover switch already moves visibly instead of painting a dt=0
+            // duplicate of the previous window.
+            let marks_update_at = s.last_marks_at.map_or(now, |t| t.max(now));
+            let target_at = now + s.marks_lead;
+            let marks_at = s.last_marks_at.map_or(target_at, |t| t.max(target_at));
             s.marks_motion
-                .update(&s.selection, s.bar.scale_percent, now);
+                .update(&s.selection, s.bar.scale_percent, marks_update_at);
             let marks_shown = !picking && !s.is_extractor();
-            let marks_moving = marks_shown && s.marks_motion.running(now);
+            let marks_moving = marks_shown && s.marks_motion.running(marks_at);
             if marks_shown {
-                motion.marks = s.marks_motion.motion(now);
+                motion.marks = s.marks_motion.motion(marks_at);
+                marks_sample_at = Some(marks_at);
             }
             // The size label fades in when it first shows, and aside for the lens.
             if let Some(o) = motion.marks.label_fade {
@@ -640,12 +648,19 @@ impl State {
                             t.marks_painted_qpc = Some(vblank_guard::qpc_now());
                         }
                         // Unknown until the present below succeeds.
+                        let first_marks_frame = layer.presented.is_none();
                         layer.presented = None;
                         layer.shown_key = None;
                         marks_presented = Some(Instant::now());
                         presented_marks = true;
                         w.marks_clean = false;
                         match &changed {
+                            Changed::Whole if first_marks_frame && !exiting => {
+                                // First visible marks frame of a session: replace the hidden
+                                // or cleared transparent buffer immediately (`SyncInterval=0`)
+                                // instead of holding the empty buffer for an extra vblank.
+                                layer.target.present_immediate()?;
+                            }
                             Changed::Whole => layer.target.present()?,
                             Changed::Parts(parts) => {
                                 if origin.left == 0 && origin.top == 0 {
@@ -923,8 +938,13 @@ impl State {
                 }
             }
         }
-        if highlight_painted && let Some(h) = highlight_now {
-            s.highlight_shown = Some(h);
+        if highlight_painted {
+            if let Some(at) = marks_sample_at {
+                s.last_marks_at = Some(at);
+            }
+            if let Some(h) = highlight_now {
+                s.highlight_shown = Some(h);
+            }
         }
         if let Some(started) = fades_started {
             if first_fade
