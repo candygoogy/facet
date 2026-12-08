@@ -300,8 +300,7 @@ fn quiet_game_reads_as_false_when_absent_and_roundtrips_true() {
     .unwrap();
     assert_eq!(start["job"]["quiet_game"], true);
     let body_true = serde_json::to_vec(&start).unwrap();
-    let VideoRequest::Start { job: read_true } =
-        VideoProtocol::decode_request(&body_true).unwrap()
+    let VideoRequest::Start { job: read_true } = VideoProtocol::decode_request(&body_true).unwrap()
     else {
         panic!("a Start");
     };
