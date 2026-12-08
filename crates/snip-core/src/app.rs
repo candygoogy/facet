@@ -1340,14 +1340,16 @@ fn should_defer_clean(check: Option<&FullScreenCheck>) -> bool {
 }
 
 /// The game monitor to start recording immediately (skipping the freeze, overlay and
-/// countdown) when `Start::Record(_)` fires while a full-screen game holds the pointer.
+/// countdown) when `Start::Record(_)` fires while a full-screen game holds the pointer
+/// and `[recording] game_mode` is on.
 fn instant_game_record_monitor(
     start: Start,
     check: Option<&FullScreenCheck>,
     recording_active: bool,
     recording_offered: bool,
+    game_mode: bool,
 ) -> Option<Rect> {
-    if !matches!(start, Start::Record(_)) || recording_active || !recording_offered {
+    if !matches!(start, Start::Record(_)) || recording_active || !recording_offered || !game_mode {
         return None;
     }
     let check = check?;
@@ -3826,6 +3828,7 @@ impl App {
             check.as_ref(),
             self.recorder.active(),
             self.settings.recording_offered(),
+            self.settings.recording.game_mode,
         ) {
             let monitors = snip_win::monitors()
                 .map(|l| l.monitors().iter().map(|m| m.bounds).collect::<Vec<_>>())
@@ -3939,12 +3942,14 @@ impl App {
             remove_line_breaks: t.extractor_remove_line_breaks,
         });
         overlay.set_tool_memory(&self.tools);
-        overlay.set_full_screen_app(
+        overlay.set_full_screen_app(if self.settings.recording.game_mode {
             check
                 .as_ref()
                 .filter(|c| c.is_full_screen_app())
-                .map(|c| c.monitor),
-        );
+                .map(|c| c.monitor)
+        } else {
+            None
+        });
         offer_video(overlay, &self.settings, start);
         let shown = if start == Start::TextExtractor {
             let options = ExtractorOptions {
@@ -6359,6 +6364,37 @@ mod tests {
         assert!(should_warm_duplication(true, false));
         assert!(!should_warm_duplication(false, false));
         assert!(!should_warm_duplication(false, true));
+    }
+
+    #[test]
+    fn instant_game_record_monitor_requires_game_mode() {
+        use snip_win::NotificationState::RunningD3dFullScreen;
+        let locked = check(RunningD3dFullScreen, true, true, true);
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, true),
+            locked.monitor
+        );
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, false),
+            None
+        );
+        let free = check(RunningD3dFullScreen, true, false, false);
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&free), false, true, true),
+            None
+        );
+        assert_eq!(
+            instant_game_record_monitor(Start::Overlay(None), Some(&locked), false, true, true),
+            None
+        );
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&locked), true, true, true),
+            None
+        );
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&locked), false, false, true),
+            None
+        );
     }
 
     #[test]

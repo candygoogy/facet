@@ -8,11 +8,11 @@
 //! Facet's.
 
 use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString};
-use snip_settings::AfterStop;
+use snip_settings::{AfterStop, GameHudMode, Shortcuts};
 
 use super::screenshots::{FolderCard, folder_card, select_control};
 use super::{Model, switch_card};
-use crate::widgets::card::{SettingsCard, section_header};
+use crate::widgets::card::{CardGroup, SettingsCard, section_header};
 use crate::widgets::icon::glyph;
 
 /// The frame rates, smoother first (the default).
@@ -24,11 +24,40 @@ const AFTER_STOP: [(AfterStop, &str); 2] = [
     (AfterStop::Notify, "Show a notification"),
 ];
 
+/// On-screen status indicator modes during a full-screen game recording.
+const GAME_HUD_MODES: [(GameHudMode, &str); 3] = [
+    (GameHudMode::Indicator, "Pill and corner dot"),
+    (GameHudMode::Toast, "Start and stop only"),
+    (GameHudMode::Off, "Off"),
+];
+
+/// The recording shortcut shown in descriptions: the user's extra record key when set,
+/// otherwise the primary record shortcut.
+fn active_record_key(shortcuts: &Shortcuts) -> String {
+    match shortcuts.extra_record {
+        Some(extra) => super::spaced(&extra.to_string()),
+        None => super::spaced(&shortcuts.record.to_string()),
+    }
+}
+
+/// Description for the selected full-screen game status indicator mode.
+fn game_hud_description(mode: GameHudMode) -> &'static str {
+    match mode {
+        GameHudMode::Indicator => {
+            "Brief pill on start and stop, then a small corner dot while recording"
+        }
+        GameHudMode::Toast => "Brief pill on start and stop, then hide completely while playing",
+        GameHudMode::Off => "No on-screen indicator while recording a game",
+    }
+}
+
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let r = &m.settings().recording;
     let off = !r.enabled;
     let record_key = super::spaced(&m.settings().shortcuts.record.to_string());
+    let active_record_key = active_record_key(&m.settings().shortcuts);
+    let show_game_children = r.game_mode;
     // `fps` is checked to be 30 or 60 when the file is read; this only keeps the list honest.
     let odd_rate = (!FRAME_RATES.iter().any(|(v, _)| *v == r.fps))
         .then(|| SharedString::from(format!("{} frames/second", r.fps)));
@@ -167,6 +196,55 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             off,
         ));
 
+    let game_mode = CardGroup::new()
+        .row(
+            switch_card(
+                model,
+                "recording.game_mode",
+                "Full-screen game mode",
+                |s| s.recording.game_mode,
+                |s, v| s.recording.game_mode = v,
+                off,
+                cx,
+            )
+            .icon(glyph::GAME)
+            .description(format!(
+                "Start recording immediately with {active_record_key}, hide the toolbar, and stay in the game when stopping"
+            )),
+        )
+        .row_if(
+            SettingsCard::new("recording.game_hud.card", "Status indicator")
+                .dependent()
+                .disabled(off || !r.game_mode)
+                .description(game_hud_description(r.game_hud))
+                .child(select_control(
+                    model,
+                    "recording.game_hud",
+                    "Status indicator",
+                    &GAME_HUD_MODES,
+                    r.game_hud,
+                    |s, v| s.recording.game_hud = v,
+                    None,
+                    None,
+                    off || !r.game_mode,
+                )),
+            show_game_children,
+        )
+        .row_if(
+            switch_card(
+                model,
+                "recording.game_sound_cue",
+                "Start and stop chime",
+                |s| s.recording.game_sound_cue,
+                |s, v| s.recording.game_sound_cue = v,
+                off || !r.game_mode,
+                cx,
+            )
+            .dependent()
+            .description("Play a subtle cue when recording starts and stops (never recorded)"),
+            show_game_children,
+        );
+
     vec![
         folder,
         auto_save.into_any_element(),
@@ -179,5 +257,39 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         pointer.into_any_element(),
         countdown.into_any_element(),
         after_stop.into_any_element(),
+        section_header("Full-screen games", false, cx),
+        game_mode.into_any_element(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use snip_settings::{GameHudMode, Shortcuts};
+
+    use super::{active_record_key, game_hud_description};
+
+    #[test]
+    fn active_record_key_prefers_extra_record_when_set() {
+        let mut shortcuts = Shortcuts::default();
+        assert_eq!(active_record_key(&shortcuts), "Win + Shift + R");
+
+        shortcuts.extra_record = Some("Ctrl+Alt+F10".parse().expect("valid shortcut"));
+        assert_eq!(active_record_key(&shortcuts), "Ctrl + Alt + F10");
+    }
+
+    #[test]
+    fn game_hud_descriptions_match_each_mode() {
+        assert_eq!(
+            game_hud_description(GameHudMode::Indicator),
+            "Brief pill on start and stop, then a small corner dot while recording"
+        );
+        assert_eq!(
+            game_hud_description(GameHudMode::Toast),
+            "Brief pill on start and stop, then hide completely while playing"
+        );
+        assert_eq!(
+            game_hud_description(GameHudMode::Off),
+            "No on-screen indicator while recording a game"
+        );
+    }
 }

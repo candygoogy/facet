@@ -95,6 +95,8 @@ pub mod glyph {
     pub const SHIELD: &str = "\u{EA18}";
     /// A stopwatch (`Stopwatch`): the countdown.
     pub const STOPWATCH: &str = "\u{E916}";
+    /// A game controller (`Game`): full-screen game mode.
+    pub const GAME: &str = "\u{E7FC}";
 }
 
 /// A glyph of Segoe Fluent Icons, `size` px square, in the text colour around it.
