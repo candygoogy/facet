@@ -7,3 +7,26 @@ targets = ["x86_64-pc-windows-msvc"]
 [advisories]
 unmaintained = "workspace"
 yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+# Facet never opens a network connection: ban HTTP, TLS and async-runtime client crates on
+# Windows. `http` is intentionally not banned (pulled transitively by `gpui-pre-http-client`),
+# and `multiple-versions` stays allowed because GPUI's dependency tree carries normal dupes.
+[bans]
+multiple-versions = "allow"
+deny = [
+    { crate = "reqwest", reason = "Facet makes no network connections" },
+    { crate = "ureq", reason = "Facet makes no network connections" },
+    { crate = "hyper", reason = "Facet makes no network connections" },
+    { crate = "hyper-util", reason = "Facet makes no network connections" },
+    { crate = "curl", reason = "Facet makes no network connections" },
+    { crate = "curl-sys", reason = "Facet makes no network connections" },
+    { crate = "native-tls", reason = "Facet makes no network connections" },
+    { crate = "rustls", reason = "Facet makes no network connections" },
+    { crate = "quinn", reason = "Facet makes no network connections" },
+    { crate = "tokio", reason = "Facet makes no network connections" },
+]

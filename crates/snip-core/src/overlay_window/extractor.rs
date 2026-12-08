@@ -27,8 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::access_keys::AccessKeys;
 use super::{
-    EXTRACT_TIMER, HANDLE_REACH_DIP, OverlayResult, Scan, Session, StartedOver, State, Tip,
-    region_bounds, release_looks,
+    EXTRACT_TIMER, HANDLE_REACH_DIP, OverlayResult, Scan, Session, SessionMode, StartedOver, State,
+    Tip, region_bounds, release_looks,
 };
 use crate::markup::{Markup, text_tools_for};
 use crate::scan_state::AfterScan;
@@ -76,6 +76,7 @@ pub(super) struct ReturnToSnip {
     pub(super) selection: Selection,
     pub(super) markup: Markup,
     pub(super) quick_markup: bool,
+    pub(super) unified_overlay: bool,
     pub(super) words: Option<(TextState, Scan)>,
     pub(super) start_over: Option<StartedOver>,
 }
@@ -181,7 +182,7 @@ pub(super) fn session_toast<'a>(
         s.bar.rect,
         s.markup
             .shown_toolbar()
-            .filter(|_| s.picker.is_none())
+            .filter(|_| !s.is_picker())
             .map(|t| t.rect),
         s.selection.region().map(region_bounds),
         s.animations,
@@ -347,7 +348,9 @@ pub(super) fn extractor_view<'a>(
     now: Instant,
     exiting: bool,
 ) -> Option<ExtractorView<'a>> {
-    s.extractor?;
+    if !s.is_extractor() {
+        return None;
+    }
     let e = &s.extraction;
     let since = |t: Instant| now.saturating_duration_since(t);
     let glow = e
@@ -385,7 +388,7 @@ pub(super) fn extraction_moving(s: &Session, now: Instant) -> bool {
         .as_ref()
         .is_some_and(|t| toast_moving(since(t.since), t.hold(), t.dismissed_after(), true))
         || s.notice.as_ref().is_some_and(|n| notice_moving(n, now));
-    if s.extractor.is_none() {
+    if !s.is_extractor() {
         return toast;
     }
     let e = &s.extraction;
@@ -405,7 +408,14 @@ impl State {
             return;
         }
         let Some(s) = &mut self.session else { return };
-        if s.extractor.is_some() || s.picker.is_some() || s.video || s.press.is_some() {
+        let &SessionMode::Snip {
+            quick_markup: saved_quick_markup,
+            unified_overlay: saved_unified_overlay,
+        } = &s.mode
+        else {
+            return;
+        };
+        if s.press.is_some() {
             return;
         }
         s.markup.close_flyout();
@@ -428,18 +438,20 @@ impl State {
         fresh_markup.set_text_tools(text_tools_for(self.text.enabled()));
         let saved_selection = std::mem::replace(&mut s.selection, fresh_selection);
         let saved_markup = std::mem::replace(&mut s.markup, fresh_markup);
-        let saved_quick_markup = std::mem::replace(&mut s.quick_markup, false);
         let saved_start_over = s.start_over.take();
-        s.return_to_snip = Some(ReturnToSnip {
-            capture_bar,
-            selection: saved_selection,
-            markup: saved_markup,
-            quick_markup: saved_quick_markup,
-            words,
-            start_over: saved_start_over,
-        });
         let options = self.extractor_options;
-        s.extractor = Some(options);
+        s.mode = SessionMode::Extractor {
+            options,
+            return_to_snip: Some(Box::new(ReturnToSnip {
+                capture_bar,
+                selection: saved_selection,
+                markup: saved_markup,
+                quick_markup: saved_quick_markup,
+                unified_overlay: saved_unified_overlay,
+                words,
+                start_over: saved_start_over,
+            })),
+        };
         s.extraction = Extraction::default();
         s.magnetic.end_drag();
         s.nudged_until = None;
@@ -478,23 +490,29 @@ impl State {
         if self
             .session
             .as_ref()
-            .is_none_or(|s| s.return_to_snip.is_none())
+            .is_none_or(|s| !s.can_return_to_snip())
         {
             return;
         }
         self.cancel_scan();
         let Some(s) = &mut self.session else { return };
-        let Some(ret) = s.return_to_snip.take() else {
+        let ret = match &mut s.mode {
+            SessionMode::Extractor { return_to_snip, .. } => return_to_snip.take(),
+            _ => None,
+        };
+        let Some(ret) = ret else {
             return;
         };
-        s.extractor = None;
+        s.mode = SessionMode::Snip {
+            quick_markup: ret.quick_markup,
+            unified_overlay: ret.unified_overlay,
+        };
         s.extraction = Extraction::default();
         s.magnetic.end_drag();
         s.nudged_until = None;
         s.bar = ret.capture_bar;
         s.selection = ret.selection;
         s.markup = ret.markup;
-        s.quick_markup = ret.quick_markup;
         s.start_over = ret.start_over;
         match ret.words {
             Some((state, mut scan)) => {
@@ -605,7 +623,9 @@ impl State {
     pub(super) fn extracted(&mut self) {
         let now = Instant::now();
         let Some(s) = &mut self.session else { return };
-        let Some(options) = s.extractor else { return };
+        let Some(options) = s.extractor_options() else {
+            return;
+        };
         let after = s.scan.shared.scan_done(&self.text, true);
         // A count and the switch only: never the text.
         info!(
@@ -724,7 +744,7 @@ impl State {
     /// before it comes in.
     pub(super) fn messages_give_way(&mut self, now: Instant) {
         let Some(s) = &mut self.session else { return };
-        let popup = s.bar.menu_open() || (s.markup.flyout.is_some() && s.picker.is_none());
+        let popup = s.bar.menu_open() || (s.markup.flyout.is_some() && !s.is_picker());
         let opened = popup && !s.popup_open;
         s.popup_open = popup;
         let mut timer = false;
@@ -737,7 +757,7 @@ impl State {
         }
         // What the notice says now, if anything: a window hiding itself from screenshots
         // first, for as long as the overlay shows; then Window mode with none to pick.
-        let wanted = if s.picker.is_some() || s.extractor.is_some() || popup {
+        let wanted = if s.is_picker() || s.is_extractor() || popup {
             None
         } else if let Some(hidden) = &s.hidden {
             Some(hidden)
@@ -882,7 +902,9 @@ impl State {
     /// and Core writes it to the settings ([`super::Overlay::take_extractor_change`]).
     pub(super) fn toggle_extractor(&mut self, id: ControlId) {
         let Some(s) = &mut self.session else { return };
-        let Some(o) = &mut s.extractor else { return };
+        let Some(o) = s.extractor_options_mut() else {
+            return;
+        };
         let on = match id {
             ControlId::ExtractorAutoCopy => {
                 o.auto_copy = !o.auto_copy;
@@ -894,8 +916,9 @@ impl State {
             }
             _ => return,
         };
-        self.extractor_options = *o;
-        self.extractor_changed = Some(*o);
+        let updated = *o;
+        self.extractor_options = updated;
+        self.extractor_changed = Some(updated);
         let state = if on {
             ControlState::Checked
         } else {

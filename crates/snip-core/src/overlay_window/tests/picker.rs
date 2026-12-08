@@ -31,7 +31,7 @@ fn bar_ids(overlay: &Overlay) -> Vec<ControlId> {
 
 fn picking(overlay: &Overlay) -> bool {
     let state = overlay.state.borrow();
-    state.session.as_ref().unwrap().picker.is_some()
+    state.session.as_ref().unwrap().is_picker()
 }
 
 /// An overlay over `frozen` with a selection 200,200..800,600 (Quick markup on), then the
@@ -108,7 +108,7 @@ fn back_returns_to_the_capture_bar() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        let picker = s.picker.as_ref().unwrap();
+        let picker = s.picker().unwrap();
         let view = picker.view().expect("the magnifier follows the pointer");
         assert!(!view.magnifier.rect.contains(at(400, 300)));
         assert_eq!(centre_cell(&view), Some([0x80, 0x80, 0x80, 0xff]));
@@ -355,14 +355,7 @@ fn a_click_fixes_the_colour_and_its_value_is_copied() {
     overlay.state.borrow_mut().on_move(at(300, 200), false);
     let color = |o: &Overlay| {
         let state = o.state.borrow();
-        state
-            .session
-            .as_ref()
-            .unwrap()
-            .picker
-            .as_ref()
-            .unwrap()
-            .color
+        state.session.as_ref().unwrap().picker().unwrap().color
     };
     assert_eq!(color(&overlay), [0; 4]);
     {
@@ -370,7 +363,7 @@ fn a_click_fixes_the_colour_and_its_value_is_copied() {
         let s = state.session.as_ref().unwrap();
         let value = s.bar.controls.iter().find(|c| c.id == ControlId::HexValue);
         assert_eq!(value.map(|c| c.state), Some(ControlState::Disabled));
-        let view = s.picker.as_ref().unwrap().view().unwrap();
+        let view = s.picker().unwrap().view().unwrap();
         assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
     }
     click_at(&mut overlay, at(300, 200));
@@ -420,7 +413,7 @@ fn enter_picks_the_colour_under_the_pointer() {
     assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
     {
         let state = overlay.state.borrow();
-        let picker = state.session.as_ref().unwrap().picker.as_ref().unwrap();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
         assert_eq!(picker.color, [100, 50, 7, 255]);
     }
     overlay.cancel(CloseReason::DisplayChanged);
@@ -530,7 +523,7 @@ fn picker_dim_fades_smoothly_with_animations_and_snaps_without() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert!(s.picker.is_some());
+        assert!(s.is_picker());
         assert_eq!(s.stage, Stage::Settled);
         assert!(state.fade_end.is_none(), "fade timer must be stopped");
         let pd = s.picker_dim.expect("picker fade started");
@@ -566,7 +559,7 @@ fn picker_dim_fades_smoothly_with_animations_and_snaps_without() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert!(s.picker.is_none());
+        assert!(!s.is_picker());
         let pd = s.picker_dim.expect("picker fade back in started");
         assert_eq!(pd.from, 0.0);
         assert_eq!(pd.to, 1.0);

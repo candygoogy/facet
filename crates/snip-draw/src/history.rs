@@ -57,13 +57,24 @@ impl History {
             self.saved_at = None;
         }
         self.done.push(step);
+        debug_assert!(self.undone.is_empty());
+        debug_assert!(
+            self.saved_at.is_none_or(|s| s <= self.done.len()),
+            "saved_at cursor must not exceed done.len() after push"
+        );
     }
 
     pub(crate) fn mark_saved(&mut self) {
         self.saved_at = Some(self.done.len());
+        debug_assert!(self.saved_at == Some(self.done.len()));
     }
 
     pub(crate) fn is_modified(&self) -> bool {
+        debug_assert!(
+            self.saved_at
+                .is_none_or(|s| s <= self.done.len() + self.undone.len()),
+            "saved_at cursor exceeds total undo/redo history length"
+        );
         self.saved_at != Some(self.done.len())
     }
 }

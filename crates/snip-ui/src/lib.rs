@@ -20,6 +20,8 @@
 //! replaces [`LINGER`] (tests and measurements that want the program to end with its
 //! window use 0).
 
+#![forbid(unsafe_code)]
+
 mod app;
 pub mod client;
 pub mod first_run;

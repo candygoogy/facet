@@ -362,9 +362,9 @@ struct MultithreadGuard<'a>(Option<&'a ID3D11Multithread>);
 
 impl<'a> MultithreadGuard<'a> {
     fn enter(mt: Option<&'a ID3D11Multithread>) -> MultithreadGuard<'a> {
-        // SAFETY: `mt` is a live interface on the device's immediate context; paired with
-        // `Leave` in `Drop`.
         if let Some(g) = mt {
+            // SAFETY: `mt` is a live interface on the device's immediate context; paired with
+            // `Leave` in `Drop`.
             unsafe { g.Enter() };
         }
         MultithreadGuard(mt)

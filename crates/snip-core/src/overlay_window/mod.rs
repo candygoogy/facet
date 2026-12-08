@@ -1190,9 +1190,12 @@ struct Session {
     bar: Bar,
     /// Quick markup: the drawing, its tools, the toolbar and its flyout.
     markup: Markup,
-    /// The colour picker, while it replaces the capture bar.
-    picker: Option<Picker>,
+    /// The overlay's active interaction mode (Snip, Record, Extractor, or Picker), mutually
+    /// exclusive by construction.
+    mode: SessionMode,
     /// The colour picker's smooth dim fade (`from -> 0.0` on open, `from -> 1.0` on close).
+    /// Stored separately from [`SessionMode::Picker`] because the fade-back continues after
+    /// closing the picker returns to [`SessionMode::Snip`].
     picker_dim: Option<PickerDim>,
     /// The tooltip of the control under the pointer.
     tip: Tip,
@@ -1235,13 +1238,6 @@ struct Session {
     start_over: Option<StartedOver>,
     /// Scan text on this selection.
     scan: Scan,
-    /// The Text extractor's switches, when this session is the Text extractor's:
-    /// a rectangle only, no Quick markup, and the selection's text is recognised
-    /// when its drag ends.
-    extractor: Option<ExtractorOptions>,
-    /// What Snip mode held before entering Text extractor from the capture bar, kept for
-    /// Back and Esc (`None` when opened directly via Win+Shift+T or in Snip mode).
-    return_to_snip: Option<extractor::ReturnToSnip>,
     /// The Text extractor's glow, what its scan found, its words shown.
     extraction: Extraction,
     /// A message's toast beside its bar, while it shows.
@@ -1269,13 +1265,6 @@ struct Session {
     focus: Option<ControlId>,
     /// The open flyout's item with the keyboard focus ([`toolbar_keys`]).
     flyout_focus: Option<ControlId>,
-    quick_markup: bool,
-    /// Combined capture mode (`[screenshots] unified_overlay`): keeps a screenshot
-    /// selection standing with its toolbar even when Quick mark-up is off.
-    unified_overlay: bool,
-    /// On the capture bar's Record side: the Start bar instead of Quick
-    /// markup's toolbar, and a selection that is recorded, not copied.
-    video: bool,
     press: Option<Press>,
     /// During a markup drag ([`Markup::drags`]): where its last move went, so a frame's
     /// catch-up adds nothing when the pointer has not moved since.
@@ -1357,26 +1346,150 @@ struct Session {
     full_screen_app: Option<Option<Rect>>,
 }
 
-impl Session {
-    /// Whether a finished screenshot selection stays standing with handles and the markup
-    /// toolbar: Quick mark-up is on, or combined capture mode is on outside Text extractor.
-    pub(super) fn keeps_selection(&self) -> bool {
-        self.quick_markup || (self.unified_overlay && self.extractor.is_none())
+/// The overlay's active interaction mode. Mutually exclusive by construction so
+/// conflicting cross-mode states (such as Record + Extractor, Picker + Extractor,
+/// or Quick mark-up active inside Extractor or Record) are unrepresentable.
+enum SessionMode {
+    /// Screenshot capture, with optional Quick mark-up and/or combined capture mode
+    /// (`[screenshots] unified_overlay`), which keeps a standing selection with its
+    /// toolbar even when Quick mark-up is off.
+    Snip {
+        quick_markup: bool,
+        unified_overlay: bool,
+    },
+    /// Video recording side: Start bar (or instant-record on selection when
+    /// `instant_record` is true in combined capture mode). Never allows Photo ink,
+    /// Quick mark-up, Text extractor, or Colour picker. Keeps `saved_quick_markup`
+    /// so switching Video -> Photo restores the user's toggle.
+    Record {
+        instant_record: bool,
+        saved_quick_markup: bool,
+    },
+    /// Text extractor: rectangle only, no Quick mark-up, no recording.
+    /// `return_to_snip` is `Some` when entered from the Snip capture bar (for Back
+    /// and Esc), `None` when opened directly via Win+Shift+T.
+    Extractor {
+        options: ExtractorOptions,
+        return_to_snip: Option<Box<extractor::ReturnToSnip>>,
+    },
+    /// Colour picker replacing the capture bar: undims the screen and hides the
+    /// selection and markup. Keeps the Snip flags so closing restores `Snip`.
+    Picker {
+        picker: Box<Picker>,
+        quick_markup: bool,
+        unified_overlay: bool,
+    },
+}
+
+impl SessionMode {
+    /// Whether this mode is the Record (video) side.
+    fn is_recording(&self) -> bool {
+        matches!(self, SessionMode::Record { .. })
+    }
+
+    /// The active colour picker, if any.
+    fn picker(&self) -> Option<&Picker> {
+        match self {
+            SessionMode::Picker { picker, .. } => Some(picker),
+            _ => None,
+        }
+    }
+
+    /// Whether the standing overlay toolbar includes "Start recording".
+    fn record_action(&self, video_available: bool, mode: Mode) -> RecordAction {
+        match self {
+            SessionMode::Snip {
+                unified_overlay: true,
+                ..
+            } if video_available && mode != Mode::Freeform => RecordAction::Available,
+            _ => RecordAction::Hidden,
+        }
     }
 }
 
-/// Whether the standing overlay toolbar includes "Start recording".
-pub(super) fn record_action_for(
-    unified_overlay: bool,
-    video_available: bool,
-    video: bool,
-    extractor: bool,
-    mode: Mode,
-) -> RecordAction {
-    if unified_overlay && video_available && !video && !extractor && mode != Mode::Freeform {
-        RecordAction::Available
-    } else {
-        RecordAction::Hidden
+impl Session {
+    /// Whether this session is on the Snip (screenshot) side.
+    fn is_snip(&self) -> bool {
+        matches!(self.mode, SessionMode::Snip { .. })
+    }
+
+    /// Whether this session is on the Record (video) side.
+    fn is_recording(&self) -> bool {
+        self.mode.is_recording()
+    }
+
+    /// Whether this session is in Text extractor mode.
+    fn is_extractor(&self) -> bool {
+        matches!(self.mode, SessionMode::Extractor { .. })
+    }
+
+    /// The Text extractor's switches when in Text extractor mode.
+    fn extractor_options(&self) -> Option<ExtractorOptions> {
+        match &self.mode {
+            SessionMode::Extractor { options, .. } => Some(*options),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the Text extractor's switches when in Text extractor mode.
+    fn extractor_options_mut(&mut self) -> Option<&mut ExtractorOptions> {
+        match &mut self.mode {
+            SessionMode::Extractor { options, .. } => Some(options),
+            _ => None,
+        }
+    }
+
+    /// Whether Back or Esc in Text extractor returns to a saved Snip session.
+    fn can_return_to_snip(&self) -> bool {
+        matches!(
+            self.mode,
+            SessionMode::Extractor {
+                return_to_snip: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether the colour picker currently replaces the capture bar.
+    fn is_picker(&self) -> bool {
+        matches!(self.mode, SessionMode::Picker { .. })
+    }
+
+    /// The active colour picker, if any.
+    fn picker(&self) -> Option<&Picker> {
+        self.mode.picker()
+    }
+
+    /// Mutable access to the active colour picker, if any.
+    fn picker_mut(&mut self) -> Option<&mut Picker> {
+        match &mut self.mode {
+            SessionMode::Picker { picker, .. } => Some(picker),
+            _ => None,
+        }
+    }
+
+    /// Whether Quick mark-up is currently enabled (only possible in Snip mode).
+    #[cfg(test)]
+    fn quick_markup(&self) -> bool {
+        matches!(
+            self.mode,
+            SessionMode::Snip {
+                quick_markup: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether a finished screenshot selection stays standing with handles and the markup
+    /// toolbar: Quick mark-up or combined capture mode in Snip mode.
+    fn keeps_selection(&self) -> bool {
+        matches!(
+            self.mode,
+            SessionMode::Snip {
+                quick_markup,
+                unified_overlay,
+            } if quick_markup || unified_overlay
+        )
     }
 }
 
@@ -1423,7 +1536,7 @@ impl PickerDim {
 fn session_dim_opacity(s: &Session, now: Instant) -> f32 {
     if let Some(pd) = s.picker_dim {
         pd.at(now)
-    } else if s.picker.is_some() {
+    } else if s.is_picker() {
         0.0
     } else {
         fade::over_opacity(s.stage, now)
@@ -2134,7 +2247,7 @@ impl Overlay {
     pub fn on_record_side(&self) -> bool {
         self.state
             .try_borrow()
-            .is_ok_and(|s| s.session.as_ref().is_some_and(|s| s.video))
+            .is_ok_and(|s| s.session.as_ref().is_some_and(Session::is_recording))
     }
 
     /// Whether a standing selection in combined capture mode can start recording now: lets
@@ -2142,10 +2255,13 @@ impl Overlay {
     pub fn can_record_selection(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| {
             s.session.as_ref().is_some_and(|s| {
-                s.unified_overlay
-                    && !s.video
-                    && s.extractor.is_none()
-                    && s.selection.region().is_some()
+                matches!(
+                    s.mode,
+                    SessionMode::Snip {
+                        unified_overlay: true,
+                        ..
+                    }
+                ) && s.selection.region().is_some()
                     && s.selection.mode() != Mode::Freeform
             })
         })
@@ -3231,19 +3347,27 @@ impl State {
         );
         // Another program may have set the pointer's shape since the last session.
         self.cursor_set.set(None);
+        let session_mode = match extractor {
+            Some(options) => SessionMode::Extractor {
+                options,
+                return_to_snip: None,
+            },
+            None if video => SessionMode::Record {
+                instant_record: self.unified_overlay,
+                saved_quick_markup: quick_markup,
+            },
+            None => SessionMode::Snip {
+                quick_markup,
+                unified_overlay: self.unified_overlay,
+            },
+        };
         let mut markup = Markup::new(self.layout.virtual_bounds(), self.markup_style);
         // The Text extractor has no tools: a press inside its area never draws.
-        if extractor.is_none() {
+        if !matches!(session_mode, SessionMode::Extractor { .. }) {
             markup.start_from(&self.tools);
         }
         markup.set_text_tools(text_tools_for(self.text.enabled()));
-        markup.set_record_action(record_action_for(
-            self.unified_overlay,
-            self.video_available,
-            video,
-            extractor.is_some(),
-            mode,
-        ));
+        markup.set_record_action(session_mode.record_action(self.video_available, mode));
         markup.set_video(video);
         markup.set_record_sound(self.record_sound.0, self.record_sound.1);
         self.last_hidden_scan_clear = false;
@@ -3273,7 +3397,7 @@ impl State {
             frozen: Some(frozen),
             bar,
             markup,
-            picker: None,
+            mode: session_mode,
             picker_dim: None,
             tip: Tip::default(),
             access: AccessKeys::default(),
@@ -3294,8 +3418,6 @@ impl State {
             feedback_at: None,
             start_over: None,
             scan: Scan::default(),
-            extractor,
-            return_to_snip: None,
             extraction: Extraction::default(),
             toast: None,
             copied: CopiedCheck::default(),
@@ -3307,9 +3429,6 @@ impl State {
             hover_time: look.hover_time,
             focus: None,
             flyout_focus: None,
-            quick_markup,
-            unified_overlay: self.unified_overlay,
-            video,
             press: None,
             markup_at: None,
             ink: None,
@@ -3618,7 +3737,7 @@ impl State {
             return;
         };
         let Some(s) = &mut self.session else { return };
-        if self.test_mode || s.extractor.is_some() {
+        if self.test_mode || s.is_extractor() {
             return;
         }
         let Some(worker) = hidden_scan_worker() else {
@@ -3784,7 +3903,8 @@ impl State {
         }
         if replaced && let Some(s) = self.session.as_mut() {
             s.magnetic.invalidate_pixels();
-            if let (Some(picker), Some(frozen)) = (s.picker.as_mut(), s.frozen.as_ref()) {
+            let (mode, frozen) = (&mut s.mode, s.frozen.as_ref());
+            if let (SessionMode::Picker { picker, .. }, Some(frozen)) = (mode, frozen) {
                 picker.reread(frozen, &self.layout);
             }
         }
@@ -3804,7 +3924,7 @@ impl State {
     /// opening comes without a hitch and the opening's clock starts after it.
     fn prepare_flyout(&mut self) {
         let Some(s) = &self.session else { return };
-        if s.picker.is_some() || s.motion.flyout_open() {
+        if s.is_picker() || s.motion.flyout_open() {
             return;
         }
         let Some(f) = s.markup.flyout.as_ref() else {
@@ -3873,17 +3993,13 @@ impl State {
             exiting: false,
             // The extractor's: its "no text" card's panel is made too.
             markup: MarkupView {
-                extractor: s.extractor.map(|_| snip_render::ExtractorView::default()),
+                extractor: s.is_extractor().then(snip_render::ExtractorView::default),
                 ..MarkupView::default()
             },
         };
-        let record = record_action_for(
-            s.unified_overlay,
-            self.video_available,
-            s.video,
-            s.extractor.is_some(),
-            s.selection.mode(),
-        );
+        let record = s
+            .mode
+            .record_action(self.video_available, s.selection.mode());
         let origin = w.monitor.bounds;
         let started = Instant::now();
         let mut p = w.marks.target.begin()?;
@@ -4200,8 +4316,8 @@ impl State {
             .map(|s| {
                 (
                     s.bar_window,
-                    !s.video && s.extractor.is_none(),
-                    s.video,
+                    s.is_snip(),
+                    s.is_recording(),
                     s.full_screen_app.flatten(),
                 )
             })
@@ -5056,9 +5172,7 @@ impl State {
     /// Whether Scan text's (or Text extractor's) recognised words are currently shown and
     /// interactive on the overlay.
     fn words_interactive(&self, s: &Session) -> bool {
-        s.picker.is_none()
-            && s.markup.scan_text_on()
-            && (s.extractor.is_none() || s.extraction.shown)
+        !s.is_picker() && s.markup.scan_text_on() && (!s.is_extractor() || s.extraction.shown)
     }
 
     /// The recognised word under `p` (virtual-desktop pixels) when words are interactive and
@@ -5084,7 +5198,7 @@ impl State {
     fn shape_at(&self, p: Option<Point>) -> Option<Shape> {
         let s = self.session.as_ref()?;
         let on_controls = p.is_some_and(|p| over_controls(s, p));
-        let handle = if on_controls || s.picker.is_some() {
+        let handle = if on_controls || s.is_picker() {
             None
         } else {
             p.and_then(|p| s.selection.handle_at(p))
@@ -5095,7 +5209,7 @@ impl State {
         let selects_text = s.markup.scan_text_on();
         let handle = handle.filter(|h| {
             !(*h == Handle::Body
-                && ((!s.video && (s.markup.drawing_tool() || selects_text)) || locked))
+                && ((!s.is_recording() && (s.markup.drawing_tool() || selects_text)) || locked))
         });
         if handle.is_none() && !on_controls {
             let dragging_text = self.words_interactive(s) && s.markup.selecting_text();
@@ -5177,7 +5291,7 @@ impl State {
     /// itself, [`State::lens_at`].)
     fn hovering(&self) -> bool {
         self.session.as_ref().is_some_and(|s| {
-            s.press.is_none() && (s.selection.mode() == Mode::Window || s.picker.is_some())
+            s.press.is_none() && (s.selection.mode() == Mode::Window || s.is_picker())
         })
     }
 
@@ -5228,7 +5342,7 @@ impl State {
             self.on_lost_release(p);
             return;
         }
-        if s.picker.is_some() {
+        if s.is_picker() {
             self.picker_move(p);
             return;
         }
@@ -5278,9 +5392,9 @@ impl State {
             hover_changed = true;
         }
         let word_at = (s.press.is_none()
-            && s.picker.is_none()
+            && !s.is_picker()
             && s.markup.scan_text_on()
-            && (s.extractor.is_none() || s.extraction.shown)
+            && (!s.is_extractor() || s.extraction.shown)
             && !over_controls(s, p)
             && chip_over.is_none()
             && s.selection
@@ -5301,7 +5415,7 @@ impl State {
             self.magnetic_snap_point(p, SnapTrigger::Move)
         } else if s.press.is_none() {
             let allow = to_selection
-                && s.picker.is_none()
+                && !s.is_picker()
                 && !holds_back(s, p)
                 && s.selection.mode() == Mode::Rectangle
                 && (s.selection.region().is_none() || s.selection.press_restarts(p));
@@ -5379,7 +5493,7 @@ impl State {
             return;
         }
         // The colour picker: a click on the screen fixes the colour under it.
-        if s.picker.is_some() {
+        if s.is_picker() {
             s.press = Some(Press::Swallowed);
             self.pick_at(p);
             return;
@@ -6154,7 +6268,7 @@ impl State {
             return;
         }
         let (dragging, last_pointer) = match self.session.as_ref() {
-            Some(s) if s.picker.is_none() && s.selection.mode() == Mode::Rectangle => (
+            Some(s) if !s.is_picker() && s.selection.mode() == Mode::Rectangle => (
                 (s.press == Some(Press::Selection))
                     .then_some(s.magnetic.last_raw)
                     .flatten(),
@@ -6172,7 +6286,7 @@ impl State {
             }
         } else if let Some(p) = last_pointer {
             let allow = self.session.as_ref().is_some_and(|s| {
-                s.picker.is_none()
+                !s.is_picker()
                     && !over_controls(s, p)
                     && !holds_back(s, p)
                     && (s.selection.region().is_none() || s.selection.press_restarts(p))
@@ -6214,7 +6328,7 @@ impl State {
         self.hide_key_tips();
         let Some(s) = &mut self.session else { return };
         // The selection waits unseen while the colour picker is open.
-        if s.picker.is_some() {
+        if s.is_picker() {
             return;
         }
         match s.press {
@@ -6382,7 +6496,7 @@ impl State {
                 && mods.ctrl
                 && vk == u16::from(b'Z')
                 && s.press.is_none()
-                && s.picker.is_none()
+                && !s.is_picker()
             {
                 s.selection.restore(selection);
                 s.markup.restore(markup);
@@ -6411,7 +6525,7 @@ impl State {
         };
         let menu_open = s.bar.menu_open();
         let Mods { ctrl, shift, alt } = mods;
-        if s.picker.is_some() {
+        if s.is_picker() {
             return self.picker_key(vk, mods);
         }
         // The Quick markup toolbar's focus and its flyout's, where they are.
@@ -6452,7 +6566,7 @@ impl State {
                     if self
                         .session
                         .as_ref()
-                        .is_some_and(|s| s.return_to_snip.is_some())
+                        .is_some_and(Session::can_return_to_snip)
                     {
                         if !self.clear_active_extraction() {
                             self.close_extractor();
@@ -6482,9 +6596,9 @@ impl State {
                 } else if key == MenuKey::Enter && region.is_none() {
                     // With nothing selected, Enter starts keyboard selection (Rectangle).
                     self.start_keyboard_selection();
-                } else if key == MenuKey::Enter && region.is_some() && s.video {
+                } else if key == MenuKey::Enter && region.is_some() && s.is_recording() {
                     self.start_recording();
-                } else if let (MenuKey::Enter, Some(region), None) = (key, region, s.extractor) {
+                } else if let (MenuKey::Enter, Some(region), true) = (key, region, s.is_snip()) {
                     let drawing = capture_drawing(s);
                     self.finish(OverlayResult::Copy(region, drawing));
                 }
@@ -6516,10 +6630,8 @@ impl State {
             }
             // The Text extractor never copies or saves the picture: Ctrl+C with
             // no word selected copies all the text, Ctrl+S and Ctrl+E do nothing.
-            v if ctrl && v == u16::from(b'C') && s.extractor.is_some() => self.copy_all_text(),
-            v if ctrl
-                && (v == u16::from(b'S') || v == u16::from(b'E'))
-                && s.extractor.is_some() => {}
+            v if ctrl && v == u16::from(b'C') && s.is_extractor() => self.copy_all_text(),
+            v if ctrl && (v == u16::from(b'S') || v == u16::from(b'E')) && s.is_extractor() => {}
             v if ctrl && v == u16::from(b'A') => {
                 if !s.markup.scan_text_on() {
                     return false;
@@ -6528,7 +6640,7 @@ impl State {
             }
             // The Record side copies, saves and draws nothing.
             v if ctrl
-                && s.video
+                && s.is_recording()
                 && (v == u16::from(b'C')
                     || v == u16::from(b'S')
                     || v == u16::from(b'E')
@@ -6567,7 +6679,7 @@ impl State {
                 let effect = s.markup.redo();
                 self.drawn(effect, false);
             }
-            v if v == VK_DELETE.0 && !s.video => {
+            v if v == VK_DELETE.0 && !s.is_recording() => {
                 if s.markup.delete_selected() {
                     self.drawn(Effect::Changed, true);
                 }
@@ -6769,13 +6881,8 @@ impl State {
             s.markup.toolbar = None;
             s.markup.close_flyout();
             s.magnetic.end_drag();
-            s.markup.set_record_action(record_action_for(
-                self.unified_overlay,
-                self.video_available,
-                s.video,
-                s.extractor.is_some(),
-                mode,
-            ));
+            s.markup
+                .set_record_action(s.mode.record_action(self.video_available, mode));
             let outcome = if mode == Mode::Window && s.windows_deferred {
                 s.windows_deferred = false;
                 let windows: Vec<WindowInfo> = (self.snapshot_windows)()
@@ -6807,14 +6914,14 @@ impl State {
             ControlId::ToolColorPicker => self.open_picker(),
             ControlId::ToolTextExtractor => self.open_extractor(),
             ControlId::Back => {
-                if s.picker.is_some() {
+                if s.is_picker() {
                     self.close_picker();
-                } else if s.return_to_snip.is_some() {
+                } else if s.can_return_to_snip() {
                     self.close_extractor();
                 }
             }
             ControlId::FormatHex | ControlId::FormatRgb => {
-                if let (Some(p), Some(format)) = (s.picker.as_mut(), ColorFormat::of(id)) {
+                if let (Some(p), Some(format)) = (s.picker_mut(), ColorFormat::of(id)) {
                     p.format = format;
                     self.picker_format = format;
                 }
@@ -6822,7 +6929,7 @@ impl State {
                 self.redraw();
             }
             ControlId::HexValue | ControlId::RgbValue => {
-                if let Some(p) = s.picker.as_ref()
+                if let Some(p) = s.picker()
                     && let Some(text) = p.value()
                 {
                     // Copied by hand: `last` copies in this format from now on.
@@ -6866,18 +6973,25 @@ impl State {
     }
 
     fn toggle_quick_markup(&mut self) {
+        if self.session.as_ref().is_none_or(|s| !s.is_snip()) {
+            return;
+        }
         self.cancel_scan();
         let Some(s) = &mut self.session else { return };
+        let SessionMode::Snip { quick_markup, .. } = &mut s.mode else {
+            return;
+        };
         s.markup.set_scanning(false);
         s.markup.set_scan_text(false);
-        s.quick_markup = !s.quick_markup;
+        *quick_markup = !*quick_markup;
+        let on = *quick_markup;
         if let Some(c) = s
             .bar
             .controls
             .iter_mut()
             .find(|c| c.id == ControlId::QuickMarkup && c.state != ControlState::Disabled)
         {
-            c.state = if s.quick_markup {
+            c.state = if on {
                 ControlState::Checked
             } else {
                 ControlState::Normal
@@ -6946,39 +7060,41 @@ impl State {
                 self.redraw();
             }
             Outcome::Cancelled => self.cancel_by(Cancel::Selection),
-            Outcome::Selected(region) => {
+            Outcome::Selected(region) => match s.mode {
                 // The Text extractor reads the rectangle's text instead.
-                if s.extractor.is_some() {
-                    self.extract();
-                    return;
-                }
+                SessionMode::Extractor { .. } => self.extract(),
                 // The Record side: in combined capture mode (Win+Shift+R), selecting an area
                 // starts recording immediately; in classic mode, show the Start bar.
-                if s.video {
-                    if s.unified_overlay {
-                        self.start_recording();
-                        return;
-                    }
+                SessionMode::Record {
+                    instant_record: true,
+                    ..
+                } => self.start_recording(),
+                SessionMode::Record {
+                    instant_record: false,
+                    ..
+                } => {
                     s.markup.place_toolbar(&self.layout, region_bounds(&region));
                     self.redraw();
-                    return;
                 }
-                if !s.keeps_selection() {
-                    let drawing = capture_drawing(s);
-                    self.finish(OverlayResult::Copy(region, drawing));
-                    return;
+                SessionMode::Picker { .. } => {}
+                SessionMode::Snip {
+                    quick_markup,
+                    unified_overlay,
+                } => {
+                    if !(quick_markup || unified_overlay) {
+                        let drawing = capture_drawing(s);
+                        self.finish(OverlayResult::Copy(region, drawing));
+                        return;
+                    }
+                    s.markup.set_record_action(
+                        s.mode
+                            .record_action(self.video_available, s.selection.mode()),
+                    );
+                    let bounds = region_bounds(&region);
+                    s.markup.place_toolbar(&self.layout, bounds);
+                    self.redraw();
                 }
-                s.markup.set_record_action(record_action_for(
-                    self.unified_overlay,
-                    self.video_available,
-                    s.video,
-                    s.extractor.is_some(),
-                    s.selection.mode(),
-                ));
-                let bounds = region_bounds(&region);
-                s.markup.place_toolbar(&self.layout, bounds);
-                self.redraw();
-            }
+            },
         }
     }
 }
@@ -7231,7 +7347,7 @@ fn is_modifier(vk: u16) -> bool {
 /// (only the first two while the colour picker hides the rest).
 fn over_controls(s: &Session, p: Point) -> bool {
     over_capture_bar(s, p)
-        || (s.picker.is_none() && (s.markup.over_controls(p) || chip_at(s, p).is_some()))
+        || (!s.is_picker() && (s.markup.over_controls(p) || chip_at(s, p).is_some()))
 }
 
 /// Shows `bar`'s button `id` pressed (a checked one keeps its look).

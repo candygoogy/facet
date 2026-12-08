@@ -8,7 +8,7 @@ use snip_geometry::{Mode, Rect, Region, WindowInfo};
 use snip_render::{ControlId, ToastKind, capture_bar};
 
 use super::extractor::ToastOn;
-use super::{OverlayResult, State, region_bounds};
+use super::{OverlayResult, SessionMode, State, region_bounds};
 use crate::record_flow::RecordSelection;
 
 /// The selection modes offered for recording, as Snipping Tool's:
@@ -19,15 +19,6 @@ pub(crate) const RECORD_MODES: [Mode; 3] = [Mode::Rectangle, Mode::Window, Mode:
 pub(crate) const REMEMBER_RECORD_SIDE: bool = false;
 /// The note when the zone is too small to record (16 by 16 pixels once even).
 pub(crate) const SELECT_BIGGER: &str = "Select a bigger area";
-/// For an on-screen A/B of the pop-up fix only: `exclude` brings back Start's old way
-/// (the shown windows left out of captures, then the fade), which is suspected of leaving
-/// other programs' pop-ups unable to open. Unset, nothing changes.
-pub(crate) const POPUP_BISECT_VAR: &str = "SNIP_POPUP_BISECT";
-
-/// Whether [`POPUP_BISECT_VAR`] asks for Start's old way.
-fn old_exclusion_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("exclude"))
-}
 
 /// The mode the overlay opens in on its Record side: Freeform becomes Rectangle.
 pub(crate) fn record_mode(mode: Mode) -> Mode {
@@ -97,19 +88,46 @@ impl State {
         if self.unified_overlay {
             return;
         }
-        let unchanged = match &self.session {
-            Some(s) => s.video == video || !available,
+        let next_mode = match self.session.as_ref() {
             None => return,
+            Some(_) if !available => {
+                self.redraw();
+                return;
+            }
+            Some(s) => match &s.mode {
+                SessionMode::Snip {
+                    quick_markup,
+                    unified_overlay: false,
+                } if video => SessionMode::Record {
+                    instant_record: false,
+                    saved_quick_markup: *quick_markup,
+                },
+                SessionMode::Record {
+                    saved_quick_markup,
+                    instant_record: false,
+                } if !video => SessionMode::Snip {
+                    quick_markup: *saved_quick_markup,
+                    unified_overlay: false,
+                },
+                SessionMode::Snip { .. } | SessionMode::Record { .. } => {
+                    self.redraw();
+                    return;
+                }
+                SessionMode::Extractor { .. } | SessionMode::Picker { .. } => return,
+            },
         };
-        if unchanged {
-            self.redraw();
-            return;
-        }
         if video {
             self.cancel_scan();
         }
         let Some(s) = &mut self.session else { return };
-        s.video = video;
+        let quick_markup_for_bar = match &next_mode {
+            SessionMode::Snip { quick_markup, .. } => *quick_markup,
+            SessionMode::Record {
+                saved_quick_markup, ..
+            } => *saved_quick_markup,
+            _ => false,
+        };
+        s.mode = next_mode;
         let mode = if video {
             record_mode(s.selection.mode())
         } else {
@@ -124,7 +142,7 @@ impl State {
             s.bar = capture_bar(
                 &monitor,
                 mode,
-                s.quick_markup,
+                quick_markup_for_bar,
                 available,
                 video,
                 self.text.enabled(),
@@ -135,13 +153,8 @@ impl State {
             s.markup.set_scan_text(false);
         }
         s.markup.set_video(video);
-        s.markup.set_record_action(super::record_action_for(
-            self.unified_overlay,
-            available,
-            video,
-            s.extractor.is_some(),
-            mode,
-        ));
+        s.markup
+            .set_record_action(s.mode.record_action(available, mode));
         s.markup.toolbar = None;
         s.markup.close_flyout();
         s.magnetic.end_drag();
@@ -185,26 +198,31 @@ impl State {
             monitors,
         );
         let Some(selection) = picked else {
-            if s.video && s.unified_overlay {
+            if matches!(
+                s.mode,
+                SessionMode::Record {
+                    instant_record: true,
+                    ..
+                }
+            ) {
                 let _ = s.selection.clear();
             }
             self.show_toast(ToastKind::Note, Cow::Borrowed(SELECT_BIGGER), ToastOn::Bar);
             return;
         };
         let quiet_game = selection_is_quiet_game(&selection, s.full_screen_app);
-        let from_start_bar = s.video && !s.unified_overlay;
+        let from_start_bar = matches!(
+            s.mode,
+            SessionMode::Record {
+                instant_record: false,
+                ..
+            }
+        );
         let is_window = matches!(selection, RecordSelection::Window { .. });
         let morph_target = (!quiet_game && s.markup.shown_toolbar().is_some()).then(|| {
             s.markup
                 .record_bar_target(&self.layout, region_bounds(&region), is_window)
         });
-        if old_exclusion_asked(std::env::var(POPUP_BISECT_VAR).ok().as_deref()) {
-            tracing::info!("record: {POPUP_BISECT_VAR}=exclude: the overlay left out of captures");
-            self.record_fades = true;
-            if !self.exclude_from_capture() {
-                tracing::warn!("record: the overlay cannot be left out of captures");
-            }
-        }
         self.record_from_start_bar = from_start_bar;
         self.record_quiet_game = quiet_game;
         // Quiet game recordings hide the Countdown window, so skip the 3-2-1 countdown and
@@ -255,13 +273,6 @@ mod tests {
             right,
             bottom,
         }
-    }
-
-    #[test]
-    fn only_exclude_brings_back_the_old_way() {
-        assert!(!old_exclusion_asked(None));
-        assert!(!old_exclusion_asked(Some("off")));
-        assert!(old_exclusion_asked(Some(" Exclude ")));
     }
 
     #[test]

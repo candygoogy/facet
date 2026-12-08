@@ -39,6 +39,15 @@ fn fits(len: usize, stride: usize, w: u32, h: u32) -> bool {
 }
 
 fn fill(bgra: &mut [u8], stride: usize, x: u32, y: u32, w: u32, h: u32, white: bool) {
+    debug_assert!(
+        stride >= (x as usize + w as usize) * 4,
+        "mark fill row exceeds stride"
+    );
+    debug_assert!(
+        h == 0
+            || bgra.len() >= (y as usize + h as usize - 1) * stride + (x as usize + w as usize) * 4,
+        "mark fill exceeds buffer length"
+    );
     let v = if white { 255 } else { 0 };
     for row in y..y + h {
         let o = row as usize * stride + x as usize * 4;
@@ -80,11 +89,13 @@ pub fn draw_marks(bgra: &mut [u8], stride: usize, size: Size, frame: u64, stripe
     }
     let span = u64::from(size.w - BAR_WIDTH);
     let x = (frame * u64::from(BAR_STEP) % span) as u32;
+    debug_assert!(x + BAR_WIDTH <= size.w);
     fill(bgra, stride, x, BAR_TOP, BAR_WIDTH, BAR_HEIGHT, true);
 }
 
 /// Mean brightness of the 8x8 square around (cx, cy), or `None` if out of the buffer.
 fn mean8(bgra: &[u8], stride: usize, cx: u32, cy: u32) -> Option<u32> {
+    debug_assert!(cx >= 4 && cy >= 4, "mean8 center must allow 4px radius");
     let mut sum = 0u32;
     for y in cy - 4..cy + 4 {
         for x in cx - 4..cx + 4 {

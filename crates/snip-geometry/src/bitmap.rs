@@ -19,10 +19,16 @@ impl Bitmap {
         let len = (size.w as usize)
             .saturating_mul(size.h as usize)
             .saturating_mul(4);
-        Bitmap {
-            size,
-            bgra: vec![0; len],
-        }
+        debug_assert_eq!(
+            (size.w as usize)
+                .checked_mul(size.h as usize)
+                .and_then(|px| px.checked_mul(4)),
+            Some(len),
+            "Bitmap::new dimensions overflowed byte length"
+        );
+        let bgra = vec![0; len];
+        debug_assert_eq!(bgra.len(), len);
+        Bitmap { size, bgra }
     }
 
     /// The pixel at `x`, `y` as `[b, g, r, a]`, or `None` outside the bitmap.
@@ -47,11 +53,21 @@ impl Bitmap {
         let size = r.size();
         let stride = self.size.w as usize * 4;
         let row_len = size.w as usize * 4;
+        debug_assert_eq!(
+            self.bgra.len(),
+            stride * self.size.h as usize,
+            "source bitmap byte length must equal width * height * 4"
+        );
         let mut bgra = Vec::with_capacity(row_len * size.h as usize);
         for row in y..bottom {
             let start = row as usize * stride + x as usize * 4;
             bgra.extend_from_slice(self.bgra.get(start..start + row_len)?);
         }
+        debug_assert_eq!(
+            bgra.len(),
+            row_len * size.h as usize,
+            "cropped bitmap byte length must equal width * height * 4"
+        );
         Some(Bitmap { size, bgra })
     }
 }

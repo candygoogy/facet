@@ -173,12 +173,34 @@ impl SmallFrameWriter {
 
     fn finish(mut self) -> EncodedFrame {
         if let Some(mut v) = self.heap {
-            let payload_len = u32::try_from(v.len().saturating_sub(4)).unwrap_or(u32::MAX);
+            let body_len = v.len().saturating_sub(4);
+            let payload_len = u32::try_from(body_len).unwrap_or(u32::MAX);
             v[..4].copy_from_slice(&payload_len.to_le_bytes());
+            debug_assert!(v.len() >= 4);
+            debug_assert_eq!(
+                u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as usize,
+                body_len,
+                "encoded frame header length must match body length"
+            );
+            debug_assert!(
+                body_len <= MAX_FRAME,
+                "encoded frame body length exceeds MAX_FRAME"
+            );
             EncodedFrame::Heap(v)
         } else {
-            let payload_len = u32::try_from(self.len.saturating_sub(4)).unwrap_or(u32::MAX);
+            let body_len = self.len.saturating_sub(4);
+            let payload_len = u32::try_from(body_len).unwrap_or(u32::MAX);
             self.buf[..4].copy_from_slice(&payload_len.to_le_bytes());
+            debug_assert!(self.len >= 4 && self.len <= SMALL_FRAME);
+            debug_assert_eq!(
+                u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize,
+                body_len,
+                "encoded frame header length must match body length"
+            );
+            debug_assert!(
+                body_len <= MAX_FRAME,
+                "encoded frame body length exceeds MAX_FRAME"
+            );
             EncodedFrame::Stack {
                 buf: self.buf,
                 len: self.len,
@@ -228,8 +250,18 @@ pub(crate) fn encode_message<T: Serialize>(m: &T) -> Vec<u8> {
     if serde_json::to_writer(&mut out, m).is_err() {
         out.truncate(4);
     }
-    let len = u32::try_from(out.len() - 4).unwrap_or(u32::MAX);
+    let body_len = out.len() - 4;
+    let len = u32::try_from(body_len).unwrap_or(u32::MAX);
     out[..4].copy_from_slice(&len.to_le_bytes());
+    debug_assert_eq!(
+        u32::from_le_bytes([out[0], out[1], out[2], out[3]]) as usize,
+        body_len,
+        "encoded frame header length must match body length"
+    );
+    debug_assert!(
+        body_len <= MAX_FRAME,
+        "encoded frame body length exceeds MAX_FRAME"
+    );
     out
 }
 
@@ -300,10 +332,12 @@ pub(crate) fn read_frame_small(r: &mut impl Read) -> Result<FrameBody, IpcError>
         let mut buf = [0u8; SMALL_FRAME];
         r.read_exact(&mut buf[..len])
             .map_err(|_| IpcError::Truncated)?;
+        debug_assert!(len <= MAX_FRAME);
         return Ok(FrameBody::Stack { buf, len });
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).map_err(|_| IpcError::Truncated)?;
+    debug_assert!(body.len() == len && len <= MAX_FRAME);
     Ok(FrameBody::Heap(body))
 }
 

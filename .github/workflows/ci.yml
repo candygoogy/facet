@@ -83,6 +83,10 @@ jobs:
       - name: cargo xtask licences
         run: cargo xtask licences
 
+      # Pure crates stay free of Windows bindings; no workspace crate pulls network clients.
+      - name: cargo xtask boundaries
+        run: cargo xtask boundaries
+
   # Tests that need a real desktop, a monitor or a sound device are `#[ignore]`d and don't run.
   test:
     name: tests
@@ -141,12 +145,59 @@ jobs:
         shell: pwsh
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) { choco install innosetup --version=6.7.1 --no-progress -y }
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
 
       - name: Build the installer
         shell: pwsh
         run: .\installer\build.ps1 -SkipCheck
+
+      - name: Smoke-test silent install and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item 'target\installer\facet-setup-*.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'Setup executable not found' }
+
+          $before = 'target\installer\reg-before.txt'
+          $after = 'target\installer\reg-after.txt'
+          cargo xtask regsnap $before
+          if ($LASTEXITCODE -ne 0) { throw "regsnap before failed ($LASTEXITCODE)" }
+
+          $install = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS' -PassThru
+          if (-not $install.WaitForExit(60000)) { throw 'Silent install timed out after 60 s' }
+          if ($install.ExitCode -ne 0) { throw "Silent install failed (exit code $($install.ExitCode))" }
+
+          $appDir = Join-Path $env:LOCALAPPDATA 'Programs\Facet'
+          foreach ($file in @('facet.exe', 'facet-ui.exe', 'facet-video.exe', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE', 'unins000.exe')) {
+            $path = Join-Path $appDir $file
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Installed file missing: $path"
+            }
+          }
+
+          $facetExe = Join-Path $appDir 'facet.exe'
+          $quit = Start-Process -FilePath $facetExe -ArgumentList 'quit' -PassThru
+          if (-not $quit.WaitForExit(15000)) { throw 'facet.exe quit timed out after 15 s' }
+          if ($quit.ExitCode -ne 0) { throw "facet.exe quit failed (exit code $($quit.ExitCode))" }
+
+          $unins = Join-Path $appDir 'unins000.exe'
+          $uninstall = Start-Process -FilePath $unins -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru
+          if (-not $uninstall.WaitForExit(60000)) { throw 'Silent uninstall timed out after 60 s' }
+          if ($uninstall.ExitCode -ne 0) { throw "Silent uninstall failed (exit code $($uninstall.ExitCode))" }
+
+          $deadline = (Get-Date).AddSeconds(15)
+          while ((Test-Path -LiteralPath $appDir) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 200
+          }
+          if (Test-Path -LiteralPath (Join-Path $appDir 'facet.exe')) {
+            throw 'facet.exe still present after uninstall'
+          }
+
+          cargo xtask regsnap $after
+          if ($LASTEXITCODE -ne 0) { throw "regsnap after failed ($LASTEXITCODE)" }
+          cargo xtask regdiff $before $after
+          if ($LASTEXITCODE -ne 0) { throw "regdiff failed ($LASTEXITCODE)" }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

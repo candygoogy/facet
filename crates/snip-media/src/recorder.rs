@@ -2511,14 +2511,17 @@ mod tests {
 
         // Same device returns the texture on A directly.
         let same = open_texture_on(&tex, a.device()).expect("same device");
+        // SAFETY: plain getter on a live texture.
         let same_dev = unsafe { same.GetDevice() }.expect("GetDevice");
         assert_eq!(same_dev.as_raw(), a.device().as_raw());
 
         // Separate device opens the shared handle on B with identical geometry and format.
         let opened = open_texture_on(&tex, b.device()).expect("opened on separate device B");
+        // SAFETY: plain getter on a live texture.
         let opened_dev = unsafe { opened.GetDevice() }.expect("GetDevice");
         assert_eq!(opened_dev.as_raw(), b.device().as_raw());
         let mut got = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `got` is a valid out pointer for `GetDesc`.
         unsafe { opened.GetDesc(&mut got) };
         assert_eq!((got.Width, got.Height, got.Format), (32, 24, desc.Format));
     }

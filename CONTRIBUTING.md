@@ -11,9 +11,12 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | Command | Does |
 |---|---|
 | `cargo build --release` | Builds `facet.exe`, `facet-ui.exe` and `facet-video.exe` into `target\release` |
-| `cargo xtask check` | Formatter check, clippy, the tests and the licence check. Must pass before every commit |
+| `cargo xtask check` | Formatter check, clippy, the tests, the licence check, the boundary check and the local-path check. Must pass before every commit |
+| `cargo xtask boundaries` | Verifies pure crates (`snip-geometry`, `snip-draw`, `snip-text`) have no Windows dependencies and no crate pulls network client crates |
+| `cargo xtask paths` | Scans git-tracked text files for local developer workspace paths |
 | `cargo xtask e2e [--dir <folder>]` | Builds `facet.exe`, the test pattern and the harness, then presses the keys and checks the captures |
 | `cargo xtask bench [--runs N] [--idle-minutes M] [--gap-seconds N] [--tool snip\|snipping-tool] [--out <file>]` | Key press to overlay, frozen screen, clipboard and save times, idle memory and processor use |
+| `cargo xtask bench-diff <base> <new> [--fail-pct <N>]` | Prints median/p95 latency and idle memory/CPU deltas between two `bench` reports; exits non-zero only if `--fail-pct` is exceeded |
 | `cargo xtask demo [--only <take,...>] [--out <folder>]` | Films the README's GIFs and stills over a demo backdrop of its own (about ten minutes; any real input stops it). `--help` lists the takes |
 | `installer\build.ps1` | Builds the setup program into `target\installer` (needs Inno Setup 6) |
 
@@ -63,6 +66,16 @@ The programs are called Facet; the code keeps its working name, so crates are `s
 | `snip-e2e` | The full-screen test pattern and the end-to-end, benchmark and recording harness |
 | `xtask` | The `cargo xtask` commands |
 
+## `snip-ui` visual review
+
+Before merging UI changes in `snip-ui`, verify the Home, Settings and first-run windows by eye across:
+
+- **Light and dark mode**: toggle Windows' app theme while the window is open and check surface contrast, borders, icons and text legibility.
+- **High contrast**: enable a Windows Contrast theme and verify controls, selection states and separators remain distinct.
+- **Focus rings**: tab through every interactive control (navigation rail, toggles, pickers, buttons) and confirm a clear, unclipped focus ring appears on each.
+- **Folding transitions**: expand and collapse collapsible sections/cards and confirm smooth animation (and instant snap when Windows' "Animation effects" setting is off).
+- **Resize**: drag the window down to its minimum width/height and up to a wide 4K viewport; confirm no clipping, overlap or broken wrapping.
+
 ## Environment variables
 
 | Variable | Effect |
@@ -75,7 +88,15 @@ The programs are called Facet; the code keeps its working name, so crates are `s
 | `SNIP_DEMO_DIR` | Where `cargo xtask demo` puts its `demo-<date>` folder without `--out` (default `target\demo`) |
 | `SNIP_ISCC` | Inno Setup's `ISCC.exe` for `installer\build.ps1` (default: Inno Setup 6 under Program Files (x86)) |
 | `SNIP_CARGO_LOCK` | Optional script that `installer\build.ps1` runs heavy cargo commands through, for a machine-wide build lock |
-| `SNIP_IDLE_TRIM` | Set to 0 to keep cached Direct2D and GPU driver buffers in memory while idle (by default Facet releases them 10 s after the last draw) |
+| `SNIP_IDLE_TRIM` | Set to `0` to keep cached Direct2D and GPU driver buffers in memory while idle (by default Facet releases them 10 s after the last draw) |
+| `SNIP_FRAME_TRACE` | Path to a CSV file where `facet.exe` appends per-frame presentation timing while a pointer button is held on the overlay (selection drags, markup strokes, controls) |
+| `SNIP_FRAME_TRACE_COMPOSITOR` | Set to `1` alongside `SNIP_FRAME_TRACE` to also query `IDCompositionDevice::GetFrameStatistics` (`comp_next_frame_qpc`) after each traced frame |
+| `SNIP_UI_MEASURE` | `<ms>`: `facet-ui.exe` prints cold/warm open phase timings (`first_frame_unix_us`, `presented_unix_us`) to stdout and closes each window `<ms>` after its first frame |
+| `SNIP_UI_LINGER_MS` | Overrides how long `facet-ui.exe` stays running after its last window closes (default `180000` ms / 3 min; set to `0` to exit immediately with the window) |
+| `SNIP_LATE_LATCH` | Set to `1`, `on` or `true` to enable experimental late latching on selection drags (paints just before the compositor's next frame instead of immediately on the swap-chain signal; off by default) |
+| `SNIP_WARM_DUPLICATION` | Set to `0`, `off` or `false` to disable pre-creating Desktop Duplication sessions when Win+Shift is held ahead of S (on by default) |
+| `SNIP_WARM_OVERLAY` | Controls one-time unseen overlay warm-up show: `cloaked` (`DWMWA_CLOAK`), `clear` (uncloaked empty frame), or `off` (default; only warms queries) |
+| `SNIP_START_DISMISS` | How the overlay dismisses a live shell surface (Start, Search, Quick Settings) above it: `esc` (default), `focus` (foreground request only), or `off` |
 
 ## Licence
 

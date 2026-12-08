@@ -17,7 +17,7 @@ fn with_quick_markup_off_a_capture_carries_no_drawing() {
             .session
             .as_ref()
             .unwrap()
-            .quick_markup
+            .quick_markup()
     );
     overlay.state.borrow_mut().on_down(at(900, 100));
     overlay.state.borrow_mut().on_move(at(1100, 300), true);

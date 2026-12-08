@@ -70,9 +70,9 @@ impl<'a> ContextScope<'a> {
         context1: Option<&'a ID3D11DeviceContext1>,
         state: Option<&ID3DDeviceContextState>,
     ) -> ContextScope<'a> {
-        // SAFETY: `multithread` is a live interface on the device's immediate context; paired
-        // with `Leave` in `Drop`.
         if let Some(mt) = multithread {
+            // SAFETY: `multithread` is a live interface on the device's immediate context; paired
+            // with `Leave` in `Drop`.
             unsafe { mt.Enter() };
         }
         let mut previous = None;
@@ -152,10 +152,11 @@ impl Converter {
             unsafe { d.GetImmediateContext() }.map_err(|e| dev_err("GetImmediateContext", &e))?;
         let context1 = context.cast::<ID3D11DeviceContext1>().ok();
         let state = if let (Some(d1), true) = (d.cast::<ID3D11Device1>().ok(), context1.is_some()) {
-            // SAFETY: `d` is a live device; `level` is its own feature level,
-            // `ID3D11Device::IID` is static, and `state` is a valid out pointer.
+            // SAFETY: `d` is a live device.
             let level = unsafe { d.GetFeatureLevel() };
             let mut state = None;
+            // SAFETY: `d1` is a live device; `level` is its own feature level,
+            // `ID3D11Device::IID` is static, and `state` is a valid out pointer.
             unsafe {
                 d1.CreateDeviceContextState(
                     0,
@@ -391,6 +392,7 @@ mod tests {
 
         let g = GraphicsDevice::new().expect("graphics device");
         let dev = g.device();
+        // SAFETY: plain getter on a live test device.
         let ctx = unsafe { dev.GetImmediateContext() }.expect("immediate context");
 
         let rt_blend = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -406,6 +408,7 @@ mod tests {
         let mut blend_desc = D3D11_BLEND_DESC::default();
         blend_desc.RenderTarget[0] = rt_blend;
         let mut blend = None;
+        // SAFETY: `blend_desc` and out pointer `blend` are valid for the call.
         unsafe { dev.CreateBlendState(&blend_desc, Some(&mut blend)) }.expect("CreateBlendState");
         let blend = blend.expect("blend state");
 
@@ -426,6 +429,7 @@ mod tests {
                 MiscFlags: 0,
             };
             let mut t = None;
+            // SAFETY: `desc` and out pointer `t` are valid for the call.
             unsafe { dev.CreateTexture2D(&desc, None, Some(&mut t)) }.expect("CreateTexture2D");
             t.expect("texture")
         };
@@ -439,6 +443,7 @@ mod tests {
         );
 
         let factor = [0.25f32, 0.5, 0.75, 1.0];
+        // SAFETY: `blend` and `factor` are valid for the call on a live test context.
         unsafe { ctx.OMSetBlendState(&blend, Some(&factor), 0x00ff_ffff) };
 
         // Two consecutive draws exercise the pre-bound `ID3DDeviceContextState` across swaps.
@@ -457,6 +462,7 @@ mod tests {
         let mut got_blend = None;
         let mut got_factor = [0.0f32; 4];
         let mut got_mask = 0u32;
+        // SAFETY: all out pointers are valid stack locals for the call.
         unsafe {
             ctx.OMGetBlendState(
                 Some(&mut got_blend),

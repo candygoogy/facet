@@ -152,12 +152,12 @@ pub(super) fn is_alt(vk: u16) -> bool {
 /// Record side's Start bar), each kept inside its monitor; `None` while the bar is away, a
 /// button is held, a menu is open or the colour picker replaces the bar.
 fn key_tips_now(s: &Session, layout: &Layout) -> Option<KeyTips> {
-    if bar_away(s) || s.press.is_some() || s.picker.is_some() || s.bar.menu_open() {
+    if bar_away(s) || s.press.is_some() || s.is_picker() || s.bar.menu_open() {
         return None;
     }
     let within = |r| layout.nearest(centre_of_rect(r)).bounds;
     let mut tips = bar_key_tips(&s.bar, within(s.bar.rect));
-    if let Some(toolbar) = s.markup.shown_toolbar().filter(|_| !s.video) {
+    if let Some(toolbar) = s.markup.shown_toolbar().filter(|_| !s.is_recording()) {
         tips = tips.join(bar_key_tips(toolbar, within(toolbar.rect)));
     }
     Some(tips).filter(|t| !t.tips.is_empty())

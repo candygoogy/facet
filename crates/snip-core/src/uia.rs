@@ -1149,11 +1149,10 @@ impl Uia {
             self.gate.recheck();
         }
         self.session_open = session_open;
-        // SAFETY: a plain call.
-        if self
-            .gate
-            .keep(now, || unsafe { UiaClientsAreListening() }.as_bool())
-        {
+        if self.gate.keep(now, || {
+            // SAFETY: a plain call.
+            unsafe { UiaClientsAreListening() }.as_bool()
+        }) {
             return true;
         }
         for (h, _) in self.roots.clone() {
@@ -1259,9 +1258,9 @@ impl Uia {
             };
             if let Some(p) = simple {
                 // SAFETY: a provider of ours.
-                if let Err(e) =
-                    unsafe { UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId) }
-                {
+                let raised =
+                    unsafe { UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId) };
+                if let Err(e) = raised {
                     debug!("uia: focus event: {e}");
                 }
             }

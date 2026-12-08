@@ -150,8 +150,8 @@ pub(super) fn over_capture_bar(s: &Session, p: Point) -> bool {
 /// (then together with Quick markup's toolbar).
 pub(super) fn bar_away(s: &Session) -> bool {
     // The Text extractor's own bar stays: its toast and its leaving belong to it.
-    if s.picker.is_some()
-        || s.extractor.is_some()
+    if s.is_picker()
+        || s.is_extractor()
         || !matches!(s.selection.mode(), Mode::Rectangle | Mode::Freeform)
     {
         return false;
@@ -162,7 +162,7 @@ pub(super) fn bar_away(s: &Session) -> bool {
 /// Whether the selection holds work a misclick must not lose: something drawn on it, or the
 /// words its scan found.
 pub(super) fn has_work(s: &Session) -> bool {
-    !s.video && (s.markup.has_drawing() || s.scan.words)
+    !s.is_recording() && (s.markup.has_drawing() || s.scan.words)
 }
 
 /// Whether a press at `p` is held back: the selection holds work ([`has_work`]) and the
@@ -170,7 +170,7 @@ pub(super) fn has_work(s: &Session) -> bool {
 /// its flyout and the selected shape's handles).
 pub(super) fn holds_back(s: &Session, p: Point) -> bool {
     s.keeps_selection()
-        && s.picker.is_none()
+        && !s.is_picker()
         && has_work(s)
         && !over_controls(s, p)
         && !s.markup.on_shape_handle(p)
@@ -180,9 +180,9 @@ pub(super) fn holds_back(s: &Session, p: Point) -> bool {
 /// Whether a press at `p` inside the selection is held back: something is drawn on it and
 /// the press would move it (the drawing would leave the frame). Its edges and corners still resize it.
 pub(super) fn locks_move(s: &Session, p: Point) -> bool {
-    !s.video
+    !s.is_recording()
         && s.keeps_selection()
-        && s.picker.is_none()
+        && !s.is_picker()
         && s.markup.has_drawing()
         && !over_controls(s, p)
         && s.markup.press_moves(&s.selection, p)
@@ -195,7 +195,7 @@ pub(super) fn locks_move(s: &Session, p: Point) -> bool {
 /// there). Never in Full screen mode or while the colour picker is open. The caller leaves
 /// out the bars.
 pub(super) fn press_starts_selection(s: &Session, p: Point) -> bool {
-    if s.picker.is_some() {
+    if s.is_picker() {
         return false;
     }
     match s.selection.mode() {

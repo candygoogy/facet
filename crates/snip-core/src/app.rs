@@ -56,7 +56,7 @@ use snip_win::{
     Tray, TrayCommand, Trigger, Watchdog, WinError,
 };
 use snip_win::{legacy, notification};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, info_span, warn};
 use windows::Win32::Foundation::{
     HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
@@ -3258,7 +3258,10 @@ impl App {
                 }
             }
             Event::AskUnsaved => self.ask_unsaved_editors(false),
-            Event::Call(f) => f(self),
+            Event::Call(f) => {
+                let _ipc_span = info_span!("ipc").entered();
+                f(self);
+            }
             Event::Copied {
                 capture,
                 result,
@@ -3494,8 +3497,9 @@ impl App {
     /// warning, when `preview_errors` does (a warning not allowed leaves the plain notice to
     /// `preview`), as a Windows notification or the corner card; toasts always. A clip the
     /// helper opened for review (`[recording] after_stop = "review"`) has no notice.
-    /// A clip made with auto-save off goes on the clipboard first; its notice says so, or,
-    /// when no notice says it (opened for review, a warning, the preview off), a toast does.
+    /// A clip made with auto-save off goes on the clipboard first only when not opened for
+    /// review; its notice says so, or, when no notice says it (a warning, the preview off),
+    /// a toast does.
     fn show_endings(&mut self, endings: Vec<Ending>) {
         // The clip copied (or not), until a notice has said it.
         let mut copied: Option<bool> = None;
@@ -3856,6 +3860,8 @@ impl App {
             return;
         }
         self.captures_started += 1;
+        let capture_id = self.captures_started;
+        let _capture_span = info_span!("capture", id = capture_id).entered();
         if self.overlay.is_none() {
             info!("capture: no windows in this run");
             return;

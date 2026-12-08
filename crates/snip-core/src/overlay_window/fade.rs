@@ -14,8 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SW_HIDE, SetTimer, Show
 use super::logging::{log_fade, log_highlight};
 use super::{
     Cancel, Closing, DIM_TIME, EXIT_TIME, EXTRACT_TIMER, Exit, FADE_TIMER, Go, HINT_TIMER,
-    LOUPE_TIMER, OverlayResult, SHELL_TIMER, Session, Stage, State, TOOLTIP_TIMER, Taker,
-    WATCH_TIMER,
+    LOUPE_TIMER, OverlayResult, SHELL_TIMER, Session, SessionMode, Stage, State, TOOLTIP_TIMER,
+    Taker, WATCH_TIMER,
 };
 use crate::frame_pacing::FramePacing;
 
@@ -252,24 +252,32 @@ impl State {
         self.hover_watch = None;
         // Its words go with it; a result still to come is dropped.
         self.text.cancel();
-        let capture_bar = session
-            .picker
-            .as_ref()
-            .map(|p| &p.capture_bar)
-            .or_else(|| session.return_to_snip.as_ref().map(|r| &r.capture_bar))
-            .unwrap_or(&session.bar);
-        let quick_markup = session
-            .return_to_snip
-            .as_ref()
-            .map_or(session.quick_markup, |r| r.quick_markup);
         // The Text extractor's rectangle is not a choice the next capture starts with, nor
         // the Record side's mode (Freeform there becomes Rectangle): the Snip side keeps its
         // own.
-        if (session.extractor.is_none() || session.return_to_snip.is_some()) && !session.video {
-            self.last_choices = Some((capture_bar.mode, quick_markup));
-        }
-        if let Some(p) = &session.picker {
-            self.picker_format = p.format;
+        match &session.mode {
+            SessionMode::Snip { quick_markup, .. } => {
+                self.last_choices = Some((session.bar.mode, *quick_markup));
+            }
+            SessionMode::Record { .. }
+            | SessionMode::Extractor {
+                return_to_snip: None,
+                ..
+            } => {}
+            SessionMode::Extractor {
+                return_to_snip: Some(ret),
+                ..
+            } => {
+                self.last_choices = Some((ret.capture_bar.mode, ret.quick_markup));
+            }
+            SessionMode::Picker {
+                picker,
+                quick_markup,
+                ..
+            } => {
+                self.last_choices = Some((picker.capture_bar.mode, *quick_markup));
+                self.picker_format = picker.format;
+            }
         }
         self.markup_style = *session.markup.tools.style();
         log_highlight(

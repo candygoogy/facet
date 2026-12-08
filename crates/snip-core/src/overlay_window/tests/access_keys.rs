@@ -37,7 +37,7 @@ fn quick_markup(overlay: &Overlay) -> bool {
         .session
         .as_ref()
         .unwrap()
-        .quick_markup
+        .quick_markup()
 }
 
 /// An Alt tap shows the bar's key tips; A then opens the mode drop-down and the tips go.
@@ -94,9 +94,25 @@ fn quick_markup_and_more_tools_keys_do_nothing_on_the_record_side() {
     key(&overlay, u16::from(b'Q'), NO_MODS);
     key(&overlay, u16::from(b'M'), ALT);
     assert!(!quick_markup(&overlay) && !menu_open(&overlay));
-    assert!(overlay.state.borrow().session.as_ref().unwrap().video);
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .is_recording()
+    );
     assert!(key(&overlay, u16::from(b'S'), ALT));
-    assert!(!overlay.state.borrow().session.as_ref().unwrap().video);
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .is_recording()
+    );
 }
 
 /// Alt+Down on the focused mode button still opens the drop-down, with the tips shown too;
@@ -136,21 +152,20 @@ fn alt_te_access_key_opens_text_extractor_without_shadowing_scan_text_keys() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert!(s.extractor.is_some());
-        assert!(s.return_to_snip.is_some());
+        assert!(s.is_extractor());
+        assert!(s.can_return_to_snip());
         assert!(s.bar.controls.iter().any(|c| c.id == ControlId::Back));
     }
     // Esc returns to Snip mode; Alt+T then E directly also opens Text extractor.
     assert!(key(&overlay, VK_ESCAPE.0, NO_MODS));
     assert!(
-        overlay
+        !overlay
             .state
             .borrow()
             .session
             .as_ref()
             .unwrap()
-            .extractor
-            .is_none()
+            .is_extractor()
     );
     assert!(key(&overlay, u16::from(b'T'), ALT));
     assert_eq!(tips(&overlay), Some(vec!["TE"]));
@@ -162,8 +177,7 @@ fn alt_te_access_key_opens_text_extractor_without_shadowing_scan_text_keys() {
             .session
             .as_ref()
             .unwrap()
-            .extractor
-            .is_some()
+            .is_extractor()
     );
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);

@@ -483,10 +483,10 @@ fn clicking_text_extractor_on_capture_bar_enters_extractor_and_back_returns_to_s
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert!(s.extractor.is_none());
-        assert!(s.return_to_snip.is_none());
+        assert!(!s.is_extractor());
+        assert!(!s.can_return_to_snip());
         assert!(s.extraction.glow.is_none());
-        assert!(s.quick_markup);
+        assert!(s.quick_markup());
     }
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
@@ -539,8 +539,7 @@ fn esc_in_submode_extractor_returns_to_snip_without_closing_overlay() {
             .session
             .as_ref()
             .unwrap()
-            .extractor
-            .is_some(),
+            .is_extractor(),
         "still in sub-mode extractor after clearing active words"
     );
 
@@ -553,14 +552,13 @@ fn esc_in_submode_extractor_returns_to_snip_without_closing_overlay() {
         [ModeMenu, QuickMarkup, ToolTextExtractor, MoreTools, Close]
     );
     assert!(
-        overlay
+        !overlay
             .state
             .borrow()
             .session
             .as_ref()
             .unwrap()
-            .extractor
-            .is_none()
+            .is_extractor()
     );
 
     // Re-enter and press Esc immediately while idle: returns to Snip in one press.
@@ -637,7 +635,7 @@ fn esc_mid_drag_in_submode_extractor_clears_magnetic_guides_and_press() {
         assert!(s.press.is_none());
         assert!(s.magnetic.guides.is_none());
         assert!(s.selection.dragging_rect().is_none());
-        assert!(s.extractor.is_some());
+        assert!(s.is_extractor());
     }
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);

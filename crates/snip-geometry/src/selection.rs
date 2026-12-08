@@ -330,7 +330,13 @@ impl Selection {
                             >= MIN_DRAG_PX.unsigned_abs()
                             && anchor.y.abs_diff(current.y) >= MIN_DRAG_PX.unsigned_abs();
                         if dragged_far_enough {
-                            self.select(Region::Rect(Rect::from_points(anchor, current)))
+                            let rect = Rect::from_points(anchor, current);
+                            debug_assert!(
+                                rect.width() >= MIN_SIZE_PX as u32
+                                    && rect.height() >= MIN_SIZE_PX as u32,
+                                "dragged selection rect must meet minimum size"
+                            );
+                            self.select(Region::Rect(rect))
                         } else {
                             // A click or a tiny drag selects nothing.
                             self.phase = Phase::Idle;
@@ -791,6 +797,25 @@ impl Selection {
     }
 
     fn select(&mut self, region: Region) -> Outcome {
+        match &region {
+            Region::Rect(r) => {
+                debug_assert!(!r.is_empty(), "selected rect must be non-empty");
+                debug_assert_eq!(
+                    r.intersect(&self.layout.virtual_bounds()),
+                    Some(*r),
+                    "selected rect must lie within virtual bounds"
+                );
+            }
+            Region::Path(path) => {
+                let b = path.bounds();
+                debug_assert!(!b.is_empty(), "selected path must be non-empty");
+                debug_assert_eq!(
+                    b.intersect(&self.layout.virtual_bounds()),
+                    Some(b),
+                    "selected path must lie within virtual bounds"
+                );
+            }
+        }
         if let Region::Path(path) = &region {
             self.freeform_bounds = Some(path.bounds());
         }

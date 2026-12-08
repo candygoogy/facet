@@ -76,6 +76,12 @@ impl Layout {
         let virtual_bounds = monitors
             .iter()
             .fold(Rect::default(), |acc, m| acc.union(&m.bounds));
+        debug_assert!(!monitors.is_empty());
+        debug_assert!(monitors.iter().all(|m| m.scale_percent > 0));
+        debug_assert!(
+            virtual_bounds.left <= virtual_bounds.right
+                && virtual_bounds.top <= virtual_bounds.bottom
+        );
         Ok(Layout {
             monitors,
             virtual_bounds,
@@ -105,6 +111,7 @@ impl Layout {
             return m;
         }
         // `new` rejects an empty list, so index 0 exists.
+        debug_assert!(!self.monitors.is_empty());
         let mut best = &self.monitors[0];
         let mut best_distance = edge_distance(&best.bounds, p);
         for m in &self.monitors[1..] {

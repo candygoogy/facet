@@ -73,7 +73,7 @@ impl State {
                     .flatten();
                 let inputs = Inputs {
                     bar: (!bar_away(s)).then_some(&s.bar),
-                    video: s.video,
+                    video: s.is_recording(),
                     toolbar: s.markup.shown_toolbar(),
                     focus: s.focus,
                     window,
@@ -83,7 +83,7 @@ impl State {
                     windows,
                     size: selection_size(&s.selection),
                     keyboard: s.selection.keyboard_rect().is_some(),
-                    video: Some(s.video),
+                    video: Some(s.is_recording()),
                 }
             }
             None => View {

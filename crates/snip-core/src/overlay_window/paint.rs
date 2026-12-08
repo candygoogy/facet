@@ -161,10 +161,13 @@ impl State {
         }
         // Scan text's words, highlighted in Scan text mode only; the Text extractor's once
         // its glow has shown long enough.
-        let words_shown = s.extractor.is_none() || s.extraction.shown;
+        let words_shown = !s.is_extractor() || s.extraction.shown;
         let text = match (self.text.state(), s.scan.shared.origin) {
             (TextState::Ready { text, lines, .. }, Some(origin))
-                if !s.video && !text.is_empty() && s.markup.scan_text_on() && words_shown =>
+                if !s.is_recording()
+                    && !text.is_empty()
+                    && s.markup.scan_text_on()
+                    && words_shown =>
             {
                 Some((text, lines, origin))
             }
@@ -186,9 +189,9 @@ impl State {
             };
             (motion, moving)
         } else {
-            let picking = s.picker.is_some();
+            let picking = s.is_picker();
             // The copy buttons shown: the bar's, and the QR chips' in Scan text mode.
-            let chips: &mut [Chip] = if !s.video && s.markup.scan_text_on() && !picking {
+            let chips: &mut [Chip] = if !s.is_recording() && s.markup.scan_text_on() && !picking {
                 &mut s.scan.chips
             } else {
                 &mut []
@@ -219,7 +222,7 @@ impl State {
             });
             s.motion.set_words(highlights.as_ref(), now);
             s.motion.set_chips(
-                (!s.video && s.markup.scan_text_on() && !picking).then_some(&s.scan.chips),
+                (!s.is_recording() && s.markup.scan_text_on() && !picking).then_some(&s.scan.chips),
                 now,
             );
             // The Start bar's slot glides to the width of the zone's new size.
@@ -254,7 +257,7 @@ impl State {
             // extractor's thin outline stands still.
             s.marks_motion
                 .update(&s.selection, s.bar.scale_percent, now);
-            let marks_shown = !picking && s.extractor.is_none();
+            let marks_shown = !picking && !s.is_extractor();
             let marks_moving = marks_shown && s.marks_motion.running(now);
             if marks_shown {
                 motion.marks = s.marks_motion.motion(now);
@@ -299,7 +302,7 @@ impl State {
         let rising = !exiting && matches!(s.stage, Stage::Entering { .. });
         // While the colour picker is open, the screen shows undimmed with the picker's bar
         // and magnifier only: the selection, its toolbar and the drawing wait unseen.
-        let picker = s.picker.as_ref();
+        let picker = s.mode.picker();
         let picking = picker.is_some();
         let selection = picker.map_or(&s.selection, |p| &p.blank);
         let strip = s.markup.shown_toolbar().filter(|_| !exiting && !picking);
@@ -322,7 +325,7 @@ impl State {
         // Its QR codes' chips, in Scan text mode only (never over the colour picker, which
         // shows none of Quick markup's part). The fields, not `s`: it changes meanwhile.
         let chips = Some(ChipsView {
-            chips: if !s.video && s.markup.scan_text_on() {
+            chips: if !s.mode.is_recording() && s.markup.scan_text_on() {
                 &s.scan.chips
             } else {
                 &[]
@@ -378,7 +381,7 @@ impl State {
             }
             let m = &s.markup;
             MarkupView {
-                drawing: (!s.video).then(|| DrawingView {
+                drawing: (!s.mode.is_recording()).then(|| DrawingView {
                     doc: &m.doc,
                     in_progress: m.tools.in_progress(),
                     hidden: m.tools.hidden(),

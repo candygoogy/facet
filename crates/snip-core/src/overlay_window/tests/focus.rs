@@ -856,6 +856,7 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
         GAME,
         "recording handoff must restore foreground to shown_over immediately"
     );
+    // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
     let style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
     assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0);
     assert_ne!(style & WS_EX_NOACTIVATE.0 as isize, 0);
@@ -876,6 +877,7 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
             Activation::Focused,
         )
         .unwrap();
+    // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
     let style_after = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
     assert_eq!(style_after & WS_EX_TRANSPARENT.0 as isize, 0);
     assert_eq!(

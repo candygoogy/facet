@@ -26,7 +26,7 @@ use snip_render::window::transient;
 use snip_render::{Backend, GameHudOutcome, RecordBarState, Renderer};
 use snip_settings::{GameHudMode, Settings};
 use snip_win::{Launch as InstanceLaunch, single_instance};
-use tracing::{error, info, warn};
+use tracing::{error, info, info_span, warn};
 use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
@@ -810,6 +810,7 @@ impl App {
                         warn!(job, "a stop of an earlier recording; ignored");
                         continue;
                     }
+                    let _recording_span = info_span!("recording").entered();
                     if let Some(t) = self.finishing_since.take() {
                         info!(
                             since_stop_ms = t.elapsed().as_millis() as u64,
@@ -1021,6 +1022,7 @@ impl App {
     }
 
     fn start(&mut self, job: RecordJob) -> VideoReply {
+        let _recording_span = info_span!("recording").entered();
         let now = Instant::now();
         // How long the helper had been ready: near 0 for one started for this job.
         info!(
@@ -1440,6 +1442,7 @@ impl App {
     /// The countdown is over and the recorder ready: time 0 is now; the bar's clock starts
     /// (the bar comes in, should it not show since the Start).
     fn record(&mut self, now: Instant) {
+        let _recording_span = info_span!("recording").entered();
         if let Rec::Armed(armed) = std::mem::replace(&mut self.rec, Rec::None) {
             let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
             // Runs on the recorder's frame thread: only pass the reason on.
@@ -1551,6 +1554,7 @@ impl App {
     /// Stops the recorder on a worker: `stop` (finish and remux), or for Core's `Finish` a
     /// drop (the file finished, not remuxed, bounded), so Core is answered quickly.
     fn stop_recorder(&mut self) -> Option<Cmd> {
+        let _recording_span = info_span!("recording").entered();
         let Rec::Running(recorder) = std::mem::replace(&mut self.rec, Rec::None) else {
             return Some(Cmd::Failed(StopReason::EncoderFailed));
         };

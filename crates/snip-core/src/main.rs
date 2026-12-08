@@ -51,7 +51,7 @@ use snip_win::{
     Launch, RestartGuard, end_instance, end_programs_at, install_crash_handlers, open_address,
     print_to_console, relaunch, remove_keyboard_hooks, single_instance, wait_for_instance_free,
 };
-use tracing::{error, info, warn};
+use tracing::{error, info, info_span, warn};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -254,6 +254,7 @@ fn main() -> ExitCode {
 /// Core gets this launch's right to bring a window to the front first, as the command
 /// line's forwarding gives it: a capture's overlay must take the focus.
 fn send_to_core(request: &snip_ipc::Request, command: Command) -> Option<ExitCode> {
+    let _ipc_span = info_span!("ipc").entered();
     let name = core_pipe_name().ok()?;
     let allow_front = |pid| {
         // SAFETY: plain call; it fails harmlessly when this launch holds no such right.

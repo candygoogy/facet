@@ -241,9 +241,7 @@ mod liveness_tests {
             Liveness::Unknown
         );
         // SAFETY: plain call.
-        assert_eq!(
-            liveness(unsafe { GetCurrentProcessId() }),
-            Liveness::Running
-        );
+        let pid = unsafe { GetCurrentProcessId() };
+        assert_eq!(liveness(pid), Liveness::Running);
     }
 }

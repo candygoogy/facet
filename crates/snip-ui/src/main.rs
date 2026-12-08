@@ -1,6 +1,7 @@
 //! facet-ui.exe: snip's windows helper. See the library's documentation for the command line.
 
 #![windows_subsystem = "windows"]
+#![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 

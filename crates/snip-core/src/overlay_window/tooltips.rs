@@ -22,7 +22,7 @@ impl State {
         {
             return Some((TipBar::Capture, id));
         }
-        if s.picker.is_some() || s.markup.flyout.as_ref().is_some_and(|f| f.rect.contains(p)) {
+        if s.is_picker() || s.markup.flyout.as_ref().is_some_and(|f| f.rect.contains(p)) {
             return None;
         }
         if s.markup.over_controls(p) {

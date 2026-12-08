@@ -112,7 +112,7 @@ impl State {
                     whiten_transparent(&mut picture);
                 }
                 // The Text extractor reads no QR codes.
-                if s.extractor.is_some() {
+                if s.is_extractor() {
                     self.text.start_text_only_opaque(picture, sink).is_some()
                 } else {
                     self.text.start_opaque(picture, sink).is_some()
@@ -129,7 +129,7 @@ impl State {
         s.extraction.glow = None;
         // A recognition thread that could not start says so, out of the bar it was asked
         // from.
-        let on = scan_toast_on(s.extractor.is_some());
+        let on = scan_toast_on(s.is_extractor());
         match self.text.status() {
             Some(status) => self.show_toast(status_kind(&status), status.into(), on),
             None => self.redraw(),
@@ -157,7 +157,7 @@ impl State {
             matches!(self.text.state(), TextState::Ready { text, .. } if !text.is_empty());
         s.markup.set_scanning(false);
         s.extraction.scan_ended(Instant::now(), s.animations);
-        if s.extractor.is_some() {
+        if s.is_extractor() {
             self.extracted();
             return;
         }
@@ -227,7 +227,7 @@ impl State {
         match s.scan.shared.all_text(&self.text, &s.markup.doc) {
             Some(Ok(all)) => self.copy_words(&all),
             Some(Err(status)) => {
-                let on = scan_toast_on(s.extractor.is_some());
+                let on = scan_toast_on(s.is_extractor());
                 self.show_toast(status_kind(&status), status.into(), on);
             }
             None => {}
@@ -248,7 +248,7 @@ impl State {
             .as_ref()
             .is_some_and(|r| s.selection.region() == Some(r) && region_contains(r, p));
         // The Text extractor has no text menu: its words only copy.
-        if !s.markup.scan_text_on() || !inside || s.extractor.is_some() {
+        if !s.markup.scan_text_on() || !inside || s.is_extractor() {
             return false;
         }
         let Some(on_redaction) = s
@@ -370,7 +370,7 @@ impl State {
     /// Puts `text` on the clipboard and says so in a toast; as one line in the Text
     /// extractor with "Remove line breaks" on.
     fn copy_words(&mut self, text: &str) {
-        let text = match self.session.as_ref().and_then(|s| s.extractor) {
+        let text = match self.session.as_ref().and_then(Session::extractor_options) {
             Some(o) => o.copied(text),
             None => Cow::Borrowed(text),
         };
@@ -383,7 +383,7 @@ impl State {
     /// text tools belong to ([`State::show_toast`]): the Text extractor's capture bar, or
     /// Quick markup's toolbar. Every message of the text features shows this one way.
     pub(super) fn show_note(&mut self, kind: ToastKind, text: Cow<'static, str>) {
-        let on = scan_toast_on(self.session.as_ref().is_some_and(|s| s.extractor.is_some()));
+        let on = scan_toast_on(self.session.as_ref().is_some_and(Session::is_extractor));
         self.show_toast(kind, text, on);
     }
 }
@@ -509,7 +509,7 @@ pub(super) fn centre_of_rect(r: Rect) -> Point {
 
 /// The QR chips session `s` shows: in Scan text mode only, never over the colour picker.
 pub(super) fn shown_chips(s: &Session) -> &[Chip] {
-    if s.markup.scan_text_on() && s.picker.is_none() {
+    if s.markup.scan_text_on() && !s.is_picker() {
         &s.scan.chips
     } else {
         &[]

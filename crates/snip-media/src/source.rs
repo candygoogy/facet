@@ -785,9 +785,11 @@ impl Source {
         let (target_present, minimised) = match &self.kind {
             Kind::Zone { on, .. } => (monitor_rect(*on).is_some(), false),
             Kind::Window { hwnd, .. } => {
-                // SAFETY: plain queries; a closed window's handle only gives false.
+                // SAFETY: plain query; a closed window's handle only gives false.
                 let alive = unsafe { IsWindow(Some(*hwnd)) }.as_bool();
-                (alive, alive && unsafe { IsIconic(*hwnd) }.as_bool())
+                // SAFETY: plain query on a live window handle.
+                let iconic = alive && unsafe { IsIconic(*hwnd) }.as_bool();
+                (alive, iconic)
             }
         };
         self.watch.update(Observed {

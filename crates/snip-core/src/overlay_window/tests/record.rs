@@ -18,7 +18,7 @@ fn the_record_side_shows_start_and_closes_with_the_zone() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert!(s.video);
+        assert!(s.is_recording());
         assert_eq!(s.selection.mode(), Mode::Rectangle);
         let video = s.bar.controls.iter().find(|c| c.id == ControlId::Video);
         assert_eq!(video.map(|c| c.state), Some(ControlState::Checked));
@@ -755,7 +755,7 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert!(s.video);
+        assert!(s.is_recording());
         assert!(
             !s.markup.scan_text_on(),
             "Scan text cancelled on Video side"
@@ -842,7 +842,7 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert!(!s.video);
+        assert!(!s.is_recording());
         assert!(
             super::super::misclick::has_work(s),
             "ink restored when returning to Photo"

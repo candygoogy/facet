@@ -36,11 +36,11 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
-        if s.video
+        if s.is_recording()
             || !s.keeps_selection()
             || s.press.is_some()
             || s.focus.is_some()
-            || s.picker.is_some()
+            || s.is_picker()
             || s.bar.menu_open()
             || s.markup.flyout.is_some()
             || s.markup.tools.selected().is_none()
@@ -67,7 +67,7 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
-        if s.press.is_some() || s.focus.is_some() || s.picker.is_some() {
+        if s.press.is_some() || s.focus.is_some() || s.is_picker() {
             return false;
         }
         let outcome = s.selection.start_keyboard();
@@ -88,7 +88,7 @@ impl State {
                 && s.focus.is_none()
                 && !s.bar.menu_open()
                 && s.markup.flyout.is_none()
-                && s.picker.is_none()
+                && !s.is_picker()
         })
     }
 
@@ -101,7 +101,7 @@ impl State {
                 && s.focus.is_none()
                 && !s.bar.menu_open()
                 && s.markup.flyout.is_none()
-                && s.picker.is_none()
+                && !s.is_picker()
         })
     }
 

@@ -45,6 +45,8 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME }
+    else { Join-Path $env:USERPROFILE '.cargo' }
 $target = Join-Path $root 'target'
 $releaseDir = Join-Path $target 'crt-static'
 $exeDir = Join-Path $releaseDir 'release'
@@ -101,6 +103,7 @@ $programs = @(
 
 Push-Location -LiteralPath $root
 $oldRustFlags = $env:RUSTFLAGS
+$oldEncodedRustFlags = $env:CARGO_ENCODE_RUSTFLAGS
 try {
     if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
         throw "Inno Setup's compiler is not at $Iscc"
@@ -125,12 +128,34 @@ try {
         Invoke-Cargo -Heavy -Arguments @('xtask', 'check')
     }
 
-    Write-Host '== release build (C runtime linked in)'
-    $env:RUSTFLAGS = '-C target-feature=+crt-static'
+    Write-Host '== release build (C runtime linked in, reproducible, split PDBs)'
+    # Remap local source and crate-cache paths, enable deterministic PE timestamps (/Brepro)
+    # and strip the absolute PDB path from the RSDS record (/PDBALTPATH:%_PDB%). Line-table
+    # debuginfo with strip=none keeps crash-symbol .pdb files beside the release .exe files in
+    # target\crt-static\release\ at zero byte cost to the shipped .exe files (filesDir never
+    # copies .pdb files into the installer).
+    $rustFlags = @(
+        '-C', 'target-feature=+crt-static',
+        "--remap-path-prefix=$root=/facet",
+        "--remap-path-prefix=$cargoHome=/cargo",
+        '-C', 'debuginfo=line-tables-only',
+        '-C', 'strip=none',
+        '-C', 'link-arg=/Brepro',
+        '-C', 'link-arg=/PDBALTPATH:%_PDB%'
+    )
+    if ($rustFlags | Where-Object { $_ -match '\s' }) {
+        $env:RUSTFLAGS = $null
+        $env:CARGO_ENCODE_RUSTFLAGS = $rustFlags -join [char]0x1f
+    }
+    else {
+        $env:CARGO_ENCODE_RUSTFLAGS = $null
+        $env:RUSTFLAGS = $rustFlags -join ' '
+    }
     $build = @('build', '--release', '--locked', '--target-dir', $releaseDir)
     foreach ($p in $programs) { $build += @('-p', $p.Crate) }
     Invoke-Cargo -Heavy -Arguments $build
     $env:RUSTFLAGS = $oldRustFlags
+    $env:CARGO_ENCODE_RUSTFLAGS = $oldEncodedRustFlags
 
     Write-Host '== files'
     if (Test-Path -LiteralPath $filesDir) {
@@ -177,5 +202,6 @@ catch {
 }
 finally {
     $env:RUSTFLAGS = $oldRustFlags
+    $env:CARGO_ENCODE_RUSTFLAGS = $oldEncodedRustFlags
     Pop-Location
 }

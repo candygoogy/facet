@@ -35,7 +35,7 @@ impl State {
         };
         let Some(s) = &self.session else { return false };
         if !matches!(s.selection.mode(), Mode::Rectangle | Mode::Freeform)
-            || s.picker.is_some()
+            || s.is_picker()
             || s.focus.is_some()
             || s.bar.menu_open()
             || s.markup.flyout.is_some()

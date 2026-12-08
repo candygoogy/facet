@@ -1,9 +1,15 @@
 //! `cargo xtask`: project automation.
 //!
-//! `cargo xtask check` runs the formatter check, the lints, the tests and the licence
-//! check, in that order, and stops at the first failure. The tests run under cargo-nextest
+//! `cargo xtask check` runs the formatter check, the lints, the tests, the licence
+//! check, the boundary check and the local-path check, in that order, and stops at the
+//! first failure. The tests run under cargo-nextest
 //! (one process per test, in parallel) when it is installed, else under `cargo test`; doc
 //! tests are skipped either way, as the workspace has none.
+//!
+//! `cargo xtask boundaries` checks crate dependency boundaries (`boundaries.rs`),
+//! `cargo xtask paths` scans tracked files for local workspace paths (`paths.rs`), and
+//! `cargo xtask bench-diff <base> <new> [--fail-pct <N>]` compares two benchmark reports
+//! (`bench_diff.rs`).
 //!
 //! `cargo xtask e2e`, `cargo xtask bench`, `cargo xtask smooth` and `cargo xtask rec-test`
 //! run the end-to-end cases, the benchmark, the smoothness measurement and the recording
@@ -29,9 +35,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use xtask::{licences, regsnap};
+use xtask::{bench_diff, boundaries, licences, paths, regsnap};
 
-const USAGE: &str = "usage: cargo xtask check | licences | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N] [--out <file>] [--dir <folder>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
+const USAGE: &str = "usage: cargo xtask check | licences | boundaries | paths | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N] [--out <file>] [--dir <folder>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
                      | demo [--only <take,...>] [--out <folder>] [--dir <folder>] [--help]";
@@ -55,6 +61,11 @@ fn main() -> ExitCode {
             }
         },
         ["licences"] => report(workspace_root().and_then(|root| check_licences(&cargo(), &root))),
+        ["boundaries"] => {
+            report(workspace_root().and_then(|root| check_boundaries(&cargo(), &root)))
+        }
+        ["paths"] => report(workspace_root().and_then(|root| check_paths(&root))),
+        ["bench-diff", rest @ ..] => report(bench_diff::run(&to_strings(rest))),
         ["e2e", rest @ ..] => report(workspace_root().and_then(|root| {
             e2e::e2e(
                 &cargo(),
@@ -109,11 +120,13 @@ fn report(result: Result<(), String>) -> ExitCode {
     }
 }
 
-/// One step of `check`: a cargo command, the tests, or the licence check.
+/// One step of `check`: a cargo command, the tests, or one of the static guards.
 enum Step {
     Cargo(&'static [&'static str]),
     Tests,
     Licences,
+    Boundaries,
+    Paths,
 }
 
 const STEPS: &[(&str, Step)] = &[
@@ -131,6 +144,8 @@ const STEPS: &[(&str, Step)] = &[
     ),
     ("test", Step::Tests),
     ("licences", Step::Licences),
+    ("boundaries", Step::Boundaries),
+    ("paths", Step::Paths),
 ];
 
 /// The tests under cargo-nextest: only slow and failing tests are listed, then a summary.
@@ -160,6 +175,8 @@ fn check() -> Result<(), String> {
             Step::Cargo(args) => run_cargo(&cargo, &root, args),
             Step::Tests => run_tests(&cargo, &root),
             Step::Licences => check_licences(&cargo, &root),
+            Step::Boundaries => check_boundaries(&cargo, &root),
+            Step::Paths => check_paths(&root),
         };
         result.map_err(|e| format!("{label} failed: {e}"))?;
         println!(
@@ -223,7 +240,7 @@ fn run_cargo(cargo: &OsString, root: &Path, args: &[&str]) -> Result<(), String>
 /// `libfuzzer-sys`, NCSA, only under `cfg(fuzzing)`).
 const TARGET: &str = "x86_64-pc-windows-msvc";
 
-fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
+fn cargo_metadata(cargo: &OsString, root: &Path) -> Result<String, String> {
     let output = Command::new(cargo)
         .args([
             "metadata",
@@ -242,8 +259,12 @@ fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let json = String::from_utf8(output.stdout)
-        .map_err(|e| format!("`cargo metadata` output is not UTF-8: {e}"))?;
+    String::from_utf8(output.stdout)
+        .map_err(|e| format!("`cargo metadata` output is not UTF-8: {e}"))
+}
+
+fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
+    let json = cargo_metadata(cargo, root)?;
     let failed = licences::failures(&json, licences::ALLOWED)?;
     if failed.is_empty() {
         return Ok(());
@@ -260,5 +281,34 @@ fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
     Err(format!(
         "{} package(s) fail the licence check; ask the user before adding any licence",
         failed.len()
+    ))
+}
+
+fn check_boundaries(cargo: &OsString, root: &Path) -> Result<(), String> {
+    let json = cargo_metadata(cargo, root)?;
+    let violations = boundaries::check(&json)?;
+    if violations.is_empty() {
+        return Ok(());
+    }
+    for v in &violations {
+        eprintln!("  {} ({})", v.chain.join(" -> "), v.reason);
+    }
+    Err(format!(
+        "{} dependency boundary violation(s) found",
+        violations.len()
+    ))
+}
+
+fn check_paths(root: &Path) -> Result<(), String> {
+    let leaks = paths::check_repo(root)?;
+    if leaks.is_empty() {
+        return Ok(());
+    }
+    for leak in &leaks {
+        eprintln!("  {}:{}: {}", leak.path, leak.line, leak.text);
+    }
+    Err(format!(
+        "{} local workspace path leak(s) in tracked files",
+        leaks.len()
     ))
 }

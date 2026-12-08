@@ -1,6 +1,9 @@
 //! Project automation behind `cargo xtask`.
 
+pub mod bench_diff;
+pub mod boundaries;
 pub mod licences;
+pub mod paths;
 pub mod regsnap;
 
 /// The folder for measurement reports written without `--out`: `SNIP_RESULTS_DIR` when it

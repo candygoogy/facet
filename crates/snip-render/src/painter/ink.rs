@@ -292,8 +292,8 @@ impl<'a> Painter<'a> {
         }
         let geometry = curve_geometry(&res.factory, chunk).map_err(win("render: ink"))?;
         let kept = match res.ctx1.clone().filter(|_| !has_tight_turn(chunk, width)) {
-            // SAFETY: the geometry is closed before it is realized.
             Some(ctx1) => {
+                // SAFETY: the geometry is closed before it is realized.
                 unsafe { ctx1.CreateStrokedGeometryRealization(&geometry, tolerance, width, style) }
                     .map(Kept::Realized)
                     .map_err(win("render: ink realization"))?

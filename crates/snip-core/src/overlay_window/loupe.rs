@@ -419,7 +419,7 @@ impl State {
     /// open, a menu or flyout open, or over the bars.
     pub(super) fn lens_target(&self) -> Option<Point> {
         let s = self.session.as_ref()?;
-        if s.picker.is_some()
+        if s.is_picker()
             || !matches!(s.selection.mode(), Mode::Rectangle | Mode::Freeform)
             || s.bar.menu_open()
             || s.markup.flyout.is_some()

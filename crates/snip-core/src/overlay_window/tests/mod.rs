@@ -38,6 +38,7 @@ mod record;
 mod redact;
 mod scan;
 mod selection;
+mod session_mode;
 mod show;
 mod strip_cursor;
 mod toolbar_keys;

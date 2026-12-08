@@ -312,6 +312,7 @@ impl ToolState {
 
     /// Picture pixels to a DIP ([`ToolState::set_handle_scale`]).
     pub fn handle_scale(&self) -> f32 {
+        debug_assert!(self.px_per_dip > 0.0 && self.px_per_dip.is_finite());
         self.px_per_dip
     }
 
@@ -542,6 +543,11 @@ impl ToolState {
         };
         let p = match input {
             Input::Down(p) => {
+                debug_assert!(
+                    width > 0.0 && width.is_finite(),
+                    "ink stroke width must be positive and finite"
+                );
+                debug_assert!(color.a > 0, "ink stroke opacity must be positive");
                 self.selected = None;
                 let object = Object::Stroke(Stroke {
                     points: vec![p],
@@ -718,6 +724,10 @@ impl ToolState {
         let object = match boxes {
             Boxes::Shape(kind) => {
                 let (outline, width) = self.style.shape_outline;
+                debug_assert!(
+                    width > 0.0 && width.is_finite(),
+                    "shape outline width must be positive and finite"
+                );
                 Object::Shape(Shape {
                     kind,
                     a: p,
@@ -858,6 +868,7 @@ impl ToolState {
         if self.selected.is_some_and(|id| doc.get(id).is_none()) {
             self.selected = None;
         }
+        debug_assert!(self.selected.is_none_or(|id| doc.get(id).is_some()));
     }
 
     fn mark_active(&mut self, a: &Active) {

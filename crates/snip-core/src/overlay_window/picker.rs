@@ -7,8 +7,8 @@ use snip_render::{color_picker_bar, open_curve};
 
 use super::misclick::over_capture_bar;
 use super::{
-    Cancel, HANDLE_REACH_DIP, Mods, PICKER_DIM_TIME, PickerDim, Stage, State, Tip, cursor_pos,
-    release_looks, session_dim_opacity,
+    Cancel, HANDLE_REACH_DIP, Mods, PICKER_DIM_TIME, PickerDim, SessionMode, Stage, State, Tip,
+    cursor_pos, release_looks, session_dim_opacity,
 };
 use crate::picker::{BarKey, Picker, bar_again, bar_key, copy_format};
 
@@ -20,6 +20,13 @@ impl State {
         let now = Instant::now();
         let (from, animations, entering) = {
             let Some(s) = &mut self.session else { return };
+            let &SessionMode::Snip {
+                quick_markup,
+                unified_overlay,
+            } = &s.mode
+            else {
+                return;
+            };
             let Some(frozen) = s.frozen.as_ref() else {
                 return;
             };
@@ -46,13 +53,17 @@ impl State {
             capture_bar.hover(None);
             let reach = dip_to_px(HANDLE_REACH_DIP, s.bar.scale_percent);
             let blank = Selection::new(Mode::Rectangle, self.layout.clone(), Vec::new(), reach);
-            s.picker = Some(Picker::new(
-                frozen,
-                &self.layout,
-                capture_bar,
-                blank,
-                self.picker_format,
-            ));
+            s.mode = SessionMode::Picker {
+                picker: Box::new(Picker::new(
+                    frozen,
+                    &self.layout,
+                    capture_bar,
+                    blank,
+                    self.picker_format,
+                )),
+                quick_markup,
+                unified_overlay,
+            };
             s.focus = None;
             s.tip = Tip::default();
             (from, animations, entering)
@@ -95,12 +106,30 @@ impl State {
         let now = Instant::now();
         let (from, animations) = {
             let Some(s) = &mut self.session else { return };
-            if s.picker.is_none() {
+            if !s.is_picker() {
                 return;
             }
             let from = session_dim_opacity(s, now);
-            let Some(picker) = s.picker.take() else {
-                return;
+            let (picker, quick_markup, unified_overlay) = match std::mem::replace(
+                &mut s.mode,
+                SessionMode::Snip {
+                    quick_markup: false,
+                    unified_overlay: false,
+                },
+            ) {
+                SessionMode::Picker {
+                    picker,
+                    quick_markup,
+                    unified_overlay,
+                } => (picker, quick_markup, unified_overlay),
+                other => {
+                    s.mode = other;
+                    return;
+                }
+            };
+            s.mode = SessionMode::Snip {
+                quick_markup,
+                unified_overlay,
             };
             let animations = s.animations;
             self.picker_format = picker.format;
@@ -149,15 +178,16 @@ impl State {
     /// keeping its buttons' looks.
     pub(super) fn picker_bar(&mut self) {
         let Some(s) = &mut self.session else { return };
-        let Some(p) = &s.picker else { return };
+        let Some(p) = s.picker() else { return };
         let centre = Point {
             x: (p.capture_bar.rect.left + p.capture_bar.rect.right) / 2,
             y: (p.capture_bar.rect.top + p.capture_bar.rect.bottom) / 2,
         };
         let monitor = self.layout.nearest(centre).clone();
         let on = self.picker_copy_on_click;
-        let fresh = color_picker_bar(&monitor, p.color, p.format, on);
-        s.bar = bar_again(&s.bar, fresh, p.color, p.format, on);
+        let (color, format) = (p.color, p.format);
+        let fresh = color_picker_bar(&monitor, color, format, on);
+        s.bar = bar_again(&s.bar, fresh, color, format, on);
     }
 
     /// The pointer moved to `p` while the colour picker is open: the bar's hover and
@@ -169,7 +199,7 @@ impl State {
         let mut changed = s.bar.hover(Some(p));
         let pressed = s.press.is_some();
         let on_bar = over_capture_bar(s, p);
-        changed |= match &mut s.picker {
+        changed |= match s.picker_mut() {
             Some(picker) => picker.follow((!on_bar).then_some(p), &self.layout),
             None => return,
         };
@@ -189,7 +219,7 @@ impl State {
     pub(super) fn pick_at(&mut self, p: Point) {
         let now = Instant::now();
         let Some(s) = &mut self.session else { return };
-        let Some(picker) = &mut s.picker else { return };
+        let Some(picker) = s.picker_mut() else { return };
         let changed = picker.fix(p);
         let colour = picker.color;
         let value = picker.format.value_id();

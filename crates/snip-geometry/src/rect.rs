@@ -58,12 +58,14 @@ pub struct RectF {
 impl Rect {
     /// The smallest rectangle that includes both corner pixels, whatever their order.
     pub fn from_points(a: Point, b: Point) -> Rect {
-        Rect {
+        let r = Rect {
             left: a.x.min(b.x),
             top: a.y.min(b.y),
             right: a.x.max(b.x).saturating_add(1),
             bottom: a.y.max(b.y).saturating_add(1),
-        }
+        };
+        debug_assert!(r.left <= r.right && r.top <= r.bottom);
+        r
     }
 
     /// Width in pixels; 0 when empty.
@@ -102,7 +104,12 @@ impl Rect {
             right: self.right.min(o.right),
             bottom: self.bottom.min(o.bottom),
         };
-        (!r.is_empty()).then_some(r)
+        if r.is_empty() {
+            None
+        } else {
+            debug_assert!(r.left < r.right && r.top < r.bottom);
+            Some(r)
+        }
     }
 
     /// The smallest rectangle holding both. An empty rectangle adds nothing.
@@ -136,12 +143,14 @@ impl Rect {
     pub fn clamp_to(&self, bounds: &Rect) -> Rect {
         let (left, right) = clamp_axis(self.left, self.right, bounds.left, bounds.right);
         let (top, bottom) = clamp_axis(self.top, self.bottom, bounds.top, bounds.bottom);
-        Rect {
+        let r = Rect {
             left,
             top,
             right,
             bottom,
-        }
+        };
+        debug_assert!(r.left <= r.right && r.top <= r.bottom);
+        r
     }
 }
 
@@ -205,6 +214,7 @@ fn saturate(v: i64) -> i32 {
 /// Converts a length in DIPs to physical pixels at `scale_percent` (100 = 96 DPI),
 /// rounding half away from zero.
 pub fn dip_to_px(dip: f32, scale_percent: u32) -> i32 {
+    debug_assert!(scale_percent > 0, "display scale_percent must be positive");
     // f64 keeps 3.0 * 150 / 100 at exactly 4.5, so it rounds to 5. `as` saturates; NaN gives 0.
     (f64::from(dip) * f64::from(scale_percent) / 100.0).round() as i32
 }
