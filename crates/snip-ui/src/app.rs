@@ -67,6 +67,9 @@ struct State {
     /// Waiting for a newly opened main window's initial `core.status()` reply to decide
     /// whether to show Welcome (avoids issuing a duplicate `Request::Status` pipe call).
     check_welcome_on_status: bool,
+    /// True once [`ColourWatch`] is running and delivering colour/theme changes via
+    /// [`Event::Colours`], so window activation can skip synchronous WinRT `UISettings` calls.
+    colour_watch_alive: bool,
 }
 
 impl Global for State {}
@@ -206,6 +209,11 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         cx.spawn(async move |cx| {
             // Kept, and so watching, for as long as the program runs.
             let _watch = watch.await;
+            if _watch.is_some() {
+                cx.update(|cx| {
+                    cx.global_mut::<State>().colour_watch_alive = true;
+                });
+            }
             while let Ok(event) = rx.recv().await {
                 match event {
                     Event::Ask(ask) => {
@@ -254,6 +262,7 @@ fn install(theme: Theme, core: Arc<CoreClient>, linger: Duration, windowed: bool
         idle: None,
         ending: false,
         check_welcome_on_status: false,
+        colour_watch_alive: false,
     });
     cx.on_window_closed(|cx, closed_id| {
         cx.global_mut::<State>()
@@ -347,10 +356,9 @@ pub(crate) fn window_backdrop(theme: Theme) -> WindowBackgroundAppearance {
     }
 }
 
-/// Reads Windows' theme again and applies it if it changed, updating every open window's
+/// Applies `now` if it differs from the current theme, updating every open window's
 /// backdrop (Mica <-> Opaque) when High Contrast toggles.
-fn follow_theme(cx: &mut App) {
-    let now = theme_from_system();
+fn apply_theme(now: Theme, cx: &mut App) {
     let prev = cx.global::<State>().theme;
     if prev == now {
         return;
@@ -365,6 +373,25 @@ fn follow_theme(cx: &mut App) {
             });
         }
     }
+}
+
+/// Reads Windows' theme again and applies it if it changed, updating every open window's
+/// backdrop (Mica <-> Opaque) when High Contrast toggles.
+fn follow_theme(cx: &mut App) {
+    apply_theme(theme_from_system(), cx);
+}
+
+/// Refreshes High Contrast state via lightweight Win32 queries when [`ColourWatch`] is already
+/// delivering dark/light and accent changes; falls back to full [`follow_theme`] when the
+/// watch is not active.
+fn follow_theme_on_activate(cx: &mut App) {
+    if !cx.global::<State>().colour_watch_alive {
+        follow_theme(cx);
+        return;
+    }
+    let mut now = cx.global::<State>().theme;
+    now.high_contrast = snip_win::high_contrast_colors();
+    apply_theme(now, cx);
 }
 
 /// Brings the window `open` asks for forward (the main window turned to Home or Settings),
@@ -581,7 +608,7 @@ fn open_window(
                 root.update(cx, |_, cx| {
                     cx.observe_window_activation(window, |_, window, cx| {
                         if window.is_window_active() {
-                            follow_theme(cx);
+                            follow_theme_on_activate(cx);
                             crate::widgets::motion::apply_system_reduce_motion(cx);
                             crate::widgets::tooltip::refresh_tip_delay();
                         }
@@ -782,5 +809,21 @@ mod tests {
         cx.executor().advance_clock(WARM_LINGER);
         cx.run_until_parked();
         assert_eq!(state(cx), (false, true, true), "no window came: it leaves");
+    }
+
+    #[gpui::test]
+    fn activate_skips_uisettings_when_colour_watch_is_alive(cx: &mut TestAppContext) {
+        let sentinel = Theme::standard(true, [0x12, 0x34, 0x56]);
+        cx.update(|cx| {
+            install(sentinel, test_core(), STAY, true, cx);
+            cx.global_mut::<State>().colour_watch_alive = true;
+            follow_theme_on_activate(cx);
+        });
+        cx.read(|cx| {
+            let current = cx.global::<State>().theme;
+            assert_eq!(current.dark, sentinel.dark);
+            assert_eq!(current.accent, sentinel.accent);
+            assert_eq!(current.high_contrast, snip_win::high_contrast_colors());
+        });
     }
 }

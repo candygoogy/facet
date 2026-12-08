@@ -5037,7 +5037,6 @@ dependencies = [
  "raw-window-handle",
  "snip-geometry",
  "snip-ipc",
- "snip-ocr",
  "snip-settings",
  "snip-win",
  "tracing",

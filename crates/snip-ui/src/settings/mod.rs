@@ -582,7 +582,7 @@ impl Model {
         cx.spawn(async move |model, cx| {
             let list = cx
                 .background_executor()
-                .spawn(async move { snip_ocr::languages() })
+                .spawn(async move { snip_win::ocr_languages() })
                 .await;
             let _ = model.update(cx, |m, cx| {
                 m.languages = Some(list);

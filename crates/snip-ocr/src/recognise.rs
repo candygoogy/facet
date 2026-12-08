@@ -50,13 +50,7 @@ pub enum OcrError {
 
 /// The language tags of the installed recognisers.
 pub fn languages() -> Vec<String> {
-    let Ok(list) = OcrEngine::AvailableRecognizerLanguages() else {
-        return Vec::new();
-    };
-    list.into_iter()
-        .filter_map(|l| l.LanguageTag().ok())
-        .map(|t| t.to_string_lossy())
-        .collect()
+    snip_win::ocr_languages()
 }
 
 /// Reads the words of `b`. Blocks, so never call it on a thread that runs a window;

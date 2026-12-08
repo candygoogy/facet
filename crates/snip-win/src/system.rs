@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use snip_geometry::{Layout, Monitor, MonitorId, Rect};
 use windows::Foundation::TypedEventHandler;
+use windows::Media::Ocr::OcrEngine;
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -98,6 +99,17 @@ pub fn set_dpi_awareness() -> Result<(), WinError> {
             }
         }
     }
+}
+
+/// The language tags of the installed Windows OCR recognisers.
+pub fn ocr_languages() -> Vec<String> {
+    let Ok(list) = OcrEngine::AvailableRecognizerLanguages() else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter_map(|l| l.LanguageTag().ok())
+        .map(|t| t.to_string_lossy())
+        .collect()
 }
 
 /// Windows' "Animation effects" setting. True when it cannot be read.
