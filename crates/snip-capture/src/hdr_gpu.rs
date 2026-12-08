@@ -447,6 +447,7 @@ pub(crate) fn convert_hdr_to_sdr(
     let luid = adapter_luid(gpu.device)?;
     let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
     if !guard.as_ref().is_some_and(|c| {
+        // SAFETY: plain getter on a live D3D11 device held under `CONVERTER`'s mutex.
         c.adapter_luid == luid && unsafe { c.device.GetDeviceRemovedReason() }.is_ok()
     }) {
         *guard = HdrConverter::create_for(gpu.device);
