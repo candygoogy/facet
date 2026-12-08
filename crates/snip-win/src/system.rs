@@ -16,8 +16,8 @@ use windows::Win32::Devices::Display::{
     QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE, HWND,
-    LPARAM, RECT, WIN32_ERROR,
+    CloseHandle, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME,
+    HANDLE, HWND, LPARAM, RECT, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -41,8 +41,9 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
     GetPriorityClass, GetProcessTimes, GetThreadPriority, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, SetPriorityClass, SetThreadPriority,
-    THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
+    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass,
+    SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
@@ -671,6 +672,10 @@ pub struct FullScreenCheck {
     pub pointer_hidden: bool,
     /// The pointer is confined by `GetClipCursor` to a small box inside the monitor.
     pub pointer_clipped: bool,
+    /// The foreground window belongs to a known non-game desktop app (browser, editor,
+    /// terminal, presentation app, or Explorer shell) so `QUNS_BUSY` full-screen mode (such
+    /// as F11 in Edge/Chrome) is not mistaken for a full-screen game.
+    pub non_game_app: bool,
     /// The bounds of the monitor holding the foreground window (the nearest one), physical
     /// pixels; `None` without a foreground window or when it cannot be read.
     pub monitor: Option<Rect>,
@@ -682,6 +687,19 @@ impl FullScreenCheck {
     /// the program is not minimised.
     pub fn is_full_screen_app(&self) -> bool {
         is_full_screen_app(self.state, self.covers_monitor)
+    }
+
+    /// Whether a full-screen game is in front (consistent across FPS gameplay, game menus /
+    /// lobbies, and RTS / MOBA games with a visible cursor):
+    /// - `QUNS_RUNNING_D3D_FULL_SCREEN` is always a Direct3D full-screen game;
+    /// - `QUNS_BUSY` covering its monitor is a full-screen game unless the foreground
+    ///   process is a known browser, editor, terminal, presentation app, or Explorer shell.
+    pub fn is_full_screen_game(&self) -> bool {
+        match self.state {
+            NotificationState::RunningD3dFullScreen => true,
+            NotificationState::Busy => self.covers_monitor && !self.non_game_app,
+            _ => false,
+        }
     }
 
     /// Whether the pointer is held by the foreground app: either hidden or clipped to a
@@ -766,13 +784,89 @@ pub fn full_screen_game_monitor() -> FullScreenCheck {
         let covered = matches!((window, monitor), (Some(w), Some(m)) if covers(w, m));
         (monitor, covered)
     };
+    let non_game_app =
+        !foreground.is_invalid() && is_known_non_game_window(foreground);
     FullScreenCheck {
         state,
         covers_monitor,
         pointer_hidden: pointer_hidden(),
         pointer_clipped: pointer_clipped(monitor),
+        non_game_app,
         monitor,
     }
+}
+
+/// Lowercase executable basenames of desktop apps that commonly enter `QUNS_BUSY`
+/// full-screen (e.g. F11 browsers, slide decks, editors, terminals, shell) where users
+/// pressing the record shortcut still expect the region-selection overlay.
+const NON_GAME_EXES: &[&str] = &[
+    "msedge.exe",
+    "chrome.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "arc.exe",
+    "zen.exe",
+    "waterfox.exe",
+    "librewolf.exe",
+    "floorp.exe",
+    "chromium.exe",
+    "thorium.exe",
+    "powerpnt.exe",
+    "code.exe",
+    "zed.exe",
+    "windowsterminal.exe",
+    "explorer.exe",
+    "devenv.exe",
+    "idea64.exe",
+    "notepad++.exe",
+];
+
+/// True when `image_path`'s executable basename matches [`NON_GAME_EXES`] (ASCII
+/// case-insensitive).
+fn is_non_game_exe(image_path: &str) -> bool {
+    let base = image_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(image_path);
+    NON_GAME_EXES.iter().any(|&exe| base.eq_ignore_ascii_case(exe))
+}
+
+/// True when `hwnd`'s process image is a known non-game desktop app. If the process cannot
+/// be queried (for example, a kernel anti-cheat-protected game stripping
+/// `PROCESS_QUERY_LIMITED_INFORMATION`), returns `false` so the game is still recognised.
+fn is_known_non_game_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out pointer; `hwnd` was checked valid by the caller.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: plain query; handle is closed before returning.
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `process` is a valid handle; `buf` holds `len` UTF-16 code units.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    // SAFETY: `process` came from `OpenProcess` and is not used afterwards.
+    let _ = unsafe { CloseHandle(process) };
+    if !ok {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    is_non_game_exe(&path)
 }
 
 /// Whether the pointer is hidden the way a game hides it: `GetCursorInfo`'s flags are neither
@@ -1147,6 +1241,7 @@ mod tests {
             covers_monitor,
             pointer_hidden,
             pointer_clipped: false,
+            non_game_app: false,
             monitor: None,
         };
         let busy = NotificationState::Busy;
@@ -1179,6 +1274,7 @@ mod tests {
             covers_monitor: false,
             pointer_hidden: true,
             pointer_clipped: false,
+            non_game_app: false,
             monitor: None,
         };
         assert!(exclusive.is_game());
@@ -1188,6 +1284,7 @@ mod tests {
             covers_monitor: true,
             pointer_hidden: true,
             pointer_clipped: false,
+            non_game_app: false,
             monitor: Some(m),
         };
         assert_eq!(busy.game_monitor(), Some(m));
@@ -1196,6 +1293,50 @@ mod tests {
             ..busy
         };
         assert_eq!(f11.game_monitor(), None);
+    }
+
+    #[test]
+    fn full_screen_game_includes_game_lobbies_and_rts_but_excludes_browsers() {
+        let m = rect(0, 0, 2560, 1440);
+        // Valorant lobby or RTS/MOBA: QUNS_BUSY covering monitor, visible cursor, game exe.
+        let lobby = FullScreenCheck {
+            state: NotificationState::Busy,
+            covers_monitor: true,
+            pointer_hidden: false,
+            pointer_clipped: false,
+            non_game_app: false,
+            monitor: Some(m),
+        };
+        assert!(lobby.is_full_screen_game());
+        // F11 browser: QUNS_BUSY covering monitor, but non_game_app = true.
+        let browser = FullScreenCheck {
+            non_game_app: true,
+            ..lobby
+        };
+        assert!(browser.is_full_screen_app());
+        assert!(!browser.is_full_screen_game());
+        // Exclusive D3D full-screen is always a game regardless of exe flag.
+        let d3d = FullScreenCheck {
+            state: NotificationState::RunningD3dFullScreen,
+            covers_monitor: false,
+            non_game_app: true,
+            ..lobby
+        };
+        assert!(d3d.is_full_screen_game());
+        // Non-covering window is never a full-screen game.
+        let windowed = FullScreenCheck {
+            covers_monitor: false,
+            ..lobby
+        };
+        assert!(!windowed.is_full_screen_game());
+
+        assert!(is_non_game_exe(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+        assert!(is_non_game_exe(r"C:\Program Files\Google\Chrome\Application\CHROME.EXE"));
+        assert!(is_non_game_exe(r"C:\Users\u\AppData\Local\Programs\Zed\Zed.exe"));
+        assert!(!is_non_game_exe(
+            r"D:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"
+        ));
+        assert!(!is_non_game_exe(r"C:\Riot Games\League of Legends\Game\League of Legends.exe"));
     }
 
     #[test]

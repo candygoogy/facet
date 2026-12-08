@@ -6296,6 +6296,7 @@ mod tests {
             covers_monitor: covers,
             pointer_hidden: hidden,
             pointer_clipped: clipped,
+            non_game_app: false,
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
@@ -7468,6 +7469,7 @@ enabled = false
             covers_monitor,
             pointer_hidden: false,
             pointer_clipped: false,
+            non_game_app: false,
         };
         // Full-screen game/app: never defer live-screen WGC clean capture.
         assert!(!should_defer_clean(Some(&check(Busy, true))));
@@ -7663,6 +7665,7 @@ enabled = false
             covers_monitor: true,
             pointer_hidden: true,
             pointer_clipped: true,
+            non_game_app: false,
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
