@@ -955,6 +955,8 @@ pub struct FacetSelect {
     placeholder: Option<SharedString>,
     width: f32,
     quiet: bool,
+    lifted: bool,
+    anchor: Anchor,
     disabled: bool,
     armed: bool,
     tnum: bool,
@@ -977,6 +979,8 @@ impl FacetSelect {
             placeholder: None,
             width: 200.0,
             quiet: false,
+            lifted: false,
+            anchor: Anchor::TopLeft,
             disabled: false,
             armed: false,
             tnum: false,
@@ -1013,6 +1017,21 @@ impl FacetSelect {
     /// grows or shrinks to a new label over 250 ms.
     pub fn quiet(mut self) -> FacetSelect {
         self.quiet = true;
+        self
+    }
+
+    /// Gives a label-hugging [`FacetSelect::quiet`] control crisp standard WinUI 3 button
+    /// chrome (`ControlFillColorDefault`, `ControlStrokeColorDefault`, and bottom bevel
+    /// flattening on press) while preserving its armed accent tint and label-hugging width.
+    pub fn lifted(mut self) -> FacetSelect {
+        self.lifted = true;
+        self
+    }
+
+    /// Horizontal edge the open list aligns to (`Anchor::TopLeft` by default; `Anchor::TopRight`
+    /// keeps right-aligned toolbar dropdowns flush with their trigger's right edge).
+    pub fn anchor(mut self, anchor: Anchor) -> FacetSelect {
+        self.anchor = anchor;
         self
     }
 
@@ -1084,6 +1103,7 @@ impl RenderOnce for FacetSelect {
         let is_pressed = !self.disabled && raw_pressed;
         let armed = self.armed;
         let quiet = self.quiet;
+        let lifted = self.lifted;
         let metrics = if quiet {
             MenuMetrics::Facet
         } else {
@@ -1101,7 +1121,7 @@ impl RenderOnce for FacetSelect {
         } else {
             0.0
         };
-        let (rest, lit, pressed) = if quiet {
+        let (rest, lit, pressed) = if quiet && !lifted {
             (p.quiet, p.quiet_hover, p.quiet_pressed)
         } else if self.disabled {
             (p.ctrl_disabled, p.ctrl_disabled, p.ctrl_disabled)
@@ -1185,7 +1205,7 @@ impl RenderOnce for FacetSelect {
         let slot_key = slot.clone();
         let disabled = self.disabled;
         let tnum = self.tnum;
-        let show_std_bevel = !quiet && !disabled && !is_pressed;
+        let show_std_bevel = (!quiet || lifted) && !disabled && !is_pressed;
         let chevron_y = if disabled {
             0.0
         } else {
@@ -1198,6 +1218,11 @@ impl RenderOnce for FacetSelect {
             )
         };
         let edge = p.accent_edge.opacity(armed_mix);
+        let lifted_border = if armed_mix > 0.0 {
+            p.ctrl_stroke.blend(edge)
+        } else {
+            p.ctrl_stroke
+        };
         let trigger = div()
             .id(id.clone())
             .relative()
@@ -1209,7 +1234,16 @@ impl RenderOnce for FacetSelect {
             .rounded(px(RADIUS_CONTROL))
             .bg(fill)
             .map(|this| {
-                if quiet {
+                if quiet && lifted {
+                    // Account for the 1 px border on each side so outer spacing stays 10 / 9 DIPs
+                    // (`QUIET_CHROME`) while giving standard WinUI 3 lifted button chrome.
+                    this.gap(px(8.0))
+                        .pl(px(9.0))
+                        .pr(px(8.0))
+                        .border_1()
+                        .border_color(lifted_border)
+                        .when(show_std_bevel, |this| this.shadow(control_bevel(&p)))
+                } else if quiet {
                     this.gap(px(8.0))
                         .pl(px(10.0))
                         .pr(px(9.0))
@@ -1283,18 +1317,7 @@ impl RenderOnce for FacetSelect {
                         }
                     })
             })
-            .when(disabled && quiet, |this| this.opacity(0.55))
-            // Invisible bounds tracker so the open list lands directly over the trigger.
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        bounds_cell.set(bounds);
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .when(disabled && quiet && !lifted, |this| this.opacity(0.55))
             .when_some(self.dial_fraction, |this, frac| {
                 this.child(DelayDial::animated(id.clone(), frac).ink(label_colour))
             })
@@ -1344,7 +1367,11 @@ impl RenderOnce for FacetSelect {
                 let row_top = tops.get(chosen).copied().unwrap_or(0.0);
                 let anchor_y =
                     b.origin.y - px(metrics.pad_y() + row_top + (metrics.row_h() - FIELD_H) / 2.0);
-                let anchor_pos = point(b.origin.x, anchor_y);
+                let anchor_x = match self.anchor {
+                    Anchor::TopRight | Anchor::BottomRight => b.right(),
+                    _ => b.origin.x,
+                };
+                let anchor_pos = point(anchor_x, anchor_y);
                 render_surface(
                     &id,
                     &slot,
@@ -1359,7 +1386,7 @@ impl RenderOnce for FacetSelect {
                 .map(|surface| {
                     deferred(
                         anchored()
-                            .anchor(Anchor::TopLeft)
+                            .anchor(self.anchor)
                             .position(anchor_pos)
                             // A field at the window's very top (Home's delay, 4 DIPs down) may
                             // put its list at the top edge, so no sliver of it shows above.
@@ -1383,8 +1410,21 @@ impl RenderOnce for FacetSelect {
             .flatten();
 
         div()
+            .relative()
             .flex_none()
             .child(trigger)
+            // Track the trigger's outer border box (outside `border_1()`) so the open list aligns
+            // flush over bordered and borderless triggers alike.
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .when_some(popup, |this, p| this.child(p))
     }
 }

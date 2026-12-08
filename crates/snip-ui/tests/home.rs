@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AppContext as _, Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels,
-    TestAppContext, VisualTestContext, Window, point, px,
+    TestAppContext, VisualTestContext, Window, point, px, size,
 };
 use gpui_component::Root;
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
@@ -565,12 +565,15 @@ fn the_stage_shows_ctrl_n_for_this_window(cx: &mut TestAppContext) {
 }
 
 /// In its widest state (recording on, Full screen chosen, the 10-second
-/// delay) the bar fits the 660-DIP window, and the delay field has grown to hold its label
+/// delay) the balanced command bar fits the 660-DIP window with breathing room between the
+/// left cluster and the right-aligned delay field, and the delay field grows to hold its label
 /// whole. GPUI's test fonts are wider than Segoe UI, so this errs on the safe side.
 #[gpui::test]
 fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("widest", true));
+    cx.simulate_resize(size(px(660.0), px(home::HOME_HEIGHT)));
+    draw(cx);
     let narrow = cx
         .debug_bounds(home::DELAY_SELECTOR)
         .expect("a delay")
@@ -588,11 +591,19 @@ fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppCo
     draw(cx);
 
     let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
-    assert!(delay.size.width > narrow, "the field grows to its label");
+    let modes = cx.debug_bounds(home::MODE_SELECTOR).expect("modes");
     let new = cx.debug_bounds(home::NEW_SELECTOR).expect("a New button");
-    // 16 at each side, then the 8-DIP gap and "…"'s 32 after the delay.
-    let needed = f32::from(delay.right() - new.left()) + 8.0 + 32.0 + 16.0 + 16.0;
+    assert!(delay.size.width > narrow, "the field grows to its label");
+    assert!(
+        delay.left() >= modes.right() + px(10.0),
+        "breathing room between Modes and right-aligned Delay: {modes:?} vs {delay:?}"
+    );
+    let needed = f32::from(modes.right() - new.left()) + 10.0 + f32::from(delay.size.width) + 32.0;
     assert!(needed <= 660.0, "the bar needs {needed} DIPs");
+    assert!(
+        (f32::from(delay.right()) - (660.0 - 16.0)).abs() < 1.0,
+        "delay stays neatly right-aligned at 16 DIP margin: {delay:?}"
+    );
 }
 
 /// New's options: New screenshot captures as New does.
@@ -733,14 +744,15 @@ fn a_second_mode_change_mid_fade_keeps_the_first_fading(cx: &mut TestAppContext)
     );
 }
 
-/// The delay list opens with its chosen row over the field,
-/// 6 DIPs above the field's top (row 36 over field 32, plus the list's 4 of padding), as the
-/// Settings lists do, or at the window's top edge for a field nearer to it; no sliver of the
-/// field shows above it.
+/// The right-aligned delay list opens with its chosen row over the field,
+/// 6 DIPs above the field's top (row 36 over field 32, plus the list's 4 of padding), and its
+/// right edge aligned flush with the trigger's right edge.
 #[gpui::test]
 fn the_delay_list_opens_over_its_field(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("delay-align", false));
+    cx.simulate_resize(size(px(660.0), px(home::HOME_HEIGHT)));
+    draw(cx);
     let field = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
     click(cx, field);
     cx.executor().advance_clock(Duration::from_millis(400));
@@ -753,7 +765,54 @@ fn the_delay_list_opens_over_its_field(cx: &mut TestAppContext) {
     // 6 above the field, or the window's top edge for a field nearer to it than that.
     let expected = (f32::from(field.top()) - 6.0).max(0.0);
     assert_eq!(f32::from(list.top()), expected, "{field:?} {list:?}");
-    assert_eq!(list.left(), field.left());
+    assert_eq!(list.right(), field.right(), "{field:?} {list:?}");
+    assert!(
+        list.left() <= field.left(),
+        "list covers trigger: {field:?} {list:?}"
+    );
+}
+
+/// Home's unified `LayerOnMicaBaseAlt` sheet sits directly beneath the 38-DIP title bar,
+/// hosting the balanced 52-DIP command bar (left `[+ New v]` + `[Modes]`, right `[No delay v]`)
+/// and the stage inside one continuous surface.
+#[gpui::test]
+fn unified_sheet_and_balanced_52px_command_bar_layout(cx: &mut TestAppContext) {
+    use snip_ui::widgets::title_bar::{TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR};
+
+    let core = FakeCore::start();
+    let cx = open(cx, core.link(), settings("unified-sheet", false));
+    cx.simulate_resize(size(px(660.0), px(home::HOME_HEIGHT)));
+    draw(cx);
+
+    let title = cx
+        .debug_bounds(TITLE_BAR_SELECTOR)
+        .expect("38-DIP title bar");
+    let sheet = cx
+        .debug_bounds(home::SHEET_SELECTOR)
+        .expect("unified LayerOnMicaBaseAlt sheet");
+    let bar = cx
+        .debug_bounds(home::COMMAND_BAR_SELECTOR)
+        .expect("52-DIP command bar");
+    let new = cx.debug_bounds(home::NEW_SELECTOR).expect("New button");
+    let modes = cx.debug_bounds(home::MODE_SELECTOR).expect("Modes");
+    let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("Delay");
+
+    assert_eq!(f32::from(title.size.height), TITLE_BAR_HEIGHT);
+    assert_eq!(f32::from(sheet.top()), TITLE_BAR_HEIGHT);
+    assert_eq!(f32::from(sheet.bottom()), home::HOME_HEIGHT);
+    assert_eq!(f32::from(bar.size.height), home::BAR_H);
+    assert_eq!(f32::from(bar.top()), TITLE_BAR_HEIGHT + 1.0);
+    assert!(new.top() >= bar.top() && new.bottom() <= bar.bottom());
+    assert!(modes.top() >= bar.top() && modes.bottom() <= bar.bottom());
+    assert!(delay.top() >= bar.top() && delay.bottom() <= bar.bottom());
+    assert!(
+        delay.left() > modes.right() + px(20.0),
+        "spacer separates left cluster from right-aligned Delay: {modes:?} vs {delay:?}"
+    );
+    assert!(
+        (f32::from(delay.right()) - (660.0 - 16.0)).abs() < 1.0,
+        "Delay sits flush to the 16-DIP right padding: {delay:?}"
+    );
 }
 
 /// The Full screen chip is clear of both windows.

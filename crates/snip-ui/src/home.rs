@@ -41,7 +41,7 @@ use snip_settings::{MenuKeys, ModeName};
 use tracing::warn;
 
 use crate::client::{CoreLink, SettingsStore};
-use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
+use crate::theme::{RADIUS_CONTROL, RADIUS_SURFACE, TypeRamp as _, palette};
 use crate::widgets::controls::{
     ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_surface, accent_veil, focus_ring,
     shows_focus,
@@ -164,23 +164,31 @@ const MORE_NAME: &str = "More options";
 
 /// How long a message takes to fade in or out.
 const FADE_IN: Duration = crate::widgets::motion::FAST;
-/// Home's default and minimum height in DIPs: 450 DIPs of command bar + stage plus the
-/// integrated 38-DIP title bar when [`NATIVE_CAPTION`] is enabled (`488` DIPs).
-pub const HOME_HEIGHT: f32 = 450.0
+/// Top border thickness of Home's unified `LayerOnMicaBaseAlt` sheet.
+const SHEET_BORDER_T: f32 = 1.0;
+/// Balanced command bar height inside the top of Home's unified sheet (10 px top and bottom
+/// breathing room around 32 px controls so every control lands on exact integer DIPs).
+pub const BAR_H: f32 = 52.0;
+/// Bottom hairline divider separating the command bar from the stage below.
+const BAR_DIVIDER_H: f32 = 1.0;
+/// Home's default and minimum height in DIPs: 458 DIPs of unified sheet (1 px top border +
+/// 52-DIP command bar + 1 px divider + 404-DIP stage) plus the integrated 38-DIP title bar
+/// when [`NATIVE_CAPTION`] is enabled (`496` DIPs).
+pub const HOME_HEIGHT: f32 = 458.0
     + if NATIVE_CAPTION {
         TITLE_BAR_HEIGHT
     } else {
         0.0
     };
-/// The dedicated command bar band right below the 38-DIP title bar.
-const BAR_H: f32 = 46.0;
-/// Total chrome height above the stage (integrated 38-DIP title bar + 46-DIP command bar).
+/// Total chrome height above the stage (integrated 38-DIP title bar + 1 px sheet top border +
+/// 52-DIP command bar + 1 px divider).
 const TOP_CHROME: f32 = if NATIVE_CAPTION {
-    TITLE_BAR_HEIGHT + BAR_H
+    TITLE_BAR_HEIGHT + SHEET_BORDER_T + BAR_H + BAR_DIVIDER_H
 } else {
-    BAR_H
+    SHEET_BORDER_T + BAR_H + BAR_DIVIDER_H
 };
-/// The stage's height: [`HOME_HEIGHT`] less the title bar and command band (`404` DIPs).
+/// The stage's height: [`HOME_HEIGHT`] less the title bar, sheet border, command bar, and
+/// divider (`404` DIPs).
 pub const STAGE_H: f32 = HOME_HEIGHT - TOP_CHROME;
 /// The stage's block: the scene, 20, the headline (28), 12, the keys (26: the global keys and
 /// Ctrl+N share one row, so the block still fits under an InfoBar), and the countdown line's
@@ -223,6 +231,10 @@ pub const FINISH_SETUP_SELECTOR: &str = "home-finish-setup";
 pub const NEW_KEY_SELECTOR: &str = "home-keys-here";
 /// See [`NEW_SELECTOR`]: the InfoBar as it slides, coming or going.
 pub const INFO_BAR_SELECTOR: &str = "home-info-bar";
+/// See [`NEW_SELECTOR`]: Home's unified `LayerOnMicaBaseAlt` sheet under the 38-DIP title bar.
+pub const SHEET_SELECTOR: &str = "home-sheet";
+/// See [`NEW_SELECTOR`]: Home's 52-DIP command bar inside the top of the unified sheet.
+pub const COMMAND_BAR_SELECTOR: &str = "home-command-bar";
 
 /// Test lookup of the stage's keycaps for `shortcut` (`Win+Shift+S`, `PrtScn`).
 pub fn keys_selector(shortcut: &str) -> String {
@@ -640,9 +652,10 @@ impl Home {
         self.more_button(cx)
     }
 
-    /// Home's dedicated 46-DIP command bar band on the Mica Alt shell right below the 38-DIP
-    /// title bar: `[+ New v]`, `[Rect | Win | Full | Freeform]`, and `[Delay v]` with generous
-    /// breathing room (never crowded against the window caption buttons).
+    /// Home's balanced 52-DIP command bar inside the top of the unified `LayerOnMicaBaseAlt`
+    /// sheet: `[+ New v]` + `[Rect | Win | Full | Freeform]` on the left, open breathing space
+    /// in the middle, and lifted `[No delay v]` right-aligned on the right (separated from the
+    /// stage below by a whisper-light 1 px divider).
     fn command_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.shown_mode();
         let selected = MODES.iter().position(|(m, _)| *m == shown).unwrap_or(0);
@@ -673,12 +686,12 @@ impl Home {
             .px(px(16.0))
             .items_center()
             .gap(px(10.0))
+            .debug_selector(|| COMMAND_BAR_SELECTOR.into())
             .child(new)
             .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes))
+            .child(div().flex_1())
             .child(delay)
-            .when_some(fallback_more, |this, more| {
-                this.child(div().flex_1()).child(more)
-            })
+            .when_some(fallback_more, |this, more| this.child(more))
             .into_any_element()
     }
 
@@ -871,6 +884,8 @@ impl Home {
             .collect();
         FacetSelect::new("home-delay", DELAY_NAME)
             .quiet()
+            .lifted()
+            .anchor(Anchor::TopRight)
             .tnum()
             .selected(Some(self.delay_ix))
             .armed(secs > 0)
@@ -982,14 +997,6 @@ impl Home {
             .w_full()
             .items_center()
             .pt(px(top))
-            .bg(p.layer)
-            .border_t_1()
-            .border_color(p.layer_stroke)
-            .when(!p.high_contrast, |this| {
-                this.shadow(vec![
-                    BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
-                ])
-            })
             .child(
                 div()
                     .debug_selector(|| SCENE_SELECTOR.into())
@@ -1289,6 +1296,34 @@ impl Render for Home {
         let stage = self.stage(window, cx);
         let title_bar = (self.own_title_bar && NATIVE_CAPTION)
             .then(|| TitleBar::new("home-title-bar", "Facet").trailing(self.title_more(cx)));
+        // Unified Plane-2 `LayerOnMicaBaseAlt` sheet right under the 38-DIP Mica Alt title bar,
+        // holding both the 52-DIP command bar and the stage with clean 8 px top corners.
+        let sheet = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(p.layer)
+            .rounded_t(px(RADIUS_SURFACE))
+            .border_t_1()
+            .border_color(p.layer_stroke)
+            .when(!p.high_contrast, |this| {
+                this.shadow(vec![
+                    BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
+                ])
+            })
+            .overflow_hidden()
+            .debug_selector(|| SHEET_SELECTOR.into())
+            .child(command_bar)
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(BAR_DIVIDER_H))
+                    .bg(p.divider),
+            )
+            .child(stage);
         div()
             .flex()
             .flex_col()
@@ -1296,8 +1331,7 @@ impl Render for Home {
             .when(p.high_contrast, |this| this.bg(p.layer))
             .text_color(p.text)
             .when_some(title_bar, |this, bar| this.child(bar))
-            .child(command_bar)
-            .child(stage)
+            .child(sheet)
             .when(self.own_title_bar, |this| this.child(tip_trail()))
     }
 }
@@ -1379,7 +1413,7 @@ mod tests {
 
     #[test]
     fn stage_fits_hero_block_under_info_bar_at_default_height() {
-        assert_eq!(HOME_HEIGHT, 488.0);
+        assert_eq!(HOME_HEIGHT, 496.0);
         assert_eq!(STAGE_H, 404.0);
         const {
             assert!(BLOCK_TOP_UNDER_BAR + BLOCK_H <= STAGE_H);
