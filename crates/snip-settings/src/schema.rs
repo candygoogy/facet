@@ -229,6 +229,17 @@ pub struct Recording {
     /// What follows a recording the user stopped: its clip window, as Snipping Tool opens
     /// it (the default), or the notice `[screenshots] notification` names.
     pub after_stop: AfterStop,
+    /// Full-screen game mode: when recording starts over a full-screen game, skip the
+    /// overlay, hide the interactive toolbar/border so nothing steals clicks or breaks
+    /// Direct Flip, and keep the clip window from stealing focus at Stop. Default on.
+    pub game_mode: bool,
+    /// On-screen status indicator during a full-screen game recording (`indicator`, `toast`,
+    /// or `off`). Default `indicator` (brief pill on start and stop, tiny corner dot while
+    /// live).
+    pub game_hud: GameHudMode,
+    /// Play a subtle start/stop chime during full-screen game recordings (outside the
+    /// recorded audio). Default on.
+    pub game_sound_cue: bool,
 }
 
 impl Default for Recording {
@@ -243,6 +254,9 @@ impl Default for Recording {
             auto_save: true,
             folder: String::new(),
             after_stop: AfterStop::Review,
+            game_mode: true,
+            game_hud: GameHudMode::Indicator,
+            game_sound_cue: true,
         }
     }
 }
@@ -339,6 +353,30 @@ impl AfterStop {
         match self {
             AfterStop::Review => "review",
             AfterStop::Notify => "notify",
+        }
+    }
+}
+
+/// On-screen status indicator during a full-screen game recording, written `indicator`,
+/// `toast` or `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameHudMode {
+    /// Brief pill on start and stop, collapsing into a small corner dot while recording.
+    #[default]
+    Indicator,
+    /// Brief pill on start and stop only; completely hidden while recording.
+    Toast,
+    /// No on-screen indicator while recording a full-screen game.
+    Off,
+}
+
+impl GameHudMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            GameHudMode::Indicator => "indicator",
+            GameHudMode::Toast => "toast",
+            GameHudMode::Off => "off",
         }
     }
 }

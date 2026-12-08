@@ -3,8 +3,9 @@
 
 use proptest::prelude::*;
 use snip_settings::{
-    AfterStop, General, ImageFormat, Key, MagnifierMode, ModeName, Notification, PickerCopyFormat,
-    Recording, Screenshots, Settings, Shortcut, Shortcuts, StartTool, TextRecognition, ToolName,
+    AfterStop, GameHudMode, General, ImageFormat, Key, MagnifierMode, ModeName, Notification,
+    PickerCopyFormat, Recording, Screenshots, Settings, Shortcut, Shortcuts, StartTool,
+    TextRecognition, ToolName,
 };
 
 pub fn key() -> impl Strategy<Value = Key> {
@@ -175,10 +176,15 @@ pub fn start_tool() -> impl Strategy<Value = StartTool> {
 
 pub fn recording() -> impl Strategy<Value = Recording> {
     (
-        any::<[bool; 6]>(),
+        any::<[bool; 8]>(),
         prop_oneof![Just(30u8), Just(60u8)],
         any::<String>(),
         prop_oneof![Just(AfterStop::Review), Just(AfterStop::Notify)],
+        prop_oneof![
+            Just(GameHudMode::Indicator),
+            Just(GameHudMode::Toast),
+            Just(GameHudMode::Off),
+        ],
     )
         .prop_map(
             |(
@@ -189,10 +195,13 @@ pub fn recording() -> impl Strategy<Value = Recording> {
                     pointer,
                     countdown,
                     auto_save,
+                    game_mode,
+                    game_sound_cue,
                 ],
                 fps,
                 folder,
                 after_stop,
+                game_hud,
             )| {
                 Recording {
                     enabled,
@@ -204,6 +213,9 @@ pub fn recording() -> impl Strategy<Value = Recording> {
                     auto_save,
                     folder,
                     after_stop,
+                    game_mode,
+                    game_hud,
+                    game_sound_cue,
                 }
             },
         )
