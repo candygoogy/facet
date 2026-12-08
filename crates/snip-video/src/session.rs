@@ -113,7 +113,7 @@ impl Session {
             (Cmd::Start(job), S::Idle) => {
                 self.prepared = false;
                 self.stopped = StopReason::User;
-                self.review = job.review;
+                self.review = job.review && !job.quiet_game;
                 self.first_mic = if job.microphone {
                     MicState::On
                 } else {

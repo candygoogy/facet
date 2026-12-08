@@ -97,6 +97,9 @@ pub struct Countdown {
     over: bool,
     /// What the window shows now; `None` when it must be painted again.
     painted: Option<CountdownFrame>,
+    /// One more paint once the window is shown (a flip-model swap chain may show nothing
+    /// presented while its window was hidden).
+    stale: bool,
     /// What was painted, for the log.
     trace: Trace,
 }
@@ -163,6 +166,7 @@ impl Countdown {
             away: false,
             over: false,
             painted: None,
+            stale: false,
             trace: Trace::default(),
         })
     }
@@ -273,7 +277,7 @@ impl Countdown {
         if self.away {
             return self.layer.shown();
         }
-        self.painted.is_none() || clock.at(now) != self.painted || clock.moving(now)
+        self.stale || self.painted.is_none() || clock.at(now) != self.painted || clock.moving(now)
     }
 
     /// Whether the disc is gone.
@@ -292,6 +296,7 @@ impl Countdown {
         }
         let Some(f) = clock.at(now) else {
             self.over = true;
+            self.stale = false;
             self.layer.hide();
             self.trace.gone();
             return Ok(false);
@@ -299,12 +304,14 @@ impl Countdown {
         if self.away {
             self.layer.hide();
             self.painted = None;
+            self.stale = false;
             return Ok(false);
         }
-        if self.painted == Some(f) {
+        if !self.stale && self.painted == Some(f) {
             return Ok(false);
         }
         let (centre, scale, backdrop) = (self.centre, self.scale_percent, &self.backdrop);
+        self.stale = false;
         self.painted = None;
         self.layer
             .paint(|p| paint_countdown(p, centre, scale, &f, dark, accent, backdrop))?;
@@ -313,6 +320,12 @@ impl Countdown {
         let first = !self.layer.shown();
         self.layer.set_opacity(1.0);
         self.layer.show();
+        if first {
+            // Once more at the next frame now that it shows, as the border and record bar
+            // do: a flip-model swap chain may show nothing presented while its window was
+            // hidden, leaving "3" blank for a full second when animation effects are off.
+            self.stale = true;
+        }
         if first && clock.zero.is_none() && clock.leaving.is_none() {
             self.say(SAY_START);
         }
@@ -500,6 +513,36 @@ mod tests {
             longest_gap <= 16,
             "a gap of {longest_gap} ms between frames"
         );
+    }
+
+    /// The frame that first shows the countdown asks for one more paint at the next frame
+    /// (as the border and record bar do), so "3" is not blank for a full second when
+    /// animation effects are off; after that, a still countdown paints no more until the
+    /// next second. Nothing shows: the window stays hidden.
+    #[test]
+    fn the_frame_that_shows_the_countdown_asks_for_a_paint_after_it() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let zone = Rect {
+            left: 100,
+            top: 200,
+            right: 740,
+            bottom: 560,
+        };
+        let Ok(mut c) = Countdown::new(&renderer, zone, 100, false) else {
+            panic!("no countdown");
+        };
+        c.layer.show_window = |_| {};
+        let t0 = Instant::now();
+        c.start(t0);
+        assert!(c.frame(t0, true, [215, 120, 0, 255]).is_ok());
+        assert!(c.layer.shown());
+        assert!(c.stale, "one more paint once it shows");
+        assert!(c.needs_frame(t0));
+        assert!(c.frame(t0, true, [215, 120, 0, 255]).is_ok());
+        assert!(!c.stale);
+        assert!(!c.needs_frame(t0));
     }
 
     #[test]
