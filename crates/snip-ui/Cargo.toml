@@ -11,19 +11,13 @@ name = "facet-ui"
 path = "src/main.rs"
 
 [dependencies]
-# The channel that hands a second launch's words and Windows' colour changes to GPUI's thread.
-futures = { version = "0.3", default-features = false, features = ["std"] }
+# The channel that hands a second launch's words, keyboard captures, and Windows' colour
+# changes to GPUI's thread (already pulled in by `gpui-pre`).
+async-channel = "2"
 # Pinned to 0.3.15
 # for Zed PR #66001 (no forced font-cache refresh at start). A newer one only after checking it.
 gpui = { package = "gpui-pre", version = "=0.3.15" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15" }
-gpui-component = "=0.12.0"
-# gpui-component's own base (already in the tree through it): the springs that move snip's
-# switch knobs and the navigation's pill.
-gpui-base = "=0.12.0"
-# gpui-component's icons (already in the tree through it), registered as the windows' assets
-# so its controls draw them (a drop-down's chevron).
-gpui-kit-assets = "=0.12.0"
 # A GPUI window's own handle (HWND), to bring it forward.
 raw-window-handle = "0.6"
 snip-geometry = { path = "../snip-geometry" }

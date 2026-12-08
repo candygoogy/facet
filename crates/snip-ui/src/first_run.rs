@@ -29,7 +29,6 @@ use gpui::{
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
     Subscription, Window, div, px,
 };
-use gpui_base::{Transition, transition};
 use snip_settings::{Edit, Settings};
 use tracing::warn;
 
@@ -45,7 +44,7 @@ use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::{AppIcon, glyph};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, keys_of_shortcut};
-use crate::widgets::motion::{Fold, HOVER_FADE, decelerate, kept};
+use crate::widgets::motion::{Fold, HOVER_FADE, Transition, decelerate, kept, transition};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};

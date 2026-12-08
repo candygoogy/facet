@@ -16,6 +16,10 @@
 
 use std::time::{Duration, Instant};
 
+use crate::theme::palette;
+use crate::widgets::DebugSelector;
+use crate::widgets::icon::glyph;
+use crate::widgets::motion::Easing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Bounds, DispatchPhase, ElementId, InteractiveElement as _, IntoElement, MouseButton,
@@ -23,11 +27,6 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas,
     div, px,
 };
-use gpui_base::motion::Easing;
-
-use crate::theme::palette;
-use crate::widgets::DebugSelector;
-use crate::widgets::icon::glyph;
 
 /// Full width of the expanded scrollbar track and hit target (`ScrollBarSize`).
 pub const TRACK_WIDTH: f32 = 12.0;
@@ -1205,10 +1204,7 @@ mod tests {
 
     #[gpui::test]
     fn scrollbar_drag_arrow_and_track_clicks_move_scroll_handle(cx: &mut gpui::TestAppContext) {
-        use gpui::{
-            AppContext as _, Context, Modifiers, Render, VisualTestContext, prelude::*, size,
-        };
-        use gpui_component::Root;
+        use gpui::{Context, Modifiers, Render, VisualTestContext, prelude::*, size};
 
         struct ScrollHost {
             handle: ScrollHandle,
@@ -1240,16 +1236,11 @@ mod tests {
             });
         }
 
-        cx.update(gpui_component::init);
         cx.update(|cx| cx.set_reduce_motion(false));
-        let mut host_entity = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| ScrollHost {
-                handle: ScrollHandle::new(),
-            });
-            host_entity = Some(host.clone());
-            Root::new(host, window, cx)
+        let (host, cx) = cx.add_window_view(|_, _| ScrollHost {
+            handle: ScrollHandle::new(),
         });
+        let host_entity = Some(host);
         cx.simulate_resize(size(px(300.0), px(200.0)));
         draw(cx);
         draw(cx);

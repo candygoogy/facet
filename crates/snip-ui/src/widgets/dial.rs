@@ -5,13 +5,12 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
+use crate::theme::palette;
+use crate::widgets::motion::{Transition, transition};
 use gpui::{
     App, ElementId, Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels, Point, RenderOnce,
     Styled as _, Window, canvas, div, point, px,
 };
-use gpui_base::{Transition, transition};
-
-use crate::theme::palette;
 
 /// How long the dial's arc takes to sweep from one delay to the next.
 const SWEEP: Duration = crate::widgets::motion::NORMAL;

@@ -1,18 +1,14 @@
-//! The look of snip-ui's windows: Windows' dark or light mode and its accent colour,
-//! applied to gpui-component's theme, and applied again whenever Windows changes them.
+//! The look of snip-ui's windows: Windows' dark or light mode, its accent colour, and High
+//! Contrast system colours, refreshed whenever Windows changes them.
 //!
-//! Beside gpui-component's theme, [`Palette`] holds snip's own design tokens:
-//! Windows 11's two planes (the navigation on Mica, the content on a lighter layer), cards,
-//! controls, text, the lit accent, and High Contrast system colours. The widgets in
-//! [`crate::widgets`] draw with it; read it with [`palette`]. [`TypeRamp`] is Windows' type
-//! ramp in Segoe UI Variable with optical sizes.
+//! [`Palette`] holds snip's design tokens: Windows 11's planes (Mica Alt behind the window,
+//! the content on `LayerOnMicaBaseAlt`), cards, controls, text, the lit accent, and High
+//! Contrast system colours. The widgets in [`crate::widgets`] draw with it; read it with
+//! [`palette`]. [`TypeRamp`] is Windows' type ramp in Segoe UI Variable with optical sizes.
 
 use std::sync::{Arc, LazyLock};
 
-use gpui::{
-    App, FontFeatures, FontWeight, Global, Hsla, Rgba, SharedString, Styled, px, transparent_black,
-};
-use gpui_component::{Theme as KitTheme, ThemeMode};
+use gpui::{App, FontFeatures, FontWeight, Global, Hsla, Rgba, Styled, px, transparent_black};
 use snip_geometry::design::keycap;
 use snip_win::{AccentTextColors, HighContrastColors};
 
@@ -620,58 +616,11 @@ pub fn palette(cx: &App) -> Palette {
         .unwrap_or_else(|| Palette::new(Theme::standard(false, [0x00, 0x5f, 0xb8])))
 }
 
-/// Makes `theme` gpui-component's theme, for every window: the mode's colours, the accent
-/// on everything that marks a choice or the focus, and a clear background so that the
-/// windows' Mica shows through; and makes [`palette`] its tokens.
+/// Installs `theme`'s [`Palette`] tokens globally and refreshes every open window so Dark,
+/// Light, Accent, and High Contrast changes repaint immediately.
 pub fn apply(theme: Theme, cx: &mut App) {
-    let p = Palette::new(theme);
-    let mode = if p.dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    // Loading a mode replaces the colours, so the edits below come in a second step.
-    if !cx.has_global::<KitTheme>() || KitTheme::global(cx).mode != mode {
-        KitTheme::change(mode, None, cx);
-    }
-    cx.set_global(p);
-    let accent = p.accent;
-    let hover = p.accent_hover;
-    let pressed = p.accent_pressed;
-    let text = p.on_accent;
-    KitTheme::update(cx, |t| {
-        t.font_family = SharedString::new_static(FONT_TEXT);
-        let c = &mut t.colors;
-        c.background = if p.high_contrast {
-            p.layer
-        } else {
-            transparent_black()
-        };
-        c.primary = accent;
-        c.primary_hover = hover;
-        c.primary_active = pressed;
-        c.primary_foreground = text;
-        c.button_primary = accent;
-        c.button_primary_hover = hover;
-        c.button_primary_active = pressed;
-        c.button_primary_foreground = text;
-        c.ring = accent;
-        c.link = p.accent_text;
-        c.link_hover = p.accent_text_hover;
-        c.link_active = p.accent_text_pressed;
-        c.slider_bar = accent;
-        c.progress_bar = accent;
-        c.scrollbar = transparent_black();
-        c.scrollbar_thumb = p.strong_fill;
-        c.scrollbar_thumb_hover = p.strong_fill;
-        // gpui-component's own groups and buttons, where a page still uses them, in the
-        // same card and control fills as snip's widgets.
-        c.group_box = p.card;
-        c.secondary = p.ctrl;
-        c.secondary_hover = p.ctrl_hover;
-        c.secondary_active = p.ctrl_pressed;
-        c.muted_foreground = p.text_secondary;
-    });
+    cx.set_global(Palette::new(theme));
+    cx.refresh_windows();
 }
 
 /// WCAG's contrast ratio of `fg` laid over the opaque `bg`.

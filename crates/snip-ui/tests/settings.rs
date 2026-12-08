@@ -12,8 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
-use gpui_component::Root;
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
 use snip_settings::{AfterStop, ModeName, Notification, Settings};
 use snip_ui::Page;
@@ -168,18 +167,13 @@ fn open<'a>(
     path: &Path,
     page: Option<Page>,
 ) -> (Entity<SettingsWindow>, &'a mut VisualTestContext) {
-    cx.update(gpui_component::init);
     let link = core.link();
     let store = core.store(path);
-    let mut view = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let settings = cx.new(|cx| SettingsWindow::new(link, store, page, window, cx));
-        view = Some(settings.clone());
-        Root::new(settings, window, cx)
-    });
+    let (view, cx) =
+        cx.add_window_view(|window, cx| SettingsWindow::new(link, store, page, window, cx));
     cx.simulate_resize(size(px(1000.0), px(700.0)));
     draw(cx);
-    (view.unwrap(), cx)
+    (view, cx)
 }
 
 fn draw(cx: &mut VisualTestContext) {
@@ -608,7 +602,7 @@ fn before_setup_the_always_switch_waits_for_it(cx: &mut TestAppContext) {
 /// The test's keyboard: the recorder's keys come from the test, never from the user's.
 #[derive(Clone, Default)]
 struct FakeKeys {
-    keys: Rc<RefCell<Option<futures::channel::mpsc::UnboundedSender<RecorderEvent>>>>,
+    keys: Rc<RefCell<Option<async_channel::Sender<RecorderEvent>>>>,
     started: Rc<Cell<u32>>,
     ended: Rc<Cell<u32>>,
 }
@@ -637,7 +631,7 @@ impl FakeKeys {
                 .borrow()
                 .as_ref()
                 .expect("listening")
-                .unbounded_send(*e)
+                .try_send(*e)
                 .unwrap();
         }
         draw(cx);
@@ -716,7 +710,7 @@ fn a_key_from_the_last_recording_stays_out_of_the_next(cx: &mut TestAppContext) 
     assert_eq!(keys.started.get(), 2, "listening again");
 
     // Left Ctrl from the last recording, then F10 in this one.
-    last.unbounded_send(RecorderEvent::KeyDown(0xA2)).unwrap();
+    last.try_send(RecorderEvent::KeyDown(0xA2)).unwrap();
     keys.press(cx, &[RecorderEvent::KeyDown(0x79)]);
 
     assert_eq!(read(&path).shortcuts.screenshot.to_string(), "F10");
@@ -1112,13 +1106,10 @@ fn knob_x(cx: &mut VisualTestContext, key: &str) -> f32 {
 fn the_first_frame_runs_no_animation(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let (dir, path) = scratch("first-frame", None);
-    cx.update(gpui_component::init);
     let silent: Arc<dyn CoreLink> = Arc::new(TestLink(CoreClient::on_pipe(random_name())));
     let (link, store) = (silent, core.store(&path));
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let settings = cx.new(|cx| SettingsWindow::new(link, store, None, window, cx));
-        Root::new(settings, window, cx)
-    });
+    let (_, cx) =
+        cx.add_window_view(|window, cx| SettingsWindow::new(link, store, None, window, cx));
     assert!(shown(cx, Page::General), "the first frame is drawn");
     assert_eq!(
         cx.update(|window, cx| window.simulate_next_frame(cx)),
@@ -1134,13 +1125,10 @@ fn the_first_frame_runs_no_animation(cx: &mut TestAppContext) {
 fn the_pause_switch_takes_cores_first_answer_without_a_fade(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let (dir, path) = scratch("pause-first-answer", None);
-    cx.update(gpui_component::init);
     cx.update(|cx| cx.set_reduce_motion(false));
     let (link, store) = (core.link(), core.store(&path));
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let settings = cx.new(|cx| SettingsWindow::new(link, store, None, window, cx));
-        Root::new(settings, window, cx)
-    });
+    let (_, cx) =
+        cx.add_window_view(|window, cx| SettingsWindow::new(link, store, None, window, cx));
     // The first frame is drawn before Core answers; the answer comes in here.
     draw(cx);
     assert_eq!(
@@ -1281,14 +1269,10 @@ fn combined_capture_mode_and_magnetic_edges_write_their_keys(cx: &mut TestAppCon
 fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let (dir, path) = scratch("general-summary", None);
-    cx.update(gpui_component::init);
     let link = core.link();
     let store = core.store(&path);
-    let handle = cx.add_window(|window, cx| {
-        let settings =
-            cx.new(|cx| SettingsWindow::new(link, store, Some(Page::General), window, cx));
-        Root::new(settings, window, cx)
-    });
+    let handle = cx
+        .add_window(|window, cx| SettingsWindow::new(link, store, Some(Page::General), window, cx));
     let cx = &mut VisualTestContext::from_window(handle.into(), cx);
     // First synchronous frame before background tasks run: connecting state, Pause disabled.
     cx.update(|window, cx| {
@@ -1396,11 +1380,8 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
     let dead = Arc::new(DeadCore(AtomicU32::new(0)));
     let link: Arc<dyn CoreLink> = Arc::clone(&dead) as Arc<dyn CoreLink>;
     let store = SettingsStore::open(Some(path), Box::new(Quiet));
-    cx.update(gpui_component::init);
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let settings =
-            cx.new(|cx| SettingsWindow::new(link, store, Some(Page::General), window, cx));
-        Root::new(settings, window, cx)
+        SettingsWindow::new(link, store, Some(Page::General), window, cx)
     });
     cx.simulate_resize(size(px(1000.0), px(700.0)));
     draw(cx);

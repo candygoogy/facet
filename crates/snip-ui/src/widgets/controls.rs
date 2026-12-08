@@ -5,21 +5,18 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
+use crate::widgets::DebugSelector;
+use crate::widgets::icon::glyph;
+use crate::widgets::motion::{
+    Easing, FAST, HOVER_FADE, NORMAL, Transition, accelerate, decelerate, decelerate_at, faded,
+    hover_fade, hover_state, mix, set_hover, transition,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, FocusHandle, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, Styled, Toggled, Window, div, px,
-};
-use gpui_base::motion::Easing;
-use gpui_base::{Transition, transition};
-
-use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
-use crate::widgets::DebugSelector;
-use crate::widgets::icon::glyph;
-use crate::widgets::motion::{
-    FAST, HOVER_FADE, NORMAL, accelerate, decelerate, decelerate_at, faded, hover_fade,
-    hover_state, mix, set_hover,
 };
 
 /// What a click does.
@@ -1083,10 +1080,9 @@ impl RenderOnce for PushButton {
 #[cfg(test)]
 mod tests {
     use gpui::{
-        AppContext as _, Context, IntoElement, Modifiers, MouseButton, Render, TestAppContext,
-        VisualTestContext, Window, div, prelude::*, px,
+        Context, IntoElement, Modifiers, MouseButton, Render, TestAppContext, VisualTestContext,
+        Window, div, prelude::*, px,
     };
-    use gpui_component::Root;
 
     use super::{
         ButtonKind, PushButton, SWAP_OUT, TRACK_H, TRACK_W, Toggle, knob_geometry, swap_alphas,
@@ -1183,16 +1179,10 @@ mod tests {
 
     #[gpui::test]
     fn toggle_press_and_click_toggle_cleanly(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut host_entity = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| ToggleHost {
-                checked: false,
-                disabled: false,
-                inert: false,
-            });
-            host_entity = Some(host.clone());
-            Root::new(host, window, cx)
+        let (host, cx) = cx.add_window_view(|_, _| ToggleHost {
+            checked: false,
+            disabled: false,
+            inert: false,
         });
         draw(cx);
         let track = cx
@@ -1204,24 +1194,16 @@ mod tests {
         draw(cx);
         cx.simulate_mouse_up(track.center(), MouseButton::Left, Modifiers::default());
         draw(cx);
-        if let Some(host) = &host_entity {
-            assert!(cx.read(|cx| host.read(cx).checked));
-        }
+        assert!(cx.read(|cx| host.read(cx).checked));
     }
 
     #[gpui::test]
     fn toggle_disabled_mid_press_clears_sticky_stretch(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
         cx.update(|cx| cx.set_reduce_motion(true));
-        let mut host_entity = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| ToggleHost {
-                checked: false,
-                disabled: false,
-                inert: false,
-            });
-            host_entity = Some(host.clone());
-            Root::new(host, window, cx)
+        let (host, cx) = cx.add_window_view(|_, _| ToggleHost {
+            checked: false,
+            disabled: false,
+            inert: false,
         });
         draw(cx);
         let rest_w = f32::from(
@@ -1247,7 +1229,6 @@ mod tests {
         );
 
         // Disable while pressed (mouse-up never reaches the disabled toggle), then re-enable.
-        let host = host_entity.unwrap_or_else(|| panic!("host entity"));
         host.update(cx, |this, cx| {
             this.disabled = true;
             cx.notify();
@@ -1272,17 +1253,11 @@ mod tests {
 
     #[gpui::test]
     fn inert_toggle_ignores_hover_and_clicks(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
         cx.update(|cx| cx.set_reduce_motion(true));
-        let mut host_entity = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| ToggleHost {
-                checked: false,
-                disabled: false,
-                inert: true,
-            });
-            host_entity = Some(host.clone());
-            Root::new(host, window, cx)
+        let (host, cx) = cx.add_window_view(|_, _| ToggleHost {
+            checked: false,
+            disabled: false,
+            inert: true,
         });
         draw(cx);
         let rest_w = f32::from(
@@ -1308,23 +1283,15 @@ mod tests {
         );
         cx.simulate_click(track.center(), Modifiers::default());
         draw(cx);
-        if let Some(host) = &host_entity {
-            assert!(!cx.read(|cx| host.read(cx).checked));
-        }
+        assert!(!cx.read(|cx| host.read(cx).checked));
     }
 
     #[gpui::test]
     fn toggle_label_is_clickable(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut host_entity = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| ToggleHost {
-                checked: false,
-                disabled: false,
-                inert: false,
-            });
-            host_entity = Some(host.clone());
-            Root::new(host, window, cx)
+        let (host, cx) = cx.add_window_view(|_, _| ToggleHost {
+            checked: false,
+            disabled: false,
+            inert: false,
         });
         draw(cx);
         let track = cx
@@ -1334,12 +1301,10 @@ mod tests {
         let label_pt = gpui::point(track.origin.x - px(20.0), track.center().y);
         cx.simulate_click(label_pt, Modifiers::default());
         draw(cx);
-        if let Some(host) = &host_entity {
-            assert!(
-                cx.read(|cx| host.read(cx).checked),
-                "clicking On/Off label toggles switch"
-            );
-        }
+        assert!(
+            cx.read(|cx| host.read(cx).checked),
+            "clicking On/Off label toggles switch"
+        );
     }
 
     struct ButtonHost;
@@ -1372,11 +1337,7 @@ mod tests {
 
     #[gpui::test]
     fn push_buttons_measure_32_tall_across_kinds(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| ButtonHost);
-            Root::new(host, window, cx)
-        });
+        let (_, cx) = cx.add_window_view(|_, _| ButtonHost);
         draw(cx);
         for sel in ["btn-std", "btn-acc", "btn-lnk"] {
             let b = cx

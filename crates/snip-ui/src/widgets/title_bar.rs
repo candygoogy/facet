@@ -711,10 +711,9 @@ impl RenderOnce for TitleBar {
 #[cfg(test)]
 mod tests {
     use gpui::{
-        AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, Window, div, px,
+        Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, Window, div, px,
     };
-    use gpui_component::Root;
 
     use super::{
         CAPTION_BUTTON_HEIGHT, CAPTION_BUTTON_WIDTH, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR,
@@ -757,14 +756,10 @@ mod tests {
 
     #[gpui::test]
     fn title_bar_geometry_matches_winui3(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| BarHost {
-                resizable: true,
-                with_back: true,
-                with_trailing: true,
-            });
-            Root::new(host, window, cx)
+        let (_, cx) = cx.add_window_view(|_, _| BarHost {
+            resizable: true,
+            with_back: true,
+            with_trailing: true,
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -824,14 +819,10 @@ mod tests {
 
     #[gpui::test]
     fn title_bar_inactive_dims_title_and_caption_and_hc_stays_opaque(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| BarHost {
-                resizable: true,
-                with_back: true,
-                with_trailing: false,
-            });
-            Root::new(host, window, cx)
+        let (_, cx) = cx.add_window_view(|_, _| BarHost {
+            resizable: true,
+            with_back: true,
+            with_trailing: false,
         });
         cx.run_until_parked();
         // Headless test windows start inactive; verify rendering succeeds inactive and active,

@@ -7,24 +7,435 @@
 //! new target mid-way continues from where the value got to. Each eases only while its target
 //! changes, so nothing runs at rest, and the first frame of an element adopts its state
 //! without motion (no animation on a window's cold open). A press stays instant, so a click
-//! answers at once. Windows' "Animation effects" off settles everything at once: gpui-base's
-//! transitions and GPUI's own `with_animation` read
-//! `App::reduce_motion`, which gpui-base fills from `SPI_GETCLIENTAREAANIMATION` (the app
-//! reads it again whenever a window is activated); the few loops of snip's own (the scene's
-//! march) ask [`App::reduce_motion`] themselves.
+//! answers at once. Windows' "Animation effects" off settles everything at once: [`transition`],
+//! [`Presence`], and GPUI's own `with_animation` read `App::reduce_motion`, which
+//! [`apply_system_reduce_motion`] fills from `SPI_GETCLIENTAREAANIMATION` (the app reads it
+//! again whenever a window is activated); the few loops of snip's own (the scene's march) ask
+//! `App::reduce_motion` themselves.
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Bounds, ElementId, Entity, Hsla, IntoElement, ParentElement as _, Pixels,
     RenderOnce, Rgba, Styled as _, Window, div, px,
 };
-use gpui_base::motion::Easing;
-use gpui_base::{Interpolate, Transition, transition};
 use snip_geometry::design::motion as table;
+
+/// Reads Windows' "Animation effects" setting (`SPI_GETCLIENTAREAANIMATION`) and updates
+/// GPUI's `App::reduce_motion` preference.
+pub fn apply_system_reduce_motion(cx: &mut App) {
+    cx.set_reduce_motion(!snip_win::animations_enabled());
+}
+
+/// CSS-compatible easing policy for Facet's UI transitions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Easing {
+    /// Constant speed (`0..=1` unchanged).
+    Linear,
+    /// Unit cubic Bézier curve `cubic-bezier(x1, y1, x2, y2)` with `p0 = (0, 0)` and `p3 = (1, 1)`.
+    CubicBezier {
+        /// First control point X (`0..=1`).
+        x1: f32,
+        /// First control point Y.
+        y1: f32,
+        /// Second control point X (`0..=1`).
+        x2: f32,
+        /// Second control point Y.
+        y2: f32,
+    },
+}
+
+impl Easing {
+    /// Maps elapsed `progress` (clamped to `0..=1`) through the easing curve.
+    #[inline]
+    pub fn sample(self, progress: f32) -> f32 {
+        let t = progress.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::CubicBezier { x1, y1, x2, y2 } => cubic_bezier_at(x1, y1, x2, y2, t),
+        }
+    }
+}
+
+/// Evaluates `cubic-bezier(x1, y1, x2, y2)` at elapsed fraction `t` (`0..=1`), solving
+/// `x(s) = t` via Newton-Raphson with bisection fallback.
+fn cubic_bezier_at(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let (cx, cy) = (3.0 * x1, 3.0 * y1);
+    let (bx, by) = (3.0 * (x2 - x1) - cx, 3.0 * (y2 - y1) - cy);
+    let (ax, ay) = (1.0 - cx - bx, 1.0 - cy - by);
+    let sample_x = |s: f32| ((ax * s + bx) * s + cx) * s;
+    let sample_y = |s: f32| ((ay * s + by) * s + cy) * s;
+    let slope_x = |s: f32| (3.0 * ax * s + 2.0 * bx) * s + cx;
+
+    let mut s = t;
+    let mut solved = false;
+    for _ in 0..8 {
+        let error = sample_x(s) - t;
+        if error.abs() < 1e-6 {
+            solved = true;
+            break;
+        }
+        let slope = slope_x(s);
+        if slope.abs() < 1e-6 {
+            break;
+        }
+        s = (s - error / slope).clamp(0.0, 1.0);
+    }
+    if !solved {
+        let (mut low, mut high) = (0.0_f32, 1.0_f32);
+        s = t;
+        for _ in 0..32 {
+            let x = sample_x(s);
+            if (x - t).abs() < 1e-6 {
+                break;
+            }
+            if x < t {
+                low = s;
+            } else {
+                high = s;
+            }
+            s = (low + high) * 0.5;
+        }
+    }
+    sample_y(s)
+}
+
+/// A value that can be smoothly interpolated between two targets by [`transition`].
+pub trait Interpolate: Clone {
+    /// Interpolates from `self` toward `target` at eased `progress`.
+    fn interpolate(&self, target: &Self, progress: f32) -> Self;
+}
+
+impl Interpolate for f32 {
+    #[inline]
+    fn interpolate(&self, target: &Self, progress: f32) -> Self {
+        self + (target - self) * progress
+    }
+}
+
+impl Interpolate for Pixels {
+    #[inline]
+    fn interpolate(&self, target: &Self, progress: f32) -> Self {
+        let a: f32 = (*self).into();
+        let b: f32 = (*target).into();
+        px(a + (b - a) * progress)
+    }
+}
+
+impl Interpolate for Hsla {
+    #[inline]
+    fn interpolate(&self, target: &Self, progress: f32) -> Self {
+        mix(*self, *target, progress)
+    }
+}
+
+/// Timing policy for a target-value [`transition`] or [`Presence`] animation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transition {
+    duration: Duration,
+    easing: Easing,
+}
+
+impl Transition {
+    /// Creates a transition lasting `duration` with [`Easing::Linear`] by default.
+    pub const fn new(duration: Duration) -> Self {
+        Self {
+            duration,
+            easing: Easing::Linear,
+        }
+    }
+
+    /// Sets the easing curve.
+    pub const fn easing(mut self, easing: Easing) -> Self {
+        self.easing = easing;
+        self
+    }
+
+    fn progress(self, elapsed: Duration, duration: Duration) -> (f32, bool) {
+        if duration.is_zero() || elapsed >= duration {
+            (1.0, false)
+        } else {
+            (elapsed.as_secs_f32() / duration.as_secs_f32(), true)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TransitionState<T> {
+    from: T,
+    reversing_adjusted_start: T,
+    policy: Transition,
+    target: T,
+    started_at: Instant,
+    reversing_factor: f32,
+    duration: Duration,
+}
+
+/// Returns the current value for a CSS-style transition toward `target`, keyed by `id`.
+///
+/// The first frame adopts `target` immediately (zero cold-open motion). Later target changes
+/// smoothly continue from the live sampled value, shortening mid-flight reversals proportionally
+/// as CSS transitions do. Under `cx.reduce_motion()` or zero duration, snaps immediately.
+/// Settled transitions perform zero entity updates and request zero frames.
+pub fn transition<T>(
+    id: impl Into<ElementId>,
+    target: T,
+    policy: Transition,
+    window: &mut Window,
+    cx: &mut App,
+) -> T
+where
+    T: Interpolate + PartialEq + 'static,
+{
+    let id = ElementId::from((id.into(), "__motion"));
+    let now = cx.background_executor().now();
+    let state = window.use_keyed_state(id, cx, |_, _| TransitionState {
+        from: target.clone(),
+        reversing_adjusted_start: target.clone(),
+        policy,
+        target: target.clone(),
+        started_at: now,
+        reversing_factor: 1.0,
+        duration: policy.duration,
+    });
+
+    let reduced = cx.reduce_motion();
+    // Fast-path for the common settled case: zero clone/update/frame request.
+    {
+        let snap = state.read(cx);
+        if snap.from == target && snap.target == target {
+            return target;
+        }
+    }
+
+    if reduced || policy.duration.is_zero() {
+        state.update(cx, |s, _| {
+            s.from = target.clone();
+            s.reversing_adjusted_start = target.clone();
+            s.policy = policy;
+            s.target = target.clone();
+            s.started_at = now;
+            s.reversing_factor = 1.0;
+            s.duration = policy.duration;
+        });
+        return target;
+    }
+
+    let snap = state.read(cx).clone();
+    let elapsed = now.saturating_duration_since(snap.started_at);
+    let (progress, running) = snap.policy.progress(elapsed, snap.duration);
+    let eased = snap.policy.easing.sample(progress);
+    let sampled = snap.from.interpolate(&snap.target, eased);
+
+    if snap.target != target {
+        let reversing = running && target == snap.reversing_adjusted_start;
+        let reversing_factor = if reversing {
+            (eased * snap.reversing_factor + (1.0 - snap.reversing_factor))
+                .abs()
+                .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let duration = policy.duration.mul_f64(f64::from(reversing_factor));
+        state.update(cx, |s, _| {
+            s.reversing_adjusted_start = if reversing {
+                snap.target.clone()
+            } else {
+                sampled.clone()
+            };
+            s.policy = policy;
+            s.from = sampled.clone();
+            s.target = target.clone();
+            s.started_at = now;
+            s.reversing_factor = reversing_factor;
+            s.duration = duration;
+        });
+        let (initial, still_running) = policy.progress(Duration::ZERO, duration);
+        if still_running {
+            window.request_animation_frame();
+        }
+        sampled.interpolate(&target, policy.easing.sample(initial))
+    } else if running {
+        window.request_animation_frame();
+        sampled
+    } else {
+        // Settled: lock `from = target` so future renders hit the zero-update fast-path.
+        state.update(cx, |s, _| {
+            s.from = target.clone();
+            s.reversing_adjusted_start = target.clone();
+            s.reversing_factor = 1.0;
+        });
+        target
+    }
+}
+
+/// Lifecycle phase of a mounted/unmounting [`Presence`] element.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresencePhase {
+    /// Fading or sliding in (`0..1`).
+    Entering,
+    /// Fully present (`1.0`).
+    Present,
+    /// Fading or sliding out (`1..0`).
+    Exiting,
+    /// Fully absent (`0.0`); caller may unmount.
+    Absent,
+}
+
+/// Sampled state of a [`Presence`] transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresenceSample {
+    /// Current lifecycle phase.
+    pub phase: PresencePhase,
+    /// Current progress (`0.0` absent .. `1.0` present).
+    pub progress: f32,
+}
+
+impl PresenceSample {
+    /// True while the element should remain mounted (entering, present, or exiting).
+    pub const fn should_render(self) -> bool {
+        !matches!(self.phase, PresencePhase::Absent)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PresenceState {
+    from: f32,
+    target: f32,
+    started_at: Instant,
+    reversing_factor: f32,
+    duration: Duration,
+}
+
+/// Manages mount/unmount presence animations (entering from `0.0`, exiting back to `0.0`
+/// before unmounting), matching CSS reversal timing and instant reduced-motion settling.
+pub struct Presence {
+    id: ElementId,
+    present: bool,
+    transition: Transition,
+}
+
+impl Presence {
+    /// Creates a presence tracker keyed by `id` for `present`.
+    pub fn new(id: impl Into<ElementId>, present: bool) -> Self {
+        Self {
+            id: id.into(),
+            present,
+            transition: Transition::new(Duration::ZERO),
+        }
+    }
+
+    /// Sets the enter/exit transition policy.
+    pub const fn transition(mut self, transition: Transition) -> Self {
+        self.transition = transition;
+        self
+    }
+
+    /// Samples the presence state for this frame and requests the next animation frame while
+    /// entering or exiting.
+    pub fn sample(self, window: &mut Window, cx: &mut App) -> PresenceSample {
+        let id = ElementId::from((self.id, "__presence"));
+        let now = cx.background_executor().now();
+        let target = if self.present { 1.0_f32 } else { 0.0_f32 };
+        let state = window.use_keyed_state(id, cx, |_, _| PresenceState {
+            from: 0.0,
+            target,
+            started_at: now,
+            reversing_factor: 1.0,
+            duration: self.transition.duration,
+        });
+        let snap = *state.read(cx);
+
+        if cx.reduce_motion() || self.transition.duration.is_zero() {
+            if snap.from != target || snap.target != target {
+                state.update(cx, |s, _| {
+                    s.from = target;
+                    s.target = target;
+                    s.started_at = now;
+                    s.reversing_factor = 1.0;
+                    s.duration = self.transition.duration;
+                });
+            }
+            return stable_presence(self.present);
+        }
+
+        if snap.from == target && snap.target == target {
+            return stable_presence(self.present);
+        }
+
+        let elapsed = now.saturating_duration_since(snap.started_at);
+        let (progress, running) = self.transition.progress(elapsed, snap.duration);
+        let eased = self.transition.easing.sample(progress);
+        let sampled = snap.from + (snap.target - snap.from) * eased;
+
+        let (progress, still_running) = if snap.target != target {
+            let reversing = target == snap.from;
+            let reversing_factor = if reversing {
+                (eased * snap.reversing_factor + (1.0 - snap.reversing_factor)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let duration = self
+                .transition
+                .duration
+                .mul_f64(f64::from(reversing_factor));
+            state.update(cx, |s, _| {
+                s.from = sampled;
+                s.target = target;
+                s.started_at = now;
+                s.reversing_factor = reversing_factor;
+                s.duration = duration;
+            });
+            let (initial, active) = self.transition.progress(Duration::ZERO, duration);
+            (
+                sampled + (target - sampled) * self.transition.easing.sample(initial),
+                active,
+            )
+        } else if !running {
+            state.update(cx, |s, _| {
+                s.from = target;
+                s.reversing_factor = 1.0;
+            });
+            return stable_presence(self.present);
+        } else {
+            (sampled, true)
+        };
+
+        if still_running {
+            window.request_animation_frame();
+            PresenceSample {
+                phase: if self.present {
+                    PresencePhase::Entering
+                } else {
+                    PresencePhase::Exiting
+                },
+                progress,
+            }
+        } else {
+            stable_presence(self.present)
+        }
+    }
+}
+
+const fn stable_presence(present: bool) -> PresenceSample {
+    PresenceSample {
+        phase: if present {
+            PresencePhase::Present
+        } else {
+            PresencePhase::Absent
+        },
+        progress: if present { 1.0 } else { 0.0 },
+    }
+}
 
 /// How long a hover takes to come and go: Fluent's "faster" duration (the renderer's 83 ms).
 pub const HOVER_FADE: Duration = Duration::from_millis(table::FASTER_MS);
@@ -433,5 +844,126 @@ mod tests {
         assert_eq!(move_at(0.0), 0.0);
         assert_eq!(move_at(1.0), 1.0);
         assert!((move_at(0.5) - 0.5).abs() < 1e-3, "{}", move_at(0.5));
+        assert_eq!(Easing::Linear.sample(-0.5), 0.0);
+        assert_eq!(Easing::Linear.sample(0.35), 0.35);
+        assert_eq!(Easing::Linear.sample(1.5), 1.0);
+        // WinUI decelerate (0, 0, 0, 1) jumps strongly early and settles monotonically to 1.
+        assert!(decelerate_at(0.25) > 0.55);
+        assert!(decelerate_at(0.5) > decelerate_at(0.25));
+        assert_eq!(decelerate_at(1.0), 1.0);
+    }
+
+    struct MotionHost {
+        target: f32,
+        present: bool,
+        last_val: Rc<Cell<f32>>,
+        last_presence: Rc<Cell<PresenceSample>>,
+    }
+
+    impl gpui::Render for MotionHost {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let v = transition(
+                "test-val",
+                self.target,
+                Transition::new(Duration::from_millis(200)).easing(Easing::Linear),
+                window,
+                cx,
+            );
+            self.last_val.set(v);
+            let p = Presence::new("test-pres", self.present)
+                .transition(Transition::new(Duration::from_millis(200)).easing(Easing::Linear))
+                .sample(window, cx);
+            self.last_presence.set(p);
+            div()
+        }
+    }
+
+    /// Inlined `transition` adopts initial value immediately, interpolates smoothly, reverses
+    /// proportionally mid-flight, settles with zero idle frames, and snaps under `reduce_motion`.
+    #[gpui::test]
+    fn inlined_transition_and_presence_retarget_and_reduce_motion(cx: &mut gpui::TestAppContext) {
+        let last_val = Rc::new(Cell::new(-1.0_f32));
+        let last_presence = Rc::new(Cell::new(stable_presence(false)));
+        let v_cell = Rc::clone(&last_val);
+        let p_cell = Rc::clone(&last_presence);
+        let (host, cx) = cx.add_window_view(|_, _| MotionHost {
+            target: 0.0,
+            present: false,
+            last_val: v_cell,
+            last_presence: p_cell,
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        draw(cx);
+        assert_eq!(last_val.get(), 0.0, "first frame adopts target immediately");
+        assert!(!last_presence.get().should_render());
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "settled motion requests zero idle frames"
+        );
+
+        // Start transitioning 0 -> 1 and Presence false -> true; halfway at 100 ms.
+        host.update(cx, |h, cx| {
+            h.target = 1.0;
+            h.present = true;
+            cx.notify();
+        });
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw(cx);
+        assert!(
+            (last_val.get() - 0.5).abs() < 0.05,
+            "halfway value: {}",
+            last_val.get()
+        );
+        assert_eq!(last_presence.get().phase, PresencePhase::Entering);
+        assert!((last_presence.get().progress - 0.5).abs() < 0.05);
+
+        // Mid-flight reversal back to 0 / false shortens duration proportionally (~100 ms).
+        host.update(cx, |h, cx| {
+            h.target = 0.0;
+            h.present = false;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(
+            (last_val.get() - 0.5).abs() < 0.05,
+            "reversal starts continuously from live value"
+        );
+        assert_eq!(last_presence.get().phase, PresencePhase::Exiting);
+        cx.executor().advance_clock(Duration::from_millis(110));
+        // Drain animation callbacks queued during the active transition, then redraw settled.
+        let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+        assert_eq!(last_val.get(), 0.0, "reversed transition settled cleanly");
+        assert_eq!(last_presence.get().phase, PresencePhase::Absent);
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "settled after reversal requests zero idle frames"
+        );
+
+        // Reduced motion snaps immediately on the first frame.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        host.update(cx, |h, cx| {
+            h.target = 1.0;
+            h.present = true;
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(last_val.get(), 1.0);
+        assert_eq!(last_presence.get().phase, PresencePhase::Present);
+        assert_eq!(last_presence.get().progress, 1.0);
     }
 }

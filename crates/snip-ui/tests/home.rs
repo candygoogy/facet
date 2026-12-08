@@ -11,10 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AppContext as _, Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels,
-    TestAppContext, VisualTestContext, Window, point, px, size,
+    Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
+    VisualTestContext, Window, point, px, size,
 };
-use gpui_component::Root;
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
 use snip_settings::ModeName;
 use snip_ui::client::{CoreClient, CoreLink, SettingsStore, Tell};
@@ -146,16 +145,13 @@ fn open_hiding(
     store: SettingsStore,
     hide: Option<Arc<dyn Hide>>,
 ) -> &mut VisualTestContext {
-    cx.update(gpui_component::init);
+    cx.update(snip_ui::init_keyboard);
     let (_, cx) = cx.add_window_view(move |window, cx| {
-        let home = cx.new(|cx| {
-            let home = Home::new(core, store, |_, _| {}, window, cx);
-            match hide {
-                Some(hide) => home.hide_with(hide),
-                None => home,
-            }
-        });
-        Root::new(home, window, cx)
+        let home = Home::new(core, store, |_, _| {}, window, cx);
+        match hide {
+            Some(hide) => home.hide_with(hide),
+            None => home,
+        }
     });
     draw(cx);
     cx
@@ -376,22 +372,18 @@ fn the_more_menu_opens_the_settings(cx: &mut TestAppContext) {
     let opened = Arc::new(AtomicU32::new(0));
     let cx = {
         let opened = Arc::clone(&opened);
-        cx.update(gpui_component::init);
         let settings = settings("more", false);
         let link = core.link();
         let (_, cx) = cx.add_window_view(move |window, cx| {
-            let home = cx.new(|cx| {
-                Home::new(
-                    link,
-                    settings,
-                    move |_, _| {
-                        opened.fetch_add(1, Ordering::Relaxed);
-                    },
-                    window,
-                    cx,
-                )
-            });
-            Root::new(home, window, cx)
+            Home::new(
+                link,
+                settings,
+                move |_, _| {
+                    opened.fetch_add(1, Ordering::Relaxed);
+                },
+                window,
+                cx,
+            )
         });
         draw(cx);
         cx

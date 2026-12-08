@@ -10,10 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{
-    AppContext as _, Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext, px, size,
-};
-use gpui_component::Root;
+use gpui::{Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext, px, size};
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
 use snip_ui::client::{CoreClient, CoreLink, SettingsStore, Tell};
 use snip_ui::main_window::{MainWindow, View};
@@ -96,24 +93,19 @@ fn open<'a>(
     tag: &str,
     open: Open,
 ) -> (Entity<MainWindow>, &'a mut VisualTestContext, Server) {
-    cx.update(gpui_component::init);
     let (server, pipe) = fake_core();
     let path = settings_file(tag);
     let link: std::sync::Arc<dyn CoreLink> =
         std::sync::Arc::new(TestLink(CoreClient::on_pipe(pipe)));
     let first = store(&path);
-    let mut view = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
+    let (view, cx) = cx.add_window_view(|window, cx| {
         let load = path.clone();
-        let main =
-            cx.new(|cx| MainWindow::new(link, first, move || store(&load), open, window, cx));
-        view = Some(main.clone());
-        Root::new(main, window, cx)
+        MainWindow::new(link, first, move || store(&load), open, window, cx)
     });
     cx.update(|_, cx| cx.set_reduce_motion(false));
     cx.simulate_resize(View::of(open).design_size());
     draw(cx);
-    (view.unwrap(), cx, server)
+    (view, cx, server)
 }
 
 fn draw(cx: &mut VisualTestContext) {

@@ -28,7 +28,9 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 thiserror = "2"
 png = "0.18"
-tracing = "0.1"
+# Release builds strip `debug!`/`trace!` spans and formatting at compile time (runtime logging
+# already filters at `INFO`); debug builds keep all levels.
+tracing = { version = "0.1", features = ["release_max_level_info"] }
 tracing-appender = "0.2"
 # The subscriber that writes `tracing` events through `tracing-appender`'s file writer.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
@@ -45,6 +47,19 @@ lto = "fat"
 codegen-units = 1
 # Smaller programs to download and load: no symbol tables in the shipped exes.
 strip = true
+
+# Size-tune heavy UI framework / SVG / layout / text-segmentation dependencies in release
+# builds while keeping full `opt-level = 3` on all `snip-*` crates, `png`, `rqrr`, etc.
+[profile.release.package.gpui-pre]
+opt-level = "s"
+[profile.release.package.resvg]
+opt-level = "s"
+[profile.release.package.usvg]
+opt-level = "s"
+[profile.release.package.taffy]
+opt-level = "s"
+[profile.release.package.icu_segmenter]
+opt-level = "s"
 
 # The PNG encoder optimised in debug builds too: a debug snip's PNG of a whole 4K screen
 # otherwise takes 2.7 s instead of 0.4 s (0.05 s in a release build), the clipboard held

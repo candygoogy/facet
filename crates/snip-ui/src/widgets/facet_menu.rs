@@ -29,8 +29,6 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, anchored, canvas, deferred,
     div, point, px, svg,
 };
-use gpui_base::motion::{Easing, Presence};
-use gpui_base::{Transition, transition};
 use snip_geometry::design::menu as m;
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_CONTROL, TypeRamp as _, palette, text_width};
@@ -39,7 +37,10 @@ use crate::widgets::controls::{Toggle, control_bevel, focus_ring, shows_focus};
 use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
-use crate::widgets::motion::{FAST, HOVER_FADE, LIST, NORMAL, decelerate, faded, list_reveal};
+use crate::widgets::motion::{
+    Easing, FAST, HOVER_FADE, LIST, NORMAL, Presence, Transition, decelerate, faded, list_reveal,
+    transition,
+};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 
@@ -1561,17 +1562,13 @@ mod tests {
     /// through to the underlying menu row and must NOT trigger `on_mouse_down_out` to close it.
     #[gpui::test]
     fn scrollable_combo_scrollbar_click_does_not_pick_row_or_close(cx: &mut gpui::TestAppContext) {
-        use gpui::{AppContext as _, Modifiers};
-        cx.update(gpui_component::init);
+        use gpui::Modifiers;
         cx.update(|cx| cx.set_reduce_motion(true));
         let picks = Rc::new(std::cell::Cell::new(0));
         let picks_for_host = Rc::clone(&picks);
-        let (_, cx) = cx.add_window_view(move |window, cx| {
-            let host = cx.new(|_| ScrollSelectHost {
-                selected: 0,
-                picks: picks_for_host,
-            });
-            gpui_component::Root::new(host, window, cx)
+        let (_, cx) = cx.add_window_view(move |_, _| ScrollSelectHost {
+            selected: 0,
+            picks: picks_for_host,
         });
         let draw = |cx: &mut gpui::VisualTestContext| {
             cx.run_until_parked();
@@ -1628,15 +1625,10 @@ mod tests {
     /// opens on press, and clears trigger state cleanly when disabled.
     #[gpui::test]
     fn facet_select_consolidated_popup_slot_hover_press_and_disable(cx: &mut gpui::TestAppContext) {
-        use gpui::{AppContext as _, Modifiers};
-        cx.update(gpui_component::init);
+        use gpui::Modifiers;
         cx.update(|cx| cx.set_reduce_motion(true));
-        let mut host_entity = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| SelectStateHost { disabled: false });
-            host_entity = Some(host.clone());
-            gpui_component::Root::new(host, window, cx)
-        });
+        let (host, cx) = cx.add_window_view(|_, _| SelectStateHost { disabled: false });
+        let host_entity = Some(host);
         let draw = |cx: &mut gpui::VisualTestContext| {
             cx.run_until_parked();
             cx.update(|window, cx| {
@@ -1704,16 +1696,12 @@ mod tests {
     /// and invokes it once the drop-down opens.
     #[gpui::test]
     fn facet_select_lazy_items_skips_builder_while_closed(cx: &mut gpui::TestAppContext) {
-        use gpui::{AppContext as _, Modifiers};
-        cx.update(gpui_component::init);
+        use gpui::Modifiers;
         cx.update(|cx| cx.set_reduce_motion(true));
         let builds = Rc::new(std::cell::Cell::new(0));
         let host_builds = Rc::clone(&builds);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| LazySelectHost {
-                builds: host_builds,
-            });
-            gpui_component::Root::new(host, window, cx)
+        let (_, cx) = cx.add_window_view(|_, _| LazySelectHost {
+            builds: host_builds,
         });
         let draw = |cx: &mut gpui::VisualTestContext| {
             cx.run_until_parked();

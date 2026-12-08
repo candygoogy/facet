@@ -33,7 +33,6 @@ use gpui::{
     KeystrokeEvent, Modifiers, MouseButton, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
-use gpui_base::{Transition, transition};
 use snip_geometry::design::keycap;
 use snip_geometry::design::menu;
 use snip_ipc::{Reply, Request};
@@ -53,7 +52,7 @@ use crate::widgets::icon::glyph::{ADD, CHEVRON_DOWN, MORE};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, keys_of};
 use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
-use crate::widgets::motion::{hover_fade, set_hover};
+use crate::widgets::motion::{Transition, hover_fade, set_hover, transition};
 use crate::widgets::scene::{SCENE_H, SelectionScene};
 use crate::widgets::segmented::{Segment, Segmented};
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};

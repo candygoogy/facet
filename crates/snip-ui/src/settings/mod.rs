@@ -30,8 +30,6 @@ use gpui::{
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use gpui_base::{Transition, transition};
-use gpui_component::v_flex;
 use snip_ipc::{Always, Reply, Request};
 use snip_settings::{Settings, Shortcut};
 use snip_win::RegistryStore;
@@ -46,7 +44,7 @@ use crate::widgets::controls::Toggle;
 use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::Tile;
 use crate::widgets::info_bar::{InfoBar, Severity};
-use crate::widgets::motion::{Fold, kept};
+use crate::widgets::motion::{Fold, Transition, kept, transition};
 use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill, NavSelection};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
@@ -200,7 +198,9 @@ fn title_block(page: Page, cx: &App) -> Div {
 
 /// The column of a page's cards.
 fn cards_column(body: Vec<AnyElement>) -> Div {
-    v_flex()
+    div()
+        .flex()
+        .flex_col()
         .w_full()
         .max_w(px(PAGE_MAX_W))
         .px(px(PAGE_PAD_X))
@@ -890,7 +890,9 @@ impl SettingsWindow {
     /// the pointer.
     fn leaving_page(&self, leaving: &LeavingPage, opacity: f32, cx: &App) -> AnyElement {
         let page = shown_pages().nth(leaving.ix).unwrap_or(Page::General);
-        v_flex()
+        div()
+            .flex()
+            .flex_col()
             .id(("settings-page-leaving", leaving.ix))
             .absolute()
             .inset_0()
@@ -958,7 +960,9 @@ impl SettingsWindow {
                     .into_any_element()
             }
         };
-        v_flex()
+        div()
+            .flex()
+            .flex_col()
             .id("settings-nav")
             .flex_none()
             .w(px(NAV_WIDTH))
@@ -1106,7 +1110,9 @@ impl Render for SettingsWindow {
         // Plane 2: elevated content layer (`LayerOnMicaBaseAltFillColorDefault`) lifting cleanly
         // off the transparent Mica Alt title bar + sidebar with an 8 px top-left corner and a
         // subtle 1 px top specular highlight (omitted in High Contrast).
-        let layer = v_flex()
+        let layer = div()
+            .flex()
+            .flex_col()
             .relative()
             .flex_1()
             .min_w_0()

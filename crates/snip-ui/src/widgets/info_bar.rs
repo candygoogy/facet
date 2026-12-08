@@ -152,10 +152,7 @@ impl RenderOnce for InfoBar {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{
-        AppContext as _, Context, IntoElement, Render, TestAppContext, Window, div, prelude::*, px,
-    };
-    use gpui_component::Root;
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div, prelude::*, px};
 
     use super::{InfoBar, Severity};
 
@@ -173,11 +170,7 @@ mod tests {
 
     #[gpui::test]
     fn info_bar_has_winui_min_height_48(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| InfoHost);
-            Root::new(host, window, cx)
-        });
+        let (_, cx) = cx.add_window_view(|_, _| InfoHost);
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.refresh();

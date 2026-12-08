@@ -8,8 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, px, size};
-use gpui_component::Root;
+use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
 use snip_ipc::Request;
 use snip_settings::Settings;
 use snip_ui::client::{SettingsStore, Tell};
@@ -60,12 +59,8 @@ fn read(path: &Path) -> Settings {
 /// Opens the page on GPUI's test platform, tall enough that every row shows without
 /// scrolling, and draws its first frame.
 fn open<'a>(cx: &'a mut TestAppContext, path: &Path, core: &Told) -> &'a mut VisualTestContext {
-    cx.update(gpui_component::init);
     let store = SettingsStore::open(Some(path.to_owned()), Box::new(core.clone()));
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let page = cx.new(|cx| FirstRunPage::new(store, window, cx));
-        Root::new(page, window, cx)
-    });
+    let (_, cx) = cx.add_window_view(|window, cx| FirstRunPage::new(store, window, cx));
     cx.simulate_resize(size(px(520.0), px(1000.0)));
     draw(cx);
     cx

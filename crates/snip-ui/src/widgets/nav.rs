@@ -6,19 +6,17 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::theme::{TypeRamp as _, palette};
+use crate::widgets::DebugSelector;
+use crate::widgets::controls::{focus_ring, shows_focus};
+use crate::widgets::icon::{Tile, glyph};
+use crate::widgets::motion::{REVEAL, faded, hover_state, set_hover, settle, transition};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, ClickEvent, ElementId, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
-use gpui_base::transition;
-
-use crate::theme::{TypeRamp as _, palette};
-use crate::widgets::DebugSelector;
-use crate::widgets::controls::{focus_ring, shows_focus};
-use crate::widgets::icon::{Tile, glyph};
-use crate::widgets::motion::{REVEAL, faded, hover_state, set_hover, settle};
 
 /// An item's height.
 pub const NAV_ITEM_HEIGHT: f32 = 40.0;
@@ -326,10 +324,9 @@ mod tests {
     use std::time::Duration;
 
     use gpui::{
-        AppContext as _, Context, FocusHandle, IntoElement, Modifiers, Render, TestAppContext,
-        VisualTestContext, Window, div, prelude::*, px,
+        Context, FocusHandle, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
+        Window, div, prelude::*, px,
     };
-    use gpui_component::Root;
 
     use super::{
         NAV_ITEM_GAP, NAV_ITEM_HEIGHT, NavItem, NavPill, NavSelection, PILL_HEIGHT, PILL_LEAD,
@@ -394,17 +391,12 @@ mod tests {
 
     #[gpui::test]
     fn nav_selection_and_pill_glide_cleanly_across_items(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
         cx.update(|cx| cx.set_reduce_motion(false));
-        let mut host_entity = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|cx| NavHost {
-                selected: 0,
-                focus: (0..3).map(|_| cx.focus_handle()).collect(),
-            });
-            host_entity = Some(host.clone());
-            Root::new(host, window, cx)
+        let (host, cx) = cx.add_window_view(|_, cx| NavHost {
+            selected: 0,
+            focus: (0..3).map(|_| cx.focus_handle()).collect(),
         });
+        let host_entity = Some(host);
         draw(cx);
 
         let b0 = cx.debug_bounds("nav-0").unwrap_or_else(|| panic!("nav-0"));

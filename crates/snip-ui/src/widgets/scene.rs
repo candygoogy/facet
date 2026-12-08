@@ -27,10 +27,9 @@ use gpui::{
 use snip_settings::ModeName;
 
 use gpui::prelude::FluentBuilder as _;
-use gpui_base::{Transition, transition};
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_SCENE, palette};
-use crate::widgets::motion::{NORMAL, decelerate};
+use crate::widgets::motion::{NORMAL, Transition, decelerate, transition};
 
 /// The scene's size.
 pub const SCENE_W: f32 = 392.0;
