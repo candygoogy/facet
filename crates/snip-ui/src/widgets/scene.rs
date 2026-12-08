@@ -13,7 +13,8 @@
 //! With Windows' "Animation effects" off the dashes hold still (no steps run), and march
 //! again once they are on.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -26,10 +27,9 @@ use gpui::{
 use snip_settings::ModeName;
 
 use gpui::prelude::FluentBuilder as _;
-use gpui_base::{Transition, transition};
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_SCENE, palette};
-use crate::widgets::motion::{NORMAL, decelerate};
+use crate::widgets::motion::{NORMAL, Transition, decelerate, transition};
 
 /// The scene's size.
 pub const SCENE_W: f32 = 392.0;
@@ -65,6 +65,10 @@ const SETTLE: [Duration; 3] = [
     Duration::from_millis(216),
 ];
 
+/// Minimum interval between pointer-move `stir` timestamp refreshes while already ticking,
+/// preventing 1-8 kHz mice from spamming entity updates on every move event.
+const STIR_THROTTLE: Duration = Duration::from_millis(500);
+
 /// The scene, with the phase of its dashes and the active capture mode.
 pub struct SelectionScene {
     phase: u8,
@@ -75,6 +79,9 @@ pub struct SelectionScene {
     ticking: Option<Task<()>>,
     /// When the pointer last moved over the window (or the window last showed).
     stirred: Instant,
+    /// Shared throttle gate checked inside the `MouseMoveEvent` listener before touching the
+    /// entity: `Some(last_stir)` while ticking at full pace, `None` when resting/settling/hidden.
+    stir_gate: Rc<Cell<Option<Instant>>>,
     /// How many of the [`SETTLE`] steps have been taken since the pointer went idle.
     settling: usize,
     /// The dashes came to rest for want of pointer activity: only a move starts them again.
@@ -90,12 +97,14 @@ impl SelectionScene {
                 scene.stir(window, cx);
             }
         });
+        let now = cx.background_executor().now();
         let mut scene = SelectionScene {
             phase: 0,
             mode: ModeName::Rectangle,
             shown: true,
             ticking: None,
-            stirred: cx.background_executor().now(),
+            stirred: now,
+            stir_gate: Rc::new(Cell::new(None)),
             settling: 0,
             resting: false,
             _visibility: visibility,
@@ -124,6 +133,7 @@ impl SelectionScene {
         } else {
             self.ticking = None;
             self.settling = 0;
+            self.stir_gate.set(None);
         }
     }
 
@@ -138,9 +148,13 @@ impl SelectionScene {
         if !self.shown {
             return;
         }
-        self.stirred = cx.background_executor().now();
+        let now = cx.background_executor().now();
+        self.stirred = now;
         self.settling = 0;
         self.start(window, cx);
+        if self.ticking.is_some() {
+            self.stir_gate.set(Some(now));
+        }
     }
 
     /// Whether the mode shown draws marching dashes (Window and Full screen draw a still
@@ -167,6 +181,7 @@ impl SelectionScene {
             return;
         }
         self.resting = false;
+        self.stir_gate.set(Some(self.stirred));
         self.ticking = Some(cx.spawn_in(window, async move |scene, cx| {
             let mut wait = STEP;
             loop {
@@ -183,6 +198,7 @@ impl SelectionScene {
     fn step(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
         if !self.shown || !window.is_visible() || cx.reduce_motion() || !self.marches() {
             self.ticking = None;
+            self.stir_gate.set(None);
             return None;
         }
         self.phase = (self.phase + 1) % PERIOD;
@@ -195,6 +211,9 @@ impl SelectionScene {
             self.settling = 0;
             return Some(STEP);
         }
+        // Once settling begins, clear the throttle gate so the next pointer move immediately
+        // restores full-pace marching without waiting for `STIR_THROTTLE`.
+        self.stir_gate.set(None);
         let next = SETTLE.get(self.settling).copied();
         self.settling += 1;
         if next.is_none() {
@@ -773,16 +792,30 @@ impl Render for SelectionScene {
         if self.shown && self.ticking.is_none() && !self.resting && window.is_visible() {
             self.start(window, cx);
         }
-        // Any pointer move over the window stirs the dashes while Home is active.
+        // Any pointer move over the active window stirs the dashes while Home is shown;
+        // throttled to `STIR_THROTTLE` while already ticking so high-polling mice don't spam
+        // entity updates, and gated on `is_window_active()` so unfocused hovers never wake GPU.
         let watch = self.shown.then(|| {
             let me = cx.entity().downgrade();
+            let gate = Rc::clone(&self.stir_gate);
             canvas(
                 |_, _, _| (),
                 move |_, _, window, _| {
+                    let gate = Rc::clone(&gate);
                     window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            let _ = me.update(cx, |scene, cx| scene.stir(window, cx));
+                        if phase != DispatchPhase::Bubble || !window.is_window_active() {
+                            return;
                         }
+                        if let Some(last) = gate.get()
+                            && cx
+                                .background_executor()
+                                .now()
+                                .saturating_duration_since(last)
+                                < STIR_THROTTLE
+                        {
+                            return;
+                        }
+                        let _ = me.update(cx, |scene, cx| scene.stir(window, cx));
                     });
                 },
             )
@@ -897,6 +930,7 @@ mod tests {
     #[gpui::test]
     fn the_dashes_rest_when_the_pointer_is_idle(cx: &mut TestAppContext) {
         let (scene, cx) = cx.add_window_view(SelectionScene::new);
+        cx.update(|window, _| window.activate_window());
         draw(cx);
         cx.executor().advance_clock(IDLE + Duration::from_secs(1));
         draw(cx);
@@ -1009,6 +1043,44 @@ mod tests {
         let b = point(px(40.0), px(60.0));
         let _ = cached_freeform_paths(b, 0);
         assert_eq!(freeform_cache_builds(), after_cycle + 3);
+    }
+
+    /// High-frequency pointer moves while already ticking are throttled to `STIR_THROTTLE`
+    /// without advancing `stirred` on every move, and pointer moves over a deactivated window
+    /// never restart a resting scene.
+    #[gpui::test]
+    fn pointer_stir_is_throttled_and_ignores_inactive_window(cx: &mut TestAppContext) {
+        let (scene, cx) = cx.add_window_view(SelectionScene::new);
+        cx.update(|window, _| window.activate_window());
+        draw(cx);
+        let initial_stir = scene.read_with(cx, |s, _| s.stirred);
+        // Move within STIR_THROTTLE while already ticking: timestamp stays throttled.
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.simulate_mouse_move(point(px(25.0), px(25.0)), None, Modifiers::none());
+        assert_eq!(
+            scene.read_with(cx, |s, _| s.stirred),
+            initial_stir,
+            "pointer moves within STIR_THROTTLE do not update entity"
+        );
+        // Move past STIR_THROTTLE while active: refreshes stirred timestamp.
+        cx.executor().advance_clock(super::STIR_THROTTLE);
+        cx.simulate_mouse_move(point(px(30.0), px(30.0)), None, Modifiers::none());
+        assert!(
+            scene.read_with(cx, |s, _| s.stirred) > initial_stir,
+            "pointer move past STIR_THROTTLE refreshes stirred"
+        );
+
+        // Let the scene settle to rest, deactivate the window, and move over it.
+        cx.executor().advance_clock(IDLE + Duration::from_secs(1));
+        draw(cx);
+        assert!(!scene.read_with(cx, |s, _| s.is_ticking()));
+        cx.deactivate_window();
+        cx.simulate_mouse_move(point(px(40.0), px(40.0)), None, Modifiers::none());
+        draw(cx);
+        assert!(
+            !scene.read_with(cx, |s, _| s.is_ticking()),
+            "inactive window hover must not wake resting SelectionScene"
+        );
     }
 
     fn draw(cx: &mut VisualTestContext) {

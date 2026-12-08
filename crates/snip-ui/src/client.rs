@@ -241,11 +241,23 @@ fn core_path() -> Option<PathBuf> {
 /// file as read just before it is written, off the UI thread ([`write_changes`]).
 pub type Change = Arc<dyn Fn(&mut Settings) + Send + Sync>;
 
+/// Metadata fingerprint of the settings file as last read or written, used by
+/// [`SettingsStore::reload`] to skip redundant disk reads and TOML parses on Alt-Tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileStamp {
+    Missing,
+    Present {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    },
+}
+
 /// The settings file found and read off the UI thread ([`SettingsStore::read_ahead`]).
 pub struct SettingsRead {
     path: Option<PathBuf>,
     /// `None` when the file could not be read or parsed.
     settings: Option<Settings>,
+    stamp: Option<FileStamp>,
 }
 
 /// The settings file and the settings as last read or written.
@@ -256,6 +268,8 @@ pub struct SettingsStore {
     current: Settings,
     /// The file as last read or written.
     saved: Settings,
+    /// Metadata stamp of the file as last read or written (`None` if unreadable/unparsed).
+    stamp: Option<FileStamp>,
     core: Box<dyn Tell>,
 }
 
@@ -274,16 +288,20 @@ impl SettingsStore {
     /// the defaults, as does one that cannot be read or parsed (it is then never written:
     /// [`SettingsStore::update`] fails).
     pub fn open(path: Option<PathBuf>, core: Box<dyn Tell>) -> SettingsStore {
-        let current = path.as_deref().and_then(read);
-        Self::with(path, current, core)
+        let (current, stamp) = read_with_stamp(path.as_deref());
+        Self::with(path, current, stamp, core)
     }
 
     /// Finds and reads the user's settings file, on any thread; [`SettingsStore::from_read`]
     /// makes the store of it on the UI thread.
     pub fn read_ahead() -> SettingsRead {
         let path = settings_path();
-        let settings = path.as_deref().and_then(read);
-        SettingsRead { path, settings }
+        let (settings, stamp) = read_with_stamp(path.as_deref());
+        SettingsRead {
+            path,
+            settings,
+            stamp,
+        }
     }
 
     /// The store of a file read ahead, told to this session's Core: as [`SettingsStore::load`]
@@ -294,12 +312,13 @@ impl SettingsStore {
 
     /// The store of a file read ahead, told to an existing `core` client.
     pub(crate) fn from_read_with(ahead: SettingsRead, core: Box<dyn Tell>) -> SettingsStore {
-        Self::with(ahead.path, ahead.settings, core)
+        Self::with(ahead.path, ahead.settings, ahead.stamp, core)
     }
 
     fn with(
         path: Option<PathBuf>,
         settings: Option<Settings>,
+        stamp: Option<FileStamp>,
         core: Box<dyn Tell>,
     ) -> SettingsStore {
         let current = settings.unwrap_or_default();
@@ -307,6 +326,7 @@ impl SettingsStore {
             path,
             saved: current.clone(),
             current,
+            stamp,
             core,
         }
     }
@@ -332,8 +352,13 @@ impl SettingsStore {
     pub fn settle(&mut self, written: Option<Settings>, pending: &[Change]) {
         if let Some(written) = written {
             self.saved = written;
-        } else if let Some(fresh) = self.path.as_deref().and_then(read) {
-            self.saved = fresh;
+            self.stamp = self.path.as_deref().and_then(file_stamp);
+        } else {
+            let (fresh, stamp) = read_with_stamp(self.path.as_deref());
+            if let Some(fresh) = fresh {
+                self.saved = fresh;
+                self.stamp = stamp;
+            }
         }
         self.current = self.saved.clone();
         for change in pending {
@@ -353,11 +378,20 @@ impl SettingsStore {
 
     /// Reads the file again, for changes made elsewhere (Core writes the last mode used, the
     /// last tool and the Text extractor's switches). True when the settings changed; a file
-    /// that can't be read or parsed keeps the last good settings.
+    /// that can't be read or parsed keeps the last good settings. Skips reading and parsing
+    /// when the file's `(len, modified)` metadata matches the last read or write.
     pub fn reload(&mut self) -> bool {
-        let Some(fresh) = self.path.as_deref().and_then(read) else {
+        let Some(path) = self.path.as_deref() else {
             return false;
         };
+        let stamp = file_stamp(path);
+        if stamp.is_some() && stamp == self.stamp {
+            return false;
+        }
+        let Some(fresh) = read(path) else {
+            return false;
+        };
+        self.stamp = stamp;
         self.saved = fresh.clone();
         if fresh == self.current {
             return false;
@@ -377,6 +411,7 @@ impl SettingsStore {
         let (written, wrote) = change_file(path, self.current.clone(), f)?;
         self.saved = written.clone();
         self.current = written;
+        self.stamp = file_stamp(path);
         if wrote {
             self.core.tell(Request::SettingsChanged);
         }
@@ -396,6 +431,7 @@ impl SettingsStore {
         };
         self.current = write_values(path, edits, ok)?;
         self.saved = self.current.clone();
+        self.stamp = file_stamp(path);
         self.core.tell(Request::SettingsChanged);
         Ok(())
     }
@@ -440,6 +476,29 @@ pub(crate) fn unknown_folder() -> WriteError {
         ErrorKind::NotFound,
         "the settings folder is unknown (APPDATA is not set)",
     ))
+}
+
+/// Metadata stamp of `path` (`None` on I/O errors other than `NotFound`).
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Some(FileStamp::Present {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(FileStamp::Missing),
+        Err(_) => None,
+    }
+}
+
+/// Reads `path` and captures its pre-read metadata stamp (kept only when the read parsed).
+fn read_with_stamp(path: Option<&Path>) -> (Option<Settings>, Option<FileStamp>) {
+    let Some(path) = path else {
+        return (None, None);
+    };
+    let stamp = file_stamp(path);
+    let settings = read(path);
+    let kept = settings.is_some().then_some(stamp).flatten();
+    (settings, kept)
 }
 
 /// The settings in the file at `path`: the defaults when it does not exist, `None` when it
@@ -518,6 +577,34 @@ mod tests {
         store.update(|s| s.general.tray_icon = true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert_eq!(core.0.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_skips_unchanged_file_and_detects_external_changes() {
+        let dir = scratch("reload-stamp");
+        let path = dir.join("settings.toml");
+        let mut store = SettingsStore::open(Some(path.clone()), Box::new(FakeCore::default()));
+        // Missing file stays cached as Missing: reload returns false.
+        assert!(!store.reload());
+        assert!(!store.get().general.tray_icon);
+
+        // External creation changes stamp Missing -> Present and reloads.
+        std::fs::write(&path, "[general]\ntray_icon = true\n").unwrap();
+        assert!(store.reload());
+        assert!(store.get().general.tray_icon);
+        // Immediate re-check with unchanged metadata short-circuits cleanly.
+        assert!(!store.reload());
+
+        // External edit with different size reloads immediately.
+        std::fs::write(
+            &path,
+            "[general]\ntray_icon = false\n[screenshots]\nsound = true\n",
+        )
+        .unwrap();
+        assert!(store.reload());
+        assert!(!store.get().general.tray_icon);
+        assert!(store.get().screenshots.sound);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

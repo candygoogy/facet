@@ -1,21 +1,22 @@
-//! Compact integrated 38-DIP WinUI 3 `TitleBar` for Settings, Home, and Welcome.
+//! Compact integrated 32-DIP WinUI 3 `TitleBar` for Settings, Home, and Welcome.
 //!
-//! Layout (matching Windows 11 Settings, Paint, Notepad, and Unigram):
-//! - Height: `38` DIPs (`TITLE_BAR_HEIGHT`).
-//! - Optional Back button (`40×32`, `12 px` `E72B` arrow glyph, radius 4, subtle hover/press,
-//!   4 px left inset aligning with the sidebar below).
-//! - Standard header: `16×16` Facet vector app icon (`AppIcon::new(16.0)`), `10` px gap,
+//! Layout (matching Windows 11 `TitleBarCompactHeight` across native non-tabbed WinUI 3 apps):
+//! - Height: `32` DIPs (`TITLE_BAR_HEIGHT`) with a single `y = 16.0` optical centerline across
+//!   Back, icon, title, trailing utility control, and flush `46×32` caption buttons.
+//! - Optional Back button (`40×28`, `12 px` `E72B` arrow glyph, radius 4, subtle hover/press,
+//!   4 px left inset and 2 px top/bottom inset aligning with the sidebar below).
+//! - Standard header: `16×16` Facet vector app icon (`AppIcon::new(16.0)`), `8` px gap,
 //!   `CaptionTextBlock` (`12/16` Small optical size) title, and a generous
 //!   `WindowControlArea::Drag` region (`min_w >= 48`) so dragging, double-click maximize,
 //!   drag-to-snap, and Alt+Space remain 100 % native Windows behaviour.
-//! - Optional trailing utility control (Home's subtle `…` More button), tucked cleanly 8 px left
-//!   of the caption buttons without crowding the title bar.
-//! - Right-side `46×32` caption buttons (`WindowControlArea::{Min, Max, Close}`) pinned flush to
-//!   the top-right with 10 px Segoe Fluent Icons (`E921` / `E922` / `E923` / `E8BB`):
+//! - Optional trailing utility control (Home's compact `32×28` `…` More button), tucked cleanly
+//!   4 px left of the caption buttons on the same `y = 16.0` optical axis.
+//! - Right-side `46×32` caption buttons (`WindowControlArea::{Min, Max, Close}`) flush top to
+//!   bottom with 10 px Segoe Fluent Icons (`E921` / `E922` / `E923` / `E8BB`):
 //!   `HTMAXBUTTON` preserves Windows 11 Snap Layouts on hover. Close hover uses `#C42B1C` with
 //!   white glyph; Close press uses 90 % `#C42B1C` with 70 % white glyph.
-//! - Inactive window state (`!window.is_window_active()`): title, icon, and caption glyphs drop
-//!   to `0.5` opacity (`TitleBarDeactivatedOpacity`).
+//! - Inactive window state (`!window.is_window_active()`): title, icon, trailing utility glyph,
+//!   and caption glyphs drop to `0.5` opacity (`TitleBarDeactivatedOpacity`).
 //! - High Contrast mode (`p.high_contrast`): opaque window background with crisp HC stroke and
 //!   `COLOR_HIGHLIGHTTEXT` foreground whenever a button fills with `COLOR_HIGHLIGHT`.
 
@@ -37,17 +38,19 @@ use crate::widgets::tooltip::{tip, tip_delay_in};
 /// Escape hatch: set to `false` to fall back to the OS Win32 non-client caption bar.
 pub const NATIVE_CAPTION: bool = true;
 
-/// Compact integrated title bar height, in DIPs (centres 32-DIP Back/utility buttons cleanly
-/// beside 46×32 top-right caption buttons).
-pub const TITLE_BAR_HEIGHT: f32 = 38.0;
+/// Compact integrated title bar height, in DIPs (WinUI 3 `TitleBarCompactHeight`, flush with
+/// `46×32` caption buttons and centring `28`-DIP Back/utility buttons on `y = 16.0`).
+pub const TITLE_BAR_HEIGHT: f32 = 32.0;
 /// WinUI 3 `NavigationBackButtonWidth` / `TitleBarBackButtonWidth`.
 pub const NAV_BUTTON_WIDTH: f32 = 40.0;
-/// Compact title-bar Back button height (`32` DIPs, centred vertically in `38` DIPs).
-pub const NAV_BUTTON_HEIGHT: f32 = 32.0;
+/// Compact title-bar Back button height (`28` DIPs, centred at `y = 2..30` inside `32` DIPs).
+pub const NAV_BUTTON_HEIGHT: f32 = 28.0;
 /// Standard Windows 11 caption button width (`46` DIPs).
 pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
-/// Standard Windows 11 non-tabbed caption button height (`32` DIPs, pinned flush top-right).
+/// Standard Windows 11 non-tabbed caption button height (`32` DIPs, flush top-to-bottom).
 pub const CAPTION_BUTTON_HEIGHT: f32 = 32.0;
+/// Drag-gap width between a trailing title-bar button (`…`) and the Minimize caption button.
+pub const TRAILING_GAP: f32 = 4.0;
 /// WinUI 3 `TitleBarDeactivatedOpacity`.
 pub const DEACTIVATED_OPACITY: f32 = 0.5;
 /// WinUI 3 `TitleBarMinDragRegionWidth`.
@@ -85,7 +88,7 @@ struct TitleMorph {
     fade_more_ghost: bool,
 }
 
-/// Compact integrated WinUI 3 38-DIP title bar.
+/// Compact integrated WinUI 3 32-DIP title bar.
 #[derive(IntoElement)]
 pub struct TitleBar {
     id: ElementId,
@@ -98,7 +101,7 @@ pub struct TitleBar {
 }
 
 impl TitleBar {
-    /// A standard compact 38-DIP WinUI 3 title bar with the 16×16 Facet icon and `title` in
+    /// A standard compact 32-DIP WinUI 3 title bar with the 16×16 Facet icon and `title` in
     /// Caption 12/16.
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> TitleBar {
         TitleBar {
@@ -112,7 +115,7 @@ impl TitleBar {
         }
     }
 
-    /// Adds the 40×32 WinUI 3 Back button (`12 px` `E72B`) at the left of the title bar.
+    /// Adds the 40×28 WinUI 3 Back button (`12 px` `E72B`) at the left of the title bar.
     pub fn back(
         mut self,
         label: impl Into<SharedString>,
@@ -129,14 +132,14 @@ impl TitleBar {
         self
     }
 
-    /// Places a single subtle utility control (such as Home's `…` More button) 8 px left of
-    /// the caption buttons.
+    /// Places a single subtle utility control (such as Home's compact `32×28` `…` More button)
+    /// 4 px left of the caption buttons.
     pub fn trailing(mut self, element: impl IntoElement) -> TitleBar {
         self.trailing = Some(element.into_any_element());
         self
     }
 
-    /// Smoothly morphs the leading Back slot, app-icon horizontal anchor (`14 -> 54`), title
+    /// Smoothly morphs the leading Back slot, app-icon horizontal anchor (`14 -> 52`), title
     /// text (`outgoing_title` -> `title`), and trailing utility slot at `progress` (`0.0` = Home,
     /// `1.0` = Settings).
     pub fn morph(
@@ -486,7 +489,7 @@ impl RenderOnce for TitleBar {
 
         let left = match self.morph {
             None => {
-                let icon_ml = if has_back { 10.0 } else { 14.0 };
+                let icon_ml = if has_back { 8.0 } else { 14.0 };
                 div()
                     .flex()
                     .flex_1()
@@ -510,7 +513,7 @@ impl RenderOnce for TitleBar {
                                     div()
                                         .flex_none()
                                         .ml(px(icon_ml))
-                                        .mr(px(10.0))
+                                        .mr(px(8.0))
                                         .opacity(active_alpha)
                                         .child(AppIcon::new(16.0)),
                                 )
@@ -533,7 +536,7 @@ impl RenderOnce for TitleBar {
                         this.child(trailing).child(
                             div()
                                 .flex_none()
-                                .w(px(8.0))
+                                .w(px(TRAILING_GAP))
                                 .h_full()
                                 .window_control_area(WindowControlArea::Drag),
                         )
@@ -541,10 +544,10 @@ impl RenderOnce for TitleBar {
             }
             Some(m) => {
                 // Continuous Home (t = 0.0) <-> Settings (t = 1.0) morph:
-                // `slot_w + icon_ml` glides smoothly from `14.0` to `54.0` (`4 + 40 + 10`).
+                // `slot_w + icon_ml` glides linearly from `14.0` to `52.0` (`4 + 40 + 8`).
                 let t = m.progress;
                 let slot_w = (4.0 + NAV_BUTTON_WIDTH) * t;
-                let icon_ml = 14.0 - 4.0 * t;
+                let icon_ml = 14.0 - 6.0 * t;
                 let back_x = 4.0 - 8.0 * (1.0 - t);
                 let back_y = ((bar_h - NAV_BUTTON_HEIGHT) * 0.5).max(0.0);
                 let (in_alpha, out_alpha) = if m.to_settings {
@@ -613,7 +616,7 @@ impl RenderOnce for TitleBar {
                                     div()
                                         .flex_none()
                                         .ml(px(icon_ml))
-                                        .mr(px(10.0))
+                                        .mr(px(8.0))
                                         .opacity(active_alpha)
                                         .child(AppIcon::new(16.0)),
                                 )
@@ -655,7 +658,7 @@ impl RenderOnce for TitleBar {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .w(px(8.0))
+                                        .w(px(TRAILING_GAP))
                                         .h_full()
                                         .window_control_area(WindowControlArea::Drag),
                                 )
@@ -670,15 +673,15 @@ impl RenderOnce for TitleBar {
                                         .items_center()
                                         .justify_center()
                                         .w(px(32.0))
-                                        .h(px(32.0))
+                                        .h(px(NAV_BUTTON_HEIGHT))
                                         .text_color(p.text)
                                         .opacity(more_out)
-                                        .child(glyph(glyph::MORE, 16.0)),
+                                        .child(glyph(glyph::MORE, 14.0)),
                                 )
                                 .child(
                                     div()
                                         .flex_none()
-                                        .w(px(8.0))
+                                        .w(px(TRAILING_GAP))
                                         .h_full()
                                         .window_control_area(WindowControlArea::Drag),
                                 )
@@ -708,15 +711,14 @@ impl RenderOnce for TitleBar {
 #[cfg(test)]
 mod tests {
     use gpui::{
-        AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, Window, div, px,
+        Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, Window, div, px,
     };
-    use gpui_component::Root;
 
     use super::{
         CAPTION_BUTTON_HEIGHT, CAPTION_BUTTON_WIDTH, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR,
         CAPTION_MIN_SELECTOR, NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT,
-        TITLE_BAR_SELECTOR, TitleBar, snap_px,
+        TITLE_BAR_SELECTOR, TRAILING_GAP, TitleBar, snap_px,
     };
 
     struct BarHost {
@@ -735,7 +737,7 @@ mod tests {
                 bar = bar.trailing(
                     div()
                         .w(px(32.0))
-                        .h(px(32.0))
+                        .h(px(NAV_BUTTON_HEIGHT))
                         .debug_selector(|| "test-trailing".into()),
                 );
             }
@@ -754,14 +756,10 @@ mod tests {
 
     #[gpui::test]
     fn title_bar_geometry_matches_winui3(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| BarHost {
-                resizable: true,
-                with_back: true,
-                with_trailing: true,
-            });
-            Root::new(host, window, cx)
+        let (_, cx) = cx.add_window_view(|_, _| BarHost {
+            resizable: true,
+            with_back: true,
+            with_trailing: true,
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -773,14 +771,17 @@ mod tests {
             .debug_bounds(TITLE_BAR_SELECTOR)
             .unwrap_or_else(|| panic!("title bar rendered"));
         assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
-        assert_eq!(TITLE_BAR_HEIGHT, 38.0);
+        assert_eq!(TITLE_BAR_HEIGHT, 32.0);
 
         let back = cx
             .debug_bounds("test-back")
             .unwrap_or_else(|| panic!("back button rendered"));
         assert_eq!(f32::from(back.size.width), NAV_BUTTON_WIDTH);
         assert_eq!(f32::from(back.size.height), NAV_BUTTON_HEIGHT);
+        assert_eq!(NAV_BUTTON_HEIGHT, 28.0);
         assert_eq!(f32::from(back.left()), 4.0);
+        assert_eq!(f32::from(back.top()), 2.0);
+        assert_eq!(f32::from(back.center().y), 16.0);
 
         let trailing = cx
             .debug_bounds("test-trailing")
@@ -788,7 +789,8 @@ mod tests {
         let min_btn = cx
             .debug_bounds(CAPTION_MIN_SELECTOR)
             .unwrap_or_else(|| panic!("minimize rendered"));
-        assert_eq!(f32::from(min_btn.left() - trailing.right()), 8.0);
+        assert_eq!(f32::from(min_btn.left() - trailing.right()), TRAILING_GAP);
+        assert_eq!(f32::from(trailing.center().y), 16.0);
 
         for sel in [
             CAPTION_MIN_SELECTOR,
@@ -799,8 +801,14 @@ mod tests {
                 .debug_bounds(sel)
                 .unwrap_or_else(|| panic!("{sel} rendered"));
             assert_eq!(f32::from(btn.top()), 0.0, "{sel} pinned flush to top");
+            assert_eq!(
+                f32::from(btn.bottom()),
+                TITLE_BAR_HEIGHT,
+                "{sel} flush top-to-bottom"
+            );
             assert_eq!(f32::from(btn.size.width), CAPTION_BUTTON_WIDTH);
             assert_eq!(f32::from(btn.size.height), CAPTION_BUTTON_HEIGHT);
+            assert_eq!(f32::from(btn.center().y), 16.0);
         }
     }
 
@@ -811,14 +819,10 @@ mod tests {
 
     #[gpui::test]
     fn title_bar_inactive_dims_title_and_caption_and_hc_stays_opaque(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| BarHost {
-                resizable: true,
-                with_back: true,
-                with_trailing: false,
-            });
-            Root::new(host, window, cx)
+        let (_, cx) = cx.add_window_view(|_, _| BarHost {
+            resizable: true,
+            with_back: true,
+            with_trailing: false,
         });
         cx.run_until_parked();
         // Headless test windows start inactive; verify rendering succeeds inactive and active,

@@ -30,7 +30,7 @@ pub mod settings;
 pub mod theme;
 pub mod widgets;
 
-pub use app::{LINGER, ReadAhead, WARM_LINGER, read_ahead, run};
+pub use app::{LINGER, ReadAhead, WARM_LINGER, init_keyboard, read_ahead, run};
 
 /// A kind of window; each exists at most once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

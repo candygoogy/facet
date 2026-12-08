@@ -104,14 +104,24 @@ pub struct Tip {
     text: SharedString,
     /// How far its fade-in has got, from 0 to 1.
     shown: Rc<Cell<f32>>,
+    /// Flipped to `false` in [`Drop`] the moment GPUI removes this tooltip view, letting
+    /// [`TipTrail::prepaint`] skip speculative duplicate layout on every open frame.
+    alive: Rc<Cell<bool>>,
     /// True when opened during a warm handoff from an adjacent tooltip: skips fade-in.
     instant: bool,
+}
+
+impl Drop for Tip {
+    fn drop(&mut self) {
+        self.alive.set(false);
+    }
 }
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = Rc::clone(&self.shown);
         let noted = Rc::clone(&self.shown);
+        let alive = Rc::clone(&self.alive);
         let text = self.text.clone();
         let tip_body = if self.instant {
             shown.set(1.0);
@@ -129,7 +139,14 @@ impl Render for Tip {
             .child(tip_body)
             .on_children_prepainted(move |bounds, window, cx| {
                 if let Some(b) = bounds.first() {
-                    note_drawn(text.clone(), b.origin, noted.get(), window, cx);
+                    note_drawn(
+                        text.clone(),
+                        b.origin,
+                        noted.get(),
+                        Rc::clone(&alive),
+                        window,
+                        cx,
+                    );
                 }
             })
     }
@@ -150,6 +167,7 @@ pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> A
         cx.new(|_| Tip {
             text: text.clone(),
             shown: Rc::new(Cell::new(if instant { 1.0 } else { 0.0 })),
+            alive: Rc::new(Cell::new(true)),
             instant,
         })
         .into()
@@ -163,6 +181,8 @@ struct Last {
     origin: Point<Pixels>,
     /// How strongly it was drawn (its fade-in may not have ended).
     opacity: f32,
+    /// True while GPUI still holds the live [`Tip`] entity; flipped to `false` on [`Tip::drop`].
+    alive: Rc<Cell<bool>>,
     /// GPUI drew it in the frame being drawn.
     drawn: bool,
     /// When GPUI stopped drawing it.
@@ -213,6 +233,7 @@ fn note_drawn(
     text: SharedString,
     origin: Point<Pixels>,
     opacity: f32,
+    alive: Rc<Cell<bool>>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -224,6 +245,7 @@ fn note_drawn(
         text,
         origin,
         opacity,
+        alive,
         drawn: true,
         gone_at: None,
     });
@@ -277,8 +299,9 @@ impl Element for TipTrail {
         (window.request_layout(style, [], cx), ())
     }
 
-    /// Runs before GPUI's own tooltip is placed: the copy is made ready in case the tooltip
-    /// is not drawn this frame, which only painting knows.
+    /// Runs before GPUI's own tooltip is placed: skips duplicate layout/prepaint while the live
+    /// [`Tip`] entity is still alive (`gone_at.is_none() && alive`), and builds the fading copy
+    /// as soon as GPUI drops the tooltip (`!alive` or `gone_at.is_some()`).
     fn prepaint(
         &mut self,
         _: Option<&GlobalElementId>,
@@ -297,6 +320,11 @@ impl Element for TipTrail {
         };
         let was_open = last.gone_at.is_none();
         last.drawn = false;
+        let still_alive = was_open && last.alive.get();
+        if still_alive {
+            // Live tooltip is still mounted: skip speculative duplicate layout and text shaping.
+            return (None, id, true);
+        }
         let shown = last.fading(now).filter(|_| !reduced);
         let Some(opacity) = shown else {
             trail.last = None;
@@ -334,6 +362,15 @@ impl Element for TipTrail {
                     last.gone_at.get_or_insert(now);
                 }
                 copy.paint(window, cx);
+                window.request_animation_frame();
+                Some(opacity)
+            }
+            (Some(false), None) if !reduced => {
+                // Rare case where GPUI stopped drawing the tooltip during `prepaint_tooltip`
+                // while `Tip` had not yet dropped: mark it gone and paint the fade next frame.
+                if let Some(last) = trail.last.as_mut() {
+                    last.gone_at.get_or_insert(now);
+                }
                 window.request_animation_frame();
                 Some(opacity)
             }

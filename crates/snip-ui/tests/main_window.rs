@@ -10,10 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{
-    AppContext as _, Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext, px, size,
-};
-use gpui_component::Root;
+use gpui::{Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext, px, size};
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
 use snip_ui::client::{CoreClient, CoreLink, SettingsStore, Tell};
 use snip_ui::main_window::{MainWindow, View};
@@ -96,24 +93,19 @@ fn open<'a>(
     tag: &str,
     open: Open,
 ) -> (Entity<MainWindow>, &'a mut VisualTestContext, Server) {
-    cx.update(gpui_component::init);
     let (server, pipe) = fake_core();
     let path = settings_file(tag);
     let link: std::sync::Arc<dyn CoreLink> =
         std::sync::Arc::new(TestLink(CoreClient::on_pipe(pipe)));
     let first = store(&path);
-    let mut view = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
+    let (view, cx) = cx.add_window_view(|window, cx| {
         let load = path.clone();
-        let main =
-            cx.new(|cx| MainWindow::new(link, first, move || store(&load), open, window, cx));
-        view = Some(main.clone());
-        Root::new(main, window, cx)
+        MainWindow::new(link, first, move || store(&load), open, window, cx)
     });
     cx.update(|_, cx| cx.set_reduce_motion(false));
     cx.simulate_resize(View::of(open).design_size());
     draw(cx);
-    (view.unwrap(), cx, server)
+    (view, cx, server)
 }
 
 fn draw(cx: &mut VisualTestContext) {
@@ -281,14 +273,15 @@ fn the_settings_word_turns_the_open_window(cx: &mut TestAppContext) {
     );
 }
 
-/// The integrated 38-DIP WinUI 3 title bar hosts Home's subtle `…` utility button beside the
-/// 46×32 top-right caption buttons (while Home's command bar sits calmly below the title bar),
-/// hosts Settings' 40×32 Back button, and stays fixed at `y = 0` throughout the drill-in turn.
+/// The integrated 32-DIP WinUI 3 title bar hosts Home's compact `32×28` `…` utility button
+/// centred on the same `y = 16.0` axis as the flush `46×32` caption buttons (while Home's 44-DIP
+/// command bar sits inside the unified sheet below), hosts Settings' `40×28` Back button, and
+/// stays fixed at `y = 0` throughout the drill-in turn.
 #[gpui::test]
 fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppContext) {
     use snip_ui::widgets::title_bar::{
         CAPTION_BUTTON_HEIGHT, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR, CAPTION_MIN_SELECTOR,
-        NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR,
+        NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR, TRAILING_GAP,
     };
 
     let (main, cx, _core) = open(cx, "titlebar", Open::Home);
@@ -297,18 +290,38 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
         .expect("Home integrated title bar");
     assert_eq!(f32::from(bar.top()), 0.0);
     assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
-    assert_eq!(TITLE_BAR_HEIGHT, 38.0);
+    assert_eq!(TITLE_BAR_HEIGHT, 32.0);
     let more_btn = cx
         .debug_bounds(home::MORE_SELECTOR)
         .expect("More in title bar");
+    assert_eq!(f32::from(more_btn.size.width), 32.0);
+    assert_eq!(f32::from(more_btn.size.height), 28.0);
+    assert_eq!(
+        f32::from(more_btn.center().y),
+        16.0,
+        "More aligns on single y = 16.0 optical axis: {more_btn:?}"
+    );
     assert!(
         f32::from(more_btn.bottom()) <= TITLE_BAR_HEIGHT,
-        "Home's subtle More button sits in the 38-DIP title bar: {more_btn:?}"
+        "Home's compact More button sits in the 32-DIP title bar: {more_btn:?}"
+    );
+    let min_cap = cx
+        .debug_bounds(CAPTION_MIN_SELECTOR)
+        .expect("Minimize caption button");
+    assert_eq!(
+        f32::from(min_cap.left() - more_btn.right()),
+        TRAILING_GAP,
+        "4-DIP drag gap between More and Minimize"
+    );
+    assert_eq!(
+        more_btn.center().y,
+        min_cap.center().y,
+        "More and Minimize share exact vertical centerline"
     );
     let new_btn = cx.debug_bounds(home::NEW_SELECTOR).expect("New button");
     assert!(
         f32::from(new_btn.top()) >= TITLE_BAR_HEIGHT,
-        "Home command bar sits calmly below the 38-DIP title bar: {new_btn:?}"
+        "Home command bar sits calmly below the 32-DIP title bar: {new_btn:?}"
     );
     for sel in [
         CAPTION_MIN_SELECTOR,
@@ -317,10 +330,16 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
     ] {
         let cap = cx.debug_bounds(sel).expect("caption button");
         assert_eq!(f32::from(cap.top()), 0.0, "{sel} pinned flush to top");
+        assert_eq!(
+            f32::from(cap.bottom()),
+            TITLE_BAR_HEIGHT,
+            "{sel} flush top-to-bottom with zero notch"
+        );
         assert_eq!(f32::from(cap.size.height), CAPTION_BUTTON_HEIGHT);
+        assert_eq!(f32::from(cap.center().y), 16.0);
     }
 
-    // Turn to Settings: mid-drill, the title bar stays fixed at y=0, height 38, hosting Back 40×32.
+    // Turn to Settings: mid-drill, the title bar stays fixed at y=0, height 32, hosting Back 40×28.
     cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
     cx.executor().advance_clock(Duration::from_millis(80));
     draw(cx);
@@ -332,6 +351,8 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
     let back = cx.debug_bounds(BACK_SELECTOR).expect("Back in title bar");
     assert_eq!(f32::from(back.size.width), NAV_BUTTON_WIDTH);
     assert_eq!(f32::from(back.size.height), NAV_BUTTON_HEIGHT);
+    assert_eq!(f32::from(back.top()), 2.0);
+    assert_eq!(f32::from(back.center().y), 16.0);
     assert!(
         f32::from(back.bottom()) <= TITLE_BAR_HEIGHT,
         "Back lives in the title bar, not the sidebar: {back:?}"
@@ -589,7 +610,7 @@ fn settings_cards_never_rewrap_during_home_to_settings_glide(cx: &mut TestAppCon
     }
 }
 
-/// The unified 38-DIP TitleBar morphs continuously across Home <-> Settings and reverses
+/// The unified 32-DIP TitleBar morphs continuously across Home <-> Settings and reverses
 /// smoothly mid-flight (Esc or Back click) without jumping in progress or corrupting saved
 /// view sizes, resizing once per turn and requesting zero frames once settled.
 #[gpui::test]

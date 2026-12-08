@@ -14,14 +14,13 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use futures::StreamExt as _;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use async_channel::{Sender, unbounded};
 use gpui::{
-    AnyView, App, AppContext as _, Bounds, Global, GraphicalEnvironment, QuitMode, Task,
-    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowOptions, WindowingRequest, px, size,
+    AnyView, App, AppContext as _, Bounds, Context, Global, GraphicalEnvironment, IntoElement,
+    ParentElement as _, QuitMode, Render, Styled as _, Task, TitlebarOptions, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, WindowingRequest, div,
+    px, size,
 };
-use gpui_component::Root;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use snip_win::{ColourWatch, InstanceGuard};
 use tracing::warn;
@@ -65,13 +64,29 @@ struct State {
     idle: Option<Task<()>>,
     /// The count ran out: the program is ending.
     ending: bool,
+    /// Waiting for a newly opened main window's initial `core.status()` reply to decide
+    /// whether to show Welcome (avoids issuing a duplicate `Request::Status` pipe call).
+    check_welcome_on_status: bool,
 }
 
 impl Global for State {}
 
+/// Lightweight window root: sets Segoe UI Variable (`FONT_TEXT`) and hosts the window's view
+/// directly without unused dialog/sheet/notification wrapper layers.
+struct WindowShell(AnyView);
+
+impl Render for WindowShell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .font_family(theme::FONT_TEXT)
+            .child(self.0.clone())
+    }
+}
+
 /// A window that was opened. Its handle stops working once the window has closed.
 struct Opened {
-    handle: WindowHandle<Root>,
+    handle: WindowHandle<WindowShell>,
     /// The main window's content, which turns to the view a later ask wants.
     main: Option<WeakEntity<MainWindow>>,
 }
@@ -126,26 +141,45 @@ impl ReadAhead {
     }
 }
 
+/// Installs standard Windows `Tab` / `Shift+Tab` keyboard focus traversal across all windows
+/// of `cx` without pulling in a third-party root/component framework.
+pub fn init_keyboard(cx: &mut App) {
+    cx.observe_keystrokes(|event, window, cx| {
+        if event.action.is_some() || event.keystroke.key != "tab" {
+            return;
+        }
+        let m = event.keystroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return;
+        }
+        if m.shift {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+    })
+    .detach();
+}
+
 /// Runs the application, opening the window `ask` asks for first (none for `warm`), until
 /// it has stayed idle long enough. Later launches' words arrive through `guard`; `ahead`
 /// holds the reads [`read_ahead`] started.
 pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
-    let (tx, mut rx) = unbounded::<Event>();
+    let (tx, rx) = unbounded::<Event>();
     let launches = tx.clone();
     guard.on_args(move |args| match parse_ask(&args) {
         Ok(ask) => {
             if matches!(ask, Ask::Open(_)) {
                 measure::begin_warm();
             }
-            let _ = launches.unbounded_send(Event::Ask(ask));
+            let _ = launches.try_send(Event::Ask(ask));
         }
         Err(e) => warn!("a later launch: {e}"),
     });
     let measure = measure::close_after();
     let linger = linger_from_env();
     measure::stamp("app_start");
-    // gpui-component's icons (a drop-down's chevron), embedded in the program.
-    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    let app = gpui_platform::application();
     // Warming up opens no window, so the GPU waits for the first one.
     let app = if ask == Ask::Warm {
         app.with_windowing(WindowingRequest::Headless)
@@ -154,8 +188,8 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
     };
     app.run(move |cx: &mut App| {
         measure::stamp("app_ready");
-        gpui_component::init(cx);
-        measure::stamp("kit_init");
+        init_keyboard(cx);
+        crate::widgets::motion::apply_system_reduce_motion(cx);
         let reads = ahead.join();
         theme::apply(reads.theme, cx);
         measure::stamp("theme_applied");
@@ -172,7 +206,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         cx.spawn(async move |cx| {
             // Kept, and so watching, for as long as the program runs.
             let _watch = watch.await;
-            while let Some(event) = rx.next().await {
+            while let Ok(event) = rx.recv().await {
                 match event {
                     Event::Ask(ask) => {
                         let Some((open, attach)) = cx.update(|cx| take_ask(ask, cx)) else {
@@ -188,7 +222,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
                     }
                     Event::Colours => cx.update(|cx| {
                         follow_theme(cx);
-                        gpui_base::apply_system_reduce_motion(cx);
+                        crate::widgets::motion::apply_system_reduce_motion(cx);
                         crate::widgets::tooltip::refresh_tip_delay();
                     }),
                 }
@@ -219,6 +253,7 @@ fn install(theme: Theme, core: Arc<CoreClient>, linger: Duration, windowed: bool
         windowed,
         idle: None,
         ending: false,
+        check_welcome_on_status: false,
     });
     cx.on_window_closed(|cx, closed_id| {
         cx.global_mut::<State>()
@@ -283,16 +318,16 @@ fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
         return None;
     }
     follow_theme(cx);
-    gpui_base::apply_system_reduce_motion(cx);
+    crate::widgets::motion::apply_system_reduce_motion(cx);
     crate::widgets::tooltip::refresh_tip_delay();
     Some(cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())))
 }
 
 /// Watches Windows' colours, each change sent as [`Event::Colours`]. `None` when it cannot:
 /// each window then still follows dark and light mode through GPUI.
-fn watch_colours(tx: UnboundedSender<Event>) -> Option<ColourWatch> {
+fn watch_colours(tx: Sender<Event>) -> Option<ColourWatch> {
     match ColourWatch::start(move || {
-        let _ = tx.unbounded_send(Event::Colours);
+        let _ = tx.try_send(Event::Colours);
     }) {
         Ok(watch) => Some(watch),
         Err(e) => {
@@ -336,10 +371,11 @@ fn follow_theme(cx: &mut App) {
 /// or opens it (with the settings read ahead, if given, else read now).
 fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, cx: &mut App) {
     let kind = open.kind();
-    if matches!(open, Open::Home | Open::Settings(_)) {
-        welcome_if_setup_due(cx);
-    }
+    let wants_welcome_check = matches!(open, Open::Home | Open::Settings(_));
     if bring_forward(open, cx) {
+        if wants_welcome_check {
+            welcome_if_setup_due(cx);
+        }
         return;
     }
     match open_window(open, measure, settings, cx) {
@@ -352,7 +388,13 @@ fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, c
                     snip_win::bring_to_front(hwnd);
                 }
             });
-            cx.global_mut::<State>().windows.insert(kind, opened);
+            let state = cx.global_mut::<State>();
+            state.windows.insert(kind, opened);
+            if wants_welcome_check {
+                // The new Home or Settings view immediately asks Core for its status; reuse
+                // that reply via `note_setup_status` instead of issuing a second pipe call.
+                state.check_welcome_on_status = true;
+            }
         }
         Err(e) => {
             warn!("window: cannot open {kind:?}: {e}");
@@ -393,6 +435,21 @@ pub(crate) fn setup_due(status: Option<Reply>) -> bool {
             ..
         })
     )
+}
+
+/// Consumes the pending initial-open Welcome check using the `first_run_done` flag from
+/// Home's or Settings' startup `Reply::Status`, avoiding a redundant `core.status()` pipe call.
+pub(crate) fn note_setup_status(first_run_done: bool, cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let state = cx.global_mut::<State>();
+    if !std::mem::take(&mut state.check_welcome_on_status) {
+        return;
+    }
+    if !first_run_done && !state.ending && !cx.windows().is_empty() {
+        cx.defer(|cx| show(Open::FirstRun, None, None, cx));
+    }
 }
 
 /// Opens the Welcome page, or brings it forward: Home's and Settings' "Finish setup". Views
@@ -517,7 +574,7 @@ fn open_window(
                     }
                     Open::FirstRun => cx.new(|cx| FirstRunPage::new(store, window, cx)).into(),
                 };
-                let root = cx.new(|cx| Root::new(content, window, cx));
+                let root = cx.new(|_| WindowShell(content));
                 // Windows' "Animation effects" and High Contrast state read again each time a
                 // window comes forward (Windows sends GPUI no change for reduce-motion or
                 // High Contrast): a switch turned in Settings counts from the next look at snip.
@@ -525,7 +582,7 @@ fn open_window(
                     cx.observe_window_activation(window, |_, window, cx| {
                         if window.is_window_active() {
                             follow_theme(cx);
-                            gpui_base::apply_system_reduce_motion(cx);
+                            crate::widgets::motion::apply_system_reduce_motion(cx);
                             crate::widgets::tooltip::refresh_tip_delay();
                         }
                     })
@@ -599,7 +656,6 @@ mod tests {
     /// the GPU, staying [`STAY`] after its last window.
     fn start(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            gpui_component::init(cx);
             install(theme_from_system(), test_core(), STAY, true, cx);
         });
     }
@@ -719,7 +775,6 @@ mod tests {
     #[gpui::test]
     fn a_warm_start_waits_headless_for_its_first_window(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            gpui_component::init(cx);
             install(theme_from_system(), test_core(), STAY, false, cx);
             go_idle(WARM_LINGER, cx);
         });

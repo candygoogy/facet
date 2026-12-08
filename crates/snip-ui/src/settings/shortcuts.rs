@@ -19,8 +19,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use futures::StreamExt as _;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use async_channel::{Sender, unbounded};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Context, ElementId, Entity,
@@ -33,7 +32,9 @@ use snip_settings::{Key, Settings, Shortcut};
 use snip_win::screenclip::DEFAULT_APPS_PAGE;
 use tracing::warn;
 
-use super::{Model, open_off_thread, setting_selector, status_dot, switch, switch_card};
+use super::{
+    Model, open_off_thread, setting_selector, status_dot, switch, switch_card, switch_card_disabled,
+};
 use crate::home::NOT_RUNNING;
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
@@ -44,7 +45,7 @@ use crate::widgets::icon::glyph;
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, ListeningField, keys_of, keys_of_shortcut};
 use crate::widgets::motion::{
-    Fold, InlineReveal, REVEAL, faded, glide, hover_state, kept, set_hover,
+    Fold, InlineReveal, REVEAL, faded, glide, hover_state, kept, set_hover, transition,
 };
 use crate::widgets::shortcut_recorder::{Recorder, RecorderEvent, RecorderState, conflicts};
 
@@ -60,8 +61,7 @@ const KEYS_IN: Duration = crate::widgets::motion::FAST;
 
 /// Starts listening to keys for the recorder, each sent on the channel; the result stops it
 /// when ended or dropped. Swapped in tests, which must never take the user's keyboard.
-pub type KeySource =
-    Rc<dyn Fn(UnboundedSender<RecorderEvent>) -> Result<Box<dyn Listening>, String>>;
+pub type KeySource = Rc<dyn Fn(Sender<RecorderEvent>) -> Result<Box<dyn Listening>, String>>;
 
 /// Keys being listened to for the recorder.
 pub trait Listening {
@@ -86,7 +86,7 @@ pub(super) fn keyboard() -> KeySource {
             } else {
                 RecorderEvent::KeyUp(vk)
             };
-            let _ = keys.unbounded_send(event);
+            let _ = keys.try_send(event);
         })
         .map(|capture| Box::new(Keyboard(capture)) as Box<dyn Listening>)
         .map_err(|e| e.to_string())
@@ -309,7 +309,7 @@ impl Model {
     }
 
     fn start_recording(&mut self, which: Which, cx: &mut Context<Self>) {
-        let (keys, mut events) = unbounded();
+        let (keys, events) = unbounded();
         let listening = match (self.key_source)(keys) {
             Ok(l) => l,
             Err(e) => {
@@ -324,7 +324,7 @@ impl Model {
         let id = self.recordings;
         // Ends when the channel does: the hook's thread drops its sender when it ends.
         cx.spawn(async move |model, cx| {
-            while let Some(event) = events.next().await {
+            while let Ok(event) = events.recv().await {
                 if model.update(cx, |m, cx| m.on_key(id, event, cx)).is_err() {
                     break;
                 }
@@ -765,7 +765,7 @@ impl RenderOnce for KeysButton {
         let model = self.model;
         // The caps and the listening field hand over with a fade: whichever came last
         // fades in where the other was.
-        let v: f32 = gpui_base::transition(
+        let v: f32 = transition(
             ElementId::from((id.clone(), "listen")),
             if self.listening { 1.0_f32 } else { 0.0 },
             glide(REVEAL),
@@ -1071,14 +1071,13 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     PRINT_SCREEN_TITLE,
                     |s| s.shortcuts.take_print_screen,
                     |s, v| s.shortcuts.take_print_screen = v,
-                    false,
                     cx,
                 )
                 .icon(glyph::MONITOR)
                 .description(PRINT_SCREEN_DESCRIPTION),
             )
             .row_if(
-                switch_card(
+                switch_card_disabled(
                     model,
                     "shortcuts.print_screen_full_screen",
                     "PrtScn takes the whole screen at once",

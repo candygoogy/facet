@@ -12,18 +12,16 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::theme::{FONT_TEXT, palette, text_width};
+use crate::widgets::controls::{focus_ring, shows_focus};
+use crate::widgets::motion::{hover_fade, set_hover, settle, transition};
+use crate::widgets::tooltip::{tip, tip_delay_in};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, BoxShadow, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
 };
-use gpui_base::transition;
-
-use crate::theme::{FONT_TEXT, palette, text_width};
-use crate::widgets::controls::{focus_ring, shows_focus};
-use crate::widgets::motion::{hover_fade, set_hover, settle};
-use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// What choosing a segment does, with its index.
 type SelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -407,7 +405,6 @@ mod tests {
     /// and asks for no more frames (it once chased the moving segments for a second glide).
     #[gpui::test]
     fn the_thumb_lands_with_the_segments(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
         let (host, cx) = cx.add_window_view(|_, _| Host(0));
         draw(cx);
         host.update(cx, |host, cx| {

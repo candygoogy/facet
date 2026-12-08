@@ -13,7 +13,7 @@
 //!   while dissolving.
 //! - The outgoing view dissolves over [`VIEW_OUT`] (`90 ms`, accelerate) while the incoming
 //!   view settles over [`VIEW_IN`] (`250 ms`, [`open_at`]) alongside Settings' tight row
-//!   cascade and a unified, continuous 38-DIP [`TitleBar`] morph (gliding the Facet icon as
+//!   cascade and a unified, continuous 32-DIP [`TitleBar`] morph (gliding the Facet icon as
 //!   Back enters/exits and cross-fading `"Facet"` <-> `"Settings"`).
 //! - Mid-flight interruptions (pressing Back, Esc or Alt+Left before a turn finishes) reverse
 //!   smoothly from the live opacity and title-bar progress without snapping or losing user sizes.
@@ -157,7 +157,7 @@ pub struct MainWindow {
     resizes: usize,
     _activation: Subscription,
     _home_obs: Option<Subscription>,
-    _settings_obs: Option<Subscription>,
+    last_home_paused: Option<Option<bool>>,
 }
 
 impl MainWindow {
@@ -190,7 +190,7 @@ impl MainWindow {
             resizes: 0,
             _activation: activation,
             _home_obs: None,
-            _settings_obs: None,
+            last_home_paused: None,
         };
         match view {
             View::Home => {
@@ -280,7 +280,17 @@ impl MainWindow {
             h.set_own_title_bar(false);
             h
         });
-        self._home_obs = Some(cx.observe(&home, |_, _, cx| cx.notify()));
+        // Only notify `MainWindow` when Home's `paused` state actually changes (which the
+        // title bar's `…` menu reflects if open), avoiding spurious TitleBar/MainWindow
+        // rebuilds on unrelated Home notifications (mode/delay changes, scene march, scroll).
+        self.last_home_paused = Some(home.read(cx).paused());
+        self._home_obs = Some(cx.observe(&home, |this, home, cx| {
+            let paused = home.read(cx).paused();
+            if this.last_home_paused != Some(paused) {
+                this.last_home_paused = Some(paused);
+                cx.notify();
+            }
+        }));
         self.home = Some(home.clone());
         home
     }
@@ -301,7 +311,9 @@ impl MainWindow {
             });
             s
         });
-        self._settings_obs = Some(cx.observe(&settings, |_, _, cx| cx.notify()));
+        // Nothing in `MainWindow::render` reads synchronous `SettingsWindow` state, so avoid
+        // observing `settings` and triggering redundant `MainWindow` + `TitleBar` rebuilds on
+        // every toggle, scroll, or status notification.
         self.settings = Some(settings.clone());
         settings
     }
@@ -544,7 +556,7 @@ impl Render for MainWindow {
         let body_height = (f32::from(viewport.height) - TITLE_BAR_HEIGHT).max(0.0);
         let p = palette(cx);
 
-        // Unified 38-DIP TitleBar across Home and Settings: stable element ID preserves caption
+        // Unified 32-DIP TitleBar across Home and Settings: stable element ID preserves caption
         // button states while Back, app icon, title text, and `…` morph smoothly in sync.
         let title_bar = NATIVE_CAPTION
             .then(|| match self.view {

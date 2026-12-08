@@ -9,21 +9,19 @@
 
 use std::rc::Rc;
 
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, ElementId, InteractiveElement as _,
-    IntoElement, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
-};
-use gpui_base::{Transition, transition};
-
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
-    FAST, MeasuredHeight, decelerate, decelerate_at, faded, fold_glide, fold_opacity,
-    folded_height, hover_state, measure_height, mix, set_hover,
+    FAST, MeasuredHeight, Transition, decelerate, decelerate_at, faded, fold_glide, fold_opacity,
+    folded_height, hover_state, measure_height, mix, set_hover, transition,
+};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, ElementId, InteractiveElement as _,
+    IntoElement, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px,
 };
 
 /// The space between cards.
@@ -785,10 +783,9 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{
-        AppContext as _, Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Render,
-        TestAppContext, VisualTestContext, Window, div, prelude::*,
+        Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Render, TestAppContext,
+        VisualTestContext, Window, div, prelude::*,
     };
-    use gpui_component::Root;
 
     use super::{
         CARD_GAP, CARD_RADIUS, CardGroup, SettingsCard, SummaryCard, foot_row, runs,
@@ -844,14 +841,11 @@ mod tests {
     /// clicks it, as a button.
     #[gpui::test]
     fn a_link_card_takes_the_keyboard(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
+        cx.update(crate::app::init_keyboard);
         let clicks = Rc::new(Cell::new(0));
         let (_, cx) = {
             let clicks = Rc::clone(&clicks);
-            cx.add_window_view(move |window, cx| {
-                let host = cx.new(|_| Host(clicks));
-                Root::new(host, window, cx)
-            })
+            cx.add_window_view(move |_, _| Host(clicks))
         };
         draw(cx);
         assert!(
@@ -962,19 +956,15 @@ mod tests {
     /// - `HyperlinkButton` takes keyboard focus, shows focus ring, and activates on Enter/Space.
     #[gpui::test]
     fn native_winui_card_geometry_section_header_wrap_and_hyperlink(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut host_entity = None;
+        cx.update(crate::app::init_keyboard);
         let clicks = Rc::new(Cell::new(0));
         let clicks_for_host = Rc::clone(&clicks);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| GroupHost {
-                shown: true,
-                width: 600.0,
-                hyperlink_clicks: clicks_for_host,
-            });
-            host_entity = Some(host.clone());
-            Root::new(host, window, cx)
+        let (host, cx) = cx.add_window_view(|_, _| GroupHost {
+            shown: true,
+            width: 600.0,
+            hyperlink_clicks: clicks_for_host,
         });
+        let host_entity = Some(host);
         draw(cx);
 
         // Parent rows carry no hairline guide; dependent child rows carry one under the icon.
@@ -1176,14 +1166,9 @@ mod tests {
     /// while cards using `.disabled(bool)` still run their greyed fade cleanly when toggled.
     #[gpui::test]
     fn settled_card_fast_path_and_disabled_fade(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
         cx.update(|cx| cx.set_reduce_motion(false));
-        let mut host_entity = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| DisabledCardHost { disabled: false });
-            host_entity = Some(host.clone());
-            Root::new(host, window, cx)
-        });
+        let (host, cx) = cx.add_window_view(|_, _| DisabledCardHost { disabled: false });
+        let host_entity = Some(host);
         draw(cx);
         assert!(cx.debug_bounds("settled-card").is_some());
         assert!(cx.debug_bounds("toggle-card").is_some());

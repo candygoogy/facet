@@ -8,7 +8,9 @@ use gpui::{
     SharedString, Styled as _, div, px,
 };
 
-use super::{Model, open_off_thread, setting_selector, status_dot, switch_card};
+use super::{
+    Model, open_off_thread, setting_selector, status_dot, switch_card, switch_card_disabled,
+};
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CardGroup, SummaryCard, summary_tile};
 use crate::widgets::controls::PushButton;
@@ -84,7 +86,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 "Text recognition",
                 |s| s.text.enabled,
                 |s, v| s.text.enabled = v,
-                false,
                 cx,
             )
             .icon(glyph::FONT)
@@ -92,7 +93,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         )
         // The extractor's switches mean nothing while recognition is off: they fold away.
         .row_if(
-            switch_card(
+            switch_card_disabled(
                 model,
                 "text.extractor_auto_copy",
                 "Automatically copy text",
@@ -106,7 +107,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             enabled,
         )
         .row_if(
-            switch_card(
+            switch_card_disabled(
                 model,
                 "text.extractor_remove_line_breaks",
                 "Remove line breaks",

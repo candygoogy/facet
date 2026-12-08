@@ -33,7 +33,6 @@ use gpui::{
     KeystrokeEvent, Modifiers, MouseButton, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
-use gpui_base::{Transition, transition};
 use snip_geometry::design::keycap;
 use snip_geometry::design::menu;
 use snip_ipc::{Reply, Request};
@@ -41,7 +40,7 @@ use snip_settings::{MenuKeys, ModeName};
 use tracing::warn;
 
 use crate::client::{CoreLink, SettingsStore};
-use crate::theme::{RADIUS_CONTROL, RADIUS_SURFACE, TypeRamp as _, palette};
+use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::controls::{
     ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_surface, accent_veil, focus_ring,
     shows_focus,
@@ -53,7 +52,7 @@ use crate::widgets::icon::glyph::{ADD, CHEVRON_DOWN, MORE};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, keys_of};
 use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
-use crate::widgets::motion::{hover_fade, set_hover};
+use crate::widgets::motion::{Transition, hover_fade, set_hover, transition};
 use crate::widgets::scene::{SCENE_H, SelectionScene};
 use crate::widgets::segmented::{Segment, Segmented};
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
@@ -166,22 +165,22 @@ const MORE_NAME: &str = "More options";
 const FADE_IN: Duration = crate::widgets::motion::FAST;
 /// Top border thickness of Home's unified `LayerOnMicaBaseAlt` sheet.
 const SHEET_BORDER_T: f32 = 1.0;
-/// Balanced command bar height inside the top of Home's unified sheet (10 px top and bottom
+/// Balanced command bar height inside the top of Home's unified sheet (6 px top and bottom
 /// breathing room around 32 px controls so every control lands on exact integer DIPs).
-pub const BAR_H: f32 = 52.0;
+pub const BAR_H: f32 = 44.0;
 /// Bottom hairline divider separating the command bar from the stage below.
 const BAR_DIVIDER_H: f32 = 1.0;
-/// Home's default and minimum height in DIPs: 458 DIPs of unified sheet (1 px top border +
-/// 52-DIP command bar + 1 px divider + 404-DIP stage) plus the integrated 38-DIP title bar
-/// when [`NATIVE_CAPTION`] is enabled (`496` DIPs).
-pub const HOME_HEIGHT: f32 = 458.0
+/// Home's default and minimum height in DIPs: 450 DIPs of unified sheet (1 px top border +
+/// 44-DIP command bar + 1 px divider + 404-DIP stage) plus the integrated 32-DIP title bar
+/// when [`NATIVE_CAPTION`] is enabled (`482` DIPs).
+pub const HOME_HEIGHT: f32 = 450.0
     + if NATIVE_CAPTION {
         TITLE_BAR_HEIGHT
     } else {
         0.0
     };
-/// Total chrome height above the stage (integrated 38-DIP title bar + 1 px sheet top border +
-/// 52-DIP command bar + 1 px divider).
+/// Total chrome height above the stage (integrated 32-DIP title bar + 1 px sheet top border +
+/// 44-DIP command bar + 1 px divider = `78` DIPs).
 const TOP_CHROME: f32 = if NATIVE_CAPTION {
     TITLE_BAR_HEIGHT + SHEET_BORDER_T + BAR_H + BAR_DIVIDER_H
 } else {
@@ -231,9 +230,9 @@ pub const FINISH_SETUP_SELECTOR: &str = "home-finish-setup";
 pub const NEW_KEY_SELECTOR: &str = "home-keys-here";
 /// See [`NEW_SELECTOR`]: the InfoBar as it slides, coming or going.
 pub const INFO_BAR_SELECTOR: &str = "home-info-bar";
-/// See [`NEW_SELECTOR`]: Home's unified `LayerOnMicaBaseAlt` sheet under the 38-DIP title bar.
+/// See [`NEW_SELECTOR`]: Home's unified `LayerOnMicaBaseAlt` sheet under the 32-DIP title bar.
 pub const SHEET_SELECTOR: &str = "home-sheet";
-/// See [`NEW_SELECTOR`]: Home's 52-DIP command bar inside the top of the unified sheet.
+/// See [`NEW_SELECTOR`]: Home's 44-DIP command bar inside the top of the unified sheet.
 pub const COMMAND_BAR_SELECTOR: &str = "home-command-bar";
 
 /// Test lookup of the stage's keycaps for `shortcut` (`Win+Shift+S`, `PrtScn`).
@@ -629,6 +628,9 @@ impl Home {
             }) => (None, Some(paused), Some(first_run_done)),
             _ => (Some(SharedString::from(NOT_RUNNING)), None, None),
         };
+        if let Some(done) = setup_done {
+            crate::app::note_setup_status(done, cx);
+        }
         if self.problem == problem && self.paused == paused && self.setup_done == setup_done {
             return;
         }
@@ -642,17 +644,22 @@ impl Home {
         );
     }
 
+    /// Current shortcut pause state reported by Core (`None` until first reply).
+    pub(crate) fn paused(&self) -> Option<bool> {
+        self.paused
+    }
+
     /// Tells Home whether it owns the window's TitleBar (`false` when hosted by `MainWindow`).
     pub(crate) fn set_own_title_bar(&mut self, own: bool) {
         self.own_title_bar = own;
     }
 
-    /// The subtle `…` (More) button for Home's compact 38-DIP integrated title bar.
+    /// The compact `32×28` `…` (More) button for Home's 32-DIP integrated title bar.
     pub(crate) fn title_more(&self, cx: &mut Context<Self>) -> AnyElement {
-        self.more_button(cx)
+        self.more_button(true, cx)
     }
 
-    /// Home's balanced 52-DIP command bar inside the top of the unified `LayerOnMicaBaseAlt`
+    /// Home's balanced 44-DIP command bar inside the top of the unified `LayerOnMicaBaseAlt`
     /// sheet: `[+ New v]` + `[Rect | Win | Full | Freeform]` on the left, open breathing space
     /// in the middle, and lifted `[No delay v]` right-aligned on the right (separated from the
     /// stage below by a whisper-light 1 px divider).
@@ -677,7 +684,7 @@ impl Home {
         });
         let new = self.new_button(window, cx);
         let delay = self.delay_combo(cx);
-        let fallback_more = (!NATIVE_CAPTION).then(|| self.more_button(cx));
+        let fallback_more = (!NATIVE_CAPTION).then(|| self.more_button(false, cx));
         div()
             .flex()
             .flex_none()
@@ -685,7 +692,7 @@ impl Home {
             .h(px(BAR_H))
             .px(px(16.0))
             .items_center()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .debug_selector(|| COMMAND_BAR_SELECTOR.into())
             .child(new)
             .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes))
@@ -806,15 +813,18 @@ impl Home {
     }
 
     /// The "…" menu: the tray's Shortcuts switch (pauses or resumes them; the menu stays
-    /// open as it turns), and Settings.
-    fn more_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// open as it turns), and Settings. When hosted in the 32-DIP title bar (`in_title_bar`),
+    /// uses compact `32×28` sizing (`14 px` glyph) and inactive-window dimming.
+    fn more_button(&self, in_title_bar: bool, cx: &mut Context<Self>) -> AnyElement {
         let home = cx.entity().downgrade();
         let paused = self.paused;
         let open_settings = Rc::clone(&self.open_settings);
         let core = Arc::clone(&self.core);
-        MenuButton::new("more", MORE, MORE_NAME)
-            .focus(&self.more_focus)
-            .debug_selector(|| MORE_SELECTOR.into())
+        let mut btn = MenuButton::new("more", MORE, MORE_NAME).focus(&self.more_focus);
+        if in_title_bar {
+            btn = btn.compact().dim_when_inactive();
+        }
+        btn.debug_selector(|| MORE_SELECTOR.into())
             .facet_menu(Anchor::TopRight, menu::MORE_WIDTH, move |cx| {
                 let toggle = home.clone();
                 let open = Rc::clone(&open_settings);
@@ -866,22 +876,13 @@ impl Home {
     }
 
     /// The delay, as a Facet drop-down opening over its field with a sweeping dial and an
-    /// armed accent wash while a delay is set.
+    /// armed accent wash while a delay is set. Items are built lazily only while the list is open.
     fn delay_combo(&self, cx: &mut Context<Self>) -> AnyElement {
         let secs = self.delay_seconds();
+        let label = DELAYS
+            .get(self.delay_ix)
+            .map(|(_, label)| SharedString::new_static(label));
         let home = cx.entity().downgrade();
-        let items: Vec<MenuItem> = DELAYS
-            .iter()
-            .enumerate()
-            .map(|(ix, (s, label))| {
-                let home = home.clone();
-                MenuItem::new(*label)
-                    .dial(delay_fraction(*s))
-                    .on_select(move |_, cx| {
-                        let _ = home.update(cx, |h, cx| h.choose_delay(ix, cx));
-                    })
-            })
-            .collect();
         FacetSelect::new("home-delay", DELAY_NAME)
             .quiet()
             .lifted()
@@ -891,7 +892,20 @@ impl Home {
             .armed(secs > 0)
             .dial(delay_fraction(secs))
             .test_selector(DELAY_SELECTOR)
-            .items(items)
+            .lazy_items(label, move |_| {
+                DELAYS
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, (s, label))| {
+                        let home = home.clone();
+                        MenuItem::new(*label)
+                            .dial(delay_fraction(*s))
+                            .on_select(move |_, cx| {
+                                let _ = home.update(cx, |h, cx| h.choose_delay(ix, cx));
+                            })
+                    })
+                    .collect()
+            })
             .into_any_element()
     }
 
@@ -1296,8 +1310,9 @@ impl Render for Home {
         let stage = self.stage(window, cx);
         let title_bar = (self.own_title_bar && NATIVE_CAPTION)
             .then(|| TitleBar::new("home-title-bar", "Facet").trailing(self.title_more(cx)));
-        // Unified Plane-2 `LayerOnMicaBaseAlt` sheet right under the 38-DIP Mica Alt title bar,
-        // holding both the 52-DIP command bar and the stage with clean 8 px top corners.
+        // Unified Plane-2 `LayerOnMicaBaseAlt` sheet right under the 32-DIP Mica Alt title bar,
+        // holding both the 44-DIP command bar and the stage flush edge-to-edge (no top corner
+        // cutouts carved into the window edges).
         let sheet = div()
             .flex()
             .flex_col()
@@ -1305,7 +1320,6 @@ impl Render for Home {
             .min_h_0()
             .w_full()
             .bg(p.layer)
-            .rounded_t(px(RADIUS_SURFACE))
             .border_t_1()
             .border_color(p.layer_stroke)
             .when(!p.high_contrast, |this| {
@@ -1413,7 +1427,7 @@ mod tests {
 
     #[test]
     fn stage_fits_hero_block_under_info_bar_at_default_height() {
-        assert_eq!(HOME_HEIGHT, 496.0);
+        assert_eq!(HOME_HEIGHT, 482.0);
         assert_eq!(STAGE_H, 404.0);
         const {
             assert!(BLOCK_TOP_UNDER_BAR + BLOCK_H <= STAGE_H);

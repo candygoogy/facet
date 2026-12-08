@@ -44,6 +44,8 @@ pub struct MenuButton {
     kind: MenuButtonKind,
     glyph: &'static str,
     glyph_size: f32,
+    compact: bool,
+    dim_inactive: bool,
     name: SharedString,
     open: bool,
     /// The keyboard focus's handle, when its owner keeps it (to focus the button itself).
@@ -63,6 +65,8 @@ impl MenuButton {
             kind: MenuButtonKind::Subtle,
             glyph: code,
             glyph_size: 16.0,
+            compact: false,
+            dim_inactive: false,
             name: name.into(),
             open: false,
             focus: None,
@@ -74,6 +78,23 @@ impl MenuButton {
     /// owner can put the focus back on it.
     pub fn focus(mut self, handle: &FocusHandle) -> MenuButton {
         self.focus = Some(handle.clone());
+        self
+    }
+
+    /// Compact `32×28` title-bar button size (`14 px` glyph) centred cleanly inside a `32`-DIP
+    /// WinUI 3 title bar alongside `40×28` Back and `46×32` caption buttons.
+    pub fn compact(mut self) -> MenuButton {
+        self.compact = true;
+        if self.kind != MenuButtonKind::SplitAccent {
+            self.glyph_size = 14.0;
+        }
+        self
+    }
+
+    /// Dims the button's glyph to [`crate::widgets::title_bar::DEACTIVATED_OPACITY`] (`0.5`)
+    /// when the window is inactive (unless hovered, pressed, or open), matching title-bar chrome.
+    pub fn dim_when_inactive(mut self) -> MenuButton {
+        self.dim_inactive = true;
         self
     }
 
@@ -334,13 +355,28 @@ impl RenderOnce for MenuButton {
         } else {
             text
         };
+        let glyph_alpha = if self.dim_inactive
+            && !window.is_window_active()
+            && !hovered
+            && !is_pressed
+            && !open
+        {
+            crate::widgets::title_bar::DEACTIVATED_OPACITY
+        } else {
+            1.0
+        };
+        let height = if self.compact && self.kind != MenuButtonKind::SplitAccent {
+            28.0
+        } else {
+            32.0
+        };
         self.base
             .relative()
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
-            .h(px(32.0))
+            .h(px(height))
             .map(|this| match self.kind {
                 MenuButtonKind::Subtle | MenuButtonKind::Standard => {
                     this.w(px(32.0)).rounded(px(radius))
@@ -406,7 +442,8 @@ impl RenderOnce for MenuButton {
             })
             .child(
                 glyph(self.glyph, self.glyph_size)
-                    .when(chevron_y != 0.0, |this| this.relative().top(px(chevron_y))),
+                    .when(chevron_y != 0.0, |this| this.relative().top(px(chevron_y)))
+                    .when(glyph_alpha < 1.0, |this| this.opacity(glyph_alpha)),
             )
             .children(self.children)
             .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))

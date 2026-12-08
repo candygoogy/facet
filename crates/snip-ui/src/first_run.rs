@@ -29,7 +29,6 @@ use gpui::{
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
     Subscription, Window, div, px,
 };
-use gpui_base::{Transition, transition};
 use snip_settings::{Edit, Settings};
 use tracing::warn;
 
@@ -45,7 +44,7 @@ use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::{AppIcon, glyph};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, keys_of_shortcut};
-use crate::widgets::motion::{Fold, HOVER_FADE, decelerate, kept};
+use crate::widgets::motion::{Fold, HOVER_FADE, Transition, decelerate, kept, transition};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
@@ -95,7 +94,7 @@ const BASE_HEIGHT: f32 = 682.0;
 /// The header's height: 28 above, the title (36) and its two lines (40), 20 below.
 const HEADER_H: f32 = 124.0;
 
-/// The window's height for `s`: the page fits it without scrolling (including the 38-DIP
+/// The window's height for `s`: the page fits it without scrolling (including the 32-DIP
 /// integrated WinUI 3 title bar when [`NATIVE_CAPTION`] is enabled).
 pub fn window_height(s: &Settings) -> f32 {
     #[allow(clippy::cast_precision_loss)]

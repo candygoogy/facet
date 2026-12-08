@@ -14,7 +14,7 @@ use gpui::{
 use snip_settings::{ImageFormat, MagnifierMode, ModeName, PickerCopyFormat, Settings, StartTool};
 use std::path::{Component, Path, PathBuf};
 
-use super::{Model, SELECT_WIDTH, setting_selector, switch_card};
+use super::{Model, SELECT_WIDTH, setting_selector, switch_card, switch_card_disabled};
 use crate::home::{MODES, mode_icon};
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CardGroup, SettingsCard, SummaryCard, section_header, summary_tile};
@@ -57,7 +57,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let s = m.settings();
     let sh = &s.screenshots;
     let ctrl_lens = sh.selection_magnifier == MagnifierMode::Ctrl;
-    let record_key = super::spaced(&s.shortcuts.record.to_string());
 
     let capture = vec![
         switch_card(
@@ -66,7 +65,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             "Quick mark-up",
             |s| s.screenshots.quick_markup,
             |s, v| s.screenshots.quick_markup = v,
-            false,
             cx,
         )
         .icon(glyph::EDIT)
@@ -78,13 +76,10 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             "Combined capture mode",
             |s| s.screenshots.unified_overlay,
             |s, v| s.screenshots.unified_overlay = v,
-            false,
             cx,
         )
         .icon(glyph::CAMERA)
-        .description(format!(
-            "Select an area first, then copy, mark up, scan text or record it. {record_key} records as soon as you select an area."
-        ))
+        .description(m.combined_capture_description())
         .wrap_description()
         .into_any_element(),
         SettingsCard::new("screenshots.mode.card", "Snipping area")
@@ -124,7 +119,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             // Only Ctrl's lens slows the pointer: the row folds away in the other modes.
             .row_if(
-                switch_card(
+                switch_card_disabled(
                     model,
                     "screenshots.magnifier_slow_pointer",
                     "Slow the pointer while magnifying",
@@ -144,7 +139,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             "Land edges on borders",
             |s| s.screenshots.magnetic_edges,
             |s, v| s.screenshots.magnetic_edges = v,
-            false,
             cx,
         )
         .icon(SNAP_BORDERS_GLYPH)
@@ -175,7 +169,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 "Automatically save original screenshots",
                 |s| s.screenshots.auto_save,
                 |s, v| s.screenshots.auto_save = v,
-                false,
                 cx,
             )
             .icon(glyph::SAVE)
@@ -208,7 +201,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 "Colour picker: copy on click",
                 |s| s.screenshots.picker_copy_on_click,
                 |s, v| s.screenshots.picker_copy_on_click = v,
-                false,
                 cx,
             )
             .icon(glyph::EYEDROPPER)
@@ -249,7 +241,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             "Show \u{201c}copied\u{201d} messages",
             |s| s.screenshots.copied_toast,
             |s, v| s.screenshots.copied_toast = v,
-            false,
             cx,
         )
         .icon(glyph::BELL)
@@ -263,7 +254,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             "Capture sound",
             |s| s.screenshots.sound,
             |s, v| s.screenshots.sound = v,
-            false,
             cx,
         )
         .icon(glyph::VOLUME)
@@ -278,7 +268,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             "Automatically copy changes",
             |s| s.screenshots.auto_copy_edits,
             |s, v| s.screenshots.auto_copy_edits = v,
-            false,
             cx,
         )
         .icon(glyph::COPY)
@@ -290,7 +279,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 }
 
 /// The folder as a title: its last two parts, `Pictures › Screenshots`.
-fn folder_title(path: &str) -> String {
+pub(super) fn folder_title(path: &str) -> String {
     let mut prev2 = None;
     let mut prev1 = None;
     for c in Path::new(path).components() {
@@ -315,24 +304,20 @@ fn folder_title(path: &str) -> String {
 fn folder_summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let sh = &m.settings().screenshots;
     let custom = !sh.folder.is_empty();
-    let path: String = if custom {
-        sh.folder.clone()
-    } else {
-        m.windows_folder().to_owned()
-    };
-    let format = FORMATS
-        .iter()
-        .find(|(f, _)| *f == sh.format)
-        .map_or("PNG", |(_, name)| name);
+    let (title, path) = m.screenshots_folder_display();
     let line: SharedString = if sh.auto_save {
-        format!("Saved here as {format}, as well as copied").into()
+        match sh.format {
+            ImageFormat::Png => SharedString::new_static("Saved here as PNG, as well as copied"),
+            ImageFormat::Jpg => SharedString::new_static("Saved here as JPG, as well as copied"),
+        }
     } else {
-        "Auto-save is off: screenshots are only copied".into()
+        SharedString::new_static("Auto-save is off: screenshots are only copied")
     };
     folder_card(
         model,
         FolderCard {
             key: "screenshots.folder",
+            title,
             path,
             custom,
             line,
@@ -348,8 +333,10 @@ pub(super) struct FolderCard {
     /// The folder's setting (`screenshots.folder`); Change is found by tests under it,
     /// "…" under it with `_more`.
     pub key: &'static str,
+    /// Cached summary title (`Pictures › Screenshots`).
+    pub title: SharedString,
     /// The folder shown: the setting's, or the Windows folder while it is empty.
-    pub path: String,
+    pub path: SharedString,
     /// The setting names a folder of the user's own.
     pub custom: bool,
     /// The line under the title, over the full path.
@@ -366,6 +353,7 @@ pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard, cx: &App) -> 
     let p = palette(cx);
     let FolderCard {
         key,
+        title,
         path,
         custom,
         line,
@@ -373,35 +361,33 @@ pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard, cx: &App) -> 
         clear,
     } = card;
     let browse = model.clone();
-    SummaryCard::new(
-        ElementId::from((ElementId::from(key), "summary")),
-        folder_title(&path),
-    )
-    .lead(summary_tile(glyph::FOLDER, cx))
-    .setting_selector_suffix(key, ".summary")
-    .description(
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .child(div().truncate().child(line))
-            .child(
-                div()
-                    .truncate()
-                    .type_caption()
-                    .text_color(p.text_tertiary)
-                    .child(SharedString::from(path.clone())),
-            ),
-    )
-    .child(
-        // `AutoSaveLocationButton`.
-        PushButton::new("folder-change")
-            .label("Change")
-            .setting_selector(key)
-            .on_click(move |_, _, cx| choose_folder(&browse, set, cx)),
-    )
-    .child(folder_more(model, key, custom, PathBuf::from(path), clear))
-    .into_any_element()
+    let more_path = path.clone();
+    SummaryCard::new(ElementId::from((ElementId::from(key), "summary")), title)
+        .lead(summary_tile(glyph::FOLDER, cx))
+        .setting_selector_suffix(key, ".summary")
+        .description(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(div().truncate().child(line))
+                .child(
+                    div()
+                        .truncate()
+                        .type_caption()
+                        .text_color(p.text_tertiary)
+                        .child(path),
+                ),
+        )
+        .child(
+            // `AutoSaveLocationButton`.
+            PushButton::new("folder-change")
+                .label("Change")
+                .setting_selector(key)
+                .on_click(move |_, _, cx| choose_folder(&browse, set, cx)),
+        )
+        .child(folder_more(model, key, custom, more_path, clear))
+        .into_any_element()
 }
 
 /// "…" beside Change: Facet's unified menu, with "Use the Windows folder" (for a folder of
@@ -410,7 +396,7 @@ fn folder_more(
     model: &Entity<Model>,
     key: &'static str,
     custom: bool,
-    path: PathBuf,
+    path: SharedString,
     clear: fn(&mut Settings),
 ) -> AnyElement {
     let model = model.clone();
@@ -423,7 +409,7 @@ fn folder_more(
             move |_| {
                 let reset = model.clone();
                 let open = model.clone();
-                let path = path.clone();
+                let path = PathBuf::from(path.as_ref());
                 vec![
                     MenuEntry::Item(
                         MenuItem::new("Open folder")
@@ -456,7 +442,8 @@ fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
     }
 }
 
-/// A Facet drop-down bound to one setting, opening directly over its field.
+/// A Facet drop-down bound to one setting, opening directly over its field. Items are built
+/// lazily only while the list is open (zero `Vec<MenuItem>` / closure allocations while closed).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
     model: &Entity<Model>,
@@ -470,27 +457,30 @@ pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
     disabled: bool,
 ) -> FacetSelect {
     let selected = options.iter().position(|(v, _)| *v == current);
-    let items: Vec<MenuItem> = options
-        .iter()
-        .map(|(v, label)| {
-            let value = *v;
-            let model = model.clone();
-            let mut item = MenuItem::new(*label).on_select(move |_, cx| {
-                model.update(cx, |m, cx| m.set(move |s| set(s, value), cx));
-            });
-            if let Some(icon) = svg_for {
-                item = item.svg(icon(value));
-            }
-            item
-        })
-        .collect();
+    let label = selected.map(|ix| SharedString::new_static(options[ix].1));
+    let model = model.clone();
     FacetSelect::new(key, title)
         .width(SELECT_WIDTH)
         .selected(selected)
         .disabled(disabled)
         .setting_selector(key)
         .when_some(placeholder, |this, p| this.placeholder(p))
-        .items(items)
+        .lazy_items(label, move |_| {
+            options
+                .iter()
+                .map(|(v, label)| {
+                    let value = *v;
+                    let model = model.clone();
+                    let mut item = MenuItem::new(*label).on_select(move |_, cx| {
+                        model.update(cx, |m, cx| m.set(move |s| set(s, value), cx));
+                    });
+                    if let Some(icon) = svg_for {
+                        item = item.svg(icon(value));
+                    }
+                    item
+                })
+                .collect()
+        })
 }
 
 /// Asks for a folder with Windows' folder picker and makes it the save folder (`set`).

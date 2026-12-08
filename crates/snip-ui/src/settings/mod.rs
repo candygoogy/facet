@@ -18,7 +18,7 @@ mod screenshots;
 mod shortcuts;
 mod text;
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,10 +30,8 @@ use gpui::{
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use gpui_base::{Transition, transition};
-use gpui_component::v_flex;
 use snip_ipc::{Always, Reply, Request};
-use snip_settings::Settings;
+use snip_settings::{Settings, Shortcut};
 use snip_win::RegistryStore;
 use tracing::warn;
 
@@ -46,7 +44,7 @@ use crate::widgets::controls::Toggle;
 use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::Tile;
 use crate::widgets::info_bar::{InfoBar, Severity};
-use crate::widgets::motion::{Fold, kept};
+use crate::widgets::motion::{Fold, Transition, kept, transition};
 use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill, NavSelection};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
@@ -200,7 +198,9 @@ fn title_block(page: Page, cx: &App) -> Div {
 
 /// The column of a page's cards.
 fn cards_column(body: Vec<AnyElement>) -> Div {
-    v_flex()
+    div()
+        .flex()
+        .flex_col()
         .w_full()
         .max_w(px(PAGE_MAX_W))
         .px(px(PAGE_PAD_X))
@@ -226,6 +226,13 @@ fn page_tile(page: Page) -> Tile {
 pub fn nav_selector(page: Page) -> String {
     format!("settings-nav-{}", page.word())
 }
+
+/// Cached derived display strings for a folder summary card: `(source_path, title, path)`.
+type FolderCache = RefCell<Option<(String, SharedString, SharedString)>>;
+
+/// Cached derived descriptions keyed by `settings.shortcuts.record`:
+/// `(record_shortcut, combined_capture_desc, recording_enabled_desc)`.
+type RecordKeyCache = RefCell<Option<(Shortcut, SharedString, SharedString)>>;
 
 /// The settings, Core's state and what the pages show besides.
 pub(crate) struct Model {
@@ -258,6 +265,12 @@ pub(crate) struct Model {
     windows_folder: OnceCell<String>,
     /// The Screen Recordings folder in Videos, read the first time it is shown.
     recordings_folder: OnceCell<String>,
+    /// Cached `(title, path)` for the Screenshots folder summary card.
+    screenshots_folder_cache: FolderCache,
+    /// Cached `(title, path)` for the Recordings folder summary card.
+    recordings_folder_cache: FolderCache,
+    /// Cached formatted descriptions referencing `settings.shortcuts.record`.
+    record_key_cache: RecordKeyCache,
     /// About: why the log folder or the licences could not be opened.
     logs_note: Option<SharedString>,
     licences_note: Option<SharedString>,
@@ -301,6 +314,9 @@ impl Model {
             languages_asked: false,
             windows_folder: OnceCell::new(),
             recordings_folder: OnceCell::new(),
+            screenshots_folder_cache: RefCell::new(None),
+            recordings_folder_cache: RefCell::new(None),
+            record_key_cache: RefCell::new(None),
             logs_note: None,
             licences_note: None,
             version_copied: None,
@@ -373,10 +389,7 @@ impl Model {
             Ok((settings, wrote)) => {
                 self.store.settle(Some(settings), &self.queued);
                 self.problem = None;
-                if wrote {
-                    self.store.tell_changed();
-                }
-                self.status_after_change(cx);
+                self.status_after_change(wrote, cx);
             }
             Err(e) => {
                 self.store.settle(None, &self.queued);
@@ -392,17 +405,18 @@ impl Model {
         self.problem = Some(format!("Couldn\u{2019}t save the change: {e}").into());
     }
 
-    /// Tells Core the settings changed and asks its state after, off the UI thread. The
-    /// store has told Core already, from a thread of its own; telling again here, before
-    /// asking, makes the state the one after the change (Core re-reads the file; a second
-    /// read finds nothing new).
-    fn status_after_change(&mut self, cx: &mut Context<Self>) {
+    /// Tells Core the settings changed (once, only when the write actually modified the file)
+    /// and asks its state after, off the UI thread on GPUI's background pool (no extra OS
+    /// thread spawn or redundant `SettingsChanged` pipe round-trip).
+    fn status_after_change(&mut self, notify_core: bool, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
             let status = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = core.send(Request::SettingsChanged);
+                    if notify_core {
+                        let _ = core.send(Request::SettingsChanged);
+                    }
                     core.status()
                 })
                 .await;
@@ -464,6 +478,9 @@ impl Model {
                 Vec::new(),
             ),
         };
+        if let Some(done) = setup_done {
+            crate::app::note_setup_status(done, cx);
+        }
         if self.hook_alive == hook_alive
             && self.paused == paused
             && self.answered == answered
@@ -600,6 +617,70 @@ impl Model {
                     "Videos > Screen Recordings".to_owned()
                 })
         })
+    }
+
+    /// Cached `(title, path)` for a folder summary card, recomputed only when the folder
+    /// path changes (zero `Path::components()` / `String` allocations on repeat renders).
+    fn cached_folder_display(cache: &FolderCache, source: &str) -> (SharedString, SharedString) {
+        if let Some((cached_src, title, path)) = cache.borrow().as_ref()
+            && cached_src == source
+        {
+            return (title.clone(), path.clone());
+        }
+        let title: SharedString = screenshots::folder_title(source).into();
+        let path: SharedString = source.to_owned().into();
+        *cache.borrow_mut() = Some((source.to_owned(), title.clone(), path.clone()));
+        (title, path)
+    }
+
+    /// Cached `(title, path)` for the Screenshots folder summary card.
+    pub(super) fn screenshots_folder_display(&self) -> (SharedString, SharedString) {
+        let custom = &self.settings().screenshots.folder;
+        let source = if custom.is_empty() {
+            self.windows_folder()
+        } else {
+            custom.as_str()
+        };
+        Self::cached_folder_display(&self.screenshots_folder_cache, source)
+    }
+
+    /// Cached `(title, path)` for the Recordings folder summary card.
+    pub(super) fn recordings_folder_display(&self) -> (SharedString, SharedString) {
+        let custom = &self.settings().recording.folder;
+        let source = if custom.is_empty() {
+            self.recordings_folder()
+        } else {
+            custom.as_str()
+        };
+        Self::cached_folder_display(&self.recordings_folder_cache, source)
+    }
+
+    fn record_key_descriptions(&self) -> (SharedString, SharedString) {
+        let current = self.settings().shortcuts.record;
+        if let Some((cached, combined, enabled)) = self.record_key_cache.borrow().as_ref()
+            && *cached == current
+        {
+            return (combined.clone(), enabled.clone());
+        }
+        let record_key = spaced(&current.to_string());
+        let combined: SharedString = format!(
+            "Select an area first, then copy, mark up, scan text or record it. {record_key} records as soon as you select an area."
+        )
+        .into();
+        let enabled: SharedString =
+            format!("Off hides recording and leaves {record_key} to Windows").into();
+        *self.record_key_cache.borrow_mut() = Some((current, combined.clone(), enabled.clone()));
+        (combined, enabled)
+    }
+
+    /// Cached description for `screenshots.unified_overlay` (avoids per-frame `format!`).
+    pub(super) fn combined_capture_description(&self) -> SharedString {
+        self.record_key_descriptions().0
+    }
+
+    /// Cached description for `recording.enabled` (avoids per-frame `format!`).
+    pub(super) fn recording_enabled_description(&self) -> SharedString {
+        self.record_key_descriptions().1
     }
 }
 
@@ -809,7 +890,9 @@ impl SettingsWindow {
     /// the pointer.
     fn leaving_page(&self, leaving: &LeavingPage, opacity: f32, cx: &App) -> AnyElement {
         let page = shown_pages().nth(leaving.ix).unwrap_or(Page::General);
-        v_flex()
+        div()
+            .flex()
+            .flex_col()
             .id(("settings-page-leaving", leaving.ix))
             .absolute()
             .inset_0()
@@ -877,12 +960,14 @@ impl SettingsWindow {
                     .into_any_element()
             }
         };
-        v_flex()
+        div()
+            .flex()
+            .flex_col()
             .id("settings-nav")
             .flex_none()
             .w(px(NAV_WIDTH))
             .h_full()
-            .pt(px(6.0))
+            .pt(px(8.0))
             .px(px(10.0))
             .on_key_down(cx.listener(Self::on_nav_key))
             .child(
@@ -1025,7 +1110,9 @@ impl Render for SettingsWindow {
         // Plane 2: elevated content layer (`LayerOnMicaBaseAltFillColorDefault`) lifting cleanly
         // off the transparent Mica Alt title bar + sidebar with an 8 px top-left corner and a
         // subtle 1 px top specular highlight (omitted in High Contrast).
-        let layer = v_flex()
+        let layer = div()
+            .flex()
+            .flex_col()
             .relative()
             .flex_1()
             .min_w_0()
@@ -1130,8 +1217,25 @@ pub(crate) fn open_off_thread(address: &'static str, what: &'static str, cx: &Ap
         .detach();
 }
 
-/// A card whose switch is bound to one setting.
+/// A card whose switch is bound to one always-enabled setting (skips keyed `"greyed"`
+/// animation state on both [`SettingsCard`] and [`Toggle`]).
 pub(crate) fn switch_card(
+    model: &Entity<Model>,
+    key: &'static str,
+    title: &'static str,
+    get: fn(&Settings) -> bool,
+    set: fn(&mut Settings, bool),
+    cx: &App,
+) -> SettingsCard {
+    let on = get(model.read(cx).settings());
+    let model = model.clone();
+    SettingsCard::new(key, title).child(switch_opt(key, title, on, None, move |v, cx| {
+        model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
+    }))
+}
+
+/// A card whose switch is bound to a dependent setting that may disable and grey out.
+pub(crate) fn switch_card_disabled(
     model: &Entity<Model>,
     key: &'static str,
     title: &'static str,
@@ -1144,7 +1248,7 @@ pub(crate) fn switch_card(
     let model = model.clone();
     SettingsCard::new(key, title)
         .disabled(disabled)
-        .child(switch(key, title, on, disabled, move |v, cx| {
+        .child(switch_opt(key, title, on, Some(disabled), move |v, cx| {
             model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
         }))
 }
@@ -1179,9 +1283,22 @@ pub(crate) fn switch(
     disabled: bool,
     changed: impl Fn(bool, &mut App) + 'static,
 ) -> Toggle {
-    Toggle::new(key, title)
+    switch_opt(key, title, on, Some(disabled), changed)
+}
+
+fn switch_opt(
+    key: &'static str,
+    title: &'static str,
+    on: bool,
+    disabled: Option<bool>,
+    changed: impl Fn(bool, &mut App) + 'static,
+) -> Toggle {
+    let toggle = Toggle::new(key, title)
         .checked(on)
-        .disabled(disabled)
         .setting_selector(key)
-        .on_change(move |v, _, cx| changed(v, cx))
+        .on_change(move |v, _, cx| changed(v, cx));
+    match disabled {
+        Some(d) => toggle.disabled(d),
+        None => toggle,
+    }
 }

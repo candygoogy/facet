@@ -12,11 +12,10 @@ use gpui::{
     Animation, AnimationExt as _, App, BoxShadow, ElementId, FontWeight, IntoElement,
     ParentElement as _, RenderOnce, SharedString, Styled as _, Window, div, px,
 };
-use gpui_base::{Transition, transition};
 use snip_geometry::design::keycap::{self, Cap};
 
 use crate::theme::{FONT_TEXT, Palette, TypeRamp as _, palette};
-use crate::widgets::motion::{FAST, decelerate};
+use crate::widgets::motion::{FAST, Transition, decelerate, transition};
 
 /// How long the listening dot takes to breathe out and in: the table's pulse, as the record
 /// bar's dot, the app's one kind of pulse (with animations off it holds full).
@@ -358,12 +357,7 @@ mod tests {
 
     #[gpui::test]
     fn listening_field_is_32_px_tall(cx: &mut gpui::TestAppContext) {
-        use gpui::AppContext as _;
-        cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|_| ListeningHost);
-            gpui_component::Root::new(host, window, cx)
-        });
+        let (_, cx) = cx.add_window_view(|_, _| ListeningHost);
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.refresh();
