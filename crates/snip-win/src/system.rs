@@ -4,6 +4,8 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use snip_geometry::{Layout, Monitor, MonitorId, Rect};
 use windows::Foundation::TypedEventHandler;
@@ -49,7 +51,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
-    GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+    GetDpiForSystem, GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{
@@ -60,8 +63,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
-    GetClipCursor, GetCursorInfo, GetForegroundWindow, GetMessageW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, RegisterClassW,
+    GetClipCursor, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, RegisterClassW,
+    SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SW_RESTORE,
     SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
@@ -261,33 +265,69 @@ impl AccentTextColors {
     }
 }
 
-/// Reads Windows' WinUI 3 accent text shades for `dark` mode in a single `UISettings` query.
-/// Falls back to Windows' default blue shades when `UISettings` is unavailable.
-pub fn accent_text_colors_for_theme(dark: bool) -> AccentTextColors {
-    let fallback = AccentTextColors::fallback(dark);
-    let Ok(settings) = UISettings::new() else {
-        return fallback;
+/// Reads Windows' WinUI 3 accent colour (as BGRA) and accent text shades for `dark` mode in
+/// a single `UISettings` query. Falls back to Windows' default blue when `UISettings` is
+/// unavailable.
+pub fn theme_accent_colors(dark: bool) -> ([u8; 4], AccentTextColors) {
+    let fallback_text = AccentTextColors::fallback(dark);
+    let fallback_bgra = if dark {
+        [0xFF, 0xC2, 0x4C, 0xFF]
+    } else {
+        [0xB8, 0x5F, 0x00, 0xFF]
     };
-    let read = |kind: UIColorType, def: [u8; 3]| -> [u8; 3] {
+    let Ok(settings) = UISettings::new() else {
+        return (fallback_bgra, fallback_text);
+    };
+    let read_rgb = |kind: UIColorType, def: [u8; 3]| -> [u8; 3] {
         settings
             .GetColorValue(kind)
             .map_or(def, |c| [c.R, c.G, c.B])
     };
+    let read_bgra_and_rgb = |kind: UIColorType, def_bgra: [u8; 4], def_rgb: [u8; 3]| {
+        settings
+            .GetColorValue(kind)
+            .map_or((def_bgra, def_rgb), |c| {
+                ([c.B, c.G, c.R, c.A], [c.R, c.G, c.B])
+            })
+    };
     if dark {
-        let light3 = read(UIColorType::AccentLight3, fallback.primary);
-        let light2 = read(UIColorType::AccentLight2, fallback.tertiary);
-        AccentTextColors {
-            primary: light3,
-            secondary: light3,
-            tertiary: light2,
-        }
+        let light3 = read_rgb(UIColorType::AccentLight3, fallback_text.primary);
+        let (bgra, light2) = read_bgra_and_rgb(
+            UIColorType::AccentLight2,
+            fallback_bgra,
+            fallback_text.tertiary,
+        );
+        (
+            bgra,
+            AccentTextColors {
+                primary: light3,
+                secondary: light3,
+                tertiary: light2,
+            },
+        )
     } else {
-        AccentTextColors {
-            primary: read(UIColorType::AccentDark2, fallback.primary),
-            secondary: read(UIColorType::AccentDark3, fallback.secondary),
-            tertiary: read(UIColorType::AccentDark1, fallback.tertiary),
-        }
+        let primary = read_rgb(UIColorType::AccentDark2, fallback_text.primary);
+        let secondary = read_rgb(UIColorType::AccentDark3, fallback_text.secondary);
+        let (bgra, tertiary) = read_bgra_and_rgb(
+            UIColorType::AccentDark1,
+            fallback_bgra,
+            fallback_text.tertiary,
+        );
+        (
+            bgra,
+            AccentTextColors {
+                primary,
+                secondary,
+                tertiary,
+            },
+        )
     }
+}
+
+/// Reads Windows' WinUI 3 accent text shades for `dark` mode in a single `UISettings` query.
+/// Falls back to Windows' default blue shades when `UISettings` is unavailable.
+pub fn accent_text_colors_for_theme(dark: bool) -> AccentTextColors {
+    theme_accent_colors(dark).1
 }
 
 /// Active Windows High Contrast system colours, each as `[r, g, b]`.
@@ -537,9 +577,76 @@ fn known_folder(id: &GUID, context: &'static str) -> Result<PathBuf, WinError> {
     Ok(PathBuf::from(text))
 }
 
+/// Fast display-topology fingerprint checked before serving the cached monitor [`Layout`].
+/// Detects monitor hotplug, resolution/arrangement changes, system DPI changes, and explicit
+/// [`invalidate_monitors_cache`] calls without invoking `QueryDisplayConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonitorFingerprint {
+    epoch: u64,
+    count: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dpi: u32,
+}
+
+struct CachedMonitors {
+    fingerprint: MonitorFingerprint,
+    layout: Layout,
+}
+
+static MONITORS_EPOCH: AtomicU64 = AtomicU64::new(0);
+static MONITORS_CACHE: Mutex<Option<CachedMonitors>> = Mutex::new(None);
+
+/// Invalidates the cached monitor [`Layout`] returned by [`monitors`]. Call this on
+/// `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, or whenever display HDR settings may have changed.
+pub fn invalidate_monitors_cache() {
+    MONITORS_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+fn monitor_fingerprint() -> MonitorFingerprint {
+    // SAFETY: plain read-only system metric queries.
+    unsafe {
+        MonitorFingerprint {
+            epoch: MONITORS_EPOCH.load(Ordering::Acquire),
+            count: GetSystemMetrics(SM_CMONITORS),
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            w: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            h: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            dpi: GetDpiForSystem(),
+        }
+    }
+}
+
 /// The monitors and their places on the virtual desktop, in physical pixels. Needs
 /// [`set_dpi_awareness`] first, or Windows reports scaled coordinates.
+///
+/// Results are cached against the display topology fingerprint and [`invalidate_monitors_cache`]
+/// epoch so repeated queries skip `EnumDisplayMonitors` and `QueryDisplayConfig`.
 pub fn monitors() -> Result<Layout, WinError> {
+    let fp = monitor_fingerprint();
+    {
+        let cache = crate::lock(&MONITORS_CACHE);
+        if let Some(cached) = cache.as_ref()
+            && cached.fingerprint == fp
+        {
+            return Ok(cached.layout.clone());
+        }
+    }
+    let layout = monitors_uncached()?;
+    if MONITORS_EPOCH.load(Ordering::Acquire) == fp.epoch {
+        let mut cache = crate::lock(&MONITORS_CACHE);
+        *cache = Some(CachedMonitors {
+            fingerprint: fp,
+            layout: layout.clone(),
+        });
+    }
+    Ok(layout)
+}
+
+fn monitors_uncached() -> Result<Layout, WinError> {
     let mut handles: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback only pushes to `handles`, which outlives the call.
     let listed = unsafe {
@@ -780,12 +887,51 @@ impl std::fmt::Display for NotificationState {
 /// full-screen Direct3D program always is; a `QUNS_BUSY` program is when its window covers
 /// its whole monitor (a borderless game, a browser in F11, a video player, or an exclusive
 /// game that Windows reports as busy, as Battlefield 6 does).
-fn is_full_screen_app(state: NotificationState, covers_monitor: bool) -> bool {
+fn full_screen_from_state(state: NotificationState, covers_monitor: bool) -> bool {
     match state {
         NotificationState::RunningD3dFullScreen => true,
         NotificationState::Busy => covers_monitor,
         _ => false,
     }
+}
+
+/// Fast check for whether a full-screen program is currently in front.
+///
+/// Checks `SHQueryUserNotificationState` first and only queries the foreground window and its
+/// monitor when Windows reports `QUNS_BUSY`, skipping `GetCursorInfo` and `GetClipCursor`.
+pub fn is_full_screen_app() -> bool {
+    // SAFETY: plain call; the state is returned by value.
+    let state = match unsafe { SHQueryUserNotificationState() } {
+        Ok(s) => NotificationState::from_quns(s),
+        Err(_) => return false,
+    };
+    match state {
+        NotificationState::RunningD3dFullScreen => true,
+        NotificationState::Busy => foreground_monitor_and_cover().1,
+        _ => false,
+    }
+}
+
+fn foreground_monitor_and_cover() -> (Option<Rect>, bool) {
+    // SAFETY: plain call.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_invalid() {
+        return (None, false);
+    }
+    let monitor = monitor_of(foreground);
+    let mut r = RECT::default();
+    // SAFETY: `r` is a live local; a vanished window makes the call fail, which is
+    // checked.
+    let window = unsafe { GetWindowRect(foreground, &mut r) }
+        .ok()
+        .map(|()| Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        });
+    let covered = matches!((window, monitor), (Some(w), Some(m)) if covers(w, m));
+    (monitor, covered)
 }
 
 /// Whether `window` covers all of `monitor` (it may reach past it).
@@ -817,7 +963,7 @@ impl FullScreenCheck {
     /// [`full_screen_game_monitor`]). The overlay then opens without taking the focus, so
     /// the program is not minimised.
     pub fn is_full_screen_app(&self) -> bool {
-        is_full_screen_app(self.state, self.covers_monitor)
+        full_screen_from_state(self.state, self.covers_monitor)
     }
 
     /// Whether the pointer is held by the foreground app: either hidden or clipped to a
@@ -882,26 +1028,7 @@ pub fn full_screen_game_monitor() -> FullScreenCheck {
         Ok(s) => NotificationState::from_quns(s),
         Err(_) => NotificationState::Unreadable,
     };
-    // SAFETY: plain call.
-    let foreground = unsafe { GetForegroundWindow() };
-    let (monitor, covers_monitor) = if foreground.is_invalid() {
-        (None, false)
-    } else {
-        let monitor = monitor_of(foreground);
-        let mut r = RECT::default();
-        // SAFETY: `r` is a live local; a vanished window makes the call fail, which is
-        // checked.
-        let window = unsafe { GetWindowRect(foreground, &mut r) }
-            .ok()
-            .map(|()| Rect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            });
-        let covered = matches!((window, monitor), (Some(w), Some(m)) if covers(w, m));
-        (monitor, covered)
-    };
+    let (monitor, covers_monitor) = foreground_monitor_and_cover();
     FullScreenCheck {
         state,
         covers_monitor,
@@ -1271,8 +1398,12 @@ mod tests {
             (Other(42), false, false),
             (Unreadable, false, false),
         ] {
-            assert_eq!(is_full_screen_app(state, true), covering, "{state}");
-            assert_eq!(is_full_screen_app(state, false), not_covering, "{state}");
+            assert_eq!(full_screen_from_state(state, true), covering, "{state}");
+            assert_eq!(
+                full_screen_from_state(state, false),
+                not_covering,
+                "{state}"
+            );
         }
     }
 
@@ -1405,5 +1536,34 @@ mod tests {
         assert_eq!(colorref_to_rgb(0x00FF_8040), [0x40, 0x80, 0xFF]);
         assert_eq!(colorref_to_rgb(0x0000_0000), [0x00, 0x00, 0x00]);
         assert_eq!(colorref_to_rgb(0x00FF_FFFF), [0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn monitors_cache_returns_consistent_layout_and_invalidates() {
+        let first = monitors().unwrap();
+        let second = monitors().unwrap();
+        assert_eq!(first, second);
+        let epoch_before = MONITORS_EPOCH.load(Ordering::Acquire);
+        invalidate_monitors_cache();
+        assert!(MONITORS_EPOCH.load(Ordering::Acquire) > epoch_before);
+        let third = monitors().unwrap();
+        assert_eq!(first, third);
+    }
+
+    #[test]
+    fn theme_accent_colors_matches_individual_queries() {
+        for dark in [false, true] {
+            let (bgra, text) = theme_accent_colors(dark);
+            assert_eq!(bgra, accent_color_for_theme(dark));
+            assert_eq!(text, accent_text_colors_for_theme(dark));
+            assert_eq!([bgra[2], bgra[1], bgra[0]], text.tertiary);
+        }
+    }
+
+    #[test]
+    fn fast_is_full_screen_app_agrees_with_full_check() {
+        let fast = is_full_screen_app();
+        let full = full_screen_game_monitor().is_full_screen_app();
+        assert_eq!(fast, full);
     }
 }

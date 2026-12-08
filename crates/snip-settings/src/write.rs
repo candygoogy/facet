@@ -63,25 +63,33 @@ pub fn write_values(
     ok: impl Fn(&Settings) -> bool,
 ) -> Result<Settings, WriteError> {
     let _lock = crate::lock::take(path);
-    let mut text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+    let (original, existed) = match std::fs::read_to_string(path) {
+        Ok(text) => (text, true),
+        Err(e) if e.kind() == ErrorKind::NotFound => (String::new(), false),
         Err(e) => return Err(WriteError::Unreadable(e)),
     };
+    let mut edited: Option<String> = None;
     for edit in edits {
-        text = match edit {
+        let current = edited.as_deref().unwrap_or(original.as_str());
+        edited = Some(match edit {
             Edit::Set {
                 section,
                 key,
                 value,
-            } => set_value(&text, section, key, value),
-            Edit::Remove { section, key } => remove_value(&text, section, key),
-        };
+            } => set_value(current, section, key, value),
+            Edit::Remove { section, key } => remove_value(current, section, key),
+        });
     }
-    let settings = match parse(&text) {
+    let text = edited.as_deref().unwrap_or(original.as_str());
+    let settings = match parse(text) {
         Ok(s) if ok(&s) => s,
         _ => return Err(WriteError::WouldNotRead),
     };
+    // Skip temp-file creation, fsync, and atomic rename when the file already exists on disk
+    // with identical bytes.
+    if existed && text == original {
+        return Ok(settings);
+    }
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(WriteError::Io)?;
@@ -97,7 +105,7 @@ pub fn write_values(
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = path.with_file_name(tmp_name);
-    let result = write_flushed(&tmp, &text).and_then(|()| rename_over(&tmp, path));
+    let result = write_flushed(&tmp, text).and_then(|()| rename_over(&tmp, path));
     match result {
         Ok(()) => Ok(settings),
         Err(e) => {
@@ -534,5 +542,64 @@ mod tests {
         );
         // Identical settings produce no edits.
         assert!(edits_between(&new, &new).is_empty());
+    }
+
+    #[test]
+    fn noop_write_skips_disk_rewrite_and_fsync() {
+        use std::time::SystemTime;
+
+        let dir = scratch("noop");
+        let file = dir.join("settings.toml");
+        let before = "[screenshots]\nmode = \"rectangle\"\n";
+        std::fs::write(&file, before).expect("seed");
+        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(old_time)
+            .expect("set mtime");
+        let stamped = std::fs::metadata(&file)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+
+        // Empty edit slice: returns parsed settings without rewriting the file.
+        let got = write_values(&file, &[], |s| s.screenshots.mode == ModeName::Rectangle)
+            .expect("empty noop");
+        assert_eq!(got.screenshots.mode, ModeName::Rectangle);
+        assert_eq!(
+            std::fs::metadata(&file)
+                .expect("meta")
+                .modified()
+                .expect("mtime"),
+            stamped
+        );
+
+        // Edit setting a key to its already-present value: still no disk rewrite.
+        let got = write_values(&file, &[set("screenshots", "mode", "\"rectangle\"")], |s| {
+            s.screenshots.mode == ModeName::Rectangle
+        })
+        .expect("same-value noop");
+        assert_eq!(got.screenshots.mode, ModeName::Rectangle);
+        assert_eq!(
+            std::fs::metadata(&file)
+                .expect("meta")
+                .modified()
+                .expect("mtime"),
+            stamped
+        );
+
+        // Validation failure still returns WouldNotRead without touching disk.
+        let err = write_values(&file, &[], |_| false);
+        assert!(matches!(err, Err(WriteError::WouldNotRead)));
+        assert_eq!(
+            std::fs::metadata(&file)
+                .expect("meta")
+                .modified()
+                .expect("mtime"),
+            stamped
+        );
+        assert_eq!(files(&dir), ["settings.toml"]);
     }
 }

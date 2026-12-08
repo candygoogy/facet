@@ -17,6 +17,7 @@
 //! most [`MAX_CONNECTIONS`] at once, with overlapped I/O, so every wait has a deadline and
 //! [`Server::stop`] ends it.
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -37,9 +38,10 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSECURITY_DESCRIPTOR,
-    RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TOKEN_USER, TokenIntegrityLevel, TokenUser,
+    EqualSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    IsValidSid, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
+    TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
@@ -61,8 +63,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR};
 
-use crate::frame::encode_message;
-use crate::{CoreProtocol, IpcError, Protocol, Reply, Request, read_frame};
+use crate::frame::{EncodedFrame, encode_message_small, read_frame_small};
+use crate::{CoreProtocol, IpcError, Protocol, Reply, Request};
 
 /// How long a client has to send its whole request after connecting. The server also gives
 /// its reply and the client's close this long each.
@@ -77,6 +79,10 @@ const RETRY_GAP: Duration = Duration::from_millis(50);
 const STOP_WAIT: Duration = Duration::from_secs(1);
 /// At most one line about dropped connections this often.
 const DROP_LOG_GAP: Duration = Duration::from_secs(60);
+/// How long an idle connection worker waits for the next pipe before exiting.
+const WORKER_IDLE: Duration = Duration::from_secs(30);
+/// Maximum idle workers kept warm for back-to-back IPC requests.
+const MAX_IDLE_WORKERS: usize = 2;
 
 /// The pipe of `user_sid`'s Core in session `session_id`: `\\.\pipe\snip-<session>-<sid>`.
 pub fn pipe_name(session_id: u32, user_sid: &str) -> String {
@@ -132,8 +138,21 @@ fn fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
 struct Identity {
     session: u32,
     user: String,
+    /// Binary SID bytes stored in 4-byte-aligned `u32` words for fast `EqualSid` checks.
+    user_sid: Vec<u32>,
     /// The integrity level's RID (0x2000 medium, 0x3000 high...).
     integrity: u32,
+}
+
+/// Result of checking a connected pipe client's user identity via thread impersonation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientCheck {
+    /// Same user as this process; thread impersonation was cleanly reverted.
+    Allowed,
+    /// Different user or check failed; thread impersonation was cleanly reverted (or never started).
+    Denied,
+    /// `RevertToSelf` failed: the caller must end this connection and discard this thread.
+    ImpersonationStuck,
 }
 
 impl Identity {
@@ -155,9 +174,11 @@ impl Identity {
             .map_err(|e| windows_error(&e))?;
         // SAFETY: the pseudo-handle of this process, which needs no closing.
         let token = process_token(unsafe { GetCurrentProcess() })?;
+        let (user, user_sid) = token_user_and_sid(raw(&token))?;
         Ok(Identity {
             session,
-            user: token_user(raw(&token))?,
+            user,
+            user_sid,
             integrity: token_integrity(raw(&token))?,
         })
     }
@@ -182,9 +203,11 @@ impl Identity {
         // SAFETY: OpenProcess succeeded; nothing else owns the handle.
         let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
         let token = process_token(raw(&process)).ok()?;
-        let user = token_user(raw(&token)).ok()?;
+        if !token_user_matches(raw(&token), &self.user_sid) {
+            return None;
+        }
         let integrity = token_integrity(raw(&token)).ok()?;
-        (user == self.user && integrity >= self.integrity).then_some(pid)
+        (integrity >= self.integrity).then_some(pid)
     }
 
     /// Whether the client at the other end of `pipe` is in this identity's session.
@@ -198,13 +221,13 @@ impl Identity {
     /// Whether the client that sent the last message read from `pipe` runs as this
     /// identity's user, read from the client's own token: this thread impersonates the
     /// client (at the identification level it connects with) just long enough to open the
-    /// token. An elevated client of this user counts too. False on any failure, and when
-    /// this thread could not stop impersonating: the caller then ends the connection, and
-    /// with it the thread.
-    fn client_is_user(&self, pipe: HANDLE) -> bool {
+    /// token. An elevated client of this user counts too. Returns [`ClientCheck::ImpersonationStuck`]
+    /// when this thread could not stop impersonating: the caller then ends the connection,
+    /// and with it the thread.
+    fn client_is_user(&self, pipe: HANDLE) -> ClientCheck {
         // SAFETY: `pipe` is a live server end a message was just read from.
         if unsafe { ImpersonateNamedPipeClient(pipe) }.is_err() {
-            return false;
+            return ClientCheck::Denied;
         }
         let mut token = HANDLE::default();
         // SAFETY: the pseudo-handle of this thread; `token` is a live local. OpenAsSelf: the
@@ -219,9 +242,13 @@ impl Identity {
             .map(|()| unsafe { OwnedHandle::from_raw_handle(token.0) });
         if !reverted {
             error!("pipe: cannot stop impersonating a client; its connection ends");
-            return false;
+            return ClientCheck::ImpersonationStuck;
         }
-        token.is_some_and(|t| token_user(raw(&t)).is_ok_and(|user| user == self.user))
+        if token.is_some_and(|t| token_user_matches(raw(&t), &self.user_sid)) {
+            ClientCheck::Allowed
+        } else {
+            ClientCheck::Denied
+        }
     }
 }
 
@@ -274,12 +301,32 @@ fn with_token_info<R>(
     f(buf.as_ptr())
 }
 
-/// The SID, as text, of the user `token` belongs to.
-fn token_user(token: HANDLE) -> Result<String, IpcError> {
+/// The user SID of `token`, both as text (for pipe naming and SDDL) and as aligned binary
+/// SID bytes (for zero-allocation `EqualSid` checks on each connection).
+fn token_user_and_sid(token: HANDLE) -> Result<(String, Vec<u32>), IpcError> {
     with_token_info(token, TokenUser, |ptr| {
         // SAFETY: GetTokenInformation filled the aligned buffer at `ptr` with a TOKEN_USER;
         // its SID points into that unmoved buffer, which lives until this closure returns.
         let sid = unsafe { (*ptr.cast::<TOKEN_USER>()).User.Sid };
+        // SAFETY: `sid` points to the SID returned by `GetTokenInformation`.
+        if !unsafe { IsValidSid(sid) }.as_bool() {
+            return Err(IpcError::Windows(E_FAIL.0));
+        }
+        // SAFETY: `sid` was just validated by `IsValidSid`.
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        if sid_len == 0 || sid_len > 1024 {
+            return Err(IpcError::Windows(E_FAIL.0));
+        }
+        let mut sid_words = vec![0u32; sid_len.div_ceil(4)];
+        // SAFETY: `sid.0` holds `sid_len` readable bytes inside the unmoved token buffer,
+        // and `sid_words` holds at least `sid_len` writable bytes with no overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                sid.0.cast::<u8>(),
+                sid_words.as_mut_ptr().cast::<u8>(),
+                sid_len,
+            );
+        }
         let mut text = PWSTR::null();
         // SAFETY: `sid` is a valid SID; `text` receives a string allocated with LocalAlloc.
         unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(|e| windows_error(&e))?;
@@ -287,8 +334,27 @@ fn token_user(token: HANDLE) -> Result<String, IpcError> {
         let user = unsafe { text.to_string() };
         // SAFETY: `text` came from LocalAlloc and is not used again.
         let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-        user.map_err(|_| IpcError::Windows(E_FAIL.0))
+        let user = user.map_err(|_| IpcError::Windows(E_FAIL.0))?;
+        Ok((user, sid_words))
     })
+}
+
+/// True when `token`'s user SID equals `expected_sid` using `EqualSid` directly on the
+/// stack-buffered `GetTokenInformation` result (zero heap allocation, no string conversion).
+fn token_user_matches(token: HANDLE, expected_sid: &[u32]) -> bool {
+    if expected_sid.is_empty() {
+        return false;
+    }
+    let expected = PSID(expected_sid.as_ptr().cast_mut().cast());
+    with_token_info(token, TokenUser, |ptr| {
+        // SAFETY: GetTokenInformation filled the aligned buffer at `ptr` with a TOKEN_USER;
+        // its SID points into that unmoved buffer, which lives until this closure returns.
+        let sid = unsafe { (*ptr.cast::<TOKEN_USER>()).User.Sid };
+        // SAFETY: `sid` came from `GetTokenInformation` and `expected` is a valid, 4-byte
+        // aligned SID captured once from the current process token.
+        Ok(unsafe { EqualSid(sid, expected) }.is_ok())
+    })
+    .unwrap_or(false)
 }
 
 /// The integrity level of `token`: the last sub-authority of its label's SID.
@@ -607,7 +673,8 @@ fn send_with_as<P: Protocol>(
         return Err(IpcError::NoServer);
     };
     before(server);
-    conn.write_all(&encode_message(r), deadline, None)?;
+    let encoded = encode_message_small(r);
+    conn.write_all(encoded.as_slice(), deadline, None)?;
     let mut reader = Reader {
         conn: &conn,
         deadline,
@@ -616,7 +683,7 @@ fn send_with_as<P: Protocol>(
     };
     let body = {
         let mut buffered = StackReader::new(&mut reader);
-        read_frame(&mut buffered)
+        read_frame_small(&mut buffered)
     };
     let body = body.map_err(|e| {
         if reader.timed_out {
@@ -625,7 +692,7 @@ fn send_with_as<P: Protocol>(
             e
         }
     })?;
-    P::decode_reply(&body)
+    P::decode_reply(body.as_slice())
 }
 
 /// Opens the client end of `name`, waiting until `deadline` while every instance is busy.
@@ -690,9 +757,13 @@ fn open(name: &HSTRING, deadline: Instant) -> Result<OwnedHandle, IpcError> {
 type Handler = Box<dyn Fn(&[u8]) -> Served + Send + Sync>;
 
 /// What a server's handler made of one request frame.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "short-lived reply frame stays on the stack for <= 512-byte replies"
+)]
 enum Served {
     /// The reply, as a frame.
-    Reply(Vec<u8>),
+    Reply(EncodedFrame),
     /// The request did not decode.
     Refused(IpcError),
     /// The handler panicked.
@@ -707,6 +778,7 @@ struct Shared {
     handle: Handler,
     stop: OwnedHandle,
     active: Active,
+    pool: WorkerPool,
     drops: DropLog,
 }
 
@@ -824,12 +896,135 @@ impl DropLog {
     }
 }
 
-/// A place in [`Active`], given back when the connection's thread ends, however it ends.
+/// A place in [`Active`], given back when the connection's turn ends, however it ends.
 struct Place(Arc<Shared>);
 
 impl Drop for Place {
     fn drop(&mut self) {
         self.0.active.leave();
+    }
+}
+
+/// Reusable worker pool for pipe connections: keeps up to [`MAX_IDLE_WORKERS`] warm for
+/// [`WORKER_IDLE`] so back-to-back IPC requests skip OS thread creation, spawns additional
+/// workers on burst up to [`MAX_CONNECTIONS`], and wakes all idle workers on server stop.
+#[derive(Default)]
+struct WorkerPool {
+    state: Mutex<PoolState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct PoolState {
+    pending: VecDeque<(OwnedHandle, Place)>,
+    idle: usize,
+    live: usize,
+    closed: bool,
+}
+
+/// Decrements [`PoolState::live`] when a worker thread exits, even on an unexpected unwind.
+struct WorkerGuard<'a>(&'a WorkerPool);
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.live = state.live.saturating_sub(1);
+        self.0.wake.notify_all();
+    }
+}
+
+impl WorkerPool {
+    /// Hands `(pipe, place)` to an idle worker, or spawns a new worker when none are idle.
+    fn dispatch(&self, shared: &Arc<Shared>, pipe: OwnedHandle, place: Place) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        state.pending.push_back((pipe, place));
+        if state.pending.len() <= state.idle {
+            self.wake.notify_one();
+            return;
+        }
+        state.live += 1;
+        drop(state);
+
+        let worker_shared = Arc::clone(shared);
+        let spawned = std::thread::Builder::new()
+            .name("snip-pipe-connection".into())
+            .spawn(move || worker_loop(worker_shared));
+        if spawned.is_err() {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.live = state.live.saturating_sub(1);
+            if state.live == 0 {
+                // No worker exists to drain the item we just queued; drop it now so `place`
+                // leaves `Active`.
+                let _ = state.pending.pop_back();
+            }
+            self.wake.notify_all();
+            warn!("pipe: cannot start a connection's thread; it was closed");
+        }
+    }
+
+    /// Marks the pool closed, drops any unstarted connections, and wakes idle workers so
+    /// they exit promptly.
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        let dropped: Vec<_> = state.pending.drain(..).collect();
+        self.wake.notify_all();
+        drop(state);
+        drop(dropped);
+    }
+
+    /// Waits up to `d` for all worker threads to exit.
+    fn wait_empty(&self, d: Duration) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.wake.wait_timeout_while(state, d, |s| s.live > 0);
+    }
+}
+
+/// Worker loop shared by pooled pipe connection threads.
+fn worker_loop(shared: Arc<Shared>) {
+    let _guard = WorkerGuard(&shared.pool);
+    loop {
+        let next = {
+            let mut state = shared
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(work) = state.pending.pop_front() {
+                    break Some(work);
+                }
+                if state.closed || state.idle >= MAX_IDLE_WORKERS {
+                    break None;
+                }
+                state.idle += 1;
+                let (guard, timeout) = shared
+                    .pool
+                    .wake
+                    .wait_timeout(state, WORKER_IDLE)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = guard;
+                state.idle = state.idle.saturating_sub(1);
+                if let Some(work) = state.pending.pop_front() {
+                    break Some(work);
+                }
+                if timeout.timed_out() || state.closed {
+                    break None;
+                }
+            }
+        };
+        let Some((pipe, place)) = next else {
+            break;
+        };
+        let reusable = serve(&shared, pipe);
+        drop(place);
+        if !reusable {
+            // `RevertToSelf` failed on this thread; end it instead of reusing it.
+            break;
+        }
     }
 }
 
@@ -867,13 +1062,14 @@ impl Server {
                 Err(e) => Served::Refused(e),
                 Ok(request) => {
                     match std::panic::catch_unwind(AssertUnwindSafe(|| handle(request))) {
-                        Ok(reply) => Served::Reply(encode_message(&reply)),
+                        Ok(reply) => Served::Reply(encode_message_small(&reply)),
                         Err(_) => Served::Panicked,
                     }
                 }
             }),
             stop: new_event()?,
             active: Active::default(),
+            pool: WorkerPool::default(),
             drops: DropLog::default(),
         });
         let first = shared.instance(true)?;
@@ -902,7 +1098,14 @@ impl Drop for Server {
         if let Some(listener) = self.listener.take() {
             let _ = listener.join();
         }
-        self.shared.active.wait_empty(STOP_WAIT);
+        let deadline = Instant::now() + STOP_WAIT;
+        self.shared.pool.close();
+        self.shared
+            .active
+            .wait_empty(deadline.saturating_duration_since(Instant::now()));
+        self.shared
+            .pool
+            .wait_empty(deadline.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -973,7 +1176,7 @@ fn listen_loop(shared: &Arc<Shared>, first: OwnedHandle) {
     }
 }
 
-/// Serves `pipe` on a thread of its own, or closes it when too many are under way.
+/// Serves `pipe` on a pooled worker thread, or closes it when too many are under way.
 fn serve_apart(shared: &Arc<Shared>, pipe: OwnedHandle) {
     if !shared.active.enter() {
         shared
@@ -982,30 +1185,23 @@ fn serve_apart(shared: &Arc<Shared>, pipe: OwnedHandle) {
         return;
     }
     let place = Place(Arc::clone(shared));
-    let spawned = std::thread::Builder::new()
-        .name("snip-pipe-connection".into())
-        .spawn(move || {
-            serve(&place.0, pipe);
-            drop(place);
-        });
-    if spawned.is_err() {
-        warn!("pipe: cannot start a connection's thread; it was closed");
-    }
+    shared.pool.dispatch(shared, pipe, place);
 }
 
 /// One connection: check the client's session, read one request, check the client's user,
-/// answer, wait for the client to close its end (or the deadline), close.
-fn serve(shared: &Shared, pipe: OwnedHandle) {
+/// answer, wait for the client to close its end (or the deadline), close. Returns `false`
+/// only when this thread failed to revert impersonation and must not be reused.
+fn serve(shared: &Shared, pipe: OwnedHandle) -> bool {
     let conn = match Conn::new(pipe) {
         Ok(c) => c,
         Err(e) => {
             warn!(?e, "pipe: cannot serve a connection; it was closed");
-            return;
+            return true;
         }
     };
     if !shared.me.client_in_session(conn.h()) {
         shared.drops.note(|| "not from this session".to_owned());
-        return;
+        return true;
     }
     let stop = Some(shared.stop_event());
     let mut reader = Reader {
@@ -1016,7 +1212,7 @@ fn serve(shared: &Shared, pipe: OwnedHandle) {
     };
     let frame = {
         let mut buffered = StackReader::new(&mut reader);
-        read_frame(&mut buffered)
+        read_frame_small(&mut buffered)
     };
     let body = match frame {
         Ok(body) => body,
@@ -1024,37 +1220,45 @@ fn serve(shared: &Shared, pipe: OwnedHandle) {
             shared
                 .drops
                 .note(|| format!("no whole request in time ({e:?})"));
-            return;
+            return true;
         }
         Err(e) => {
             shared.drops.note(|| format!("{e:?}"));
-            return;
+            return true;
         }
     };
     // Who sent it, before a byte of it is decoded.
-    if !shared.me.client_is_user(conn.h()) {
-        shared.drops.note(|| "not from this user".to_owned());
-        return;
+    match shared.me.client_is_user(conn.h()) {
+        ClientCheck::Allowed => {}
+        ClientCheck::Denied => {
+            shared.drops.note(|| "not from this user".to_owned());
+            return true;
+        }
+        ClientCheck::ImpersonationStuck => {
+            shared.drops.note(|| "not from this user".to_owned());
+            return false;
+        }
     }
-    let reply = match (shared.handle)(&body) {
+    let reply = match (shared.handle)(body.as_slice()) {
         Served::Reply(reply) => reply,
         Served::Refused(e) => {
             shared.drops.note(|| format!("{e:?}"));
-            return;
+            return true;
         }
         Served::Panicked => {
             error!("pipe: the request's handler failed; no reply");
-            return;
+            return true;
         }
     };
-    if let Err(e) = conn.write_all(&reply, Instant::now() + REQUEST_TIME, stop) {
+    if let Err(e) = conn.write_all(reply.as_slice(), Instant::now() + REQUEST_TIME, stop) {
         warn!(error = ?e, "pipe: the reply could not be sent");
-        return;
+        return true;
     }
     // The client reads the reply and closes its end, which ends this read. Anything it
     // sends meanwhile is not read: one request per connection.
     let mut byte = [0u8; 1];
     let _ = conn.read(&mut byte, Some(Instant::now() + REQUEST_TIME), stop);
+    true
 }
 
 #[cfg(test)]
@@ -1087,10 +1291,10 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used)]
     fn stack_reader_coalesces_small_frames_and_streams_large_frames() {
-        let small = encode_message(&Request::FirstNotification);
+        let small = crate::frame::encode_message(&Request::FirstNotification);
         let mut r = StackReader::new(small.as_slice());
         assert_eq!(
-            crate::decode_request(&read_frame(&mut r).expect("small")),
+            crate::decode_request(&crate::read_frame(&mut r).expect("small")),
             Ok(Request::FirstNotification)
         );
 
@@ -1104,11 +1308,66 @@ mod tests {
             failed_shortcuts: Vec::new(),
             first_run_done: true,
         };
-        let encoded = encode_message(&reply);
+        let encoded = crate::frame::encode_message(&reply);
         let mut r = StackReader::new(encoded.as_slice());
         assert_eq!(
-            crate::decode_reply(&read_frame(&mut r).expect("large")),
+            crate::decode_reply(&crate::read_frame(&mut r).expect("large")),
             Ok(reply)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn binary_sid_matches_current_process_token() {
+        let me = Identity::current().expect("current identity");
+        assert!(!me.user_sid.is_empty());
+        // SAFETY: pseudo-handle of the current process.
+        let token = process_token(unsafe { GetCurrentProcess() }).expect("process token");
+        assert!(token_user_matches(raw(&token), &me.user_sid));
+        assert!(!token_user_matches(raw(&token), &[]));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn worker_pool_reuses_threads_and_drains_on_stop() {
+        use std::collections::HashSet;
+        use std::thread::ThreadId;
+
+        let name = format!(
+            r"\\.\pipe\snip-test-pool-{}-{}",
+            std::process::id(),
+            fnv1a64(*b"worker_pool_reuses_threads_and_drains_on_stop")
+        );
+        let seen = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+        let seen_in = Arc::clone(&seen);
+        let server = Server::listen(&name, move |_| {
+            seen_in
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(std::thread::current().id());
+            Reply::Ok
+        })
+        .expect("server listen");
+
+        for _ in 0..6 {
+            let reply = send(&name, &Request::FirstNotification, 2000).expect("send");
+            assert_eq!(reply, Reply::Ok);
+        }
+        let shared = Arc::clone(&server.shared);
+        server.stop();
+        assert_eq!(
+            shared
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .live,
+            0
+        );
+        let threads = seen.lock().unwrap_or_else(PoisonError::into_inner).len();
+        assert!(
+            threads <= 2,
+            "expected pooled worker reuse across 6 sequential requests, got {threads} threads"
         );
     }
 }
