@@ -1,14 +1,15 @@
-//! Fullscreen game recording HUD: a Fluent pill anchored to the top-right corner of the
-//! recorded monitor that announces recording start with the stop shortcut keycaps, settles
-//! either into a quiet 26 × 26 DIP corner indicator (`keep_dot = true`, 0 Hz static) or
+//! Fullscreen game recording HUD: a Fluent mini-bar anchored to the top-right corner of
+//! the recorded monitor that announces recording start with the stop shortcut keycaps,
+//! settles either into a quiet 32 × 32 DIP corner tile (`keep_dot = true`, 0 Hz static) or
 //! hides completely (`keep_dot = false`, Toast-only mode), and expands into a Fluent outcome
 //! toast when recording stops.
 //!
 //! Layout, motion and state transitions are pure; [`paint_game_hud`] and
 //! [`paint_game_hud_with`] paint directly onto a premultiplied DirectComposition `Layer`
 //! (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) without Desktop Acrylic, using Facet's Fluent
-//! dark/light surface fills, 1 px hairline edge, soft drop shadow, `record_bar` dot/pause
-//! tokens, `paint_keycap` flat keycaps with lip, and `Toast` InfoBar status icons.
+//! dark/light surface fills, WinUI 3 top-edge elevation highlight rim, 1 px hairline edge,
+//! soft drop shadow, `record_bar` dot/pause tokens, `paint_keycap` flat keycaps with lip,
+//! and `Toast` InfoBar status icons.
 
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,7 @@ use super::paint::{
     shadow_layers, theme,
 };
 use super::toast::{
-    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE,
-    TOAST_LEAVE, ToastKind,
+    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE, ToastKind,
 };
 use crate::easing::{decelerate, open};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
@@ -30,19 +30,23 @@ use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT
 pub const GAME_HUD_INSET_DIP: f32 = 16.0;
 /// Height of the expanded Start and Outcome pills, in DIPs (exact `Toast` height).
 pub const GAME_HUD_PILL_HEIGHT_DIP: f32 = TOAST_HEIGHT_DIP;
-/// Side length of the collapsed corner indicator badge, in DIPs (26 × 26 DIP).
-pub const GAME_HUD_BADGE_DIP: f32 = 26.0;
-/// Resting opacity of the collapsed corner indicator badge while recording (`Live`).
-pub const GAME_HUD_LIVE_OPACITY: f32 = 0.85;
+/// Side length of the collapsed corner indicator tile, in DIPs (32 × 32 DIP, keeping
+/// exact `OverlayCornerRadius = 8 DIP` throughout every state without pinched corners).
+pub const GAME_HUD_BADGE_DIP: f32 = 32.0;
+/// Resting opacity of the collapsed corner indicator tile while recording (`Live`).
+pub const GAME_HUD_LIVE_OPACITY: f32 = 0.90;
 
 /// Start pill label.
 const START_LABEL: &str = "Recording";
 
-/// Horizontal rhythm of expanded pills, matching `Toast` (`toast.rs`).
+/// Gentle entrance drop-in travel from above, in DIPs.
+const ENTER_TRAVEL_DIP: f32 = 10.0;
+
+/// Horizontal optical rhythm of expanded `40 DIP` pills (Fluent Mini-Bar).
 const PAD_LEFT_DIP: f32 = 12.0;
 const ICON_DIP: f32 = 16.0;
-const GAP_DIP: f32 = 12.0;
-const PAD_RIGHT_DIP: f32 = 16.0;
+const GAP_DIP: f32 = 10.0;
+const PAD_RIGHT_DIP: f32 = 14.0;
 /// Space between `"Recording"` and the first shortcut keycap, and trailing padding after caps.
 const CAPS_GAP_DIP: f32 = 10.0;
 const PAD_RIGHT_CAPS_DIP: f32 = 12.0;
@@ -50,6 +54,8 @@ const PAD_RIGHT_CAPS_DIP: f32 = 12.0;
 const EXPANDED_ICON_CENTER_DIP: f32 = PAD_LEFT_DIP + ICON_DIP / 2.0;
 /// Body text size, in DIPs (matches `Toast`).
 const TEXT_SIZE_DIP: f32 = 14.0;
+/// Optical vertical lift for DirectWrite Body text, in DIPs (matches `record_bar.rs` / `paint.rs`).
+const TEXT_RAISE_DIP: f32 = 1.0;
 
 /// Recording dot and pause mark geometry, matching `record_bar.rs`.
 const DOT_DIP: f32 = 8.0;
@@ -64,9 +70,13 @@ const STATUS_CHECK: &str = "\u{F13E}";
 const STATUS_INFO: &str = "\u{F13F}";
 const STATUS_EXCLAMATION: &str = "\u{F13C}";
 
-/// Translucent Fluent surface fills without DWM blur (`[b, g, r, a]`, straight alpha).
-const SURFACE_DARK: [u8; 4] = [0x2c, 0x2c, 0x2c, 0xe8];
-const SURFACE_LIGHT: [u8; 4] = [0xfc, 0xfc, 0xfc, 0xec];
+/// Rich translucent Fluent surface fills without DWM blur (`[b, g, r, a]`, straight alpha).
+const SURFACE_DARK: [u8; 4] = [0x2c, 0x2c, 0x2c, 0xeb];
+const SURFACE_LIGHT: [u8; 4] = [0xfc, 0xfc, 0xfc, 0xf0];
+/// WinUI 3 `ControlElevationBorderBrush` top-edge highlight rim (`[b, g, r, a]`, inset inside
+/// the outer 1 px stroke so the surface catches light like native Windows 11 Flyouts).
+const TOP_RIM_DARK: [u8; 4] = [0xff, 0xff, 0xff, 0x24];
+const TOP_RIM_LIGHT: [u8; 4] = [0xff, 0xff, 0xff, 0xd8];
 
 /// Text and InfoBar status colours matching `toast.rs` (`[b, g, r, a]`).
 struct StatusPalette {
@@ -183,11 +193,11 @@ pub enum GameHudPhase {
     Enter,
     /// Holding the Start pill statically (`1500 ms`, 0 Hz).
     StartHold,
-    /// Morphing the Start pill into the `26 × 26 DIP` corner badge (`250 ms`).
+    /// Morphing the Start pill into the `32 × 32 DIP` corner tile (`250 ms`).
     Collapse,
     /// Fading out the Start pill in Toast-only (`keep_dot = false`) mode (`167 ms`).
     StartLeave,
-    /// Resting `26 × 26 DIP` corner badge (`0.85` opacity, 0 Hz static).
+    /// Resting `32 × 32 DIP` corner tile (`0.90` opacity, 0 Hz static).
     Live,
     /// Hidden while recording in Toast-only (`keep_dot = false`) mode (0 Hz).
     HiddenLive,
@@ -219,7 +229,7 @@ pub struct GameHudMetrics {
     pub anchor_top: f32,
     /// Expanded pill height in physical pixels (`40.0 DIP`).
     pub pill_height: f32,
-    /// Collapsed badge side length in physical pixels (`26.0 DIP`).
+    /// Collapsed corner tile side length in physical pixels (`32.0 DIP`).
     pub badge_size: f32,
     /// Start pill width in physical pixels.
     pub start_width: f32,
@@ -231,7 +241,7 @@ pub struct GameHudMetrics {
     pub outcome_widths: [f32; 4],
     /// Measured text widths of `[Saved, Copied, TooShort, Stopped]` in physical pixels.
     pub outcome_text_widths: [f32; 4],
-    /// Drop-in travel distance in physical pixels (`TOAST_ENTER_DIP`).
+    /// Drop-in travel distance in physical pixels (`10.0 DIP`).
     pub enter_travel: f32,
 }
 
@@ -256,7 +266,7 @@ impl GameHudMetrics {
         self.pill_rect(self.start_width, self.pill_height)
     }
 
-    /// Collapsed `26 × 26 DIP` corner badge rectangle in window coordinates.
+    /// Collapsed `32 × 32 DIP` corner tile rectangle in window coordinates.
     pub fn badge_rect(&self) -> RectF {
         self.pill_rect(self.badge_size, self.badge_size)
     }
@@ -296,7 +306,7 @@ impl GameHudMetrics {
 /// `monitor_rect` at `scale_percent`, with stop shortcut keycaps `shortcut_caps`.
 ///
 /// The pill rests `16.0 DIP` from `monitor_rect`'s top and right edges. `window_rect` adds
-/// `SHADOW_REACH_DIP` on all four sides plus `TOAST_ENTER_DIP` on top so neither the Fluent
+/// `SHADOW_REACH_DIP` on all four sides plus `10.0 DIP` on top so neither the Fluent
 /// drop shadow nor the entrance drop-in ever clips, and its width accommodates the widest
 /// of the Start pill and all outcome pills so the `Layer` window never resizes.
 pub fn measure_game_hud(
@@ -309,7 +319,7 @@ pub fn measure_game_hud(
 
     let inset = px(GAME_HUD_INSET_DIP);
     let shadow = px(SHADOW_REACH_DIP);
-    let enter = px(TOAST_ENTER_DIP);
+    let enter = px(ENTER_TRAVEL_DIP);
     let pill_h = px(GAME_HUD_PILL_HEIGHT_DIP);
     let badge_side = px(GAME_HUD_BADGE_DIP);
 
@@ -381,7 +391,7 @@ pub struct GameHudFrame {
     pub pill_rect: RectF,
     /// Vertical offset in physical pixels (negative during drop-in, `0.0` at rest).
     pub offset_y: f32,
-    /// Overall HUD opacity, `0.0..=1.0` (`0.85` at rest in the collapsed `Live` badge).
+    /// Overall HUD opacity, `0.0..=1.0` (`0.90` at rest in the collapsed `Live` tile).
     pub opacity: f32,
     /// Recording dot / pause mark alpha, `0.0..=1.0`.
     pub dot_alpha: f32,
@@ -437,7 +447,7 @@ impl ShapeSource {
 struct CapturedState {
     shape: ShapeSource,
     opacity: f32,
-    /// Remaining share of the drop-in travel (`0.0` at rest, `1.0` at `-TOAST_ENTER_DIP`).
+    /// Remaining share of the drop-in travel (`0.0` at rest, `1.0` at `-ENTER_TRAVEL_DIP`).
     offset_share: f32,
     start_content_alpha: f32,
     paused_blend: f32,
@@ -468,8 +478,8 @@ enum ClockState {
 
 /// Pure motion and lifecycle state machine for the fullscreen game recording HUD.
 ///
-/// Supports both `Indicator` mode (`keep_dot = true`, collapsing to a 0 Hz `26 × 26 DIP`
-/// corner badge at `0.85` opacity) and `Toast` mode (`keep_dot = false`, hiding completely
+/// Supports both `Indicator` mode (`keep_dot = true`, collapsing to a 0 Hz `32 × 32 DIP`
+/// corner tile at `0.90` opacity) and `Toast` mode (`keep_dot = false`, hiding completely
 /// while recording and re-entering on stop), plus Windows' reduced-motion setting
 /// (`animate = false`).
 #[derive(Debug, Clone, Copy)]
@@ -485,7 +495,7 @@ pub struct GameHudClock {
 impl GameHudClock {
     /// Creates a new HUD clock in [`GameHudPhase::Idle`].
     ///
-    /// Pass `keep_dot = true` for `Indicator` mode (keeps the `26 × 26 DIP` corner dot while
+    /// Pass `keep_dot = true` for `Indicator` mode (keeps the `32 × 32 DIP` corner tile while
     /// recording) or `keep_dot = false` for `Toast` mode (Start & Stop notifications only).
     /// Pass `animate = false` when Windows' "Animation effects" setting is off.
     pub fn new(keep_dot: bool, animate: bool) -> GameHudClock {
@@ -1329,13 +1339,38 @@ fn paint_pill(
 
     let surface_fill = if dark { SURFACE_DARK } else { SURFACE_LIGHT };
     p.fill_round_rect(pill, radius, surface_fill);
-    p.stroke_round_rect(pill.grow(-0.5), (radius - 0.5).max(0.0), 1.0, t.stroke);
 
-    p.clip(pill, |p| {
-        paint_icon_slot(p, pill, frame, scale, dark, palette);
-        paint_start_content(p, pill, metrics, frame, shortcut_caps, dark, palette);
-        paint_outcome_content(p, pill, metrics, frame, palette);
-    });
+    let inner = pill.grow(-1.0);
+    if inner.right > inner.left && inner.bottom > inner.top {
+        p.clip(inner, |p| {
+            paint_icon_slot(p, pill, frame, scale, dark, palette);
+            paint_start_content(p, pill, metrics, frame, shortcut_caps, dark, palette);
+            paint_outcome_content(p, pill, metrics, frame, palette);
+        });
+
+        // Subtle WinUI 3 `ControlElevationBorderBrush` top-edge highlight rim, inset
+        // inside the outer 1 px perimeter stroke so the surface catches light like native
+        // Windows 11 Flyouts without allocating per-frame geometries during morphs.
+        let rim_color = if dark { TOP_RIM_DARK } else { TOP_RIM_LIGHT };
+        let inner_radius = (radius - 1.0).max(0.0);
+        let rim_w = (scale as f32 / 100.0).clamp(1.0, 1.5);
+        let top_band = RectF {
+            left: inner.left,
+            top: inner.top,
+            right: inner.right,
+            bottom: (inner.top + rim_w.ceil()).min(inner.bottom),
+        };
+        p.clip(top_band, |p| {
+            p.stroke_round_rect(
+                inner.grow(-rim_w / 2.0),
+                (inner_radius - rim_w / 2.0).max(0.0),
+                rim_w,
+                rim_color,
+            );
+        });
+    }
+
+    p.stroke_round_rect(pill.grow(-0.5), (radius - 0.5).max(0.0), 1.0, t.stroke);
 }
 
 /// Paints a soft shadow for a morphing pill by slicing a single cached reference shadow
@@ -1521,15 +1556,16 @@ fn paint_start_content(
 
     let scale = metrics.scale_percent;
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let raise = px(TEXT_RAISE_DIP);
     let row_top = pill.top;
     let row_bottom = pill.top + metrics.pill_height;
     let text_left = pill.left + px(PAD_LEFT_DIP + ICON_DIP + GAP_DIP);
     let label_w = metrics.start_label_width.ceil();
     let label_rect = RectF {
         left: text_left,
-        top: row_top,
+        top: row_top - raise,
         right: text_left + label_w + px(2.0),
-        bottom: row_bottom,
+        bottom: row_bottom - raise,
     };
 
     let draw = |p: &mut Painter<'_>| {
@@ -1565,7 +1601,7 @@ fn paint_start_content(
     if alpha < 1.0 {
         let bounds = RectF {
             left: text_left,
-            top: row_top,
+            top: row_top - raise,
             right: pill.left + metrics.start_width,
             bottom: row_bottom,
         };
@@ -1597,15 +1633,16 @@ fn paint_outcome_content(
 
     let scale = metrics.scale_percent;
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let raise = px(TEXT_RAISE_DIP);
     let text_left = pill.left + px(PAD_LEFT_DIP + ICON_DIP + GAP_DIP);
     let text_w = outcome
         .slot()
         .map_or(0.0, |i| metrics.outcome_text_widths[i].ceil());
     let text_rect = RectF {
         left: text_left,
-        top: pill.top,
+        top: pill.top - raise,
         right: text_left + text_w + px(4.0),
-        bottom: pill.top + metrics.pill_height,
+        bottom: pill.top + metrics.pill_height - raise,
     };
     let style = text_style(scale);
     p.text(text, text_rect, &style, fade(palette.text, alpha));
@@ -1733,7 +1770,7 @@ mod tests {
         assert_eq!(f_hold.offset_y, 0.0);
         assert_eq!(f_hold.pill_rect, m.start_rect());
 
-        // Collapse (1750..2000 ms): pill shrinks to 26x26, content fades over first 83 ms.
+        // Collapse (1750..2000 ms): pill shrinks to 32x32, content fades over first 83 ms.
         let t_col = t0 + ms(1750);
         assert_eq!(clock.phase(t_col), GameHudPhase::Collapse);
         assert!(clock.needs_frame(t_col));
@@ -1744,13 +1781,17 @@ mod tests {
         assert_eq!(f_col_late.start_content_alpha, 0.0);
         assert!(f_col_late.opacity < 1.0 && f_col_late.opacity > GAME_HUD_LIVE_OPACITY);
 
-        // Live (>= 2000 ms): 0 Hz static badge at 0.85 opacity.
+        // Live (>= 2000 ms): 0 Hz static 32x32 tile at 0.90 opacity with centered dot.
         let t_live = t0 + ms(2000);
         assert_eq!(clock.phase(t_live), GameHudPhase::Live);
         assert!(!clock.needs_frame(t_live));
         assert_eq!(clock.next_due(t_live), None);
         let f_live = clock.snapshot(&m, t_live).unwrap();
         assert_eq!(f_live.pill_rect, m.badge_rect());
+        assert_eq!(f_live.pill_rect.right - f_live.pill_rect.left, 32.0);
+        assert_eq!(f_live.pill_rect.bottom - f_live.pill_rect.top, 32.0);
+        assert_eq!(f_live.icon_center_x_offset, 16.0);
+        assert!((f_live.opacity - 0.90).abs() < 1e-5);
         assert!((f_live.opacity - GAME_HUD_LIVE_OPACITY).abs() < 1e-5);
         assert_eq!(f_live.dot_alpha, 1.0);
         assert_eq!(f_live.paused_blend, 0.0);
@@ -1989,7 +2030,17 @@ mod tests {
             let m = measure_game_hud(mon, scale, &shortcut);
             let inset = dip_to_px(GAME_HUD_INSET_DIP, scale);
             let shadow = dip_to_px(SHADOW_REACH_DIP, scale);
-            let enter = dip_to_px(TOAST_ENTER_DIP, scale);
+            let enter = dip_to_px(ENTER_TRAVEL_DIP, scale);
+            let expected_badge = dip_to_px(32.0, scale) as f32;
+            let expected_pill_h = dip_to_px(40.0, scale) as f32;
+
+            // Fluent Mini-Bar proportions: 32x32 DIP tile, 40 DIP pill, 10 DIP drop-in.
+            assert_eq!(m.badge_size, expected_badge, "scale={scale}");
+            assert_eq!(m.pill_height, expected_pill_h, "scale={scale}");
+            assert_eq!(m.enter_travel, enter as f32, "scale={scale}");
+            let badge = m.badge_rect();
+            assert_eq!(badge.right - badge.left, expected_badge, "scale={scale}");
+            assert_eq!(badge.bottom - badge.top, expected_badge, "scale={scale}");
 
             // Screen-space anchor is pinned exactly 16 DIP from monitor top and right edges.
             assert_eq!(
@@ -2027,6 +2078,8 @@ mod tests {
                 assert!(f.pill_rect.left >= shadow as f32 - 1.0);
                 assert!(f.pill_rect.top + f.offset_y >= shadow as f32 - 1.0);
             }
+            let f_live = clock.snapshot(&m, t0 + ms(2000)).unwrap();
+            assert_eq!(f_live.icon_center_x_offset, expected_badge / 2.0);
 
             let t_fin = t0 + ms(2200);
             clock.finish(GameHudOutcome::TooShort, t_fin);
@@ -2058,15 +2111,40 @@ mod tests {
         let f_paused = clock.snapshot(&m, t0 + ms(2400)).unwrap();
         clock.finish(GameHudOutcome::Saved, t0 + ms(2500));
         let f_saved = clock.snapshot(&m, t0 + ms(2800)).unwrap();
+        let mut clock_short = GameHudClock::new(true, true);
+        clock_short.start(t0);
+        clock_short.finish(GameHudOutcome::TooShort, t0 + ms(2100));
+        let f_too_short = clock_short.snapshot(&m, t0 + ms(2400)).unwrap();
+        let mut clock_stopped = GameHudClock::new(true, true);
+        clock_stopped.start(t0);
+        clock_stopped.finish(GameHudOutcome::Stopped, t0 + ms(2100));
+        let f_stopped = clock_stopped.snapshot(&m, t0 + ms(2400)).unwrap();
+
+        let pixel_at = |bitmap: &snip_geometry::Bitmap, x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * bitmap.size.w as usize + x) * 4;
+            [
+                bitmap.bgra[idx],
+                bitmap.bgra[idx + 1],
+                bitmap.bgra[idx + 2],
+                bitmap.bgra[idx + 3],
+            ]
+        };
 
         for (label, frame, dark) in [
             ("start_dark", f_start, true),
             ("start_light", f_start, false),
             ("collapse_dark", f_collapse, true),
+            ("collapse_light", f_collapse, false),
             ("live_dark", f_live, true),
+            ("live_light", f_live, false),
+            ("paused_dark", f_paused, true),
             ("paused_light", f_paused, false),
             ("saved_dark", f_saved, true),
             ("saved_light", f_saved, false),
+            ("too_short_dark", f_too_short, true),
+            ("too_short_light", f_too_short, false),
+            ("stopped_dark", f_stopped, true),
+            ("stopped_light", f_stopped, false),
         ] {
             let mut p = target.begin().unwrap();
             p.clear([0, 0, 0, 0]);
@@ -2085,12 +2163,43 @@ mod tests {
                 painted_pixels > 100,
                 "{label}: expected painted HUD pixels, got {painted_pixels}"
             );
+
+            // Verify theme surface tone and subtle top-edge elevation highlight rim on steady Start.
+            if label == "start_dark" || label == "start_light" {
+                let sample_x =
+                    ((frame.pill_rect.left + frame.pill_rect.right) / 2.0).round() as usize;
+                let rim_y = frame.pill_rect.top.round() as usize + 1;
+                let body_y = frame.pill_rect.top.round() as usize + 4;
+                let rim_px = pixel_at(&bitmap, sample_x, rim_y);
+                let body_px = pixel_at(&bitmap, sample_x, body_y);
+                if dark {
+                    assert!(
+                        body_px[2] < 0x60 && body_px[3] >= 0xe0,
+                        "start_dark body pixel should be dark translucent Fluent surface: {body_px:?}"
+                    );
+                    assert!(
+                        rim_px[2] > body_px[2],
+                        "start_dark top rim should brighten over surface: rim={rim_px:?}, body={body_px:?}"
+                    );
+                } else {
+                    assert!(
+                        body_px[2] > 0xd0 && body_px[3] >= 0xe0,
+                        "start_light body pixel should be light translucent Fluent surface: {body_px:?}"
+                    );
+                    assert!(
+                        rim_px[2] >= body_px[2],
+                        "start_light top rim should stay bright: rim={rim_px:?}, body={body_px:?}"
+                    );
+                }
+            }
         }
 
-        // Also exercise the convenience entry point `paint_game_hud`.
-        let mut p = target.begin().unwrap();
-        p.clear([0, 0, 0, 0]);
-        paint_game_hud(&mut p, &m, &f_start, &shortcut, true);
-        p.finish().unwrap();
+        // Also exercise the convenience entry point `paint_game_hud` in both themes.
+        for dark in [true, false] {
+            let mut p = target.begin().unwrap();
+            p.clear([0, 0, 0, 0]);
+            paint_game_hud(&mut p, &m, &f_start, &shortcut, dark);
+            p.finish().unwrap();
+        }
     }
 }
