@@ -506,3 +506,135 @@ fn centre_cell(view: &snip_render::MagnifierView<'_>) -> Option<[u8; 4]> {
         snip_render::Cells::Picture(_) => None,
     }
 }
+
+#[test]
+fn picker_dim_fades_smoothly_with_animations_and_snaps_without() {
+    // With animations on: opening picker mid-entrance settles Stage::Entering, stops the
+    // fade timer, starts a smooth fade down to 0.0, and keeps bands attached until done.
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    {
+        let mut state = overlay.state.borrow_mut();
+        let since = Instant::now() - Duration::from_millis(120);
+        state.session.as_mut().unwrap().stage = Stage::Entering { since };
+        state.extend_fade(Instant::now() + Duration::from_millis(200));
+        assert!(state.fade_end.is_some());
+    }
+    overlay.state.borrow_mut().open_picker();
+    turn(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.picker.is_some());
+        assert_eq!(s.stage, Stage::Settled);
+        assert!(state.fade_end.is_none(), "fade timer must be stopped");
+        let pd = s.picker_dim.expect("picker fade started");
+        assert!(pd.from > 0.0 && pd.from <= 1.0, "from = {}", pd.from);
+        assert_eq!(pd.to, 0.0);
+    }
+    assert!(
+        bands_shown(&overlay),
+        "bands stay attached during 167 ms fade-out"
+    );
+    // Firing on_fade_timer while picking must not restore dim.
+    overlay.state.borrow_mut().on_fade_timer();
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(s.picker_dim.unwrap().to, 0.0);
+    }
+    // Once the fade-out finishes, bands detach cleanly and dim opacity reads 0.0.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let s = state.session.as_mut().unwrap();
+        s.picker_dim.as_mut().unwrap().since =
+            Instant::now() - PICKER_DIM_TIME - PICKER_BAND_MARGIN - Duration::from_millis(10);
+        assert_eq!(session_dim_opacity(s, Instant::now()), 0.0);
+    }
+    overlay.state.borrow_mut().on_move(at(400, 300), false);
+    settle_frames(&mut overlay);
+    assert!(!bands_shown(&overlay), "bands cleared once faded to 0");
+
+    // Closing picker fades back 0.0 -> 1.0 and re-attaches bands.
+    overlay.state.borrow_mut().close_picker();
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.picker.is_none());
+        let pd = s.picker_dim.expect("picker fade back in started");
+        assert_eq!(pd.from, 0.0);
+        assert_eq!(pd.to, 1.0);
+    }
+    assert!(bands_shown(&overlay), "bands restored on close");
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+
+    // With animations off: picker_dim stays None and bands snap immediately.
+    let mut overlay = picker_overlay(true, false);
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .picker_dim
+            .is_none()
+    );
+    assert!(!bands_shown(&overlay));
+    overlay.state.borrow_mut().close_picker();
+    settle_frames(&mut overlay);
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .picker_dim
+            .is_none()
+    );
+    assert!(bands_shown(&overlay));
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn color_copied_exit_from_picker_starts_exit_fade_from_zero() {
+    let mut overlay = picker_overlay(false, true);
+    // Let the picker's 167 ms dim fade-out finish before copying a colour.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let s = state.session.as_mut().unwrap();
+        if let Some(pd) = s.picker_dim.as_mut() {
+            pd.since =
+                Instant::now() - PICKER_DIM_TIME - PICKER_BAND_MARGIN - Duration::from_millis(10);
+        }
+    }
+    click_at(&mut overlay, at(300, 200));
+    let value = bar_point(&overlay, ControlId::HexValue);
+    click_at(&mut overlay, value);
+    let result = overlay.take_result().map(|(r, _)| r);
+    assert!(matches!(result, Some(OverlayResult::ColorCopied { .. })));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let exit = state.exit.as_ref().expect("animated exit active");
+        assert_eq!(
+            exit.from, 0.0,
+            "exiting from Color Picker must not flash dim back up"
+        );
+        assert_eq!(
+            state.windows[0].stack.marks_set(),
+            snip_render::MarksSet::Fading,
+            "picker bar still fades out cleanly"
+        );
+    }
+    overlay.end_exit();
+}

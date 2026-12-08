@@ -119,6 +119,10 @@ pub(crate) const DASHED_MITER_LIMIT: f32 = 10.0;
 const DASH_STYLES: usize = 16;
 /// How many two-stop vertical gradient brushes a target keeps for [`Painter::fill_round_rect_vertical`].
 const VGRADS: usize = 8;
+/// How many radial vignette brushes a target keeps for [`Painter::fill_vignette_rect`] and its kin.
+const VIGNETTES: usize = 4;
+/// Normalized radial distances where the 9-stop vignette brush samples [`crate::backdrop::vignette_t`].
+const VIGNETTE_STOP_DISTANCES: [f32; 9] = [0.0, 0.15, 0.30, 0.45, 0.58, 0.70, 0.82, 0.92, 1.0];
 /// Marks the geometries of [`Painter::clip_round_rect`] among those a renderer keeps.
 const CLIP_RR_GEOMETRY: u32 = 0x636c_7272;
 
@@ -509,6 +513,8 @@ pub(crate) struct FormatCache {
     vgrads: Vec<(VGradKey, ID2D1LinearGradientBrush, u64)>,
     /// Cached linear/radial gradient brushes for [`Painter::glow_around_rect`].
     glow_brushes: Vec<(GlowKey, GlowBrushes, u64)>,
+    /// Cached 9-stop radial vignette brushes keyed by `(center.to_bits(), edge.to_bits())`.
+    vignettes: Vec<([u32; 2], ID2D1RadialGradientBrush, u64)>,
     /// Monotonic access counter for zero-shift LRU eviction.
     tick: u64,
 }
@@ -521,6 +527,7 @@ impl FormatCache {
             conic: None,
             vgrads: Vec::new(),
             glow_brushes: Vec::new(),
+            vignettes: Vec::new(),
             tick: 0,
         }
     }
@@ -723,6 +730,60 @@ impl FormatCache {
             self.glow_brushes.push(entry);
         }
         Ok(brushes)
+    }
+
+    /// Cached 9-stop radial vignette brush for `(center, edge)` in [`crate::backdrop::DIM_RGB`].
+    fn vignette(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        center: f32,
+        edge: f32,
+    ) -> windows::core::Result<ID2D1RadialGradientBrush> {
+        let key = [center.to_bits(), edge.to_bits()];
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        if let Some(i) = self.vignettes.iter().position(|(k, _, _)| *k == key) {
+            self.vignettes[i].2 = now_tick;
+            return Ok(self.vignettes[i].1.clone());
+        }
+        let rt: &ID2D1RenderTarget = ctx;
+        let [r, g, b] = crate::backdrop::DIM_RGB.map(|c| f32::from(c) / 255.0);
+        let stops = VIGNETTE_STOP_DISTANCES.map(|d| {
+            let t = crate::backdrop::vignette_t(0.50 + d * 0.84, 0.48);
+            let a = (center + (edge - center) * t).clamp(0.0, 1.0);
+            D2D1_GRADIENT_STOP {
+                position: d,
+                color: D2D1_COLOR_F { r, g, b, a },
+            }
+        });
+        // SAFETY: live device context; `stops` outlive `CreateGradientStopCollection`.
+        let brush = unsafe {
+            let collection =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            rt.CreateRadialGradientBrush(
+                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: vec2!(0.50, 0.48),
+                    gradientOriginOffset: vec2!(0.0, 0.0),
+                    radiusX: 0.84,
+                    radiusY: 0.82,
+                },
+                None,
+                &collection,
+            )?
+        };
+        let entry = (key, brush.clone(), now_tick);
+        if self.vignettes.len() >= VIGNETTES {
+            let evict = self
+                .vignettes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map_or(0, |(i, _)| i);
+            self.vignettes[evict] = entry;
+        } else {
+            self.vignettes.push(entry);
+        }
+        Ok(brush)
     }
 
     /// The brushes repeating `dash` pixels of `bgra` then `gap` clear ones, across and
@@ -1491,6 +1552,147 @@ impl<'a> Painter<'a> {
         };
         if let Err(e) = drawn {
             self.fail(win("render: fill_with_hole")(e));
+        }
+    }
+
+    /// Reuses or builds the 9-stop radial vignette brush mapped across `monitor`
+    /// (`center = (left + 0.50 * w, top + 0.48 * h)`, `radiusX = 0.84 * w`, `radiusY = 0.82 * h`).
+    fn vignette_brush(
+        &mut self,
+        monitor: RectF,
+        center: f32,
+        edge: f32,
+    ) -> Option<ID2D1RadialGradientBrush> {
+        let (w, h) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+        if w <= 0.0 || h <= 0.0 || (center <= 0.0 && edge <= 0.0) {
+            return None;
+        }
+        let res = &mut self.target.res;
+        let brush = match res.formats.vignette(&res.ctx, center, edge) {
+            Ok(b) => b,
+            Err(e) => {
+                self.fail(win("render: vignette brush")(e));
+                return None;
+            }
+        };
+        // SAFETY: plain values into a live brush of this device between BeginDraw and EndDraw.
+        unsafe {
+            brush.SetCenter(vec2!(monitor.left + 0.50 * w, monitor.top + 0.48 * h));
+            brush.SetRadiusX(0.84 * w);
+            brush.SetRadiusY(0.82 * h);
+        }
+        Some(brush)
+    }
+
+    /// Fills `area` with the Studio Vignette radial scrim aligned to `monitor`, interpolating
+    /// opacity from `center` to `edge` along [`crate::backdrop::vignette_t`].
+    pub fn fill_vignette_rect(&mut self, monitor: RectF, area: RectF, center: f32, edge: f32) {
+        if area.left >= area.right || area.top >= area.bottom || !self.visible(area) {
+            return;
+        }
+        let Some(brush) = self.vignette_brush(monitor, center, edge) else {
+            return;
+        };
+        // SAFETY: drawing between BeginDraw and EndDraw with live resources of this device.
+        unsafe { self.target.res.ctx.FillRectangle(&rect(area), &brush) };
+    }
+
+    /// Fills `monitor` except inside the rectangle `hole` using the Studio Vignette radial
+    /// scrim aligned to `monitor` (up to four bands, as [`Painter::fill_around`]).
+    pub fn fill_vignette_around(&mut self, monitor: RectF, hole: RectF, center: f32, edge: f32) {
+        let clamp_x = |x: f32| x.clamp(monitor.left, monitor.right);
+        let clamp_y = |y: f32| y.clamp(monitor.top, monitor.bottom);
+        let (left, right) = (clamp_x(hole.left), clamp_x(hole.right));
+        let (top, bottom) = (clamp_y(hole.top), clamp_y(hole.bottom));
+        if left >= right || top >= bottom {
+            self.fill_vignette_rect(monitor, monitor, center, edge);
+            return;
+        }
+        let bands = [
+            RectF {
+                bottom: top,
+                ..monitor
+            },
+            RectF {
+                top: bottom,
+                ..monitor
+            },
+            RectF {
+                left: monitor.left,
+                top,
+                right: left,
+                bottom,
+            },
+            RectF {
+                left: right,
+                top,
+                right: monitor.right,
+                bottom,
+            },
+        ];
+        if !bands
+            .iter()
+            .any(|r| r.left < r.right && r.top < r.bottom && self.visible(*r))
+        {
+            return;
+        }
+        let Some(brush) = self.vignette_brush(monitor, center, edge) else {
+            return;
+        };
+        let ctx = &self.target.res.ctx;
+        for r in bands {
+            if r.left < r.right && r.top < r.bottom && self.visible(r) {
+                // SAFETY: drawing between BeginDraw and EndDraw with live resources of this device.
+                unsafe { ctx.FillRectangle(&rect(r), &brush) };
+            }
+        }
+    }
+
+    /// Fills `monitor` except inside the polygon `hole` (even-odd, as [`Painter::fill_with_hole`])
+    /// using the Studio Vignette radial scrim aligned to `monitor`.
+    pub fn fill_vignette_with_hole(
+        &mut self,
+        monitor: RectF,
+        hole: &[PointF],
+        center: f32,
+        edge: f32,
+    ) {
+        if !self.visible(monitor) {
+            return;
+        }
+        let Some(brush) = self.vignette_brush(monitor, center, edge) else {
+            return;
+        };
+        let corners = [
+            vec2!(monitor.left, monitor.top),
+            vec2!(monitor.right, monitor.top),
+            vec2!(monitor.right, monitor.bottom),
+            vec2!(monitor.left, monitor.bottom),
+        ];
+        let res = &self.target.res;
+        // SAFETY: the geometry is filled and closed before it is drawn; the point arrays
+        // outlive the calls that read them.
+        let drawn = unsafe {
+            res.factory.CreatePathGeometry().and_then(|geometry| {
+                let sink = geometry.Open()?;
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&corners[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if let [first, rest @ ..] = hole
+                    && rest.len() >= 2
+                {
+                    sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
+                    add_lines_chunked(&sink, rest);
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                }
+                sink.Close()?;
+                res.ctx.FillGeometry(&geometry, &brush, None::<&ID2D1Brush>);
+                Ok(())
+            })
+        };
+        if let Err(e) = drawn {
+            self.fail(win("render: fill_vignette_with_hole")(e));
         }
     }
 

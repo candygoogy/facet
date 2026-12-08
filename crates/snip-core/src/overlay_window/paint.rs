@@ -8,7 +8,7 @@ use snip_geometry::{Layout, Mode, Point, Rect, RectF, Region, Selection};
 use snip_render::{
     Bar, Changed, Chip, ChipsView, ControlId, DrawingView, Entrance, Footprint, Highlights,
     LensView, MarkupView, Motion, OverlayView, Target, TextView, Tooltip, changed_parts, dim_bands,
-    footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
+    dim_for_theme, footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
 };
 use snip_win::WinError;
 
@@ -45,8 +45,8 @@ pub(super) fn frame_drawn(target: &mut Target) -> bool {
 }
 use super::scan::{place_chips, qr_outline};
 use super::{
-    Cancel, DIM, DIM_TIME, Deferral, EXIT_TIME, Go, Press, Session, Stage, State, Taker, Window,
-    deferred_name, region_bounds,
+    Cancel, DIM_TIME, Deferral, EXIT_TIME, Go, PICKER_BAND_MARGIN, PICKER_DIM_TIME, Press, Session,
+    Stage, State, Taker, Window, deferred_name, region_bounds,
 };
 use crate::frame_pacing::FrameTimes;
 use crate::frame_trace::{self, TraceKind, TraceRow};
@@ -415,6 +415,13 @@ impl State {
             (highlight_now, s.highlight_shown),
             (Some(h), Some(shown)) if h != shown
         );
+        let base_dim = dim_for_theme(s.dark);
+        let picker_factor = s.picker_dim.map_or(1.0, |d| d.at(now));
+        let picker_running = s.picker_dim.is_some_and(|d| d.running(now));
+        let picker_fading_out = picking
+            && s.picker_dim.is_some_and(|d| {
+                now.saturating_duration_since(d.since) < PICKER_DIM_TIME + PICKER_BAND_MARGIN
+            });
         let window_count = self.windows.len();
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.image.is_none() || !pick(w) {
@@ -423,10 +430,19 @@ impl State {
             let Some(image) = &w.image else { continue };
             let origin = w.monitor.bounds;
             // The compositor's dim, in window pixels; `None` when the marks layer paints it.
-            // None at all while picking: the colours are true (TODO: observe Snipping Tool). Over a
-            // window its hole is the light, flying with the line: the bands are committed
-            // with each of the flight's frames, on whole pixels, and nothing is painted.
-            let bands = if picking {
+            // While the colour picker fades the dim out (`picker_fading_out`), keep the
+            // underlying selection's bands so DirectComposition smoothly fades them to 0
+            // instead of snapping them off; once at 0 (or with animations off) clear them.
+            // Over a window its hole is the light, flying with the line: the bands are
+            // committed with each of the flight's frames, on whole pixels, and nothing is
+            // painted.
+            let bands = if picker_fading_out {
+                Some(
+                    dim_bands(&s.selection, &motion.marks, origin)
+                        .map(|b| b.map(|r| r.translate(-origin.left, -origin.top)))
+                        .unwrap_or([Rect::default(); 4]),
+                )
+            } else if picking {
                 Some([Rect::default(); 4])
             } else {
                 dim_bands(selection, &motion.marks, origin)
@@ -438,9 +454,9 @@ impl State {
             let dim = if picking {
                 0.0
             } else if painted_dim {
-                DIM * risen
+                base_dim * risen * picker_factor
             } else {
-                DIM
+                base_dim
             };
             let mut markup = markup_now();
             if let Some(d) = &mut markup.drawing {
@@ -466,7 +482,6 @@ impl State {
             } else {
                 w.marks.presented.is_none() || w.marks.shown_key != Some(key)
             };
-            let mut commit = std::mem::take(&mut w.commit_pending);
             // A drag's frame painted here, recorded once the bands are committed.
             let mut drag_frame: Option<(Duration, u64, FrameTimes)> = None;
             // Its times for the frame trace, while that is on ([`crate::frame_trace`]).
@@ -764,6 +779,9 @@ impl State {
                     }
                 }
             }
+            // Coalesce any pending compositor property changes now that this window is
+            // actually committing (deferred frames above left `commit_pending` untouched).
+            let mut commit = std::mem::take(&mut w.commit_pending);
             // The dim moves with the marks' frame just presented: committed right after it.
             if bands_due {
                 w.stack.set_bands(bands.as_ref())?;
@@ -806,8 +824,11 @@ impl State {
                 }
             }
             // Still at `now` means this frame is the final one; a painted dim that rises
-            // needs the next frame too, and so do marks still held back for their frame.
-            w.stale = moving || (painted_dim && rising) || (w.veiled && w.unveil_tries > 0);
+            // (or returns from the colour picker) needs the next frame too, and so do marks
+            // still held back for their frame.
+            w.stale = moving
+                || (painted_dim && (rising || picker_running))
+                || (w.veiled && w.unveil_tries > 0);
             // Both layers show what the fade needs: the compositor takes it from here.
             if let Some(curve) = &curve
                 && w.fade.is_none()
@@ -815,16 +836,24 @@ impl State {
                 && w.marks.presented.is_some()
             {
                 if exiting {
-                    w.stack.fade_dim(curve)?;
+                    if exit.is_some_and(|from| from <= 0.0) {
+                        w.stack.set_dim(0.0)?;
+                    } else {
+                        w.stack.fade_dim(curve)?;
+                    }
+                    // At the exit the marks fade with the dim, from where it had got (or
+                    // from 1.0 when closing the colour picker whose dim was already faded
+                    // out); at the entrance they are there already.
+                    if picking {
+                        let marks_curve = exit_curve(1.0);
+                        w.stack.fade_marks(&marks_curve)?;
+                    } else {
+                        w.stack.fade_marks(curve)?;
+                    }
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
                     w.stack.fade_dim_begun(curve, ENTRANCE_HEAD_START_FRAMES)?;
-                }
-                // At the exit the marks fade with the dim, from where it had got; at the
-                // entrance they are there already.
-                if exiting {
-                    w.stack.fade_marks(curve)?;
                 }
                 commit = true;
                 let started = Instant::now();
@@ -1114,7 +1143,7 @@ fn lens_view(s: &Session, layout: &Layout, now: Instant) -> Option<LensView> {
     Some(LensView {
         lens,
         selection: shown_rect(&s.selection),
-        dim: DIM,
+        dim: dim_for_theme(s.dark),
         opacity: look.opacity,
     })
 }

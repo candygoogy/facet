@@ -23,10 +23,11 @@ use snip_geometry::{
 use snip_geometry::{Layout, Mode, Monitor, Point, PointF, Pointer, Rect, Region, Selection, Size};
 use snip_render::{
     Backdrop, Backend, Bar, BarAnimations, BarResponse, Chip, ColorFormat, CompositorClock,
-    ControlId, ControlState, CopiedCheck, FlyoutLooks, Footprint, Image, Layers, LensMotion,
-    LensZoom, MarkupView, MenuKey, Motion, OverlayView, PictureLayer, Presence, RecordAction,
-    Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SnapGuides, TIP, Target,
-    Tooltip, capture_bar, extractor_bar, prepare_flyout, prepare_overlay_with, warm_up,
+    ControlId, ControlState, CopiedCheck, DIM_DARK_CENTER, FlyoutLooks, Footprint, Image, Layers,
+    LensMotion, LensZoom, MarkupView, MenuKey, Motion, OverlayView, PictureLayer, Presence,
+    RecordAction, Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations,
+    SnapGuides, TIP, Target, Tooltip, capture_bar, dim_for_theme, extractor_bar, prepare_flyout,
+    prepare_overlay_with, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat};
 use snip_text::QR_TEXT_COPIED;
@@ -339,13 +340,16 @@ struct Mods {
 }
 
 const CLASS: PCWSTR = w!("snip-overlay");
-// The dim and its timings are Snipping Tool's, measured at 240 Hz on 2026-11-22.
-/// The dim of the area outside the selection once the animation is over.
-const DIM: f32 = 0.6;
+// The entrance and exit timings are Snipping Tool's, measured at 240 Hz on 2026-11-22.
 /// How long the dim takes to rise ([`snipping_dim`]).
 const DIM_TIME: Duration = Duration::from_millis(341);
 /// How long the dim takes to fade out when the overlay closes ([`snipping_dim`]).
 const EXIT_TIME: Duration = Duration::from_millis(350);
+/// How long the dim fades out when the colour picker opens, and back in when it closes.
+const PICKER_DIM_TIME: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
+/// Compositor-frame slack after [`PICKER_DIM_TIME`] before clearing the colour picker's
+/// hidden dim bands, so DirectComposition finishes its final step before bands detach.
+const PICKER_BAND_MARGIN: Duration = Duration::from_millis(20);
 /// The timer that ends the compositor's fades ([`State::on_fade_timer`]).
 const FADE_TIMER: usize = 0x534E_4644;
 /// The mouse messages' flag for Shift held (`MK_SHIFT`): straight strokes, squares and
@@ -490,7 +494,7 @@ struct Window {
     marks: Layer,
     /// How the layers are composed, with the dim between them: four bands the compositor
     /// draws around the selection's hole ([`dim_bands`]), whose opacity it fades in and out
-    /// by itself (at opacity `k` the screen shows the dim `DIM·k`).
+    /// by itself (at opacity `k` the screen shows `dim_for_theme(dark)·k` at the centre).
     stack: Layers,
     /// The frozen picture of this monitor while the overlay is open.
     image: Option<Image>,
@@ -1188,6 +1192,8 @@ struct Session {
     markup: Markup,
     /// The colour picker, while it replaces the capture bar.
     picker: Option<Picker>,
+    /// The colour picker's smooth dim fade (`from -> 0.0` on open, `from -> 1.0` on close).
+    picker_dim: Option<PickerDim>,
     /// The tooltip of the control under the pointer.
     tip: Tip,
     /// The access keys' tips, while Alt shows them.
@@ -1380,6 +1386,44 @@ enum Stage {
     /// The dim has risen (or rose at once, with Windows' "Animation effects" off): it shows
     /// at full opacity.
     Settled,
+}
+
+/// The colour picker's smooth dim fade (`open` curve over [`PICKER_DIM_TIME`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PickerDim {
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+impl PickerDim {
+    /// The dim's opacity share at `now` (`0.0..=1.0`).
+    fn at(&self, now: Instant) -> f32 {
+        let raw =
+            now.saturating_duration_since(self.since).as_secs_f32() / PICKER_DIM_TIME.as_secs_f32();
+        if raw >= 1.0 {
+            return self.to;
+        }
+        let t = snip_render::open(raw);
+        self.from + (self.to - self.from) * t
+    }
+
+    /// True while the curve has not reached [`PICKER_DIM_TIME`] yet.
+    fn running(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) < PICKER_DIM_TIME
+    }
+}
+
+/// The session's current dim opacity share (`0.0..=1.0`) at `now`, accounting for both the
+/// entrance stage and any active or settled colour-picker dim fade.
+fn session_dim_opacity(s: &Session, now: Instant) -> f32 {
+    if let Some(pd) = s.picker_dim {
+        pd.at(now)
+    } else if s.picker.is_some() {
+        0.0
+    } else {
+        fade::over_opacity(s.stage, now)
+    }
 }
 
 /// The overlay fading out after it closed: the session's frozen picture under a dim that
@@ -2753,7 +2797,9 @@ impl State {
             // being drawn where it is while input goes on. The picture is a surface (one
             // buffer) unless the switch brings back its swap chain (two).
             let kind = picture_layer();
-            let made = self.renderer.for_layered_window(hwnd.0 as isize, DIM, kind);
+            let made = self
+                .renderer
+                .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER, kind);
             let (picture, marks, stack) = match made {
                 Ok(t) => t,
                 Err(e) => {
@@ -2778,7 +2824,7 @@ impl State {
                 },
                 stack,
                 image: None,
-                backdrop: Backdrop::new(DIM),
+                backdrop: Backdrop::new(DIM_DARK_CENTER),
                 stale: false,
                 fade: None,
                 veiled: false,
@@ -2805,7 +2851,10 @@ impl State {
         // backdrop keeps the bars' shadows it makes. A failure here only loses that head
         // start; painting reports its own errors.
         let dark = snip_win::is_dark_mode();
+        let warm_dim = dim_for_theme(dark);
         for w in &self.windows {
+            let _ = w.stack.set_dim_theme(dark);
+            w.backdrop.set_dim(warm_dim);
             let scale = w.monitor.scale_percent;
             if let Err(e) = warm_up(&self.renderer, scale, dark, &w.backdrop) {
                 info!("overlay: acrylic warm-up at {scale} % failed: {e}");
@@ -3130,6 +3179,7 @@ impl State {
             bar,
             markup,
             picker: None,
+            picker_dim: None,
             tip: Tip::default(),
             access: AccessKeys::default(),
             lens: LensMotion::new(self.lens_zoom, animating),
@@ -3209,7 +3259,11 @@ impl State {
         // capture's frame, its selection and bars, which the window would show as it
         // appears ([`Window::veiled`]). `commit_pending` coalesces these property updates
         // with `paint_hidden()`'s single `Commit()` per window.
+        let base_dim = dim_for_theme(dark);
         for w in &mut self.windows {
+            w.stack.set_dim_theme(dark)?;
+            w.stack.set_dim_size(w.monitor.bounds.size())?;
+            w.backdrop.set_dim(base_dim);
             w.stack.set_dim(if animating || defer_entrance {
                 0.0
             } else {
@@ -3642,7 +3696,7 @@ impl State {
     }
 
     /// Makes ahead, on the bar's monitor, what the menu's and the toolbar's first frames
-    /// need ([`prepare_overlay`]). Paints nothing.
+    /// need ([`prepare_overlay_with`]). Paints nothing.
     /// A tool flyout is about to open (it shows, its opening has not started): what its
     /// frames need is made now, on each window it shows on, so the first frame of its
     /// opening comes without a hitch and the opening's clock starts after it.
@@ -3665,7 +3719,7 @@ impl State {
                 strip: None,
                 focus: None,
                 monitor: w.monitor.bounds,
-                dim: DIM,
+                dim: dim_for_theme(s.dark),
                 size_label: None,
                 dark: s.dark,
                 accent: s.accent,
@@ -3707,7 +3761,7 @@ impl State {
             strip: None,
             focus: None,
             monitor: w.monitor.bounds,
-            dim: DIM,
+            dim: dim_for_theme(s.dark),
             size_label: None,
             dark: s.dark,
             accent: s.accent,
@@ -3740,6 +3794,29 @@ impl State {
             "overlay bars prepared"
         );
         Ok(())
+    }
+
+    /// Applies a live dark/light theme flip while a session is open: switches the
+    /// compositor's Studio Vignette surface, updates each window's acrylic backdrop dim,
+    /// and repaints the marks layer in the new theme.
+    fn refresh_theme(&mut self, dark: bool) {
+        let Some(s) = &mut self.session else { return };
+        if s.dark == dark {
+            return;
+        }
+        s.dark = dark;
+        s.accent = snip_win::accent_color_for_theme(dark);
+        let base_dim = dim_for_theme(dark);
+        for w in &mut self.windows {
+            if let Ok(switched) = w.stack.set_dim_theme(dark)
+                && switched
+            {
+                w.commit_pending = true;
+            }
+            w.backdrop.set_dim(base_dim);
+            w.forget_marks();
+        }
+        self.redraw();
     }
 
     /// Closes the overlay as cancelled for `reason`, if it is open, and logs why. The
@@ -4624,6 +4701,9 @@ impl State {
             | WM_THEMECHANGED
             | WM_POWERBROADCAST => {
                 self.system_look = None;
+                if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+                    self.refresh_theme(snip_win::is_dark_mode());
+                }
                 return None;
             }
             WM_DISPLAYCHANGE => {

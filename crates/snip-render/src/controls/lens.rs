@@ -362,7 +362,7 @@ fn paint_lens(
             // As on the screen: the outside dimmed, the edge a line just outside the last
             // pixel in.
             let hole = lens.map(sel);
-            p.fill_around(r, hole, [0, 0, 0, dim_alpha(view.dim)]);
+            p.fill_around(r, hole, crate::backdrop::dim_bgra(dim_alpha(view.dim)));
             p.stroke_rect(hole.grow(line / 2.0), line, [0xff, 0xff, 0xff, 0xff]);
         }
         if m >= px(GRID_FROM_DIP) {

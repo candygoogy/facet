@@ -8,9 +8,10 @@ use snip_geometry::{
     Size, WindowInfo,
 };
 use snip_render::{
-    Backdrop, Backend, Bar, ControlId, Image, MarkupView, Motion, OverlayView, Painter, Renderer,
-    START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_alpha, dim_bands, hint_beside,
-    hint_text_width, paint_marks, paint_overlay, paint_picture, prepare_overlay, selection_strip,
+    Backdrop, Backend, Bar, ControlId, DIM_RGB, Image, MarkupView, Motion, OverlayView, Painter,
+    Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands, dim_edge,
+    dim_for_theme, hint_beside, hint_text_width, paint_marks, paint_overlay, paint_picture,
+    prepare_overlay, selection_strip, vignette_alpha,
 };
 
 const MONITOR: Rect = Rect {
@@ -737,22 +738,40 @@ fn differences(a: &Bitmap, b: &Bitmap, on: impl Fn(i32, i32) -> bool) -> (u8, u8
 }
 
 /// What an overlay window shows of `view`, composed as the desktop compositor composes its
-/// layers: the picture, the dim's bands ([`dim_bands`]) at opacity `k`, the marks layer.
+/// layers: the picture, the vignette dim's bands ([`dim_bands`]) at opacity `k`, the marks layer.
 fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitmap {
     let m = view.monitor;
     let picture = paint(r, m, |p| paint_picture(p, image, m));
     let marks = paint(r, m, |p| paint_marks(p, image, view));
+    let full_center = dim_for_theme(view.dark);
+    let edge = if view.dim <= 0.0 {
+        0.0
+    } else if view.dim < full_center {
+        dim_edge(full_center) * (view.dim / full_center)
+    } else {
+        dim_edge(view.dim)
+    };
     let mut dim = Bitmap::new(m.size());
+    let (w, h) = (m.size().w as f32, m.size().h as f32);
     for band in dim_bands(view.selection, &view.motion.marks, m)
         .into_iter()
         .flatten()
     {
         for y in band.top..band.bottom {
+            let v = ((y - m.top) as f32 + 0.5) / h;
             for x in band.left..band.right {
+                let u = ((x - m.left) as f32 + 0.5) / w;
                 let at = (((y - m.top) as u32 * m.size().w + (x - m.left) as u32) * 4) as usize;
                 // Bands never overlap: each pixel is written once at most.
                 assert_eq!(dim.bgra[at + 3], 0, "bands overlap at ({x}, {y})");
-                dim.bgra[at..at + 4].copy_from_slice(&[0, 0, 0, dim_alpha(0.6)]);
+                let a = (vignette_alpha(u, v, view.dim, edge) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let af = f32::from(a) / 255.0;
+                let rr = ((f32::from(DIM_RGB[0]) * af).round() as u8).min(a);
+                let gg = ((f32::from(DIM_RGB[1]) * af).round() as u8).min(a);
+                let bb = ((f32::from(DIM_RGB[2]) * af).round() as u8).min(a);
+                dim.bgra[at..at + 4].copy_from_slice(&[bb, gg, rr, a]);
             }
         }
     }
@@ -938,15 +957,62 @@ fn the_layers_compose_into_the_overlay() {
 #[test]
 fn the_compositor_fade_of_the_exit_shows_what_one_surface_painted_at_that_dim() {
     // Closing, the marks layer holds nothing but a freeform shape's dim: the compositor's
-    // fade of the bands to opacity k shows the frame painted at the dim 0.6·k.
-    for k in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
-        let shown = with_selected(true, 100, 0.6, true, |r, image, view| {
-            layered(r, image, view, k)
-        });
-        let painted = selected(true, 100, 0.6 * k, true);
-        let (off, _) = differences(&shown, &painted, |_, _| true);
-        assert!(off <= 2, "k {k}: off by {off}");
+    // fade of the vignette bands to opacity k shows the frame painted at dim_for_theme·k.
+    for dark in [true, false] {
+        let full = dim_for_theme(dark);
+        for k in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
+            let shown = with_selected(dark, 100, full, true, |r, image, view| {
+                layered(r, image, view, k)
+            });
+            let painted = selected(dark, 100, full * k, true);
+            let (off, _) = differences(&shown, &painted, |_, _| true);
+            assert!(off <= 2, "dark {dark}, k {k}: off by {off}");
+        }
     }
+}
+
+/// The outer cutout lift shadow paints strictly outside the selection (darkening pixels
+/// just beyond its edge relative to the vignette alone) and never touches pixels inside it.
+#[test]
+fn cutout_lift_shadow_paints_outside_selection_and_leaves_inside_untouched() {
+    let original = pattern();
+    let full = dim_for_theme(true);
+    let active = selected(true, 100, full, false);
+    let dim_only = selected(true, 100, full, true);
+    let luma = |px: [u8; 4]| u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2]);
+
+    // Selection is 100..401 x 100..301; sample well inside (clear of outline/handles):
+    // pixels must be bit-identical to the frozen pattern.
+    for (x, y) in [(120, 120), (250, 200), (380, 280), (110, 250)] {
+        assert_eq!(
+            active.pixel(x, y),
+            original.pixel(x, y),
+            "inside ({x}, {y}) was modified"
+        );
+    }
+
+    // Sample 4 px outside each edge (past the 1 px halo, well inside the 14 DIP shadow):
+    // active must be strictly darker than the vignette-only exit frame, while far outside
+    // (30 px away, past 14 DIP) matches the vignette-only exit frame.
+    for (x, y) in [(96, 200), (405, 200), (250, 96), (250, 305)] {
+        let with_shadow = luma(active.pixel(x, y).unwrap());
+        let without_shadow = luma(dim_only.pixel(x, y).unwrap());
+        assert!(
+            with_shadow < without_shadow,
+            "expected cutout shadow at ({x}, {y}): active {with_shadow} >= dim_only {without_shadow}"
+        );
+    }
+    // 30 px left of the selection (clear of bar, strip, label, and 14 px shadow).
+    assert_eq!(active.pixel(70, 200), dim_only.pixel(70, 200));
+
+    // Also verify the marks layer itself has non-zero alpha outside and zero alpha inside.
+    let marks = with_selected(true, 100, full, false, |r, image, view| {
+        paint(r, view.monitor, |p| paint_marks(p, image, view))
+    });
+    assert!(marks.pixel(96, 200).unwrap()[3] > 0);
+    assert!(marks.pixel(405, 200).unwrap()[3] > 0);
+    assert_eq!(marks.pixel(250, 200).unwrap()[3], 0);
+    assert_eq!(marks.pixel(70, 200).unwrap()[3], 0);
 }
 
 // The Text extractor's look (Snipping Tool's, measured 2026-11-27).

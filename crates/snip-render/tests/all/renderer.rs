@@ -566,6 +566,85 @@ fn a_layered_windows_picture_is_a_surface_unless_the_swap_chain_is_asked_for() {
     assert_eq!(kinds, [true, false]);
 }
 
+/// Studio Vignette layers set bands, switch cached dark/light surfaces, resize the
+/// monitor transform, and clear bands cleanly on a hidden window.
+#[test]
+fn layers_vignette_bands_theme_and_size_commit_cleanly() {
+    use snip_render::{DIM_DARK_CENTER, PictureLayer};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::w;
+        let r = Renderer::new(Backend::Software).unwrap();
+        // SAFETY: a plain hidden popup of the predefined STATIC class, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!("snip-render test"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let (_picture, _marks, layers) = r
+            .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER, PictureLayer::Surface)
+            .unwrap();
+        let bands = [
+            Rect {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 8,
+            },
+            Rect {
+                left: 0,
+                top: 24,
+                right: 64,
+                bottom: 32,
+            },
+            Rect {
+                left: 0,
+                top: 8,
+                right: 16,
+                bottom: 24,
+            },
+            Rect::default(),
+        ];
+        layers.set_bands(Some(&bands)).unwrap();
+        assert_eq!(
+            layers.bands(),
+            [Some(bands[0]), Some(bands[1]), Some(bands[2]), None]
+        );
+        layers.commit().unwrap();
+        assert!(!layers.set_dim_theme(true).unwrap());
+        assert!(layers.set_dim_theme(false).unwrap());
+        assert!(!layers.set_dim_theme(false).unwrap());
+        layers.set_dim_size(Size { w: 128, h: 64 }).unwrap();
+        layers.commit().unwrap();
+        layers.set_bands(None).unwrap();
+        assert_eq!(layers.bands(), [None; 4]);
+        layers.commit().unwrap();
+        drop((_picture, _marks, layers));
+        // SAFETY: the window was created above on this thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("layers vignette test finished");
+}
+
 /// The device's GPU priority can be raised without administrator rights, and put back.
 #[test]
 fn gpu_priority_rises_and_comes_back() {

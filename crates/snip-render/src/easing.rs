@@ -163,6 +163,30 @@ impl CubicCurve {
             end: 1.0 - self.end,
         }
     }
+
+    /// Maps a unit curve (`0 -> 1`) onto `from -> to`: `from + (to - from) · value`.
+    pub fn lerp(&self, from: f32, to: f32) -> CubicCurve {
+        let delta = to - from;
+        CubicCurve {
+            pieces: self
+                .pieces
+                .iter()
+                .map(|p| CubicPiece {
+                    begin: p.begin,
+                    constant: from + delta * p.constant,
+                    linear: delta * p.linear,
+                    quadratic: delta * p.quadratic,
+                    cubic: delta * p.cubic,
+                })
+                .collect(),
+            duration: self.duration,
+            end: if (self.end - 1.0).abs() == 0.0 {
+                to
+            } else {
+                from + delta * self.end
+            },
+        }
+    }
 }
 
 /// How many cubic pieces [`snipping_dim_curve`] uses: its largest error is then about
@@ -174,6 +198,17 @@ const DIM_PIECES: usize = 10;
 /// the cubic through the curve's exact values and slopes at both of its ends (Hermite).
 pub fn snipping_dim_curve(seconds: f64) -> CubicCurve {
     bezier_curve([0.42, 0.53, 0.01, 0.93], seconds, DIM_PIECES)
+}
+
+/// [`open`] (`cubic-bezier(0.2, 0, 0.1, 1)`) played over `seconds`, as cubic pieces in time
+/// for the compositor to animate.
+pub fn open_curve(seconds: f64) -> CubicCurve {
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
+    bezier_curve(
+        [f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2)],
+        seconds,
+        DIM_PIECES,
+    )
 }
 
 /// The easing curve `cubic-bezier(p)` over `seconds` as `pieces` Hermite pieces. The pieces
@@ -447,6 +482,49 @@ mod tests {
             let t = i as f32 / 100.0;
             let back = open_inverse(open(t));
             assert!((back - t).abs() < 2e-3, "{t} -> {back}");
+        }
+    }
+
+    #[test]
+    fn open_curve_matches_open_and_lerps_both_ways() {
+        let seconds = 0.167;
+        let curve = open_curve(seconds);
+        assert_eq!(curve.pieces.len(), DIM_PIECES);
+        assert_eq!(curve.at(0.0), 0.0);
+        assert_eq!(curve.at(seconds), 1.0);
+        assert_eq!(curve.at(1.0), 1.0);
+        let mut prev = 0.0_f32;
+        let mut worst = 0.0_f32;
+        for i in 0..=1000 {
+            let t = i as f64 / 1000.0;
+            let v = curve.at(t * seconds);
+            assert!(v >= prev - 1e-6, "falls at {i}/1000: {prev} -> {v}");
+            prev = v;
+            worst = worst.max((v - open(t as f32)).abs());
+        }
+        assert!(worst < 5e-4, "worst error {worst}");
+
+        let down = curve.lerp(1.0, 0.0);
+        assert_eq!(down.at(0.0), 1.0);
+        assert_eq!(down.at(seconds), 0.0);
+        let mut prev_down = 1.0_f32;
+        for i in 1..=100 {
+            let v = down.at(seconds * f64::from(i) / 100.0);
+            assert!(
+                v <= prev_down + 1e-6,
+                "rises at {i}/100: {prev_down} -> {v}"
+            );
+            prev_down = v;
+        }
+
+        let mid = curve.lerp(0.35, 1.0);
+        assert!((mid.at(0.0) - 0.35).abs() < 1e-6);
+        assert_eq!(mid.at(seconds), 1.0);
+        let mut prev_mid = 0.35_f32;
+        for i in 1..=100 {
+            let v = mid.at(seconds * f64::from(i) / 100.0);
+            assert!(v >= prev_mid - 1e-6, "falls at {i}/100: {prev_mid} -> {v}");
+            prev_mid = v;
         }
     }
 }

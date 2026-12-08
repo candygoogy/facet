@@ -13,7 +13,7 @@
 //! then fills the panel with it (one or two bitmap brushes and the noise), so animation frames stay
 //! cheap.
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
@@ -52,6 +52,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{GUID, Interface};
 
 use super::{Painter, color, rect, rounded};
+use crate::backdrop::DIM_RGB;
 use crate::renderer::{DeviceState, Image, win};
 
 /// Flattening tolerance of combined geometries (D2D1_DEFAULT_FLATTENING_TOLERANCE).
@@ -128,7 +129,7 @@ pub(crate) struct Under<'s> {
 /// backdrops go, the shadows and the noise (which do not depend on the picture) stay. It
 /// follows the device by itself: after a graphics reset it starts again.
 pub struct Backdrop {
-    dim: f32,
+    dim: Cell<f32>,
     state: RefCell<State>,
 }
 
@@ -204,8 +205,23 @@ impl Backdrop {
     /// the dimmed backdrops are made with it.
     pub fn new(dim: f32) -> Backdrop {
         Backdrop {
-            dim: dim.clamp(0.0, 1.0),
+            dim: Cell::new(dim.clamp(0.0, 1.0)),
             state: RefCell::new(State::default()),
+        }
+    }
+
+    /// Updates the full dim strength (0.0 to 1.0) used to build dimmed acrylic backdrops.
+    /// When it changes, cached `dimmed` brushes are cleared so they rebuild at the new level
+    /// while `plain` brushes, shadows, and the noise tile remain cached.
+    pub fn set_dim(&self, dim: f32) {
+        let clamped = dim.clamp(0.0, 1.0);
+        if (self.dim.get() - clamped).abs() <= f32::EPSILON {
+            return;
+        }
+        self.dim.set(clamped);
+        let mut s = self.state.borrow_mut();
+        for surface in &mut s.surfaces {
+            surface.dimmed = None;
         }
     }
 
@@ -307,9 +323,10 @@ impl Painter<'_> {
             sigma,
         };
         let backdrop = under.backdrop;
+        let backdrop_dim = backdrop.dim.get();
         let at = (area.left as f32, area.top as f32);
-        let k = if backdrop.dim > 0.0 {
-            (under.dim / backdrop.dim).clamp(0.0, 1.0)
+        let k = if backdrop_dim > 0.0 {
+            (under.dim / backdrop_dim).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -325,7 +342,7 @@ impl Painter<'_> {
                     &mut s,
                     &under.image.bitmap,
                     key,
-                    backdrop.dim,
+                    backdrop_dim,
                     need_plain,
                     need_dimmed,
                 )?;
@@ -838,18 +855,25 @@ fn make_acrylic_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Acryl
     })
 }
 
-/// The colour matrix of CSS `saturate(s)` with every colour multiplied by `k` (a dim) and
-/// alpha made 1, as Direct2D's 5x4 matrix: one row per input (R, G, B, A, 1), one column per
-/// output (R, G, B, A).
+/// The colour matrix of CSS `saturate(s)` blended toward cool-slate [`DIM_RGB`] by `dim`
+/// (with `k = 1.0 - dim`, keeping `plain` at `dim = 0.0` unchanged) and alpha made 1, as
+/// Direct2D's 5x4 matrix: one row per input (R, G, B, A, 1), one column per output (R, G, B, A).
 #[rustfmt::skip]
-fn saturate(s: f32, k: f32) -> [f32; 20] {
+fn dim_matrix(s: f32, dim: f32) -> [f32; 20] {
+    let dim = dim.clamp(0.0, 1.0);
+    let k = 1.0 - dim;
     let (r, g, b) = (0.213, 0.715, 0.072);
+    let [dr, dg, db] = if dim > 0.0 {
+        DIM_RGB.map(|c| f32::from(c) / 255.0 * dim)
+    } else {
+        [0.0, 0.0, 0.0]
+    };
     [
         (r + (1.0 - r) * s) * k, (r - r * s) * k,         (r - r * s) * k,         0.0,
         (g - g * s) * k,         (g + (1.0 - g) * s) * k, (g - g * s) * k,         0.0,
         (b - b * s) * k,         (b - b * s) * k,         (b + (1.0 - b) * s) * k, 0.0,
         0.0,                     0.0,                     0.0,                     0.0,
-        0.0,                     0.0,                     0.0,                     1.0,
+        dr,                      dg,                      db,                      1.0,
     ]
 }
 
@@ -1088,12 +1112,12 @@ fn build_surface_variants(
         } else {
             fx.blurred.clone()
         };
-        let paint = |k: f32| -> windows::core::Result<ID2D1Bitmap1> {
+        let paint = |d: f32| -> windows::core::Result<ID2D1Bitmap1> {
             set(
                 &fx.matrix,
                 D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0,
                 D2D1_PROPERTY_TYPE_MATRIX_5X4,
-                &floats20(&saturate(r.saturation, k)),
+                &floats20(&dim_matrix(r.saturation, d)),
             )?;
             paint_into(ctx, size, |ctx| {
                 let origin = vec2!(0.0, 0.0);
@@ -1119,16 +1143,12 @@ fn build_surface_variants(
             })
         };
         let plain = if build_plain {
-            Some(bitmap_brush(ctx, &paint(1.0)?, D2D1_EXTEND_MODE_CLAMP)?)
+            Some(bitmap_brush(ctx, &paint(0.0)?, D2D1_EXTEND_MODE_CLAMP)?)
         } else {
             None
         };
         let dimmed = if build_dimmed {
-            Some(bitmap_brush(
-                ctx,
-                &paint(1.0 - dim)?,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?)
+            Some(bitmap_brush(ctx, &paint(dim)?, D2D1_EXTEND_MODE_CLAMP)?)
         } else {
             None
         };
@@ -1471,5 +1491,75 @@ mod tests {
         p.finish().unwrap();
         let parts = parts_t.read_back().unwrap();
         assert_eq!(whole.bgra, parts.bgra);
+    }
+
+    #[test]
+    fn set_dim_clears_only_dimmed_brushes_and_dim_matrix_tints_cool_slate() {
+        use snip_geometry::Bitmap;
+
+        let plain_m = dim_matrix(1.5, 0.0);
+        assert_eq!(&plain_m[16..20], &[0.0, 0.0, 0.0, 1.0]);
+        let dim = 0.54;
+        let dimmed_m = dim_matrix(1.5, dim);
+        assert!((dimmed_m[16] - f32::from(DIM_RGB[0]) / 255.0 * dim).abs() < 1e-6);
+        assert!((dimmed_m[17] - f32::from(DIM_RGB[1]) / 255.0 * dim).abs() < 1e-6);
+        assert!((dimmed_m[18] - f32::from(DIM_RGB[2]) / 255.0 * dim).abs() < 1e-6);
+        assert_eq!(dimmed_m[19], 1.0);
+
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut bmp = Bitmap::new(Size { w: 64, h: 64 });
+        bmp.bgra.fill(0x80);
+        let img = r.image(&bmp).unwrap();
+        let mut t = r.offscreen(Size { w: 64, h: 64 }).unwrap();
+        let backdrop = Backdrop::new(0.48);
+        let area = Rect {
+            left: 8,
+            top: 8,
+            right: 56,
+            bottom: 40,
+        };
+        let shape = RectF::from(area);
+        let recipe = Recipe {
+            blur_dip: 8.0,
+            saturation: 1.0,
+            luminosity: [0x2c, 0x2c, 0x2c, 0xf5],
+            tint: [0x2c, 0x2c, 0x2c, 0x26],
+            noise: 0.02,
+            blend: true,
+        };
+        let hole = [
+            PointF { x: 12.0, y: 12.0 },
+            PointF { x: 30.0, y: 12.0 },
+            PointF { x: 30.0, y: 30.0 },
+            PointF { x: 12.0, y: 30.0 },
+        ];
+        let mut p = t.begin().unwrap();
+        let under = Under {
+            image: &img,
+            origin: Point { x: 0, y: 0 },
+            backdrop: &backdrop,
+            dim: 0.48,
+            hole: &hole,
+        };
+        assert!(p.acrylic(&under, shape, 8.0, area, &recipe, 8.0));
+        let layers = [ShadowLayer {
+            dy: 4.0,
+            sigma: 4.0,
+            color: [0, 0, 0, 0x3d],
+        }];
+        p.soft_shadow(&backdrop, shape, 8.0, &layers, 1.0);
+        p.finish().unwrap();
+
+        // No-op when unchanged.
+        backdrop.set_dim(0.48);
+        assert!(backdrop.state.borrow().surfaces[0].dimmed.is_some());
+
+        // Changing dim drops only `dimmed`; `plain`, `shadows`, and `noise` stay cached.
+        backdrop.set_dim(0.54);
+        let s = backdrop.state.borrow();
+        assert!(s.surfaces[0].plain.is_some());
+        assert!(s.surfaces[0].dimmed.is_none());
+        assert_eq!(s.shadows.len(), 1);
+        assert!(s.noise.is_some());
     }
 }

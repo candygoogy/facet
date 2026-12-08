@@ -12,6 +12,7 @@
 //!
 //! With the `test-support` feature: [`assert_picture`] and [`Renderer::simulate_device_lost`].
 
+mod backdrop;
 mod controls;
 mod draw;
 mod easing;
@@ -27,6 +28,10 @@ mod picture_test;
 mod renderer;
 pub mod window;
 
+pub use backdrop::{
+    DIM_DARK_CENTER, DIM_LIGHT_CENTER, DIM_RGB, DIM_VIGNETTE_BOOST, VIGNETTE_SIZE, dim_bgra,
+    dim_edge, dim_for_theme, vignette_alpha, vignette_bitmap, vignette_t,
+};
 /// The bars' popup slide, for the video helper's record bar.
 pub use controls::TOOLBAR_SLIDE_DIP;
 pub use controls::preview::{
@@ -104,7 +109,7 @@ pub use draw::{
 };
 pub use easing::{
     CubicCurve, CubicPiece, accelerate, cubic_bezier, decelerate, decelerate_inverse, move_curve,
-    open, open_inverse, snipping_dim, snipping_dim_curve, snipping_reveal,
+    open, open_curve, open_inverse, snipping_dim, snipping_dim_curve, snipping_reveal,
 };
 pub use flatten::{
     Flattening, flatten, flatten_image, flatten_parts, start_flatten_image, start_flatten_parts,

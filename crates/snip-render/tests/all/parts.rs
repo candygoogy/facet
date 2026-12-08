@@ -774,10 +774,11 @@ fn large_selection() -> Frame {
     ])
 }
 
-/// Thin bands along the edges, the label and the handles: a small share of the monitor.
+/// Thin bands along the edges (including the 14-DIP outer cutout lift shadow), the label
+/// and the handles: a small share of the monitor.
 fn assert_thin(changed: &Changed) {
     let monitor = u64::from(W) * u64::from(H);
-    assert!(covered(changed) < monitor / 8, "{changed:?}");
+    assert!(covered(changed) < monitor / 6, "{changed:?}");
 }
 
 #[test]

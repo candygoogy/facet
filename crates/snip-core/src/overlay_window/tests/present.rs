@@ -45,7 +45,7 @@ fn the_exit_fades_the_dim_from_where_it_got_to() {
     assert!(exit(1.0, EXIT_TIME - Duration::from_millis(1)) > 0.0);
     assert_eq!(exit(1.0, EXIT_TIME), 0.0);
     // Closed while the dim was still rising: it fades from there.
-    let from = 0.2 / DIM;
+    let from = 0.2 / snip_render::DIM_DARK_CENTER;
     assert!((exit(from, Duration::ZERO) - from).abs() < 1e-6);
     assert!(exit(from, EXIT_TIME / 2) < from);
     assert_eq!(exit(from, EXIT_TIME), 0.0);
