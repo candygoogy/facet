@@ -9,14 +9,14 @@ use snip_geometry::{ClosedPath, PointF};
 use snip_geometry::{Layout, Point, Rect, Region, dip_to_px};
 use snip_render::{
     Chip, ChipsView, ControlId, ControlState, MarkupView, Motion, OverlayView, TOOLBAR_GAP_DIP,
-    TextMenuItem, ToastKind, place_qr_row,
+    TextMenuItem, ToastKind, dim_for_theme, place_qr_row,
 };
 use snip_text::Recognised;
 
 use tracing::{info, warn};
 
 use super::extractor::ToastOn;
-use super::{Cancel, DIM, Session, State, TEXT_COPIED, region_bounds};
+use super::{Cancel, Session, State, TEXT_COPIED, region_bounds};
 use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, TextActions, TextState, chip_of, qr_click, redaction_kind,
@@ -447,7 +447,7 @@ fn prepare_chips(s: &Session, windows: &mut [super::Window]) {
             strip: s.markup.shown_toolbar(),
             focus: None,
             monitor: w.monitor.bounds,
-            dim: DIM,
+            dim: dim_for_theme(s.dark),
             size_label: None,
             dark: s.dark,
             accent: s.accent,

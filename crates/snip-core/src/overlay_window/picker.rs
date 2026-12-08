@@ -3,37 +3,83 @@
 use std::time::Instant;
 
 use snip_geometry::{Mode, Point, Selection, dip_to_px};
-use snip_render::color_picker_bar;
+use snip_render::{color_picker_bar, open_curve};
 
 use super::misclick::over_capture_bar;
-use super::{HANDLE_REACH_DIP, Mods, State, Tip, cursor_pos, release_looks};
+use super::{
+    Cancel, HANDLE_REACH_DIP, Mods, PICKER_DIM_TIME, PickerDim, Stage, State, Tip, cursor_pos,
+    release_looks, session_dim_opacity,
+};
 use crate::picker::{BarKey, Picker, bar_again, bar_key, copy_format};
 
 impl State {
     /// Opens the colour picker: its bar replaces the capture bar (kept for Back),
-    /// the dim goes so the colours are true, the selection, its toolbar and the drawing
+    /// the dim fades out so the colours are true, the selection, its toolbar and the drawing
     /// wait unseen, and the desktop's pixels are read back for the magnifier.
     pub(super) fn open_picker(&mut self) {
-        let Some(s) = &mut self.session else { return };
-        let Some(frozen) = s.frozen.as_ref() else {
-            return;
+        let now = Instant::now();
+        let (from, animations, entering) = {
+            let Some(s) = &mut self.session else { return };
+            let Some(frozen) = s.frozen.as_ref() else {
+                return;
+            };
+            let from = session_dim_opacity(s, now);
+            let animations = s.animations;
+            let entering = !matches!(s.stage, Stage::Settled);
+            if entering {
+                s.stage = Stage::Settled;
+                s.pacing = None;
+            }
+            s.picker_dim = if animations && from > 0.0 {
+                Some(PickerDim {
+                    from,
+                    to: 0.0,
+                    since: now,
+                })
+            } else {
+                None
+            };
+            s.markup.close_flyout();
+            s.magnetic.end_drag();
+            let mut capture_bar = s.bar.clone();
+            release_looks(&mut capture_bar);
+            capture_bar.hover(None);
+            let reach = dip_to_px(HANDLE_REACH_DIP, s.bar.scale_percent);
+            let blank = Selection::new(Mode::Rectangle, self.layout.clone(), Vec::new(), reach);
+            s.picker = Some(Picker::new(
+                frozen,
+                &self.layout,
+                capture_bar,
+                blank,
+                self.picker_format,
+            ));
+            s.focus = None;
+            s.tip = Tip::default();
+            (from, animations, entering)
         };
-        s.markup.close_flyout();
-        s.magnetic.end_drag();
-        let mut capture_bar = s.bar.clone();
-        release_looks(&mut capture_bar);
-        capture_bar.hover(None);
-        let reach = dip_to_px(HANDLE_REACH_DIP, s.bar.scale_percent);
-        let blank = Selection::new(Mode::Rectangle, self.layout.clone(), Vec::new(), reach);
-        s.picker = Some(Picker::new(
-            frozen,
-            &self.layout,
-            capture_bar,
-            blank,
-            self.picker_format,
-        ));
-        s.focus = None;
-        s.tip = Tip::default();
+        if entering {
+            self.stop_fade_timer();
+            for w in &mut self.windows {
+                w.fade = None;
+            }
+        }
+        let mut dim_failed = false;
+        if animations && from > 0.0 {
+            let curve = open_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(from, 0.0);
+            for w in &mut self.windows {
+                dim_failed |= w.stack.fade_dim(&curve).is_err();
+                w.commit_pending = true;
+            }
+        } else {
+            for w in &mut self.windows {
+                dim_failed |= w.stack.set_dim(0.0).is_err();
+                w.commit_pending = true;
+            }
+        }
+        if dim_failed {
+            self.cancel_by(Cancel::Broken("the colour picker's dim failed"));
+            return;
+        }
         self.arm_tip(None);
         self.picker_bar();
         // The pointer may rest where the menu item was: the magnifier shows at once.
@@ -44,17 +90,52 @@ impl State {
     }
 
     /// Back, or Esc: the capture bar returns as it was, with the selection, its toolbar
-    /// and the drawing.
+    /// and the drawing, and the dim fades back in.
     pub(super) fn close_picker(&mut self) {
-        let Some(s) = &mut self.session else { return };
-        let Some(picker) = s.picker.take() else {
-            return;
+        let now = Instant::now();
+        let (from, animations) = {
+            let Some(s) = &mut self.session else { return };
+            if s.picker.is_none() {
+                return;
+            }
+            let from = session_dim_opacity(s, now);
+            let Some(picker) = s.picker.take() else {
+                return;
+            };
+            let animations = s.animations;
+            self.picker_format = picker.format;
+            s.bar = picker.capture_bar;
+            s.copied.clear();
+            s.focus = None;
+            s.tip = Tip::default();
+            s.picker_dim = if animations && from < 1.0 {
+                Some(PickerDim {
+                    from,
+                    to: 1.0,
+                    since: now,
+                })
+            } else {
+                None
+            };
+            (from, animations)
         };
-        self.picker_format = picker.format;
-        s.bar = picker.capture_bar;
-        s.copied.clear();
-        s.focus = None;
-        s.tip = Tip::default();
+        let mut dim_failed = false;
+        if animations && from < 1.0 {
+            let curve = open_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(from, 1.0);
+            for w in &mut self.windows {
+                dim_failed |= w.stack.fade_dim(&curve).is_err();
+                w.commit_pending = true;
+            }
+        } else {
+            for w in &mut self.windows {
+                dim_failed |= w.stack.set_dim(1.0).is_err();
+                w.commit_pending = true;
+            }
+        }
+        if dim_failed {
+            self.cancel_by(Cancel::Broken("the colour picker's dim failed"));
+            return;
+        }
         self.arm_tip(None);
         let pointer = (self.pointer_now)();
         if let Some(s) = &mut self.session {

@@ -19,10 +19,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_MULTI_THREADED,
-    D2D1_LINE_JOIN_ROUND, D2D1_MAP_OPTIONS_READ, D2D1_STROKE_STYLE_PROPERTIES1,
-    D2D1_STROKE_TRANSFORM_TYPE_NORMAL, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1DeviceContext1, ID2D1Factory1,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINE_JOIN_ROUND, D2D1_MAP_OPTIONS_READ,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1DeviceContext1, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
@@ -36,10 +36,10 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
-    DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCompositionCreateDevice, IDCompositionDevice,
-    IDCompositionEffect, IDCompositionEffectGroup, IDCompositionSurface, IDCompositionTarget,
-    IDCompositionVisual, IDCompositionVisual2,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_HARD,
+    DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCompositionCreateDevice, IDCompositionClip,
+    IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup, IDCompositionSurface,
+    IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_PIXEL_GEOMETRY_FLAT,
@@ -66,6 +66,9 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
 
+use crate::backdrop::{
+    DIM_DARK_CENTER, DIM_LIGHT_CENTER, VIGNETTE_SIZE, dim_edge, vignette_bitmap,
+};
 use crate::easing::CubicCurve;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
 
@@ -574,12 +577,12 @@ impl Renderer {
     /// The layers of the window `hwnd` (its client area), stacked by DirectComposition,
     /// bottom to top ([`Layers`]): `picture`, a transparent target that is not paced, for
     /// what is painted once, made as `kind` says; the dim, which the compositor draws by
-    /// itself (four bands of a 1×1 surface of black at the alpha of `dim`, 0.0 to 1.0,
-    /// stretched over the parts of the window [`Layers::set_bands`] gives); and `marks`, a
-    /// paced transparent target, as [`Renderer::for_paced_window`] makes one: a composition
-    /// swap chain. Both layers have premultiplied alpha, so the desktop compositor keeps
-    /// composing them. At first the picture is transparent, no band shows, and nothing
-    /// fades.
+    /// itself (four bands clipping a cached Studio Vignette surface stretched across the
+    /// window over the parts [`Layers::set_bands`] gives, with `dim` as the dark-theme
+    /// center opacity, 0.0 to 1.0); and `marks`, a paced transparent target, as
+    /// [`Renderer::for_paced_window`] makes one: a composition swap chain. Both layers have
+    /// premultiplied alpha, so the desktop compositor keeps composing them. At first the
+    /// picture is transparent, no band shows, and nothing fades.
     ///
     /// The window should have `WS_EX_NOREDIRECTIONBITMAP`, and no other target.
     pub fn for_layered_window(
@@ -615,9 +618,21 @@ impl Renderer {
                     .map_err(win("render: CreateEffectGroup"))
             };
             let (root, dim_group, marks) = (visual()?, visual()?, visual()?);
+            let band_clips = [visual()?, visual()?, visual()?, visual()?];
             let bands = [visual()?, visual()?, visual()?, visual()?];
             let (dim_effect, marks_effect) = (effect()?, effect()?);
-            let surface = self.dim_surface(&device, dim)?;
+            let dim_ctx = self.context()?;
+            let dark_bmp = vignette_bitmap(VIGNETTE_SIZE, dim, dim_edge(dim), 1);
+            let surface_dark =
+                bitmap_surface(&dim_ctx, &device, &dark_bmp, "render: dim dark surface")?;
+            let light_center = if dim <= 0.0 {
+                0.0
+            } else {
+                (dim + (DIM_LIGHT_CENTER - DIM_DARK_CENTER)).min(0.85)
+            };
+            let light_bmp = vignette_bitmap(VIGNETTE_SIZE, light_center, dim_edge(light_center), 1);
+            let surface_light =
+                bitmap_surface(&dim_ctx, &device, &light_bmp, "render: dim light surface")?;
             // A surface is painted transparent at once, which also has its memory
             // allocated now rather than at the overlay's first frame.
             let picture = match picture_swap {
@@ -639,19 +654,22 @@ impl Renderer {
                     .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY))
                     .is_ok()
             });
-            // The bands stretch one pixel over whole pixels: nearest neighbour (the tree's
-            // default, set so it cannot change) and hard edges, so a band covers exactly
-            // its pixels, with no blend at its edges and none of the surface's neighbours
-            // in DirectComposition's atlas.
+            // Linear filtering stretches the 256x144 inner vignette smoothly across the
+            // monitor (a 1-px clamped pad around the surface keeps atlas neighbours out);
+            // hard border mode keeps band clip edges pixel-exact with no seam.
             dim_group
-                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
+                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)
                 .and_then(|()| dim_group.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD))
                 .map_err(win("render: dim setup"))?;
             // A child goes in front of its parent's content; added with `insertAbove` false
             // and no reference, in front of the siblings added before (`AddVisual`).
-            for band in &bands {
-                dim_group
-                    .AddVisual(band, false, None::<&IDCompositionVisual>)
+            // Each band uses a clip parent (identity transform, monitor-pixel clip) over a
+            // content child (vignette scale transform) so the transform never scales the
+            // clip rectangle.
+            for (clip, band) in band_clips.iter().zip(&bands) {
+                set_vignette_transform(band, size).map_err(win("render: dim transform"))?;
+                clip.AddVisual(band, false, None::<&IDCompositionVisual>)
+                    .and_then(|()| dim_group.AddVisual(clip, false, None::<&IDCompositionVisual>))
                     .map_err(win("render: AddVisual"))?;
             }
             match &picture {
@@ -669,11 +687,15 @@ impl Renderer {
                 _target: target,
                 _root: root,
                 dim: dim_group,
+                band_clips,
                 bands,
                 shown: Cell::new([None; 4]),
+                monitor_size: Cell::new(size),
+                dark: Cell::new(true),
                 marks_set: Cell::new(MarksSet::Held(1.0)),
                 marks,
-                surface,
+                surface_dark,
+                surface_light,
                 dim_effect,
                 marks_effect,
                 multiply,
@@ -703,30 +725,6 @@ impl Renderer {
         };
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
-    }
-
-    /// A 1×1 DirectComposition surface of black at the alpha of `dim` (0.0 to 1.0, as
-    /// [`crate::dim_alpha`] rounds it), premultiplied: the dim's bands stretch it.
-    fn dim_surface(
-        &self,
-        device: &IDCompositionDevice,
-        dim: f32,
-    ) -> Result<IDCompositionSurface, WinError> {
-        let alpha = f32::from(crate::dim_alpha(dim)) / 255.0;
-        let black = D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: alpha,
-        };
-        let one = Size { w: 1, h: 1 };
-        filled_surface(
-            &self.context()?,
-            device,
-            one,
-            black,
-            "render: the dim's surface",
-        )
     }
 
     /// [`Renderer::for_paced_window`]'s target.
@@ -1055,6 +1053,97 @@ fn filled_surface(
     }
 }
 
+/// A DirectComposition surface of `src.size` (premultiplied BGRA) made on `device`,
+/// uploaded 1:1 from the CPU bitmap `src` using `ctx`. `what` names a failure.
+fn bitmap_surface(
+    ctx: &ID2D1DeviceContext,
+    device: &IDCompositionDevice,
+    src: &Bitmap,
+    what: &'static str,
+) -> Result<IDCompositionSurface, WinError> {
+    let expected = (src.size.w as usize)
+        .saturating_mul(src.size.h as usize)
+        .saturating_mul(4);
+    if src.size.w == 0 || src.size.h == 0 || src.bgra.len() != expected {
+        return Err(WinError::new(what, E_INVALIDARG));
+    }
+    let src_props = props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    // SAFETY: `src.bgra` holds `h` rows of `w * 4` bytes (checked above); `ctx` and
+    // `device` are live objects on this thread; the D2D context target is released before
+    // `IDCompositionSurface::EndDraw`.
+    unsafe {
+        let src_bitmap = ctx
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: src.size.w,
+                    height: src.size.h,
+                },
+                Some(src.bgra.as_ptr().cast()),
+                src.size.w * 4,
+                &src_props,
+            )
+            .map_err(win("render: CreateBitmap"))?;
+        let surface = device
+            .CreateSurface(
+                src.size.w,
+                src.size.h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )
+            .map_err(win("render: CreateSurface"))?;
+        let mut at = POINT::default();
+        let dxgi: IDXGISurface = surface
+            .BeginDraw(None, &mut at)
+            .map_err(win("render: IDCompositionSurface::BeginDraw"))?;
+        let drawn = (|| {
+            let target_props = props(
+                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                D2D1_ALPHA_MODE_PREMULTIPLIED,
+            );
+            let target = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&target_props))?;
+            ctx.SetTarget(&target);
+            ctx.BeginDraw();
+            let area = d2d_rect(surface_area(at, src.size));
+            ctx.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+            ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            ctx.DrawBitmap(
+                &src_bitmap,
+                Some(&area),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+            ctx.PopAxisAlignedClip();
+            let ended = ctx.EndDraw(None, None);
+            ctx.SetTarget(None);
+            ended
+        })();
+        let ended = surface.EndDraw();
+        drawn.and(ended).map_err(win(what))?;
+        Ok(surface)
+    }
+}
+
+/// Sets `band`'s transform so the inner [`VIGNETTE_SIZE`] of the 1-px-padded vignette
+/// surface spans `[0..monitor.w, 0..monitor.h]`.
+unsafe fn set_vignette_transform(
+    band: &IDCompositionVisual,
+    monitor: Size,
+) -> windows::core::Result<()> {
+    let sx = monitor.w as f32 / VIGNETTE_SIZE.w as f32;
+    let sy = monitor.h as f32 / VIGNETTE_SIZE.h as f32;
+    // The type `windows` takes is reached through a struct that holds one (it does not
+    // re-export `windows_numerics`).
+    let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
+    m.M11 = sx;
+    m.M22 = sy;
+    m.M31 = -sx;
+    m.M32 = -sy;
+    // SAFETY: caller ensures `band` is a live visual on this thread.
+    unsafe { band.SetTransform2(&m) }
+}
+
 /// The pixels of a surface of `size` in the DXGI surface its BeginDraw gave, from `at`.
 fn surface_area(at: POINT, size: Size) -> RectF {
     let (x, y) = (at.x as f32, at.y as f32);
@@ -1216,12 +1305,21 @@ pub struct Layers {
     _root: IDCompositionVisual,
     /// The dim's bands, under one visual whose opacity is the dim's.
     dim: IDCompositionVisual,
+    /// Per-band clip visuals (identity transform, monitor-pixel clip rects) so the
+    /// content visual's vignette scale transform does not distort the clip.
+    band_clips: [IDCompositionVisual; 4],
+    /// Per-band content visuals (vignette surface stretched across the full monitor).
     bands: [IDCompositionVisual; 4],
     /// What each band shows now (window pixels); `None` when it shows nothing.
     shown: Cell<[Option<Rect>; 4]>,
+    /// Client size used to scale the vignette surface across the window.
+    monitor_size: Cell<Size>,
+    /// Whether the dark (`true`) or light (`false`) vignette surface is active.
+    dark: Cell<bool>,
     marks: IDCompositionVisual,
-    /// 1×1, the dim's black: each band's content, stretched.
-    surface: IDCompositionSurface,
+    /// Cached 258×146 padded Studio Vignette surfaces for dark and light themes.
+    surface_dark: IDCompositionSurface,
+    surface_light: IDCompositionSurface,
     /// The opacity of `dim`, and of `marks`, while they are not fully opaque.
     dim_effect: IDCompositionEffectGroup,
     marks_effect: IDCompositionEffectGroup,
@@ -1240,13 +1338,23 @@ pub enum MarksSet {
 }
 
 impl Layers {
+    fn active_surface(&self) -> &IDCompositionSurface {
+        if self.dark.get() {
+            &self.surface_dark
+        } else {
+            &self.surface_light
+        }
+    }
+
     /// The dim covers `bands` (window pixels, at most four, which should not overlap): each
-    /// band shows the dim's surface stretched over it with whole-pixel edges; an empty band
-    /// shows nothing. `None`: no band shows, the dim is painted elsewhere. Takes effect at
-    /// the next [`Layers::commit`]; bands as they already are cost nothing.
+    /// band clips the monitor-wide Studio Vignette surface to whole-pixel edges; an empty
+    /// band shows nothing. `None`: no band shows, the dim is painted elsewhere. Takes
+    /// effect at the next [`Layers::commit`]; bands as they already are cost nothing.
     pub fn set_bands(&self, bands: Option<&[Rect; 4]>) -> Result<(), WinError> {
         let mut shown = self.shown.get();
-        for (i, band) in self.bands.iter().enumerate() {
+        let surface = self.active_surface();
+        let monitor = self.monitor_size.get();
+        for (i, (clip_visual, band)) in self.band_clips.iter().zip(&self.bands).enumerate() {
             let want = bands.map(|b| b[i]).filter(|r| !r.is_empty());
             if shown[i] == want {
                 continue;
@@ -1254,18 +1362,23 @@ impl Layers {
             // SAFETY: plain calls on live objects of one device.
             unsafe {
                 match want {
-                    None => band.SetContent(None::<&windows::core::IUnknown>),
+                    None => band
+                        .SetContent(None::<&windows::core::IUnknown>)
+                        .and_then(|()| clip_visual.SetClip(None::<&IDCompositionClip>)),
                     Some(r) => {
-                        // The surface is one pixel: scaled by the band's size, then moved to
-                        // its corner. The type `windows` takes is reached through a struct
-                        // that holds one (it does not re-export `windows_numerics`).
-                        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
-                        m.M11 = r.width() as f32;
-                        m.M22 = r.height() as f32;
-                        m.M31 = r.left as f32;
-                        m.M32 = r.top as f32;
-                        band.SetTransform2(&m)
-                            .and_then(|()| band.SetContent(&self.surface))
+                        let clip = D2D_RECT_F {
+                            left: r.left as f32,
+                            top: r.top as f32,
+                            right: r.right as f32,
+                            bottom: r.bottom as f32,
+                        };
+                        let setup = if shown[i].is_none() {
+                            set_vignette_transform(band, monitor)
+                                .and_then(|()| band.SetContent(surface))
+                        } else {
+                            Ok(())
+                        };
+                        setup.and_then(|()| clip_visual.SetClip2(&clip))
                     }
                 }
             }
@@ -1273,6 +1386,50 @@ impl Layers {
             shown[i] = want;
             self.shown.set(shown);
         }
+        Ok(())
+    }
+
+    /// Switches the cached vignette surface between dark (`true`) and light (`false`)
+    /// themes, re-applying the active surface to any currently shown bands. Returns
+    /// `Ok(true)` if the theme changed, `Ok(false)` otherwise. Takes effect at the next
+    /// [`Layers::commit`].
+    pub fn set_dim_theme(&self, dark: bool) -> Result<bool, WinError> {
+        if self.dark.get() == dark {
+            return Ok(false);
+        }
+        let surface = if dark {
+            &self.surface_dark
+        } else {
+            &self.surface_light
+        };
+        let shown = self.shown.get();
+        for (i, band) in self.bands.iter().enumerate() {
+            if shown[i].is_some() {
+                // SAFETY: plain call on live objects of one device.
+                unsafe { band.SetContent(surface) }
+                    .map_err(win("render: Layers::set_dim_theme"))?;
+            }
+        }
+        self.dark.set(dark);
+        Ok(true)
+    }
+
+    /// Updates the monitor size used to scale the vignette across the window and refreshes
+    /// transforms of any currently shown bands. Takes effect at the next [`Layers::commit`].
+    pub fn set_dim_size(&self, size: Size) -> Result<(), WinError> {
+        let size = at_least_one(size);
+        if self.monitor_size.get() == size {
+            return Ok(());
+        }
+        let shown = self.shown.get();
+        for (i, band) in self.bands.iter().enumerate() {
+            if shown[i].is_some() {
+                // SAFETY: plain call on a live visual of one device.
+                unsafe { set_vignette_transform(band, size) }
+                    .map_err(win("render: Layers::set_dim_size"))?;
+            }
+        }
+        self.monitor_size.set(size);
         Ok(())
     }
 

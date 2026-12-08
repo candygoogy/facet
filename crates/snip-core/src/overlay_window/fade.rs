@@ -200,7 +200,7 @@ impl State {
             return true;
         }
         let now = Instant::now();
-        exit.from = over_opacity(exit.session.stage, now);
+        exit.from = super::session_dim_opacity(&exit.session, now);
         self.stop_fade_timer();
         self.extend_fade(now + EXIT_TIME);
         for w in &mut self.windows {
@@ -339,7 +339,7 @@ impl State {
     ) {
         session.pacing = Some(FramePacing::default());
         let now = Instant::now();
-        let from = over_opacity(session.stage, now);
+        let from = super::session_dim_opacity(&session, now);
         let leaving = (held.is_some() && leave_bar && session.animations)
             .then(|| (std::sync::Arc::new(session.bar.clone()), now));
         let marks_exit = (held.is_some() && fade_marks && session.animations).then_some(now);
@@ -457,7 +457,7 @@ impl State {
         unsafe { SetTimer(Some(first.hwnd), FADE_TIMER, ms, None) };
     }
 
-    fn stop_fade_timer(&mut self) {
+    pub(super) fn stop_fade_timer(&mut self) {
         self.fade_end = None;
         if let Some(first) = self.windows.first() {
             // SAFETY: our own window. Killing a timer it does not have fails harmlessly.
@@ -527,7 +527,7 @@ impl State {
     }
 }
 
-/// The dim's opacity at `now` in `stage`: the share of [`DIM`] the screen shows.
+/// The dim's opacity at `now` in `stage`: the share of the theme's dim the screen shows.
 pub(super) fn over_opacity(stage: Stage, now: Instant) -> f32 {
     match stage {
         Stage::Before => 0.0,

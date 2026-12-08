@@ -6,7 +6,7 @@
 
 use crate::common::rect;
 use snip_geometry::{Bitmap, Point, Rect, Size};
-use snip_render::{Backdrop, Backend, LensView, Renderer, lens};
+use snip_render::{Backdrop, Backend, DIM_RGB, LensView, Renderer, lens};
 
 /// The monitor, and the frozen picture covering it exactly.
 const MONITOR: Rect = Rect {
@@ -85,9 +85,15 @@ fn near(a: [u8; 4], b: [u8; 4]) -> bool {
 }
 
 fn dimmed(c: [u8; 4]) -> [u8; 4] {
-    let k = 1.0 - 128.0 / 255.0;
-    let d = |v: u8| (f32::from(v) * k).round() as u8;
-    [d(c[0]), d(c[1]), d(c[2]), 0xff]
+    let a = 128.0 / 255.0;
+    let k = 1.0 - a;
+    let d = |v: u8, s: u8| (f32::from(v) * k + f32::from(s) * a).round() as u8;
+    [
+        d(c[0], DIM_RGB[2]),
+        d(c[1], DIM_RGB[1]),
+        d(c[2], DIM_RGB[0]),
+        0xff,
+    ]
 }
 
 #[test]

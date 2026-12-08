@@ -364,3 +364,70 @@ fn system_look_cache_populates_on_show_and_invalidates_on_system_broadcasts() {
     }
     overlay.state.borrow_mut().close();
 }
+
+#[test]
+fn opening_in_dark_vs_light_applies_matching_theme_dim() {
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+
+    // Open in dark mode: 0.48 center dim, dark vignette surface active.
+    overlay.state.borrow_mut().system_look = Some(SystemLook {
+        dark: true,
+        accent: [0xFF, 0xC2, 0x4C, 0xFF],
+        transparency_effects: true,
+        animations: false,
+        hover_time: Duration::from_millis(400),
+    });
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.dark);
+        assert_eq!(
+            snip_render::dim_for_theme(s.dark),
+            snip_render::DIM_DARK_CENTER
+        );
+        // Already on dark vignette surface: set_dim_theme(true) is a no-op (Ok(false)).
+        assert!(!state.windows[0].stack.set_dim_theme(true).unwrap());
+    }
+    overlay.state.borrow_mut().close();
+
+    // Reopen in light mode: 0.54 center dim, light vignette surface active.
+    overlay.state.borrow_mut().system_look = Some(SystemLook {
+        dark: false,
+        accent: [0xB8, 0x5F, 0x00, 0xFF],
+        transparency_effects: true,
+        animations: false,
+        hover_time: Duration::from_millis(400),
+    });
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(!s.dark);
+        assert_eq!(
+            snip_render::dim_for_theme(s.dark),
+            snip_render::DIM_LIGHT_CENTER
+        );
+        assert!(!state.windows[0].stack.set_dim_theme(false).unwrap());
+    }
+
+    // Live theme flip back to dark while open switches Layers and repaints cleanly.
+    overlay.state.borrow_mut().refresh_theme(true);
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.dark);
+        assert!(!state.windows[0].stack.set_dim_theme(true).unwrap());
+    }
+    overlay.state.borrow_mut().close();
+}

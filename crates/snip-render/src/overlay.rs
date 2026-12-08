@@ -13,6 +13,7 @@ use snip_geometry::{
 use snip_text::{Recognised, WordIndex};
 use snip_win::WinError;
 
+use crate::backdrop::{DIM_RGB, dim_bgra, dim_edge, dim_for_theme};
 use crate::controls::capture_bar;
 use crate::controls::toast::{BarToast, paint_bar_toast_in};
 use crate::controls::{
@@ -314,6 +315,19 @@ const PILL_DIP: f32 = 5.0;
 /// Least room between a side handle and the corner brackets; on shorter sides it is left
 /// out. In DIPs.
 const PILL_ROOM_DIP: f32 = 4.0;
+/// How far the outer cutout lift shadow reaches outside the selection's edge, in DIPs.
+const CUTOUT_SHADOW_REACH_DIP: f32 = 14.0;
+/// Smooth outer cutout lift shadow falloff stops `(distance_share, alpha)` in [`DIM_RGB`].
+const CUTOUT_SHADOW_STOPS: [(f32, f32); 6] = [
+    (0.0, 0.36),
+    (0.12, 0.27),
+    (0.28, 0.17),
+    (0.50, 0.08),
+    (0.75, 0.025),
+    (1.0, 0.0),
+];
+/// How many stroked bands make the outer cutout lift shadow round a freeform shape.
+const CUTOUT_SHADOW_BANDS: usize = 4;
 /// Space between the selection and its size label, in DIPs.
 const LABEL_GAP_DIP: f32 = 8.0;
 const WHITE: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
@@ -600,6 +614,7 @@ fn paint_overlay_in(
     };
     let shape = Shape::of(view.selection).lit(&moving);
     let hole = shape.hole();
+    let edge = vignette_edge(view.dim, view.dark);
     // The Text extractor's words shown: the inside dims but for a box round each line, the
     // picture as it is there (cleared on the marks layer, over the compositor's hole).
     let lines = extractor.and_then(|e| e.lines);
@@ -608,7 +623,7 @@ fn paint_overlay_in(
     {
         let alpha = dim_alpha(view.dim);
         if alpha > 0 {
-            p.fill_rect(RectF::from(*r), [0, 0, 0, alpha]);
+            p.fill_vignette_rect(monitor, RectF::from(*r), view.dim, edge);
             for b in line_boxes(lines, origin, *r, scale).filter(|b| touches(*b)) {
                 p.clip(RectF::from(b), |p| {
                     if marks_only {
@@ -668,16 +683,17 @@ fn paint_overlay_in(
     }
     let alpha = dim_alpha(view.dim);
     if alpha > 0 && (!marks_only || dim_painted(&shape)) {
-        let dim = [0, 0, 0, alpha];
         match &shape {
-            Shape::Rect(r, _) | Shape::Window(r) => p.fill_around(monitor, RectF::from(*r), dim),
+            Shape::Rect(r, _) | Shape::Window(r) => {
+                p.fill_vignette_around(monitor, RectF::from(*r), view.dim, edge);
+            }
             _ => {
-                p.fill_with_hole(monitor, hole.points(), dim);
+                p.fill_vignette_with_hole(monitor, hole.points(), view.dim, edge);
                 // A freeform shape just closed: its inside lights up.
                 if let (Shape::Path(..), Some((_, lit))) = (&shape, moving.closing) {
                     let still = (f32::from(alpha) * (1.0 - lit)).round() as u8;
                     if still > 0 {
-                        p.fill_polygon(hole.points(), [0, 0, 0, still]);
+                        p.fill_polygon(hole.points(), dim_bgra(still));
                     }
                 }
             }
@@ -814,20 +830,36 @@ fn paint_overlay_in(
         (None, _) => false,
         (Some(_), None) => true,
         (Some(r), Some(a)) => {
-            let reach = marks_reach(scale)
-                + if view.markup.snap_guides.is_some_and(|g| !g.is_point()) {
-                    dip_to_px(SNAP_BLOOM_REACH_DIP, scale) + 2
-                } else {
-                    0
-                };
+            let snap_extra = if view.markup.snap_guides.is_some_and(|g| !g.is_point()) {
+                dip_to_px(SNAP_BLOOM_REACH_DIP, scale) + 2
+            } else {
+                0
+            };
+            let out_reach = marks_reach(scale) + snap_extra;
+            let in_reach = marks_inner_reach(scale) + snap_extra;
             let deep_inside = matches!(shape, Shape::Rect(..) | Shape::Window(_))
-                && grow_px(r, -reach).union(&a) == grow_px(r, -reach);
-            touches(grow_px(r, reach)) && !deep_inside
+                && grow_px(r, -in_reach).union(&a) == grow_px(r, -in_reach);
+            touches(grow_px(r, out_reach)) && !deep_inside
         }
     };
+    let shadow_opacity = if view.dim > 0.0 {
+        (view.dim / dim_for_theme(view.dark)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let shadow_reach = dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale);
     match &shape {
         _ if !marks_touch || marks_hidden => {}
         Shape::Rect(r, handles) => {
+            if shadow_opacity > 0.0 {
+                p.glow_around_rect(
+                    *r,
+                    shadow_reach,
+                    &CUTOUT_SHADOW_STOPS,
+                    DIM_RGB,
+                    shadow_opacity,
+                );
+            }
             // The Text extractor's thin outline lies just outside the edge.
             let line = if thin {
                 RectF::from(*r).grow(marks.width / 2.0)
@@ -845,35 +877,67 @@ fn paint_overlay_in(
                 marks.rect(p, line);
             }
         }
-        Shape::Window(r) if thin => marks.rect(p, inset(RectF::from(*r), marks.width / 2.0)),
+        Shape::Window(r) if thin => {
+            if shadow_opacity > 0.0 {
+                p.glow_around_rect(
+                    *r,
+                    shadow_reach,
+                    &CUTOUT_SHADOW_STOPS,
+                    DIM_RGB,
+                    shadow_opacity,
+                );
+            }
+            marks.rect(p, inset(RectF::from(*r), marks.width / 2.0));
+        }
         // Pointing at a window: a solid line, flying with the light.
         Shape::Window(r) => {
+            let fade = moving.line_fade.unwrap_or(1.0);
+            if shadow_opacity > 0.0 && fade > 0.0 {
+                p.glow_around_rect(
+                    moving.line.map_or(*r, outer),
+                    shadow_reach,
+                    &CUTOUT_SHADOW_STOPS,
+                    DIM_RGB,
+                    shadow_opacity * fade,
+                );
+            }
             let at = moving.line.unwrap_or(RectF::from(*r));
             let look = Outline {
                 gap: moving.gap.unwrap_or(0.0),
                 step: 0.0,
-                opacity: moving.line_fade.unwrap_or(1.0),
+                opacity: fade,
             };
             marks.outline(p, inset(at, marks.width / 2.0), look);
         }
         // The hole's polygon is the shape's outline; just closed, its closing stretch runs
         // from the last point towards the first.
-        Shape::Path(..) => match moving.closing {
-            Some((close, _)) if close < 1.0 => {
-                let points = hole.points();
-                if let (Some(first), Some(last)) = (points.first(), points.last()) {
-                    let end = PointF {
-                        x: last.x + (first.x - last.x) * close,
-                        y: last.y + (first.y - last.y) * close,
-                    };
-                    let mut line = Vec::with_capacity(points.len() + 1);
-                    line.extend_from_slice(points);
-                    line.push(end);
-                    marks.path(p, &line, false);
-                }
+        Shape::Path(..) => {
+            let lit = moving.closing.map_or(1.0, |(_, lit)| lit);
+            if shadow_opacity > 0.0 && lit > 0.0 {
+                paint_cutout_shadow_polygon(
+                    p,
+                    hole.points(),
+                    shadow_reach as f32,
+                    shadow_opacity * lit,
+                );
             }
-            _ => marks.path(p, hole.points(), true),
-        },
+            match moving.closing {
+                Some((close, _)) if close < 1.0 => {
+                    let points = hole.points();
+                    if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                        let end = PointF {
+                            x: last.x + (first.x - last.x) * close,
+                            y: last.y + (first.y - last.y) * close,
+                        };
+                        let mut line = Vec::with_capacity(points.len() + 1);
+                        line.extend_from_slice(points);
+                        line.push(end);
+                        marks.path(p, &line, false);
+                    }
+                }
+                _ => marks.path(p, hole.points(), true),
+            }
+        }
         Shape::Drawing(points, _) => {
             // While the shape is drawn, a frame repaints its new end: when one stretch of
             // the line reaches the part, only that stretch is stroked, so a frame costs
@@ -1206,6 +1270,61 @@ fn paint_overlay_in(
     if let Some(t) = hint {
         paint_hint_with(p, t, view.dark, scale, hint_opacity, view.backdrop, under);
     }
+}
+
+/// Edge dim opacity paired with `dim` for theme `dark`: scales proportionally while
+/// fading in/out below full theme strength, and adds the vignette boost at or above full
+/// strength.
+fn vignette_edge(dim: f32, dark: bool) -> f32 {
+    let full_center = dim_for_theme(dark);
+    if dim <= 0.0 {
+        0.0
+    } else if dim < full_center {
+        dim_edge(full_center) * (dim / full_center)
+    } else {
+        dim_edge(dim)
+    }
+}
+
+/// Linearly interpolates [`CUTOUT_SHADOW_STOPS`] at normalized distance `t` in `0.0..=1.0`.
+fn cutout_shadow_alpha(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    for pair in CUTOUT_SHADOW_STOPS.windows(2) {
+        let ((t0, a0), (t1, a1)) = (pair[0], pair[1]);
+        if t <= t1 {
+            let span = (t1 - t0).max(f32::EPSILON);
+            let u = (t - t0) / span;
+            return a0 + (a1 - a0) * u;
+        }
+    }
+    0.0
+}
+
+/// Paints the outer cutout lift shadow round a closed freeform polygon in
+/// [`CUTOUT_SHADOW_BANDS`] smooth bands out to `reach_px`, compensating each inner band for
+/// the outer bands under it.
+fn paint_cutout_shadow_polygon(
+    p: &mut Painter<'_>,
+    points: &[PointF],
+    reach_px: f32,
+    opacity: f32,
+) {
+    if reach_px <= 0.0 || opacity <= 0.0 {
+        return;
+    }
+    let mut bands = [(0.0, 0.0); CUTOUT_SHADOW_BANDS];
+    for (i, band) in bands.iter_mut().enumerate() {
+        let k = CUTOUT_SHADOW_BANDS - i;
+        let out_t = k as f32 / CUTOUT_SHADOW_BANDS as f32;
+        let mid_t = (k as f32 - 0.5) / CUTOUT_SHADOW_BANDS as f32;
+        *band = (reach_px * out_t, cutout_shadow_alpha(mid_t));
+    }
+    for i in (1..CUTOUT_SHADOW_BANDS).rev() {
+        let under = bands[i - 1].1;
+        let want = bands[i].1;
+        bands[i].1 = 1.0 - (1.0 - want) / (1.0 - under).max(f32::EPSILON);
+    }
+    p.glow_around_polygon(points, &bands, DIM_RGB, opacity);
 }
 
 /// The outline pulse at `strength` (0.0 to 1.0): the glow just outside a rectangle's edge,
@@ -2125,8 +2244,15 @@ fn copy_fades_hash(motion: &Motion, h: &mut DefaultHasher) {
     }
 }
 
-/// How far the selection's marks reach from its edge, either way, in pixels at `scale`.
+/// How far the selection's marks and outer cutout lift shadow reach outward from its edge,
+/// in pixels at `scale`.
 fn marks_reach(scale: u32) -> i32 {
+    dip_to_px(MARKS_REACH_DIP.max(CUTOUT_SHADOW_REACH_DIP), scale).max(1) + 2
+}
+
+/// How far the selection's marks reach inward from its edge, in pixels at `scale`
+/// (the cutout lift shadow paints only outside the selection).
+fn marks_inner_reach(scale: u32) -> i32 {
     dip_to_px(MARKS_REACH_DIP, scale).max(1) + 2
 }
 
@@ -2344,13 +2470,21 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
         return Changed::Whole;
     }
     let reach = marks_reach(now.whole.scale);
+    let inner_reach = marks_inner_reach(now.whole.scale);
     let mut parts = Vec::new();
     if before.mark != now.mark || before.marks_look != now.marks_look {
-        mark_parts(&before.mark, &now.mark, reach, &now.bars.area, &mut parts);
+        mark_parts_bands(
+            &before.mark,
+            &now.mark,
+            reach,
+            inner_reach,
+            &now.bars.area,
+            &mut parts,
+        );
     }
     if before.ghost != now.ghost {
         for (_, r) in before.ghost.iter().chain(&now.ghost) {
-            let (buf, n) = ring(*r, reach);
+            let (buf, n) = ring(*r, inner_reach);
             parts.extend_from_slice(&buf[..n]);
         }
     }
@@ -2416,6 +2550,7 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
             (before.extractor.as_ref(), &before.mark),
             (now.extractor.as_ref(), &now.mark),
             reach,
+            inner_reach,
             now.whole.scale,
             &mut parts,
         );
@@ -2446,7 +2581,7 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.exiting_marks_fade != now.exiting_marks_fade {
         for m in [&before.mark, &now.mark] {
             if let Mark::Rect { rect, .. } = m {
-                let (buf, n) = ring(*rect, reach);
+                let (buf, n) = ring(*rect, inner_reach);
                 parts.extend_from_slice(&buf[..n]);
             }
         }
@@ -2477,7 +2612,8 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
 fn extractor_parts(
     a: (Option<&ExtractorPrint>, &Mark),
     b: (Option<&ExtractorPrint>, &Mark),
-    reach: i32,
+    out_reach: i32,
+    inner_reach: i32,
     scale: u32,
     parts: &mut Vec<Rect>,
 ) {
@@ -2493,7 +2629,7 @@ fn extractor_parts(
     }
     if ea.map(|e| e.marks) != eb.map(|e| e.marks) {
         for r in rects.clone() {
-            let (buf, n) = ring(*r, reach);
+            let (buf, n) = ring_bands(*r, out_reach, inner_reach);
             parts.extend_from_slice(&buf[..n]);
         }
     }
@@ -2533,21 +2669,28 @@ fn drawing_parts(a: Option<&DrawingPrint>, b: Option<&DrawingPrint>, parts: &mut
 }
 
 /// Adds the parts of the marks layer where a change of the selection from `a` to `b` can
-/// change pixels: within `reach` of either's edge, where the marks are (a freeform shape's
-/// marks and painted dim, within its bounds); and, under the bars (`bars`: where they
-/// paint), wherever the hole changed, as their acrylic shows the picture dimmed around it.
-/// Elsewhere the layer is transparent in both frames: the dim that moves with the hole is
-/// the compositor's.
-fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut Vec<Rect>) {
+/// change pixels: within `out_reach` outside and `inner_reach` inside either's edge, where
+/// the marks and cutout shadow are (a freeform shape's marks and painted dim, within its
+/// bounds); and, under the bars (`bars`: where they paint), wherever the hole changed, as
+/// their acrylic shows the picture dimmed around it. Elsewhere the layer is transparent in
+/// both frames: the dim that moves with the hole is the compositor's.
+fn mark_parts_bands(
+    a: &Mark,
+    b: &Mark,
+    out_reach: i32,
+    inner_reach: i32,
+    bars: &[Option<Rect>],
+    parts: &mut Vec<Rect>,
+) {
     match (a, b) {
         (Mark::Rect { line: ra, .. }, Mark::Rect { line: rb, .. }) => {
             // Both rings, or the frame between both rectangles (which holds them, and
             // costs less when they are close: a small move), whichever covers less. Where
             // the marks are, not the hole: the dim that moves with it is the compositor's.
-            let (frame_buf, frame_n) = rect_change_buf(*ra, *rb, reach);
+            let (frame_buf, frame_n) = rect_change_bands(*ra, *rb, out_reach, inner_reach);
             let frame = &frame_buf[..frame_n];
-            let (ra_buf, ra_n) = ring(*ra, reach);
-            let (rb_buf, rb_n) = ring(*rb, reach);
+            let (ra_buf, ra_n) = ring_bands(*ra, out_reach, inner_reach);
+            let (rb_buf, rb_n) = ring_bands(*rb, out_reach, inner_reach);
             let mut rings_buf = [Rect::default(); 8];
             rings_buf[..ra_n].copy_from_slice(&ra_buf[..ra_n]);
             rings_buf[ra_n..ra_n + rb_n].copy_from_slice(&rb_buf[..rb_n]);
@@ -2561,9 +2704,9 @@ fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut
         }
         (Mark::Points(sa), Mark::Points(sb)) if grew(sa, sb).is_some() => {
             // A freeform shape being drawn grew: only its new end changed, from the last
-            // segment it had (whose end becomes a join).
+            // segment it had (whose end becomes a join). No cutout shadow while drawing.
             if let Some(r) = grew(sa, sb).and_then(bounds) {
-                parts.push(grow_px(r, reach));
+                parts.push(grow_px(r, inner_reach));
             }
         }
         _ => {
@@ -2571,10 +2714,17 @@ fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut
                 match mark {
                     Mark::None => {}
                     Mark::Rect { line, .. } => {
-                        let (buf, n) = ring(*line, reach);
+                        let (buf, n) = ring_bands(*line, out_reach, inner_reach);
                         parts.extend_from_slice(&buf[..n]);
                     }
-                    Mark::Points(stroke) => parts.push(grow_px(stroke.bounds, reach)),
+                    Mark::Points(stroke) => {
+                        let pad = if stroke.closed {
+                            out_reach
+                        } else {
+                            inner_reach
+                        };
+                        parts.push(grow_px(stroke.bounds, pad));
+                    }
                 }
             }
         }
@@ -2584,7 +2734,7 @@ fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut
         return;
     }
     let (changed_buf, changed_n) = match (ha, hb) {
-        (Some(ra), Some(rb)) => rect_change_buf(ra, rb, reach),
+        (Some(ra), Some(rb)) => rect_change_bands(ra, rb, out_reach, inner_reach),
         (Some(r), None) | (None, Some(r)) => {
             ([r, Rect::default(), Rect::default(), Rect::default()], 1)
         }
@@ -2593,6 +2743,11 @@ fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut
     for c in &changed_buf[..changed_n] {
         parts.extend(bars.iter().flatten().filter_map(|bar| c.intersect(bar)));
     }
+}
+
+#[cfg(test)]
+fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut Vec<Rect>) {
+    mark_parts_bands(a, b, reach, reach, bars, parts);
 }
 
 /// The undimmed hole of `mark`, as far as the bars' acrylic can tell: a rectangle's, or a
@@ -2629,8 +2784,12 @@ fn ring_outside(r: Rect, reach: i32) -> [Rect; 4] {
 }
 
 fn ring(r: Rect, reach: i32) -> ([Rect; 4], usize) {
-    let o = grow_px(r, reach);
-    let i = grow_px(r, -reach);
+    ring_bands(r, reach, reach)
+}
+
+fn ring_bands(r: Rect, out_reach: i32, inner_reach: i32) -> ([Rect; 4], usize) {
+    let o = grow_px(r, out_reach);
+    let i = grow_px(r, -inner_reach);
     if i.is_empty() {
         return ([o, Rect::default(), Rect::default(), Rect::default()], 1);
     }
@@ -2673,28 +2832,29 @@ fn grew<'b>(a: &Stroke, b: &'b Stroke) -> Option<&'b [Point]> {
 /// the frame between both together grown by `reach` and their common part shrunk by it
 /// (four bands at most), or each grown by `reach` when they share nothing past their marks.
 fn rect_change(a: Rect, b: Rect, reach: i32, parts: &mut Vec<Rect>) {
-    let (buf, n) = rect_change_buf(a, b, reach);
+    let (buf, n) = rect_change_bands(a, b, reach, reach);
     parts.extend_from_slice(&buf[..n]);
 }
 
-/// Stack-backed implementation of [`rect_change`], returning up to four non-empty bands.
-fn rect_change_buf(a: Rect, b: Rect, reach: i32) -> ([Rect; 4], usize) {
+/// Stack-backed implementation of [`rect_change`], expanding outward by `out_reach` and
+/// shrinking the common interior by `inner_reach`, returning up to four non-empty bands.
+fn rect_change_bands(a: Rect, b: Rect, out_reach: i32, inner_reach: i32) -> ([Rect; 4], usize) {
     let inner = a
         .intersect(&b)
-        .map(|r| grow_px(r, -reach))
+        .map(|r| grow_px(r, -inner_reach))
         .filter(|r| !r.is_empty());
     let Some(inner) = inner else {
         return (
             [
-                grow_px(a, reach),
-                grow_px(b, reach),
+                grow_px(a, out_reach),
+                grow_px(b, out_reach),
                 Rect::default(),
                 Rect::default(),
             ],
             2,
         );
     };
-    let o = grow_px(a.union(&b), reach);
+    let o = grow_px(a.union(&b), out_reach);
     let bands = [
         Rect {
             bottom: inner.top,
@@ -3120,7 +3280,7 @@ pub(crate) fn paint_selection_marks(p: &mut Painter<'_>, r: Rect, scale: u32) {
 
 /// How far [`paint_selection_marks`] paints from the rectangle's edge, either way.
 pub(crate) fn selection_marks_reach(scale: u32) -> i32 {
-    marks_reach(scale)
+    marks_inner_reach(scale)
 }
 
 /// A selected rectangle: the outline centred on `line`, an L-shaped bracket at each corner

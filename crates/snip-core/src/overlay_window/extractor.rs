@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Layout, Mode, Rect, Selection, dip_to_px};
 use snip_render::{
     Bar, BarToast, ControlId, ControlState, ExtractorView, MarkupView, Motion, NO_WINDOWS_TEXT,
-    OverlayView, ToastAnchor, ToastKind, ToastMessage, ToastText, bar_toast, extractor_bar,
-    extractor_glow, lasting_toast_clock, measure_toast_text, prepare_toast, toast_gone,
-    toast_leaves, toast_moving, toast_side,
+    OverlayView, ToastAnchor, ToastKind, ToastMessage, ToastText, bar_toast, dim_for_theme,
+    extractor_bar, extractor_glow, lasting_toast_clock, measure_toast_text, prepare_toast,
+    toast_gone, toast_leaves, toast_moving, toast_side,
 };
 use snip_text::without_line_breaks;
 
@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::access_keys::AccessKeys;
 use super::{
-    DIM, EXTRACT_TIMER, HANDLE_REACH_DIP, OverlayResult, Scan, Session, StartedOver, State, Tip,
+    EXTRACT_TIMER, HANDLE_REACH_DIP, OverlayResult, Scan, Session, StartedOver, State, Tip,
     region_bounds, release_looks,
 };
 use crate::markup::{Markup, text_tools_for};
@@ -932,7 +932,7 @@ fn prepare_toasts(s: &Session, windows: &mut [super::Window], toast: Option<BarT
             strip,
             focus: None,
             monitor: w.monitor.bounds,
-            dim: DIM,
+            dim: dim_for_theme(s.dark),
             size_label: None,
             dark: s.dark,
             accent: s.accent,
