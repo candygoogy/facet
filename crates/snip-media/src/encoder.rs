@@ -608,6 +608,8 @@ pub struct VideoWriter {
     video_end: Ticks,
     audio_end: Ticks,
     dropped_busy: u64,
+    /// Cached contiguous byte length of the GPU NV12 sample pool's buffers (invariant for `size`).
+    gpu_nv12_len: Option<u32>,
     // Last: Media Foundation shuts down after every object above is released.
     _mf: MfRuntime,
 }
@@ -662,6 +664,7 @@ impl VideoWriter {
             video_end: 0,
             audio_end: 0,
             dropped_busy: 0,
+            gpu_nv12_len: None,
             _mf: mf,
         };
         if hardware {
@@ -772,8 +775,10 @@ impl VideoWriter {
                 return Err(MediaError::Audio("sound buffer pointer was null".into()));
             }
             let out = std::slice::from_raw_parts_mut(p, bytes);
-            for (o, v) in out.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
-                let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                // `round_ties_even` compiles to inline hardware `roundss`/SIMD rather than a
+                // per-sample `libm roundf` call (96,000 samples/s at 48 kHz stereo).
+                let s = (v.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i16;
                 o.copy_from_slice(&s.to_le_bytes());
             }
             buf.Unlock().map_err(mf("Unlock"))?;
@@ -846,8 +851,13 @@ impl VideoWriter {
         self.write_video(s, t, next - t)
     }
 
-    /// A fresh sample from the GPU pool; `None` at once if every sample is still in use.
-    fn gpu_sample(alloc: &IMFVideoSampleAllocatorEx) -> Result<Option<IMFSample>, MediaError> {
+    /// A fresh sample and its backing NV12 texture from the GPU pool; `None` at once if every
+    /// sample is still in use. Reuses a single `GetBufferByIndex(0)` call and caches the
+    /// invariant contiguous length across frames.
+    fn gpu_sample_with_texture(
+        alloc: &IMFVideoSampleAllocatorEx,
+        cached_len: &mut Option<u32>,
+    ) -> Result<Option<(IMFSample, ID3D11Texture2D)>, MediaError> {
         // SAFETY: plain call on a live allocator.
         let s = match unsafe { alloc.AllocateSample() } {
             Ok(s) => s,
@@ -855,16 +865,29 @@ impl VideoWriter {
             Err(e) => return Err(mf("AllocateSample")(e)),
         };
         // Encoders reject a GPU buffer whose current length is 0.
-        // SAFETY: plain calls on the sample's own buffer.
-        unsafe {
+        // SAFETY: plain COM calls on the sample's own buffer; `from_raw` takes the ref
+        // returned by `IMFDXGIBuffer::GetResource`.
+        let tex = unsafe {
             let b = s.GetBufferByIndex(0).map_err(mf("sample buffer"))?;
-            let n = b
-                .cast::<IMF2DBuffer>()
-                .and_then(|b2| b2.GetContiguousLength())
-                .map_err(mf("GetContiguousLength"))?;
+            let n = match *cached_len {
+                Some(n) => n,
+                None => {
+                    let n = b
+                        .cast::<IMF2DBuffer>()
+                        .and_then(|b2| b2.GetContiguousLength())
+                        .map_err(mf("GetContiguousLength"))?;
+                    *cached_len = Some(n);
+                    n
+                }
+            };
             b.SetCurrentLength(n).map_err(mf("SetCurrentLength"))?;
-        }
-        Ok(Some(s))
+            let dxgi: IMFDXGIBuffer = b.cast().map_err(mf("sample buffer"))?;
+            let mut p = std::ptr::null_mut();
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut p)
+                .map_err(mf("IMFDXGIBuffer::GetResource"))?;
+            ID3D11Texture2D::from_raw(p)
+        };
+        Ok(Some((s, tex)))
     }
 
     /// Frames the encoder has taken but not yet given out.
@@ -885,10 +908,12 @@ impl VideoWriter {
     fn convert(&mut self, src: &ID3D11Texture2D) -> Result<Option<IMFSample>, MediaError> {
         match &self.target {
             Target::Gpu(alloc) => {
-                let Some(s) = VideoWriter::gpu_sample(alloc)? else {
+                let Some((s, dst)) =
+                    VideoWriter::gpu_sample_with_texture(alloc, &mut self.gpu_nv12_len)?
+                else {
                     return Ok(None);
                 };
-                self.converter.convert(src, &sample_texture(&s)?)?;
+                self.converter.convert(src, &dst)?;
                 Ok(Some(s))
             }
             Target::Cpu { nv12, staging } => {
@@ -948,14 +973,16 @@ impl VideoWriter {
     fn repeat(&mut self, last: &IMFSample) -> Result<Option<IMFSample>, MediaError> {
         match &self.target {
             Target::Gpu(alloc) => {
-                let Some(s) = VideoWriter::gpu_sample(alloc)? else {
+                let Some((s, dst)) =
+                    VideoWriter::gpu_sample_with_texture(alloc, &mut self.gpu_nv12_len)?
+                else {
                     return Ok(None);
                 };
                 // SAFETY: both textures are NV12 at the video size.
                 unsafe {
                     self.converter
                         .ctx
-                        .CopyResource(&sample_texture(&s)?, &sample_texture(last)?);
+                        .CopyResource(&dst, &sample_texture(last)?);
                 }
                 Ok(Some(s))
             }

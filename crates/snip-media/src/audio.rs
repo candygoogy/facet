@@ -15,10 +15,11 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, EDataFlow, ERole, IAudioCaptureClient,
     IAudioClient, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
     MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
@@ -27,6 +28,9 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::core::{PCWSTR, implement};
 
 use crate::timeline::{TICKS_PER_SECOND, Ticks};
@@ -119,14 +123,26 @@ pub trait AudioStream: Send {
     /// Moves the packets captured since the last call into `out`. `Err` when the device is
     /// gone; the packets before that are still moved.
     fn take(&mut self, out: &mut Vec<Packet>) -> Result<(), Silent>;
+    /// Returns a consumed packet's sample buffer for reuse on the capture thread.
+    fn recycle(&mut self, _buf: Vec<f32>) {}
 }
+
+/// Result of opening a single audio capture stream.
+pub type StreamResult = Result<Box<dyn AudioStream>, Silent>;
 
 /// Opens the default output (loopback) and the default microphone; a stub in tests.
 pub trait Endpoints: Send {
     /// The clock packets are stamped with (100 ns units).
     fn now(&self) -> Ticks;
     /// Opens the default device of `source`.
-    fn open(&mut self, source: Source) -> Result<Box<dyn AudioStream>, Silent>;
+    fn open(&mut self, source: Source) -> StreamResult;
+    /// Opens both default devices, overlapping COM/WASAPI startup where supported.
+    fn open_pair(&mut self) -> (StreamResult, StreamResult) {
+        (
+            self.open(Source::SystemSound),
+            self.open(Source::Microphone),
+        )
+    }
     /// Whether Windows' default device for `source` changed since the last call.
     fn default_changed(&mut self, source: Source) -> bool;
 }
@@ -169,12 +185,21 @@ impl Lane {
 
     /// Opens (or re-opens) the default device; silence and its reason when that fails.
     fn open(&mut self, endpoints: &mut dyn Endpoints) -> Result<(), Silent> {
+        let opened = endpoints.open(self.source);
+        self.install(opened, endpoints.now())
+    }
+
+    fn install(
+        &mut self,
+        opened: Result<Box<dyn AudioStream>, Silent>,
+        now: Ticks,
+    ) -> Result<(), Silent> {
         self.stream = None;
         self.next = None;
-        match endpoints.open(self.source) {
+        match opened {
             Ok(s) => {
                 self.stream = Some(s);
-                self.heard_at = endpoints.now();
+                self.heard_at = now;
                 self.state = AudioSourceState::Active;
                 self.changed_at = None;
                 Ok(())
@@ -353,15 +378,26 @@ impl AudioCapture {
 
     /// The record bar's switches, live: opens a source turned on, closes one turned off.
     pub fn set_enabled(&mut self, system_sound: bool, microphone: bool) {
-        for (lane, want) in self.lanes.iter_mut().zip([system_sound, microphone]) {
-            if lane.wanted == want {
-                continue;
-            }
-            lane.wanted = want;
-            if want {
-                let _ = lane.open(self.endpoints.as_mut());
-            } else {
-                lane.close();
+        let open_both =
+            system_sound && !self.lanes[0].wanted && microphone && !self.lanes[1].wanted;
+        if open_both {
+            self.lanes[0].wanted = true;
+            self.lanes[1].wanted = true;
+            let (sys, mic) = self.endpoints.open_pair();
+            let now = self.endpoints.now();
+            let _ = self.lanes[0].install(sys, now);
+            let _ = self.lanes[1].install(mic, now);
+        } else {
+            for (lane, want) in self.lanes.iter_mut().zip([system_sound, microphone]) {
+                if lane.wanted == want {
+                    continue;
+                }
+                lane.wanted = want;
+                if want {
+                    let _ = lane.open(self.endpoints.as_mut());
+                } else {
+                    lane.close();
+                }
             }
         }
         if !microphone {
@@ -476,6 +512,11 @@ impl AudioCapture {
                 if self.lanes[i].source == Source::Microphone {
                     peak = Some(peak.unwrap_or(0.0).max(peak_of(&p.samples)));
                 }
+                if p.samples.capacity() <= MAX_RECYCLED_PACKET_CAP
+                    && let Some(stream) = self.lanes[i].stream.as_mut()
+                {
+                    stream.recycle(p.samples);
+                }
             }
             self.scratch = packets;
             // A pass that found no packet keeps the last peak (they come every 10 ms, the
@@ -544,12 +585,48 @@ pub fn now() -> Ticks {
 
 /// WASAPI buffer length (100 ns): room for the capture thread's polls.
 const BUFFER: i64 = 2_000_000;
-/// How often a capture thread empties WASAPI's buffer.
+/// How often a polled capture thread empties WASAPI's buffer.
 const POLL: Duration = Duration::from_millis(10);
+/// Safety wake timeout on an event-driven WASAPI stream so device loss is still caught promptly.
+const EVENT_WAIT_MS: u32 = 100;
+/// Cap on recycled WASAPI packet buffer capacity (`f32` samples, ~64 KB) to avoid retaining
+/// oversized buffers after a glitch.
+const MAX_RECYCLED_PACKET_CAP: usize = 16_384;
+/// Maximum packets kept in the per-stream recycle pool.
+const PACKET_POOL_CAP: usize = 16;
 /// How long opening a device may take before the source counts as missing.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 /// `WAVE_FORMAT_IEEE_FLOAT` (mmreg.h).
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+
+/// RAII Win32 event handle used for WASAPI buffer arrival and instant capture-thread stop.
+struct WinEvent(HANDLE);
+
+// SAFETY: Win32 event kernel handles are safe to signal and wait on across threads.
+unsafe impl Send for WinEvent {}
+// SAFETY: Win32 event kernel handles are safe to signal and wait on across threads.
+unsafe impl Sync for WinEvent {}
+
+impl WinEvent {
+    fn new(manual_reset: bool) -> Option<WinEvent> {
+        // SAFETY: plain event creation with default security and unnamed kernel object.
+        unsafe { CreateEventW(None, manual_reset, false, None) }
+            .ok()
+            .map(WinEvent)
+    }
+
+    fn set(&self) {
+        // SAFETY: `self.0` is a live event handle owned by `WinEvent`.
+        let _ = unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for WinEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `CreateEventW` and is closed once on drop.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
 
 /// Windows' default devices. COM objects live on their own threads, so this is `Send`.
 struct WasapiEndpoints {
@@ -580,8 +657,20 @@ impl Endpoints for WasapiEndpoints {
         now()
     }
 
-    fn open(&mut self, source: Source) -> Result<Box<dyn AudioStream>, Silent> {
+    fn open(&mut self, source: Source) -> StreamResult {
         WasapiStream::open(source).map(|s| Box::new(s) as Box<dyn AudioStream>)
+    }
+
+    fn open_pair(&mut self) -> (StreamResult, StreamResult) {
+        let sys = WasapiStream::start_open(Source::SystemSound);
+        let mic = WasapiStream::start_open(Source::Microphone);
+        let deadline = std::time::Instant::now() + OPEN_TIMEOUT;
+        (
+            sys.and_then(|p| p.finish(deadline))
+                .map(|s| Box::new(s) as Box<dyn AudioStream>),
+            mic.and_then(|p| p.finish(deadline))
+                .map(|s| Box::new(s) as Box<dyn AudioStream>),
+        )
     }
 
     fn default_changed(&mut self, source: Source) -> bool {
@@ -721,37 +810,79 @@ enum Msg {
 /// A capture thread on one default device.
 struct WasapiStream {
     rx: mpsc::Receiver<Msg>,
+    recycle_tx: mpsc::SyncSender<Vec<f32>>,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<WinEvent>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl WasapiStream {
-    fn open(source: Source) -> Result<WasapiStream, Silent> {
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_t = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("facet-audio".into())
-            .spawn(move || capture_thread(source, &ready_tx, &tx, &stop_t))
-            .map_err(|_| Silent::NoDevice)?;
-        match ready_rx.recv_timeout(OPEN_TIMEOUT) {
+/// An in-flight [`WasapiStream`] open, allowing system sound and microphone devices to
+/// initialize concurrently during recording preparation.
+struct PendingStream {
+    source: Source,
+    ready_rx: mpsc::Receiver<Result<(), Silent>>,
+    rx: mpsc::Receiver<Msg>,
+    recycle_tx: mpsc::SyncSender<Vec<f32>>,
+    stop: Arc<AtomicBool>,
+    stop_event: Arc<WinEvent>,
+    thread: JoinHandle<()>,
+}
+
+impl PendingStream {
+    fn finish(self, deadline: std::time::Instant) -> Result<WasapiStream, Silent> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match self.ready_rx.recv_timeout(left) {
             Ok(Ok(())) => Ok(WasapiStream {
-                rx,
-                stop,
-                thread: Some(thread),
+                rx: self.rx,
+                recycle_tx: self.recycle_tx,
+                stop: self.stop,
+                stop_event: self.stop_event,
+                thread: Some(self.thread),
             }),
             Ok(Err(why)) => {
-                let _ = thread.join();
+                let _ = self.thread.join();
                 Err(why)
             }
             Err(_) => {
                 // A device that hangs: let its thread finish on its own.
-                stop.store(true, Ordering::Release);
-                tracing::warn!(?source, "opening the sound device timed out");
+                self.stop.store(true, Ordering::Release);
+                self.stop_event.set();
+                tracing::warn!(source = ?self.source, "opening the sound device timed out");
                 Err(Silent::NoDevice)
             }
         }
+    }
+}
+
+impl WasapiStream {
+    fn start_open(source: Source) -> Result<PendingStream, Silent> {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel(PACKET_POOL_CAP);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(WinEvent::new(true).ok_or(Silent::NoDevice)?);
+        let stop_t = Arc::clone(&stop);
+        let stop_event_t = Arc::clone(&stop_event);
+        let thread = std::thread::Builder::new()
+            .name("facet-audio".into())
+            .spawn(move || {
+                capture_thread(source, &ready_tx, &tx, &recycle_rx, &stop_t, &stop_event_t)
+            })
+            .map_err(|_| Silent::NoDevice)?;
+        Ok(PendingStream {
+            source,
+            ready_rx,
+            rx,
+            recycle_tx,
+            stop,
+            stop_event,
+            thread,
+        })
+    }
+
+    fn open(source: Source) -> Result<WasapiStream, Silent> {
+        let deadline = std::time::Instant::now() + OPEN_TIMEOUT;
+        WasapiStream::start_open(source)?.finish(deadline)
     }
 }
 
@@ -766,11 +897,16 @@ impl AudioStream for WasapiStream {
             }
         }
     }
+
+    fn recycle(&mut self, buf: Vec<f32>) {
+        let _ = self.recycle_tx.try_send(buf);
+    }
 }
 
 impl Drop for WasapiStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.stop_event.set();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -790,7 +926,9 @@ fn open_failure(e: &windows::core::Error) -> Silent {
     }
 }
 
-fn open_client(source: Source) -> Result<(IAudioClient, IAudioCaptureClient), Silent> {
+fn open_client(
+    source: Source,
+) -> Result<(IAudioClient, IAudioCaptureClient, Option<WinEvent>), Silent> {
     // SAFETY: COM is initialised on this thread; the CLSID is the system enumerator's.
     let en: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -802,9 +940,6 @@ fn open_client(source: Source) -> Result<(IAudioClient, IAudioCaptureClient), Si
     // SAFETY: plain COM call; no default device is an error, not a crash.
     let device =
         unsafe { en.GetDefaultAudioEndpoint(flow, eConsole) }.map_err(|_| Silent::NoDevice)?;
-    // SAFETY: no activation parameters; a blocked microphone fails with E_ACCESSDENIED.
-    let client: IAudioClient =
-        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| open_failure(&e))?;
     let block = CHANNELS * 4;
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
@@ -815,30 +950,65 @@ fn open_client(source: Source) -> Result<(IAudioClient, IAudioCaptureClient), Si
         wBitsPerSample: 32,
         cbSize: 0,
     };
-    let mut flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let mut base_flags =
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     if source == Source::SystemSound {
-        flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        base_flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
     }
-    // SAFETY: `format` lives across the call; shared mode, so the periodicity is 0; WASAPI
-    // converts the device's mix format to 48 kHz stereo float (AUTOCONVERTPCM).
-    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER, 0, &format, None) }
-        .map_err(|e| open_failure(&e))?;
+
+    // Event-driven capture on microphone endpoints eliminates 100 Hz timer polling; loopback
+    // render endpoints do not support `EVENTCALLBACK` in shared mode on Windows, so they use
+    // `WaitForSingleObject(stop_event, POLL)` (still waking in 0 ms on Stop/Drop).
+    let try_init =
+        |use_event: bool| -> Result<(IAudioClient, Option<WinEvent>), windows::core::Error> {
+            // SAFETY: no activation parameters; a blocked microphone fails with E_ACCESSDENIED.
+            let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }?;
+            let flags = if use_event {
+                base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            } else {
+                base_flags
+            };
+            // SAFETY: `format` lives across the call; shared mode, so the periodicity is 0; WASAPI
+            // converts the device's mix format to 48 kHz stereo float (AUTOCONVERTPCM).
+            unsafe {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER, 0, &format, None)
+            }?;
+            if use_event && let Some(ev) = WinEvent::new(false) {
+                // SAFETY: `ev.0` is a live event handle kept alive until after `client.Stop()`.
+                unsafe { client.SetEventHandle(ev.0) }?;
+                return Ok((client, Some(ev)));
+            }
+            Ok((client, None))
+        };
+
+    let (client, data_event) = if source == Source::Microphone {
+        match try_init(true) {
+            Ok(pair) => pair,
+            Err(e) if e.code() == E_ACCESSDENIED => return Err(open_failure(&e)),
+            Err(_) => try_init(false).map_err(|e| open_failure(&e))?,
+        }
+    } else {
+        try_init(false).map_err(|e| open_failure(&e))?
+    };
+
     // SAFETY: the client is initialised, so its capture service exists.
     let capture: IAudioCaptureClient =
         unsafe { client.GetService() }.map_err(|e| open_failure(&e))?;
     // SAFETY: the client is initialised.
     unsafe { client.Start() }.map_err(|e| open_failure(&e))?;
-    Ok((client, capture))
+    Ok((client, capture, data_event))
 }
 
 fn capture_thread(
     source: Source,
     ready: &mpsc::Sender<Result<(), Silent>>,
     tx: &mpsc::Sender<Msg>,
+    recycle: &mpsc::Receiver<Vec<f32>>,
     stop: &AtomicBool,
+    stop_event: &WinEvent,
 ) {
     let _com = Com::mta();
-    let (client, capture) = match open_client(source) {
+    let (client, capture, data_event) = match open_client(source) {
         Ok(c) => c,
         Err(why) => {
             let _ = ready.send(Err(why));
@@ -846,9 +1016,20 @@ fn capture_thread(
         }
     };
     let _ = ready.send(Ok(()));
+    let poll_ms = u32::try_from(POLL.as_millis()).unwrap_or(10);
     while !stop.load(Ordering::Acquire) {
-        std::thread::sleep(POLL);
-        match drain(&capture, tx) {
+        if let Some(ev) = &data_event {
+            let handles = [stop_event.0, ev.0];
+            // SAFETY: both handles live until after `client.Stop()`.
+            let _ = unsafe { WaitForMultipleObjects(&handles, false, EVENT_WAIT_MS) };
+        } else {
+            // SAFETY: `stop_event.0` lives across the call.
+            let _ = unsafe { WaitForSingleObject(stop_event.0, poll_ms) };
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match drain(&capture, tx, recycle) {
             Ok(true) => {}
             Ok(false) => break,
             Err(e) => {
@@ -865,12 +1046,17 @@ fn capture_thread(
             }
         }
     }
-    // SAFETY: the client was started above.
+    // SAFETY: the client was started above; stopped before `data_event` is dropped.
     let _ = unsafe { client.Stop() };
 }
 
-/// Sends every packet WASAPI holds; `Ok(false)` when nobody listens any more.
-fn drain(capture: &IAudioCaptureClient, tx: &mpsc::Sender<Msg>) -> windows::core::Result<bool> {
+/// Sends every packet WASAPI holds; `Ok(false)` when nobody listens any more. Reuses sample
+/// buffers returned on `recycle` to avoid steady-state per-packet heap allocations.
+fn drain(
+    capture: &IAudioCaptureClient,
+    tx: &mpsc::Sender<Msg>,
+    recycle: &mpsc::Receiver<Vec<f32>>,
+) -> windows::core::Result<bool> {
     loop {
         // SAFETY: plain COM call on a started client.
         if unsafe { capture.GetNextPacketSize() }? == 0 {
@@ -881,13 +1067,19 @@ fn drain(capture: &IAudioCaptureClient, tx: &mpsc::Sender<Msg>) -> windows::core
         // SAFETY: valid out pointers; the buffer is released below before the next call.
         unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) }?;
         let len = frames as usize * usize::from(CHANNELS);
-        let samples = if data.is_null() || flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 {
-            vec![0.0; len]
-        } else {
-            // SAFETY: WASAPI gives `frames` frames of the float format asked for at `data`,
-            // valid and 4-byte aligned until `ReleaseBuffer`.
-            unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) }.to_vec()
-        };
+        let mut samples = recycle.try_recv().unwrap_or_default();
+        samples.clear();
+        if len > 0 {
+            if data.is_null() || flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 {
+                samples.resize(len, 0.0);
+            } else {
+                // SAFETY: WASAPI gives `frames` frames of the float format asked for at `data`,
+                // valid and 4-byte aligned until `ReleaseBuffer`.
+                samples.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(data.cast::<f32>(), len)
+                });
+            }
+        }
         // SAFETY: releases exactly the frames `GetBuffer` gave.
         unsafe { capture.ReleaseBuffer(frames) }?;
         if len == 0 {
@@ -934,6 +1126,7 @@ mod tests {
         system_failures: Mutex<u32>,
         feed: Mutex<VecDeque<Packet>>,
         mic_feed: Mutex<VecDeque<Packet>>,
+        recycled: AtomicU32,
     }
 
     struct Stub {
@@ -955,6 +1148,12 @@ mod tests {
             };
             out.extend(feed.lock().unwrap().drain(..));
             Ok(())
+        }
+
+        fn recycle(&mut self, buf: Vec<f32>) {
+            if buf.capacity() > 0 {
+                self.script.recycled.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1270,5 +1469,6 @@ mod tests {
         assert!(scratch.iter().all(|&v| v == 0.5));
         assert_eq!(scratch.as_ptr(), initial_ptr);
         assert_eq!(scratch.capacity(), initial_cap);
+        assert_eq!(script.recycled.load(Ordering::Relaxed), 2);
     }
 }

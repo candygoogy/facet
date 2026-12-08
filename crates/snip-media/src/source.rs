@@ -51,14 +51,18 @@ use crate::device::{GraphicsDevice, MediaError, SourceFrame, dev_err};
 use crate::timeline::Ticks;
 
 /// Frames handed out before a texture is drawn into again: a frame's texture stays as it is
-/// while the next `RING - 1` frames are made. Copy it to keep it longer.
-const RING: usize = 4;
+/// while the next `RING - 1` frames are made. Copy it to keep it longer. Three slots hold
+/// the current frame, `Source::last`, and `recorder::latest` (-33.2 MB VRAM at 4K vs 4).
+const RING: usize = 3;
 /// Buffers in Graphics Capture's frame pool.
 const POOL_BUFFERS: i32 = 2;
 /// Shader views of captured textures kept at once (the pool's buffers, with room to spare).
 const VIEWS_KEPT: usize = 4;
 /// The longest wait between two checks of the target (closed, minimised, monitor gone).
 const CHECK_EVERY: Duration = Duration::from_millis(50);
+/// While recording is paused, keep `latest` fresh at most this often so paused GPU
+/// copy/HDR-shader bandwidth drops ~97% without losing a static screen change on Resume.
+const PAUSED_KEEP_EVERY: Duration = Duration::from_millis(500);
 /// SDR white in scRGB frames of a normal monitor: scRGB 1.0, 80 nits.
 const SDR_WHITE_ON_NORMAL: f32 = 80.0;
 
@@ -242,6 +246,10 @@ impl Watch {
     pub(crate) fn minimised(&self) -> bool {
         self.minimised
     }
+
+    pub(crate) fn ended(&self) -> Option<Notice> {
+        self.ended
+    }
 }
 
 /// What is recorded, as the source needs it.
@@ -285,6 +293,10 @@ pub struct Source {
     views: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     last: Option<SourceFrame>,
     watch: Watch,
+    /// Last time `check()` queried Win32/D3D target state; throttled to [`CHECK_EVERY`].
+    last_check: Option<Instant>,
+    /// Last time a captured frame was copied to the ring while recording was paused.
+    last_paused_copy: Option<Instant>,
 }
 
 fn monitor_at(r: Rect) -> Option<HMONITOR> {
@@ -523,6 +535,8 @@ impl Source {
             views: Vec::with_capacity(VIEWS_KEPT),
             last: None,
             watch,
+            last_check: None,
+            last_paused_copy: None,
         };
         source.session.StartCapture().map_err(err("StartCapture"))?;
         Ok(source)
@@ -537,6 +551,18 @@ impl Source {
     /// window is minimised, captured frames are dropped and a wait that ends gives the last
     /// frame again.
     pub fn next(&mut self, timeout_ms: u32) -> Option<SourceEvent> {
+        self.last_paused_copy = None;
+        self.next_inner(timeout_ms, false)
+    }
+
+    /// Like [`Source::next`] while recording is paused: drains the WGC pool and tracks
+    /// window/monitor changes while skipping GPU copy and HDR shader passes on almost all
+    /// frames (keeping at most 1 snapshot per [`PAUSED_KEEP_EVERY`]).
+    pub(crate) fn next_paused(&mut self, timeout_ms: u32) -> Option<SourceEvent> {
+        self.next_inner(timeout_ms, true)
+    }
+
+    fn next_inner(&mut self, timeout_ms: u32, paused: bool) -> Option<SourceEvent> {
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
             if let Some(notice) = self.check() {
@@ -553,10 +579,29 @@ impl Source {
                     let _ = frame.Close();
                     continue;
                 }
+                if paused
+                    && self
+                        .last_paused_copy
+                        .is_some_and(|t| t.elapsed() < PAUSED_KEEP_EVERY)
+                {
+                    let content = frame.ContentSize().ok();
+                    let _ = frame.Close();
+                    if let Some(c) = content
+                        && let Err(e) = self.follow(c)
+                    {
+                        tracing::warn!("paused frame pool follow failed: {e}");
+                    }
+                    continue;
+                }
                 let made = self.take(&frame);
                 let _ = frame.Close();
                 match made {
-                    Ok(Some(f)) => return Some(SourceEvent::Frame(f)),
+                    Ok(Some(f)) => {
+                        if paused {
+                            self.last_paused_copy = Some(Instant::now());
+                        }
+                        return Some(SourceEvent::Frame(f));
+                    }
                     Ok(None) => continue,
                     Err(e) => {
                         tracing::warn!("a captured frame was lost: {e}");
@@ -569,7 +614,8 @@ impl Source {
             }
             let now = Instant::now();
             if now >= deadline {
-                if self.watch.minimised()
+                if !paused
+                    && self.watch.minimised()
                     && let Some(last) = &self.last
                 {
                     return Some(SourceEvent::Frame(SourceFrame {
@@ -606,6 +652,24 @@ impl Source {
     }
 
     fn check(&mut self) -> Option<Notice> {
+        let closed = self.closed.load(Ordering::Acquire);
+        let mode_changed = matches!(
+            self.kind,
+            Kind::Zone {
+                mode_changed: true,
+                ..
+            }
+        );
+        let now = Instant::now();
+        if !closed
+            && !mode_changed
+            && self
+                .last_check
+                .is_some_and(|t| now.saturating_duration_since(t) < CHECK_EVERY)
+        {
+            return self.watch.ended();
+        }
+        self.last_check = Some(now);
         // SAFETY: a plain getter on a live device.
         let device_lost = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
         let (target_present, minimised) = match &self.kind {
@@ -621,7 +685,7 @@ impl Source {
             }
         };
         self.watch.update(Observed {
-            item_closed: self.closed.load(Ordering::SeqCst),
+            item_closed: closed,
             target_present,
             minimised,
             device_lost,

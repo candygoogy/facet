@@ -65,13 +65,13 @@ impl Drop for Scratch {
 
 /// The pattern's frame `n` on the graphics card: grey with the marks, stripe on each second's
 /// first frame.
-fn pattern_texture(device: &GraphicsDevice, n: u64) -> ID3D11Texture2D {
-    let stride = SIZE.w as usize * 4;
-    let mut bgra = vec![128u8; stride * SIZE.h as usize];
-    draw_marks(&mut bgra, stride, SIZE, n, n.is_multiple_of(u64::from(FPS)));
+fn pattern_texture(device: &GraphicsDevice, size: Size, n: u64) -> ID3D11Texture2D {
+    let stride = size.w as usize * 4;
+    let mut bgra = vec![128u8; stride * size.h as usize];
+    draw_marks(&mut bgra, stride, size, n, n.is_multiple_of(u64::from(FPS)));
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: SIZE.w,
-        Height: SIZE.h,
+        Width: size.w,
+        Height: size.h,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -123,18 +123,22 @@ fn sound_for(n: u64) -> Vec<f32> {
 /// A counter clip of `frames` frames (the 10 s clip: `FRAMES`), each at its own time, with
 /// sound, remuxed to a plain MP4.
 fn counter_clip(name: &str, frames: u64) -> Scratch {
+    counter_clip_sized(name, SIZE, frames)
+}
+
+fn counter_clip_sized(name: &str, size: Size, frames: u64) -> Scratch {
     let clip = Scratch::new(name);
     let device = GraphicsDevice::new().unwrap();
-    let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, &device).unwrap();
+    let mut writer = VideoWriter::create(&clip.0, size, FPS, &device).unwrap();
     let start = Instant::now();
     for n in 0..frames {
         let t = time_of(n, FPS);
         let due = start + Duration::from_nanos(t as u64 * 100);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
         let frame = SourceFrame {
-            texture: pattern_texture(&device, n),
+            texture: pattern_texture(&device, size, n),
             capture_time: t,
-            content_size: SIZE,
+            content_size: size,
         };
         writer.write_frame(&frame, t).unwrap();
         writer.write_audio(&sound_for(n), t).unwrap();
@@ -257,5 +261,63 @@ fn trimmed_name_inserts_before_the_extension() {
     assert_eq!(
         trimmed_name("Screen Recording 2026-11-18 214500.mp4"),
         "Screen Recording 2026-11-18 214500 (trimmed).mp4"
+    );
+}
+
+/// 1080p (`1920x1080`) DXVA decoders pad surfaces to `1920x1088`; verify both the GPU NV12
+/// crop path (mid-GOP cut) and the lossless IDR stream-copy fast-path (keyframe-aligned cut)
+/// produce frame-exact, A/V-synced clips.
+#[test]
+#[ignore = "media: encodes; run with --ignored"]
+fn trim_1080p_padded_surface_is_exact_to_the_frame() {
+    const FULL_HD: Size = Size { w: 1920, h: 1080 };
+    let src = counter_clip_sized("trim-src-1080p", FULL_HD, 180);
+
+    // Mid-GOP cut (exercises GPU NV12 CopySubresourceRegion crop on 1920x1088 -> 1920x1080).
+    let dst_crop = Scratch::new("trim-dst-1080p-crop");
+    trim(
+        &src.0,
+        TrimRange {
+            first: 37,
+            last: 145,
+        },
+        &dst_crop.0,
+        |_| true,
+    )
+    .unwrap();
+    let r = inspect(&dst_crop.0).unwrap();
+    assert_eq!(r.frames, 109, "{r:?}");
+    assert_eq!(r.first_counter, Some(37), "{r:?}");
+    assert_eq!(r.last_counter, Some(145), "{r:?}");
+    assert_eq!(r.counter_gaps, 0, "{r:?}");
+    assert_eq!(r.size, FULL_HD, "{r:?}");
+    assert!(r.has_audio, "{r:?}");
+    assert!(
+        r.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0),
+        "{r:?}"
+    );
+
+    // Keyframe-aligned tail cut (exercises lossless IDR stream-copy fast-path).
+    let dst_copy = Scratch::new("trim-dst-1080p-copy");
+    trim(
+        &src.0,
+        TrimRange {
+            first: 0,
+            last: 119,
+        },
+        &dst_copy.0,
+        |_| true,
+    )
+    .unwrap();
+    let r = inspect(&dst_copy.0).unwrap();
+    assert_eq!(r.frames, 120, "{r:?}");
+    assert_eq!(r.first_counter, Some(0), "{r:?}");
+    assert_eq!(r.last_counter, Some(119), "{r:?}");
+    assert_eq!(r.counter_gaps, 0, "{r:?}");
+    assert_eq!(r.size, FULL_HD, "{r:?}");
+    assert!(r.has_audio, "{r:?}");
+    assert!(
+        r.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0),
+        "{r:?}"
     );
 }
