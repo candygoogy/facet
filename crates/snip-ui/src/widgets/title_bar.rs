@@ -310,6 +310,29 @@ enum CaptionKind {
     Close,
 }
 
+/// Consolidated per-caption-button state: replaces 3 separate keyed entities (`hover`,
+/// `pressed`, `cap-bg` transition) with 1 keyed slot and zero animation work at rest.
+#[derive(Clone, Copy)]
+struct CaptionSlot {
+    hovered: bool,
+    pressed: bool,
+    from: Hsla,
+    target: Hsla,
+    started_at: Option<std::time::Instant>,
+}
+
+impl CaptionSlot {
+    fn new(bg: Hsla) -> Self {
+        Self {
+            hovered: false,
+            pressed: false,
+            from: bg,
+            target: bg,
+            started_at: None,
+        }
+    }
+}
+
 /// Renders one `46×32` native Windows 11 caption button pinned to the top-right (`HTMINBUTTON` /
 /// `HTMAXBUTTON` / `HTCLOSE`). Uses `WindowControlArea` directly so Windows' Snap Layouts,
 /// minimize/maximize/restore, and `WM_CLOSE` all work natively with zero custom `.on_click()`.
@@ -353,11 +376,14 @@ fn render_caption_button(
         ),
     };
     let id = ElementId::from((bar_id.clone(), suffix));
-    let hover = hover_state(&id, window, cx);
-    let hovered = *hover.read(cx);
-    let pressed_state =
-        window.use_keyed_state(ElementId::from((id.clone(), "pressed")), cx, |_, _| false);
-    let pressed = *pressed_state.read(cx);
+    let rest_bg = match kind {
+        CaptionKind::Close if !p.high_contrast => close_red(0.0),
+        _ => p.subtle_hover.opacity(0.0),
+    };
+    let slot = window.use_keyed_state(id.clone(), cx, |_, _| CaptionSlot::new(rest_bg));
+    let snap = *slot.read(cx);
+    let hovered = snap.hovered;
+    let pressed = snap.pressed;
 
     let (target_bg, fg) = match kind {
         CaptionKind::Close => {
@@ -365,14 +391,14 @@ fn render_caption_button(
                 if pressed || hovered {
                     (p.accent, p.on_accent)
                 } else {
-                    (p.subtle_hover.opacity(0.0), p.text)
+                    (rest_bg, p.text)
                 }
             } else if pressed {
                 (close_red(0.9), Hsla::white().opacity(0.7))
             } else if hovered {
                 (close_red(1.0), Hsla::white())
             } else {
-                (close_red(0.0), p.text)
+                (rest_bg, p.text)
             }
         }
         CaptionKind::Minimize | CaptionKind::Maximize => {
@@ -391,20 +417,69 @@ fn render_caption_button(
                     if p.high_contrast { p.on_accent } else { p.text },
                 )
             } else {
-                (p.subtle_hover.opacity(0.0), p.text)
+                (rest_bg, p.text)
             }
         }
     };
-    let bg = faded(&id, "cap-bg", target_bg, window, cx);
+    // Fast-path when settled at target_bg: zero clock syscall, zero entity write.
+    let bg = if snap.started_at.is_none() && snap.target == target_bg {
+        target_bg
+    } else if cx.reduce_motion() {
+        slot.update(cx, |s, _| {
+            s.from = target_bg;
+            s.target = target_bg;
+            s.started_at = None;
+        });
+        target_bg
+    } else {
+        let now = cx.background_executor().now();
+        let dur = crate::widgets::motion::HOVER_FADE;
+        let current = match snap.started_at {
+            Some(start) => {
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed >= dur {
+                    snap.target
+                } else {
+                    let t = (elapsed.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
+                    crate::widgets::motion::mix(snap.from, snap.target, t)
+                }
+            }
+            None => snap.target,
+        };
+        if snap.target != target_bg {
+            slot.update(cx, |s, _| {
+                s.from = current;
+                s.target = target_bg;
+                s.started_at = Some(now);
+            });
+            window.request_animation_frame();
+            current
+        } else if let Some(start) = snap.started_at {
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= dur {
+                slot.update(cx, |s, _| {
+                    s.from = target_bg;
+                    s.started_at = None;
+                });
+                target_bg
+            } else {
+                window.request_animation_frame();
+                current
+            }
+        } else {
+            target_bg
+        }
+    };
     // Inactive windows dim caption glyphs to 0.5 unless hovered/pressed.
     let glyph_opacity = if hovered || pressed {
         1.0
     } else {
         active_alpha
     };
-    let p_down = pressed_state.clone();
-    let p_up = pressed_state.clone();
-    let p_out = pressed_state;
+    let s_hover = slot.clone();
+    let s_down = slot.clone();
+    let s_up = slot.clone();
+    let s_out = slot;
     div()
         .id(id)
         .flex()
@@ -418,22 +493,27 @@ fn render_caption_button(
         .role(Role::Button)
         .aria_label(SharedString::new_static(name))
         .debug_selector(move || selector.to_owned())
-        .on_hover(set_hover(hover))
+        .on_hover(move |over, window, cx| {
+            if s_hover.read(cx).hovered != *over {
+                s_hover.update(cx, |s, _| s.hovered = *over);
+                window.refresh();
+            }
+        })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            if !*p_down.read(cx) {
-                p_down.update(cx, |v, _| *v = true);
+            if !s_down.read(cx).pressed {
+                s_down.update(cx, |s, _| s.pressed = true);
                 window.refresh();
             }
         })
         .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-            if *p_up.read(cx) {
-                p_up.update(cx, |v, _| *v = false);
+            if s_up.read(cx).pressed {
+                s_up.update(cx, |s, _| s.pressed = false);
                 window.refresh();
             }
         })
         .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-            if *p_out.read(cx) {
-                p_out.update(cx, |v, _| *v = false);
+            if s_out.read(cx).pressed {
+                s_out.update(cx, |s, _| s.pressed = false);
                 window.refresh();
             }
         })

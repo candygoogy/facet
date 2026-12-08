@@ -1000,7 +1000,9 @@ impl Home {
             secs,
             ..CountdownStep::default()
         });
-        step.update(cx, |step, _| step.follow(secs));
+        if step.read(cx).secs != secs {
+            step.update(cx, |step, _| step.follow(secs));
+        }
         let step = *step.read(cx);
         div()
             .relative()

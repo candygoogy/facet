@@ -68,31 +68,97 @@ pub fn plan_tiles(
 }
 
 /// Start and end of each piece of a side `len` long, each at most `limit` long, neighbours
-/// overlapping by `overlap`. `None` when the pieces would be more than [`MOST_TILES`] or
-/// the overlap leaves no room to advance.
+/// overlapping by `overlap`. Pieces are balanced in length so parallel workers receive equal
+/// work instead of a full-limit first tile and a small trailing sliver. `None` when the pieces
+/// would be more than [`MOST_TILES`] or the overlap leaves no room to advance.
 fn spans(len: u32, limit: u32, overlap: u32) -> Option<Vec<(i32, i32)>> {
-    let len = i32::try_from(len).ok()?;
-    let limit = i32::try_from(limit).ok()?;
-    if len <= limit {
-        return Some(vec![(0, len)]);
+    let len_i32 = i32::try_from(len).ok()?;
+    let limit_i32 = i32::try_from(limit).ok()?;
+    if len_i32 <= limit_i32 {
+        return Some(vec![(0, len_i32)]);
     }
-    let step = limit - i32::try_from(overlap).ok()?;
+    let overlap_i32 = i32::try_from(overlap).ok()?;
+    let max_step = limit_i32 - overlap_i32;
+    if max_step <= 0 {
+        return None;
+    }
+    let count = u64::from(len - overlap).div_ceil(max_step as u64);
+    let count_usize = usize::try_from(count).ok()?;
+    if count_usize > MOST_TILES {
+        return None;
+    }
+    let span_len = (u64::from(len) + (count - 1) * u64::from(overlap)).div_ceil(count);
+    let span_len = i32::try_from(span_len).ok()?;
+    let step = span_len - overlap_i32;
     if step <= 0 {
         return None;
     }
-    let mut out = Vec::new();
-    let mut start = 0;
-    loop {
-        let end = (start + limit).min(len);
+    let mut out = Vec::with_capacity(count_usize);
+    for k in 0..count_usize {
+        let start = i32::try_from(k).ok()?.checked_mul(step)?;
+        let end = if k + 1 == count_usize {
+            len_i32
+        } else {
+            (start + span_len).min(len_i32)
+        };
         out.push((start, end));
-        if end == len {
-            return Some(out);
-        }
-        if out.len() > MOST_TILES {
-            return None;
-        }
-        start += step;
     }
+    Some(out)
+}
+
+/// Subdivides a multi-tile plan (`scale == 1.0`) along its unsplit axis when it has fewer tiles
+/// than `target_count` (for example, a `5120×2160` dual-monitor capture cut into 2 columns × 1 row
+/// when 4 workers are available), keeping tiles balanced and in row-major reading order.
+pub(crate) fn subdivide_for_parallelism(
+    size: Size,
+    tiles: Vec<Tile>,
+    target_count: usize,
+    overlap: u32,
+    min_piece: u32,
+) -> Vec<Tile> {
+    if tiles.len() <= 1 || tiles.len() >= target_count || tiles.iter().any(|t| t.scale != 1.0) {
+        return tiles;
+    }
+    let factor = target_count / tiles.len();
+    if factor < 2 {
+        return tiles;
+    }
+    let single_row = tiles
+        .iter()
+        .all(|t| t.source.top == 0 && t.source.bottom == size.h as i32);
+    if single_row {
+        let rows_count = factor.min((size.h / min_piece) as usize);
+        if rows_count < 2 {
+            return tiles;
+        }
+        let max_row = (u64::from(size.h) + (rows_count as u64 - 1) * u64::from(overlap))
+            .div_ceil(rows_count as u64);
+        let Ok(max_row) = u32::try_from(max_row) else {
+            return tiles;
+        };
+        let Some(rows) = spans(size.h, max_row, overlap) else {
+            return tiles;
+        };
+        if rows.len() < 2 || rows.len().saturating_mul(tiles.len()) > MOST_TILES {
+            return tiles;
+        }
+        let mut grid = Vec::with_capacity(rows.len() * tiles.len());
+        for &(top, bottom) in &rows {
+            for col in &tiles {
+                grid.push(Tile {
+                    source: Rect {
+                        left: col.source.left,
+                        top,
+                        right: col.source.right,
+                        bottom,
+                    },
+                    scale: 1.0,
+                });
+            }
+        }
+        return grid;
+    }
+    tiles
 }
 
 /// How close to a tile's edge, in the picture's pixels, a word counts as touching it.
@@ -449,6 +515,27 @@ mod tests {
         for pair in tiles.windows(2) {
             assert_eq!(pair[0].source.bottom - pair[1].source.top, 64);
         }
+        // Balanced spans: every piece is within 1 px of the same height.
+        let heights: Vec<u32> = tiles.iter().map(|t| t.source.height()).collect();
+        assert!(
+            heights.iter().max().copied().unwrap() - heights.iter().min().copied().unwrap() <= 1
+        );
+    }
+
+    #[test]
+    fn wide_multitile_subdivides_into_balanced_2x2_grid() {
+        let size = Size { w: 5120, h: 2160 };
+        let base = plan_tiles(size, 40, 4064, 64).unwrap();
+        assert_eq!(base.len(), 2);
+        assert_eq!(base[0].source.width(), 2592);
+        assert_eq!(base[1].source.width(), 2592);
+        let grid = subdivide_for_parallelism(size, base, 4, 64, 300);
+        assert_eq!(grid.len(), 4);
+        for t in &grid {
+            assert_eq!(t.source.width(), 2592);
+            assert_eq!(t.source.height(), 1112);
+        }
+        assert_eq!(grid[0].source.bottom - grid[2].source.top, 64);
     }
 
     #[test]
