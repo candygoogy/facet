@@ -3,18 +3,18 @@
 //! live under `[screenshots]` in the settings file, but a saved recording's notice follows
 //! them too.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, div, px,
+    SharedString, Styled as _, div,
 };
 use snip_settings::Notification;
 
 use super::screenshots::select_control;
-use super::{Model, setting_selector, status_dot, switch_card};
+use super::{Model, setting_selector, switch_card};
 use crate::home::{NOT_RUNNING, PAUSE};
-use crate::theme::palette;
-use crate::widgets::card::{CardGroup, SettingsCard, SummaryCard, section_header, summary_tile};
+use crate::widgets::card::{
+    CardGroup, SettingsCard, SummaryCard, TileBadge, section_header, summary_tile_badged,
+};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
 
@@ -65,11 +65,13 @@ const NOTIFICATIONS: [(Notification, &str); 2] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GeneralState {
     /// Core answered and shortcuts are active.
-    Active,
-    /// Core is down or shortcuts are paused.
-    Warn,
+    Running,
+    /// Core answered and shortcuts are paused.
+    Paused,
+    /// Core is unreachable.
+    Down,
     /// Waiting for Core's first answer.
-    Asking,
+    Connecting,
 }
 
 /// Title, subtitle, visual state and test-selector tag for General's summary card.
@@ -82,28 +84,28 @@ fn summary_status(
         (
             "Facet isn\u{2019}t running",
             NOT_RUNNING,
-            GeneralState::Warn,
+            GeneralState::Down,
             "down",
         )
     } else if !answered {
         (
             "Connecting\u{2026}",
             "Checking Facet\u{2019}s status",
-            GeneralState::Asking,
+            GeneralState::Connecting,
             "connecting",
         )
     } else if paused == Some(true) {
         (
             "Shortcuts are paused",
             "Shortcuts stay off until you resume or Facet restarts",
-            GeneralState::Warn,
+            GeneralState::Paused,
             "paused",
         )
     } else {
         (
             "Facet is running",
             "Shortcuts are active",
-            GeneralState::Active,
+            GeneralState::Running,
             "running",
         )
     }
@@ -111,20 +113,17 @@ fn summary_status(
 
 /// The summary card opening General: Facet's live status and a Pause / Resume action.
 fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
-    let p = palette(cx);
     let (title, subtitle, state, tag) = summary_status(m.core_down, m.answered, m.paused);
-    let dot = match state {
-        GeneralState::Active => Some(true),
-        GeneralState::Warn => Some(false),
-        GeneralState::Asking => None,
+    let badge = match state {
+        GeneralState::Running => Some(TileBadge::Success),
+        GeneralState::Paused => Some(TileBadge::Paused),
+        GeneralState::Down => Some(TileBadge::Caution),
+        GeneralState::Connecting => None,
     };
     let status = div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
+        .truncate()
         .debug_selector(move || setting_selector(&format!("general.summary.{tag}")))
-        .when_some(dot, |this, ok| this.child(status_dot(ok, &p)))
-        .child(div().flex_1().min_w_0().truncate().child(subtitle))
+        .child(subtitle)
         .into_any_element();
 
     let is_paused = m.paused == Some(true);
@@ -142,7 +141,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
         });
 
     SummaryCard::new("general.summary", title)
-        .lead(summary_tile(glyph::SETTINGS, cx))
+        .lead(summary_tile_badged(glyph::SETTINGS, badge, cx))
         .setting_selector("general.summary")
         .description(status)
         .child(action)
@@ -320,7 +319,7 @@ mod tests {
             (
                 "Connecting\u{2026}",
                 "Checking Facet\u{2019}s status",
-                GeneralState::Asking,
+                GeneralState::Connecting,
                 "connecting"
             )
         );
@@ -329,7 +328,7 @@ mod tests {
             (
                 "Facet is running",
                 "Shortcuts are active",
-                GeneralState::Active,
+                GeneralState::Running,
                 "running"
             )
         );
@@ -338,7 +337,7 @@ mod tests {
             (
                 "Shortcuts are paused",
                 "Shortcuts stay off until you resume or Facet restarts",
-                GeneralState::Warn,
+                GeneralState::Paused,
                 "paused"
             )
         );
@@ -347,7 +346,7 @@ mod tests {
             (
                 "Facet isn\u{2019}t running",
                 NOT_RUNNING,
-                GeneralState::Warn,
+                GeneralState::Down,
                 "down"
             )
         );

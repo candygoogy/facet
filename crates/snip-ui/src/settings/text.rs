@@ -2,17 +2,14 @@
 //! settings, then the switch for text recognition with the Text extractor's two switches
 //! hanging from it (the same keys its capture bar writes).
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, div, px,
+    SharedString, div,
 };
 
-use super::{
-    Model, open_off_thread, setting_selector, status_dot, switch_card, switch_card_disabled,
-};
-use crate::theme::{TypeRamp as _, palette};
-use crate::widgets::card::{CardGroup, SummaryCard, summary_tile};
+use super::{Model, open_off_thread, setting_selector, switch_card, switch_card_disabled};
+use crate::theme::TypeRamp as _;
+use crate::widgets::card::{CardGroup, SummaryCard, TileBadge, summary_tile_badged};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
 
@@ -32,7 +29,6 @@ fn languages_summary(languages: Option<&[String]>) -> SharedString {
 /// The summary card opening Text recognition: on/off status, installed languages and
 /// Windows' language settings button.
 fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
-    let p = palette(cx);
     let title = if enabled {
         "Text recognition is on"
     } else {
@@ -40,26 +36,22 @@ fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
     };
     let tag = if enabled { "on" } else { "off" };
     let subtitle = languages_summary(m.languages.as_deref());
-    let dot = if enabled {
+    let badge = if enabled {
         match m.languages.as_deref() {
             None => None,
-            Some([]) => Some(false),
-            Some(_) => Some(true),
+            Some([]) => Some(TileBadge::Caution),
+            Some(_) => Some(TileBadge::Success),
         }
     } else {
-        Some(false)
+        None
     };
     let status = div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
         .tnum()
         .debug_selector(move || setting_selector(&format!("text.summary.{tag}")))
-        .when_some(dot, |this, ok| this.child(status_dot(ok, &p)))
-        .child(div().flex_1().min_w_0().child(subtitle));
+        .child(subtitle);
 
     SummaryCard::new("text.summary", title)
-        .lead(summary_tile(glyph::FONT, cx))
+        .lead(summary_tile_badged(glyph::FONT, badge, cx))
         .setting_selector("text.summary")
         .description(status)
         .child(

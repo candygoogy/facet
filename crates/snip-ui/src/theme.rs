@@ -301,8 +301,6 @@ pub struct Palette {
     pub focus_inner: Hsla,
     /// All is well (`SystemFillColorSuccess`).
     pub ok: Hsla,
-    /// The ring around [`Palette::ok`]'s dot.
-    pub ok_soft: Hsla,
     /// Something needs a look (`SystemFillColorCaution`).
     pub warn: Hsla,
 }
@@ -442,7 +440,6 @@ impl Palette {
                 focus_outer: argb(0xFFFF_FFFF),
                 focus_inner: argb(0xB300_0000),
                 ok: argb(0xFF6C_CB5F),
-                ok_soft: rgb_a(0x6ccb5f, 0.10),
                 warn: argb(0xFFFC_E100),
             }
         } else {
@@ -515,7 +512,6 @@ impl Palette {
                 focus_outer: argb(0xE400_0000),
                 focus_inner: argb(0xB3FF_FFFF),
                 ok: argb(0xFF0F_7B0F),
-                ok_soft: rgb_a(0x0f7b0f, 0.09),
                 warn: argb(0xFF9D_5D00),
             }
         }
@@ -602,7 +598,6 @@ impl Palette {
             focus_outer: window_text,
             focus_inner: window,
             ok: window_text,
-            ok_soft: window,
             warn: window_text,
         }
     }
@@ -822,5 +817,19 @@ mod tests {
         };
         let c = contrast(seen.into(), gpui::rgb(0x28292c));
         assert!(c >= 1.5, "edge against the stage: {c}");
+    }
+
+    /// Corner status badge glyphs (`on_accent` ink over `ok` and `warn` fills) meet WCAG AA
+    /// 4.5:1 contrast in both Dark and Light themes.
+    #[test]
+    fn status_badge_ink_passes_contrast_in_both_modes() {
+        let accent = [0x00, 0x5f, 0xb8];
+        for dark in [false, true] {
+            let p = Palette::new(Theme::standard(dark, accent));
+            let ok_c = contrast(p.on_accent, Rgba::from(p.ok));
+            let warn_c = contrast(p.on_accent, Rgba::from(p.warn));
+            assert!(ok_c >= 4.5, "dark={dark} ok contrast: {ok_c}");
+            assert!(warn_c >= 4.5, "dark={dark} warn contrast: {warn_c}");
+        }
     }
 }

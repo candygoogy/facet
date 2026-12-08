@@ -32,9 +32,7 @@ use snip_settings::{Key, Settings, Shortcut};
 use snip_win::screenclip::DEFAULT_APPS_PAGE;
 use tracing::warn;
 
-use super::{
-    Model, open_off_thread, setting_selector, status_dot, switch, switch_card, switch_card_disabled,
-};
+use super::{Model, open_off_thread, setting_selector, switch, switch_card, switch_card_disabled};
 use crate::home::NOT_RUNNING;
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
@@ -507,23 +505,12 @@ fn problem_lines(m: &Model) -> Vec<(String, String)> {
     lines
 }
 
-/// Where the screenshot key stands, for the summary card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyState {
-    /// snip has it.
-    Active,
-    /// It does nothing for snip now.
-    Warn,
-    /// snip hasn't answered yet.
-    Asking,
-}
-
-/// The screenshot key's state and its line.
-fn key_status(m: &Model) -> (KeyState, &'static str) {
+/// The screenshot key's line and whether Core has not answered yet (`true` while checking).
+fn key_status(m: &Model) -> (bool, &'static str) {
     let s = m.settings();
     let shortcut = s.shortcuts.screenshot;
     if m.core_down {
-        return (KeyState::Warn, NOT_RUNNING);
+        return (false, NOT_RUNNING);
     }
     if !s.shortcuts.take_screenshot_key {
         // Windows then opens the key's link, which "Always use this tool" sends to Facet.
@@ -532,59 +519,44 @@ fn key_status(m: &Model) -> (KeyState, &'static str) {
         } else {
             "Left to Windows (switch below is off)"
         };
-        return (KeyState::Warn, line);
+        return (false, line);
     }
     if m.setup_done == Some(false) {
-        return (KeyState::Warn, KEY_AFTER_SETUP);
+        return (false, KEY_AFTER_SETUP);
     }
     if !m.failed.is_empty() {
         let key = shortcut.to_string();
         if m.failed.contains(&key) {
-            return (KeyState::Warn, "Unavailable: another app may be using it");
+            return (false, "Unavailable: another app may be using it");
         }
     }
     // The screenshot key always goes through the hook: one that is down (its watchdog puts
     // it back) is not "Active".
     if m.paused == Some(false) && m.hook_alive == Some(false) {
-        return (KeyState::Warn, "Reconnecting keyboard shortcuts\u{2026}");
+        return (false, "Reconnecting keyboard shortcuts\u{2026}");
     }
     match m.paused {
-        None => (KeyState::Asking, "Checking\u{2026}"),
-        Some(true) => (
-            KeyState::Warn,
-            "Paused until resumed in General or Facet restarts",
-        ),
+        None => (true, "Checking\u{2026}"),
+        Some(true) => (false, "Paused until resumed in General or Facet restarts"),
         Some(false)
             if Some(shortcut) == Which::Screenshot.default_shortcut()
                 && s.shortcuts.always_win_shift_s
                 && matches!(m.always, Some(Always::On)) =>
         {
-            (
-                KeyState::Active,
-                "Active everywhere, including administrator windows",
-            )
+            (false, "Active everywhere, including administrator windows")
         }
-        Some(false) => (
-            KeyState::Active,
-            "Active, except over administrator windows",
-        ),
+        Some(false) => (false, "Active, except over administrator windows"),
     }
 }
 
 /// The summary card: "Screenshot shortcut", where it stands, its clickable big keycaps
 /// (rebind inline, cancel, reset to default), and the switch that takes it over from Windows.
 fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
-    let p = palette(cx);
     let s = m.settings();
     let which = Which::Screenshot;
     let rec_state = m.recording_state(which);
     let recording = rec_state.is_some();
-    let (state, line) = key_status(m);
-    let dot = match state {
-        KeyState::Active => Some(true),
-        KeyState::Warn => Some(false),
-        KeyState::Asking => None,
-    };
+    let (asking, line) = key_status(m);
     let status: AnyElement = match rec_state {
         Some(RecorderState::Rejected(why)) => div()
             .debug_selector(|| setting_selector("shortcuts.status"))
@@ -596,13 +568,10 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
             .into_any_element(),
         None => {
             let row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
+                .truncate()
                 .debug_selector(|| setting_selector("shortcuts.status"))
-                .when_some(dot, |this, ok| this.child(status_dot(ok, &p)))
-                .child(div().truncate().child(line));
-            if state == KeyState::Asking {
+                .child(line);
+            if asking {
                 row.into_any_element()
             } else {
                 row.with_animation(

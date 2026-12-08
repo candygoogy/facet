@@ -21,6 +21,7 @@ use snip_ui::settings::{
     FINISH_SETUP_SELECTOR, KeySource, Listening, SETUP_SELECTOR, SettingsWindow, always_selector,
     failed_selector, nav_selector, page_selector, setting_selector,
 };
+use snip_ui::widgets::card::SUMMARY_TILE_BADGE_SELECTOR;
 use snip_ui::widgets::shortcut_recorder::RecorderEvent;
 
 /// A pipe name nobody else uses: this process, the time and a counter.
@@ -1284,6 +1285,10 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
             .is_some(),
         "connecting state before Core answers"
     );
+    assert!(
+        cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_none(),
+        "no corner badge while connecting"
+    );
     let pause_bounds = cx
         .debug_bounds(leak(setting_selector("general.summary.pause")))
         .expect("summary Pause button while connecting");
@@ -1315,10 +1320,21 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
             .is_none(),
         "redundant lower pause row is removed"
     );
+    let running_sub = cx
+        .debug_bounds(leak(setting_selector("general.summary.running")))
+        .expect("running state when Core answered");
+    assert_eq!(
+        running_sub.left(),
+        title.left(),
+        "running subtitle aligns cleanly with title (no inline status dot)"
+    );
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.summary.running")))
-            .is_some(),
-        "running state when Core answered"
+        cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_some(),
+        "corner status badge shown when running"
+    );
+    assert!(
+        cx.debug_bounds("summary-tile-badge-success").is_some(),
+        "success badge shown when running"
     );
 
     let width_running = f32::from(
@@ -1328,10 +1344,17 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
             .width,
     );
     click(cx, &setting_selector("general.summary.pause"));
+    let paused_sub = cx
+        .debug_bounds(leak(setting_selector("general.summary.paused")))
+        .expect("paused state after clicking Pause shortcuts");
+    assert_eq!(
+        paused_sub.left(),
+        title.left(),
+        "paused subtitle aligns cleanly with title (no inline status dot)"
+    );
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.summary.paused")))
-            .is_some(),
-        "paused state after clicking Pause shortcuts"
+        cx.debug_bounds("summary-tile-badge-paused").is_some(),
+        "paused badge shown when shortcuts are paused"
     );
     let width_paused = f32::from(
         cx.debug_bounds(leak(setting_selector("general.summary.pause")))
@@ -1350,6 +1373,10 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         cx.debug_bounds(leak(setting_selector("general.summary.running")))
             .is_some(),
         "running state after clicking Resume shortcuts"
+    );
+    assert!(
+        cx.debug_bounds("summary-tile-badge-success").is_some(),
+        "success badge restored after resuming"
     );
     assert!(core.seen().contains(&Request::Resume));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1392,6 +1419,10 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
         "down state when Core cannot be reached"
     );
     assert!(
+        cx.debug_bounds("summary-tile-badge-caution").is_some(),
+        "caution badge shown when Core is down"
+    );
+    assert!(
         cx.debug_bounds(leak(setting_selector("general.pause")))
             .is_none(),
         "no redundant lower pause row"
@@ -1432,18 +1463,34 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
             .is_some(),
         "Windows language settings button"
     );
+    // Let the deferred OCR-language load settle before asserting the corner status badge.
+    draw(cx);
+    let on_sub = cx
+        .debug_bounds(leak(setting_selector("text.summary.on")))
+        .expect("on state by default");
+    assert_eq!(
+        on_sub.left(),
+        title.left(),
+        "Text summary subtitle aligns cleanly with title (no inline status dot)"
+    );
     assert!(
-        cx.debug_bounds(leak(setting_selector("text.summary.on")))
-            .is_some(),
-        "on state by default"
+        cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_some(),
+        "corner status badge shown while Text recognition is on"
     );
 
     click(cx, &setting_selector("text.enabled"));
     assert!(!read(&path).text.enabled);
+    let off_sub = cx
+        .debug_bounds(leak(setting_selector("text.summary.off")))
+        .expect("off state after toggling Text recognition off");
+    assert_eq!(
+        off_sub.left(),
+        title.left(),
+        "off subtitle aligns cleanly with title (no inline status dot)"
+    );
     assert!(
-        cx.debug_bounds(leak(setting_selector("text.summary.off")))
-            .is_some(),
-        "off state after toggling Text recognition off"
+        cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_none(),
+        "no corner status badge while Text recognition is off"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
