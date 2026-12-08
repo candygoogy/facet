@@ -608,6 +608,14 @@ pub fn strip_thumbnails(
     let mut in_flight = std::collections::VecDeque::with_capacity(RING);
     let mut submitted = 0usize;
     let mut last_sample: Option<Decoded> = None;
+    let mut prev_submitted_time: Option<Ticks> = None;
+    // When trim-strip cells are at least 1 s apart (Facet's 1 s IDR GOP), accept the decoded
+    // IDR keyframe landed on by `seek(target)` directly instead of decoding 30-59 throwaway
+    // P-frames per cell; short clips (< 1 s spacing) keep exact frame-by-frame decoding.
+    let keyframe_snap = frames.len() >= 2
+        && frames
+            .windows(2)
+            .all(|w| w[1] > w[0] && (w[1] - w[0]) >= u64::from(video.fps));
 
     let drain_one = |scaler: &mut Scaler,
                      in_flight: &mut std::collections::VecDeque<usize>,
@@ -641,19 +649,39 @@ pub fn strip_thumbnails(
             last_sample = None;
         }
         let mut chosen: Option<Decoded> = last_sample.take();
-        while chosen.as_ref().is_none_or(|d| d.end <= target) {
-            if cancelled() {
-                return Err(MediaError::Cancelled);
+        if need_seek && keyframe_snap {
+            if let Some(first_idr) = video.read()? {
+                let fresh = prev_submitted_time.is_none_or(|pt| first_idr.time > pt);
+                let within_gop = target.saturating_sub(first_idr.time) <= crate::TICKS_PER_SECOND;
+                chosen = Some(first_idr);
+                if !(fresh && within_gop) {
+                    while chosen.as_ref().is_none_or(|d| d.end <= target) {
+                        if cancelled() {
+                            return Err(MediaError::Cancelled);
+                        }
+                        match video.read()? {
+                            Some(d) => chosen = Some(d),
+                            None => break,
+                        }
+                    }
+                }
             }
-            match video.read()? {
-                Some(d) => chosen = Some(d),
-                None => break,
+        } else {
+            while chosen.as_ref().is_none_or(|d| d.end <= target) {
+                if cancelled() {
+                    return Err(MediaError::Cancelled);
+                }
+                match video.read()? {
+                    Some(d) => chosen = Some(d),
+                    None => break,
+                }
             }
         }
         if let Some(d) = chosen {
             let slot = submitted % RING;
             scaler.submit(&d.sample, &video, slot)?;
             submitted += 1;
+            prev_submitted_time = Some(d.time);
             in_flight.push_back(slot);
             while in_flight.len() >= RING {
                 drain_one(&mut scaler, &mut in_flight, &mut result)?;
