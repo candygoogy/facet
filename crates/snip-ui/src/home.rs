@@ -168,10 +168,11 @@ const SHEET_BORDER_T: f32 = 1.0;
 /// Balanced command bar height on the Mica Alt header band right below the title bar (6 px
 /// top and bottom breathing room around 32 px controls so every control lands on integer DIPs).
 pub const BAR_H: f32 = 44.0;
-/// Home's default and minimum height in DIPs: 450 DIPs below the title bar (44-DIP Mica Alt
-/// command bar + 1 px top border + 405-DIP stage) plus the integrated 32-DIP title bar when
-/// [`NATIVE_CAPTION`] is enabled (`482` DIPs).
-pub const HOME_HEIGHT: f32 = 450.0
+/// Home's default and minimum height in DIPs: 474 DIPs below the title bar (44-DIP Mica Alt
+/// command bar + 1 px top border + 429-DIP stage) plus the integrated 32-DIP title bar when
+/// [`NATIVE_CAPTION`] is enabled (`506` DIPs). Tall enough for the two-line InfoBar (`68` DIPs
+/// at `12` DIPs) plus a `14`-DIP gap above the full `332`-DIP stage block.
+pub const HOME_HEIGHT: f32 = 474.0
     + if NATIVE_CAPTION {
         TITLE_BAR_HEIGHT
     } else {
@@ -185,14 +186,15 @@ const TOP_CHROME: f32 = if NATIVE_CAPTION {
     BAR_H + SHEET_BORDER_T
 };
 /// The stage's height: [`HOME_HEIGHT`] less the title bar, command bar, and sheet top border
-/// (`405` DIPs).
+/// (`429` DIPs).
 pub const STAGE_H: f32 = HOME_HEIGHT - TOP_CHROME;
 /// The stage's block: the scene, 20, the headline (28), 12, the keys (26: the global keys and
 /// Ctrl+N share one row, so the block still fits under an InfoBar), and the countdown line's
 /// 26 always reserved, so nothing jumps when it shows.
 pub const BLOCK_H: f32 = SCENE_H + 20.0 + 28.0 + 12.0 + 26.0 + 10.0 + 16.0;
-/// Where the block starts while an InfoBar shows: 12 below it (the bar is 48 high at 12).
-pub const BLOCK_TOP_UNDER_BAR: f32 = 12.0 + 48.0 + 12.0;
+/// Where the block starts while an InfoBar shows: 14 below a two-line WinUI InfoBar
+/// (68 high at top 12 -> bottom 80 -> block top 94).
+pub const BLOCK_TOP_UNDER_BAR: f32 = 12.0 + 68.0 + 14.0;
 
 /// Test lookups (`VisualTestContext::debug_bounds`); recorded only in test builds.
 pub const NEW_SELECTOR: &str = "home-new";
@@ -1427,8 +1429,8 @@ mod tests {
 
     #[test]
     fn stage_fits_hero_block_under_info_bar_at_default_height() {
-        assert_eq!(HOME_HEIGHT, 482.0);
-        assert_eq!(STAGE_H, 405.0);
+        assert_eq!(HOME_HEIGHT, 506.0);
+        assert_eq!(STAGE_H, 429.0);
         const {
             assert!(BLOCK_TOP_UNDER_BAR + BLOCK_H <= STAGE_H);
         }

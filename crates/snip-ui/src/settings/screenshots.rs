@@ -16,8 +16,10 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{Model, SELECT_WIDTH, setting_selector, switch_card, switch_card_disabled};
 use crate::home::{MODES, mode_icon};
-use crate::theme::{TypeRamp as _, palette};
-use crate::widgets::card::{CardGroup, SettingsCard, SummaryCard, section_header, summary_tile};
+use crate::theme::TypeRamp as _;
+use crate::widgets::card::{
+    CardGroup, SettingsCard, SummaryCard, section_header, summary_tile_muted,
+};
 use crate::widgets::controls::PushButton;
 use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
 use crate::widgets::icon::glyph;
@@ -305,14 +307,6 @@ fn folder_summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let sh = &m.settings().screenshots;
     let custom = !sh.folder.is_empty();
     let (title, path) = m.screenshots_folder_display();
-    let line: SharedString = if sh.auto_save {
-        match sh.format {
-            ImageFormat::Png => SharedString::new_static("Saved here as PNG, as well as copied"),
-            ImageFormat::Jpg => SharedString::new_static("Saved here as JPG, as well as copied"),
-        }
-    } else {
-        SharedString::new_static("Auto-save is off: screenshots are only copied")
-    };
     folder_card(
         model,
         FolderCard {
@@ -320,7 +314,7 @@ fn folder_summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
             title,
             path,
             custom,
-            line,
+            muted: !sh.auto_save,
             set: |s, folder| s.screenshots.folder = folder,
             clear: |s| s.screenshots.folder.clear(),
         },
@@ -339,46 +333,32 @@ pub(super) struct FolderCard {
     pub path: SharedString,
     /// The setting names a folder of the user's own.
     pub custom: bool,
-    /// The line under the title, over the full path.
-    pub line: SharedString,
+    /// Auto-save is off for this folder: render the lead icon tile in its quiet neutral tint.
+    pub muted: bool,
     /// Makes a chosen folder the setting.
     pub set: fn(&mut Settings, String),
     /// Empties the setting: the Windows folder again.
     pub clear: fn(&mut Settings),
 }
 
-/// The summary card: where captures go (the folder as a title, `line`, the full path),
+/// The summary card: where captures go (the folder as a title, the full path on one line),
 /// Change, and "…" with the Windows folder and Open folder.
 pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard, cx: &App) -> AnyElement {
-    let p = palette(cx);
     let FolderCard {
         key,
         title,
         path,
         custom,
-        line,
+        muted,
         set,
         clear,
     } = card;
     let browse = model.clone();
     let more_path = path.clone();
     SummaryCard::new(ElementId::from((ElementId::from(key), "summary")), title)
-        .lead(summary_tile(glyph::FOLDER, cx))
+        .lead(summary_tile_muted(glyph::FOLDER, muted, cx))
         .setting_selector_suffix(key, ".summary")
-        .description(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .child(div().truncate().child(line))
-                .child(
-                    div()
-                        .truncate()
-                        .type_caption()
-                        .text_color(p.text_tertiary)
-                        .child(path),
-                ),
-        )
+        .description(div().truncate().type_caption().child(path))
         .child(
             // `AutoSaveLocationButton`.
             PushButton::new("folder-change")

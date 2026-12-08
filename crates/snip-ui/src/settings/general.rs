@@ -13,7 +13,7 @@ use super::screenshots::select_control;
 use super::{Model, setting_selector, switch_card};
 use crate::home::{NOT_RUNNING, PAUSE};
 use crate::widgets::card::{
-    CardGroup, SettingsCard, SummaryCard, TileBadge, section_header, summary_tile_badged,
+    CardGroup, SettingsCard, SummaryCard, section_header, summary_tile_muted,
 };
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
@@ -114,12 +114,7 @@ fn summary_status(
 /// The summary card opening General: Facet's live status and a Pause / Resume action.
 fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let (title, subtitle, state, tag) = summary_status(m.core_down, m.answered, m.paused);
-    let badge = match state {
-        GeneralState::Running => Some(TileBadge::Success),
-        GeneralState::Paused => Some(TileBadge::Paused),
-        GeneralState::Down => Some(TileBadge::Caution),
-        GeneralState::Connecting => None,
-    };
+    let muted = matches!(state, GeneralState::Paused | GeneralState::Down);
     let status = div()
         .truncate()
         .debug_selector(move || setting_selector(&format!("general.summary.{tag}")))
@@ -141,7 +136,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
         });
 
     SummaryCard::new("general.summary", title)
-        .lead(summary_tile_badged(glyph::SETTINGS, badge, cx))
+        .lead(summary_tile_muted(glyph::SETTINGS, muted, cx))
         .setting_selector("general.summary")
         .description(status)
         .child(action)

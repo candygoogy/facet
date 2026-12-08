@@ -71,15 +71,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             title,
             path,
             custom,
-            // `SettingTitle_AutoSaveRecordingsLocation`; with auto-save off, reflect when
-            // full-screen game clips still save to the folder.
-            line: if r.auto_save {
-                SharedString::new_static("Screen recordings save here")
-            } else if r.game_mode && r.game_always_save {
-                SharedString::new_static("Auto-save is off: only full-screen game clips save here")
-            } else {
-                SharedString::new_static("Auto-save is off: recordings are only copied")
-            },
+            muted: !r.auto_save && !(r.game_mode && r.game_always_save),
             set: |s, folder| s.recording.folder = folder,
             clear: |s| s.recording.folder.clear(),
         },

@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{Model, open_off_thread, setting_selector, switch_card, switch_card_disabled};
 use crate::theme::TypeRamp as _;
-use crate::widgets::card::{CardGroup, SummaryCard, TileBadge, summary_tile_badged};
+use crate::widgets::card::{CardGroup, SummaryCard, summary_tile_muted};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
 
@@ -36,22 +36,14 @@ fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
     };
     let tag = if enabled { "on" } else { "off" };
     let subtitle = languages_summary(m.languages.as_deref());
-    let badge = if enabled {
-        match m.languages.as_deref() {
-            None => None,
-            Some([]) => Some(TileBadge::Caution),
-            Some(_) => Some(TileBadge::Success),
-        }
-    } else {
-        None
-    };
+    let muted = !enabled || matches!(m.languages.as_deref(), Some([]));
     let status = div()
         .tnum()
         .debug_selector(move || setting_selector(&format!("text.summary.{tag}")))
         .child(subtitle);
 
     SummaryCard::new("text.summary", title)
-        .lead(summary_tile_badged(glyph::FONT, badge, cx))
+        .lead(summary_tile_muted(glyph::FONT, muted, cx))
         .setting_selector("text.summary")
         .description(status)
         .child(

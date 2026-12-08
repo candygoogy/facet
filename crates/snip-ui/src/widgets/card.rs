@@ -35,33 +35,11 @@ const CARD_ICON_ML: f32 = 2.0;
 const CARD_ICON_SIZE: f32 = 20.0;
 /// Action chevron for link cards (Segoe Fluent Icons `ChevronRightMed`, `SettingsCard` `ActionIcon`).
 const CHEVRON_RIGHT_ACTION: &str = "\u{E974}";
-/// Segoe Fluent Icons `StatusCircleExclamation`: crisp exclamation mark for a caution badge.
-const BADGE_CAUTION: &str = "\u{F13C}";
 
-/// Test lookup of the bottom-right corner status badge on a [`summary_tile_badged`].
-pub const SUMMARY_TILE_BADGE_SELECTOR: &str = "summary-tile-badge";
-
-/// Semantic corner status badge overlaid at the bottom-right of a [`summary_tile_badged`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TileBadge {
-    /// Active / healthy (`p.ok` fill with a check mark).
-    Success,
-    /// Paused (`p.warn` fill with a pause glyph).
-    Paused,
-    /// Needs attention (`p.warn` fill with an exclamation mark).
-    Caution,
-}
-
-impl TileBadge {
-    /// Lowercase tag used in the inner badge's debug selector (`summary-tile-badge-<tag>`).
-    const fn tag(self) -> &'static str {
-        match self {
-            TileBadge::Success => "success",
-            TileBadge::Paused => "paused",
-            TileBadge::Caution => "caution",
-        }
-    }
-}
+/// Test lookup of an active (accent-tinted) [`summary_tile_muted`].
+pub const SUMMARY_TILE_ACTIVE_SELECTOR: &str = "summary-tile-active";
+/// Test lookup of a muted (neutral-tinted) [`summary_tile_muted`].
+pub const SUMMARY_TILE_MUTED_SELECTOR: &str = "summary-tile-muted";
 
 /// Where a row sits in a joined group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -633,69 +611,30 @@ pub struct SummaryCard {
 /// A summary card's accent-tinted lead icon tile: a 40×40 rounded square with `p.accent_soft`
 /// fill, a 1 px `p.card_stroke` border, and a crisp 20-DIP Segoe Fluent glyph in `p.accent_text`.
 pub fn summary_tile(code: &'static str, cx: &App) -> gpui::Div {
-    summary_tile_badged(code, None, cx)
+    summary_tile_muted(code, false, cx)
 }
 
-/// Like [`summary_tile`], with an optional bottom-right circular status badge (16×16 DIPs,
-/// 2 px cutout halo around a 12×12 semantic fill circle and high-contrast glyph).
-pub fn summary_tile_badged(code: &'static str, badge: Option<TileBadge>, cx: &App) -> gpui::Div {
+/// Like [`summary_tile`], switching to a quiet neutral fill (`p.quiet` / `p.text_secondary`)
+/// when `muted` is true (paused, off, or inactive) with no extra corner badge geometry.
+pub fn summary_tile_muted(code: &'static str, muted: bool, cx: &App) -> gpui::Div {
     let p = palette(cx);
+    let (bg, fg, selector) = if muted {
+        (p.quiet, p.text_secondary, SUMMARY_TILE_MUTED_SELECTOR)
+    } else {
+        (p.accent_soft, p.accent_text, SUMMARY_TILE_ACTIVE_SELECTOR)
+    };
     div()
-        .relative()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .size(px(40.0))
         .rounded(px(CARD_RADIUS))
-        .bg(p.accent_soft)
+        .bg(bg)
         .border_1()
         .border_color(p.card_stroke)
-        .child(glyph(code, 20.0).text_color(p.accent_text))
-        .when_some(badge, |this, badge| {
-            let (fill, mark, mark_size) = match badge {
-                TileBadge::Success => (p.ok, glyph::CHECK, 9.0),
-                TileBadge::Paused => (p.warn, glyph::PAUSE, 8.0),
-                TileBadge::Caution => (p.warn, BADGE_CAUTION, 12.0),
-            };
-            // High-contrast ink on semantic fills: black over dark-mode green/yellow
-            // (`#6ccb5f` / `#fce100`), white over light-mode green/amber (`#0f7b0f` / `#9d5d00`),
-            // and `p.card` (window background) over `window_text` in High Contrast.
-            let ink = if p.high_contrast { p.card } else { p.on_accent };
-            // Opaque cutout halo matching the card surface behind the tile so the corner stroke
-            // never bleeds through the ring (in standard modes `p.card` is translucent over Mica).
-            let halo: gpui::Hsla = if p.high_contrast {
-                p.card_stroke
-            } else if p.dark {
-                gpui::rgb(0x333333).into()
-            } else {
-                gpui::rgb(0xfcfcfc).into()
-            };
-            this.child(
-                div()
-                    .absolute()
-                    .right(px(-3.0))
-                    .bottom(px(-3.0))
-                    .size(px(16.0))
-                    .rounded_full()
-                    .p(px(2.0))
-                    .bg(halo)
-                    .debug_selector(|| SUMMARY_TILE_BADGE_SELECTOR.into())
-                    .child(
-                        div()
-                            .size_full()
-                            .rounded_full()
-                            .bg(fill)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .debug_selector(move || {
-                                format!("{SUMMARY_TILE_BADGE_SELECTOR}-{}", badge.tag())
-                            })
-                            .child(glyph(mark, mark_size).text_color(ink)),
-                    ),
-            )
-        })
+        .debug_selector(move || selector.into())
+        .child(glyph(code, 20.0).text_color(fg))
 }
 
 impl SummaryCard {
@@ -849,8 +788,9 @@ mod tests {
     };
 
     use super::{
-        CARD_GAP, CARD_RADIUS, CardGroup, SUMMARY_TILE_BADGE_SELECTOR, SettingsCard, SummaryCard,
-        TileBadge, foot_row, runs, section_header, summary_tile, summary_tile_badged,
+        CARD_GAP, CARD_RADIUS, CardGroup, SUMMARY_TILE_ACTIVE_SELECTOR,
+        SUMMARY_TILE_MUTED_SELECTOR, SettingsCard, SummaryCard, foot_row, runs, section_header,
+        summary_tile, summary_tile_muted,
     };
     use crate::widgets::controls::{ButtonKind, PushButton};
     use crate::widgets::icon::glyph;
@@ -1258,63 +1198,42 @@ mod tests {
         }
     }
 
-    struct TileBadgeHost {
-        badge: Option<TileBadge>,
+    struct TileMuteHost {
+        muted: bool,
     }
 
-    impl Render for TileBadgeHost {
+    impl Render for TileMuteHost {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div().p_4().child(
-                summary_tile_badged(glyph::SETTINGS, self.badge, cx)
-                    .debug_selector(|| "test-tile".into()),
-            )
+            div()
+                .p_4()
+                .child(summary_tile_muted(glyph::SETTINGS, self.muted, cx))
         }
     }
 
-    /// `summary_tile_badged` omits the badge for `None` and renders a 16×16 circular badge
-    /// anchored at `right(-3), bottom(-3)` of the 1 px bordered 40×40 tile's padding box
-    /// (2 DIPs past the outer border edge) for each variant.
+    /// `summary_tile_muted` keeps exact 40×40 tile geometry and toggles cleanly between
+    /// accent-tinted active and neutral muted states with no corner badge overhang.
     #[gpui::test]
-    fn summary_tile_badged_positions_corner_badge_for_each_variant(cx: &mut TestAppContext) {
-        let (host, cx) = cx.add_window_view(|_, _| TileBadgeHost { badge: None });
+    fn summary_tile_muted_switches_between_active_and_muted_states(cx: &mut TestAppContext) {
+        let (host, cx) = cx.add_window_view(|_, _| TileMuteHost { muted: false });
         draw(cx);
-        assert!(cx.debug_bounds("test-tile").is_some());
-        assert!(cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_none());
+        let active = cx
+            .debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR)
+            .unwrap_or_else(|| panic!("active tile rendered"));
+        assert_eq!(f32::from(active.size.width), 40.0);
+        assert_eq!(f32::from(active.size.height), 40.0);
+        assert!(cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_none());
 
-        for (variant, inner_sel) in [
-            (TileBadge::Success, "summary-tile-badge-success"),
-            (TileBadge::Paused, "summary-tile-badge-paused"),
-            (TileBadge::Caution, "summary-tile-badge-caution"),
-        ] {
-            cx.update(|_, cx| {
-                host.update(cx, |h, cx| {
-                    h.badge = Some(variant);
-                    cx.notify();
-                });
+        cx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.muted = true;
+                cx.notify();
             });
-            draw(cx);
-            let tile = cx
-                .debug_bounds("test-tile")
-                .unwrap_or_else(|| panic!("tile rendered"));
-            let badge = cx
-                .debug_bounds(SUMMARY_TILE_BADGE_SELECTOR)
-                .unwrap_or_else(|| panic!("badge rendered for {variant:?}"));
-            assert!(
-                cx.debug_bounds(inner_sel).is_some(),
-                "inner selector {inner_sel} present"
-            );
-            assert_eq!(f32::from(badge.size.width), 16.0);
-            assert_eq!(f32::from(badge.size.height), 16.0);
-            let overhang_x = f32::from(badge.right() - tile.right());
-            let overhang_y = f32::from(badge.bottom() - tile.bottom());
-            assert!(
-                (overhang_x - 2.0).abs() < 0.01,
-                "overhang_x = {overhang_x} (badge={badge:?}, tile={tile:?})"
-            );
-            assert!(
-                (overhang_y - 2.0).abs() < 0.01,
-                "overhang_y = {overhang_y} (badge={badge:?}, tile={tile:?})"
-            );
-        }
+        });
+        draw(cx);
+        let muted = cx
+            .debug_bounds(SUMMARY_TILE_MUTED_SELECTOR)
+            .unwrap_or_else(|| panic!("muted tile rendered"));
+        assert_eq!(muted.size, active.size);
+        assert!(cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_none());
     }
 }

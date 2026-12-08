@@ -21,7 +21,7 @@ use snip_ui::settings::{
     FINISH_SETUP_SELECTOR, KeySource, Listening, SETUP_SELECTOR, SettingsWindow, always_selector,
     failed_selector, nav_selector, page_selector, setting_selector,
 };
-use snip_ui::widgets::card::SUMMARY_TILE_BADGE_SELECTOR;
+use snip_ui::widgets::card::{SUMMARY_TILE_ACTIVE_SELECTOR, SUMMARY_TILE_MUTED_SELECTOR};
 use snip_ui::widgets::shortcut_recorder::RecorderEvent;
 
 /// A pipe name nobody else uses: this process, the time and a counter.
@@ -1286,8 +1286,8 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         "connecting state before Core answers"
     );
     assert!(
-        cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_none(),
-        "no corner badge while connecting"
+        cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some(),
+        "accent tile shown while connecting"
     );
     let pause_bounds = cx
         .debug_bounds(leak(setting_selector("general.summary.pause")))
@@ -1329,12 +1329,12 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         "running subtitle aligns cleanly with title (no inline status dot)"
     );
     assert!(
-        cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_some(),
-        "corner status badge shown when running"
+        cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some(),
+        "accent tile shown when running"
     );
     assert!(
-        cx.debug_bounds("summary-tile-badge-success").is_some(),
-        "success badge shown when running"
+        cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_none(),
+        "tile is not muted when running"
     );
 
     let width_running = f32::from(
@@ -1353,8 +1353,8 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         "paused subtitle aligns cleanly with title (no inline status dot)"
     );
     assert!(
-        cx.debug_bounds("summary-tile-badge-paused").is_some(),
-        "paused badge shown when shortcuts are paused"
+        cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some(),
+        "muted tile shown when shortcuts are paused"
     );
     let width_paused = f32::from(
         cx.debug_bounds(leak(setting_selector("general.summary.pause")))
@@ -1375,8 +1375,8 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         "running state after clicking Resume shortcuts"
     );
     assert!(
-        cx.debug_bounds("summary-tile-badge-success").is_some(),
-        "success badge restored after resuming"
+        cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some(),
+        "accent tile restored after resuming"
     );
     assert!(core.seen().contains(&Request::Resume));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1419,8 +1419,8 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
         "down state when Core cannot be reached"
     );
     assert!(
-        cx.debug_bounds("summary-tile-badge-caution").is_some(),
-        "caution badge shown when Core is down"
+        cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some(),
+        "muted tile shown when Core is down"
     );
     assert!(
         cx.debug_bounds(leak(setting_selector("general.pause")))
@@ -1474,8 +1474,9 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
         "Text summary subtitle aligns cleanly with title (no inline status dot)"
     );
     assert!(
-        cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_some(),
-        "corner status badge shown while Text recognition is on"
+        cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some()
+            || cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some(),
+        "summary tile rendered while Text recognition is on"
     );
 
     click(cx, &setting_selector("text.enabled"));
@@ -1489,8 +1490,8 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
         "off subtitle aligns cleanly with title (no inline status dot)"
     );
     assert!(
-        cx.debug_bounds(SUMMARY_TILE_BADGE_SELECTOR).is_none(),
-        "no corner status badge while Text recognition is off"
+        cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some(),
+        "muted tile shown while Text recognition is off"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

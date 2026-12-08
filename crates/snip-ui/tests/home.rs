@@ -795,7 +795,7 @@ fn unified_sheet_and_balanced_44px_command_bar_layout(cx: &mut TestAppContext) {
 
     assert_eq!(TITLE_BAR_HEIGHT, 32.0);
     assert_eq!(home::BAR_H, 44.0);
-    assert_eq!(home::HOME_HEIGHT, 482.0);
+    assert_eq!(home::HOME_HEIGHT, 506.0);
     assert_eq!(f32::from(title.size.height), TITLE_BAR_HEIGHT);
     assert_eq!(f32::from(more.size.height), 28.0);
     assert_eq!(f32::from(more.center().y), 16.0);
@@ -951,6 +951,34 @@ fn an_info_bar_called_back_halfway_turns_without_a_jump(cx: &mut TestAppContext)
     cx.executor().advance_clock(Duration::from_millis(400));
     draw(cx);
     assert!((bar_top(cx) - at_rest).abs() < 0.01);
+}
+
+/// While the two-line "Shortcuts paused" InfoBar is visible at Home's default height, the
+/// hero scene sits cleanly below the InfoBar with breathing room and the keys stay inside
+/// the stage sheet.
+#[gpui::test]
+fn paused_info_bar_never_overlaps_the_scene(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    core.paused.store(true, Ordering::Relaxed);
+    let cx = open(cx, core.link(), settings("bar-no-overlap", false));
+    cx.simulate_resize(size(px(660.0), px(home::HOME_HEIGHT)));
+    cx.executor().advance_clock(Duration::from_millis(400));
+    draw(cx);
+
+    let bar = cx
+        .debug_bounds(home::INFO_BAR_SELECTOR)
+        .expect("paused InfoBar");
+    let scene = cx.debug_bounds(home::SCENE_SELECTOR).expect("hero scene");
+    let keys = cx.debug_bounds(home::NEW_KEY_SELECTOR).expect("keys row");
+    let sheet = cx.debug_bounds(home::SHEET_SELECTOR).expect("stage sheet");
+    assert!(
+        scene.top() >= bar.bottom() + px(12.0),
+        "scene must sit at least 12 DIPs below InfoBar: bar={bar:?}, scene={scene:?}"
+    );
+    assert!(
+        keys.bottom() <= sheet.bottom(),
+        "keys row must fit inside stage sheet: keys={keys:?}, sheet={sheet:?}"
+    );
 }
 
 /// How strongly a tooltip shows in the window, as last drawn.
