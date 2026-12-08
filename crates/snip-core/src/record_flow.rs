@@ -702,18 +702,27 @@ impl Recorder {
                 let quiet_game = std::mem::take(&mut self.quiet_game);
                 let copy_saved = std::mem::take(&mut self.copy_saved);
                 self.phase = Phase::Idle;
-                // Auto-save off (without game_always_save): the clip is copied from the
-                // temporary folder, never saved.
-                let copied = self
+                // Auto-save off (without game_always_save): the clip sits in the temporary
+                // folder. Copy it to the clipboard at once only when the helper did not open
+                // the clip window for review; when the clip window opened, leave the
+                // clipboard alone until the user explicitly chooses Copy.
+                let temporary = self
                     .temporary
                     .as_ref()
                     .is_some_and(|folder| snip_ipc::clip_path_allowed(&path, folder));
+                let copied = !opened && temporary;
                 // One notice says it all: the clip's actions stay with its warning.
-                let warning = finished_warning(stopped, without_sound, copied);
-                if copied || copy_saved {
+                let warning = finished_warning(stopped, without_sound, temporary).map(|w| {
+                    if temporary && !copied {
+                        not_copied(w)
+                    } else {
+                        w
+                    }
+                });
+                if !opened && (temporary || copy_saved) {
                     shown.push(Ending::Copy {
                         path: path.clone(),
-                        temporary: copied,
+                        temporary,
                     });
                 }
                 if opened {
@@ -1408,6 +1417,67 @@ mod tests {
             r.on_state(finished(StopReason::DiskFull, false, false)),
             notice(Some(ClipWarning::new(STOPPED_TITLE, DISK_FULL)))
         );
+    }
+
+    /// With auto-save off and `after_stop = "review"`, opening the clip window must not
+    /// automatically copy the temporary clip to the clipboard (the user can click Copy in
+    /// the clip viewer); missing sound still reports an audio warning without claiming a
+    /// copy or save.
+    #[test]
+    fn a_clip_opened_for_review_with_auto_save_off_is_not_auto_copied() {
+        let mut a = Ahead::new("review-no-copy");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let dir = root
+            .join("target")
+            .join("tmp")
+            .join("record-review-no-copy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.auto_save = false;
+        let selection = RecordSelection::Zone {
+            zone: r(0, 0, 400, 300),
+            monitors: vec![r(0, 0, 1920, 1080)],
+        };
+        let data = dir.join("data");
+        assert_eq!(
+            a.recorder
+                .start(&settings, &data, "s", selection, RecordOptions::default()),
+            Ok(())
+        );
+        let VideoRequest::Start { job } = a.next_request() else {
+            panic!("no job sent");
+        };
+        let clip_path = job.out_path.clone();
+        assert_eq!(
+            a.recorder.on_state(RecState::Finished {
+                path: clip_path.clone(),
+                duration_ms: 4000,
+                stopped: StopReason::User,
+                without_sound: false,
+                thumbnail: None,
+                opened: true,
+            }),
+            []
+        );
+        // Without sound, warn about audio without claiming the clip was copied or saved.
+        assert_eq!(
+            a.recorder.on_state(RecState::Finished {
+                path: clip_path,
+                duration_ms: 4000,
+                stopped: StopReason::User,
+                without_sound: true,
+                thumbnail: None,
+                opened: true,
+            }),
+            [Ending::Message {
+                title: AUDIO_FAILED_TITLE,
+                line: WITHOUT_SOUND,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A recorder whose launcher counts its starts and hands out stand-in helpers, its events
