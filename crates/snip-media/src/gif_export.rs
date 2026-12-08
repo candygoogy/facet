@@ -604,8 +604,26 @@ pub fn strip_thumbnails(
     let out = Size { w, h };
     let mut scaler = Scaler::new(device.device(), out)?;
     let pool = BufferPool::new(Vec::new());
-    let mut result = Vec::with_capacity(frames.len());
+    let mut result: Vec<snip_geometry::Bitmap> = Vec::with_capacity(frames.len());
+    let mut in_flight = std::collections::VecDeque::with_capacity(RING);
+    let mut submitted = 0usize;
     let mut last_sample: Option<Decoded> = None;
+
+    let drain_one = |scaler: &mut Scaler,
+                     in_flight: &mut std::collections::VecDeque<usize>,
+                     result: &mut Vec<snip_geometry::Bitmap>|
+     -> Result<(), MediaError> {
+        if let Some(slot) = in_flight.pop_front() {
+            let mut bgra = scaler.collect(slot, &pool)?;
+            // `VideoProcessorBlt` to BGRA leaves alpha undefined/0 on some drivers; force
+            // opaque alpha for Direct2D `D2D1_ALPHA_MODE_PREMULTIPLIED` upload.
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            result.push(snip_geometry::Bitmap { size: out, bgra });
+        }
+        Ok(())
+    };
 
     for &frame_idx in frames {
         if cancelled() {
@@ -614,9 +632,9 @@ pub fn strip_thumbnails(
         let target = crate::timeline::time_of(frame_idx, video.fps);
         let need_seek = match &last_sample {
             None => target > 0,
-            Some(s) => {
-                target < s.time || target.saturating_sub(s.end) > 2 * crate::TICKS_PER_SECOND
-            }
+            // Facet encodes 1 IDR keyframe per second: seeking whenever `target` is more
+            // than 1 s ahead avoids linearly decoding hundreds of 4K frames on longer clips.
+            Some(s) => target < s.time || target.saturating_sub(s.end) > crate::TICKS_PER_SECOND,
         };
         if need_seek {
             video.seek(target);
@@ -633,20 +651,30 @@ pub fn strip_thumbnails(
             }
         }
         if let Some(d) = chosen {
-            scaler.submit(&d.sample, &video, 0)?;
-            let mut bgra = scaler.collect(0, &pool)?;
-            // `VideoProcessorBlt` to BGRA leaves alpha undefined/0 on some drivers; force
-            // opaque alpha for Direct2D `D2D1_ALPHA_MODE_PREMULTIPLIED` upload.
-            for px in bgra.as_chunks_mut::<4>().0 {
-                px[3] = 255;
+            let slot = submitted % RING;
+            scaler.submit(&d.sample, &video, slot)?;
+            submitted += 1;
+            in_flight.push_back(slot);
+            while in_flight.len() >= RING {
+                drain_one(&mut scaler, &mut in_flight, &mut result)?;
             }
-            result.push(snip_geometry::Bitmap { size: out, bgra });
             last_sample = Some(d);
-        } else if let Some(prev) = result.last() {
-            result.push(prev.clone());
         } else {
-            return Err(MediaError::Unsupported("clip has no decodable frames"));
+            while !in_flight.is_empty() {
+                drain_one(&mut scaler, &mut in_flight, &mut result)?;
+            }
+            if let Some(prev) = result.last() {
+                result.push(prev.clone());
+            } else {
+                return Err(MediaError::Unsupported("clip has no decodable frames"));
+            }
         }
+    }
+    while !in_flight.is_empty() {
+        if cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        drain_one(&mut scaler, &mut in_flight, &mut result)?;
     }
     Ok(result)
 }
@@ -810,6 +838,8 @@ struct Scaler {
         ID3D11VideoProcessorOutputView,
     )>,
     views: Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorInputView)>,
+    /// Last source rect bound on `processor`, avoiding redundant COM calls per frame.
+    last_source_rect: Option<RECT>,
     /// An NV12 texture for pictures the decoder left in system memory.
     upload: Option<(Size, ID3D11Texture2D)>,
 }
@@ -882,6 +912,7 @@ impl Scaler {
             out,
             processor: None,
             views: Vec::new(),
+            last_source_rect: None,
             upload: None,
         })
     }
@@ -904,6 +935,7 @@ impl Scaler {
             return Ok((e.clone(), p.clone(), o.clone()));
         }
         self.views.clear();
+        self.last_source_rect = None;
         let rate = DXGI_RATIONAL {
             Numerator: 60,
             Denominator: 1,
@@ -1023,8 +1055,11 @@ impl Scaler {
         };
         // SAFETY: the processor, views, rectangle and stream are live for the calls.
         let r = unsafe {
-            self.vctx
-                .VideoProcessorSetStreamSourceRect(&p, 0, true, Some(&part));
+            if self.last_source_rect != Some(part) {
+                self.vctx
+                    .VideoProcessorSetStreamSourceRect(&p, 0, true, Some(&part));
+                self.last_source_rect = Some(part);
+            }
             self.vctx
                 .VideoProcessorBlt(&p, &output, 0, std::slice::from_ref(&stream))
         };

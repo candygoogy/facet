@@ -23,12 +23,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use snip_geometry::Size;
+use snip_geometry::{Rect, Size};
 use snip_ipc::{RecordJob, StopReason};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIResource;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -401,6 +402,10 @@ enum Event<F> {
 trait Feed {
     type Frame;
     fn next(&mut self, timeout_ms: u32) -> Option<Event<Self::Frame>>;
+    /// Like [`Feed::next`] while recording is paused; defaults to `next` for test scripts.
+    fn next_paused(&mut self, timeout_ms: u32) -> Option<Event<Self::Frame>> {
+        self.next(timeout_ms)
+    }
     fn capture_time(frame: &Self::Frame) -> Ticks;
 }
 
@@ -408,16 +413,24 @@ impl Feed for Source {
     type Frame = SourceFrame;
 
     fn next(&mut self, timeout_ms: u32) -> Option<Event<SourceFrame>> {
-        Source::next(self, timeout_ms).map(|e| match e {
-            SourceEvent::Frame(f) => Event::Frame(f),
-            SourceEvent::TargetClosed => Event::Closed,
-            SourceEvent::DisplayLost => Event::DisplayLost,
-            SourceEvent::TargetMinimised | SourceEvent::TargetRestored => Event::Other,
-        })
+        Source::next(self, timeout_ms).map(map_source_event)
+    }
+
+    fn next_paused(&mut self, timeout_ms: u32) -> Option<Event<SourceFrame>> {
+        Source::next_paused(self, timeout_ms).map(map_source_event)
     }
 
     fn capture_time(frame: &SourceFrame) -> Ticks {
         frame.capture_time
+    }
+}
+
+fn map_source_event(e: SourceEvent) -> Event<SourceFrame> {
+    match e {
+        SourceEvent::Frame(f) => Event::Frame(f),
+        SourceEvent::TargetClosed => Event::Closed,
+        SourceEvent::DisplayLost => Event::DisplayLost,
+        SourceEvent::TargetMinimised | SourceEvent::TargetRestored => Event::Other,
     }
 }
 
@@ -730,7 +743,11 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
                 break;
             }
         }
-        let event = feed.next(timeout_ms);
+        let event = if st.clock.is_paused() {
+            feed.next_paused(timeout_ms)
+        } else {
+            feed.next(timeout_ms)
+        };
         // A pause, resume or stop asked while the source waited counts before this frame is
         // stamped.
         if take_messages(
@@ -914,11 +931,13 @@ impl WriterOut {
                 texture_like(&self.device, &desc)?
             }
         };
-        // SAFETY: both textures are live on this device with the same size and format; Flush
-        // submits the copy before another device opens the shared handle.
-        unsafe {
-            self.context.CopyResource(&copy, t);
-            self.context.Flush();
+        // SAFETY: both textures are live on this device with the same size and format.
+        unsafe { self.context.CopyResource(&copy, t) };
+        if desc.MiscFlags != 0 {
+            wait_gpu_fence(&self.device, &self.context);
+        } else {
+            // SAFETY: plain call on a live immediate context.
+            unsafe { self.context.Flush() };
         }
         let size = Size {
             w: desc.Width,
@@ -930,12 +949,27 @@ impl WriterOut {
         Ok(())
     }
 
-    /// The first frame's pixels, read back now.
+    /// The first frame's pixels, read back now (GPU-downscaled to `THUMBNAIL_MAX` when
+    /// larger, avoiding a 33 MB 4K staging copy and CPU box-filter at Stop).
     fn first_frame(&self) -> Option<Picture> {
         let (first, size) = self.first.as_ref()?;
+        let target_size = fit_inside(*size, THUMBNAIL_MAX);
+        let (source_tex, read_size) = if target_size != *size {
+            match gpu_downscale_bgra(&self.device, first, *size, target_size) {
+                Ok(small) => (small, target_size),
+                Err(e) => {
+                    tracing::debug!(
+                        "GPU thumbnail downscale unavailable ({e}); reading full frame"
+                    );
+                    (first.clone(), *size)
+                }
+            }
+        } else {
+            (first.clone(), *size)
+        };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: a plain getter on a live texture.
-        unsafe { first.GetDesc(&mut desc) };
+        unsafe { source_tex.GetDesc(&mut desc) };
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -948,10 +982,10 @@ impl WriterOut {
             }
         };
         // SAFETY: both textures are live on this device with the same size and format.
-        unsafe { self.context.CopyResource(&staging, first) };
+        unsafe { self.context.CopyResource(&staging, &source_tex) };
         let staging = &staging;
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: the staging texture is BGRA at `size`; `RowPitch * Height` bytes are
+        // SAFETY: the staging texture is BGRA at `read_size`; `RowPitch * Height` bytes are
         // readable while it is mapped, and it is unmapped right after the copy.
         unsafe {
             if let Err(e) = self
@@ -962,9 +996,9 @@ impl WriterOut {
                 return None;
             }
             let pitch = m.RowPitch as usize;
-            let row_bytes = size.w as usize * 4;
+            let row_bytes = read_size.w as usize * 4;
             let bgra = if !m.pData.is_null() && pitch >= row_bytes {
-                let len = pitch * size.h as usize;
+                let len = pitch * read_size.h as usize;
                 Some(std::slice::from_raw_parts(m.pData.cast::<u8>(), len).to_vec())
             } else {
                 None
@@ -973,10 +1007,86 @@ impl WriterOut {
             bgra.map(|bgra| Picture {
                 bgra,
                 stride: pitch,
-                size: *size,
+                size: read_size,
             })
         }
     }
+}
+
+/// Issues a one-shot `D3D11_QUERY_EVENT` and waits (bounded at 50 ms) so prior GPU writes on
+/// `context` are globally coherent across D3D11 devices on the same adapter.
+fn wait_gpu_fence(device: &ID3D11Device, context: &ID3D11DeviceContext) {
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut query = None;
+    // SAFETY: `device` and `context` are live; `desc`/`query` and `done` are valid locals.
+    unsafe {
+        if device.CreateQuery(&desc, Some(&mut query)).is_ok()
+            && let Some(q) = query
+        {
+            context.End(&q);
+            context.Flush();
+            let mut done = 0i32;
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let mut spins = 0u32;
+            while context
+                .GetData(&q, Some((&raw mut done).cast()), size_of::<i32>() as u32, 0)
+                .is_ok()
+                && done == 0
+            {
+                spins += 1;
+                if spins <= 16 {
+                    std::hint::spin_loop();
+                } else {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        } else {
+            context.Flush();
+        }
+    }
+}
+
+/// Scales BGRA texture `src` (`from`) down to `to` on `device` using the embedded shader
+/// converter so thumbnail readback transfers ~1 MB instead of 33 MB at 4K.
+fn gpu_downscale_bgra(
+    device: &ID3D11Device,
+    src: &ID3D11Texture2D,
+    from: Size,
+    to: Size,
+) -> Result<ID3D11Texture2D, MediaError> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: plain getter on a live texture.
+    unsafe { src.GetDesc(&mut desc) };
+    desc.Width = to.w;
+    desc.Height = to.h;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = 0;
+    let dst = texture_like(device, &desc)?;
+    let srv = crate::convert::shader_view(device, src)?;
+    let rtv = crate::convert::target_view(device, &dst)?;
+    let conv = crate::convert::Converter::new(device)?;
+    let src_rect = Rect {
+        left: 0,
+        top: 0,
+        right: from.w as i32,
+        bottom: from.h as i32,
+    };
+    let dst_rect = Rect {
+        left: 0,
+        top: 0,
+        right: to.w as i32,
+        bottom: to.h as i32,
+    };
+    conv.draw(&srv, (from.w, from.h), src_rect, &rtv, dst_rect, None);
+    Ok(dst)
 }
 
 impl Out for WriterOut {
@@ -1093,6 +1203,16 @@ fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
         || p.stride < sw * 4
         || p.bgra.len() < (sh - 1) * p.stride + sw * 4
     {
+        return out;
+    }
+    if sw == dw && sh == dh {
+        // Fast 1:1 BGRA -> RGB swizzle (GPU-downscaled or already small enough).
+        for y in 0..dh {
+            let line = &p.bgra[y * p.stride..y * p.stride + dw * 4];
+            for px in line.as_chunks::<4>().0 {
+                out.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+        }
         return out;
     }
     let span = |i: usize, n: usize, len: usize| {
@@ -2346,6 +2466,19 @@ mod tests {
             size: sz(2, 2),
         };
         assert_eq!(downscale_rgb(&p, sz(1, 1)), vec![20, 20, 20]);
+        // Exact 1:1 fast-path swizzles BGRA -> RGB with stride padding respected.
+        let exact = Picture {
+            bgra: vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 0, 0, 0, 0, // row 0 + 4-byte pad
+                70, 80, 90, 255, 100, 110, 120, 255, 0, 0, 0, 0, // row 1 + 4-byte pad
+            ],
+            stride: 12,
+            size: sz(2, 2),
+        };
+        assert_eq!(
+            downscale_rgb(&exact, sz(2, 2)),
+            vec![30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100]
+        );
     }
 
     #[test]

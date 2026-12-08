@@ -173,15 +173,38 @@ impl Converter {
         };
         let multithread = context.cast::<ID3D11Multithread>().ok();
         let missing = || MediaError::Unsupported("Direct3D returned no object");
+        let vs = vs.ok_or_else(missing)?;
+        let ps = ps.ok_or_else(missing)?;
+        let sampler = sampler.ok_or_else(missing)?;
+        let params = params.ok_or_else(missing)?;
+        if state.is_some() {
+            let _scope =
+                ContextScope::enter(multithread.as_ref(), context1.as_ref(), state.as_ref());
+            // SAFETY: every object is live on this device; `ID3DDeviceContextState` retains
+            // all invariant pipeline bindings across subsequent swaps, avoiding 10 COM calls
+            // per frame in `Converter::draw`.
+            unsafe {
+                context.IASetInputLayout(None);
+                context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.VSSetShader(&vs, None);
+                context.GSSetShader(None, None);
+                context.PSSetShader(&ps, None);
+                context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                context.PSSetConstantBuffers(0, Some(&[Some(params.clone())]));
+                context.RSSetState(None);
+                context.OMSetBlendState(None, None, u32::MAX);
+                context.OMSetDepthStencilState(None, 0);
+            }
+        }
         Ok(Converter {
             context,
             context1,
             state,
             multithread,
-            vs: vs.ok_or_else(missing)?,
-            ps: ps.ok_or_else(missing)?,
-            sampler: sampler.ok_or_else(missing)?,
-            params: params.ok_or_else(missing)?,
+            vs,
+            ps,
+            sampler,
+            params,
         })
     }
 
@@ -233,18 +256,20 @@ impl Converter {
         unsafe {
             let c = &self.context;
             c.UpdateSubresource(&self.params, 0, None, (&raw const p).cast(), 0, 0);
-            c.IASetInputLayout(None);
-            c.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            c.VSSetShader(&self.vs, None);
-            c.GSSetShader(None, None);
-            c.PSSetShader(&self.ps, None);
+            if self.state.is_none() {
+                c.IASetInputLayout(None);
+                c.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                c.VSSetShader(&self.vs, None);
+                c.GSSetShader(None, None);
+                c.PSSetShader(&self.ps, None);
+                c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                c.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+                c.RSSetState(None);
+                c.OMSetBlendState(None, None, u32::MAX);
+                c.OMSetDepthStencilState(None, 0);
+            }
             c.PSSetShaderResources(0, Some(&[Some(src.clone())]));
-            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            c.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
-            c.RSSetState(None);
             c.RSSetViewports(Some(&[viewport]));
-            c.OMSetBlendState(None, None, u32::MAX);
-            c.OMSetDepthStencilState(None, 0);
             c.OMSetRenderTargets(Some(&[Some(dst.clone())]), None);
             c.Draw(3, 0);
             c.OMSetRenderTargets(Some(&[None]), None);
@@ -416,7 +441,18 @@ mod tests {
         let factor = [0.25f32, 0.5, 0.75, 1.0];
         unsafe { ctx.OMSetBlendState(&blend, Some(&factor), 0x00ff_ffff) };
 
-        hdr_to_sdr(&g, &src, 80.0, &dst).expect("hdr_to_sdr");
+        // Two consecutive draws exercise the pre-bound `ID3DDeviceContextState` across swaps.
+        let conv = Converter::new(dev).expect("Converter::new");
+        let srv = shader_view(dev, &src).expect("shader_view");
+        let rtv = target_view(dev, &dst).expect("target_view");
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        conv.draw(&srv, (16, 16), area, &rtv, area, Some(80.0));
+        conv.draw(&srv, (16, 16), area, &rtv, area, Some(200.0));
 
         let mut got_blend = None;
         let mut got_factor = [0.0f32; 4];

@@ -20,6 +20,7 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -45,7 +46,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
-    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{BSTR, Interface, PCWSTR, implement};
 
@@ -77,6 +78,17 @@ const SEEK_GIVE_UP: Duration = Duration::from_secs(5);
 /// Longest wait for a clip's size and length.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Snapshot of player state read in a single lock by the clip window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerSnapshot {
+    /// Whether the player is currently playing.
+    pub playing: bool,
+    /// Current playback/seek frame index.
+    pub position_frame: u64,
+    /// Fatal engine error, if playback stopped due to one.
+    pub error: Option<String>,
+}
+
 /// Plays one clip offscreen, frame-exact, for the clip window.
 ///
 /// After a graphics reset the frames are on a device that is gone: open the clip again on
@@ -84,6 +96,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Player {
     queue: Queue,
     shared: Arc<Mutex<Shared>>,
+    has_update: Arc<AtomicBool>,
     textures: [ID3D11Texture2D; SLOTS],
     duration: Ticks,
     frames: u64,
@@ -129,6 +142,7 @@ impl Player {
             wake: Arc::new(Wake::new()?),
         };
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let has_update = Arc::new(AtomicBool::new(false));
         let job = Job {
             path: path.to_path_buf(),
             device: device.device().clone(),
@@ -137,6 +151,7 @@ impl Player {
             queue: queue.clone(),
             rx,
             shared: shared.clone(),
+            has_update: Arc::clone(&has_update),
         };
         let worker = std::thread::Builder::new()
             .name("facet-player".into())
@@ -146,6 +161,7 @@ impl Player {
             Ok(Ok(info)) => Ok(Player {
                 queue,
                 shared,
+                has_update,
                 textures: info.textures,
                 duration: info.duration,
                 frames: info.frames,
@@ -287,6 +303,42 @@ impl Player {
         lock(&self.shared).front_provisional
     }
 
+    /// Registers a callback invoked from the player worker thread whenever a new frame is
+    /// ready or playback ends/fails, letting the UI thread sleep between 60 fps frames on
+    /// high-refresh displays instead of polling at 240 Hz. If an update is already pending,
+    /// invokes `wake` immediately.
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let already = {
+            let mut s = lock(&self.shared);
+            s.on_wake = Some(Arc::clone(&wake));
+            s.ready.is_some() || s.error.is_some() || self.has_update.load(Ordering::Acquire)
+        };
+        if already {
+            self.has_update.store(true, Ordering::Release);
+            wake();
+        }
+    }
+
+    /// Lock-free check whether the worker has published a new frame, ended playback, or
+    /// recorded an error since the last [`Player::snapshot`].
+    pub fn has_update(&self) -> bool {
+        self.has_update.load(Ordering::Acquire)
+    }
+
+    /// Reads `playing`, `position_frame`, and `error` under a single mutex lock, and clears
+    /// [`Player::has_update`] when no frame remains untaken in `ready`.
+    pub fn snapshot(&self) -> PlayerSnapshot {
+        let s = lock(&self.shared);
+        if s.ready.is_none() {
+            self.has_update.store(false, Ordering::Release);
+        }
+        PlayerSnapshot {
+            playing: s.playing,
+            position_frame: nearest_frame(s.position, self.fps).min(self.frames.saturating_sub(1)),
+            error: s.error.clone(),
+        }
+    }
+
     /// Why playback stopped, when the engine failed (a damaged clip, a lost graphics device).
     pub fn error(&self) -> Option<String> {
         lock(&self.shared).error.clone()
@@ -333,6 +385,7 @@ struct Shared {
     playing: bool,
     error: Option<String>,
     wakeups: u64,
+    on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone, Copy)]
@@ -452,6 +505,7 @@ struct Job {
     queue: Queue,
     rx: Receiver<Msg>,
     shared: Arc<Mutex<Shared>>,
+    has_update: Arc<AtomicBool>,
 }
 
 struct Info {
@@ -568,6 +622,7 @@ struct Worker {
     wake: Arc<Wake>,
     timer: Timer,
     shared: Arc<Mutex<Shared>>,
+    has_update: Arc<AtomicBool>,
     textures: [ID3D11Texture2D; SLOTS],
     rect: RECT,
     fps: u8,
@@ -681,6 +736,7 @@ impl Worker {
             wake,
             timer,
             shared: job.shared,
+            has_update: job.has_update,
             textures,
             rect: RECT {
                 left: 0,
@@ -909,7 +965,15 @@ impl Worker {
                     Some(r) if self.playing => self.request_seek(r.first),
                     _ => {
                         self.playing = false;
-                        lock(&self.shared).playing = false;
+                        let wake = {
+                            let mut s = lock(&self.shared);
+                            s.playing = false;
+                            self.has_update.store(true, Ordering::Release);
+                            s.on_wake.clone()
+                        };
+                        if let Some(w) = wake {
+                            w();
+                        }
                     }
                 }
             }
@@ -1274,6 +1338,16 @@ impl Worker {
     /// Copies the engine's current frame into a free texture and offers it as `frame`, at
     /// `position`; `landed_by_seek` when a seek landed on it (see [`EngineHeld`]).
     fn publish(&mut self, frame: u64, position: Ticks, landed_by_seek: bool) {
+        self.publish_inner(frame, position, landed_by_seek, false);
+    }
+
+    fn publish_inner(
+        &mut self,
+        frame: u64,
+        position: Ticks,
+        landed_by_seek: bool,
+        provisional: bool,
+    ) {
         let slot = {
             let s = lock(&self.shared);
             let ready = s.ready.map(|r| r.slot);
@@ -1297,14 +1371,18 @@ impl Worker {
         if self.shared_textures {
             // Wait on a GPU event query on the worker thread so `TransferVideoFrame`'s
             // writes to the shared surface have retired before the UI device samples it.
+            // Spin briefly first for instant transfers, then back off onto the high-res
+            // waitable timer (250 us) instead of busy-spinning a CPU core.
             if let Some(fence) = &self.fence {
                 // SAFETY: `fence` is a live `D3D11_QUERY_EVENT` on `self.context`'s device,
-                // and `done` is a valid 4-byte `BOOL` out buffer for `GetData`.
+                // `done` is a valid 4-byte `BOOL` out buffer for `GetData`, and `self.timer.0`
+                // is a live waitable timer handle.
                 unsafe {
                     self.context.End(fence);
                     self.context.Flush();
                     let mut done = 0i32;
-                    let deadline = Instant::now() + Duration::from_millis(50);
+                    let mut spins = 0u32;
+                    let mut deadline: Option<Instant> = None;
                     while self
                         .context
                         .GetData(
@@ -1316,10 +1394,22 @@ impl Worker {
                         .is_ok()
                         && done == 0
                     {
-                        if Instant::now() >= deadline {
+                        spins += 1;
+                        if spins <= 16 {
+                            std::hint::spin_loop();
+                            continue;
+                        }
+                        let limit = *deadline
+                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
+                        if Instant::now() >= limit {
                             break;
                         }
-                        std::thread::yield_now();
+                        let due = -2_500i64; // 250 us in 100 ns units
+                        if SetWaitableTimer(self.timer.0, &due, 0, None, None, false).is_ok() {
+                            let _ = WaitForSingleObject(self.timer.0, 1);
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
                 }
             } else {
@@ -1333,34 +1423,45 @@ impl Worker {
         if self.engine_playing {
             self.next_due = (Instant::now() + self.frame_time()).checked_sub(EARLY);
         }
-        let mut s = lock(&self.shared);
-        s.ready = Some(Ready {
-            slot,
-            generation: self.generation,
-            frame,
-            provisional: false,
-        });
-        if self.generation == s.generation {
-            s.position = position.clamp(0, self.duration.max(0));
+        let wake = {
+            let mut s = lock(&self.shared);
+            s.ready = Some(Ready {
+                slot,
+                generation: self.generation,
+                frame,
+                provisional,
+            });
+            if self.generation == s.generation {
+                s.position = position.clamp(0, self.duration.max(0));
+            }
+            self.has_update.store(true, Ordering::Release);
+            s.on_wake.clone()
+        };
+        if let Some(w) = wake {
+            w();
         }
     }
 
     /// Hands the engine's picture over as `frame`, provisionally (a seek's frame has not
     /// ticked yet).
     fn publish_provisional(&mut self, frame: u64) {
-        self.publish(frame, time_of(frame, self.fps), false);
-        if let Some(r) = lock(&self.shared).ready.as_mut() {
-            r.provisional = true;
-        }
+        self.publish_inner(frame, time_of(frame, self.fps), false, true);
     }
 
     fn fail(&mut self, why: String) {
         tracing::warn!("player: {why}");
         self.failed = true;
         self.playing = false;
-        let mut s = lock(&self.shared);
-        s.playing = false;
-        s.error = Some(why);
+        let wake = {
+            let mut s = lock(&self.shared);
+            s.playing = false;
+            s.error = Some(why);
+            self.has_update.store(true, Ordering::Release);
+            s.on_wake.clone()
+        };
+        if let Some(w) = wake {
+            w();
+        }
     }
 }
 

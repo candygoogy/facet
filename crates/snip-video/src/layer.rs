@@ -19,9 +19,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IsWindowVisible,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SetWindowPos, ShowWindow, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SetWindowPos, ShowWindow,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -125,7 +125,7 @@ impl Layer {
                 rect.top,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
-                SWP_NOACTIVATE,
+                SWP_NOACTIVATE | SWP_NOCOPYBITS,
             )
         };
         let wanted = Size {
@@ -178,7 +178,13 @@ impl Layer {
             f(&mut p);
             p.finish()
         });
-        let presented = painted.and_then(|()| target.present());
+        let presented = painted.and_then(|()| {
+            if visible && ready {
+                target.present_immediate()
+            } else {
+                target.present()
+            }
+        });
         if presented.is_err() {
             self.target = None;
         }

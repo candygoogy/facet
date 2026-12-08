@@ -908,6 +908,9 @@ pub struct ClipWindow {
     state: Box<RefCell<State>>,
 }
 
+/// Cached formatted trim handle readouts: `(range, fps, [(time, frame); 2])`.
+type TrimReadoutsCache = (TrimRange, u8, [(String, String); 2]);
+
 struct State {
     hwnd: HWND,
     path: PathBuf,
@@ -1046,6 +1049,9 @@ struct State {
     first_frame_logged: bool,
     /// Consecutive vblanks deferred while waiting for the visible swap chain's waitable.
     paint_deferred: u8,
+    /// Cached formatted trim handle readouts to avoid 4 heap `format!` allocations per frame
+    /// during trim-mode animations.
+    trim_readouts_cache: Option<TrimReadoutsCache>,
     /// Which motion groups ran at the last frame.
     moving: Moving,
     closed: bool,
@@ -1560,6 +1566,7 @@ impl State {
             open_trace: OpenTrace::default(),
             first_frame_logged: false,
             paint_deferred: 0,
+            trim_readouts_cache: None,
             moving: Moving::default(),
             closed: false,
         })
@@ -1687,6 +1694,7 @@ impl State {
                         since: Instant::now(),
                     };
                 }
+                p.set_wake(Arc::clone(&self.wake));
                 self.play_queued = false;
                 self.playing = p.is_playing();
                 self.play_glyph
@@ -1826,17 +1834,17 @@ impl State {
         let Some(p) = self.player.as_ref() else {
             return;
         };
-        let error = p.error();
-        if let Some(e) = &error
+        let snap = p.snapshot();
+        if let Some(e) = &snap.error
             && self.playing
         {
             warn!("clip: playback stopped: {e}");
         }
-        let (playing, f) = (p.is_playing(), p.position_frame());
+        let (playing, f) = (snap.playing, snap.position_frame);
         if self.scrubbing.is_none() && !self.dragging_handle() && playing != self.playing {
             // Only the player's end (or a failure) stops it: the window's own pauses set
             // `self.playing` as they pause.
-            let ended = self.playing && error.is_none();
+            let ended = self.playing && snap.error.is_none();
             self.playing = playing;
             self.play_glyph.set(
                 if playing { PAUSE_ICON } else { PLAY_ICON },
@@ -3139,8 +3147,9 @@ impl State {
             return false;
         }
         if !self.shown {
-            // Waiting for the first frame, once the player is there, or showing the stand-in.
-            return self.player.is_some() || self.stand_in_due.is_some();
+            // Waiting for the first frame (woken by `Player::set_wake`), or showing the stand-in.
+            return self.player.as_ref().is_some_and(Player::has_update)
+                || self.stand_in_due.is_some();
         }
         let toast_moves = self.toast.as_ref().is_some_and(|t| {
             toast_moving(
@@ -3153,8 +3162,7 @@ impl State {
         self.whole
             || !self.parts.is_empty()
             || self.open_trace.due().is_some_and(|t| now >= t)
-            || self.playing
-            || (self.awaiting && self.player.is_some())
+            || self.player.as_ref().is_some_and(Player::has_update)
             || self.strip_fading(now)
             || trim_progress(&self.trim_presence, now) != self.layout_k
             || self.bar_moving(now)
@@ -3604,12 +3612,22 @@ impl State {
         }
         self.gif_update_anims(now);
         self.delete_ask_update_anims(now);
+        if let Some(r) = self.trim.map(|t| t.range).or(self.leaving) {
+            let fps = self.fps();
+            if !self
+                .trim_readouts_cache
+                .as_ref()
+                .is_some_and(|(cr, cf, _)| *cr == r && *cf == fps)
+            {
+                self.trim_readouts_cache = Some((r, fps, trim_readouts(r, fps)));
+            }
+        }
         let areas = parts.clone().unwrap_or_else(|| vec![client]);
         let painted = target.begin().and_then(|mut p| {
             for area in &areas {
                 p.clip(RectF::from(*area), |p| {
                     p.clear([0, 0, 0, 0]);
-                    self.paint_scene(p, now);
+                    self.paint_scene(p, *area, now);
                 });
             }
             p.finish()
@@ -3617,6 +3635,7 @@ impl State {
         let presented = painted.and_then(|()| match &parts {
             Some(ps) if ps.is_empty() => Ok(()),
             Some(ps) => target.present_parts(ps),
+            None if visible && ready => target.present_immediate(),
             None => target.present(),
         });
         self.target = Some(target);
@@ -3630,7 +3649,7 @@ impl State {
         }
     }
 
-    fn paint_scene(&self, p: &mut Painter<'_>, now: Instant) {
+    fn paint_scene(&self, p: &mut Painter<'_>, area: Rect, now: Instant) {
         let scale = self.scale;
         let px = |dip: f32| dip_to_px(dip, scale) as f32;
         if !self.mica {
@@ -3639,68 +3658,62 @@ impl State {
             } else {
                 MICA_BASE_LIGHT
             };
-            p.fill_rect(
-                RectF {
-                    left: 0.0,
-                    top: 0.0,
-                    right: self.client.w as f32,
-                    bottom: self.client.h as f32,
-                },
-                base,
-            );
+            p.fill_rect(RectF::from(area), base);
         }
-        // The video on its black plate.
-        let plate = RectF::from(self.layout.plate);
+        // The video on its black plate (culled when dirty `area` only touches controls).
         let image = self
             .shown_image
             .and_then(|k| self.images.iter().find(|(key, _)| *key == k))
             .map(|(_, i)| i);
-        let playing = self.playing;
-        let video = self.video;
-        let dest = fit_video(self.layout.plate, video);
         let first = self.first_image.opacity(now, self.animate);
-        p.clip_round_rect(plate, px(PLATE_RADIUS_DIP), |p| {
-            p.fill_rect(plate, [0x00, 0x00, 0x00, 0xff]);
-            // The recording's first frame until the player's, which fades in over it.
-            if let Some(i) = self
-                .stand_in
-                .as_ref()
-                .filter(|_| stand_in_shows(image.is_some(), first))
-            {
-                let s = i.size();
-                let src = Rect {
-                    left: 0,
-                    top: 0,
-                    right: s.w as i32,
-                    bottom: s.h as i32,
-                };
-                p.bitmap(i, src, RectF::from(dest));
-            }
-            if let Some(i) = image {
-                let s = i.size();
-                let src = Rect {
-                    left: 0,
-                    top: 0,
-                    right: s.w as i32,
-                    bottom: s.h as i32,
-                };
-                let draw = |p: &mut Painter<'_>| {
-                    if playing || self.trim_presence.running(now) {
-                        p.bitmap_quick(i, src, RectF::from(dest));
-                    } else {
-                        p.bitmap(i, src, RectF::from(dest));
-                    }
-                };
-                if first < 1.0 {
-                    p.opacity_within(RectF::from(dest), first, draw);
-                } else {
-                    draw(p);
+        if self.layout.plate.intersect(&area).is_some() {
+            let plate = RectF::from(self.layout.plate);
+            let playing = self.playing;
+            let video = self.video;
+            let dest = fit_video(self.layout.plate, video);
+            p.clip_round_rect(plate, px(PLATE_RADIUS_DIP), |p| {
+                p.fill_rect(plate, [0x00, 0x00, 0x00, 0xff]);
+                // The recording's first frame until the player's, which fades in over it.
+                if let Some(i) = self
+                    .stand_in
+                    .as_ref()
+                    .filter(|_| stand_in_shows(image.is_some(), first))
+                {
+                    let s = i.size();
+                    let src = Rect {
+                        left: 0,
+                        top: 0,
+                        right: s.w as i32,
+                        bottom: s.h as i32,
+                    };
+                    p.bitmap(i, src, RectF::from(dest));
                 }
-            }
-        });
+                if let Some(i) = image {
+                    let s = i.size();
+                    let src = Rect {
+                        left: 0,
+                        top: 0,
+                        right: s.w as i32,
+                        bottom: s.h as i32,
+                    };
+                    let draw = |p: &mut Painter<'_>| {
+                        if playing || self.trim_presence.running(now) {
+                            p.bitmap_quick(i, src, RectF::from(dest));
+                        } else {
+                            p.bitmap(i, src, RectF::from(dest));
+                        }
+                    };
+                    if first < 1.0 {
+                        p.opacity_within(RectF::from(dest), first, draw);
+                    } else {
+                        draw(p);
+                    }
+                }
+            });
+        }
         // The play mark on the paused video, coming in with the first frame.
         let mark = self.mark.at(now, self.animate) * first;
-        if mark > 0.0 && image.is_some() {
+        if mark > 0.0 && image.is_some() && self.mark_area().intersect(&area).is_some() {
             let c = self.mark_centre();
             let r = px(MARK_DIP) / 2.0;
             p.opacity(mark, |p| {
@@ -3725,140 +3738,173 @@ impl State {
                 );
             });
         }
-        // The timeline.
-        let thumb = if self.scrubbing.is_some() {
-            ControlState::Pressed
-        } else if self.timeline_hover {
-            ControlState::Hovered
-        } else {
-            ControlState::Normal
-        };
-        // The strip shows its range (the last one as it goes), the track the clip's; on the
-        // way in or out each fades as the row changes height.
-        let strip = self.trim.map(|t| t.range).or(self.leaving);
-        let k = self.layout_k;
-        let readouts = strip.map(|r| trim_readouts(r, self.fps()));
-        let readouts = readouts.as_ref().map(|r| {
-            r.each_ref()
-                .map(|(time, frame)| (time.as_str(), frame.as_str()))
-        });
-        // The strip's frames once all of them are there.
-        let frames: Vec<&Image> = if strip.is_some() && self.thumbs.len() == STRIP_CELLS {
-            self.thumbs.iter().collect()
-        } else {
-            Vec::new()
-        };
-        let view = TimelineView {
-            dark: self.dark,
-            accent: self.accent,
-            scale_percent: scale,
-            hovered: self.timeline_hover || self.scrubbing.is_some(),
-            thumb,
-            focus: self.focus,
-            frames: &frames,
-            frames_opacity: self.strip_fade(now),
-            readouts,
-        };
-        let row = self.layout.timeline;
-        let around = RectF::from(self.timeline_area());
-        let track_dip = self.timeline_track.at(now, self.animate);
-        let thumb_dip = self.timeline_thumb.at(now, self.animate);
-        let handle_looks = [0, 1].map(|i| {
-            (
-                self.handle_blends[i].state(),
-                self.handle_blends[i].blend_at(now, self.animate),
-            )
-        });
-        let faded = |p: &mut Painter<'_>, opacity: f32, t: &TimelineBar, v: &TimelineView<'_>| {
-            if opacity >= 1.0 {
-                t.paint_smooth(p, v, track_dip, thumb_dip, handle_looks);
-            } else if opacity > 0.0 {
-                p.opacity_within(around, opacity, |p| {
-                    t.paint_smooth(p, v, track_dip, thumb_dip, handle_looks);
-                });
-            }
-        };
-        match strip {
-            Some(r) if k < 1.0 => {
-                let track = timeline_bar(row, self.frames.max(1), self.position, None);
-                let plain = TimelineView {
-                    frames: &[],
-                    readouts: None,
-                    ..view
+        // The timeline (culled when dirty `area` only touches the video plate or bar).
+        let timeline_rect = self.timeline_area();
+        if timeline_rect.intersect(&area).is_some() {
+            let thumb = if self.scrubbing.is_some() {
+                ControlState::Pressed
+            } else if self.timeline_hover {
+                ControlState::Hovered
+            } else {
+                ControlState::Normal
+            };
+            // The strip shows its range (the last one as it goes), the track the clip's; on the
+            // way in or out each fades as the row changes height.
+            let strip = self.trim.map(|t| t.range).or(self.leaving);
+            let k = self.layout_k;
+            let readouts = strip.and_then(|r| {
+                self.trim_readouts_cache
+                    .as_ref()
+                    .filter(|(cr, cf, _)| *cr == r && *cf == self.fps())
+                    .map(|(_, _, cached)| {
+                        cached
+                            .each_ref()
+                            .map(|(time, frame)| (time.as_str(), frame.as_str()))
+                    })
+            });
+            // The strip's frames once all of them are there (stack array, zero heap alloc).
+            let frames_arr: Option<[&Image; STRIP_CELLS]> =
+                if strip.is_some() && self.thumbs.len() == STRIP_CELLS {
+                    Some(std::array::from_fn(|i| &self.thumbs[i]))
+                } else {
+                    None
                 };
-                faded(p, 1.0 - k, &track, &plain);
-                let kept = Some((r.first, r.last));
-                let t = timeline_bar(row, self.frames.max(1), self.position, kept);
-                faded(p, k, &t, &view);
+            let frames: &[&Image] = frames_arr.as_ref().map_or(&[], |a| a.as_slice());
+            let view = TimelineView {
+                dark: self.dark,
+                accent: self.accent,
+                scale_percent: scale,
+                hovered: self.timeline_hover || self.scrubbing.is_some(),
+                thumb,
+                focus: self.focus,
+                frames,
+                frames_opacity: self.strip_fade(now),
+                readouts,
+            };
+            let row = self.layout.timeline;
+            let around = RectF::from(timeline_rect);
+            let track_dip = self.timeline_track.at(now, self.animate);
+            let thumb_dip = self.timeline_thumb.at(now, self.animate);
+            let handle_looks = [0, 1].map(|i| {
+                (
+                    self.handle_blends[i].state(),
+                    self.handle_blends[i].blend_at(now, self.animate),
+                )
+            });
+            let faded =
+                |p: &mut Painter<'_>, opacity: f32, t: &TimelineBar, v: &TimelineView<'_>| {
+                    if opacity >= 1.0 {
+                        t.paint_smooth(p, v, track_dip, thumb_dip, handle_looks);
+                    } else if opacity > 0.0 {
+                        p.opacity_within(around, opacity, |p| {
+                            t.paint_smooth(p, v, track_dip, thumb_dip, handle_looks);
+                        });
+                    }
+                };
+            match strip {
+                Some(r) if k < 1.0 => {
+                    let track = timeline_bar(row, self.frames.max(1), self.position, None);
+                    let plain = TimelineView {
+                        frames: &[],
+                        readouts: None,
+                        ..view
+                    };
+                    faded(p, 1.0 - k, &track, &plain);
+                    let kept = Some((r.first, r.last));
+                    let t = timeline_bar(row, self.frames.max(1), self.position, kept);
+                    faded(p, k, &t, &view);
+                }
+                _ => self
+                    .timeline
+                    .paint_smooth(p, &view, track_dip, thumb_dip, handle_looks),
             }
-            _ => self
-                .timeline
-                .paint_smooth(p, &view, track_dip, thumb_dip, handle_looks),
         }
-        // The clip bar.
-        let motion = self.anims.motion(now);
-        let look = ClipLook {
-            dark: self.dark,
-            accent: self.accent,
-            focus: self.focus,
-            motion: &motion,
-            backdrop: &self.backdrop,
-            behind: None,
-        };
-        let live_opacity = self.bar_swap.live(now).map_or(1.0, |a| a.opacity);
-        let swap_ghost = self.bar_swap.ghost(now);
-        let ghost_ref = swap_ghost
-            .as_ref()
-            .map(|(pair, a)| (&pair.0, &pair.1, a.opacity));
-        let busy_fade = match self.busy_presence.at(now) {
-            Some(a) => a.opacity.clamp(0.0, 1.0),
-            None if self.busy_presence.shown() => 1.0,
-            None => 0.0,
-        };
-        let busy_text = self
-            .bar_state
-            .busy
-            .as_deref()
-            .or(self.busy_ghost.as_deref());
-        let mut glyph_fades = Vec::new();
-        if let Some((old, k)) = self.play_glyph.fade_at(now, self.animate) {
-            glyph_fades.push((ControlId::ClipPlay, old, k));
-        }
-        if let Some((old, k)) = self.mute_glyph.fade_at(now, self.animate) {
-            glyph_fades.push((ControlId::ClipVolume, old, k));
-        }
-        self.bar_state.paint_smooth(
-            p,
-            &self.bar,
-            &look,
-            live_opacity,
-            ghost_ref,
-            busy_fade,
-            busy_text,
-            &glyph_fades,
-        );
-        // The volume flyout, opening or closing.
-        if let Some(f) = &self.flyout {
-            let mut m = self.flyout_anims.motion(now);
-            set_flyout_motion(&mut m, &self.flyout_presence, now);
-            let look = ClipLook { motion: &m, ..look };
-            let vol_thumb = self.volume_thumb.at(now, self.animate);
-            let mute_fade = self
-                .mute_glyph
-                .fade_at(now, self.animate)
-                .map(|(old, k)| (ControlId::ClipMute, old, k));
-            f.paint_smooth(p, &look, vol_thumb, mute_fade);
-        }
-        // The GIF panel, opening or closing.
-        self.paint_gif_panel(p, &look, now);
-        // The toast, over the plate.
-        if let Some(t) = self.toast_shown(now) {
+        // The clip bar, volume flyout, GIF UI, and modal dialogs.
+        let need_bar = self.time_area().intersect(&area).is_some();
+        let need_flyout = self.flyout.is_some()
+            && self
+                .flyout_area()
+                .is_some_and(|r| r.intersect(&area).is_some());
+        let need_gif = self.gif.has_visible_ui();
+        let need_delete = self.delete_ask.visible();
+        if need_bar || need_flyout || need_gif || need_delete {
+            let motion = self.anims.motion(now);
+            let look = ClipLook {
+                dark: self.dark,
+                accent: self.accent,
+                focus: self.focus,
+                motion: &motion,
+                backdrop: &self.backdrop,
+                behind: None,
+            };
+            if need_bar {
+                let live_opacity = self.bar_swap.live(now).map_or(1.0, |a| a.opacity);
+                let swap_ghost = self.bar_swap.ghost(now);
+                let ghost_ref = swap_ghost
+                    .as_ref()
+                    .map(|(pair, a)| (&pair.0, &pair.1, a.opacity));
+                let busy_fade = match self.busy_presence.at(now) {
+                    Some(a) => a.opacity.clamp(0.0, 1.0),
+                    None if self.busy_presence.shown() => 1.0,
+                    None => 0.0,
+                };
+                let busy_text = self
+                    .bar_state
+                    .busy
+                    .as_deref()
+                    .or(self.busy_ghost.as_deref());
+                let mut glyph_fades = [(ControlId::ClipPlay, '\0', 0.0f32); 2];
+                let mut glyph_len = 0usize;
+                if let Some((old, k)) = self.play_glyph.fade_at(now, self.animate) {
+                    glyph_fades[glyph_len] = (ControlId::ClipPlay, old, k);
+                    glyph_len += 1;
+                }
+                if let Some((old, k)) = self.mute_glyph.fade_at(now, self.animate) {
+                    glyph_fades[glyph_len] = (ControlId::ClipVolume, old, k);
+                    glyph_len += 1;
+                }
+                self.bar_state.paint_smooth(
+                    p,
+                    &self.bar,
+                    &look,
+                    live_opacity,
+                    ghost_ref,
+                    busy_fade,
+                    busy_text,
+                    &glyph_fades[..glyph_len],
+                );
+            }
+            if need_flyout && let Some(f) = &self.flyout {
+                let mut m = self.flyout_anims.motion(now);
+                set_flyout_motion(&mut m, &self.flyout_presence, now);
+                let look = ClipLook { motion: &m, ..look };
+                let vol_thumb = self.volume_thumb.at(now, self.animate);
+                let mute_fade = self
+                    .mute_glyph
+                    .fade_at(now, self.animate)
+                    .map(|(old, k)| (ControlId::ClipMute, old, k));
+                f.paint_smooth(p, &look, vol_thumb, mute_fade);
+            }
+            if need_gif {
+                self.paint_gif_panel(p, &look, now);
+            }
+            // The toast, over the plate.
+            if let Some(t) = self.toast_shown(now)
+                && t.area().intersect(&area).is_some()
+            {
+                paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, None);
+            }
+            if need_gif {
+                self.paint_gif_dialog(p, &look, now);
+            }
+            if need_delete {
+                self.paint_delete_ask(p, &look, now);
+            }
+        } else if let Some(t) = self.toast_shown(now)
+            && t.area().intersect(&area).is_some()
+        {
             paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, None);
         }
-        // The too-long dialog over everything.
-        self.paint_gif_dialog(p, &look, now);
-        // Delete's question, over everything too (the two never show at once).
-        self.paint_delete_ask(p, &look, now);
     }
 }
 
