@@ -74,10 +74,12 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             key: "recording.folder",
             path,
             custom,
-            // `SettingTitle_AutoSaveRecordingsLocation`; with auto-save off, as the
-            // Screenshots page says it.
+            // `SettingTitle_AutoSaveRecordingsLocation`; with auto-save off, reflect when
+            // full-screen game clips still save to the folder.
             line: if r.auto_save {
                 "Screen recordings save here".into()
+            } else if r.game_mode && r.game_always_save {
+                "Auto-save is off: only full-screen game clips save here".into()
             } else {
                 "Auto-save is off: recordings are only copied".into()
             },
@@ -87,18 +89,38 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         cx,
     );
 
-    // `AutoSaveRecordingsToggle`. Beside the folder, as Snipping Tool has it.
-    let auto_save = switch_card(
-        model,
-        "recording.auto_save",
-        "Automatically save screen recordings",
-        |s| s.recording.auto_save,
-        |s, v| s.recording.auto_save = v,
-        off,
-        cx,
-    )
-    .icon(glyph::SAVE)
-    .description("Save to the folder above; off copies to the clipboard for 24 hours");
+    // `AutoSaveRecordingsToggle`. Beside the folder, as Snipping Tool has it; when
+    // auto-save is off and full-screen game mode is on, its game-clips override folds out
+    // directly beneath it so all saving choices live together.
+    let show_game_save = !r.auto_save && r.game_mode;
+    let auto_save = CardGroup::new()
+        .row(
+            switch_card(
+                model,
+                "recording.auto_save",
+                "Automatically save screen recordings",
+                |s| s.recording.auto_save,
+                |s, v| s.recording.auto_save = v,
+                off,
+                cx,
+            )
+            .icon(glyph::SAVE)
+            .description("Save to the folder above; off copies to the clipboard for 24 hours"),
+        )
+        .row_if(
+            switch_card(
+                model,
+                "recording.game_always_save",
+                "Save full-screen game clips",
+                |s| s.recording.game_always_save,
+                |s, v| s.recording.game_always_save = v,
+                off || !show_game_save,
+                cx,
+            )
+            .dependent()
+            .description("Save game clips to the folder above and copy them; off only copies"),
+            show_game_save,
+        );
 
     let enabled = switch_card(
         model,
@@ -211,20 +233,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .description(format!(
                 "Records full-screen games right away with {active_record_key}; browsers keep the overlay"
             )),
-        )
-        .row_if(
-            switch_card(
-                model,
-                "recording.game_always_save",
-                "Always save game recordings",
-                |s| s.recording.game_always_save,
-                |s, v| s.recording.game_always_save = v,
-                off || !r.game_mode || r.auto_save,
-                cx,
-            )
-            .dependent()
-            .description("Save to your recordings folder and copy to the clipboard"),
-            show_game_children && !r.auto_save,
         )
         .row_if(
             SettingsCard::new("recording.game_hud.card", "On-screen indicator")
