@@ -240,6 +240,10 @@ pub struct Recording {
     /// Play a subtle start/stop chime during full-screen game recordings (outside the
     /// recorded audio). Default on.
     pub game_sound_cue: bool,
+    /// Save full-screen game clips to the recordings folder (and still copy to the clipboard)
+    /// even when desktop `auto_save` is off, so clips recorded mid-match are never lost on a
+    /// later copy. Default on.
+    pub game_always_save: bool,
 }
 
 impl Default for Recording {
@@ -257,6 +261,7 @@ impl Default for Recording {
             game_mode: true,
             game_hud: GameHudMode::Indicator,
             game_sound_cue: true,
+            game_always_save: true,
         }
     }
 }

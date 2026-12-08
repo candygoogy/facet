@@ -222,9 +222,11 @@ pub(crate) enum Ending {
         /// `TOO_SHORT` when enabled).
         quiet_game: bool,
     },
-    /// The clip was made with auto-save off, in the temporary recordings folder: its file
-    /// goes on the clipboard at once. Comes before the clip's other endings.
-    Copy { path: PathBuf },
+    /// The clip goes on the clipboard at once. When `temporary` is true, it was made with
+    /// auto-save off in the temporary recordings folder; when false, it was saved to the
+    /// recordings folder (`game_always_save`) and also copied for convenience. Comes before
+    /// the clip's other endings.
+    Copy { path: PathBuf, temporary: bool },
 }
 
 /// Where Core's recording is.
@@ -285,6 +287,9 @@ pub(crate) struct Recorder {
     temporary: Option<PathBuf>,
     /// The last start had auto-save off: its file was going to the temporary folder.
     copying: bool,
+    /// The last start saved to the recordings folder (`game_always_save`) while `auto_save`
+    /// was off, so Core also copies the finished file to the clipboard.
+    copy_saved: bool,
     /// The last start ran in quiet full-screen game mode (no interactive chrome or
     /// interactive stop notification over the game).
     quiet_game: bool,
@@ -318,6 +323,7 @@ impl Recorder {
             resent: false,
             temporary: None,
             copying: false,
+            copy_saved: false,
             quiet_game: false,
         }
     }
@@ -491,9 +497,10 @@ impl Recorder {
         }
         let target = target_for(&selection)?;
         let temporary = snip_ipc::temporary_recordings_folder(data_dir);
-        // Auto-save off: the clip goes to the temporary folder, and to the clipboard once
-        // it is done.
-        let folder = if r.auto_save {
+        let save_to_folder = r.auto_save || (options.quiet_game && r.game_always_save);
+        // Auto-save off (unless full-screen game mode saves to folder): the clip goes to the
+        // temporary folder, and to the clipboard once it is done.
+        let folder = if save_to_folder {
             snip_win::recordings_folder(&r.folder).map_err(|e| {
                 warn!("record: no recordings folder: {e}");
                 RecordRefusal::NoFolder
@@ -577,7 +584,8 @@ impl Recorder {
         self.phase = Phase::Starting;
         sweep_temporary_soon(data_dir);
         self.temporary = Some(temporary);
-        self.copying = !r.auto_save;
+        self.copying = !save_to_folder;
+        self.copy_saved = options.quiet_game && !r.auto_save && r.game_always_save;
         self.quiet_game = options.quiet_game;
         self.mic_told = false;
         self.thumbnail = Some(job.thumbnail_path.clone());
@@ -657,6 +665,7 @@ impl Recorder {
                 if self.phase != Phase::Starting {
                     self.phase = Phase::Idle;
                     self.quiet_game = false;
+                    self.copy_saved = false;
                 }
             }
             RecState::Countdown { .. } | RecState::Finishing => self.phase = Phase::Live(state),
@@ -690,16 +699,21 @@ impl Recorder {
                     ours
                 });
                 let quiet_game = std::mem::take(&mut self.quiet_game);
+                let copy_saved = std::mem::take(&mut self.copy_saved);
                 self.phase = Phase::Idle;
-                // Auto-save off: the clip is copied from the temporary folder, never saved.
+                // Auto-save off (without game_always_save): the clip is copied from the
+                // temporary folder, never saved.
                 let copied = self
                     .temporary
                     .as_ref()
                     .is_some_and(|folder| snip_ipc::clip_path_allowed(&path, folder));
                 // One notice says it all: the clip's actions stay with its warning.
                 let warning = finished_warning(stopped, without_sound, copied);
-                if copied {
-                    shown.push(Ending::Copy { path: path.clone() });
+                if copied || copy_saved {
+                    shown.push(Ending::Copy {
+                        path: path.clone(),
+                        temporary: copied,
+                    });
                 }
                 if opened {
                     // The helper opened it in its clip window, in place of the notice, and
@@ -721,6 +735,7 @@ impl Recorder {
             RecState::TooShort => {
                 info!("record: too short to keep");
                 let quiet_game = std::mem::take(&mut self.quiet_game);
+                self.copy_saved = false;
                 self.phase = Phase::Idle;
                 shown.push(Ending::Toast {
                     problem: false,
@@ -732,11 +747,13 @@ impl Recorder {
                 info!("record: discarded");
                 self.phase = Phase::Idle;
                 self.quiet_game = false;
+                self.copy_saved = false;
             }
             RecState::Failed { reason } => {
                 warn!(?reason, "record: no clip came out");
                 self.phase = Phase::Idle;
                 self.quiet_game = false;
+                self.copy_saved = false;
                 shown.push(Ending::Message {
                     title: failed_title(reason),
                     line: failed_line(reason, self.copying),
@@ -775,6 +792,7 @@ impl Recorder {
             error!("record: facet-video.exe cannot start: a DLL it needs is missing");
             self.phase = Phase::Idle;
             self.quiet_game = false;
+            self.copy_saved = false;
             return vec![Ending::Message {
                 title: NO_MEDIA_TITLE,
                 line: NO_MEDIA,
@@ -787,6 +805,7 @@ impl Recorder {
         );
         self.phase = Phase::Idle;
         self.quiet_game = false;
+        self.copy_saved = false;
         // No report came, so no clip is known: nothing claims the progress was kept.
         vec![Ending::Message {
             title: STOPPED_TITLE,
@@ -876,6 +895,7 @@ impl Recorder {
         }
         self.phase = Phase::Idle;
         self.quiet_game = false;
+        self.copy_saved = false;
         vec![Ending::Message {
             title: STOPPED_TITLE,
             line: FAILED,
@@ -929,6 +949,7 @@ impl Recorder {
         }
         self.phase = Phase::Idle;
         self.quiet_game = false;
+        self.copy_saved = false;
     }
 }
 
@@ -1638,6 +1659,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut settings = Settings::default();
         settings.recording.auto_save = false;
+        settings.recording.game_always_save = false;
         let selection = RecordSelection::Zone {
             zone: r(0, 0, 1920, 1080),
             monitors: vec![r(0, 0, 1920, 1080)],
@@ -1671,9 +1693,55 @@ mod tests {
             [
                 Ending::Copy {
                     path: clip_path.clone(),
+                    temporary: true,
                 },
                 Ending::Saved {
                     path: clip_path,
+                    thumbnail: None,
+                    warning: None,
+                    quiet_game: true,
+                },
+            ]
+        );
+        // With game_always_save = true (the default) and auto_save = false, quiet_game saves
+        // into the recordings folder AND still emits a non-temporary Ending::Copy.
+        let rec_dir = dir.join("saved");
+        settings.recording.folder = rec_dir.to_string_lossy().into_owned();
+        settings.recording.game_always_save = true;
+        let selection2 = RecordSelection::Zone {
+            zone: r(0, 0, 1920, 1080),
+            monitors: vec![r(0, 0, 1920, 1080)],
+        };
+        assert_eq!(
+            a.recorder.start(&settings, &data, "s", selection2, opts),
+            Ok(())
+        );
+        let VideoRequest::Start { job: saved_job } = a.next_request() else {
+            panic!("no second job sent");
+        };
+        assert!(
+            saved_job.out_path.starts_with(&rec_dir),
+            "game_always_save must save into the recordings folder, got {:?}",
+            saved_job.out_path
+        );
+        let saved_path = saved_job.out_path.clone();
+        let saved_endings = a.recorder.on_state(RecState::Finished {
+            path: saved_path.clone(),
+            duration_ms: 3000,
+            stopped: StopReason::User,
+            without_sound: false,
+            thumbnail: None,
+            opened: false,
+        });
+        assert_eq!(
+            saved_endings,
+            [
+                Ending::Copy {
+                    path: saved_path.clone(),
+                    temporary: false,
+                },
+                Ending::Saved {
+                    path: saved_path,
                     thumbnail: None,
                     warning: None,
                     quiet_game: true,

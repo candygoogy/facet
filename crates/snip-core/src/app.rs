@@ -3480,7 +3480,7 @@ impl App {
         let mut untold = false;
         for ending in endings {
             match ending {
-                Ending::Copy { path } => {
+                Ending::Copy { path, temporary } => {
                     let ok = match (self.copy_file)(&path) {
                         Ok(()) => true,
                         Err(e) => {
@@ -3488,9 +3488,13 @@ impl App {
                             false
                         }
                     };
-                    info!(ok, "record: the clip copied (auto-save off)");
-                    copied = Some(ok);
-                    untold = true;
+                    if temporary {
+                        info!(ok, "record: the clip copied (auto-save off)");
+                        copied = Some(ok);
+                        untold = true;
+                    } else {
+                        info!(ok, "record: saved game clip also copied to clipboard");
+                    }
                 }
                 Ending::Toast {
                     problem,
@@ -7852,7 +7856,10 @@ enabled = false
         // 1. Quiet game stop with auto-save off and successful copy:
         //    clip goes on the clipboard, interactive notification & duplicate toast are suppressed.
         app.show_endings(vec![
-            Ending::Copy { path: clip.clone() },
+            Ending::Copy {
+                path: clip.clone(),
+                temporary: true,
+            },
             Ending::Saved {
                 path: clip.clone(),
                 thumbnail: None,
@@ -7877,7 +7884,10 @@ enabled = false
         // 2. Quiet game stop when clipboard copy FAILS: warning must still be shown.
         copy_fail.store(true, Ordering::SeqCst);
         app.show_endings(vec![
-            Ending::Copy { path: clip.clone() },
+            Ending::Copy {
+                path: clip.clone(),
+                temporary: true,
+            },
             Ending::Saved {
                 path: clip.clone(),
                 thumbnail: None,

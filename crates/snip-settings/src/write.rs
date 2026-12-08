@@ -247,6 +247,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         game_mode => toml_bool,
         game_hud => |v: &crate::GameHudMode| toml_quoted(v.as_str()),
         game_sound_cue => toml_bool,
+        game_always_save => toml_bool,
     );
     diff_fields!(edits, "text", old.text, new.text;
         enabled => toml_bool,
@@ -493,6 +494,7 @@ mod tests {
         new.recording.game_mode = !old.recording.game_mode;
         new.recording.game_hud = crate::GameHudMode::Toast;
         new.recording.game_sound_cue = !old.recording.game_sound_cue;
+        new.recording.game_always_save = !old.recording.game_always_save;
         new.text.enabled = !old.text.enabled;
         new.text.extractor_auto_copy = !old.text.extractor_auto_copy;
         new.text.extractor_remove_line_breaks = !old.text.extractor_remove_line_breaks;

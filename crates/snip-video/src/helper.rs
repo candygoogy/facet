@@ -1156,10 +1156,12 @@ impl App {
                 }
                 self.game_sound_cue = false;
                 if let Some(hud) = &mut self.game_hud {
-                    let outcome = if link::data_dir()
-                        .is_some_and(|data| snip_ipc::is_temporary_clip(path, &data))
-                    {
+                    let temporary = link::data_dir()
+                        .is_some_and(|data| snip_ipc::is_temporary_clip(path, &data));
+                    let outcome = if temporary {
                         GameHudOutcome::Copied
+                    } else if !link::settings().recording.auto_save {
+                        GameHudOutcome::SavedAndCopied
                     } else {
                         GameHudOutcome::Saved
                     };

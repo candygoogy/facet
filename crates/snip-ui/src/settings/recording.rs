@@ -44,11 +44,9 @@ fn active_record_key(shortcuts: &Shortcuts) -> String {
 fn game_hud_description(mode: GameHudMode) -> &'static str {
     match mode {
         GameHudMode::Indicator => {
-            "Top-right pill on start and stop, then a quiet corner badge while recording"
+            "Top-right pill on start and stop, then a corner badge while recording"
         }
-        GameHudMode::Toast => {
-            "Top-right pill on start and stop, then hide completely while playing"
-        }
+        GameHudMode::Toast => "Top-right pill on start and stop, then hide while playing",
         GameHudMode::Off => "No on-screen indicator while recording a game",
     }
 }
@@ -211,8 +209,22 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .icon(glyph::GAME)
             .description(format!(
-                "When a full-screen game is in front, {active_record_key} records that display immediately without an overlay, toolbar, or review pop-up. Browsers and desktop apps still open the selection overlay."
+                "Records full-screen games right away with {active_record_key}; browsers keep the overlay"
             )),
+        )
+        .row_if(
+            switch_card(
+                model,
+                "recording.game_always_save",
+                "Always save game recordings",
+                |s| s.recording.game_always_save,
+                |s, v| s.recording.game_always_save = v,
+                off || !r.game_mode || r.auto_save,
+                cx,
+            )
+            .dependent()
+            .description("Save to your recordings folder and copy to the clipboard"),
+            show_game_children && !r.auto_save,
         )
         .row_if(
             SettingsCard::new("recording.game_hud.card", "On-screen indicator")
@@ -283,11 +295,11 @@ mod tests {
     fn game_hud_descriptions_match_each_mode() {
         assert_eq!(
             game_hud_description(GameHudMode::Indicator),
-            "Top-right pill on start and stop, then a quiet corner badge while recording"
+            "Top-right pill on start and stop, then a corner badge while recording"
         );
         assert_eq!(
             game_hud_description(GameHudMode::Toast),
-            "Top-right pill on start and stop, then hide completely while playing"
+            "Top-right pill on start and stop, then hide while playing"
         );
         assert_eq!(
             game_hud_description(GameHudMode::Off),

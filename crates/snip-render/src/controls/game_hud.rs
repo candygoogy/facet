@@ -120,9 +120,10 @@ const OUTCOME_TEXT_IN_START: f32 = 0.35;
 const OUTCOME_TEXT_IN_END: f32 = 0.90;
 
 /// Visible outcomes measured up front so the `Layer` window never resizes.
-const VISIBLE_OUTCOMES: [GameHudOutcome; 4] = [
+const VISIBLE_OUTCOMES: [GameHudOutcome; 5] = [
     GameHudOutcome::Saved,
     GameHudOutcome::Copied,
+    GameHudOutcome::SavedAndCopied,
     GameHudOutcome::TooShort,
     GameHudOutcome::Stopped,
 ];
@@ -134,6 +135,9 @@ pub enum GameHudOutcome {
     Saved,
     /// The recording was copied to the clipboard (`ToastKind::Done`, `"Recording copied"`).
     Copied,
+    /// The recording was saved to disk and copied to the clipboard (`ToastKind::Done`,
+    /// `"Recording saved and copied"`).
+    SavedAndCopied,
     /// The recording was too short (`ToastKind::Note`, `"The recording was too short to save"`).
     TooShort,
     /// The recording stopped with a problem (`ToastKind::Problem`, `"Recording stopped"`).
@@ -146,7 +150,9 @@ impl GameHudOutcome {
     /// The `ToastKind` (status icon and hold duration), or `None` for [`GameHudOutcome::Discarded`].
     pub const fn kind(self) -> Option<ToastKind> {
         match self {
-            GameHudOutcome::Saved | GameHudOutcome::Copied => Some(ToastKind::Done),
+            GameHudOutcome::Saved | GameHudOutcome::Copied | GameHudOutcome::SavedAndCopied => {
+                Some(ToastKind::Done)
+            }
             GameHudOutcome::TooShort => Some(ToastKind::Note),
             GameHudOutcome::Stopped => Some(ToastKind::Problem),
             GameHudOutcome::Discarded => None,
@@ -158,6 +164,7 @@ impl GameHudOutcome {
         match self {
             GameHudOutcome::Saved => Some("Recording saved"),
             GameHudOutcome::Copied => Some("Recording copied"),
+            GameHudOutcome::SavedAndCopied => Some("Recording saved and copied"),
             GameHudOutcome::TooShort => Some("The recording was too short to save"),
             GameHudOutcome::Stopped => Some("Recording stopped"),
             GameHudOutcome::Discarded => None,
@@ -177,8 +184,9 @@ impl GameHudOutcome {
         match self {
             GameHudOutcome::Saved => Some(0),
             GameHudOutcome::Copied => Some(1),
-            GameHudOutcome::TooShort => Some(2),
-            GameHudOutcome::Stopped => Some(3),
+            GameHudOutcome::SavedAndCopied => Some(2),
+            GameHudOutcome::TooShort => Some(3),
+            GameHudOutcome::Stopped => Some(4),
             GameHudOutcome::Discarded => None,
         }
     }
@@ -237,10 +245,10 @@ pub struct GameHudMetrics {
     pub start_label_width: f32,
     /// Measured width of each shortcut keycap in physical pixels.
     pub cap_widths: Vec<f32>,
-    /// Measured widths of `[Saved, Copied, TooShort, Stopped]` outcome pills in physical pixels.
-    pub outcome_widths: [f32; 4],
-    /// Measured text widths of `[Saved, Copied, TooShort, Stopped]` in physical pixels.
-    pub outcome_text_widths: [f32; 4],
+    /// Measured widths of `[Saved, Copied, SavedAndCopied, TooShort, Stopped]` outcome pills in physical pixels.
+    pub outcome_widths: [f32; 5],
+    /// Measured text widths of `[Saved, Copied, SavedAndCopied, TooShort, Stopped]` in physical pixels.
+    pub outcome_text_widths: [f32; 5],
     /// Drop-in travel distance in physical pixels (`10.0 DIP`).
     pub enter_travel: f32,
 }
@@ -343,8 +351,8 @@ pub fn measure_game_hud(
             + pxf(PAD_RIGHT_CAPS_DIP)
     };
 
-    let mut outcome_widths = [0.0f32; 4];
-    let mut outcome_text_widths = [0.0f32; 4];
+    let mut outcome_widths = [0.0f32; 5];
+    let mut outcome_text_widths = [0.0f32; 5];
     for (i, outcome) in VISIBLE_OUTCOMES.into_iter().enumerate() {
         let text = outcome.text().unwrap_or("");
         let text_w = measure_body_width(text, scale_percent);

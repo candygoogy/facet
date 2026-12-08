@@ -176,7 +176,7 @@ pub fn start_tool() -> impl Strategy<Value = StartTool> {
 
 pub fn recording() -> impl Strategy<Value = Recording> {
     (
-        any::<[bool; 8]>(),
+        any::<[bool; 9]>(),
         prop_oneof![Just(30u8), Just(60u8)],
         any::<String>(),
         prop_oneof![Just(AfterStop::Review), Just(AfterStop::Notify)],
@@ -197,6 +197,7 @@ pub fn recording() -> impl Strategy<Value = Recording> {
                     auto_save,
                     game_mode,
                     game_sound_cue,
+                    game_always_save,
                 ],
                 fps,
                 folder,
@@ -216,6 +217,7 @@ pub fn recording() -> impl Strategy<Value = Recording> {
                     game_mode,
                     game_hud,
                     game_sound_cue,
+                    game_always_save,
                 }
             },
         )
