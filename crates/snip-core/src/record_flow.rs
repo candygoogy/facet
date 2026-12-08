@@ -120,6 +120,34 @@ pub enum RecordSelection {
     },
 }
 
+/// Per-start overrides for a recording job built from [`Settings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordOptions {
+    /// Started from the dedicated Record Start bar (`true`) or from combined capture mode /
+    /// instant game recording (`false`).
+    pub(crate) from_start_bar: bool,
+    /// Milliseconds the helper waits before revealing its settled record bar during the
+    /// overlay's pill morph.
+    pub(crate) bar_reveal_delay_ms: u32,
+    /// Overrides `[recording] countdown` when `Some` (e.g. `Some(false)` for instant game
+    /// recording with zero overlay/countdown).
+    pub(crate) countdown_override: Option<bool>,
+    /// Suppresses topmost recording chrome (`Border`, `Countdown`, `ControlBar`) and
+    /// foreground-stealing review windows over a full-screen game.
+    pub(crate) quiet_game: bool,
+}
+
+impl Default for RecordOptions {
+    fn default() -> Self {
+        Self {
+            from_start_bar: true,
+            bar_reveal_delay_ms: 0,
+            countdown_override: None,
+            quiet_game: false,
+        }
+    }
+}
+
 /// Why a recording does not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordRefusal {
@@ -416,9 +444,13 @@ impl Recorder {
         self.phase != Phase::Idle
     }
 
-    /// The helper counts down: Esc discards.
+    /// The helper counts down: Esc discards. A zero-second countdown is encoder start-up
+    /// with countdown off, so Esc passes through to the foreground app or game.
     pub(crate) fn counting_down(&self) -> bool {
-        matches!(self.phase, Phase::Live(RecState::Countdown { .. }))
+        matches!(
+            self.phase,
+            Phase::Live(RecState::Countdown { seconds_left }) if seconds_left > 0
+        )
     }
 
     /// The zone of the recording, for where its toasts show.
@@ -434,8 +466,7 @@ impl Recorder {
         data_dir: &Path,
         session: &str,
         selection: RecordSelection,
-        from_start_bar: bool,
-        bar_reveal_delay_ms: u32,
+        options: RecordOptions,
     ) -> Result<(), RecordRefusal> {
         let started = Instant::now();
         if !settings.recording_offered() {
@@ -472,15 +503,19 @@ impl Recorder {
             system_sound: r.system_sound,
             microphone: r.microphone,
             pointer: r.pointer,
-            countdown: r.countdown,
+            countdown: if options.quiet_game {
+                false
+            } else {
+                options.countdown_override.unwrap_or(r.countdown)
+            },
             out_path,
             thumbnail_path,
             // Snipping Tool's way: the helper opens a clip the user stops in its clip window
             // itself, at once, and says so in its report.
             review: r.after_stop == AfterStop::Review,
-            from_start_bar,
-            bar_reveal_delay_ms,
-            quiet_game: false,
+            from_start_bar: options.from_start_bar,
+            bar_reveal_delay_ms: options.bar_reveal_delay_ms,
+            quiet_game: options.quiet_game,
         };
         if let Err(e) = snip_ipc::validate(&job, &folder, data_dir) {
             warn!(?e, "record: the job does not pass its checks");
@@ -521,6 +556,7 @@ impl Recorder {
             microphone = job.microphone,
             countdown = job.countdown,
             review = job.review,
+            quiet_game = job.quiet_game,
             ahead_ms,
             still_starting,
             "record: job sent"
@@ -1442,7 +1478,8 @@ mod tests {
         };
         let data = dir.join("data");
         assert_eq!(
-            a.recorder.start(&settings, &data, "s", selection, true, 0),
+            a.recorder
+                .start(&settings, &data, "s", selection, RecordOptions::default()),
             Ok(())
         );
         assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
@@ -1498,7 +1535,8 @@ mod tests {
         };
         let data = dir.join("data");
         assert_eq!(
-            a.recorder.start(&settings, &data, "s", selection, true, 0),
+            a.recorder
+                .start(&settings, &data, "s", selection, RecordOptions::default()),
             Ok(())
         );
         let VideoRequest::Start { job: first } = a.next_request() else {
@@ -1538,5 +1576,25 @@ mod tests {
             failed_line(StopReason::WriteFailed, true),
             WRITE_FAILED_TEMPORARY
         );
+    }
+
+    #[test]
+    fn counting_down_ignores_zero_seconds_left() {
+        let mut r = quiet_recorder();
+        assert!(!r.counting_down());
+        let _ = r.on_state(RecState::Countdown { seconds_left: 0 });
+        assert!(
+            !r.counting_down(),
+            "seconds_left == 0 is encoder startup with countdown off; Esc must not be swallowed"
+        );
+        let _ = r.on_state(RecState::Countdown { seconds_left: 3 });
+        assert!(r.counting_down());
+        let _ = r.on_state(RecState::Countdown { seconds_left: 1 });
+        assert!(r.counting_down());
+        let _ = r.on_state(RecState::Recording {
+            elapsed_ms: 0,
+            mic: MicState::Off,
+        });
+        assert!(!r.counting_down());
     }
 }

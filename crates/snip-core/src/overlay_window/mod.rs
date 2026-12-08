@@ -47,17 +47,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR,
     HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW,
-    RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WindowFromPoint,
+    IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, PostMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -1252,6 +1252,10 @@ struct Session {
     /// (`mode != Mode::Window && !magnetic_edges`) and will be snapshotted lazily if the user
     /// switches to Window mode.
     windows_deferred: bool,
+    /// `Some(monitor)` when the overlay opened over a full-screen app/game (with the app's
+    /// monitor rect if known); `None` on the normal desktop. Used to mark recordings started
+    /// over that monitor with `quiet_game = true`.
+    full_screen_app: Option<Option<Rect>>,
 }
 
 impl Session {
@@ -1450,6 +1454,9 @@ struct State {
     /// Takes the foreground for one of the overlay's windows ([`snip_win::take_foreground`];
     /// tests replace it so nothing touches the live desktop).
     take_foreground: fn(isize) -> bool,
+    /// Restores foreground to the previous non-overlay window when closing or handing off
+    /// ([`restore_foreground_window`]; tests replace it so nothing touches the live desktop).
+    restore_foreground: fn(isize),
     /// Releases any active cursor clip rectangle ([`release_cursor_clip`]; tests replace it).
     free_clip: fn(),
     /// Called whenever an open session's [`Activation`] changes (`Unfocused` <-> `Focused`),
@@ -1578,6 +1585,15 @@ struct State {
     /// Milliseconds `facet-video.exe` should wait before revealing its settled record bar
     /// while the overlay finishes morphing its standing mark-up toolbar into that exact rect.
     record_bar_reveal_delay_ms: u32,
+    /// Whether the next session opens over a full-screen app/game (and its monitor rect if
+    /// known), set by Core from [`snip_win::FullScreenCheck`] right before `show`.
+    full_screen_next: Option<Option<Rect>>,
+    /// Whether the most recent `OverlayResult::Record` targets a full-screen game monitor
+    /// and should omit topmost recording chrome (`RecordJob::quiet_game`).
+    record_quiet_game: bool,
+    /// Optional countdown override for the most recent `OverlayResult::Record` (`Some(false)`
+    /// on instant full-monitor fallback when foreground is refused).
+    record_countdown_override: Option<bool>,
     /// The key being handled came from the keyboard hook ([`Overlay::on_hook_key`]).
     key_from_hook: bool,
     /// What last closed the overlay without a capture, also when something outside did
@@ -1713,6 +1729,7 @@ impl Overlay {
             owns_window: window_of_this_process,
             full_screen_check: full_screen_now,
             take_foreground: snip_win::take_foreground,
+            restore_foreground: restore_foreground_window,
             free_clip: release_cursor_clip,
             on_activation_change: None,
             place: place_window,
@@ -1755,6 +1772,9 @@ impl Overlay {
             record_fades: true,
             record_from_start_bar: true,
             record_bar_reveal_delay_ms: 0,
+            full_screen_next: None,
+            record_quiet_game: false,
+            record_countdown_override: None,
             key_from_hook: false,
             cancelled_by: None,
             video_last: false,
@@ -2005,6 +2025,30 @@ impl Overlay {
         self.state
             .try_borrow_mut()
             .map_or(0, |mut s| std::mem::take(&mut s.record_bar_reveal_delay_ms))
+    }
+
+    /// Whether the last `OverlayResult::Record` targets a full-screen app/game monitor and
+    /// should run with `RecordJob::quiet_game = true`.
+    pub fn take_record_quiet_game(&mut self) -> bool {
+        self.state
+            .try_borrow_mut()
+            .is_ok_and(|mut s| std::mem::take(&mut s.record_quiet_game))
+    }
+
+    /// Optional countdown override for the last `OverlayResult::Record` (`Some(false)` for
+    /// instant full-monitor fallback when foreground is refused).
+    pub fn take_record_countdown_override(&mut self) -> Option<bool> {
+        self.state
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut s| s.record_countdown_override.take())
+    }
+
+    /// Notes whether the next overlay session opens over a full-screen app/game (and the
+    /// monitor it covers, if known), so recordings started over that monitor set
+    /// `RecordJob::quiet_game = true`.
+    pub fn set_full_screen_app(&mut self, full_screen_app: Option<Option<Rect>>) {
+        self.state.borrow_mut().full_screen_next = full_screen_app;
     }
 
     /// Signals that `facet-video.exe` has shown its recording chrome, releasing any active
@@ -2545,7 +2589,7 @@ fn release_cursor_clip() {
 
 /// Gives `hwnd` the `WS_EX_NOACTIVATE` style, or takes it away: a window with it is not
 /// activated by a click (with `WM_MOUSEACTIVATE` answered `MA_NOACTIVATE`).
-fn set_no_activate(hwnd: HWND, on: bool) {
+pub(super) fn set_no_activate(hwnd: HWND, on: bool) {
     // SAFETY: our own window, on its thread; plain values.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -2553,6 +2597,35 @@ fn set_no_activate(hwnd: HWND, on: bool) {
         let wanted = if on { style | flag } else { style & !flag };
         if wanted != style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+        }
+    }
+}
+
+/// Gives `hwnd` the `WS_EX_TRANSPARENT` style (hit-testing passes straight through to
+/// windows beneath it), or takes it away.
+pub(super) fn set_click_through(hwnd: HWND, on: bool) {
+    // SAFETY: our own window, on its thread; plain values.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+        let wanted = if on { style | flag } else { style & !flag };
+        if wanted != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+        }
+    }
+}
+
+/// Restores foreground to `hwnd` when it is still a valid, non-minimised window.
+fn restore_foreground_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let target = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: plain Win32 validity and foreground calls; invalid or vanished handles fail
+    // harmlessly.
+    unsafe {
+        if IsWindow(Some(target)).as_bool() && !IsIconic(target).as_bool() {
+            let _ = SetForegroundWindow(target);
         }
     }
 }
@@ -2893,6 +2966,45 @@ impl State {
     ) -> Result<(), WinError> {
         let started = Instant::now();
         self.show_steps = None;
+        let full_screen_app = self.full_screen_next.take();
+        // GetCursorPos, which tests replace: a test never depends on where the real pointer is.
+        let cursor = (self.pointer_now)();
+        let monitor = cursor
+            .and_then(|p| self.layout.monitor_at(p))
+            .or_else(|| self.layout.monitors().first())
+            .cloned()
+            .ok_or(failed("overlay: empty layout"))?;
+        // The bar is on the monitor under the pointer.
+        let video = extractor.is_none()
+            && self.video_available
+            && (self.video_next
+                || (!self.unified_overlay && record::REMEMBER_RECORD_SIDE && self.video_last));
+        let mode = if video {
+            record::record_mode(mode)
+        } else {
+            mode
+        };
+        // In combined capture mode (`unified_overlay`), Win+Shift+R with remembered
+        // `Mode::FullScreen` records the monitor under the pointer at once: produce the
+        // result before showing any overlay window or taking foreground, so
+        // `set_mode(Mode::FullScreen)` never tears down `self.session` mid-`State::show()`.
+        if video && self.unified_overlay && mode == Mode::FullScreen {
+            let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
+            let bounds = monitor
+                .bounds
+                .intersect(&self.layout.virtual_bounds())
+                .unwrap_or(monitor.bounds);
+            let selection = crate::record_flow::RecordSelection::Zone {
+                zone: bounds,
+                monitors,
+            };
+            self.record_from_start_bar = false;
+            self.record_bar_reveal_delay_ms = 0;
+            self.record_quiet_game = record::selection_is_quiet_game(&selection, full_screen_app);
+            self.record_countdown_override = None;
+            self.result = Some((OverlayResult::Record(selection), frozen));
+            return Ok(());
+        }
         self.await_clean(&mut frozen);
         for w in &mut self.windows {
             w.forget_frames();
@@ -2920,23 +3032,6 @@ impl State {
                 "overlay freeze"
             );
         }
-        // GetCursorPos, which tests replace: a test never depends on where the real pointer is.
-        let cursor = (self.pointer_now)();
-        let monitor = cursor
-            .and_then(|p| self.layout.monitor_at(p))
-            .or_else(|| self.layout.monitors().first())
-            .cloned()
-            .ok_or(failed("overlay: empty layout"))?;
-        // The bar is on the monitor under the pointer.
-        let video = extractor.is_none()
-            && self.video_available
-            && (self.video_next
-                || (!self.unified_overlay && record::REMEMBER_RECORD_SIDE && self.video_last));
-        let mode = if video {
-            record::record_mode(mode)
-        } else {
-            mode
-        };
         let bar = match extractor {
             Some(o) => extractor_bar(&monitor, o.auto_copy, o.remove_line_breaks, false, false),
             None => capture_bar(
@@ -3078,6 +3173,7 @@ impl State {
             cursor_trap: (activation == Activation::Unfocused).then(cursor_trap::CursorTrap::new),
             last_pointer: cursor,
             windows_deferred,
+            full_screen_app,
         });
         // The dim waits to rise, or is there at once when it does not. The marks (the
         // capture bar) are there at once, as Snipping Tool's bar: they do not
@@ -3104,6 +3200,10 @@ impl State {
         }
         let mut focus_window = self.windows.first().map(|w| w.hwnd);
         let unfocused = activation == Activation::Unfocused;
+        // Record the previous foreground window BEFORE showing our windows or calling
+        // `take_foreground`, so `shown_over` holds the app/game the overlay opened over
+        // rather than our own HWND.
+        let previous_foreground = (self.foreground)();
         let showing = Instant::now();
         let show_flags = if unfocused {
             SWP_SHOWWINDOW | SWP_NOACTIVATE
@@ -3111,6 +3211,7 @@ impl State {
             SWP_SHOWWINDOW
         };
         for w in &mut self.windows {
+            set_click_through(w.hwnd, false);
             set_no_activate(w.hwnd, unfocused);
             let b = w.monitor.bounds;
             if !self.test_mode {
@@ -3142,16 +3243,17 @@ impl State {
         let foreground_at = Instant::now();
         // Over a full-screen program the focus stays with it: taking it would minimise it.
         let had_focus = focus_window
-            .filter(|_| !unfocused && !self.test_mode)
+            .filter(|_| !unfocused)
             .is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
-        if !unfocused {
-            // Free any cursor clip rectangle left by a full-screen game even if it has not
-            // processed WM_ACTIVATE(WA_INACTIVE) on this frame yet.
+        if had_focus {
+            // Free any cursor clip rectangle left by a full-screen game only when we
+            // actually obtained foreground, so a refused focus attempt never disrupts an
+            // unfocused foreground app's clip rect.
             (self.free_clip)();
         }
         if let Some(s) = self.session.as_mut() {
             s.had_focus = had_focus;
-            s.shown_over = (self.foreground)();
+            s.shown_over = previous_foreground;
             // Refused the foreground it asked for: a shell surface (Start...) may be up,
             // above the overlay. The timer's first tick looks, off the first frame's path.
             if !had_focus
@@ -3768,23 +3870,55 @@ impl State {
         }
     }
 
-    /// Breaks out of a foreground game's cursor lock: clears `WS_EX_NOACTIVATE`, releases any
-    /// `ClipCursor`, and attempts to take the foreground.
+    /// Restores foreground to `session.shown_over` if this session took focus, `shown_over`
+    /// is a non-overlay window, and our overlay still holds foreground (or a transition is in
+    /// flight). Clears `session.shown_over` once restored so exit + hide never double-restore.
+    pub(super) fn restore_foreground_if_ours(&self, session: &mut Session) {
+        if session.activation != Activation::Focused && !session.had_focus {
+            return;
+        }
+        let target = session.shown_over;
+        if target == 0 || self.windows.iter().any(|w| w.hwnd.0 as isize == target) {
+            return;
+        }
+        let current = (self.foreground)();
+        let still_ours = current == 0 || self.windows.iter().any(|w| w.hwnd.0 as isize == current);
+        if still_ours {
+            session.shown_over = 0;
+            (self.restore_foreground)(target);
+        }
+    }
+
+    /// Breaks out of a foreground game's cursor lock: clears `WS_EX_NOACTIVATE`, attempts to
+    /// take the foreground, and releases any `ClipCursor` once focus is acquired.
     ///
-    /// - If taking the foreground succeeds: commits [`Activation::Focused`] with
-    ///   `had_focus = true`, disables [`cursor_trap::CursorTrap`], switches raw input back to
-    ///   foreground-only (if the slow pointer wants it), and notifies Core to sync key routing.
+    /// - If taking the foreground succeeds: releases any `ClipCursor`, commits
+    ///   [`Activation::Focused`] with `had_focus = true`, disables [`cursor_trap::CursorTrap`],
+    ///   switches raw input back to foreground-only (if the slow pointer wants it), and
+    ///   notifies Core to sync key routing.
     /// - If Windows refuses the foreground (e.g. an elevated game or stubborn foreground lock):
-    ///   for a screenshot overlay, captures the trapped monitor at once so the user still gets
-    ///   their screenshot instead of being soft-locked; for video / Text extractor, restores
-    ///   `WS_EX_NOACTIVATE`, stays [`Activation::Unfocused`] with a fresh cursor trap,
-    ///   `RIDEV_INPUTSINK`, and synced key routing so `Esc` always works.
+    ///   restores `WS_EX_NOACTIVATE` without touching `ClipCursor`, then:
+    ///   - for a screenshot overlay (including combined `unified_overlay` screenshot mode),
+    ///     captures the trapped monitor at once so the user gets their screenshot instead of
+    ///     being soft-locked;
+    ///   - for a video overlay (`s.video`), starts an instant full-monitor quiet recording
+    ///     (`quiet_game = true`, `countdown = false`) on the trapped monitor instead of
+    ///     re-arming `CursorTrap` in an infinite 300 ms loop;
+    ///   - for Text extractor, stays [`Activation::Unfocused`] with a fresh cursor trap,
+    ///     `RIDEV_INPUTSINK`, and synced key routing so `Esc` always works.
     pub(super) fn promote_to_focused(&mut self) {
-        let Some((bar_window, is_screenshot)) = self
+        let Some((bar_window, is_screenshot, is_video, fs_monitor)) = self
             .session
             .as_ref()
             .filter(|s| s.activation == Activation::Unfocused)
-            .map(|s| (s.bar_window, !s.video && s.extractor.is_none()))
+            .map(|s| {
+                (
+                    s.bar_window,
+                    !s.video && s.extractor.is_none(),
+                    s.video,
+                    s.full_screen_app.flatten(),
+                )
+            })
         else {
             return;
         };
@@ -3793,7 +3927,6 @@ impl State {
                 set_no_activate(w.hwnd, false);
             }
         }
-        (self.free_clip)();
         let focus_window = self
             .windows
             .get(bar_window)
@@ -3801,6 +3934,7 @@ impl State {
             .map(|w| w.hwnd);
         let took = focus_window.is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
         if took {
+            (self.free_clip)();
             if let Some(s) = self.session.as_mut() {
                 s.cursor_trap = None;
                 s.had_focus = true;
@@ -3818,21 +3952,36 @@ impl State {
                 set_no_activate(w.hwnd, true);
             }
         }
-        if is_screenshot {
-            let bounds = (self.pointer_now)()
-                .and_then(|p| self.layout.monitor_at(p))
-                .map(|m| m.bounds)
-                .or_else(|| {
-                    self.windows
-                        .get(bar_window)
-                        .or_else(|| self.windows.first())
-                        .map(|w| w.monitor.bounds)
-                });
-            if let Some(bounds) = bounds {
-                info!("overlay: pointer trapped and foreground refused; capturing monitor at once");
-                self.finish(OverlayResult::Copy(Region::Rect(bounds), None));
-                return;
-            }
+        let bounds = (self.pointer_now)()
+            .and_then(|p| self.layout.monitor_at(p))
+            .map(|m| m.bounds)
+            .or(fs_monitor)
+            .or_else(|| {
+                self.windows
+                    .get(bar_window)
+                    .or_else(|| self.windows.first())
+                    .map(|w| w.monitor.bounds)
+            });
+        if is_screenshot && let Some(bounds) = bounds {
+            info!("overlay: pointer trapped and foreground refused; capturing monitor at once");
+            self.finish(OverlayResult::Copy(Region::Rect(bounds), None));
+            return;
+        }
+        if is_video && let Some(bounds) = bounds {
+            let monitors = self.layout.monitors().iter().map(|m| m.bounds).collect();
+            let selection = crate::record_flow::RecordSelection::Zone {
+                zone: bounds,
+                monitors,
+            };
+            info!(
+                "overlay: pointer trapped and foreground refused in video mode; recording monitor at once"
+            );
+            self.record_from_start_bar = false;
+            self.record_bar_reveal_delay_ms = 0;
+            self.record_quiet_game = true;
+            self.record_countdown_override = Some(false);
+            self.finish_instant_record(OverlayResult::Record(selection));
+            return;
         }
         if let Some(s) = self.session.as_mut() {
             s.cursor_trap = Some(cursor_trap::CursorTrap::new());

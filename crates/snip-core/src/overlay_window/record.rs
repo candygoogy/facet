@@ -59,6 +59,31 @@ pub(crate) fn record_selection(
     })
 }
 
+/// Whether recording `selection` from an overlay opened over `full_screen_app` should set
+/// `quiet_game = true` on the job (suppressing topmost chrome over the full-screen app's
+/// monitor).
+pub(super) fn selection_is_quiet_game(
+    selection: &RecordSelection,
+    full_screen_app: Option<Option<Rect>>,
+) -> bool {
+    let Some(fs_monitor) = full_screen_app else {
+        return false;
+    };
+    match selection {
+        RecordSelection::Zone { zone, monitors } => match fs_monitor {
+            Some(mon) => {
+                recording_zone(*zone, monitors).and_then(|(i, _)| monitors.get(i).copied())
+                    == Some(mon)
+            }
+            None => true,
+        },
+        RecordSelection::Window { bounds, .. } => match fs_monitor {
+            Some(mon) => bounds.intersect(&mon).is_some(),
+            None => true,
+        },
+    }
+}
+
 impl State {
     /// Snip (`video` false) or Record chosen on the capture bar's switch: the bar is made
     /// again for that side, Freeform becomes Rectangle on the Record side, and the toolbar
@@ -149,11 +174,13 @@ impl State {
             self.show_toast(ToastKind::Note, Cow::Borrowed(SELECT_BIGGER), ToastOn::Bar);
             return;
         };
+        let quiet_game = selection_is_quiet_game(&selection, s.full_screen_app);
         let from_start_bar = s.video && !s.unified_overlay;
-        let morph_target = (!from_start_bar && s.markup.shown_toolbar().is_some()).then(|| {
-            s.markup
-                .record_bar_target(&self.layout, region_bounds(&region))
-        });
+        let morph_target = (!from_start_bar && !quiet_game && s.markup.shown_toolbar().is_some())
+            .then(|| {
+                s.markup
+                    .record_bar_target(&self.layout, region_bounds(&region))
+            });
         if old_exclusion_asked(std::env::var(POPUP_BISECT_VAR).ok().as_deref()) {
             tracing::info!("record: {POPUP_BISECT_VAR}=exclude: the overlay left out of captures");
             self.record_fades = true;
@@ -162,6 +189,10 @@ impl State {
             }
         }
         self.record_from_start_bar = from_start_bar;
+        self.record_quiet_game = quiet_game;
+        // Quiet game recordings hide the Countdown window, so skip the 3-2-1 countdown and
+        // hide the overlay at once instead of waiting invisibly for 3 seconds.
+        self.record_countdown_override = quiet_game.then_some(false);
         self.finish_record_handoff(
             OverlayResult::Record(selection),
             from_start_bar,

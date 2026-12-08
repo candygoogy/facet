@@ -522,3 +522,34 @@ fn cancel_record_hold_ends_morph_immediately_without_waiting_min_hold() {
     }
     overlay.end_exit();
 }
+
+#[test]
+fn unified_overlay_win_shift_r_with_fullscreen_mode_skips_showing_overlay() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 400, y: 300 });
+    overlay.set_video(true, true);
+    overlay.set_unified_overlay(true);
+    overlay.set_full_screen_app(Some(Some(bounds)));
+
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::FullScreen, false)
+        .unwrap();
+
+    // Never leaves a half-initialized session or triggers mid-show teardown.
+    assert!(!overlay.is_open());
+    assert!(!overlay.state.borrow().has_shown);
+    match overlay.take_result() {
+        Some((
+            OverlayResult::Record(crate::record_flow::RecordSelection::Zone { zone, monitors }),
+            _,
+        )) => {
+            assert_eq!(zone, bounds);
+            assert_eq!(monitors, vec![bounds]);
+        }
+        other => panic!("expected instant full-screen Record result, got {other:?}"),
+    }
+    assert!(!overlay.take_record_from_start_bar());
+    assert!(overlay.take_record_quiet_game());
+}

@@ -48,6 +48,11 @@ impl State {
         let Some(mut session) = self.end_session() else {
             return;
         };
+        if matches!(result, OverlayResult::SaveAs(..)) {
+            // Save as opens a modal file dialog immediately; don't push focus back to the
+            // previous app right before it.
+            session.shown_over = 0;
+        }
         let fade = fades_out(how, &result, session.animations, self.record_fades);
         if let Some(frozen) = session.frozen.take() {
             self.result = Some((result, frozen));
@@ -57,6 +62,19 @@ impl State {
         } else {
             self.hide(session);
         }
+    }
+
+    /// Closes the overlay immediately into an instant recording (no hold, no dim fade) so
+    /// the overlay's dim never appears in frame 1 when countdown is overridden to off.
+    pub(super) fn finish_instant_record(&mut self, result: OverlayResult) {
+        self.record_bar_reveal_delay_ms = 0;
+        let Some(mut session) = self.end_session() else {
+            return;
+        };
+        if let Some(frozen) = session.frozen.take() {
+            self.result = Some((result, frozen));
+        }
+        self.hide(session);
     }
 
     /// The Text extractor closed with `result` before its glow had shown long enough: the
@@ -94,13 +112,19 @@ impl State {
         from_start_bar: bool,
         morph_target: Option<(snip_render::Bar, snip_render::RecordBarState)>,
     ) {
-        let should_hold = self
-            .session
-            .as_ref()
-            .is_some_and(|s| self.record_fades && s.animations);
+        let should_hold = self.session.as_ref().is_some_and(|s| {
+            self.record_fades
+                && s.animations
+                && !self.record_quiet_game
+                && self.record_countdown_override != Some(false)
+        });
         if !should_hold {
-            self.record_bar_reveal_delay_ms = 0;
-            self.finish(result);
+            if self.record_countdown_override == Some(false) {
+                self.finish_instant_record(result);
+            } else {
+                self.record_bar_reveal_delay_ms = 0;
+                self.finish(result);
+            }
             return;
         }
         let Some(mut session) = self.end_session() else {
@@ -281,12 +305,21 @@ impl State {
 
     /// Hides the windows and lets their pictures go; the device's GPU priority and, with
     /// `session` dropped, the process's priorities go back.
-    fn hide(&mut self, session: Session) {
+    fn hide(&mut self, mut session: Session) {
         if let Some(before) = session.gpu_priority_before {
             self.renderer.set_gpu_priority(before);
         }
         self.stop_fade_timer();
-        for w in &mut self.windows {
+        // Add `WS_EX_NOACTIVATE` to every window and restore foreground before hiding, then
+        // hide non-foreground monitor windows before any foreground overlay window so hiding
+        // `windows[0]` never transiently activates `windows[1]` on multi-monitor setups.
+        for w in &self.windows {
+            super::set_no_activate(w.hwnd, true);
+        }
+        self.restore_foreground_if_ours(&mut session);
+        let fg = (self.foreground)();
+        let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
+        let hide_one = |w: &mut super::Window| {
             w.image = None;
             w.backdrop.clear();
             w.stale = false;
@@ -300,6 +333,17 @@ impl State {
             unsafe {
                 let _ = ShowWindow(w.hwnd, SW_HIDE);
             }
+            super::set_click_through(w.hwnd, false);
+        };
+        for (i, w) in self.windows.iter_mut().enumerate() {
+            if Some(i) != fg_index {
+                hide_one(w);
+            }
+        }
+        if let Some(i) = fg_index
+            && let Some(w) = self.windows.get_mut(i)
+        {
+            hide_one(w);
         }
         // Left out of captures for a pointer-free picture: they are retired, never set back
         // to `WDA_NONE` (after an excluded window was hidden and set back,
@@ -338,6 +382,13 @@ impl State {
         fade_marks: bool,
     ) {
         session.pacing = Some(FramePacing::default());
+        // Make every overlay window click-through and non-activating immediately at 0 ms and
+        // return foreground to the previous window while the dim/handoff finishes fading out.
+        for w in &self.windows {
+            super::set_no_activate(w.hwnd, true);
+            super::set_click_through(w.hwnd, true);
+        }
+        self.restore_foreground_if_ours(&mut session);
         let now = Instant::now();
         let from = over_opacity(session.stage, now);
         let leaving = (held.is_some() && leave_bar && session.animations)
