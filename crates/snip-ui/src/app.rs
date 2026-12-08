@@ -65,6 +65,9 @@ struct State {
     idle: Option<Task<()>>,
     /// The count ran out: the program is ending.
     ending: bool,
+    /// Waiting for a newly opened main window's initial `core.status()` reply to decide
+    /// whether to show Welcome (avoids issuing a duplicate `Request::Status` pipe call).
+    check_welcome_on_status: bool,
 }
 
 impl Global for State {}
@@ -219,6 +222,7 @@ fn install(theme: Theme, core: Arc<CoreClient>, linger: Duration, windowed: bool
         windowed,
         idle: None,
         ending: false,
+        check_welcome_on_status: false,
     });
     cx.on_window_closed(|cx, closed_id| {
         cx.global_mut::<State>()
@@ -336,10 +340,11 @@ fn follow_theme(cx: &mut App) {
 /// or opens it (with the settings read ahead, if given, else read now).
 fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, cx: &mut App) {
     let kind = open.kind();
-    if matches!(open, Open::Home | Open::Settings(_)) {
-        welcome_if_setup_due(cx);
-    }
+    let wants_welcome_check = matches!(open, Open::Home | Open::Settings(_));
     if bring_forward(open, cx) {
+        if wants_welcome_check {
+            welcome_if_setup_due(cx);
+        }
         return;
     }
     match open_window(open, measure, settings, cx) {
@@ -352,7 +357,13 @@ fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, c
                     snip_win::bring_to_front(hwnd);
                 }
             });
-            cx.global_mut::<State>().windows.insert(kind, opened);
+            let state = cx.global_mut::<State>();
+            state.windows.insert(kind, opened);
+            if wants_welcome_check {
+                // The new Home or Settings view immediately asks Core for its status; reuse
+                // that reply via `note_setup_status` instead of issuing a second pipe call.
+                state.check_welcome_on_status = true;
+            }
         }
         Err(e) => {
             warn!("window: cannot open {kind:?}: {e}");
@@ -393,6 +404,21 @@ pub(crate) fn setup_due(status: Option<Reply>) -> bool {
             ..
         })
     )
+}
+
+/// Consumes the pending initial-open Welcome check using the `first_run_done` flag from
+/// Home's or Settings' startup `Reply::Status`, avoiding a redundant `core.status()` pipe call.
+pub(crate) fn note_setup_status(first_run_done: bool, cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let state = cx.global_mut::<State>();
+    if !std::mem::take(&mut state.check_welcome_on_status) {
+        return;
+    }
+    if !first_run_done && !state.ending && !cx.windows().is_empty() {
+        cx.defer(|cx| show(Open::FirstRun, None, None, cx));
+    }
 }
 
 /// Opens the Welcome page, or brings it forward: Home's and Settings' "Finish setup". Views

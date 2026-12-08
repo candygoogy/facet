@@ -3,7 +3,7 @@
 //! for the keyboard.
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -18,8 +18,8 @@ use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
-    FAST, HOVER_FADE, NORMAL, accelerate, decelerate, faded, hover_fade, hover_state, mix,
-    set_hover,
+    FAST, HOVER_FADE, NORMAL, accelerate, decelerate, decelerate_at, faded, hover_fade,
+    hover_state, mix, set_hover,
 };
 
 /// What a click does.
@@ -72,10 +72,12 @@ pub(crate) fn control_bevel(p: &Palette) -> Vec<BoxShadow> {
 /// split New): flat accent, a faint 1 px edge and a crisp 1 px darker bevel along its bottom
 /// (omitted in Windows High Contrast).
 pub fn accent_surface<E: Styled>(this: E, p: &Palette) -> E {
-    this.bg(p.accent)
-        .border_1()
-        .border_color(p.on_accent_edge)
-        .shadow(accent_lip(p))
+    let this = this.bg(p.accent).border_1().border_color(p.on_accent_edge);
+    if p.high_contrast {
+        this
+    } else {
+        this.shadow(accent_lip(p))
+    }
 }
 
 /// The darker line along the bottom of an accent surface (empty in High Contrast).
@@ -141,17 +143,107 @@ fn knob_geometry(t: f32, grow: f32, stretch: f32) -> (f32, f32, f32) {
     (width, height, centre_x)
 }
 
-/// How much a control's greyed look shows: 0 live, 1 greyed, fading over 167 ms
-/// (decelerate) either way.
-fn greyed(id: &ElementId, disabled: bool, window: &mut Window, cx: &mut App) -> f32 {
-    let d: f32 = transition(
-        ElementId::from((id.clone(), "greyed")),
-        if disabled { 1.0_f32 } else { 0.0 },
-        Transition::new(FAST).easing(decelerate()),
-        window,
-        cx,
-    );
-    d.clamp(0.0, 1.0)
+/// Lightweight single-channel scalar animation stored inside consolidated widget slots
+/// (zero extra GPUI entities per channel, smooth mid-flight retargeting, zero updates at rest).
+#[derive(Clone, Copy)]
+struct AnimF32 {
+    from: f32,
+    to: f32,
+    start: Option<Instant>,
+}
+
+impl AnimF32 {
+    fn settled(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            start: None,
+        }
+    }
+
+    fn is_settled_at(&self, target: f32) -> bool {
+        self.start.is_none() && (self.to - target).abs() <= f32::EPSILON
+    }
+
+    fn current_at(&self, duration: Duration, ease: fn(f32) -> f32, now: Instant) -> f32 {
+        let Some(start) = self.start else {
+            return self.to;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed >= duration || duration.is_zero() {
+            return self.to;
+        }
+        let t = ease((elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0));
+        lerp(self.from, self.to, t)
+    }
+
+    /// Advances towards `target`, returning `(value, still_animating)`.
+    fn sample(
+        &mut self,
+        target: f32,
+        duration: Duration,
+        ease: fn(f32) -> f32,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (f32, bool) {
+        if reduce_motion {
+            self.from = target;
+            self.to = target;
+            self.start = None;
+            return (target, false);
+        }
+        if (self.to - target).abs() > f32::EPSILON {
+            let cur = self.current_at(duration, ease, now);
+            self.from = cur;
+            self.to = target;
+            self.start = Some(now);
+            return (cur, true);
+        }
+        if let Some(start) = self.start {
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= duration || duration.is_zero() {
+                self.from = self.to;
+                self.start = None;
+                return (self.to, false);
+            }
+            let t = ease((elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0));
+            return (lerp(self.from, self.to, t), true);
+        }
+        (self.to, false)
+    }
+}
+
+fn linear_at(t: f32) -> f32 {
+    t
+}
+
+/// Consolidated per-[`Toggle`] GPUI state: replaces 8 separate keyed entities (`knob`,
+/// `on-fade`, `grow`, `stretch`, `greyed`, `focus`, `hover`, `pressed`) with 1 keyed slot.
+struct ToggleSlot {
+    focus: Option<FocusHandle>,
+    hovered: bool,
+    pressed: bool,
+    knob: AnimF32,
+    on_fade: AnimF32,
+    grow: AnimF32,
+    stretch: AnimF32,
+    greyed: Option<AnimF32>,
+}
+
+impl ToggleSlot {
+    fn new(checked: bool, disabled: Option<bool>, inert: bool, cx: &mut App) -> Self {
+        let on = if checked { 1.0 } else { 0.0 };
+        Self {
+            focus: (!inert).then(|| cx.focus_handle().tab_stop(true)),
+            hovered: false,
+            pressed: false,
+            knob: AnimF32::settled(on),
+            on_fade: AnimF32::settled(on),
+            grow: AnimF32::settled(0.0),
+            stretch: AnimF32::settled(0.0),
+            greyed: disabled.map(|d| AnimF32::settled(if d { 1.0 } else { 0.0 })),
+        }
+    }
 }
 
 /// The track's size.
@@ -164,7 +256,8 @@ const TRACK_H: f32 = 20.0;
 pub struct Toggle {
     id: ElementId,
     checked: bool,
-    disabled: bool,
+    /// `None` when `.disabled(...)` was never called (skips greyed animation state).
+    disabled: Option<bool>,
     label: SharedString,
     inert: bool,
     selector: Option<DebugSelector>,
@@ -177,7 +270,7 @@ impl Toggle {
         Toggle {
             id: id.into(),
             checked: false,
-            disabled: false,
+            disabled: None,
             label: label.into(),
             inert: false,
             selector: None,
@@ -193,7 +286,7 @@ impl Toggle {
 
     /// Greyed, and deaf to clicks.
     pub fn disabled(mut self, disabled: bool) -> Toggle {
-        self.disabled = disabled;
+        self.disabled = Some(disabled);
         self
     }
 
@@ -227,78 +320,122 @@ impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let checked = self.checked;
-        let disabled = self.disabled;
+        let disabled_opt = self.disabled;
+        let disabled = disabled_opt.unwrap_or(false);
+        let inert = self.inert;
         // An inert switch only shows its state; the row around it takes the input.
-        let live = !disabled && !self.inert;
-        let t: f32 = transition(
-            ElementId::from((self.id.clone(), "knob")),
-            if checked { 1.0_f32 } else { 0.0 },
-            Transition::new(KNOB).easing(decelerate()),
-            window,
+        let live = !disabled && !inert;
+        let on_target = if checked { 1.0_f32 } else { 0.0 };
+        let grey_target = if disabled { 1.0_f32 } else { 0.0 };
+
+        let slot = window.use_keyed_state(
+            ElementId::from((self.id.clone(), "toggle-slot")),
             cx,
-        )
-        .clamp(0.0, 1.0);
-        // WinUI 3 swaps Off/On outline, accent track fill and knob visuals by opacity over
-        // 83 ms linear (`ControlFasterAnimationDuration`).
-        let on_fade: f32 = transition(
-            ElementId::from((self.id.clone(), "on-fade")),
-            if checked { 1.0_f32 } else { 0.0 },
-            Transition::new(KNOB_MORPH).easing(Easing::Linear),
-            window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
-        let (focus, hover, pressed_state, hovered, pressed, grow, stretch, show_ring) =
-            if self.inert {
-                (None, None, None, false, false, 0.0_f32, 0.0_f32, false)
-            } else {
-                let focus = keyed_focus(&self.id, window, cx);
-                let hover = hover_state(&self.id, window, cx);
-                let pressed_state = window.use_keyed_state(
-                    ElementId::from((self.id.clone(), "pressed")),
-                    cx,
-                    |_, _| false,
-                );
-                // If disabled mid-press or mid-hover, clear sticky state so re-enabling starts clean.
-                if !live {
-                    if *pressed_state.read(cx) {
-                        pressed_state.update(cx, |v, _| *v = false);
-                    }
-                    if *hover.read(cx) {
-                        hover.update(cx, |v, _| *v = false);
-                    }
-                }
-                let hovered = live && *hover.read(cx);
-                let pressed = live && *pressed_state.read(cx);
-                let grow: f32 = transition(
-                    ElementId::from((self.id.clone(), "grow")),
-                    if hovered || pressed { 1.0_f32 } else { 0.0 },
-                    Transition::new(KNOB_MORPH).easing(decelerate()),
-                    window,
-                    cx,
-                );
-                let stretch: f32 = transition(
-                    ElementId::from((self.id.clone(), "stretch")),
-                    if pressed { 1.0_f32 } else { 0.0 },
-                    Transition::new(KNOB_MORPH).easing(decelerate()),
-                    window,
-                    cx,
-                );
-                let show_ring = shows_focus(&focus, window);
+            |_, cx| ToggleSlot::new(checked, disabled_opt, inert, cx),
+        );
+
+        let (focus, hovered, pressed, t, on_fade, grow, stretch, grey) = {
+            let s = slot.read(cx);
+            let needs_clear = !live && (s.hovered || s.pressed);
+            let needs_focus = !inert && s.focus.is_none();
+            let hovered = live && s.hovered;
+            let pressed = live && s.pressed;
+            let grow_target = if hovered || pressed { 1.0_f32 } else { 0.0 };
+            let stretch_target = if pressed { 1.0_f32 } else { 0.0 };
+            let grey_settled = match (disabled_opt, s.greyed) {
+                (None, None) => true,
+                (Some(_), Some(g)) => g.is_settled_at(grey_target),
+                _ => false,
+            };
+            let settled = !needs_clear
+                && !needs_focus
+                && s.knob.is_settled_at(on_target)
+                && s.on_fade.is_settled_at(on_target)
+                && (inert
+                    || (s.grow.is_settled_at(grow_target)
+                        && s.stretch.is_settled_at(stretch_target)))
+                && grey_settled;
+
+            if settled {
                 (
-                    Some(focus.tab_stop(true)),
-                    Some(hover),
-                    Some(pressed_state),
+                    s.focus.clone(),
                     hovered,
                     pressed,
-                    grow,
-                    stretch,
-                    show_ring,
+                    s.knob.to.clamp(0.0, 1.0),
+                    s.on_fade.to.clamp(0.0, 1.0),
+                    if inert { 0.0 } else { s.grow.to },
+                    if inert { 0.0 } else { s.stretch.to },
+                    s.greyed.map_or(0.0, |g| g.to.clamp(0.0, 1.0)),
                 )
-            };
+            } else {
+                let now = cx.background_executor().now();
+                let reduced = cx.reduce_motion();
+                let mut animating = false;
+                let values = slot.update(cx, |s, cx| {
+                    if !inert && s.focus.is_none() {
+                        s.focus = Some(cx.focus_handle().tab_stop(true));
+                    }
+                    // If disabled mid-press or mid-hover, clear sticky state so re-enabling starts clean.
+                    if !live {
+                        s.hovered = false;
+                        s.pressed = false;
+                    }
+                    let hovered = live && s.hovered;
+                    let pressed = live && s.pressed;
+                    let (t, a1) = s.knob.sample(on_target, KNOB, decelerate_at, now, reduced);
+                    // WinUI 3 swaps Off/On outline, accent track fill and knob visuals by opacity
+                    // over 83 ms linear (`ControlFasterAnimationDuration`).
+                    let (on_fade, a2) = s
+                        .on_fade
+                        .sample(on_target, KNOB_MORPH, linear_at, now, reduced);
+                    let (grow, stretch, a3, a4) = if inert {
+                        (0.0, 0.0, false, false)
+                    } else {
+                        let (g, ag) = s.grow.sample(
+                            if hovered || pressed { 1.0 } else { 0.0 },
+                            KNOB_MORPH,
+                            decelerate_at,
+                            now,
+                            reduced,
+                        );
+                        let (st, ast) = s.stretch.sample(
+                            if pressed { 1.0 } else { 0.0 },
+                            KNOB_MORPH,
+                            decelerate_at,
+                            now,
+                            reduced,
+                        );
+                        (g, st, ag, ast)
+                    };
+                    let (grey, a5) = if disabled_opt.is_some() || s.greyed.is_some() {
+                        let g = s
+                            .greyed
+                            .get_or_insert_with(|| AnimF32::settled(grey_target));
+                        g.sample(grey_target, FAST, decelerate_at, now, reduced)
+                    } else {
+                        (0.0, false)
+                    };
+                    animating = a1 || a2 || a3 || a4 || a5;
+                    (
+                        s.focus.clone(),
+                        hovered,
+                        pressed,
+                        t.clamp(0.0, 1.0),
+                        on_fade.clamp(0.0, 1.0),
+                        grow,
+                        stretch,
+                        grey.clamp(0.0, 1.0),
+                    )
+                });
+                if animating {
+                    window.request_animation_frame();
+                }
+                values
+            }
+        };
+        let show_ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
         let (knob_w, knob_h, centre) = knob_geometry(t, grow, stretch);
         let inner_h = TRACK_H - 2.0;
-        let grey = greyed(&self.id, disabled, window, cx);
         let label_colour = mix(p.text, p.text_disabled, grey);
         // True WinUI 3 disabled tokens instead of blanket opacity.
         let track_off_live = if pressed {
@@ -414,39 +551,41 @@ impl RenderOnce for Toggle {
             .when_some(focus.filter(|_| live), |this, focus| {
                 this.cursor_pointer().track_focus(&focus)
             })
-            .when_some(hover.filter(|_| live), |this, hover| {
-                this.on_hover(set_hover(hover))
-            })
-            .when_some(pressed_state.as_ref().filter(|_| live), |this, ps| {
-                let p_down = ps.clone();
-                let p_up = ps.clone();
-                let p_out = ps.clone();
-                this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    if !*p_down.read(cx) {
-                        p_down.update(cx, |v, _| *v = true);
+            .when(live, |this| {
+                let s_hover = slot.clone();
+                let s_down = slot.clone();
+                let s_up = slot.clone();
+                let s_out = slot.clone();
+                this.on_hover(move |over, window, cx| {
+                    if s_hover.read(cx).hovered != *over {
+                        s_hover.update(cx, |s, _| s.hovered = *over);
+                        window.refresh();
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    if !s_down.read(cx).pressed {
+                        s_down.update(cx, |s, _| s.pressed = true);
                         window.refresh();
                     }
                 })
                 .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                    if *p_up.read(cx) {
-                        p_up.update(cx, |v, _| *v = false);
+                    if s_up.read(cx).pressed {
+                        s_up.update(cx, |s, _| s.pressed = false);
                         window.refresh();
                     }
                 })
                 .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                    if *p_out.read(cx) {
-                        p_out.update(cx, |v, _| *v = false);
+                    if s_out.read(cx).pressed {
+                        s_out.update(cx, |s, _| s.pressed = false);
                         window.refresh();
                     }
                 })
             })
             .when_some(on_change.filter(|_| live), |this, f| {
-                let p_click = pressed_state.clone();
+                let s_click = slot.clone();
                 this.on_click(move |_, window, cx| {
-                    if let Some(p_click) = &p_click
-                        && *p_click.read(cx)
-                    {
-                        p_click.update(cx, |v, _| *v = false);
+                    if s_click.read(cx).pressed {
+                        s_click.update(cx, |s, _| s.pressed = false);
                         window.refresh();
                     }
                     f(!checked, window, cx)

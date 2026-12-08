@@ -943,6 +943,19 @@ pub(crate) fn render_surface(
     Some(surface.into_any_element())
 }
 
+/// Lazy item builder for [`FacetSelect::lazy_items`]: runs only while the drop-down is open.
+type SelectItemsBuilder = Box<dyn FnOnce(&App) -> Vec<MenuItem>>;
+
+/// Either pre-built items or a lazy builder with a pre-known selected label (zero allocations
+/// while the drop-down is closed).
+enum SelectItems {
+    Static(Vec<MenuItem>),
+    Lazy {
+        label: Option<SharedString>,
+        build: SelectItemsBuilder,
+    },
+}
+
 /// A Facet drop-down that opens its list over the field, its chosen row over the field (as
 /// Windows 11's ComboBox does). A form field by default (Settings); [`FacetSelect::quiet`]
 /// makes it a bar's quiet control that hugs its label (Home's delay).
@@ -950,7 +963,7 @@ pub(crate) fn render_surface(
 pub struct FacetSelect {
     id: ElementId,
     name: SharedString,
-    items: Vec<MenuItem>,
+    items: SelectItems,
     selected: Option<usize>,
     placeholder: Option<SharedString>,
     width: f32,
@@ -974,7 +987,7 @@ impl FacetSelect {
         FacetSelect {
             id: id.into(),
             name: name.into(),
-            items: Vec::new(),
+            items: SelectItems::Static(Vec::new()),
             selected: None,
             placeholder: None,
             width: 200.0,
@@ -989,9 +1002,23 @@ impl FacetSelect {
         }
     }
 
-    /// Sets the selectable options.
+    /// Sets the selectable options eagerly.
     pub fn items(mut self, items: Vec<MenuItem>) -> FacetSelect {
-        self.items = items;
+        self.items = SelectItems::Static(items);
+        self
+    }
+
+    /// Sets the currently displayed label and builds the drop-down options lazily only while
+    /// the list is open (zero `Vec<MenuItem>` / closure allocations while closed).
+    pub fn lazy_items(
+        mut self,
+        label: Option<impl Into<SharedString>>,
+        build: impl FnOnce(&App) -> Vec<MenuItem> + 'static,
+    ) -> FacetSelect {
+        self.items = SelectItems::Lazy {
+            label: label.map(Into::into),
+            build: Box::new(build),
+        };
         self
     }
 
@@ -1141,12 +1168,15 @@ impl RenderOnce for FacetSelect {
         }
         .blend(p.accent.opacity(p.accent_soft.a * armed_mix));
 
-        let label: SharedString = self
-            .selected
-            .and_then(|ix| self.items.get(ix))
-            .map(|it| it.label.clone())
-            .or(self.placeholder)
-            .unwrap_or_default();
+        let label: SharedString = match &self.items {
+            SelectItems::Static(items) => self
+                .selected
+                .and_then(|ix| items.get(ix))
+                .map(|it| it.label.clone()),
+            SelectItems::Lazy { label, .. } => label.clone(),
+        }
+        .or(self.placeholder)
+        .unwrap_or_default();
         let label_colour = if self.disabled {
             p.text_disabled
         } else if p.high_contrast && (hovered || is_pressed) {
@@ -1348,13 +1378,17 @@ impl RenderOnce for FacetSelect {
             )
             .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)));
 
+        let items_source = self.items;
         let popup = shown
             .then(|| {
                 let b = slot.read(cx).trigger_bounds.get();
                 let chosen = selected_ix.unwrap_or(0);
                 let list_w = f32::from(b.size.width).max(m::LIST_MIN_WIDTH);
-                let entries: Vec<MenuEntry> = self
-                    .items
+                let built_items = match items_source {
+                    SelectItems::Static(items) => items,
+                    SelectItems::Lazy { build, .. } => build(cx),
+                };
+                let entries: Vec<MenuEntry> = built_items
                     .into_iter()
                     .enumerate()
                     .map(|(ix, mut it)| {
@@ -1641,5 +1675,69 @@ mod tests {
             0,
             "disabled FacetSelect settles with zero idle frames"
         );
+    }
+
+    struct LazySelectHost {
+        builds: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui::Render for LazySelectHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let builds = Rc::clone(&self.builds);
+            div().p_4().size_full().child(
+                FacetSelect::new("lazy-combo", "Lazy combo")
+                    .selected(Some(0))
+                    .lazy_items(Some(SharedString::new_static("First")), move |_| {
+                        builds.set(builds.get() + 1);
+                        vec![MenuItem::new("First"), MenuItem::new("Second")]
+                    })
+                    .test_selector("lazy-combo"),
+            )
+        }
+    }
+
+    /// `FacetSelect::lazy_items` never invokes its item builder while the drop-down is closed,
+    /// and invokes it once the drop-down opens.
+    #[gpui::test]
+    fn facet_select_lazy_items_skips_builder_while_closed(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Modifiers};
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let builds = Rc::new(std::cell::Cell::new(0));
+        let host_builds = Rc::clone(&builds);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| LazySelectHost {
+                builds: host_builds,
+            });
+            gpui_component::Root::new(host, window, cx)
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(cx);
+        draw(cx);
+        assert_eq!(
+            builds.get(),
+            0,
+            "closed FacetSelect::lazy_items must not build menu items"
+        );
+        let trigger = cx
+            .debug_bounds("lazy-combo")
+            .unwrap_or_else(|| panic!("lazy-combo rendered"));
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        draw(cx);
+        assert!(
+            builds.get() >= 1,
+            "opening FacetSelect::lazy_items builds its menu items"
+        );
+        assert!(cx.debug_bounds("lazy-combo-list").is_some());
     }
 }

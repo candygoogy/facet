@@ -629,6 +629,9 @@ impl Home {
             }) => (None, Some(paused), Some(first_run_done)),
             _ => (Some(SharedString::from(NOT_RUNNING)), None, None),
         };
+        if let Some(done) = setup_done {
+            crate::app::note_setup_status(done, cx);
+        }
         if self.problem == problem && self.paused == paused && self.setup_done == setup_done {
             return;
         }
@@ -640,6 +643,11 @@ impl Home {
             },
             cx,
         );
+    }
+
+    /// Current shortcut pause state reported by Core (`None` until first reply).
+    pub(crate) fn paused(&self) -> Option<bool> {
+        self.paused
     }
 
     /// Tells Home whether it owns the window's TitleBar (`false` when hosted by `MainWindow`).
@@ -869,22 +877,13 @@ impl Home {
     }
 
     /// The delay, as a Facet drop-down opening over its field with a sweeping dial and an
-    /// armed accent wash while a delay is set.
+    /// armed accent wash while a delay is set. Items are built lazily only while the list is open.
     fn delay_combo(&self, cx: &mut Context<Self>) -> AnyElement {
         let secs = self.delay_seconds();
+        let label = DELAYS
+            .get(self.delay_ix)
+            .map(|(_, label)| SharedString::new_static(label));
         let home = cx.entity().downgrade();
-        let items: Vec<MenuItem> = DELAYS
-            .iter()
-            .enumerate()
-            .map(|(ix, (s, label))| {
-                let home = home.clone();
-                MenuItem::new(*label)
-                    .dial(delay_fraction(*s))
-                    .on_select(move |_, cx| {
-                        let _ = home.update(cx, |h, cx| h.choose_delay(ix, cx));
-                    })
-            })
-            .collect();
         FacetSelect::new("home-delay", DELAY_NAME)
             .quiet()
             .lifted()
@@ -894,7 +893,20 @@ impl Home {
             .armed(secs > 0)
             .dial(delay_fraction(secs))
             .test_selector(DELAY_SELECTOR)
-            .items(items)
+            .lazy_items(label, move |_| {
+                DELAYS
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, (s, label))| {
+                        let home = home.clone();
+                        MenuItem::new(*label)
+                            .dial(delay_fraction(*s))
+                            .on_select(move |_, cx| {
+                                let _ = home.update(cx, |h, cx| h.choose_delay(ix, cx));
+                            })
+                    })
+                    .collect()
+            })
             .into_any_element()
     }
 

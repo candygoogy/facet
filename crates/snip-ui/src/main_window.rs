@@ -157,7 +157,7 @@ pub struct MainWindow {
     resizes: usize,
     _activation: Subscription,
     _home_obs: Option<Subscription>,
-    _settings_obs: Option<Subscription>,
+    last_home_paused: Option<Option<bool>>,
 }
 
 impl MainWindow {
@@ -190,7 +190,7 @@ impl MainWindow {
             resizes: 0,
             _activation: activation,
             _home_obs: None,
-            _settings_obs: None,
+            last_home_paused: None,
         };
         match view {
             View::Home => {
@@ -280,7 +280,17 @@ impl MainWindow {
             h.set_own_title_bar(false);
             h
         });
-        self._home_obs = Some(cx.observe(&home, |_, _, cx| cx.notify()));
+        // Only notify `MainWindow` when Home's `paused` state actually changes (which the
+        // title bar's `…` menu reflects if open), avoiding spurious TitleBar/MainWindow
+        // rebuilds on unrelated Home notifications (mode/delay changes, scene march, scroll).
+        self.last_home_paused = Some(home.read(cx).paused());
+        self._home_obs = Some(cx.observe(&home, |this, home, cx| {
+            let paused = home.read(cx).paused();
+            if this.last_home_paused != Some(paused) {
+                this.last_home_paused = Some(paused);
+                cx.notify();
+            }
+        }));
         self.home = Some(home.clone());
         home
     }
@@ -301,7 +311,9 @@ impl MainWindow {
             });
             s
         });
-        self._settings_obs = Some(cx.observe(&settings, |_, _, cx| cx.notify()));
+        // Nothing in `MainWindow::render` reads synchronous `SettingsWindow` state, so avoid
+        // observing `settings` and triggering redundant `MainWindow` + `TitleBar` rebuilds on
+        // every toggle, scroll, or status notification.
         self.settings = Some(settings.clone());
         settings
     }

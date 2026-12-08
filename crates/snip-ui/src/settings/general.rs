@@ -159,7 +159,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             START_AT_SIGN_IN,
             |s| s.general.start_at_sign_in,
             |s, v| s.general.start_at_sign_in = v,
-            false,
             cx,
         )
         .icon(glyph::POWER)
@@ -178,7 +177,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             "Show tray icon",
             |s| s.general.tray_icon,
             |s, v| s.general.tray_icon = v,
-            false,
             cx,
         )
         .icon(glyph::TASKBAR)
@@ -221,7 +219,6 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
                 "Show a preview after a capture or recording",
                 |s| s.screenshots.preview,
                 |s, v| s.screenshots.preview = v,
-                false,
                 cx,
             )
             .icon(glyph::PREVIEW)
@@ -236,7 +233,6 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
                 "Also when something goes wrong",
                 |s| s.screenshots.preview_errors,
                 |s, v| s.screenshots.preview_errors = v,
-                false,
                 cx,
             )
             .icon(glyph::WARNING)

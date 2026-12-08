@@ -10,7 +10,7 @@ use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, Shared
 use snip_settings::AfterStop;
 
 use super::screenshots::{FolderCard, folder_card, select_control};
-use super::{Model, switch_card};
+use super::{Model, switch_card, switch_card_disabled};
 use crate::widgets::card::{SettingsCard, section_header};
 use crate::widgets::icon::glyph;
 
@@ -30,29 +30,25 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let r = &m.settings().recording;
     let off = !r.enabled;
-    let record_key = super::spaced(&m.settings().shortcuts.record.to_string());
     // `fps` is checked to be 30 or 60 when the file is read; this only keeps the list honest.
     let odd_rate = (!FRAME_RATES.iter().any(|(v, _)| *v == r.fps))
         .then(|| SharedString::from(format!("{} frames/second", r.fps)));
 
     let custom = !r.folder.is_empty();
-    let path = if custom {
-        r.folder.clone()
-    } else {
-        m.recordings_folder().to_owned()
-    };
+    let (title, path) = m.recordings_folder_display();
     let folder = folder_card(
         model,
         FolderCard {
             key: "recording.folder",
+            title,
             path,
             custom,
             // `SettingTitle_AutoSaveRecordingsLocation`; with auto-save off, as the
             // Screenshots page says it.
             line: if r.auto_save {
-                "Screen recordings save here".into()
+                SharedString::new_static("Screen recordings save here")
             } else {
-                "Auto-save is off: recordings are only copied".into()
+                SharedString::new_static("Auto-save is off: recordings are only copied")
             },
             set: |s, folder| s.recording.folder = folder,
             clear: |s| s.recording.folder.clear(),
@@ -61,7 +57,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     );
 
     // `AutoSaveRecordingsToggle`, disabled when screen recording is off.
-    let auto_save = switch_card(
+    let auto_save = switch_card_disabled(
         model,
         "recording.auto_save",
         "Automatically save screen recordings",
@@ -80,16 +76,13 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         "Screen recording",
         |s| s.recording.enabled,
         |s, v| s.recording.enabled = v,
-        false,
         cx,
     )
     .icon(glyph::VIDEO)
-    .description(format!(
-        "Off hides recording and leaves {record_key} to Windows"
-    ));
+    .description(m.recording_enabled_description());
 
     // `RecordingWithSystemAudioByDefault`, `RecordingWithMicrophoneByDefault`.
-    let system_sound = switch_card(
+    let system_sound = switch_card_disabled(
         model,
         "recording.system_sound",
         "System audio",
@@ -100,7 +93,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     )
     .icon(glyph::VOLUME)
     .description("Record system audio by default");
-    let microphone = switch_card(
+    let microphone = switch_card_disabled(
         model,
         "recording.microphone",
         "Microphone",
@@ -131,7 +124,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .tnum(),
         );
-    let pointer = switch_card(
+    let pointer = switch_card_disabled(
         model,
         "recording.pointer",
         "Mouse pointer",
@@ -142,7 +135,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     )
     .icon(glyph::MOUSE)
     .description("Shown in recordings");
-    let countdown = switch_card(
+    let countdown = switch_card_disabled(
         model,
         "recording.countdown",
         "Countdown",

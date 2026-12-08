@@ -33,7 +33,9 @@ use snip_settings::{Key, Settings, Shortcut};
 use snip_win::screenclip::DEFAULT_APPS_PAGE;
 use tracing::warn;
 
-use super::{Model, open_off_thread, setting_selector, status_dot, switch, switch_card};
+use super::{
+    Model, open_off_thread, setting_selector, status_dot, switch, switch_card, switch_card_disabled,
+};
 use crate::home::NOT_RUNNING;
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
@@ -1071,14 +1073,13 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     PRINT_SCREEN_TITLE,
                     |s| s.shortcuts.take_print_screen,
                     |s, v| s.shortcuts.take_print_screen = v,
-                    false,
                     cx,
                 )
                 .icon(glyph::MONITOR)
                 .description(PRINT_SCREEN_DESCRIPTION),
             )
             .row_if(
-                switch_card(
+                switch_card_disabled(
                     model,
                     "shortcuts.print_screen_full_screen",
                     "PrtScn takes the whole screen at once",
