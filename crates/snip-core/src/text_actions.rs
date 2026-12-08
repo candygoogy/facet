@@ -136,6 +136,9 @@ impl fmt::Debug for TextSink {
 /// Queues a job on the recognition thread; `snip_ocr::submit`, which tests replace.
 pub(crate) type Submit = fn(Job, Box<dyn FnOnce(Done) + Send>) -> bool;
 
+/// Queues a job on the recognition thread with an explicit opacity hint (`snip_ocr::submit_opaque`).
+type SubmitOpaque = fn(Job, bool, Box<dyn FnOnce(Done) + Send>) -> bool;
+
 /// One window's text recognition: starts scans, keeps the result of the one running, and
 /// drops the others.
 #[derive(Debug)]
@@ -148,12 +151,16 @@ pub struct TextActions {
     /// The last scan started read QR codes too ([`Job::qr`]); the Text extractor's do not.
     reads_qr: bool,
     submit: Submit,
+    submit_opaque: Option<SubmitOpaque>,
 }
 
 impl TextActions {
     /// No scan yet. With `enabled` false (`[text] enabled = false`), none ever starts.
     pub fn new(enabled: bool) -> TextActions {
-        TextActions::with_submit(enabled, snip_ocr::submit)
+        TextActions {
+            submit_opaque: Some(snip_ocr::submit_opaque),
+            ..TextActions::with_submit(enabled, snip_ocr::submit)
+        }
     }
 
     /// As [`TextActions::new`], queueing jobs with `submit`.
@@ -164,6 +171,7 @@ impl TextActions {
             last_token: 0,
             reads_qr: true,
             submit,
+            submit_opaque: None,
         }
     }
 
@@ -189,6 +197,12 @@ impl TextActions {
         self.start_shared(Arc::new(picture), None, sink)
     }
 
+    /// Like [`TextActions::start`], for a `picture` whose pixels are guaranteed opaque so
+    /// the recognition thread skips its full-bitmap transparency scan.
+    pub fn start_opaque(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
+        self.submit_job(Arc::new(picture), None, true, true, sink)
+    }
+
     /// [`TextActions::start`] on the part `crop` of a picture the window keeps (all of it
     /// with `None`), without copying it here: the recognition thread cuts it out and reads
     /// its transparent pixels as white ([`Job::part`]). The words come back in the crop's
@@ -199,12 +213,18 @@ impl TextActions {
         crop: Option<Rect>,
         sink: &TextSink,
     ) -> Option<u64> {
-        self.submit_job(picture, crop, true, sink)
+        self.submit_job(picture, crop, true, false, sink)
     }
 
     /// [`TextActions::start`] for the words only, no QR codes: the Text extractor's. A result without words then says [`NO_TEXT`].
     pub fn start_text_only(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
-        self.submit_job(Arc::new(picture), None, false, sink)
+        self.submit_job(Arc::new(picture), None, false, false, sink)
+    }
+
+    /// Like [`TextActions::start_text_only`], for a `picture` whose pixels are guaranteed
+    /// opaque so the recognition thread skips its full-bitmap transparency scan.
+    pub fn start_text_only_opaque(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
+        self.submit_job(Arc::new(picture), None, false, true, sink)
     }
 
     fn submit_job(
@@ -212,6 +232,7 @@ impl TextActions {
         picture: Arc<Bitmap>,
         crop: Option<Rect>,
         qr: bool,
+        opaque: bool,
         sink: &TextSink,
     ) -> Option<u64> {
         if !self.enabled {
@@ -227,7 +248,12 @@ impl TextActions {
             crop,
             qr,
         };
-        if (self.submit)(job, Box::new(move |done| (sink.0)(done))) {
+        let deliver = Box::new(move |done| (sink.0)(done));
+        let sent = match self.submit_opaque {
+            Some(submit) => submit(job, opaque, deliver),
+            None => (self.submit)(job, deliver),
+        };
+        if sent {
             self.state = TextState::Running { token };
             Some(token)
         } else {
@@ -891,5 +917,33 @@ mod tests {
         t.set_enabled(false);
         assert_eq!(t.start(picture(), &sink()), None);
         assert!(jobs().is_empty());
+    }
+
+    #[test]
+    fn opaque_submit_forwards_opacity_hint_only_on_opaque_paths() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static FLAGS: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record(job: Job, opaque: bool, _done: Box<dyn FnOnce(Done) + Send>) -> bool {
+            FLAGS.with(|f| f.borrow_mut().push((job.qr, opaque)));
+            true
+        }
+
+        let mut t = TextActions {
+            submit_opaque: Some(record),
+            ..TextActions::with_submit(true, fake_submit)
+        };
+        assert!(t.start(picture(), &sink()).is_some());
+        assert!(t.start_text_only(picture(), &sink()).is_some());
+        assert!(t.start_opaque(picture(), &sink()).is_some());
+        assert!(t.start_text_only_opaque(picture(), &sink()).is_some());
+
+        let got = FLAGS.with(|f| std::mem::take(&mut *f.borrow_mut()));
+        assert_eq!(
+            got,
+            vec![(true, false), (false, false), (true, true), (false, true)]
+        );
     }
 }

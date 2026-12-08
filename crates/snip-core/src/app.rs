@@ -5841,8 +5841,9 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Often sent rather than posted, so the loop does not see them: the event goes
             // through the channel, whose wake-up message is posted.
             if msg == WM_DISPLAYCHANGE {
-                // The capture items kept per monitor may be for monitors that changed.
+                // The capture items and monitor layout cached per monitor may have changed.
                 snip_capture::forget_monitors();
+                snip_win::invalidate_monitors_cache();
             }
             let display = if msg == WM_POWERBROADCAST && wp.0 == PBT_POWERSETTINGCHANGE as usize {
                 // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a

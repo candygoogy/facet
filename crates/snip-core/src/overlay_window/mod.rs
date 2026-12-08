@@ -4291,6 +4291,9 @@ impl State {
             // The slow pointer lets go for good in this Ctrl hold: the focus went, a mode
             // was cancelled (a dialog, a system menu), or the monitors' scale changed.
             WM_KILLFOCUS | WM_DPICHANGED => {
+                if msg == WM_DPICHANGED {
+                    snip_win::invalidate_monitors_cache();
+                }
                 self.suspend_slow();
                 self.hide_key_tips();
                 return None;
@@ -4336,6 +4339,7 @@ impl State {
                 return None;
             }
             WM_DISPLAYCHANGE => {
+                snip_win::invalidate_monitors_cache();
                 self.suspend_slow();
                 // A new rate, perhaps: the drags' refreshes are measured against it afresh.
                 for w in &mut self.windows {

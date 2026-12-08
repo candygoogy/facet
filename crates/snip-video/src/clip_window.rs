@@ -3634,6 +3634,7 @@ impl State {
         });
         let presented = painted.and_then(|()| match &parts {
             Some(ps) if ps.is_empty() => Ok(()),
+            Some(ps) if visible && ready => target.present_parts_immediate(ps),
             Some(ps) => target.present_parts(ps),
             None if visible && ready => target.present_immediate(),
             None => target.present(),

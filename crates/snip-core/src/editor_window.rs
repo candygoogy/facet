@@ -1258,6 +1258,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         if msg == WM_DPICHANGED
             && let Some(cell) = ptr.as_ref()
         {
+            snip_win::invalidate_monitors_cache();
             // SAFETY: for WM_DPICHANGED, lParam points to the suggested window rectangle.
             let r = *(lp.0 as *const RECT);
             let Ok(mut state) = cell.try_borrow_mut() else {

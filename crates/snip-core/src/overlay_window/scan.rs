@@ -95,12 +95,27 @@ impl State {
         s.scan.reading = None;
         let started = match (picture, &self.text_sink) {
             (Some(mut picture), Some(sink)) => {
-                whiten_transparent(&mut picture);
+                // Single-monitor rectangular captures already have opaque alpha from readback;
+                // freeform shapes and multi-monitor selections are whitened once here. Either
+                // way the bitmap passed to OCR has no transparent pixels, so the OCR thread
+                // skips its redundant transparency sweep.
+                let single_monitor_rect = matches!(
+                    s.scan.region.as_ref(),
+                    Some(Region::Rect(r))
+                        if self
+                            .layout
+                            .monitors()
+                            .iter()
+                            .any(|m| m.bounds.intersect(r) == Some(*r))
+                );
+                if !single_monitor_rect {
+                    whiten_transparent(&mut picture);
+                }
                 // The Text extractor reads no QR codes.
                 if s.extractor.is_some() {
-                    self.text.start_text_only(picture, sink).is_some()
+                    self.text.start_text_only_opaque(picture, sink).is_some()
                 } else {
-                    self.text.start(picture, sink).is_some()
+                    self.text.start_opaque(picture, sink).is_some()
                 }
             }
             _ => false,
