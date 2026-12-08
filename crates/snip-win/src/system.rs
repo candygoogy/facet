@@ -784,8 +784,7 @@ pub fn full_screen_game_monitor() -> FullScreenCheck {
         let covered = matches!((window, monitor), (Some(w), Some(m)) if covers(w, m));
         (monitor, covered)
     };
-    let non_game_app =
-        !foreground.is_invalid() && is_known_non_game_window(foreground);
+    let non_game_app = !foreground.is_invalid() && is_known_non_game_window(foreground);
     FullScreenCheck {
         state,
         covers_monitor,
@@ -826,11 +825,10 @@ const NON_GAME_EXES: &[&str] = &[
 /// True when `image_path`'s executable basename matches [`NON_GAME_EXES`] (ASCII
 /// case-insensitive).
 fn is_non_game_exe(image_path: &str) -> bool {
-    let base = image_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(image_path);
-    NON_GAME_EXES.iter().any(|&exe| base.eq_ignore_ascii_case(exe))
+    let base = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+    NON_GAME_EXES
+        .iter()
+        .any(|&exe| base.eq_ignore_ascii_case(exe))
 }
 
 /// True when `hwnd`'s process image is a known non-game desktop app. If the process cannot
@@ -1330,13 +1328,21 @@ mod tests {
         };
         assert!(!windowed.is_full_screen_game());
 
-        assert!(is_non_game_exe(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
-        assert!(is_non_game_exe(r"C:\Program Files\Google\Chrome\Application\CHROME.EXE"));
-        assert!(is_non_game_exe(r"C:\Users\u\AppData\Local\Programs\Zed\Zed.exe"));
+        assert!(is_non_game_exe(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        ));
+        assert!(is_non_game_exe(
+            r"C:\Program Files\Google\Chrome\Application\CHROME.EXE"
+        ));
+        assert!(is_non_game_exe(
+            r"C:\Users\u\AppData\Local\Programs\Zed\Zed.exe"
+        ));
         assert!(!is_non_game_exe(
             r"D:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"
         ));
-        assert!(!is_non_game_exe(r"C:\Riot Games\League of Legends\Game\League of Legends.exe"));
+        assert!(!is_non_game_exe(
+            r"C:\Riot Games\League of Legends\Game\League of Legends.exe"
+        ));
     }
 
     #[test]
