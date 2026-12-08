@@ -480,6 +480,7 @@ impl Recorder {
             review: r.after_stop == AfterStop::Review,
             from_start_bar,
             bar_reveal_delay_ms,
+            quiet_game: false,
         };
         if let Err(e) = snip_ipc::validate(&job, &folder, data_dir) {
             warn!(?e, "record: the job does not pass its checks");

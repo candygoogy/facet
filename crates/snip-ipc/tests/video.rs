@@ -38,6 +38,7 @@ fn job() -> RecordJob {
         review: true,
         from_start_bar: true,
         bar_reveal_delay_ms: 0,
+        quiet_game: false,
     }
 }
 
@@ -286,4 +287,32 @@ fn review_reads_as_no_when_absent() {
             state: RecState::Finished { opened: false, .. }
         }
     ));
+}
+
+#[test]
+fn quiet_game_reads_as_false_when_absent_and_roundtrips_true() {
+    let mut start = serde_json::to_value(VideoRequest::Start {
+        job: RecordJob {
+            quiet_game: true,
+            ..job()
+        },
+    })
+    .unwrap();
+    assert_eq!(start["job"]["quiet_game"], true);
+    let body_true = serde_json::to_vec(&start).unwrap();
+    let VideoRequest::Start { job: read_true } =
+        VideoProtocol::decode_request(&body_true).unwrap()
+    else {
+        panic!("a Start");
+    };
+    assert!(read_true.quiet_game);
+
+    start["job"].as_object_mut().unwrap().remove("quiet_game");
+    let body_absent = serde_json::to_vec(&start).unwrap();
+    let VideoRequest::Start { job: read_absent } =
+        VideoProtocol::decode_request(&body_absent).unwrap()
+    else {
+        panic!("a Start");
+    };
+    assert!(!read_absent.quiet_game);
 }
