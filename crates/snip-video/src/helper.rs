@@ -1052,13 +1052,13 @@ impl App {
             if self.review_suppressed
                 || suppress_review(self.quiet_game(), || {
                     link::settings().recording.game_mode
-                        && snip_win::full_screen_game_monitor().is_full_screen_app()
+                        && snip_win::full_screen_game_monitor().is_full_screen_game()
                 })
             {
                 self.review_suppressed = true;
                 info!(
                     quiet_game = self.quiet_game(),
-                    "clip: review suppressed at Stop (full-screen app or quiet game)"
+                    "clip: review suppressed at Stop (full-screen game or quiet game)"
                 );
             } else if should_review_ahead(self.recorded_elapsed(&before)) {
                 self.review_ahead();
@@ -1068,7 +1068,7 @@ impl App {
         }
         // A clip the user stopped opens here, in this process, before Core hears of it:
         // Core then shows no notice, and this helper stays for the window. Not while Core
-        // quits, and not when quiet game mode or a full-screen app suppresses review.
+        // quits, and not when quiet game mode or a full-screen game suppresses review.
         // Should the window not open, Core's notice shows at once.
         if let Some(path) = self.session.to_review().map(PathBuf::from)
             && !self.quitting.waiting()
@@ -1076,7 +1076,7 @@ impl App {
             if self.review_suppressed
                 || suppress_review(self.quiet_game(), || {
                     link::settings().recording.game_mode
-                        && snip_win::full_screen_game_monitor().is_full_screen_app()
+                        && snip_win::full_screen_game_monitor().is_full_screen_game()
                 })
             {
                 self.review_suppressed = true;

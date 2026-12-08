@@ -24,9 +24,9 @@ const AFTER_STOP: [(AfterStop, &str); 2] = [
     (AfterStop::Notify, "Show a notification"),
 ];
 
-/// On-screen status indicator modes during a full-screen game recording.
+/// On-screen indicator modes during a full-screen game recording.
 const GAME_HUD_MODES: [(GameHudMode, &str); 3] = [
-    (GameHudMode::Indicator, "Pill and corner dot"),
+    (GameHudMode::Indicator, "Corner badge"),
     (GameHudMode::Toast, "Start and stop only"),
     (GameHudMode::Off, "Off"),
 ];
@@ -40,13 +40,15 @@ fn active_record_key(shortcuts: &Shortcuts) -> String {
     }
 }
 
-/// Description for the selected full-screen game status indicator mode.
+/// Description for the selected full-screen game indicator mode.
 fn game_hud_description(mode: GameHudMode) -> &'static str {
     match mode {
         GameHudMode::Indicator => {
-            "Brief pill on start and stop, then a small corner dot while recording"
+            "Top-right pill on start and stop, then a quiet corner badge while recording"
         }
-        GameHudMode::Toast => "Brief pill on start and stop, then hide completely while playing",
+        GameHudMode::Toast => {
+            "Top-right pill on start and stop, then hide completely while playing"
+        }
         GameHudMode::Off => "No on-screen indicator while recording a game",
     }
 }
@@ -201,7 +203,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             switch_card(
                 model,
                 "recording.game_mode",
-                "Full-screen game mode",
+                "Instant recording in full-screen games",
                 |s| s.recording.game_mode,
                 |s, v| s.recording.game_mode = v,
                 off,
@@ -209,18 +211,18 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .icon(glyph::GAME)
             .description(format!(
-                "Start recording immediately with {active_record_key}, hide the toolbar, and stay in the game when stopping"
+                "When a full-screen game is in front, {active_record_key} records that display immediately without an overlay, toolbar, or review pop-up. Browsers and desktop apps still open the selection overlay."
             )),
         )
         .row_if(
-            SettingsCard::new("recording.game_hud.card", "Status indicator")
+            SettingsCard::new("recording.game_hud.card", "On-screen indicator")
                 .dependent()
                 .disabled(off || !r.game_mode)
                 .description(game_hud_description(r.game_hud))
                 .child(select_control(
                     model,
                     "recording.game_hud",
-                    "Status indicator",
+                    "On-screen indicator",
                     &GAME_HUD_MODES,
                     r.game_hud,
                     |s, v| s.recording.game_hud = v,
@@ -234,14 +236,14 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             switch_card(
                 model,
                 "recording.game_sound_cue",
-                "Start and stop chime",
+                "Audio cue",
                 |s| s.recording.game_sound_cue,
                 |s, v| s.recording.game_sound_cue = v,
                 off || !r.game_mode,
                 cx,
             )
             .dependent()
-            .description("Play a subtle cue when recording starts and stops (never recorded)"),
+            .description("Play a soft tone when recording starts and stops"),
             show_game_children,
         );
 
@@ -281,11 +283,11 @@ mod tests {
     fn game_hud_descriptions_match_each_mode() {
         assert_eq!(
             game_hud_description(GameHudMode::Indicator),
-            "Brief pill on start and stop, then a small corner dot while recording"
+            "Top-right pill on start and stop, then a quiet corner badge while recording"
         );
         assert_eq!(
             game_hud_description(GameHudMode::Toast),
-            "Brief pill on start and stop, then hide completely while playing"
+            "Top-right pill on start and stop, then hide completely while playing"
         );
         assert_eq!(
             game_hud_description(GameHudMode::Off),
