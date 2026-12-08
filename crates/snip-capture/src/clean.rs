@@ -153,6 +153,7 @@ pub(crate) fn queue(job: Job) -> bool {
 
 /// Forgets what the worker keeps per monitor. Call it when the display layout changes.
 pub fn forget_monitors() {
+    crate::freeze::forget_sdr_white_levels();
     // Only signal an already-started worker; avoid spawning one when nothing is cached yet.
     if let Some(Some(w)) = WORKER.get() {
         let _ = w.send(Work::Forget);

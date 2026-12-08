@@ -106,7 +106,9 @@ pub use easing::{
     CubicCurve, CubicPiece, accelerate, cubic_bezier, decelerate, decelerate_inverse, move_curve,
     open, open_inverse, snipping_dim, snipping_dim_curve, snipping_reveal,
 };
-pub use flatten::{Flattening, flatten, flatten_image, flatten_parts, start_flatten_image};
+pub use flatten::{
+    Flattening, flatten, flatten_image, flatten_parts, start_flatten_image, start_flatten_parts,
+};
 pub use overlay::{
     Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, MarkupView,
     OverlayView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts, dim_alpha, dim_bands,

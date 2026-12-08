@@ -12,7 +12,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -272,37 +272,75 @@ struct PendingPng {
 
 enum PngJob {
     /// Encoding on its own thread, which holds the picture until the PNG is made and then
-    /// lets it go: the PNG is kept, not the full picture.
-    Encoding(JoinHandle<Option<Vec<u8>>>),
-    /// The thread could not be started: the picture is kept and encoded on request.
+    /// Being encoded on the shared PNG worker thread; the worker drops the bitmap once done.
+    Encoding(mpsc::Receiver<Option<Vec<u8>>>),
+    /// The worker could not be started: the picture is kept and encoded on request.
     NotStarted(Arc<Bitmap>),
+}
+
+struct PngWork {
+    source: Arc<Bitmap>,
+    stop: Arc<AtomicBool>,
+    reply: mpsc::SyncSender<Option<Vec<u8>>>,
+}
+
+/// Persistent lazy worker for delayed clipboard PNG encoding, eliminating per-copy OS thread
+/// creation and teardown overhead.
+fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
+    static WORKER: OnceLock<Option<mpsc::Sender<PngWork>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<PngWork>();
+            std::thread::Builder::new()
+                .name("snip-png".into())
+                .spawn(move || {
+                    for job in rx {
+                        let PngWork {
+                            source,
+                            stop,
+                            reply,
+                        } = job;
+                        let png = if stop.load(Ordering::Relaxed) {
+                            None
+                        } else {
+                            // A panic in the encoder leaves the clipboard without its PNG;
+                            // `catch_panic` also tells Core's crash handler that it is handled,
+                            // so Core is not restarted for it.
+                            snip_win::catch_panic(AssertUnwindSafe(|| {
+                                encode_png_fast(&source, || stop.load(Ordering::Relaxed))
+                            }))
+                            .ok()
+                            .flatten()
+                        };
+                        drop(source);
+                        let _ = reply.send(png);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
 }
 
 impl PendingPng {
     /// Starts encoding `b` in the background.
     fn start(b: Arc<Bitmap>) -> PendingPng {
         let stop = Arc::new(AtomicBool::new(false));
-        let told = Arc::clone(&stop);
-        let source = Arc::clone(&b);
-        let job = match std::thread::Builder::new()
-            .name("snip-png".into())
-            .spawn(move || {
-                // A panic in the encoder leaves the clipboard without its PNG; `catch_panic`
-                // also tells Core's crash handler that it is handled, so Core is not
-                // restarted for it.
-                let png = snip_win::catch_panic(AssertUnwindSafe(|| {
-                    encode_png_fast(&source, || told.load(Ordering::Relaxed))
-                }))
-                .ok()
-                .flatten();
-                drop(source);
-                png
-            }) {
-            Ok(thread) => {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let job = match png_worker() {
+            Some(tx)
+                if tx
+                    .send(PngWork {
+                        source: Arc::clone(&b),
+                        stop: Arc::clone(&stop),
+                        reply,
+                    })
+                    .is_ok() =>
+            {
                 drop(b);
-                PngJob::Encoding(thread)
+                PngJob::Encoding(rx)
             }
-            Err(_) => PngJob::NotStarted(b),
+            _ => PngJob::NotStarted(b),
         };
         PendingPng {
             stop,
@@ -313,7 +351,7 @@ impl PendingPng {
     /// The PNG, waiting for its encoder; empty if it could not be made.
     fn bytes(mut self) -> Vec<u8> {
         let png = match self.job.take() {
-            Some(PngJob::Encoding(thread)) => thread.join().ok().flatten(),
+            Some(PngJob::Encoding(rx)) => rx.recv().ok().flatten(),
             Some(PngJob::NotStarted(b)) => encode_png_fast(&b, || false),
             None => None,
         };

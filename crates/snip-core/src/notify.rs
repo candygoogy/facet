@@ -367,6 +367,14 @@ impl KeptCaptures {
     pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Kept> {
         self.0.iter_mut().find(|e| e.id == id)
     }
+
+    /// Compresses or switches every kept capture's raw bitmap to its saved PNG file while
+    /// idle so a single 4K screenshot does not keep 33 MB of uncompressed BGRA in RAM.
+    pub(crate) fn trim_idle(&mut self) {
+        for entry in &mut self.0 {
+            entry.let_go();
+        }
+    }
 }
 
 /// Shows the notifications. Swappable, so tests never show a real one.
@@ -623,8 +631,9 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
             }
         }
     }
+    let mut tmp = vec![0f32; w * h];
     for _ in 0..3 {
-        box_blur(&mut shadow, w, h, SHADOW_BLUR);
+        box_blur(&mut shadow, &mut tmp, w, h, SHADOW_BLUR);
     }
     let mut out = Bitmap::new(HERO);
     for (i, a) in shadow.iter().enumerate() {
@@ -661,21 +670,42 @@ fn corner_coverage(x: u32, y: u32, w: u32, h: u32) -> f32 {
     (r - dist + 0.5).clamp(0.0, 1.0)
 }
 
-/// One box blur pass of radius `r` over `a` (`w` x `h`), across then down.
-fn box_blur(a: &mut [f32], w: usize, h: usize, r: usize) {
-    let mut tmp = vec![0f32; a.len()];
-    let n = (2 * r + 1) as f32;
+/// One box blur pass of radius `r` over `a` (`w` x `h`), across then down, in `O(w * h)`
+/// using a sliding window sum and caller-supplied scratch buffer `tmp`.
+fn box_blur(a: &mut [f32], tmp: &mut [f32], w: usize, h: usize, r: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let inv_n = 1.0 / (2 * r + 1) as f32;
     for y in 0..h {
         let row = &a[y * w..(y + 1) * w];
-        for x in 0..w {
-            let (lo, hi) = (x.saturating_sub(r), (x + r).min(w - 1));
-            tmp[y * w + x] = row[lo..=hi].iter().sum::<f32>() / n;
+        let dst = &mut tmp[y * w..(y + 1) * w];
+        let mut sum: f32 = row[..=r.min(w - 1)].iter().sum();
+        dst[0] = sum * inv_n;
+        for x in 1..w {
+            if let Some(&add) = row.get(x + r) {
+                sum += add;
+            }
+            if x > r {
+                sum -= row[x - r - 1];
+            }
+            dst[x] = sum * inv_n;
         }
     }
     for x in 0..w {
-        for y in 0..h {
-            let (lo, hi) = (y.saturating_sub(r), (y + r).min(h - 1));
-            a[y * w + x] = (lo..=hi).map(|yy| tmp[yy * w + x]).sum::<f32>() / n;
+        let mut sum = 0.0f32;
+        for yy in 0..=r.min(h - 1) {
+            sum += tmp[yy * w + x];
+        }
+        a[x] = sum * inv_n;
+        for y in 1..h {
+            if y + r < h {
+                sum += tmp[(y + r) * w + x];
+            }
+            if y > r {
+                sum -= tmp[(y - r - 1) * w + x];
+            }
+            a[y * w + x] = sum * inv_n;
         }
     }
 }

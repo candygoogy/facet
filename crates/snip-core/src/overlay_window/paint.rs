@@ -625,6 +625,7 @@ impl State {
                         layer.shown_key = None;
                         marks_presented = Some(Instant::now());
                         presented_marks = true;
+                        w.marks_clean = false;
                         match &changed {
                             Changed::Whole => layer.target.present()?,
                             Changed::Parts(parts) => {

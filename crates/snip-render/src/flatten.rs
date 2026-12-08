@@ -1,7 +1,7 @@
 //! Flattening: the captured picture with its drawings, as one bitmap for the clipboard and
 //! the file.
 
-use snip_draw::Document;
+use snip_draw::{Document, Object};
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use snip_win::WinError;
 
@@ -127,6 +127,32 @@ impl Flattening {
     }
 }
 
+/// [`flatten_parts`] without waiting for the graphics card: paints the drawing over `parts`
+/// now and returns a [`Flattening`] whose [`Flattening::poll`] takes the pixels once the GPU
+/// copy finishes. Skips the intermediate joined off-screen target whenever `parts` has a
+/// single monitor or `doc` contains no [`Object::Blur`].
+pub fn start_flatten_parts(
+    r: &Renderer,
+    parts: &[(&Image, Point)],
+    doc: &Document,
+    out: &Region,
+    keep: Option<ReadBack>,
+) -> Result<Flattening, WinError> {
+    let bounds = bounds_of(out);
+    let size = bounds.size();
+    let (ready, reading) = if size.w == 0 || size.h == 0 {
+        (Some(Bitmap::new(size)), None)
+    } else {
+        let target = paint_parts_into(r, parts, doc, bounds)?;
+        (None, Some(target.start_read_back(keep)?))
+    };
+    Ok(Flattening {
+        ready,
+        reading,
+        out: out.clone(),
+    })
+}
+
 /// [`flatten`] of a picture the graphics card already holds as `parts`, each an image and
 /// where its top-left pixel is in drawing coordinates, drawn opaque (the frozen monitors,
 /// [`Renderer::texture_image`]). The parts are put together, painted over and read back on
@@ -140,10 +166,58 @@ pub fn flatten_parts(
     out: &Region,
 ) -> Result<Bitmap, WinError> {
     let bounds = bounds_of(out);
-    let size = bounds.size();
-    if size.w == 0 || size.h == 0 {
-        return Ok(Bitmap::new(size));
+    let mut work = start_flatten_parts(r, parts, doc, out, None)?;
+    Ok(work.wait()?.unwrap_or_else(|| Bitmap::new(bounds.size())))
+}
+
+/// Paints `parts` + `doc` into one off-screen target covering `bounds`. Only allocates an
+/// intermediate `joined` target when multiple monitor textures must be stitched under a blur.
+fn paint_parts_into(
+    r: &Renderer,
+    parts: &[(&Image, Point)],
+    doc: &Document,
+    bounds: Rect,
+) -> Result<Target, WinError> {
+    if let &[(image, origin)] = parts {
+        return paint_into(r, image.size(), Some(image), doc, origin, bounds);
     }
+    let has_blur = doc.objects().any(|(_, o)| matches!(o, Object::Blur(_)));
+    if !has_blur {
+        let mut target = r.offscreen(bounds.size())?;
+        let mut p = target.begin()?;
+        p.clear([0, 0, 0, 0]);
+        for &(image, at) in parts {
+            let s = image.size();
+            let left = (at.x - bounds.left) as f32;
+            let top = (at.y - bounds.top) as f32;
+            p.bitmap(
+                image,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: s.w as i32,
+                    bottom: s.h as i32,
+                },
+                RectF {
+                    left,
+                    top,
+                    right: left + s.w as f32,
+                    bottom: top + s.h as f32,
+                },
+            );
+        }
+        let view = ViewTransform {
+            scale: 1.0,
+            offset: PointF {
+                x: -bounds.left as f32,
+                y: -bounds.top as f32,
+            },
+        };
+        paint_document(&mut p, None, doc, None, None, view);
+        p.finish()?;
+        return Ok(target);
+    }
+    let size = bounds.size();
     let mut joined = r.offscreen(size)?;
     let mut p = joined.begin()?;
     p.clear([0, 0, 0, 0]);
@@ -173,9 +247,7 @@ pub fn flatten_parts(
         x: bounds.left,
         y: bounds.top,
     };
-    let mut flat = paint(r, size, Some(&picture), doc, origin, bounds)?;
-    cut_to(out, &mut flat);
-    Ok(flat)
+    paint_into(r, size, Some(&picture), doc, origin, bounds)
 }
 
 fn bounds_of(out: &Region) -> Rect {

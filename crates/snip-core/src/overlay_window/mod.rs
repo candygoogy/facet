@@ -505,6 +505,9 @@ struct Window {
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
     veiled: bool,
+    /// The marks swap chain was presented transparent and flushed to DWM on the previous
+    /// normal exit (`clear_marks`), so the next `show()` can skip `veiled` + `wait_for_drawn`.
+    marks_clean: bool,
     /// While `veiled`: the waits for the graphics card to finish the frame that brings the
     /// marks made so far, which ran out ([`paint::UNVEIL_TRIES`]), and how long they took.
     unveil_tries: u32,
@@ -2770,6 +2773,7 @@ impl State {
                 stale: false,
                 fade: None,
                 veiled: false,
+                marks_clean: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
                 signal_taken: false,
@@ -3180,9 +3184,10 @@ impl State {
         // with `paint_hidden()`'s single `Commit()` per window.
         for w in &mut self.windows {
             w.stack.set_dim(if animating { 0.0 } else { 1.0 })?;
-            w.stack.set_marks(0.0)?;
+            let unveil = !w.marks_clean;
+            w.stack.set_marks(if unveil { 0.0 } else { 1.0 })?;
             w.commit_pending = true;
-            w.veiled = true;
+            w.veiled = unveil;
             w.unveil_tries = 0;
             w.unveil_waited = Duration::ZERO;
         }
