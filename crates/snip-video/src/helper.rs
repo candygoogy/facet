@@ -24,7 +24,8 @@ use snip_media::{
     TOO_SHORT, Ticks,
 };
 use snip_render::window::transient;
-use snip_render::{Backend, RecMic, RecordBarState, Renderer, StartBarState};
+use snip_render::{Backend, GameHudOutcome, RecMic, RecordBarState, Renderer, StartBarState};
+use snip_settings::{GameHudMode, Settings};
 use snip_win::{Launch as InstanceLaunch, single_instance};
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WPARAM};
@@ -44,7 +45,9 @@ use crate::clip_window::ClipWindow;
 use crate::border::Border;
 use crate::control_bar::{BarAction, ControlBar, Look, MicSwitch, mic_state, rec_mic};
 use crate::countdown::Countdown;
+use crate::cue::{self, Cue};
 use crate::follow::{self, Follow, Screen, Spot};
+use crate::game_hud::GameHud;
 use crate::link;
 use crate::session::{ALREADY_RUNNING, Cmd, Session};
 
@@ -149,6 +152,21 @@ const LOOK_MS: u32 = 1000;
 /// A recording stopped within this much of [`TOO_SHORT`] may still be too short to keep: its
 /// clip window shows only once the clip is there, so that it never shows only to go.
 const STAND_IN_MARGIN: Ticks = TICKS_PER_SECOND / 10;
+
+/// Formats the active recording shortcut (`extra_record` if configured, else `record`) as
+/// individual keycap labels for the game HUD Start pill.
+fn shortcut_caps_for(settings: &Settings) -> Vec<String> {
+    let shortcut = settings
+        .shortcuts
+        .extra_record
+        .unwrap_or(settings.shortcuts.record);
+    shortcut
+        .to_string()
+        .split('+')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
 
 /// Whether the post-Stop clip review window must be suppressed (neither pre-opened at Stop
 /// nor opened at Finished): always for quiet game recordings, or when a full-screen app is
@@ -510,6 +528,9 @@ struct App {
     countdown: Option<Countdown>,
     border: Option<Border>,
     bar: Option<ControlBar>,
+    game_hud: Option<GameHud>,
+    /// Play the stop chime when the current quiet-game recording ends.
+    game_sound_cue: bool,
     follow: Option<Follow>,
     /// When the recording stopped, until the record bar and the border are gone (the log).
     stopped_at: Option<Instant>,
@@ -575,6 +596,8 @@ impl App {
             countdown: None,
             border: None,
             bar: None,
+            game_hud: None,
+            game_sound_cue: false,
             follow: None,
             stopped_at: None,
             finishing_since: None,
@@ -669,6 +692,9 @@ impl App {
         }
         if let Some(b) = &mut self.bar {
             b.set_theme(dark, accent);
+        }
+        if let Some(h) = &mut self.game_hud {
+            h.repaint();
         }
     }
 
@@ -953,6 +979,8 @@ impl App {
             self.border = None;
             self.bar = None;
             self.countdown = None;
+            self.game_hud = None;
+            self.game_sound_cue = false;
         }
         if !matches!(self.session.state(), RecState::Idle) {
             return VideoReply::Refused {
@@ -1023,7 +1051,8 @@ impl App {
         if self.session.will_review() && self.ahead.is_none() && !self.quitting.waiting() {
             if self.review_suppressed
                 || suppress_review(self.quiet_game(), || {
-                    snip_win::full_screen_game_monitor().is_full_screen_app()
+                    link::settings().recording.game_mode
+                        && snip_win::full_screen_game_monitor().is_full_screen_app()
                 })
             {
                 self.review_suppressed = true;
@@ -1046,7 +1075,8 @@ impl App {
         {
             if self.review_suppressed
                 || suppress_review(self.quiet_game(), || {
-                    snip_win::full_screen_game_monitor().is_full_screen_app()
+                    link::settings().recording.game_mode
+                        && snip_win::full_screen_game_monitor().is_full_screen_app()
                 })
             {
                 self.review_suppressed = true;
@@ -1120,10 +1150,52 @@ impl App {
                 self.windows_leave(now, self.ahead.is_none());
                 self.stop_recorder()
             }
-            (_, RecState::Discarded | RecState::Failed { .. }) => {
+            (_, RecState::Finished { path, .. }) => {
+                if self.game_sound_cue {
+                    cue::play(Cue::Stop);
+                }
+                self.game_sound_cue = false;
+                if let Some(hud) = &mut self.game_hud {
+                    let outcome = if link::data_dir()
+                        .is_some_and(|data| snip_ipc::is_temporary_clip(path, &data))
+                    {
+                        GameHudOutcome::Copied
+                    } else {
+                        GameHudOutcome::Saved
+                    };
+                    hud.finish(outcome, now);
+                }
+                None
+            }
+            (_, RecState::TooShort) => {
+                if self.game_sound_cue {
+                    cue::play(Cue::Stop);
+                }
+                self.game_sound_cue = false;
+                if let Some(hud) = &mut self.game_hud {
+                    hud.finish(GameHudOutcome::TooShort, now);
+                }
+                None
+            }
+            (_, RecState::Failed { .. }) => {
                 self.windows_leave(now, true);
-                let keep = matches!(after, RecState::Failed { .. });
-                self.end_recorder(keep);
+                self.end_recorder(true);
+                if self.game_sound_cue {
+                    cue::play(Cue::Stop);
+                }
+                self.game_sound_cue = false;
+                if let Some(hud) = &mut self.game_hud {
+                    hud.finish(GameHudOutcome::Stopped, now);
+                }
+                None
+            }
+            (_, RecState::Discarded) => {
+                self.windows_leave(now, true);
+                self.end_recorder(false);
+                self.game_sound_cue = false;
+                if let Some(hud) = &mut self.game_hud {
+                    hud.finish(GameHudOutcome::Discarded, now);
+                }
                 None
             }
             _ => None,
@@ -1136,12 +1208,42 @@ impl App {
         let job = self.job.clone()?;
         self.away = false;
         if job.quiet_game {
-            self.geo = None;
+            self.geo = geo_of(&job);
             self.follow = None;
             self.border = None;
             self.countdown = None;
             self.bar = None;
+            let settings = link::settings();
+            self.game_sound_cue = settings.recording.game_sound_cue;
+            if self.game_sound_cue {
+                cue::play(Cue::Start);
+            }
+            self.game_hud = match settings.recording.game_hud {
+                GameHudMode::Indicator | GameHudMode::Toast => self.geo.and_then(|g| {
+                    let keep_dot = settings.recording.game_hud == GameHudMode::Indicator;
+                    match GameHud::new(
+                        &self.renderer,
+                        g.screen.monitor,
+                        g.screen.scale_percent,
+                        shortcut_caps_for(&settings),
+                        keep_dot,
+                        self.look.animate,
+                    ) {
+                        Ok(mut hud) => {
+                            hud.start(now);
+                            Some(hud)
+                        }
+                        Err(e) => {
+                            warn!("no game hud: {e}");
+                            None
+                        }
+                    }
+                }),
+                GameHudMode::Off => None,
+            };
         } else {
+            self.game_hud = None;
+            self.game_sound_cue = false;
             self.geo = geo_of(&job);
             if let Target::Window { hwnd, .. } = job.target {
                 self.follow = Follow::start(hwnd);
@@ -1235,7 +1337,7 @@ impl App {
                 Some(Cmd::Failed(StopReason::EncoderFailed))
             }
         };
-        if !quiet_game && follow_up.is_none() {
+        if (!quiet_game || self.game_hud.is_some()) && follow_up.is_none() {
             self.frame();
         }
         follow_up
@@ -1344,6 +1446,9 @@ impl App {
         let state = self.bar_state();
         if let Some(b) = &mut self.bar {
             b.set_state(state, now);
+        }
+        if let Some(h) = &mut self.game_hud {
+            h.set_paused(paused, now);
         }
     }
 
@@ -1596,6 +1701,7 @@ impl App {
         self.countdown.as_ref().is_some_and(|c| c.needs_frame(now))
             || self.border.as_ref().is_some_and(|b| b.needs_frame(now))
             || self.bar.as_ref().is_some_and(|b| b.needs_frame(now))
+            || self.game_hud.as_ref().is_some_and(|h| h.needs_frame(now))
             || self.clip_windows().any(|c| c.needs_frame(now))
     }
 
@@ -1609,6 +1715,7 @@ impl App {
         [
             tick,
             self.bar.as_ref().and_then(ControlBar::next_due),
+            self.game_hud.as_ref().and_then(|h| h.next_due(now)),
             self.idle_exit,
             // The recording's progress (the microphone's state) is looked at twice a second.
             matches!(self.rec, Rec::Running(_)).then(|| now + SECOND / 2),
@@ -1665,6 +1772,13 @@ impl App {
             && let Err(e) = b.frame(&self.renderer, now, elapsed, mic_peak)
         {
             warn!("record bar: {e}");
+            failed = true;
+        }
+        if let Some(h) = &mut self.game_hud
+            && h.needs_frame(now)
+            && let Err(e) = h.frame(now, self.look.dark)
+        {
+            warn!("game hud: {e}");
             failed = true;
         }
         if let Some(job_at) = self.job_at
@@ -1735,6 +1849,13 @@ impl App {
             .is_some_and(|c| !c.usable_with(renderer))
         {
             self.countdown = None;
+        }
+        if self
+            .game_hud
+            .as_ref()
+            .is_some_and(|h| !h.usable_with(renderer))
+        {
+            self.game_hud = None;
         }
         if self.bar.as_ref().is_some_and(|b| !b.usable_with(renderer)) {
             // One made during the countdown waits hidden, as the one it replaces did.
@@ -1813,6 +1934,7 @@ impl App {
             && self.countdown.as_ref().is_none_or(|c| !c.running())
             && self.border.as_ref().is_none_or(|b| b.gone(now))
             && self.bar.as_ref().is_none_or(|b| b.gone(now))
+            && self.game_hud.as_ref().is_none_or(|h| h.is_gone(now))
             && temp_work_running() == 0
             && notices_open() == 0
     }
@@ -1835,6 +1957,7 @@ impl App {
             && self.border.as_ref().is_none_or(|b| b.gone(now))
             && self.bar.as_ref().is_none_or(|b| b.gone(now))
             && self.countdown.as_ref().is_none_or(|c| !c.running())
+            && self.game_hud.as_ref().is_none_or(|h| h.is_gone(now))
     }
 
     /// The loop ended: anything still recording is finished and kept.
@@ -1846,6 +1969,11 @@ impl App {
         self.bar = None;
         self.border = None;
         self.countdown = None;
+        if let Some(h) = &mut self.game_hud {
+            h.hide();
+        }
+        self.game_hud = None;
+        self.game_sound_cue = false;
         self.follow = None;
         self.ahead = None;
         self.clips.clear();
@@ -2137,6 +2265,20 @@ mod tests {
         assert!(!should_review_ahead(TOO_SHORT - 1));
         assert!(should_review_ahead(TOO_SHORT));
         assert!(should_review_ahead(TOO_SHORT + STAND_IN_MARGIN));
+    }
+
+    #[test]
+    fn shortcut_caps_uses_extra_record_when_set_else_record() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            shortcut_caps_for(&settings),
+            vec!["Win".to_owned(), "Shift".to_owned(), "R".to_owned()]
+        );
+        settings.shortcuts.extra_record = Some("Alt+F9".parse().unwrap());
+        assert_eq!(
+            shortcut_caps_for(&settings),
+            vec!["Alt".to_owned(), "F9".to_owned()]
+        );
     }
 
     #[test]
