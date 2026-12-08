@@ -4,6 +4,8 @@
 //! frozen picture of them can only be selected once they are gone.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::Threading::{
@@ -12,8 +14,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-use windows::core::PWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, SPI_GETCLIENTAREAANIMATION,
+    SPI_SETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
+use windows::core::{BOOL, PWSTR};
 
 /// A shell surface, by the program that draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,18 +35,42 @@ pub enum ShellSurface {
 }
 
 impl ShellSurface {
+    const SURFACES: [(&'static str, ShellSurface); 4] = [
+        ("StartMenuExperienceHost.exe", ShellSurface::Start),
+        ("SearchHost.exe", ShellSurface::Search),
+        ("ShellExperienceHost.exe", ShellSurface::ShellExperience),
+        ("ShellHost.exe", ShellSurface::ShellHost),
+    ];
+
     /// The surface a program file named `image` (a file name, any case) draws; `None` for
     /// every other program, Explorer (the taskbar, the desktop) among them.
     pub fn from_image(image: &str) -> Option<ShellSurface> {
-        const SURFACES: [(&str, ShellSurface); 4] = [
-            ("StartMenuExperienceHost.exe", ShellSurface::Start),
-            ("SearchHost.exe", ShellSurface::Search),
-            ("ShellExperienceHost.exe", ShellSurface::ShellExperience),
-            ("ShellHost.exe", ShellSurface::ShellHost),
-        ];
-        SURFACES
+        Self::SURFACES
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(image))
+            .map(|(_, s)| *s)
+    }
+
+    /// Matches a UTF-16 full path or file name against the known ASCII shell executables
+    /// without allocating a `String`.
+    fn from_path_utf16(path: &[u16]) -> Option<ShellSurface> {
+        let file = match path
+            .iter()
+            .rposition(|&u| u == u16::from(b'\\') || u == u16::from(b'/'))
+        {
+            Some(pos) => &path[pos + 1..],
+            None => path,
+        };
+        Self::SURFACES
+            .iter()
+            .find(|(name, _)| {
+                let bytes = name.as_bytes();
+                file.len() == bytes.len()
+                    && file
+                        .iter()
+                        .zip(bytes)
+                        .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+            })
             .map(|(_, s)| *s)
     }
 
@@ -86,9 +115,7 @@ pub fn shell_surface_of(hwnd: isize) -> Option<ShellSurface> {
         )
     }
     .ok()?;
-    let path = String::from_utf16_lossy(buf.get(..len as usize)?);
-    let file = path.rsplit(['\\', '/']).next()?;
-    ShellSurface::from_image(file)
+    ShellSurface::from_path_utf16(buf.get(..len as usize)?)
 }
 
 /// Whether Win, Ctrl or Alt is down now (Windows' own key state): an Esc sent then would be
@@ -132,6 +159,122 @@ pub fn send_escape_to_shell(shell: isize) -> Option<isize> {
     Some(foreground())
 }
 
+#[derive(Debug, Default)]
+struct SuppressState {
+    count: usize,
+}
+
+impl SuppressState {
+    const fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    fn acquire(
+        &mut self,
+        read: impl FnOnce() -> Option<bool>,
+        write: impl FnOnce(bool) -> bool,
+    ) -> bool {
+        if self.count > 0 {
+            self.count = self.count.saturating_add(1);
+            return true;
+        }
+        if read() != Some(true) {
+            return false;
+        }
+        if !write(false) {
+            return false;
+        }
+        self.count = 1;
+        true
+    }
+
+    fn release(&mut self, write: impl FnOnce(bool) -> bool) {
+        if self.count == 0 {
+            return;
+        }
+        self.count -= 1;
+        if self.count == 0 {
+            let _ = write(true);
+        }
+    }
+
+    fn is_suppressed(&self) -> bool {
+        self.count > 0
+    }
+}
+
+static ANIM_SUPPRESS: Mutex<SuppressState> = Mutex::new(SuppressState::new());
+static ANIM_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+fn read_client_area_animation() -> Option<bool> {
+    let mut on = BOOL(0);
+    // SAFETY: `SPI_GETCLIENTAREAANIMATION` writes one `BOOL` to `pvParam`, and `on` is a valid
+    // live local for the duration of the call.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()
+    .map(|()| on.as_bool())
+}
+
+fn write_client_area_animation(enabled: bool) -> bool {
+    let param = enabled.then(|| core::ptr::without_provenance_mut(1));
+    // SAFETY: `SPI_SETCLIENTAREAANIMATION` takes its `BOOL` value directly in `pvParam`
+    // (`None` for `FALSE`, `1` for `TRUE`), not as a dereferenced pointer; `fWinIni = 0` keeps
+    // the change in memory without writing the registry or broadcasting `WM_SETTINGCHANGE`.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETCLIENTAREAANIMATION,
+            0,
+            param,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+}
+
+/// RAII guard that temporarily disables Windows' in-memory client-area animations
+/// (`SPI_SETCLIENTAREAANIMATION` with `fWinIni = 0`) and restores them when the last active
+/// guard drops.
+#[derive(Debug)]
+pub struct ClientAreaAnimationGuard {
+    _private: (),
+}
+
+impl Drop for ClientAreaAnimationGuard {
+    fn drop(&mut self) {
+        let mut state = crate::lock(&ANIM_SUPPRESS);
+        state.release(write_client_area_animation);
+        ANIM_SUPPRESSED.store(state.is_suppressed(), Ordering::Release);
+    }
+}
+
+/// Temporarily turns off Windows' client-area animation setting (`SPI_SETCLIENTAREAANIMATION`,
+/// in memory only: `fWinIni = 0`, no registry write and no `WM_SETTINGCHANGE` broadcast) while
+/// dismissing a shell surface. Returns `None` when animations are already off, unreadable, or
+/// cannot be changed; otherwise returns a guard that restores animations when the last active
+/// guard drops.
+pub fn suppress_client_area_animation() -> Option<ClientAreaAnimationGuard> {
+    let mut state = crate::lock(&ANIM_SUPPRESS);
+    if state.acquire(read_client_area_animation, write_client_area_animation) {
+        ANIM_SUPPRESSED.store(state.is_suppressed(), Ordering::Release);
+        Some(ClientAreaAnimationGuard { _private: () })
+    } else {
+        None
+    }
+}
+
+/// Whether a [`ClientAreaAnimationGuard`] is currently suppressing Windows' client-area
+/// animation setting.
+pub(crate) fn is_client_area_animation_suppressed() -> bool {
+    ANIM_SUPPRESSED.load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +301,126 @@ mod tests {
         for other in ["explorer.exe", "notepad.exe", "StartMenuExperienceHost", ""] {
             assert_eq!(ShellSurface::from_image(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn utf16_path_matching_avoids_allocation_and_matches_case_insensitively() {
+        let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(
+            ShellSurface::from_path_utf16(&to_u16(
+                r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost\StartMenuExperienceHost.exe"
+            )),
+            Some(ShellSurface::Start)
+        );
+        assert_eq!(
+            ShellSurface::from_path_utf16(&to_u16("C:/Windows/System32/SEARCHHOST.EXE")),
+            Some(ShellSurface::Search)
+        );
+        assert_eq!(
+            ShellSurface::from_path_utf16(&to_u16("ShellHost.exe")),
+            Some(ShellSurface::ShellHost)
+        );
+        for other in [
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\ShellHost.exe\",
+            "ShellHost.exé",
+            "",
+        ] {
+            assert_eq!(
+                ShellSurface::from_path_utf16(&to_u16(other)),
+                None,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn suppress_state_refcounts_overlapping_guards() {
+        let mut state = SuppressState::new();
+        let mut reads = 0usize;
+        let mut writes = Vec::new();
+
+        assert!(state.acquire(
+            || {
+                reads += 1;
+                Some(true)
+            },
+            |enabled| {
+                writes.push(enabled);
+                true
+            },
+        ));
+        assert!(state.is_suppressed());
+        assert_eq!(reads, 1);
+        assert_eq!(writes, vec![false]);
+
+        assert!(state.acquire(
+            || {
+                reads += 1;
+                Some(true)
+            },
+            |enabled| {
+                writes.push(enabled);
+                true
+            },
+        ));
+        assert!(state.is_suppressed());
+        assert_eq!(reads, 1);
+        assert_eq!(writes, vec![false]);
+
+        state.release(|enabled| {
+            writes.push(enabled);
+            true
+        });
+        assert!(state.is_suppressed());
+        assert_eq!(writes, vec![false]);
+
+        state.release(|enabled| {
+            writes.push(enabled);
+            true
+        });
+        assert!(!state.is_suppressed());
+        assert_eq!(writes, vec![false, true]);
+    }
+
+    #[test]
+    fn suppress_state_skips_when_already_off_or_unreadable() {
+        for initial in [Some(false), None] {
+            let mut state = SuppressState::new();
+            let mut writes = Vec::new();
+
+            assert!(!state.acquire(
+                || initial,
+                |enabled| {
+                    writes.push(enabled);
+                    true
+                },
+            ));
+            assert!(!state.is_suppressed());
+            assert!(writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn suppress_state_stays_inactive_on_write_failure() {
+        let mut state = SuppressState::new();
+        let mut writes = Vec::new();
+
+        assert!(!state.acquire(
+            || Some(true),
+            |enabled| {
+                writes.push(enabled);
+                false
+            },
+        ));
+        assert!(!state.is_suppressed());
+        assert_eq!(writes, vec![false]);
+
+        state.release(|enabled| {
+            writes.push(enabled);
+            true
+        });
+        assert!(!state.is_suppressed());
+        assert_eq!(writes, vec![false]);
     }
 }

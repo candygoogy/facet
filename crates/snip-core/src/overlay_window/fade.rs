@@ -48,7 +48,8 @@ impl State {
         let Some(mut session) = self.end_session() else {
             return;
         };
-        let fade = fades_out(how, &result, session.animations, self.record_fades);
+        let fade = !session.windows_hidden
+            && fades_out(how, &result, session.animations, self.record_fades);
         if let Some(frozen) = session.frozen.take() {
             self.result = Some((result, frozen));
         }
@@ -221,6 +222,8 @@ impl State {
     fn end_session(&mut self) -> Option<Session> {
         let mut session = self.session.take()?;
         self.last_hidden_scan_clear = session.hidden_scan_clear;
+        // Restore client-area animations at once instead of holding them across the exit fade.
+        session.shell_anim = None;
         self.end_slow_pointer();
         self.hover_watch = None;
         // Its words go with it; a result still to come is dropped.

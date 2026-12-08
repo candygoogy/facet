@@ -673,3 +673,110 @@ fn capture_changed_and_cancel_mode_clear_active_press() {
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 }
+
+#[test]
+fn shell_anim_hold_tracks_settle_deadline_and_drops_guard_immediately() {
+    use super::shell::{ANIMATION_SETTLE, ShellAnimHold};
+
+    struct MockGuard(Rc<Cell<bool>>);
+    impl Drop for MockGuard {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let dropped = Rc::new(Cell::new(false));
+    let t0 = Instant::now();
+    let mut hold = ShellAnimHold::while_dismissing(MockGuard(Rc::clone(&dropped)));
+
+    // While dismissing: no deadline yet, never ready to release.
+    assert!(!hold.ready_to_release(t0));
+    assert!(!hold.ready_to_release(t0 + Duration::from_secs(10)));
+    assert_eq!(hold.remaining_ms(t0), None);
+    assert!(!dropped.get());
+
+    // After settle_from: not ready before ANIMATION_SETTLE, ready at ANIMATION_SETTLE.
+    hold.settle_from(t0);
+    let before_deadline = t0 + (ANIMATION_SETTLE - Duration::from_millis(1));
+    let just_before = t0 + (ANIMATION_SETTLE - Duration::from_micros(100));
+    let at_deadline = t0 + ANIMATION_SETTLE;
+    assert!(!hold.ready_to_release(t0));
+    assert!(!hold.ready_to_release(before_deadline));
+    assert!(hold.ready_to_release(at_deadline));
+    assert!(hold.ready_to_release(at_deadline + Duration::from_millis(25)));
+
+    assert!(hold.remaining_ms(t0).is_some_and(|ms| ms >= 1));
+    assert_eq!(hold.remaining_ms(just_before), Some(1));
+    assert_eq!(hold.remaining_ms(at_deadline), Some(1));
+    assert!(!dropped.get());
+
+    // Dropping the hold drops the inner guard immediately.
+    drop(hold);
+    assert!(dropped.get());
+}
+
+#[test]
+fn begin_shell_entrance_unveils_and_starts_dim_fade_after_shell_hold() {
+    let mut overlay = overlay_for_focus(Activation::Focused, false);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.session.as_mut().unwrap().stage = Stage::Before;
+        st.session.as_mut().unwrap().animations = true;
+        st.windows[0].veiled = true;
+        st.windows[0].fade = None;
+        st.windows[0].stale = true;
+        st.paint().unwrap();
+        assert!(
+            st.windows[0].veiled,
+            "marks must stay veiled while Stage::Before holds entrance for a shell surface"
+        );
+        assert!(
+            st.windows[0].fade.is_none(),
+            "dim entrance fade must not start while Stage::Before holds entrance"
+        );
+    }
+    let now = Instant::now();
+    overlay.state.borrow_mut().begin_shell_entrance(now);
+    {
+        let st = overlay.state.borrow();
+        assert!(matches!(
+            st.session.as_ref().unwrap().stage,
+            Stage::Entering { .. }
+        ));
+        assert!(
+            !st.windows[0].veiled,
+            "begin_shell_entrance must unveil the capture bar once the shell surface is gone"
+        );
+        assert!(
+            st.windows[0].fade.is_some(),
+            "begin_shell_entrance must kick off the dim entrance fade"
+        );
+    }
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn closing_while_windows_hidden_skips_exit_fade() {
+    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+    {
+        let mut st = overlay.state.borrow_mut();
+        let s = st.session.as_mut().unwrap();
+        s.animations = true;
+        s.windows_hidden = true;
+        s.post_show_pending = true;
+    }
+    overlay
+        .state
+        .borrow_mut()
+        .close_as(OverlayResult::Cancelled, Closing::User);
+    {
+        let st = overlay.state.borrow();
+        assert!(st.session.is_none());
+        assert!(
+            st.exit.is_none(),
+            "cancelling while windows are still hidden must hide at once without an invisible exit fade"
+        );
+    }
+    settle_frames(&mut overlay);
+}

@@ -94,7 +94,8 @@ mod scan;
 mod shell;
 mod slow_pointer;
 use shell::{
-    DismissMethod, DismissStep, DismissView, Handover, ShellCheck, ShellDismiss, dismiss_step,
+    DismissMethod, DismissStep, DismissView, Handover, ShellAnimHold, ShellCheck, ShellDismiss,
+    dismiss_step,
 };
 mod access_keys;
 mod toolbar_keys;
@@ -1323,6 +1324,14 @@ struct Session {
     /// The dismissal of a shell surface (Start, Search...) the overlay opened under
     /// ([`State::on_shell_timer`]).
     shell: ShellCheck,
+    /// Temporary suppression of Windows' client-area animations while a shell surface closes.
+    shell_anim: Option<ShellAnimHold>,
+    /// True while overlay windows stay hidden waiting for shortcut modifiers to release over
+    /// a shell surface (avoids live Acrylic double-compositing over the frozen picture).
+    windows_hidden: bool,
+    /// True when post-show work (`prepare_bars`, `start_slow_pointer`, `scan_hidden`) was
+    /// deferred alongside `windows_hidden` so `Esc` can go immediately after `SetWindowPos`.
+    post_show_pending: bool,
     /// After that dismissal brought the overlay in front, while the shell hands the
     /// foreground back; ended by [`shell::HANDOVER_GRACE`] or the user's first press or key.
     handover: Option<Handover>,
@@ -3100,6 +3109,21 @@ impl State {
         } else {
             MagneticState::default()
         };
+        let unfocused = activation == Activation::Unfocused;
+        let shell_before =
+            (!unfocused && !self.test_mode && DismissMethod::from_env() != DismissMethod::Off)
+                .then(|| {
+                    let fg_before = (self.foreground)();
+                    (fg_before != 0)
+                        .then(|| snip_win::shell_surface_of(fg_before))
+                        .flatten()
+                })
+                .flatten();
+        // When opening under a shell surface (Start, Search, Quick Settings), hold the dim
+        // and capture bar back at Stage::Before until the live surface snaps away, so the
+        // entire desktop including the frozen shell surface dims together instead of leaving
+        // a bright cutout that pops dark.
+        let defer_entrance = shell_before.is_some();
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
             frozen: Some(frozen),
@@ -3152,7 +3176,7 @@ impl State {
             highlight_timing: HighlightTiming::default(),
             highlight_whole: 0,
             highlight_shown: None,
-            stage: if animating {
+            stage: if animating || defer_entrance {
                 Stage::Before
             } else {
                 Stage::Settled
@@ -3170,6 +3194,9 @@ impl State {
             _priority: priority,
             gpu_priority_before,
             shell: ShellCheck::Idle,
+            shell_anim: None,
+            windows_hidden: false,
+            post_show_pending: false,
             handover: None,
             cursor_trap: (activation == Activation::Unfocused).then(cursor_trap::CursorTrap::new),
             last_pointer: cursor,
@@ -3183,8 +3210,12 @@ impl State {
         // appears ([`Window::veiled`]). `commit_pending` coalesces these property updates
         // with `paint_hidden()`'s single `Commit()` per window.
         for w in &mut self.windows {
-            w.stack.set_dim(if animating { 0.0 } else { 1.0 })?;
-            let unveil = !w.marks_clean;
+            w.stack.set_dim(if animating || defer_entrance {
+                0.0
+            } else {
+                1.0
+            })?;
+            let unveil = defer_entrance || !w.marks_clean;
             w.stack.set_marks(if unveil { 0.0 } else { 1.0 })?;
             w.commit_pending = true;
             w.veiled = unveil;
@@ -3199,69 +3230,145 @@ impl State {
         if let Some(s) = &mut self.session {
             s.pacing = animating.then(FramePacing::default);
         }
-        let mut focus_window = self.windows.first().map(|w| w.hwnd);
-        let unfocused = activation == Activation::Unfocused;
+        let focus_window = self
+            .windows
+            .iter()
+            .find(|w| w.monitor.id == monitor.id)
+            .or_else(|| self.windows.first())
+            .map(|w| w.hwnd);
         let showing = Instant::now();
-        let show_flags = if unfocused {
-            SWP_SHOWWINDOW | SWP_NOACTIVATE
-        } else {
-            SWP_SHOWWINDOW
-        };
-        for w in &mut self.windows {
-            set_no_activate(w.hwnd, unfocused);
-            let b = w.monitor.bounds;
-            if !self.test_mode {
-                // SAFETY: our own window.
-                unsafe {
-                    SetWindowPos(
-                        w.hwnd,
-                        Some(HWND_TOPMOST),
-                        b.left,
-                        b.top,
-                        b.right - b.left,
-                        b.bottom - b.top,
-                        show_flags,
-                    )
-                }
-                .map_err(win("SetWindowPos"))?;
-            }
-            if w.monitor.id == monitor.id {
-                focus_window = Some(w.hwnd);
-            }
-        }
-        // Now the dim rises: the next frames paint both layers, and the compositor fades the
-        // dim in as each window has presented them ([`State::paint_windows`]).
-        if let Some(s) = self.session.as_mut()
-            && s.stage == Stage::Before
+        // When opening over a shell surface while shortcut modifiers (Win/Ctrl/Alt) are still
+        // held, keep the already-painted overlay windows hidden until the modifiers release
+        // and Esc is about to go: showing the frozen Start/Search picture behind live Start
+        // causes its translucent Acrylic backdrop to double-composite and brighten for the
+        // entire key-hold duration.
+        let mut deferred_show = false;
+        if defer_entrance
+            && snip_win::shortcut_modifiers_held()
+            && let Some(target) = focus_window
         {
-            s.stage = Stage::Entering { since: now };
+            // SAFETY: our own window; hidden windows still receive WM_TIMER.
+            if unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) } != 0 {
+                deferred_show = true;
+                if let Some(s) = self.session.as_mut() {
+                    s.activation = Activation::Unfocused;
+                    s.shown_over = (self.foreground)();
+                    s.shell = ShellCheck::Pending {
+                        target: target.0 as isize,
+                    };
+                    s.windows_hidden = true;
+                    s.post_show_pending = true;
+                }
+                info!(
+                    surface = shell_before.map(snip_win::ShellSurface::name),
+                    "overlay: keeping windows hidden until shortcut modifiers release over shell surface"
+                );
+            }
         }
-        let foreground_at = Instant::now();
-        // Over a full-screen program the focus stays with it: taking it would minimise it.
-        let had_focus = focus_window
-            .filter(|_| !unfocused && !self.test_mode)
-            .is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
-        if !unfocused {
-            // Free any cursor clip rectangle left by a full-screen game even if it has not
-            // processed WM_ACTIVATE(WA_INACTIVE) on this frame yet.
-            (self.free_clip)();
+        let mut foreground_at = showing;
+        let mut hold_entrance = deferred_show;
+        if !deferred_show {
+            let mut shell_anim = shell_before.and_then(|_| {
+                snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
+            });
+            let show_flags = if unfocused {
+                SWP_SHOWWINDOW | SWP_NOACTIVATE
+            } else {
+                SWP_SHOWWINDOW
+            };
+            for w in &mut self.windows {
+                set_no_activate(w.hwnd, unfocused);
+                let b = w.monitor.bounds;
+                if !self.test_mode {
+                    // SAFETY: our own window.
+                    unsafe {
+                        SetWindowPos(
+                            w.hwnd,
+                            Some(HWND_TOPMOST),
+                            b.left,
+                            b.top,
+                            b.right - b.left,
+                            b.bottom - b.top,
+                            show_flags,
+                        )
+                    }
+                    .map_err(win("SetWindowPos"))?;
+                }
+            }
+            foreground_at = Instant::now();
+            // Over a full-screen program the focus stays with it: taking it would minimise it.
+            let had_focus = focus_window
+                .filter(|_| !unfocused && !self.test_mode)
+                .is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
+            if !unfocused {
+                // Free any cursor clip rectangle left by a full-screen game even if it has not
+                // processed WM_ACTIVATE(WA_INACTIVE) on this frame yet.
+                (self.free_clip)();
+            }
+            if let Some(s) = self.session.as_mut() {
+                s.had_focus = had_focus;
+                s.shown_over = (self.foreground)();
+                // Refused the foreground it asked for: a shell surface (Start...) may be up,
+                // above the overlay. The timer's first tick looks, off the first frame's path.
+                if !had_focus
+                    && !unfocused
+                    && !self.test_mode
+                    && let Some(target) = focus_window
+                {
+                    s.shell = ShellCheck::Pending {
+                        target: target.0 as isize,
+                    };
+                    s.shell_anim = shell_anim.take();
+                    // SAFETY: our own window; no callback, so WM_TIMER is posted to it. If it
+                    // fails, the overlay stays as before, its keys from the hook.
+                    if unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) }
+                        == 0
+                    {
+                        s.shell = ShellCheck::Idle;
+                        s.shell_anim = None;
+                    } else {
+                        hold_entrance = defer_entrance;
+                    }
+                } else if let Some(mut hold) = shell_anim.take()
+                    && let Some(target) = focus_window
+                {
+                    let settle_now = Instant::now();
+                    hold.settle_from(settle_now);
+                    let ms = hold.remaining_ms(settle_now).unwrap_or(1);
+                    s.shell_anim = Some(hold);
+                    // SAFETY: our own window; no callback, so WM_TIMER is posted to it.
+                    if unsafe { SetTimer(Some(target), SHELL_TIMER, ms, None) } == 0 {
+                        s.shell_anim = None;
+                    } else {
+                        info!(
+                            surface = shell_before.map(snip_win::ShellSurface::name),
+                            settle_ms = ms,
+                            "overlay: suppressed client-area animations for direct shell-surface dismissal"
+                        );
+                    }
+                }
+            }
         }
-        if let Some(s) = self.session.as_mut() {
-            s.had_focus = had_focus;
-            s.shown_over = (self.foreground)();
-            // Refused the foreground it asked for: a shell surface (Start...) may be up,
-            // above the overlay. The timer's first tick looks, off the first frame's path.
-            if !had_focus
-                && !unfocused
-                && !self.test_mode
-                && let Some(target) = focus_window
+        // Now the dim rises (unless held at Stage::Before while a shell surface dismisses):
+        // the next frames paint both layers, and the compositor fades the dim in as each
+        // window has presented them ([`State::paint_windows`]).
+        if !hold_entrance {
+            let mut snap_dim = false;
+            if let Some(s) = self.session.as_mut()
+                && s.stage == Stage::Before
             {
-                s.shell = ShellCheck::Pending {
-                    target: target.0 as isize,
-                };
-                // SAFETY: our own window; no callback, so WM_TIMER is posted to it. If it
-                // fails, the overlay stays as before, its keys from the hook.
-                unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) };
+                if s.animations {
+                    s.stage = Stage::Entering { since: now };
+                } else {
+                    s.stage = Stage::Settled;
+                    snap_dim = true;
+                }
+            }
+            if snap_dim {
+                for w in &mut self.windows {
+                    w.stack.set_dim(1.0)?;
+                    w.commit_pending = true;
+                }
             }
         }
         let foreground_done = Instant::now();
@@ -3288,7 +3395,7 @@ impl State {
             self.apply(outcome);
         }
         self.has_shown = true;
-        if self.session.is_some() {
+        if self.session.is_some() && !deferred_show {
             self.paint()?;
             let present = self.presenting;
             let painted = foreground_done.elapsed();
@@ -3302,21 +3409,7 @@ impl State {
             // Now the windows show: made ahead, the menu's first frame and the toolbar's do
             // not wait for their backdrops. In live sessions defer this via a posted message
             // so Frame 1 and any immediate pointer input are never held up by bar warm-up.
-            if self.test_mode {
-                if let Err(e) = self.prepare_bars() {
-                    info!("overlay: preparing the bars failed: {e}");
-                }
-            } else if let Some(first) = self.windows.first() {
-                // SAFETY: posting to our own live window on this thread.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(first.hwnd),
-                        WM_OVERLAY_PREPARE_BARS,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-            }
+            self.schedule_prepare_bars();
             let ms =
                 |from: Instant, to: Instant| snip_capture::ms(to.saturating_duration_since(from));
             let steps = ShowSteps {
@@ -3976,9 +4069,26 @@ impl State {
         };
         let now = Instant::now();
         let mut notify_activation: Option<Activation> = None;
+        let mut pending_surface = false;
         let mut d = match s.shell {
             ShellCheck::Idle => {
-                stop();
+                if let Some(hold) = &s.shell_anim {
+                    if hold.ready_to_release(now) {
+                        s.shell_anim = None;
+                        stop();
+                    } else if let Some(ms) = hold.remaining_ms(now) {
+                        // SAFETY: our own window; no callback, so WM_TIMER is posted to it.
+                        if unsafe { SetTimer(Some(hwnd), SHELL_TIMER, ms, None) } == 0 {
+                            s.shell_anim = None;
+                            stop();
+                        }
+                    } else {
+                        s.shell_anim = None;
+                        stop();
+                    }
+                } else {
+                    stop();
+                }
                 return;
             }
             ShellCheck::Pending { target } => {
@@ -3993,8 +4103,28 @@ impl State {
                             "overlay: over a shell surface; dismissal off"
                         );
                     }
+                    let was_hidden = s.windows_hidden;
                     s.shell = ShellCheck::Idle;
+                    s.shell_anim = None;
                     stop();
+                    if was_hidden {
+                        self.reveal_deferred_windows();
+                        if !ours && !self.test_mode && snip_win::try_foreground(target).ours {
+                            if let Some(s) = self.session.as_mut() {
+                                s.had_focus = true;
+                                if s.activation != Activation::Focused {
+                                    s.activation = Activation::Focused;
+                                    notify_activation = Some(Activation::Focused);
+                                }
+                            }
+                            self.begin_shell_entrance(now);
+                            if let Some(activation) = notify_activation {
+                                self.notify_activation(activation);
+                            }
+                            return;
+                        }
+                    }
+                    self.begin_shell_entrance(now);
                     if !ours {
                         // Refused the foreground over a non-shell window (e.g. an elevated
                         // app or game): hand keys to the hook right away instead of waiting
@@ -4003,9 +4133,15 @@ impl State {
                     }
                     return;
                 };
+                if !s.windows_hidden && s.shell_anim.is_none() {
+                    s.shell_anim = snip_win::suppress_client_area_animation()
+                        .map(ShellAnimHold::while_dismissing);
+                }
                 info!(
                     surface = surface.name(),
                     ?method,
+                    anim_suppressed = s.shell_anim.is_some(),
+                    windows_hidden = s.windows_hidden,
                     "overlay: opened under a shell surface; dismissing it"
                 );
                 // Its keys come from the hook until it is in front ([`watch_step`]'s
@@ -4015,6 +4151,7 @@ impl State {
                     notify_activation = Some(Activation::Unfocused);
                 }
                 s.shown_over = foreground;
+                pending_surface = true;
                 ShellDismiss {
                     surface,
                     method,
@@ -4029,7 +4166,9 @@ impl State {
             }
             ShellCheck::Running(d) => d,
         };
-        let shell = !ours && foreground != 0 && snip_win::shell_surface_of(foreground).is_some();
+        let windows_hidden = s.windows_hidden;
+        let shell = pending_surface
+            || (!ours && foreground != 0 && snip_win::shell_surface_of(foreground).is_some());
         if !shell && d.gone.is_none() {
             d.gone = Some(now);
         }
@@ -4045,9 +4184,24 @@ impl State {
             modifiers: snip_win::shortcut_modifiers_held(),
         };
         let mut step = dismiss_step(view);
+        if windows_hidden && step == DismissStep::TakeForeground && shell && view.modifiers {
+            // Keep overlay windows hidden while shortcut modifiers are still held over the
+            // shell surface; trying to focus a hidden window cannot succeed anyway.
+            step = DismissStep::Wait;
+        }
         match step {
             DismissStep::Wait | DismissStep::Done | DismissStep::GiveUp => {}
             DismissStep::TakeForeground => {
+                if shell
+                    && let Some(s) = self.session.as_mut()
+                    && s.shell_anim.is_none()
+                {
+                    s.shell_anim = snip_win::suppress_client_area_animation()
+                        .map(ShellAnimHold::while_dismissing);
+                }
+                if windows_hidden {
+                    self.reveal_deferred_windows();
+                }
                 let t = snip_win::try_foreground(d.target);
                 d.focus_tries += 1;
                 d.last_try = Some(t);
@@ -4056,6 +4210,15 @@ impl State {
                 }
             }
             DismissStep::SendEscape => {
+                if let Some(s) = self.session.as_mut()
+                    && s.shell_anim.is_none()
+                {
+                    s.shell_anim = snip_win::suppress_client_area_animation()
+                        .map(ShellAnimHold::while_dismissing);
+                }
+                if windows_hidden {
+                    self.reveal_deferred_windows();
+                }
                 let after = snip_win::send_escape_to_shell(foreground);
                 let sent = after.is_some();
                 if sent {
@@ -4083,68 +4246,193 @@ impl State {
             t.map(|t| snip_capture::ms(t.saturating_duration_since(d.started)))
         };
         let last = d.last_try;
-        match step {
-            DismissStep::Done => {
-                if s.activation != Activation::Focused {
-                    s.activation = Activation::Focused;
-                    notify_activation = Some(Activation::Focused);
-                }
-                s.had_focus = true;
-                s.cursor_trap = None;
-                s.shell = ShellCheck::Idle;
-                s.handover = Some(Handover {
-                    target: d.target,
-                    since: now,
-                });
-                stop();
-                info!(
-                    surface = d.surface.name(),
-                    method = ?d.method,
-                    escapes = d.escapes,
-                    focus_tries = d.focus_tries,
-                    gone_ms = ms(d.gone),
-                    in_front_ms = ms(Some(now)),
-                    "overlay: the shell surface went; the overlay is in front with its keys"
-                );
-            }
-            DismissStep::GiveUp => {
-                // Stays over whatever is in front now, its keys from the hook, as before.
-                if foreground != 0 {
-                    s.shown_over = foreground;
-                }
-                s.shell = ShellCheck::Idle;
-                stop();
-                info!(
-                    surface = d.surface.name(),
-                    method = ?d.method,
-                    still_shell = shell,
-                    escapes = d.escapes,
-                    focus_tries = d.focus_tries,
-                    attach_tried = last.map(|t| t.attach_tried),
-                    attached = last.map(|t| t.attached),
-                    set_foreground = last.map(|t| t.set),
-                    gone_ms = ms(d.gone),
-                    "overlay: the shell surface was not dismissed; its keys stay with the hook"
-                );
-            }
-            DismissStep::Wait | DismissStep::TakeForeground | DismissStep::SendEscape => {
-                if d.focus_tries == 1
-                    && step == DismissStep::TakeForeground
-                    && let Some(t) = last
-                {
+        let mut start_entrance = false;
+        let mut need_reveal = false;
+        if let Some(s) = self.session.as_mut() {
+            match step {
+                DismissStep::Done => {
+                    if s.activation != Activation::Focused {
+                        s.activation = Activation::Focused;
+                        notify_activation = Some(Activation::Focused);
+                    }
+                    s.had_focus = true;
+                    s.cursor_trap = None;
+                    s.shell = ShellCheck::Idle;
+                    s.handover = Some(Handover {
+                        target: d.target,
+                        since: now,
+                    });
+                    need_reveal = s.windows_hidden;
+                    start_entrance = s.stage == Stage::Before;
+                    if let Some(hold) = s.shell_anim.as_mut() {
+                        hold.settle_from(now);
+                        let ms = hold.remaining_ms(now).unwrap_or(1);
+                        // SAFETY: our own window; no callback, so WM_TIMER is posted to it.
+                        if unsafe { SetTimer(Some(hwnd), SHELL_TIMER, ms, None) } == 0 {
+                            s.shell_anim = None;
+                            stop();
+                        }
+                    } else {
+                        stop();
+                    }
                     info!(
-                        attach_tried = t.attach_tried,
-                        attached = t.attached,
-                        set_foreground = t.set,
-                        shell,
-                        "overlay: taking the foreground under the shell surface failed"
+                        surface = d.surface.name(),
+                        method = ?d.method,
+                        escapes = d.escapes,
+                        focus_tries = d.focus_tries,
+                        gone_ms = ms(d.gone),
+                        in_front_ms = ms(Some(now)),
+                        "overlay: the shell surface went; the overlay is in front with its keys"
                     );
                 }
-                s.shell = ShellCheck::Running(d);
+                DismissStep::GiveUp => {
+                    // Stays over whatever is in front now, its keys from the hook, as before.
+                    if foreground != 0 {
+                        s.shown_over = foreground;
+                    }
+                    s.shell = ShellCheck::Idle;
+                    s.shell_anim = None;
+                    need_reveal = s.windows_hidden;
+                    start_entrance = s.stage == Stage::Before;
+                    stop();
+                    info!(
+                        surface = d.surface.name(),
+                        method = ?d.method,
+                        still_shell = shell,
+                        escapes = d.escapes,
+                        focus_tries = d.focus_tries,
+                        attach_tried = last.map(|t| t.attach_tried),
+                        attached = last.map(|t| t.attached),
+                        set_foreground = last.map(|t| t.set),
+                        gone_ms = ms(d.gone),
+                        "overlay: the shell surface was not dismissed; its keys stay with the hook"
+                    );
+                }
+                DismissStep::Wait | DismissStep::TakeForeground | DismissStep::SendEscape => {
+                    if d.focus_tries == 1
+                        && step == DismissStep::TakeForeground
+                        && let Some(t) = last
+                    {
+                        info!(
+                            attach_tried = t.attach_tried,
+                            attached = t.attached,
+                            set_foreground = t.set,
+                            shell,
+                            "overlay: taking the foreground under the shell surface failed"
+                        );
+                    }
+                    s.shell = ShellCheck::Running(d);
+                }
             }
+        }
+        if need_reveal {
+            self.reveal_deferred_windows();
+        }
+        if start_entrance {
+            self.begin_shell_entrance(now);
         }
         if let Some(activation) = notify_activation {
             self.notify_activation(activation);
+        }
+    }
+
+    /// Shows overlay windows that were kept hidden while shortcut modifiers were held over a
+    /// shell surface. Kept minimal so an immediate `Esc` goes right after `SetWindowPos`,
+    /// with the frozen picture already in place behind the shell surface.
+    fn reveal_deferred_windows(&mut self) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if !s.windows_hidden {
+            return;
+        }
+        s.windows_hidden = false;
+        if !self.test_mode {
+            for w in &mut self.windows {
+                set_no_activate(w.hwnd, false);
+                let b = w.monitor.bounds;
+                // SAFETY: our own window; shown without activating so Esc reaches the shell
+                // surface immediately after.
+                let _ = unsafe {
+                    SetWindowPos(
+                        w.hwnd,
+                        Some(HWND_TOPMOST),
+                        b.left,
+                        b.top,
+                        b.right - b.left,
+                        b.bottom - b.top,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                    )
+                };
+            }
+        }
+        if self.windows.iter().any(|w| !w.picture_shown) {
+            let _ = self.paint();
+        }
+    }
+
+    /// Starts the overlay's entrance once a shell surface has gone (or dismissal ended),
+    /// unveiling the capture bar and dimming the whole screen together so the frozen shell
+    /// surface never shows as a bright cutout that pops dark.
+    fn begin_shell_entrance(&mut self, now: Instant) {
+        let mut snap_dim = false;
+        let mut run_post_show = false;
+        {
+            let Some(s) = self.session.as_mut() else {
+                return;
+            };
+            if s.post_show_pending {
+                s.post_show_pending = false;
+                run_post_show = true;
+            }
+            if s.stage != Stage::Before {
+                if !run_post_show {
+                    return;
+                }
+            } else if s.animations {
+                s.stage = Stage::Entering { since: now };
+            } else {
+                s.stage = Stage::Settled;
+                snap_dim = true;
+            }
+        }
+        if snap_dim {
+            for w in &mut self.windows {
+                if w.stack.set_dim(1.0).is_ok() {
+                    w.commit_pending = true;
+                }
+            }
+        }
+        self.redraw();
+        if run_post_show {
+            (self.free_clip)();
+            let shape = self.set_cursor();
+            self.log_pointer(shape, "shown");
+            self.schedule_prepare_bars();
+            self.start_slow_pointer();
+            self.scan_hidden();
+        }
+    }
+
+    /// Warms up the overlay bars and magnetic window rectangles: directly in tests, or via
+    /// a posted message in live sessions so Frame 1 and immediate pointer input are never
+    /// blocked by backdrop preparation.
+    fn schedule_prepare_bars(&mut self) {
+        if self.test_mode {
+            if let Err(e) = self.prepare_bars() {
+                info!("overlay: preparing the bars failed: {e}");
+            }
+            self.ensure_magnetic_rects();
+        } else if let Some(first) = self.windows.first() {
+            // SAFETY: posting to our own live window on this thread.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(first.hwnd),
+                    WM_OVERLAY_PREPARE_BARS,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
         }
     }
 
