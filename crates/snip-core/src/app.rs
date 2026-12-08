@@ -1340,8 +1340,8 @@ fn should_defer_clean(check: Option<&FullScreenCheck>) -> bool {
 }
 
 /// The game monitor to start recording immediately (skipping the freeze, overlay and
-/// countdown) when `Start::Record(_)` fires while a full-screen game holds the pointer
-/// and `[recording] game_mode` is on.
+/// countdown) when `Start::Record(_)` fires while a full-screen game is in front and
+/// `[recording] game_mode` is on.
 fn instant_game_record_monitor(
     start: Start,
     check: Option<&FullScreenCheck>,
@@ -1353,7 +1353,8 @@ fn instant_game_record_monitor(
         return None;
     }
     let check = check?;
-    (check.is_full_screen_app() && check.pointer_locked())
+    check
+        .is_full_screen_game()
         .then_some(check.monitor)
         .flatten()
 }
@@ -3491,7 +3492,19 @@ impl App {
                     copied = Some(ok);
                     untold = true;
                 }
-                Ending::Toast { problem, text } => {
+                Ending::Toast {
+                    problem,
+                    text,
+                    quiet_game,
+                } => {
+                    if !problem
+                        && text == crate::record_flow::TOO_SHORT
+                        && quiet_game
+                        && self.settings.recording.game_hud != snip_settings::GameHudMode::Off
+                    {
+                        info!("record: too-short toast suppressed (game HUD shows it)");
+                        continue;
+                    }
                     let kind = if problem {
                         snip_render::ToastKind::Problem
                     } else {
@@ -3504,6 +3517,7 @@ impl App {
                     path,
                     thumbnail,
                     mut warning,
+                    quiet_game,
                 } => {
                     if copied == Some(false) {
                         // A warning that says the clip was copied no longer does; the
@@ -3531,7 +3545,24 @@ impl App {
                     // A clip that is neither saved nor copied has no plain notice: the
                     // toast says the copy failed.
                     let plain_but_not_copied = copied == Some(false) && warning.is_none();
-                    if plain_but_not_copied || !preview_wanted(&note(warning), screenshots) {
+                    if plain_but_not_copied {
+                        continue;
+                    }
+                    if warning.is_none()
+                        && (quiet_game
+                            || (self.settings.recording.game_mode
+                                && (self.full_screen_check)().is_full_screen_game()))
+                    {
+                        info!("record: notification suppressed for full-screen game");
+                        if copied == Some(true)
+                            && quiet_game
+                            && self.settings.recording.game_hud != snip_settings::GameHudMode::Off
+                        {
+                            untold = false;
+                        }
+                        continue;
+                    }
+                    if !preview_wanted(&note(warning), screenshots) {
                         continue;
                     }
                     let id = self.next_clip;
@@ -3753,6 +3784,7 @@ impl App {
                 } else {
                     crate::record_flow::CLIP_ELSEWHERE
                 },
+                quiet_game: false,
             }]);
             return;
         }
@@ -3837,7 +3869,7 @@ impl App {
                 .unwrap_or_else(|| vec![monitor]);
             info!(
                 ?monitor,
-                "capture: full-screen game with locked pointer; starting quiet recording at once"
+                "capture: full-screen game in front; starting quiet recording at once"
             );
             let options = RecordOptions {
                 from_start_bar: false,
@@ -3882,14 +3914,15 @@ impl App {
             .as_ref()
             .map_or(Activation::Focused, overlay_activation);
         // What the game check read, for the log lines below.
-        let (quns, covers_monitor, pointer_hidden, pointer_clipped) = match check {
+        let (quns, covers_monitor, pointer_hidden, pointer_clipped, non_game_app) = match check {
             Some(c) => (
                 c.state.to_string(),
                 c.covers_monitor,
                 c.pointer_hidden,
                 c.pointer_clipped,
+                c.non_game_app,
             ),
-            None => (String::new(), false, false, false),
+            None => (String::new(), false, false, false, false),
         };
         if let Some(region) = instant_region(start, frozen.layout()) {
             info!(
@@ -3945,7 +3978,7 @@ impl App {
         overlay.set_full_screen_app(if self.settings.recording.game_mode {
             check
                 .as_ref()
-                .filter(|c| c.is_full_screen_app())
+                .filter(|c| c.is_full_screen_game())
                 .map(|c| c.monitor)
         } else {
             None
@@ -3980,6 +4013,7 @@ impl App {
                 covers_monitor,
                 pointer_hidden,
                 pointer_clipped,
+                non_game_app,
                 ?activation,
                 clean_pending,
                 text_extractor = start == Start::TextExtractor,
@@ -6369,7 +6403,7 @@ mod tests {
 
     #[test]
     fn instant_game_record_monitor_requires_game_mode() {
-        use snip_win::NotificationState::RunningD3dFullScreen;
+        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
         let locked = check(RunningD3dFullScreen, true, true, true);
         assert_eq!(
             instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, true),
@@ -6379,9 +6413,33 @@ mod tests {
             instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, false),
             None
         );
-        let free = check(RunningD3dFullScreen, true, false, false);
+        // Valorant lobby / menu (D3D full-screen with visible cursor) and RTS / MOBA games
+        // (QUNS_BUSY covering monitor with visible cursor and non_game_app = false) both
+        // trigger instant quiet game recording.
+        let d3d_lobby = check(RunningD3dFullScreen, true, false, false);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&free), false, true, true),
+            instant_game_record_monitor(Start::Record(None), Some(&d3d_lobby), false, true, true),
+            d3d_lobby.monitor
+        );
+        let busy_rts = check(Busy, true, false, false);
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&busy_rts), false, true, true),
+            busy_rts.monitor
+        );
+        // F11 browser (QUNS_BUSY covering monitor, non_game_app = true) stays on the normal
+        // overlay instead of instant game recording.
+        let f11_browser = FullScreenCheck {
+            non_game_app: true,
+            ..check(Busy, true, false, false)
+        };
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&f11_browser), false, true, true),
+            None
+        );
+        // Non-covering desktop window returns None.
+        let windowed = check(Busy, false, false, false);
+        assert_eq!(
+            instant_game_record_monitor(Start::Record(None), Some(&windowed), false, true, true),
             None
         );
         assert_eq!(
@@ -7714,6 +7772,152 @@ enabled = false
             .recv_timeout(Duration::from_secs(5))
             .expect("Stop request must reach the helper");
         assert_eq!(second, snip_ipc::VideoRequest::Stop);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_game_stop_copies_clip_suppresses_notification_and_keeps_copy_failure_warning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SpyNotifier {
+            shown: Arc<Mutex<Vec<ClipNotice>>>,
+        }
+        impl Notifier for SpyNotifier {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, notice: Notice) {
+                if let Some(clip) = notice.clip {
+                    self.shown.lock().unwrap().push(clip);
+                }
+            }
+            fn withdraw(&mut self, _capture: u64) {}
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let dir = root
+            .join("target")
+            .join("tmp")
+            .join(format!("snip-core-quiet-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[screenshots]\nnotification = \"windows\"\n[recording]\nenabled = true\nauto_save = false\ngame_mode = true\ngame_hud = \"indicator\"\n",
+        )
+        .unwrap();
+
+        let copied_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let copy_fail = Arc::new(AtomicBool::new(false));
+        let shown: Arc<Mutex<Vec<ClipNotice>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let copied_ref = Arc::clone(&copied_paths);
+        let fail_ref = Arc::clone(&copy_fail);
+        let shown_ref = Arc::clone(&shown);
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.system_changes = false;
+        options.first_run_page = false;
+        options.notifier = Box::new(move |_, _, _, _| {
+            Some(Box::new(SpyNotifier {
+                shown: Arc::clone(&shown_ref),
+            }))
+        });
+        options.copy_file = Box::new(move |p| {
+            copied_ref.lock().unwrap().push(p.to_path_buf());
+            if fail_ref.load(Ordering::SeqCst) {
+                Err(snip_output::ClipError::Win(WinError::new("copy failed", 1)))
+            } else {
+                Ok(())
+            }
+        });
+
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.full_screen_check = || FullScreenCheck {
+            state: snip_win::NotificationState::AcceptsNotifications,
+            covers_monitor: false,
+            pointer_hidden: false,
+            pointer_clipped: false,
+            non_game_app: false,
+            monitor: None,
+        };
+
+        let clip = dir.join("data").join("temporary").join("clip-1.mp4");
+
+        // 1. Quiet game stop with auto-save off and successful copy:
+        //    clip goes on the clipboard, interactive notification & duplicate toast are suppressed.
+        app.show_endings(vec![
+            Ending::Copy { path: clip.clone() },
+            Ending::Saved {
+                path: clip.clone(),
+                thumbnail: None,
+                warning: None,
+                quiet_game: true,
+            },
+        ]);
+        assert_eq!(*copied_paths.lock().unwrap(), vec![clip.clone()]);
+        assert!(
+            shown.lock().unwrap().is_empty(),
+            "quiet_game success must suppress Windows notification"
+        );
+        assert!(
+            app.clip_card().is_none(),
+            "quiet_game success must suppress Corner Preview Card"
+        );
+        assert!(
+            app.toasts_said.is_empty(),
+            "quiet_game with GameHud enabled must not emit a duplicate Copied toast"
+        );
+
+        // 2. Quiet game stop when clipboard copy FAILS: warning must still be shown.
+        copy_fail.store(true, Ordering::SeqCst);
+        app.show_endings(vec![
+            Ending::Copy { path: clip.clone() },
+            Ending::Saved {
+                path: clip.clone(),
+                thumbnail: None,
+                warning: None,
+                quiet_game: true,
+            },
+        ]);
+        let notices = shown.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1, "copy failure warning must not be hidden");
+        match &notices[0] {
+            ClipNotice::Saved { warning, .. } => {
+                assert_eq!(
+                    *warning,
+                    Some(snip_render::ClipWarning::new(
+                        crate::record_flow::COPY_FAILED_TITLE,
+                        crate::record_flow::COPY_FAILED,
+                    ))
+                );
+            }
+            other => panic!("expected ClipNotice::Saved with COPY_FAILED, got {other:?}"),
+        }
+
+        // 3. TooShort during quiet game: suppressed when GameHud is on, shown when GameHud is off.
+        app.toasts_said.clear();
+        app.show_endings(vec![Ending::Toast {
+            problem: false,
+            text: crate::record_flow::TOO_SHORT,
+            quiet_game: true,
+        }]);
+        assert!(
+            app.toasts_said.is_empty(),
+            "GameHud already shows TooShort when enabled"
+        );
+        app.settings.recording.game_hud = snip_settings::GameHudMode::Off;
+        app.show_endings(vec![Ending::Toast {
+            problem: false,
+            text: crate::record_flow::TOO_SHORT,
+            quiet_game: true,
+        }]);
+        assert_eq!(app.toasts_said, [crate::record_flow::TOO_SHORT]);
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

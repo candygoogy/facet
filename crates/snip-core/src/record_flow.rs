@@ -205,6 +205,9 @@ pub(crate) enum Ending {
         path: PathBuf,
         thumbnail: Option<PathBuf>,
         warning: Option<ClipWarning>,
+        /// Started in quiet full-screen game mode: suppress interactive stop notifications
+        /// when `warning` is `None`.
+        quiet_game: bool,
     },
     /// A message, governed by `preview_errors`.
     Message {
@@ -212,7 +215,13 @@ pub(crate) enum Ending {
         line: &'static str,
     },
     /// A top toast: a note, or a problem.
-    Toast { problem: bool, text: &'static str },
+    Toast {
+        problem: bool,
+        text: &'static str,
+        /// Originated from a quiet full-screen game recording (where `GameHud` already shows
+        /// `TOO_SHORT` when enabled).
+        quiet_game: bool,
+    },
     /// The clip was made with auto-save off, in the temporary recordings folder: its file
     /// goes on the clipboard at once. Comes before the clip's other endings.
     Copy { path: PathBuf },
@@ -276,6 +285,9 @@ pub(crate) struct Recorder {
     temporary: Option<PathBuf>,
     /// The last start had auto-save off: its file was going to the temporary folder.
     copying: bool,
+    /// The last start ran in quiet full-screen game mode (no interactive chrome or
+    /// interactive stop notification over the game).
+    quiet_game: bool,
 }
 
 impl Recorder {
@@ -306,6 +318,7 @@ impl Recorder {
             resent: false,
             temporary: None,
             copying: false,
+            quiet_game: false,
         }
     }
 
@@ -565,6 +578,7 @@ impl Recorder {
         sweep_temporary_soon(data_dir);
         self.temporary = Some(temporary);
         self.copying = !r.auto_save;
+        self.quiet_game = options.quiet_game;
         self.mic_told = false;
         self.thumbnail = Some(job.thumbnail_path.clone());
         self.unreported = Some(job.clone());
@@ -623,6 +637,7 @@ impl Recorder {
                 vec![Ending::Toast {
                     problem: true,
                     text: CANNOT_OPEN,
+                    quiet_game: false,
                 }]
             }
         }
@@ -641,6 +656,7 @@ impl Recorder {
                 // The helper's start-up report, before the job reached it.
                 if self.phase != Phase::Starting {
                     self.phase = Phase::Idle;
+                    self.quiet_game = false;
                 }
             }
             RecState::Countdown { .. } | RecState::Finishing => self.phase = Phase::Live(state),
@@ -650,6 +666,7 @@ impl Recorder {
                     shown.push(Ending::Toast {
                         problem: true,
                         text: MIC_BLOCKED,
+                        quiet_game: self.quiet_game,
                     });
                 }
                 self.phase = Phase::Live(state);
@@ -672,6 +689,7 @@ impl Recorder {
                     }
                     ours
                 });
+                let quiet_game = std::mem::take(&mut self.quiet_game);
                 self.phase = Phase::Idle;
                 // Auto-save off: the clip is copied from the temporary folder, never saved.
                 let copied = self
@@ -696,24 +714,29 @@ impl Recorder {
                         path,
                         thumbnail,
                         warning,
+                        quiet_game,
                     });
                 }
             }
             RecState::TooShort => {
                 info!("record: too short to keep");
+                let quiet_game = std::mem::take(&mut self.quiet_game);
                 self.phase = Phase::Idle;
                 shown.push(Ending::Toast {
                     problem: false,
                     text: TOO_SHORT,
+                    quiet_game,
                 });
             }
             RecState::Discarded => {
                 info!("record: discarded");
                 self.phase = Phase::Idle;
+                self.quiet_game = false;
             }
             RecState::Failed { reason } => {
                 warn!(?reason, "record: no clip came out");
                 self.phase = Phase::Idle;
+                self.quiet_game = false;
                 shown.push(Ending::Message {
                     title: failed_title(reason),
                     line: failed_line(reason, self.copying),
@@ -751,6 +774,7 @@ impl Recorder {
         if code == DLL_NOT_FOUND_EXIT && self.phase == Phase::Starting {
             error!("record: facet-video.exe cannot start: a DLL it needs is missing");
             self.phase = Phase::Idle;
+            self.quiet_game = false;
             return vec![Ending::Message {
                 title: NO_MEDIA_TITLE,
                 line: NO_MEDIA,
@@ -762,6 +786,7 @@ impl Recorder {
             "record: facet-video.exe ended during a recording"
         );
         self.phase = Phase::Idle;
+        self.quiet_game = false;
         // No report came, so no clip is known: nothing claims the progress was kept.
         vec![Ending::Message {
             title: STOPPED_TITLE,
@@ -807,6 +832,7 @@ impl Recorder {
             return vec![Ending::Toast {
                 problem: true,
                 text: CANNOT_OPEN,
+                quiet_game: false,
             }];
         }
         match reply {
@@ -849,6 +875,7 @@ impl Recorder {
             return Vec::new();
         }
         self.phase = Phase::Idle;
+        self.quiet_game = false;
         vec![Ending::Message {
             title: STOPPED_TITLE,
             line: FAILED,
@@ -901,6 +928,7 @@ impl Recorder {
             Err(_) => warn!("record: the helper took too long to finish as Core ends"),
         }
         self.phase = Phase::Idle;
+        self.quiet_game = false;
     }
 }
 
@@ -1347,6 +1375,7 @@ mod tests {
                 path: PathBuf::from("clip.mp4"),
                 thumbnail: None,
                 warning,
+                quiet_game: false,
             }]
         };
         assert_eq!(
@@ -1596,5 +1625,87 @@ mod tests {
             mic: MicState::Off,
         });
         assert!(!r.counting_down());
+    }
+
+    #[test]
+    fn quiet_game_auto_save_off_emits_copy_and_quiet_saved_then_clears() {
+        let mut a = Ahead::new("quiet-copy");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let dir = root.join("target").join("tmp").join("record-quiet-copy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.auto_save = false;
+        let selection = RecordSelection::Zone {
+            zone: r(0, 0, 1920, 1080),
+            monitors: vec![r(0, 0, 1920, 1080)],
+        };
+        let data = dir.join("data");
+        let opts = RecordOptions {
+            from_start_bar: false,
+            bar_reveal_delay_ms: 0,
+            countdown_override: Some(false),
+            quiet_game: true,
+        };
+        assert_eq!(
+            a.recorder.start(&settings, &data, "s", selection, opts),
+            Ok(())
+        );
+        let VideoRequest::Start { job } = a.next_request() else {
+            panic!("no job sent");
+        };
+        assert!(job.quiet_game);
+        let clip_path = job.out_path.clone();
+        let endings = a.recorder.on_state(RecState::Finished {
+            path: clip_path.clone(),
+            duration_ms: 3000,
+            stopped: StopReason::User,
+            without_sound: false,
+            thumbnail: None,
+            opened: false,
+        });
+        assert_eq!(
+            endings,
+            [
+                Ending::Copy {
+                    path: clip_path.clone(),
+                },
+                Ending::Saved {
+                    path: clip_path,
+                    thumbnail: None,
+                    warning: None,
+                    quiet_game: true,
+                },
+            ]
+        );
+        // Once returned to Idle, quiet_game is cleared for subsequent finishes.
+        assert_eq!(
+            a.recorder
+                .on_state(finished(StopReason::User, false, false)),
+            [Ending::Saved {
+                path: PathBuf::from("clip.mp4"),
+                thumbnail: None,
+                warning: None,
+                quiet_game: false,
+            }]
+        );
+        // TooShort during a quiet game recording propagates quiet_game = true and clears it.
+        a.recorder.quiet_game = true;
+        a.recorder.phase = Phase::Live(RecState::Recording {
+            elapsed_ms: 100,
+            mic: MicState::Off,
+        });
+        assert_eq!(
+            a.recorder.on_state(RecState::TooShort),
+            [Ending::Toast {
+                problem: false,
+                text: TOO_SHORT,
+                quiet_game: true,
+            }]
+        );
+        assert!(!a.recorder.quiet_game);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
