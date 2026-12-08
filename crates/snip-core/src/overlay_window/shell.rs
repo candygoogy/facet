@@ -40,7 +40,7 @@ impl DismissMethod {
 }
 
 /// How often the dismissal looks again, while it runs.
-pub(super) const DISMISS_EVERY_MS: u32 = 15;
+pub(super) const DISMISS_EVERY_MS: u32 = 10;
 /// The longest it runs: after that the overlay stays as it is, its keys from the hook.
 const DISMISS_FOR: Duration = Duration::from_secs(2);
 /// How many times the foreground is taken while the surface is up, in the `esc` method.

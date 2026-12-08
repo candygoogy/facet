@@ -474,8 +474,9 @@ impl State {
             // Whether this window's marks layer presented a frame on this pass.
             let mut presented_marks = false;
             // A frame the marks layer presents now brings the marks ([`Window::veiled`]);
-            // not at the exit, whose fade takes them from where they are.
-            let unveiling = w.veiled && !exiting && shown_check(w.hwnd);
+            // not at the exit, whose fade takes them from where they are, and not while
+            // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
+            let unveiling = w.veiled && !exiting && s.stage != Stage::Before && shown_check(w.hwnd);
             // A window where no layer needs a frame needs no frames for now (input that
             // changes something marks it stale again); its frame signal is left for the
             // frame that changes something.
@@ -774,7 +775,7 @@ impl State {
             // compositor frame. When the wait runs out the marks stay at 0, and the window
             // waits again on its next turns, up to [`UNVEIL_TRIES`] in all. Counted with
             // the presents, and on its own ([`State::unveil_wait`]).
-            if unveiling && (presented_marks || w.unveil_tries > 0) {
+            if unveiling && (presented_marks || w.unveil_tries > 0 || w.marks.presented.is_some()) {
                 let waiting = Instant::now();
                 let done = frame_drawn_now(&mut w.marks.target);
                 let waited = waiting.elapsed();

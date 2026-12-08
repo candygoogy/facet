@@ -714,3 +714,44 @@ fn shell_anim_hold_tracks_settle_deadline_and_drops_guard_immediately() {
     drop(hold);
     assert!(dropped.get());
 }
+
+#[test]
+fn begin_shell_entrance_unveils_and_starts_dim_fade_after_shell_hold() {
+    let mut overlay = overlay_for_focus(Activation::Focused, false);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.session.as_mut().unwrap().stage = Stage::Before;
+        st.session.as_mut().unwrap().animations = true;
+        st.windows[0].veiled = true;
+        st.windows[0].fade = None;
+        st.windows[0].stale = true;
+        st.paint().unwrap();
+        assert!(
+            st.windows[0].veiled,
+            "marks must stay veiled while Stage::Before holds entrance for a shell surface"
+        );
+        assert!(
+            st.windows[0].fade.is_none(),
+            "dim entrance fade must not start while Stage::Before holds entrance"
+        );
+    }
+    let now = Instant::now();
+    overlay.state.borrow_mut().begin_shell_entrance(now);
+    {
+        let st = overlay.state.borrow();
+        assert!(matches!(
+            st.session.as_ref().unwrap().stage,
+            Stage::Entering { .. }
+        ));
+        assert!(
+            !st.windows[0].veiled,
+            "begin_shell_entrance must unveil the capture bar once the shell surface is gone"
+        );
+        assert!(
+            st.windows[0].fade.is_some(),
+            "begin_shell_entrance must kick off the dim entrance fade"
+        );
+    }
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}

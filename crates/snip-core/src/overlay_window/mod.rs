@@ -3008,6 +3008,21 @@ impl State {
         } else {
             MagneticState::default()
         };
+        let unfocused = activation == Activation::Unfocused;
+        let shell_before = (!unfocused && !self.test_mode)
+            .then(|| {
+                let fg_before = (self.foreground)();
+                (fg_before != 0)
+                    .then(|| snip_win::shell_surface_of(fg_before))
+                    .flatten()
+                    .filter(|_| DismissMethod::from_env() != DismissMethod::Off)
+            })
+            .flatten();
+        // When opening under a shell surface (Start, Search, Quick Settings), hold the dim
+        // and capture bar back at Stage::Before until the live surface snaps away, so the
+        // entire desktop including the frozen shell surface dims together instead of leaving
+        // a bright cutout that pops dark.
+        let defer_entrance = shell_before.is_some();
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
             frozen: Some(frozen),
@@ -3059,7 +3074,7 @@ impl State {
             highlight_timing: HighlightTiming::default(),
             highlight_whole: 0,
             highlight_shown: None,
-            stage: if animating {
+            stage: if animating || defer_entrance {
                 Stage::Before
             } else {
                 Stage::Settled
@@ -3091,7 +3106,11 @@ impl State {
         // appears ([`Window::veiled`]). `commit_pending` coalesces these property updates
         // with `paint_hidden()`'s single `Commit()` per window.
         for w in &mut self.windows {
-            w.stack.set_dim(if animating { 0.0 } else { 1.0 })?;
+            w.stack.set_dim(if animating || defer_entrance {
+                0.0
+            } else {
+                1.0
+            })?;
             w.stack.set_marks(0.0)?;
             w.commit_pending = true;
             w.veiled = true;
@@ -3107,17 +3126,7 @@ impl State {
             s.pacing = animating.then(FramePacing::default);
         }
         let mut focus_window = self.windows.first().map(|w| w.hwnd);
-        let unfocused = activation == Activation::Unfocused;
         let showing = Instant::now();
-        let shell_before = (!unfocused && !self.test_mode)
-            .then(|| {
-                let fg_before = (self.foreground)();
-                (fg_before != 0)
-                    .then(|| snip_win::shell_surface_of(fg_before))
-                    .flatten()
-                    .filter(|_| DismissMethod::from_env() != DismissMethod::Off)
-            })
-            .flatten();
         let mut shell_anim = shell_before.and_then(|_| {
             snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
         });
@@ -3148,13 +3157,6 @@ impl State {
                 focus_window = Some(w.hwnd);
             }
         }
-        // Now the dim rises: the next frames paint both layers, and the compositor fades the
-        // dim in as each window has presented them ([`State::paint_windows`]).
-        if let Some(s) = self.session.as_mut()
-            && s.stage == Stage::Before
-        {
-            s.stage = Stage::Entering { since: now };
-        }
         let foreground_at = Instant::now();
         // Over a full-screen program the focus stays with it: taking it would minimise it.
         let had_focus = focus_window
@@ -3165,6 +3167,7 @@ impl State {
             // processed WM_ACTIVATE(WA_INACTIVE) on this frame yet.
             (self.free_clip)();
         }
+        let mut hold_entrance = false;
         if let Some(s) = self.session.as_mut() {
             s.had_focus = had_focus;
             s.shown_over = (self.foreground)();
@@ -3184,7 +3187,10 @@ impl State {
                 if unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) }
                     == 0
                 {
+                    s.shell = ShellCheck::Idle;
                     s.shell_anim = None;
+                } else {
+                    hold_entrance = defer_entrance;
                 }
             } else if let Some(mut hold) = shell_anim.take()
                 && let Some(target) = focus_window
@@ -3202,6 +3208,28 @@ impl State {
                         settle_ms = ms,
                         "overlay: suppressed client-area animations for direct shell-surface dismissal"
                     );
+                }
+            }
+        }
+        // Now the dim rises (unless held at Stage::Before while a shell surface dismisses):
+        // the next frames paint both layers, and the compositor fades the dim in as each
+        // window has presented them ([`State::paint_windows`]).
+        if !hold_entrance {
+            let mut snap_dim = false;
+            if let Some(s) = self.session.as_mut()
+                && s.stage == Stage::Before
+            {
+                if s.animations {
+                    s.stage = Stage::Entering { since: now };
+                } else {
+                    s.stage = Stage::Settled;
+                    snap_dim = true;
+                }
+            }
+            if snap_dim {
+                for w in &mut self.windows {
+                    w.stack.set_dim(1.0)?;
+                    w.commit_pending = true;
                 }
             }
         }
@@ -3934,6 +3962,7 @@ impl State {
                     s.shell = ShellCheck::Idle;
                     s.shell_anim = None;
                     stop();
+                    self.begin_shell_entrance(now);
                     if !ours {
                         // Refused the foreground over a non-shell window (e.g. an elevated
                         // app or game): hand keys to the hook right away instead of waiting
@@ -4027,6 +4056,7 @@ impl State {
             t.map(|t| snip_capture::ms(t.saturating_duration_since(d.started)))
         };
         let last = d.last_try;
+        let mut start_entrance = false;
         match step {
             DismissStep::Done => {
                 if s.activation != Activation::Focused {
@@ -4040,6 +4070,7 @@ impl State {
                     target: d.target,
                     since: now,
                 });
+                start_entrance = s.stage == Stage::Before;
                 if let Some(hold) = s.shell_anim.as_mut() {
                     hold.settle_from(now);
                     let ms = hold.remaining_ms(now).unwrap_or(1);
@@ -4068,6 +4099,7 @@ impl State {
                 }
                 s.shell = ShellCheck::Idle;
                 s.shell_anim = None;
+                start_entrance = s.stage == Stage::Before;
                 stop();
                 info!(
                     surface = d.surface.name(),
@@ -4098,9 +4130,41 @@ impl State {
                 s.shell = ShellCheck::Running(d);
             }
         }
+        if start_entrance {
+            self.begin_shell_entrance(now);
+        }
         if let Some(activation) = notify_activation {
             self.notify_activation(activation);
         }
+    }
+
+    /// Starts the overlay's entrance once a shell surface has gone (or dismissal ended),
+    /// unveiling the capture bar and dimming the whole screen together so the frozen shell
+    /// surface never shows as a bright cutout that pops dark.
+    fn begin_shell_entrance(&mut self, now: Instant) {
+        let mut snap_dim = false;
+        {
+            let Some(s) = self.session.as_mut() else {
+                return;
+            };
+            if s.stage != Stage::Before {
+                return;
+            }
+            if s.animations {
+                s.stage = Stage::Entering { since: now };
+            } else {
+                s.stage = Stage::Settled;
+                snap_dim = true;
+            }
+        }
+        if snap_dim {
+            for w in &mut self.windows {
+                if w.stack.set_dim(1.0).is_ok() {
+                    w.commit_pending = true;
+                }
+            }
+        }
+        self.redraw();
     }
 
     /// Whether the pointer drives the picture: the selection is being dragged (made,
