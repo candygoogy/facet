@@ -37,22 +37,22 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1ColorMatrix, CLSID_D2D1ConvolveMatrix, CLSID_D2D1Crop, CLSID_D2D1GaussianBlur,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_BUFFER_PRECISION_16BPC_FLOAT,
-    D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
-    D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE,
-    D2D1_CONVOLVEMATRIX_PROP_DIVISOR, D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX,
-    D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET, D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X,
-    D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y, D2D1_CROP_PROP_BORDER_MODE, D2D1_CROP_PROP_RECT,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
-    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE,
-    D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
-    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_UINT32, D2D1_PROPERTY_TYPE_UNKNOWN,
-    D2D1_PROPERTY_TYPE_VECTOR2, D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext, ID2D1Effect, ID2D1Image,
-    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_BRUSH_PROPERTIES, D2D1_BUFFER_PRECISION_16BPC_FLOAT, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
+    D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
+    D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_CONVOLVEMATRIX_PROP_DIVISOR,
+    D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX, D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET,
+    D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X, D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y,
+    D2D1_CROP_PROP_BORDER_MODE, D2D1_CROP_PROP_RECT, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE, D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_UINT32,
+    D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_PROPERTY_TYPE_VECTOR2, D2D1_PROPERTY_TYPE_VECTOR4,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Brush,
+    ID2D1DeviceContext, ID2D1Effect, ID2D1Image, ID2D1LinearGradientBrush,
+    ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::GUID;
@@ -81,14 +81,23 @@ const SLACK: i32 = 32;
 /// How many stops approximate smoothstep in the feather band's gradients.
 const FEATHER_STOPS: u16 = 9;
 
-/// Reusable COM brushes and geometry for [`Painter::feather_band`]: zero COM
-/// allocations per blur per frame.
-#[derive(Clone)]
+/// Cached per-band tight rectangle geometries for one `(box, width, shown)` tuple so
+/// stationary/cached blur repaints allocate zero COM objects per frame.
+struct FeatherGeos {
+    key: (Rect, i32, Rect),
+    sides: [Option<ID2D1RectangleGeometry>; 4],
+    corners: [Option<ID2D1RectangleGeometry>; 4],
+}
+
+/// Reusable COM brushes and cached band geometries for [`Painter::feather_band`]: zero brush
+/// COM allocations per blur per frame, and zero geometry allocations when the blur stays put,
+/// while keeping exact tight per-band bounds (no giant fill rect or clip-stack flushes).
 struct FeatherRes {
     bitmap: ID2D1BitmapBrush1,
+    bitmap_brush: ID2D1Brush,
     linear: ID2D1LinearGradientBrush,
     radial: ID2D1RadialGradientBrush,
-    fill: ID2D1RectangleGeometry,
+    geos: Option<FeatherGeos>,
 }
 
 /// The scratch bitmaps and effects a target keeps for blurs.
@@ -575,32 +584,24 @@ impl Painter<'_> {
         if w <= 0 {
             return Ok(());
         }
-        let ctx = self.target.res.ctx.clone();
-        let rt: &ID2D1RenderTarget = &ctx;
-        let feather = if let Some(f) = &self.target.res.scratch.feather {
-            f.clone()
-        } else {
+        let res = &mut self.target.res;
+        if res.scratch.feather.is_none() {
             let stops = feather_stops();
             let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
                 extendModeX: D2D1_EXTEND_MODE_CLAMP,
                 extendModeY: D2D1_EXTEND_MODE_CLAMP,
                 interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
             };
-            let huge = D2D_RECT_F {
-                left: -1e6,
-                top: -1e6,
-                right: 1e6,
-                bottom: 1e6,
-            };
-            // SAFETY: plain calls on live device context and factory; `stops` and `huge`
-            // outlive the calls that read them.
+            let rt: &ID2D1RenderTarget = &res.ctx;
+            // SAFETY: plain calls on live device context; `stops` outlives the call.
             let made = unsafe {
                 let collection = rt.CreateGradientStopCollection(
                     &stops,
                     D2D1_GAMMA_2_2,
                     D2D1_EXTEND_MODE_CLAMP,
                 )?;
-                let bitmap = ctx.CreateBitmapBrush(None, Some(&brush_props), None)?;
+                let bitmap = res.ctx.CreateBitmapBrush(None, Some(&brush_props), None)?;
+                let bitmap_brush: ID2D1Brush = bitmap.clone().into();
                 let linear = rt.CreateLinearGradientBrush(
                     &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                         startPoint: vec2!(0.0, 0.0),
@@ -619,17 +620,21 @@ impl Painter<'_> {
                     None,
                     &collection,
                 )?;
-                let fill = self.target.res.factory.CreateRectangleGeometry(&huge)?;
                 FeatherRes {
                     bitmap,
+                    bitmap_brush,
                     linear,
                     radial,
-                    fill,
+                    geos: None,
                 }
             };
-            self.target.res.scratch.feather = Some(made.clone());
-            made
+            res.scratch.feather = Some(made);
+        }
+        let Some(feather) = &mut res.scratch.feather else {
+            return Ok(());
         };
+        let ctx = &res.ctx;
+        let factory = &res.factory;
         // SAFETY: plain calls on live objects of this device between BeginDraw and EndDraw.
         // The bitmap is detached from the cached brush immediately after drawing so old
         // blur bitmaps are never retained.
@@ -645,114 +650,126 @@ impl Painter<'_> {
             feather.bitmap.SetBitmap(&o.bitmap);
             feather.bitmap.SetInterpolationMode1(mode);
             feather.bitmap.SetTransform(&transform.transform);
-            let blurred: &ID2D1Brush = &feather.bitmap.clone().into();
+            let blurred = &feather.bitmap_brush;
             let (l, t, r, bo) = (b.left, b.top, b.right, b.bottom);
             let (lf, tf, rf, bf, wf) = (l as f32, t as f32, r as f32, bo as f32, width);
             let point = |x: f32, y: f32| vec2!(x, y);
-            // Each side: the band and the gradient's start (at the box) and end.
-            let sides = [
-                (
-                    Rect {
-                        left: l,
-                        top: t - w,
-                        right: r,
-                        bottom: t,
-                    },
-                    point(lf, tf),
-                    point(lf, tf - wf),
-                ),
-                (
-                    Rect {
-                        left: l,
-                        top: bo,
-                        right: r,
-                        bottom: bo + w,
-                    },
-                    point(lf, bf),
-                    point(lf, bf + wf),
-                ),
-                (
-                    Rect {
-                        left: l - w,
-                        top: t,
-                        right: l,
-                        bottom: bo,
-                    },
-                    point(lf, tf),
-                    point(lf - wf, tf),
-                ),
-                (
-                    Rect {
-                        left: r,
-                        top: t,
-                        right: r + w,
-                        bottom: bo,
-                    },
-                    point(rf, tf),
-                    point(rf + wf, tf),
-                ),
-            ];
-            for (band, start, end) in sides {
-                let Some(band) = band.intersect(&o.shown) else {
-                    continue;
+            let geo_key = (b, w, o.shown);
+            let rebuild_geos = feather.geos.as_ref().is_none_or(|g| g.key != geo_key);
+            let draw = (|| -> windows::core::Result<()> {
+                if rebuild_geos {
+                    let side_rects = [
+                        Rect {
+                            left: l,
+                            top: t - w,
+                            right: r,
+                            bottom: t,
+                        },
+                        Rect {
+                            left: l,
+                            top: bo,
+                            right: r,
+                            bottom: bo + w,
+                        },
+                        Rect {
+                            left: l - w,
+                            top: t,
+                            right: l,
+                            bottom: bo,
+                        },
+                        Rect {
+                            left: r,
+                            top: t,
+                            right: r + w,
+                            bottom: bo,
+                        },
+                    ];
+                    let corner_rects = [
+                        Rect {
+                            left: l - w,
+                            top: t - w,
+                            right: l,
+                            bottom: t,
+                        },
+                        Rect {
+                            left: r,
+                            top: t - w,
+                            right: r + w,
+                            bottom: t,
+                        },
+                        Rect {
+                            left: l - w,
+                            top: bo,
+                            right: l,
+                            bottom: bo + w,
+                        },
+                        Rect {
+                            left: r,
+                            top: bo,
+                            right: r + w,
+                            bottom: bo + w,
+                        },
+                    ];
+                    let make_geo =
+                        |rc: Rect| -> windows::core::Result<Option<ID2D1RectangleGeometry>> {
+                            match rc.intersect(&o.shown) {
+                                Some(hit) => Ok(Some(
+                                    factory.CreateRectangleGeometry(&rect(RectF::from(hit)))?,
+                                )),
+                                None => Ok(None),
+                            }
+                        };
+                    let sides = [
+                        make_geo(side_rects[0])?,
+                        make_geo(side_rects[1])?,
+                        make_geo(side_rects[2])?,
+                        make_geo(side_rects[3])?,
+                    ];
+                    let corners = [
+                        make_geo(corner_rects[0])?,
+                        make_geo(corner_rects[1])?,
+                        make_geo(corner_rects[2])?,
+                        make_geo(corner_rects[3])?,
+                    ];
+                    feather.geos = Some(FeatherGeos {
+                        key: geo_key,
+                        sides,
+                        corners,
+                    });
+                }
+                let Some(geos) = &feather.geos else {
+                    return Ok(());
                 };
-                feather.linear.SetStartPoint(start);
-                feather.linear.SetEndPoint(end);
-                ctx.PushAxisAlignedClip(&rect(RectF::from(band)), D2D1_ANTIALIAS_MODE_ALIASED);
-                ctx.FillGeometry(&feather.fill, blurred, &feather.linear);
-                ctx.PopAxisAlignedClip();
-            }
-            // Each corner: its square and the corner of the box, the gradient's centre.
-            let corners = [
-                (
-                    Rect {
-                        left: l - w,
-                        top: t - w,
-                        right: l,
-                        bottom: t,
-                    },
-                    point(lf, tf),
-                ),
-                (
-                    Rect {
-                        left: r,
-                        top: t - w,
-                        right: r + w,
-                        bottom: t,
-                    },
-                    point(rf, tf),
-                ),
-                (
-                    Rect {
-                        left: l - w,
-                        top: bo,
-                        right: l,
-                        bottom: bo + w,
-                    },
-                    point(lf, bf),
-                ),
-                (
-                    Rect {
-                        left: r,
-                        top: bo,
-                        right: r + w,
-                        bottom: bo + w,
-                    },
-                    point(rf, bf),
-                ),
-            ];
-            feather.radial.SetRadiusX(wf);
-            feather.radial.SetRadiusY(wf);
-            for (square, centre) in corners {
-                let Some(square) = square.intersect(&o.shown) else {
-                    continue;
-                };
-                feather.radial.SetCenter(centre);
-                ctx.PushAxisAlignedClip(&rect(RectF::from(square)), D2D1_ANTIALIAS_MODE_ALIASED);
-                ctx.FillGeometry(&feather.fill, blurred, &feather.radial);
-                ctx.PopAxisAlignedClip();
-            }
+                // Each side: gradient start (at the box) and end.
+                let side_grads = [
+                    (point(lf, tf), point(lf, tf - wf)),
+                    (point(lf, bf), point(lf, bf + wf)),
+                    (point(lf, tf), point(lf - wf, tf)),
+                    (point(rf, tf), point(rf + wf, tf)),
+                ];
+                for (geo, (start, end)) in geos.sides.iter().zip(side_grads) {
+                    let Some(geo) = geo else {
+                        continue;
+                    };
+                    feather.linear.SetStartPoint(start);
+                    feather.linear.SetEndPoint(end);
+                    ctx.FillGeometry(geo, blurred, &feather.linear);
+                }
+                // Each corner: the corner of the box, the gradient's centre.
+                let corner_centres = [point(lf, tf), point(rf, tf), point(lf, bf), point(rf, bf)];
+                feather.radial.SetRadiusX(wf);
+                feather.radial.SetRadiusY(wf);
+                for (geo, centre) in geos.corners.iter().zip(corner_centres) {
+                    let Some(geo) = geo else {
+                        continue;
+                    };
+                    feather.radial.SetCenter(centre);
+                    ctx.FillGeometry(geo, blurred, &feather.radial);
+                }
+                Ok(())
+            })();
             feather.bitmap.SetBitmap(None);
+            draw?;
         }
         Ok(())
     }

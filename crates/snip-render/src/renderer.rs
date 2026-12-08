@@ -2056,6 +2056,16 @@ impl Target {
     /// The pixels last painted, as premultiplied BGRA. For a window, call it before
     /// [`Target::present`]. Fails for a surface, whose pixels cannot be read.
     pub fn read_back(&self) -> Result<Bitmap, WinError> {
+        self.read_back_inner(false)
+    }
+
+    /// Reads the target's pixels back into memory with straight alpha, fusing the opaque-fast
+    /// unpremultiply into each L1-resident row during the staging copy.
+    pub(crate) fn read_back_straight(&self) -> Result<Bitmap, WinError> {
+        self.read_back_inner(true)
+    }
+
+    fn read_back_inner(&self, straight: bool) -> Result<Bitmap, WinError> {
         self.pending.map_or(Ok(()), Err)?;
         self.dev.check()?;
         self.readable()?;
@@ -2070,8 +2080,10 @@ impl Target {
             D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             alpha,
         )?;
-        let mut out = Bitmap::new(self.size);
         let row = self.size.w as usize * 4;
+        let rows = self.size.h as usize;
+        // Filled by the copy below, not zeroed first.
+        let mut bgra = Vec::with_capacity(row * rows);
         // SAFETY: `cpu` has the target's size; while mapped, `bits` points at `h` rows of
         // `pitch >= w * 4` bytes, read only before `Unmap`.
         unsafe {
@@ -2080,14 +2092,27 @@ impl Target {
             let map = cpu
                 .Map(D2D1_MAP_OPTIONS_READ)
                 .map_err(win("render: ID2D1Bitmap1::Map"))?;
-            for (y, dst) in out.bgra.chunks_exact_mut(row).enumerate() {
-                let src = std::slice::from_raw_parts(map.bits.add(y * map.pitch as usize), row);
-                dst.copy_from_slice(src);
+            let pitch = map.pitch as usize;
+            if !straight && pitch == row {
+                let src = std::slice::from_raw_parts(map.bits, row * rows);
+                bgra.extend_from_slice(src);
+            } else {
+                for y in 0..rows {
+                    let start = bgra.len();
+                    let src = std::slice::from_raw_parts(map.bits.add(y * pitch), row);
+                    bgra.extend_from_slice(src);
+                    if straight {
+                        crate::flatten::unpremultiply_slice(&mut bgra[start..]);
+                    }
+                }
             }
             cpu.Unmap().map_err(win("render: ID2D1Bitmap1::Unmap"))?;
         }
         self.dev.count(false);
-        Ok(out)
+        Ok(Bitmap {
+            size: self.size,
+            bgra,
+        })
     }
 
     /// Has the graphics card copy the pixels last painted (as [`Target::read_back`] gives
@@ -2287,16 +2312,22 @@ impl ReadBack {
     /// them, else `None` (ask again on a later turn). Never waits. Once it has given them,
     /// `None` until the read-back is started again.
     pub fn poll(&mut self) -> Result<Option<Bitmap>, WinError> {
-        self.take(false)
+        self.take(false, false)
     }
 
     /// [`ReadBack::poll`], waiting for the graphics card when it is not done yet: `None`
     /// only when no copy is under way.
     pub fn wait(&mut self) -> Result<Option<Bitmap>, WinError> {
-        self.take(true)
+        self.take(true, false)
     }
 
-    fn take(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
+    /// [`ReadBack::poll`] / [`ReadBack::wait`] returning straight-alpha pixels by fusing
+    /// unpremultiply into each L1-resident row during the staging copy.
+    pub(crate) fn take_straight(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
+        self.take(wait, true)
+    }
+
+    fn take(&mut self, wait: bool, straight: bool) -> Result<Option<Bitmap>, WinError> {
         if !self.pending {
             return Ok(None);
         }
@@ -2337,16 +2368,20 @@ impl ReadBack {
             // Filled by the copy, not zeroed first.
             let mut bgra = Vec::with_capacity(row * rows);
             let src = mapped.pData.cast::<u8>().cast_const();
-            if pitch == row {
+            if !straight && pitch == row {
                 // SAFETY: while mapped, `pData` holds `size.h` rows of `row` bytes with no
                 // gap between them (`RowPitch == row`); read before `Unmap`.
                 bgra.extend_from_slice(unsafe { std::slice::from_raw_parts(src, row * rows) });
             } else {
                 for y in 0..rows {
+                    let start = bgra.len();
                     // SAFETY: while mapped, `pData` holds `size.h` rows `RowPitch` apart,
                     // each at least `row` bytes long (checked above); read before `Unmap`.
                     let line = unsafe { std::slice::from_raw_parts(src.add(y * pitch), row) };
                     bgra.extend_from_slice(line);
+                    if straight {
+                        crate::flatten::unpremultiply_slice(&mut bgra[start..]);
+                    }
                 }
             }
             Ok(Some(Bitmap {

@@ -632,8 +632,9 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
         }
     }
     let mut tmp = vec![0f32; w * h];
+    let mut col_sum = vec![0f32; w];
     for _ in 0..3 {
-        box_blur(&mut shadow, &mut tmp, w, h, SHADOW_BLUR);
+        box_blur(&mut shadow, &mut tmp, &mut col_sum, w, h, SHADOW_BLUR);
     }
     let mut out = Bitmap::new(HERO);
     for (i, a) in shadow.iter().enumerate() {
@@ -671,8 +672,10 @@ fn corner_coverage(x: u32, y: u32, w: u32, h: u32) -> f32 {
 }
 
 /// One box blur pass of radius `r` over `a` (`w` x `h`), across then down, in `O(w * h)`
-/// using a sliding window sum and caller-supplied scratch buffer `tmp`.
-fn box_blur(a: &mut [f32], tmp: &mut [f32], w: usize, h: usize, r: usize) {
+/// using a sliding window sum and caller-supplied scratch buffers `tmp` (`w * h`) and
+/// `col_sum` (`w`). Both passes stream in row-major order so the vertical pass stays in L1
+/// cache and auto-vectorises cleanly.
+fn box_blur(a: &mut [f32], tmp: &mut [f32], col_sum: &mut [f32], w: usize, h: usize, r: usize) {
     if w == 0 || h == 0 {
         return;
     }
@@ -682,30 +685,58 @@ fn box_blur(a: &mut [f32], tmp: &mut [f32], w: usize, h: usize, r: usize) {
         let dst = &mut tmp[y * w..(y + 1) * w];
         let mut sum: f32 = row[..=r.min(w - 1)].iter().sum();
         dst[0] = sum * inv_n;
-        for x in 1..w {
-            if let Some(&add) = row.get(x + r) {
-                sum += add;
+        if w > 2 * r + 1 {
+            for x in 1..=r {
+                sum += row[x + r];
+                dst[x] = sum * inv_n;
             }
-            if x > r {
+            for x in (r + 1)..(w - r) {
+                sum += row[x + r] - row[x - r - 1];
+                dst[x] = sum * inv_n;
+            }
+            for x in (w - r)..w {
                 sum -= row[x - r - 1];
+                dst[x] = sum * inv_n;
             }
-            dst[x] = sum * inv_n;
+        } else {
+            for x in 1..w {
+                if let Some(&add) = row.get(x + r) {
+                    sum += add;
+                }
+                if x > r {
+                    sum -= row[x - r - 1];
+                }
+                dst[x] = sum * inv_n;
+            }
         }
     }
-    for x in 0..w {
-        let mut sum = 0.0f32;
-        for yy in 0..=r.min(h - 1) {
-            sum += tmp[yy * w + x];
+    let cols = &mut col_sum[..w];
+    cols.fill(0.0);
+    for yy in 0..=r.min(h - 1) {
+        let row = &tmp[yy * w..(yy + 1) * w];
+        for (s, &v) in cols.iter_mut().zip(row) {
+            *s += v;
         }
-        a[x] = sum * inv_n;
-        for y in 1..h {
-            if y + r < h {
-                sum += tmp[(y + r) * w + x];
+    }
+    for (d, &s) in a[..w].iter_mut().zip(cols.iter()) {
+        *d = s * inv_n;
+    }
+    for y in 1..h {
+        if y + r < h {
+            let add_row = &tmp[(y + r) * w..(y + r + 1) * w];
+            for (s, &v) in cols.iter_mut().zip(add_row) {
+                *s += v;
             }
-            if y > r {
-                sum -= tmp[(y - r - 1) * w + x];
+        }
+        if y > r {
+            let sub_row = &tmp[(y - r - 1) * w..(y - r) * w];
+            for (s, &v) in cols.iter_mut().zip(sub_row) {
+                *s -= v;
             }
-            a[y * w + x] = sum * inv_n;
+        }
+        let dst = &mut a[y * w..(y + 1) * w];
+        for (d, &s) in dst.iter_mut().zip(cols.iter()) {
+            *d = s * inv_n;
         }
     }
 }

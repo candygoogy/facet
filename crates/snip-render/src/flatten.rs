@@ -107,12 +107,8 @@ impl Flattening {
         let mut flat = if let Some(b) = self.ready.take() {
             b
         } else if let Some(rb) = &mut self.reading {
-            let pixels = if wait { rb.wait() } else { rb.poll() };
-            match pixels {
-                Ok(Some(mut b)) => {
-                    unpremultiply(&mut b);
-                    b
-                }
+            match rb.take_straight(wait) {
+                Ok(Some(b)) => b,
                 Ok(None) => return Ok(None),
                 Err(e) => {
                     self.reading = None;
@@ -351,9 +347,7 @@ fn paint(
     bounds: Rect,
 ) -> Result<Bitmap, WinError> {
     let target = paint_into(r, base, image, doc, origin, bounds)?;
-    let mut flat = target.read_back()?;
-    unpremultiply(&mut flat);
-    Ok(flat)
+    target.read_back_straight()
 }
 
 /// An off-screen target holding [`paint`]'s picture, premultiplied, not read back yet.
@@ -401,11 +395,11 @@ fn paint_into(
 }
 
 /// Turns premultiplied pixels into straight ones (only partly transparent pixels change).
-fn unpremultiply(b: &mut Bitmap) {
+pub(crate) fn unpremultiply_slice(bgra: &mut [u8]) {
     // Sixteen pixels at a time are looked at as 64-bit words (alpha is each pixel's top
     // byte): a block of opaque pixels, nearly all of a capture, is skipped whole.
     const ALPHA: u64 = 0xff00_0000_ff00_0000;
-    let (blocks, rest) = b.bgra.as_chunks_mut::<64>();
+    let (blocks, rest) = bgra.as_chunks_mut::<64>();
     for block in blocks {
         let alphas = block
             .as_chunks::<8>()
@@ -424,6 +418,11 @@ fn unpremultiply(b: &mut Bitmap) {
         .0
         .iter_mut()
         .for_each(unpremultiply_pixel);
+}
+
+#[cfg(test)]
+fn unpremultiply(b: &mut Bitmap) {
+    unpremultiply_slice(&mut b.bgra);
 }
 
 fn unpremultiply_pixel(px: &mut [u8; 4]) {

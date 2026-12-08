@@ -200,13 +200,15 @@ const PS_DXBC: &[u8] = &[
 ];
 
 /// Cached shared-texture pair for one `(caller_device_ptr, w, h)` to avoid reallocating
-/// 66 MB + 33 MB VRAM textures on repeated HDR freezes.
+/// 66 MB + 33 MB VRAM textures and per-call event queries on repeated HDR freezes.
 struct SharedPair {
     caller_dev: usize,
     w: u32,
     h: u32,
     /// Owned by caller's device; written via `CopySubresourceRegion` only.
     caller_hdr: ID3D11Texture2D,
+    /// Reusable event query on caller's device for synchronizing VRAM copies.
+    caller_query: ID3D11Query,
     /// Opened on the isolated converter device from `caller_hdr`'s shared handle.
     iso_srv: ID3D11ShaderResourceView,
     /// Owned by the isolated converter device; rendered into by `ps_main`.
@@ -378,6 +380,16 @@ impl HdrConverter {
             }
             let iso_hdr = iso_hdr?;
             let caller_dst = caller_dst?;
+            let mut caller_query = None;
+            let q_desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
+            };
+            // SAFETY: live caller device and valid event query descriptor.
+            unsafe {
+                caller.CreateQuery(&q_desc, Some(&mut caller_query)).ok()?;
+            }
+            let caller_query = caller_query?;
             let mut iso_srv = None;
             let mut iso_rtv = None;
             // SAFETY: live textures on `self.device` with matching SRV/RTV bind flags.
@@ -394,6 +406,7 @@ impl HdrConverter {
                 w,
                 h,
                 caller_hdr,
+                caller_query,
                 iso_srv: iso_srv?,
                 _iso_dst: iso_dst,
                 iso_rtv: iso_rtv?,
@@ -404,27 +417,37 @@ impl HdrConverter {
     }
 
     fn wait_isolated(&self) -> bool {
-        // SAFETY: `self.query` is a live `D3D11_QUERY_EVENT` on `self.device`.
-        unsafe {
-            self.context.End(&self.query);
-            self.context.Flush();
-            let mut done = 0i32;
-            let size = size_of::<i32>() as u32;
-            let deadline = Instant::now() + GPU_WAIT;
-            loop {
-                match self
-                    .context
-                    .GetData(&self.query, Some((&raw mut done).cast()), size, 0)
-                {
-                    Ok(()) if done != 0 => return true,
-                    Ok(()) => {}
-                    Err(_) => return false,
-                }
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::yield_now();
+        wait_event(&self.context, &self.query)
+    }
+}
+
+/// Flushes `context` and waits for `query` (`D3D11_QUERY_EVENT`) to signal, using a brief
+/// spin before yielding so sub-millisecond VRAM copies avoid OS scheduling stalls.
+fn wait_event(context: &ID3D11DeviceContext, query: &ID3D11Query) -> bool {
+    const SPIN_POLLS: u32 = 64;
+    // SAFETY: `query` is a live `D3D11_QUERY_EVENT` created on `context`'s device.
+    unsafe {
+        context.End(query);
+        context.Flush();
+        let mut done = 0i32;
+        let size = size_of::<i32>() as u32;
+        let deadline = Instant::now() + GPU_WAIT;
+        let mut spins = 0u32;
+        loop {
+            match context.GetData(query, Some((&raw mut done).cast()), size, 0) {
+                Ok(()) if done != 0 => return true,
+                Ok(()) => {}
+                Err(_) => return false,
             }
+            if spins < SPIN_POLLS {
+                spins += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
         }
     }
 }
@@ -462,7 +485,7 @@ pub(crate) fn convert_hdr_to_sdr(
         gpu.context
             .CopySubresourceRegion(&pair.caller_hdr, 0, 0, 0, 0, src, 0, None);
     }
-    if gpu.wait().is_err() {
+    if !wait_event(gpu.context, &pair.caller_query) {
         return None;
     }
 
@@ -481,6 +504,7 @@ pub(crate) fn convert_hdr_to_sdr(
     let srv = [Some(pair.iso_srv.clone())];
     let cb = [Some(conv.params.clone())];
     let caller_dst = pair.caller_dst.clone();
+    let caller_query = pair.caller_query.clone();
     // SAFETY: all objects live on `conv.device`; `cb_data` is 16 bytes matching `conv.params`.
     unsafe {
         conv.context
@@ -514,7 +538,9 @@ pub(crate) fn convert_hdr_to_sdr(
             .CopySubresourceRegion(&out, 0, 0, 0, 0, &caller_dst, 0, None);
     }
     if wait {
-        gpu.wait().ok()?;
+        if !wait_event(gpu.context, &caller_query) {
+            return None;
+        }
     } else {
         // SAFETY: plain call on immediate context.
         unsafe { gpu.context.Flush() };

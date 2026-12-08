@@ -4,6 +4,7 @@
 //! encoders convert on the way out; the decoders here (used to read back what was written)
 //! convert on the way in.
 
+use std::cell::RefCell;
 use std::io::{Cursor, Write};
 
 use snip_geometry::{Bitmap, Size};
@@ -73,54 +74,69 @@ pub(crate) fn premultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
 /// `b` as a PNG: 8-bit RGB when every pixel is opaque (a quarter fewer bytes to filter and
 /// compress), else 8-bit RGBA with straight alpha; no chunks beyond the image itself.
 ///
+/// Starts optimistically as RGB (skipping a full-frame opacity pre-scan on the common opaque
+/// case) and restarts as RGBA at the first non-opaque band, producing identical output.
+///
 /// Empty if `b` is not valid (no pixels, or a buffer of the wrong length).
 pub fn encode_png(b: &Bitmap) -> Vec<u8> {
-    png_bytes(b).unwrap_or_default()
-}
-
-fn png_bytes(b: &Bitmap) -> Option<Vec<u8>> {
     if !is_valid(b) {
-        return None;
+        return Vec::new();
     }
-    let colour = if is_opaque(&b.bgra) {
-        png::ColorType::Rgb
-    } else {
-        png::ColorType::Rgba
-    };
-    let w = b.size.w as usize;
-    let band_bgra = w.checked_mul(4)?.checked_mul(BAND_ROWS)?;
-    let channels = if colour == png::ColorType::Rgb { 3 } else { 4 };
-    let band_out = w
-        .checked_mul(channels)?
-        .checked_mul(BAND_ROWS.min(b.size.h as usize))?;
-    let mut out = Vec::with_capacity((b.bgra.len() / 16).min(2 * 1024 * 1024));
-    let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
-    encoder.set_color(colour);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().ok()?;
-    let mut stream = writer.stream_writer_with_size(CHUNK_BYTES).ok()?;
-    let mut px = vec![0u8; band_out];
-    if colour == png::ColorType::Rgb {
-        for band in b.bgra.chunks(band_bgra) {
-            let slice = &mut px[..band.len() / 4 * 3];
-            let _ = to_rgb(band, slice);
-            stream.write_all(slice).ok()?;
+    let never = || false;
+    match encode_png_with(b, None, png::ColorType::Rgb, &never) {
+        Ok(out) => out,
+        Err(Halt::NotOpaque) => {
+            encode_png_with(b, None, png::ColorType::Rgba, &never).unwrap_or_default()
         }
-    } else {
-        for band in b.bgra.chunks(band_bgra) {
-            let slice = &mut px[..band.len()];
-            to_rgba(band, slice);
-            stream.write_all(slice).ok()?;
-        }
+        Err(Halt::Nothing) => Vec::new(),
     }
-    stream.finish().ok()?;
-    writer.finish().ok()?;
-    Some(out)
 }
 
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgb`, three bytes each, and tells
 /// whether every one was opaque. When one was not, `rgb` holds wrong colours for it.
 fn to_rgb(bgra: &[u8], rgb: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: runtime-checked SSSE3 support above.
+        return unsafe { to_rgb_ssse3(bgra, rgb) };
+    }
+    to_rgb_scalar(bgra, rgb)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn to_rgb_ssse3(bgra: &[u8], rgb: &mut [u8]) -> bool {
+    use std::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+
+    // `_mm_storeu_si128` writes 16 bytes at offset `k * 12`, so keep `k * 12 + 16 <= rgb.len()`.
+    let quads = if rgb.len() >= 16 && bgra.len() >= 16 {
+        ((rgb.len() - 16) / 12 + 1).min(bgra.len() / 16)
+    } else {
+        0
+    };
+    let shuf = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    let all_ff = _mm_set1_epi8(-1);
+    let mut alpha_acc = all_ff;
+    let src_ptr = bgra.as_ptr();
+    let dst_ptr = rgb.as_mut_ptr();
+    for k in 0..quads {
+        // SAFETY: `k < quads` guarantees `k * 16 + 16 <= bgra.len()` and `k * 12 + 16 <= rgb.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(k * 16).cast::<__m128i>());
+            alpha_acc = _mm_and_si128(alpha_acc, v);
+            let packed = _mm_shuffle_epi8(v, shuf);
+            _mm_storeu_si128(dst_ptr.add(k * 12).cast::<__m128i>(), packed);
+        }
+    }
+    let simd_opaque = (_mm_movemask_epi8(_mm_cmpeq_epi8(alpha_acc, all_ff)) & 0x8888) == 0x8888;
+    let tail_opaque = to_rgb_scalar(&bgra[quads * 16..], &mut rgb[quads * 12..]);
+    simd_opaque && tail_opaque
+}
+
+fn to_rgb_scalar(bgra: &[u8], rgb: &mut [u8]) -> bool {
     // 4 pixels per step (16 BGRA bytes -> 12 RGB bytes) lets LLVM use wide loads/shuffles;
     // alpha is ANDed rather than tested per pixel, so the inner loop has no branch.
     let mut alpha = 255u8;
@@ -178,9 +194,32 @@ fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
 
 /// Rows converted and handed to the encoder at a time by [`encode_png`] and
 /// [`encode_png_fast`]; between two bands [`encode_png_fast`] asks whether to stop.
-const BAND_ROWS: usize = 64;
-/// Bytes of compressed data per IDAT chunk in [`encode_png_fast`].
+/// 16 rows keeps a 4K RGB band at 184 KiB (L2-resident) while keeping stop checks responsive.
+const BAND_ROWS: usize = 16;
+/// Bytes of compressed data per IDAT chunk in [`encode_png`] and [`encode_png_fast`].
 const CHUNK_BYTES: usize = 256 * 1024;
+/// Maximum retained capacity of the thread-local band scratch buffer so ultra-wide encodes
+/// never park megabytes on an idle thread.
+const MAX_TLS_BAND: usize = 256 * 1024;
+
+thread_local! {
+    static BAND_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with a reusable byte buffer of length `len`, shrinking oversized buffers back down
+/// afterwards so idle threads stay lean.
+fn with_band_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    BAND_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.resize(len, 0);
+        let result = f(&mut guard[..len]);
+        if guard.capacity() > MAX_TLS_BAND {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+        result
+    })
+}
 
 /// `b` as a PNG for the clipboard (and for the captures Core keeps for older notifications):
 /// as [`encode_png`] but with the png crate's fast compression, several times quicker for a
@@ -195,14 +234,15 @@ pub fn encode_png_fast(b: &Bitmap, stop: impl Fn() -> bool) -> Option<Vec<u8>> {
     if !is_valid(b) {
         return None;
     }
-    match fast_png(b, png::ColorType::Rgb, &stop) {
+    let fast = Some(png::Compression::Fast);
+    match encode_png_with(b, fast, png::ColorType::Rgb, &stop) {
         Ok(out) => Some(out),
-        Err(Halt::NotOpaque) => fast_png(b, png::ColorType::Rgba, &stop).ok(),
+        Err(Halt::NotOpaque) => encode_png_with(b, fast, png::ColorType::Rgba, &stop).ok(),
         Err(Halt::Nothing) => None,
     }
 }
 
-/// Why [`fast_png`] gave no PNG.
+/// Why [`encode_png_with`] gave no PNG.
 enum Halt {
     /// Asked for RGB, and a pixel was not opaque.
     NotOpaque,
@@ -222,8 +262,14 @@ impl From<std::io::Error> for Halt {
     }
 }
 
-/// [`encode_png_fast`] with the colour type chosen: `Rgb` or `Rgba`.
-fn fast_png(b: &Bitmap, colour: png::ColorType, stop: &impl Fn() -> bool) -> Result<Vec<u8>, Halt> {
+/// Shared banded PNG encoder for [`encode_png`] (`compression: None`, crate default) and
+/// [`encode_png_fast`] (`compression: Some(png::Compression::Fast)`).
+fn encode_png_with(
+    b: &Bitmap,
+    compression: Option<png::Compression>,
+    colour: png::ColorType,
+    stop: &impl Fn() -> bool,
+) -> Result<Vec<u8>, Halt> {
     let w = b.size.w as usize;
     let band_bgra = w
         .checked_mul(4)
@@ -238,38 +284,44 @@ fn fast_png(b: &Bitmap, colour: png::ColorType, stop: &impl Fn() -> bool) -> Res
     let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
     encoder.set_color(colour);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
+    if let Some(level) = compression {
+        encoder.set_compression(level);
+    }
     let mut writer = encoder.write_header()?;
     let mut stream = writer.stream_writer_with_size(CHUNK_BYTES)?;
-    let mut px = vec![0u8; band_out];
-    if colour == png::ColorType::Rgb {
-        for band in b.bgra.chunks(band_bgra) {
-            if stop() {
-                return Err(Halt::Nothing);
+    with_band_scratch(band_out, |px| -> Result<(), Halt> {
+        if colour == png::ColorType::Rgb {
+            for band in b.bgra.chunks(band_bgra) {
+                if stop() {
+                    return Err(Halt::Nothing);
+                }
+                let slice = &mut px[..band.len() / 4 * 3];
+                if !to_rgb(band, slice) {
+                    return Err(Halt::NotOpaque);
+                }
+                stream.write_all(slice)?;
             }
-            let slice = &mut px[..band.len() / 4 * 3];
-            if !to_rgb(band, slice) {
-                return Err(Halt::NotOpaque);
+        } else {
+            for band in b.bgra.chunks(band_bgra) {
+                if stop() {
+                    return Err(Halt::Nothing);
+                }
+                let slice = &mut px[..band.len()];
+                to_rgba(band, slice);
+                stream.write_all(slice)?;
             }
-            stream.write_all(slice)?;
         }
-    } else {
-        for band in b.bgra.chunks(band_bgra) {
-            if stop() {
-                return Err(Halt::Nothing);
-            }
-            let slice = &mut px[..band.len()];
-            to_rgba(band, slice);
-            stream.write_all(slice)?;
-        }
-    }
+        Ok(())
+    })?;
     stream.finish()?;
     writer.finish()?;
     // Kept until a program asks for it, maybe for hours: trim large excess capacity without
     // triggering a second buffer allocation when spare capacity is already small.
-    let spare = out.capacity().saturating_sub(out.len());
-    if spare > (out.len() / 4).max(64 * 1024) {
-        out.shrink_to_fit();
+    if compression.is_some() {
+        let spare = out.capacity().saturating_sub(out.len());
+        if spare > (out.len() / 4).max(64 * 1024) {
+            out.shrink_to_fit();
+        }
     }
     Ok(out)
 }
