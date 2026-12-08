@@ -634,38 +634,42 @@ impl RenderOnce for ScrollBar {
             |_, _| ScrollBarModel::new(),
         );
 
-        let now = cx.background_executor().now();
-        let reduced = cx.reduce_motion();
         let max_scroll = self.handle.max_offset().y.as_f32().max(0.0);
         let offset_y = self.handle.offset().y.as_f32().clamp(-max_scroll, 0.0);
+        if max_scroll <= SCROLLABLE_EPSILON {
+            let needs_reset = {
+                let m = model.read(cx);
+                m.epoch != self.reset_key
+                    || m.state.is_hovered()
+                    || m.state.is_interacting()
+                    || m.timer_task.is_some()
+                    || m.repeat_task.is_some()
+                    || m.last_offset != Some(offset_y)
+            };
+            if needs_reset {
+                model.update(cx, |m, _| {
+                    if m.epoch != self.reset_key
+                        || m.state.is_hovered()
+                        || m.state.is_interacting()
+                        || m.timer_task.is_some()
+                        || m.repeat_task.is_some()
+                    {
+                        m.reset(self.reset_key, Some(offset_y));
+                    } else {
+                        m.last_offset = Some(offset_y);
+                    }
+                });
+            }
+            return div().id(self.id).size_0();
+        }
+
+        let now = cx.background_executor().now();
+        let reduced = cx.reduce_motion();
         let handle_h = f32::from(self.handle.bounds().size.height);
 
         let (snapshot, bounds_h, hover_part, interaction) = model.update(cx, |m, cx| {
             if m.epoch != self.reset_key {
                 m.reset(self.reset_key, Some(offset_y));
-            }
-            if max_scroll <= SCROLLABLE_EPSILON {
-                if m.state.is_hovered()
-                    || m.state.is_interacting()
-                    || m.timer_task.is_some()
-                    || m.repeat_task.is_some()
-                {
-                    m.reset(self.reset_key, Some(offset_y));
-                } else {
-                    m.last_offset = Some(offset_y);
-                }
-                return (
-                    ScrollBarSnapshot {
-                        visibility: 0.0,
-                        expand: 0.0,
-                        chrome_opacity: 0.0,
-                        is_animating: false,
-                        next_deadline: None,
-                    },
-                    0.0,
-                    None,
-                    None,
-                );
             }
 
             match m.last_offset {
@@ -736,7 +740,9 @@ impl RenderOnce for ScrollBar {
         let active_interaction = interaction.is_some();
         let bounds_and_drag = canvas(
             move |bounds, _, cx| {
-                model_bounds.update(cx, |m, _| m.bounds = bounds);
+                if model_bounds.read(cx).bounds != bounds {
+                    model_bounds.update(cx, |m, _| m.bounds = bounds);
+                }
             },
             move |bounds, _, window, _| {
                 if !active_interaction {

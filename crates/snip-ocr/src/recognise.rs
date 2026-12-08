@@ -18,7 +18,7 @@ use windows::core::Interface;
 use crate::bands::{band_count, merge_bands, plan_bands};
 use crate::margin::{MARGIN, edge_colour, margin_colour, margin_for, remove_margin};
 use crate::pool::{self, Task, TaskWork};
-use crate::tiles::{Tile, merge_tiles, plan_tiles};
+use crate::tiles::{Tile, merge_tiles, plan_tiles, subdivide_for_parallelism};
 
 /// The shortest side the recogniser reads well; shorter pictures are enlarged to it.
 const MIN_SIDE: u32 = 40;
@@ -169,6 +169,7 @@ fn recognise_with(
         }
     }
     if tiles.len() > 1 {
+        let tiles = subdivide_for_parallelism(b.size, tiles, bands, OVERLAP, 300);
         return Ok(merge_tiles(recognise_tiles(
             &engine, source, &tiles, max_side,
         )?));
@@ -459,8 +460,6 @@ fn software_bitmap(
     let row = w * 4;
     let out_row = out_w * 4;
     let side = m * 4;
-    // One row of the margin's colour, which every margin pixel is copied from.
-    let blank = fill.repeat(out_w);
     let copied = {
         // SAFETY: Windows gave `data` as `capacity` writable bytes, valid while `reference`
         // is open, which it is until after this block; nothing else touches them meanwhile.
@@ -471,7 +470,7 @@ fn software_bitmap(
                 return false;
             };
             if y < m || y >= m + h {
-                d.copy_from_slice(&blank);
+                d.as_chunks_mut::<4>().0.fill(fill);
                 return true;
             }
             let from = ((top + y - m) * b.size.w as usize + left) * 4;
@@ -480,9 +479,9 @@ fn software_bitmap(
             };
             let (head, rest) = d.split_at_mut(side);
             let (body, tail) = rest.split_at_mut(row);
-            head.copy_from_slice(&blank[..side]);
+            head.as_chunks_mut::<4>().0.fill(fill);
             body.copy_from_slice(s);
-            tail.copy_from_slice(&blank[..side]);
+            tail.as_chunks_mut::<4>().0.fill(fill);
             true
         })
     };

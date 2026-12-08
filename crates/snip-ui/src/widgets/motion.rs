@@ -197,25 +197,26 @@ where
     T: Interpolate + PartialEq + 'static,
 {
     let id = ElementId::from((id.into(), "__motion"));
-    let now = cx.background_executor().now();
-    let state = window.use_keyed_state(id, cx, |_, _| TransitionState {
+    let state = window.use_keyed_state(id, cx, |_, cx| TransitionState {
         from: target.clone(),
         reversing_adjusted_start: target.clone(),
         policy,
         target: target.clone(),
-        started_at: now,
+        started_at: cx.background_executor().now(),
         reversing_factor: 1.0,
         duration: policy.duration,
     });
 
-    let reduced = cx.reduce_motion();
-    // Fast-path for the common settled case: zero clone/update/frame request.
+    // Fast-path for the common settled case: zero clock syscall, clone, update, or frame request.
     {
         let snap = state.read(cx);
         if snap.from == target && snap.target == target {
             return target;
         }
     }
+
+    let now = cx.background_executor().now();
+    let reduced = cx.reduce_motion();
 
     if reduced || policy.duration.is_zero() {
         state.update(cx, |s, _| {
@@ -344,31 +345,29 @@ impl Presence {
     /// entering or exiting.
     pub fn sample(self, window: &mut Window, cx: &mut App) -> PresenceSample {
         let id = ElementId::from((self.id, "__presence"));
-        let now = cx.background_executor().now();
         let target = if self.present { 1.0_f32 } else { 0.0_f32 };
-        let state = window.use_keyed_state(id, cx, |_, _| PresenceState {
+        let state = window.use_keyed_state(id, cx, |_, cx| PresenceState {
             from: 0.0,
             target,
-            started_at: now,
+            started_at: cx.background_executor().now(),
             reversing_factor: 1.0,
             duration: self.transition.duration,
         });
         let snap = *state.read(cx);
 
-        if cx.reduce_motion() || self.transition.duration.is_zero() {
-            if snap.from != target || snap.target != target {
-                state.update(cx, |s, _| {
-                    s.from = target;
-                    s.target = target;
-                    s.started_at = now;
-                    s.reversing_factor = 1.0;
-                    s.duration = self.transition.duration;
-                });
-            }
+        if snap.from == target && snap.target == target {
             return stable_presence(self.present);
         }
 
-        if snap.from == target && snap.target == target {
+        let now = cx.background_executor().now();
+        if cx.reduce_motion() || self.transition.duration.is_zero() {
+            state.update(cx, |s, _| {
+                s.from = target;
+                s.target = target;
+                s.started_at = now;
+                s.reversing_factor = 1.0;
+                s.duration = self.transition.duration;
+            });
             return stable_presence(self.present);
         }
 
