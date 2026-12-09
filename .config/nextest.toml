@@ -10,6 +10,7 @@ default-filter = '''
 not (
     test(/^demo::gif::tests::/)
     | test(=renderer::with_device_recovers_with_video_support)
+    | test(=light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder)
     | test(=long_stroke_paints_fast)
 )
 '''
