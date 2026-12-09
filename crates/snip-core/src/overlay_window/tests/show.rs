@@ -350,6 +350,7 @@ fn system_look_cache_populates_on_show_and_invalidates_on_system_broadcasts() {
             dark: true,
             accent: [0, 0, 0, 255],
             transparency_effects: true,
+            energy_saver: false,
             animations: true,
             hover_time: Duration::from_millis(400),
         });
@@ -375,6 +376,7 @@ fn opening_in_dark_vs_light_applies_matching_theme_dim() {
         dark: true,
         accent: [0xFF, 0xC2, 0x4C, 0xFF],
         transparency_effects: true,
+        energy_saver: false,
         animations: false,
         hover_time: Duration::from_millis(400),
     });
@@ -401,6 +403,7 @@ fn opening_in_dark_vs_light_applies_matching_theme_dim() {
         dark: false,
         accent: [0xB8, 0x5F, 0x00, 0xFF],
         transparency_effects: true,
+        energy_saver: false,
         animations: false,
         hover_time: Duration::from_millis(400),
     });

@@ -480,7 +480,6 @@ impl State {
     fn clear_marks(&mut self) {
         let shown_check = self.shown_check;
         let mut cleared_any: Option<usize> = None;
-        let mut cleared_flags = [false; 8];
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.marks.presented.is_none() || !shown_check(w.hwnd) {
                 continue;
@@ -495,25 +494,15 @@ impl State {
             w.marks.presented = None;
             w.marks.shown_key = None;
             cleared_any = Some(index);
-            if let Some(slot) = cleared_flags.get_mut(index) {
-                *slot = true;
-            }
         }
         let Some(index) = cleared_any else {
             return;
         };
         // One device: the last window's wait covers them all.
-        let gpu_done = self.windows[index].marks.target.wait_for_gpu(CLEAR_WAIT);
+        let _ = self.windows[index].marks.target.wait_for_gpu(CLEAR_WAIT);
         // SAFETY: plain call. On failure a window may only keep its last frame, which the
         // next show holds back anyway.
-        let flushed = unsafe { DwmFlush() }.is_ok();
-        if gpu_done && flushed {
-            for (index, w) in self.windows.iter_mut().enumerate() {
-                if cleared_flags.get(index).copied().unwrap_or(false) {
-                    w.marks_clean = true;
-                }
-            }
-        }
+        let _ = unsafe { DwmFlush() };
     }
 
     /// Makes [`FADE_TIMER`] fire no earlier than [`FADE_MARGIN`] after `end`.

@@ -648,19 +648,11 @@ impl State {
                             t.marks_painted_qpc = Some(vblank_guard::qpc_now());
                         }
                         // Unknown until the present below succeeds.
-                        let first_marks_frame = layer.presented.is_none();
                         layer.presented = None;
                         layer.shown_key = None;
                         marks_presented = Some(Instant::now());
                         presented_marks = true;
-                        w.marks_clean = false;
                         match &changed {
-                            Changed::Whole if first_marks_frame && !exiting => {
-                                // First visible marks frame of a session: replace the hidden
-                                // or cleared transparent buffer immediately (`SyncInterval=0`)
-                                // instead of holding the empty buffer for an extra vblank.
-                                layer.target.present_immediate()?;
-                            }
                             Changed::Whole => layer.target.present()?,
                             Changed::Parts(parts) => {
                                 if origin.left == 0 && origin.top == 0 {

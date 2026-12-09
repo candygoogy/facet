@@ -512,10 +512,9 @@ struct Window {
     /// The marks are held at 0 until a frame is presented while the window is shown: its
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
+    /// Holds the marks layer at 0 opacity until a frame of this capture's is presented on the
+    /// shown window and finished on the GPU, then unveils it atomically with the dim entrance.
     veiled: bool,
-    /// The marks swap chain was presented transparent and flushed to DWM on the previous
-    /// normal exit (`clear_marks`), so the next `show()` can skip `veiled` + `wait_for_drawn`.
-    marks_clean: bool,
     /// While `veiled`: the waits for the graphics card to finish the frame that brings the
     /// marks made so far, which ran out ([`paint::UNVEIL_TRIES`]), and how long they took.
     unveil_tries: u32,
@@ -1920,6 +1919,7 @@ struct SystemLook {
     dark: bool,
     accent: [u8; 4],
     transparency_effects: bool,
+    energy_saver: bool,
     animations: bool,
     hover_time: Duration,
 }
@@ -1931,6 +1931,7 @@ impl SystemLook {
             dark,
             accent: snip_win::accent_color_for_theme(dark),
             transparency_effects: snip_win::transparency_effects_enabled(),
+            energy_saver: snip_win::energy_saver_on(),
             animations: snip_win::animations_enabled(),
             hover_time: snip_win::mouse_hover_time(),
         }
@@ -2784,6 +2785,14 @@ impl Overlay {
     pub(crate) fn catches_up(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| s.catches_up())
     }
+
+    /// Whether Window mode (or the colour picker) is actively watching the live pointer at
+    /// each frame signal ([`State::watching`]): painting first on frame signals lets
+    /// [`State::watch_pointer`] sample `GetCursorPos` and present before queued `WM_MOUSEMOVE`
+    /// backlog drains.
+    pub(crate) fn watching(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|s| s.watching())
+    }
 }
 
 /// Whether a turn of the loop paints its frame before the messages waiting: when a handle
@@ -3054,7 +3063,6 @@ impl State {
                 stale: false,
                 fade: None,
                 veiled: false,
-                marks_clean: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
                 signal_taken: false,
@@ -3168,7 +3176,6 @@ impl State {
         // until a Windows broadcast invalidates it.
         let look = SystemLook::query();
         self.system_look = Some(look);
-        let _ = snip_win::energy_saver_on();
         drop(snip_win::raise_priority());
         if let Some(p) = self.renderer.gpu_priority() {
             let _ = self.renderer.set_gpu_priority(p);
@@ -3352,7 +3359,7 @@ impl State {
         let look = *self.system_look.get_or_insert_with(SystemLook::query);
         let animating = self.animations_override.unwrap_or(look.animations);
         let dark = look.dark;
-        let transparency = look.transparency_effects && !snip_win::energy_saver_on();
+        let transparency = look.transparency_effects && !look.energy_saver;
         let now = Instant::now();
         let bar_window = self
             .windows
@@ -3539,10 +3546,12 @@ impl State {
             } else {
                 1.0
             })?;
-            let unveil = defer_entrance || !w.marks_clean;
-            w.stack.set_marks(if unveil { 0.0 } else { 1.0 })?;
+            // Keep marks veiled at 0 until Frame 1 finishes drawing on the GPU and unveils
+            // atomically with `fade_dim_begun`: setting marks to 1 before `SetWindowPos`
+            // lets DWM latch the empty cleared buffer for one extra refresh (+3-4 ms).
+            w.stack.set_marks(0.0)?;
             w.commit_pending = true;
-            w.veiled = unveil;
+            w.veiled = true;
             w.unveil_tries = 0;
             w.unveil_waited = Duration::ZERO;
         }

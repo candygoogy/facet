@@ -2619,7 +2619,9 @@ impl App {
         let messages_only = wait.0 == WAIT_OBJECT_0.0 + waits.len() as u32;
         let first = paints_first(
             signalled.is_some(),
-            self.overlay.as_ref().is_some_and(Overlay::catches_up),
+            self.overlay
+                .as_ref()
+                .is_some_and(|o| o.catches_up() || o.watching()),
         );
         if first && let Some(overlay) = self.overlay.as_mut() {
             let turn = FrameTurn {
