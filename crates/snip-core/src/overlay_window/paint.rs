@@ -117,6 +117,7 @@ impl State {
         let now = Instant::now();
         self.messages_give_way(now);
         let frame_driven = self.frame_driven();
+        let latch_active = self.latch_active();
         let move_at = self.move_at;
         let by_clock = self.move_by_clock;
         let turn = self.turn;
@@ -258,9 +259,19 @@ impl State {
             // extractor's thin outline stands still. Sample one refresh ahead (strictly
             // monotonic against `last_marks_at`) so the first presented frame after a
             // Window-mode hover switch already moves visibly instead of painting a dt=0
-            // duplicate of the previous window.
+            // duplicate of the previous window; on a mid-refresh highlight switch where
+            // `now < last_marks_at`, guarantee a full `marks_lead` step (capped at 2 refreshes
+            // ahead of `now`) so the first frame moves past the transition tolerance.
+            let highlight_changing = s.selection.mode() == Mode::Window
+                && s.press.is_none()
+                && s.highlight_shown
+                    .is_some_and(|shown| s.selection.hover_window().map(|w| w.id) != shown);
             let marks_update_at = s.last_marks_at.map_or(now, |t| t.max(now));
-            let target_at = now + s.marks_lead;
+            let target_at = if highlight_changing {
+                (marks_update_at + s.marks_lead).min(now + s.marks_lead * 2)
+            } else {
+                now + s.marks_lead
+            };
             let marks_at = s.last_marks_at.map_or(target_at, |t| t.max(target_at));
             s.marks_motion
                 .update(&s.selection, s.bar.scale_percent, marks_update_at);
@@ -509,7 +520,7 @@ impl State {
             if picture_due || marks_due {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
                 let taken = w.signal_taken;
-                let held = frame_driven && w.latch.is_some_and(|l| !l.due);
+                let held = latch_active && w.latch.is_some_and(|l| !l.due);
                 let signals = w.marks.target.signals_taken();
                 let go = if held {
                     Go::Wait
@@ -727,8 +738,8 @@ impl State {
                 }
                 if painted {
                     let deferred = w.deferred.take();
-                    let latch = w.latch.take().filter(|l| l.due && frame_driven);
-                    if latch.is_some() {
+                    let latch = w.latch.take().filter(|l| l.due && latch_active);
+                    if latch.is_some() && latching {
                         self.latch.margin.latched();
                     }
                     if s.drag.is_some() {

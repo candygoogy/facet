@@ -271,6 +271,54 @@ pub fn is_all_black(b: &Bitmap) -> bool {
         .all(|p| u32::from_le_bytes(*p) & RGB_MASK == 0)
 }
 
+/// Copies `src` (a slice of 4-byte BGRA pixels) into uninitialised `dst` (same length),
+/// forcing alpha to `0xFF` and returning the bitwise OR of all source pixels. Unrolled 4
+/// pixels per iteration with independent accumulators so LLVM emits wide SIMD loads/OR/stores.
+#[inline]
+fn copy_opaque_row(dst: &mut [std::mem::MaybeUninit<u8>], src: &[u8]) -> u32 {
+    const ALPHA: u32 = 0xff00_0000;
+    let pixels = src.len() / 4;
+    let mut c0 = 0u32;
+    let mut c1 = 0u32;
+    let mut c2 = 0u32;
+    let mut c3 = 0u32;
+    let chunks = pixels / 4;
+    let mut src_ptr = src.as_ptr();
+    let mut dst_ptr = dst.as_mut_ptr();
+    for _ in 0..chunks {
+        // SAFETY: `chunks * 16 <= pixels * 4 <= src.len() == dst.len()`, so all 4 unaligned
+        // 32-bit reads and writes stay strictly within `src` and `dst`.
+        unsafe {
+            let v0 = src_ptr.cast::<u32>().read_unaligned();
+            let v1 = src_ptr.add(4).cast::<u32>().read_unaligned();
+            let v2 = src_ptr.add(8).cast::<u32>().read_unaligned();
+            let v3 = src_ptr.add(12).cast::<u32>().read_unaligned();
+            c0 |= v0;
+            c1 |= v1;
+            c2 |= v2;
+            c3 |= v3;
+            dst_ptr.cast::<u32>().write_unaligned(v0 | ALPHA);
+            dst_ptr.add(4).cast::<u32>().write_unaligned(v1 | ALPHA);
+            dst_ptr.add(8).cast::<u32>().write_unaligned(v2 | ALPHA);
+            dst_ptr.add(12).cast::<u32>().write_unaligned(v3 | ALPHA);
+            src_ptr = src_ptr.add(16);
+            dst_ptr = dst_ptr.add(16);
+        }
+    }
+    let mut colour = c0 | c1 | c2 | c3;
+    for _ in (chunks * 4)..pixels {
+        // SAFETY: remaining pixels stay strictly within `pixels * 4 <= src.len() == dst.len()`.
+        unsafe {
+            let v = src_ptr.cast::<u32>().read_unaligned();
+            colour |= v;
+            dst_ptr.cast::<u32>().write_unaligned(v | ALPHA);
+            src_ptr = src_ptr.add(4);
+            dst_ptr = dst_ptr.add(4);
+        }
+    }
+    colour
+}
+
 /// Copies a single full-bounds monitor readback directly into an unzeroed `Vec` in one pass
 /// (copy + opaque alpha OR + non-black check), avoiding upfront 33 MB zero-faulting and
 /// redundant readback memory traffic.
@@ -286,28 +334,20 @@ fn paste_direct(bounds: Rect, pixels: &[u8], pitch: usize) -> (Bitmap, bool) {
     let mut written = 0usize;
     if row > 0 && pitch >= row {
         let spare = bgra.spare_capacity_mut();
-        for i in 0..h {
-            let Some(src) = pixels.get(i * pitch..i * pitch + row) else {
-                break;
-            };
-            let Some(dst) = spare.get_mut(written..written + row) else {
-                break;
-            };
-            for (d, s) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0)
-            {
-                let v = u32::from_le_bytes(*s);
-                colour |= v;
-                let bytes = (v | ALPHA).to_le_bytes();
-                d[0].write(bytes[0]);
-                d[1].write(bytes[1]);
-                d[2].write(bytes[2]);
-                d[3].write(bytes[3]);
+        if pitch == row && pixels.len() >= total && spare.len() >= total {
+            colour = copy_opaque_row(&mut spare[..total], &pixels[..total]);
+            written = total;
+        } else {
+            for i in 0..h {
+                let Some(src) = pixels.get(i * pitch..i * pitch + row) else {
+                    break;
+                };
+                let Some(dst) = spare.get_mut(written..written + row) else {
+                    break;
+                };
+                colour |= copy_opaque_row(dst, src);
+                written += row;
             }
-            written += row;
         }
         // SAFETY: `written` bytes in `bgra`'s spare capacity (starting at 0, bounded by
         // `total <= bgra.capacity()`) were just initialised above.
@@ -498,5 +538,27 @@ mod tests {
         }
         assert_eq!(grid.sample(-1, 0), None);
         assert_eq!(grid.sample(size.w as i32, 0), None);
+    }
+
+    #[test]
+    fn paste_direct_handles_contiguous_padded_and_odd_widths() {
+        for (w, h, pad) in [(1, 1, 0), (3, 2, 0), (5, 3, 12), (8, 4, 0), (11, 5, 20)] {
+            let bounds = rect(10, 20, 10 + w, 20 + h);
+            let (pixels, pitch) = frame(bounds, pad);
+            let (direct, lit_direct) = paste_direct(bounds, &pixels, pitch);
+            let mut ref_out = Bitmap::new(bounds.size());
+            let lit_ref = paste(&mut ref_out, bounds, bounds, &pixels, pitch);
+            assert_eq!(direct, ref_out, "mismatch for {w}x{h} pad={pad}");
+            assert_eq!(lit_direct, lit_ref, "lit mismatch for {w}x{h} pad={pad}");
+            assert!(lit_direct);
+        }
+        // All-black frame with zero alpha must become opaque black with `lit == false`.
+        let bounds = rect(0, 0, 7, 3);
+        let pitch = 7 * 4 + 8;
+        let zeros = vec![0u8; pitch * 3];
+        let (black, lit) = paste_direct(bounds, &zeros, pitch);
+        assert!(!lit);
+        assert!(is_all_black(&black));
+        assert!(black.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 }

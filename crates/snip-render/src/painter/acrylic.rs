@@ -62,6 +62,10 @@ const NOISE_TILE: u32 = 128;
 /// How many panel backdrops a [`Backdrop`] keeps: the capture bar, its two menus, the
 /// toolbar, a flyout, and room for where the toolbar was.
 const KEEP: usize = 8;
+/// How many off-screen backdrop targets `(bitmap, brush)` a [`Backdrop`] recycles across
+/// [`Backdrop::clear`] so warm captures reuse the capture bar's GPU surface without fresh
+/// `CreateBitmap` / `CreateBitmapBrush` allocations; released on [`Backdrop::trim_idle`].
+const POOL_KEEP: usize = 4;
 /// How many shadows a [`Backdrop`] keeps: the bars, menus and toolbars made ahead
 /// ([`crate::prepare_overlay`], about ten), and room for the tooltips and flyouts used
 /// lately. At 4K, 150 %, the largest is about 0.5 MB.
@@ -144,6 +148,9 @@ struct State {
     /// The frozen picture the backdrops were made from.
     source: Option<ID2D1Bitmap1>,
     surfaces: Vec<Surface>,
+    /// Recycled `(size, bitmap, brush)` targets kept across [`Backdrop::clear`] until
+    /// [`Backdrop::trim_idle`] so warm opens skip per-capture GPU texture allocation.
+    pool: Vec<CachedTarget>,
     shadows: Vec<Shadow>,
     /// Monotonic access counter for zero-shift LRU tracking in `surfaces` and `shadows`.
     tick: u64,
@@ -177,6 +184,15 @@ struct SurfaceKey {
     sigma: f32,
 }
 
+/// A cached target bitmap paired with its clamped bitmap brush, reusable across captures
+/// when the panel size matches.
+#[derive(Clone)]
+struct CachedTarget {
+    size: D2D_SIZE_U,
+    bitmap: ID2D1Bitmap1,
+    brush: ID2D1BitmapBrush1,
+}
+
 /// One panel area's backdrops, with the brushes that paint them, made lazily on first use:
 /// each pass only moves them and sets their opacity.
 #[derive(Clone)]
@@ -188,8 +204,8 @@ struct Surface {
     /// Origin offset in source pixels relative to `key.area`'s top-left when padded to the
     /// downscale grid.
     offset: (f32, f32),
-    plain: Option<ID2D1BitmapBrush1>,
-    dimmed: Option<ID2D1BitmapBrush1>,
+    plain: Option<CachedTarget>,
+    dimmed: Option<CachedTarget>,
     used: u64,
 }
 
@@ -220,19 +236,29 @@ impl Backdrop {
         }
         self.dim.set(clamped);
         let mut s = self.state.borrow_mut();
-        for surface in &mut s.surfaces {
-            surface.dimmed = None;
+        let State { surfaces, pool, .. } = &mut *s;
+        for surface in surfaces {
+            if let Some(target) = surface.dimmed.take() {
+                recycle_target(pool, target);
+            }
         }
     }
 
-    /// Forgets the backdrops made from the frozen picture, for a new one. The shadows and
-    /// the noise tile stay: the overlay's first frame, as its fade-in starts, would make
-    /// them again (2026-11-29: the capture bar's shadow, ~4 ms of that frame's work).
+    /// Forgets the backdrops made from the frozen picture, for a new one. The shadows, the
+    /// noise tile, and up to [`POOL_KEEP`] reusable target surfaces stay so the next warm
+    /// overlay's first frame skips re-allocating the capture bar's GPU surface and shadow.
     pub fn clear(&self) {
         let mut s = self.state.borrow_mut();
         s.source = None;
-        s.surfaces.clear();
+        recycle_surfaces(&mut s);
         s.made = 0;
+    }
+
+    /// Releases the recycled backdrop target pool when idle so zero backdrop VRAM stays
+    /// resident after the idle trim timer fires.
+    pub fn trim_idle(&self) {
+        let mut s = self.state.borrow_mut();
+        s.pool.clear();
     }
 
     /// How many blurred backdrops it has made (a panel area each), for tests that check
@@ -710,7 +736,7 @@ fn surface(
     WinError,
 > {
     if s.source.as_ref() != Some(source) {
-        s.surfaces.clear();
+        recycle_surfaces(s);
         s.source = Some(source.clone());
     }
     // Zero-shift LRU via monotonic `tick`: a panel that moves pushes out its own oldest
@@ -737,7 +763,13 @@ fn surface(
                 .enumerate()
                 .min_by_key(|(_, x)| x.used)
                 .map_or(0, |(i, _)| i);
-            s.surfaces[evict] = fresh;
+            let old = std::mem::replace(&mut s.surfaces[evict], fresh);
+            if let Some(t) = old.plain {
+                recycle_target(&mut s.pool, t);
+            }
+            if let Some(t) = old.dimmed {
+                recycle_target(&mut s.pool, t);
+            }
             evict
         } else {
             s.surfaces.push(fresh);
@@ -749,9 +781,17 @@ fn surface(
     if build_plain || build_dimmed {
         let ctx = own_context(s)?;
         let fx = acrylic_effects(s, &ctx)?;
-        let (plain, dimmed, scale, offset) =
-            build_surface_variants(&ctx, &fx, source, key, dim, build_plain, build_dimmed)
-                .map_err(win("render: acrylic backdrop"))?;
+        let (plain, dimmed, scale, offset) = build_surface_variants(
+            &ctx,
+            &fx,
+            &mut s.pool,
+            source,
+            key,
+            dim,
+            build_plain,
+            build_dimmed,
+        )
+        .map_err(win("render: acrylic backdrop"))?;
         let entry = &mut s.surfaces[idx];
         entry.scale = scale;
         entry.offset = offset;
@@ -764,8 +804,8 @@ fn surface(
     }
     let entry = &s.surfaces[idx];
     Ok((
-        entry.plain.clone(),
-        entry.dimmed.clone(),
+        entry.plain.as_ref().map(|t| t.brush.clone()),
+        entry.dimmed.as_ref().map(|t| t.brush.clone()),
         entry.scale,
         entry.offset,
     ))
@@ -977,18 +1017,34 @@ fn new_bitmap(
     }
 }
 
-/// Paints with `draw` into a new target bitmap of `size`, cleared to transparent, on the
+fn recycle_target(pool: &mut Vec<CachedTarget>, target: CachedTarget) {
+    if pool.len() < POOL_KEEP {
+        pool.push(target);
+    }
+}
+
+fn recycle_surfaces(s: &mut State) {
+    for surf in s.surfaces.drain(..) {
+        if let Some(t) = surf.plain {
+            recycle_target(&mut s.pool, t);
+        }
+        if let Some(t) = surf.dimmed {
+            recycle_target(&mut s.pool, t);
+        }
+    }
+}
+
+/// Paints with `draw` into an existing target bitmap `target`, cleared to transparent, on the
 /// backdrop's own context.
-fn paint_into(
+fn paint_into_existing(
     ctx: &ID2D1DeviceContext,
-    size: D2D_SIZE_U,
+    target: &ID2D1Bitmap1,
     draw: impl FnOnce(&ID2D1DeviceContext) -> windows::core::Result<()>,
-) -> windows::core::Result<ID2D1Bitmap1> {
-    let target = new_bitmap(ctx, size, D2D1_BITMAP_OPTIONS_TARGET, None)?;
+) -> windows::core::Result<()> {
     // SAFETY: the context is ours and draws nothing else meanwhile; its target is
     // released after.
     unsafe {
-        ctx.SetTarget(&target);
+        ctx.SetTarget(target);
         ctx.BeginDraw();
         ctx.Clear(None);
         let drawn = draw(ctx);
@@ -997,29 +1053,37 @@ fn paint_into(
         drawn?;
         ended?;
     }
+    Ok(())
+}
+
+/// Paints with `draw` into a new target bitmap of `size`, cleared to transparent, on the
+/// backdrop's own context.
+fn paint_into(
+    ctx: &ID2D1DeviceContext,
+    size: D2D_SIZE_U,
+    draw: impl FnOnce(&ID2D1DeviceContext) -> windows::core::Result<()>,
+) -> windows::core::Result<ID2D1Bitmap1> {
+    let target = new_bitmap(ctx, size, D2D1_BITMAP_OPTIONS_TARGET, None)?;
+    paint_into_existing(ctx, &target, draw)?;
     Ok(target)
 }
 
 /// Makes the requested plain and/or dimmed backdrops of `key` from `source`: saturated,
 /// blurred (mirrored at the picture's edges, as nothing is beyond them), then the luminosity
-/// layer and the tint over it, reusing `fx`'s cached Direct2D effects. Large high-sigma
-/// panels route through a 0.25x downscaled blur and upscale seamlessly via the returned
-/// brush scale and offset.
-#[allow(clippy::type_complexity)]
+/// layer and the tint over it, reusing `fx`'s cached Direct2D effects and any matching-size
+/// target surfaces in `pool`. Large high-sigma panels route through a 0.25x downscaled blur
+/// and upscale seamlessly via the returned brush scale and offset.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_surface_variants(
     ctx: &ID2D1DeviceContext,
     fx: &AcrylicEffects,
+    pool: &mut Vec<CachedTarget>,
     source: &ID2D1Bitmap1,
     key: SurfaceKey,
     dim: f32,
     build_plain: bool,
     build_dimmed: bool,
-) -> windows::core::Result<(
-    Option<ID2D1BitmapBrush1>,
-    Option<ID2D1BitmapBrush1>,
-    f32,
-    (f32, f32),
-)> {
+) -> windows::core::Result<(Option<CachedTarget>, Option<CachedTarget>, f32, (f32, f32))> {
     let a = key.area;
     let downscale = use_downscaled_blur(key);
     let (size, from, blur_sigma, brush_scale, brush_offset) = if downscale {
@@ -1122,14 +1186,14 @@ fn build_surface_variants(
         } else {
             fx.blurred.clone()
         };
-        let paint = |d: f32| -> windows::core::Result<ID2D1Bitmap1> {
+        let mut paint = |d: f32| -> windows::core::Result<CachedTarget> {
             set(
                 &fx.matrix,
                 D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0,
                 D2D1_PROPERTY_TYPE_MATRIX_5X4,
                 &floats20(&dim_matrix(r.saturation, d)),
             )?;
-            paint_into(ctx, size, |ctx| {
+            let draw = |ctx: &ID2D1DeviceContext| -> windows::core::Result<()> {
                 let origin = vec2!(0.0, 0.0);
                 // SAFETY: drawing images of this device between BeginDraw and EndDraw.
                 unsafe {
@@ -1150,15 +1214,24 @@ fn build_surface_variants(
                     }
                 }
                 Ok(())
-            })
+            };
+            if let Some(i) = pool.iter().position(|t| t.size == size) {
+                let target = pool.swap_remove(i);
+                paint_into_existing(ctx, &target.bitmap, draw)?;
+                Ok(target)
+            } else {
+                let bitmap = paint_into(ctx, size, draw)?;
+                let brush = bitmap_brush(ctx, &bitmap, D2D1_EXTEND_MODE_CLAMP)?;
+                Ok(CachedTarget {
+                    size,
+                    bitmap,
+                    brush,
+                })
+            }
         };
-        let plain = if build_plain {
-            Some(bitmap_brush(ctx, &paint(0.0)?, D2D1_EXTEND_MODE_CLAMP)?)
-        } else {
-            None
-        };
+        let plain = if build_plain { Some(paint(0.0)?) } else { None };
         let dimmed = if build_dimmed {
-            Some(bitmap_brush(ctx, &paint(dim)?, D2D1_EXTEND_MODE_CLAMP)?)
+            Some(paint(dim)?)
         } else {
             None
         };

@@ -78,12 +78,13 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, KillTimer, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PBT_APMSUSPEND,
-    PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
-    RegisterClassExW, SetTimer, SetWindowTextW, TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-    WM_QUIT, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    GetForegroundWindow, GetMessageW, KillTimer, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetTimer, SetWindowTextW,
+    TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT,
+    WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1726,6 +1727,9 @@ pub struct App {
     routing: RoutingState,
     /// Desktop Duplication sessions made while the screenshot key's modifiers are held.
     warm: Warm<WarmDuplication>,
+    /// Fresh non-fullscreen check captured when `on_prefix(true)` warmed Desktop Duplication,
+    /// reused inside `capture()` if `S` follows within 100 ms on the same foreground window.
+    warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
     /// When the renderer gives back the memory it keeps between drawings.
     idle_trim: IdleTrim,
     /// The open editor windows, each on its own picture ("Mark up").
@@ -1939,6 +1943,7 @@ impl App {
             last_hook_trigger: None,
             routing: RoutingState::default(),
             warm: Warm::default(),
+            warm_fs_check: None,
             idle_trim: IdleTrim::default(),
             editors: Vec::new(),
             unsaved_round: None,
@@ -2072,8 +2077,14 @@ impl App {
             && !self.busy()
             && self.overlay.is_some()
             && snip_win::desktop_is_interactive();
-        let full_screen_app =
-            env_enabled && ready && snip_win::full_screen_game_monitor().is_full_screen_app();
+        let fg_now = {
+            // SAFETY: plain Win32 query returning the current foreground HWND (or null).
+            unsafe { GetForegroundWindow() }.0 as isize
+        };
+        let check = (env_enabled && ready).then(self.full_screen_check);
+        let full_screen_app = check
+            .as_ref()
+            .is_some_and(FullScreenCheck::is_full_screen_app);
         if full_screen_app {
             debug!("warm duplication skipped: full-screen app in front");
         }
@@ -2091,6 +2102,11 @@ impl App {
             );
             (!warm.is_empty()).then_some(warm)
         });
+        self.warm_fs_check = if allowed && let Some(c) = check {
+            Some((Instant::now(), fg_now, c))
+        } else {
+            None
+        };
         if made {
             // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
             // it. Setting it again restarts it. If it fails, the release, the next trigger
@@ -2218,6 +2234,7 @@ impl App {
 
     /// Drops the sessions made ahead, if any.
     fn drop_warm(&mut self, reason: DropReason) {
+        self.warm_fs_check = None;
         if let Some(kept) = self.warm.drop_all(Instant::now()) {
             self.stop_warm_timer();
             info!(
@@ -2757,12 +2774,15 @@ impl App {
             }
             None => {}
         }
-        if self.waiting.toast.is_none()
-            && !self.waiting.card
-            && !self.stage.holds_windows()
-            && let Some(d) = self.waiting.timing.take()
-        {
-            d.log();
+        if self.waiting.toast.is_none() && !self.waiting.card && !self.stage.holds_windows() {
+            if let Some(d) = self.waiting.timing.take() {
+                d.log();
+            }
+            // Restore foreground to the app beneath once toast/card have painted so
+            // cross-process `SetForegroundWindow` never delays clipboard or transient pop-ups.
+            if let Some(o) = &mut self.overlay {
+                o.restore_pending_foreground();
+            }
         }
     }
 
@@ -2955,6 +2975,9 @@ impl App {
         }
         self.kept.trim_idle();
         snip_capture::trim_idle();
+        if let Some(overlay) = self.overlay.as_ref() {
+            overlay.trim_idle();
+        }
         if let Some(renderer) = self.renderer.as_ref() {
             let started = Instant::now();
             renderer.trim_idle(0, true);
@@ -3881,6 +3904,7 @@ impl App {
         // Win+Shift+S, but PrtScn or a command line may come while they exist. A capture
         // that stops early drops them.
         let warm = self.take_warm();
+        let warm_check = self.warm_fs_check.take();
         if self.busy() {
             return;
         }
@@ -3891,7 +3915,20 @@ impl App {
             info!("capture: no windows in this run");
             return;
         }
-        if !snip_win::desktop_is_interactive() {
+        // When `on_prefix(true)` just warmed Desktop Duplication (< 100 ms ago) on the exact
+        // same foreground window, desktop interactivity and the non-fullscreen check are
+        // already verified; skip repeating `OpenInputDesktop` and `SHQueryUserNotificationState`.
+        let reused_check = warm
+            .as_ref()
+            .and(warm_check)
+            .filter(|(at, fg, _)| {
+                at.elapsed() <= Duration::from_millis(100) && *fg != 0 && {
+                    // SAFETY: plain Win32 query returning the current foreground HWND.
+                    unsafe { GetForegroundWindow() }.0 as isize == *fg
+                }
+            })
+            .map(|(_, _, c)| c);
+        if reused_check.is_none() && !snip_win::desktop_is_interactive() {
             info!("capture: the desktop is not the user's (lock screen?); nothing happens");
             return;
         }
@@ -3902,11 +3939,14 @@ impl App {
         }
         // Read before the freeze, while the game is still the foreground window. Plain
         // PrtScn opens no overlay, so it needs no look.
-        let check = matches!(
+        let check = if matches!(
             start,
             Start::Overlay(_) | Start::TextExtractor | Start::Record(_)
-        )
-        .then(self.full_screen_check);
+        ) {
+            Some(reused_check.unwrap_or_else(self.full_screen_check))
+        } else {
+            None
+        };
         // The toast would sit over the capture bar, which takes the same place; a new
         // capture's toast replaces it anyway. An open tray menu goes at once.
         self.toast = None;
@@ -4703,13 +4743,13 @@ impl App {
     /// The clipboard's thread placed the picture of `capture` at `at`, or could not: the
     /// sound plays, and the toast and the card may show.
     fn on_copied(&mut self, capture: u64, result: Result<(), snip_output::ClipError>, at: Instant) {
-        if let Some(o) = &mut self.overlay {
-            o.restore_pending_foreground();
-        }
         let copy_failed = result.is_err();
         let Some(stage) = self.stage.answer(capture, !copy_failed) else {
             if let Err(e) = result {
                 warn!("an earlier capture was not copied: {e}");
+            }
+            if let Some(o) = &mut self.overlay {
+                o.restore_pending_foreground();
             }
             return;
         };

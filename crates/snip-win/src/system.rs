@@ -56,7 +56,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{
     FOLDERID_Screenshots, FOLDERID_Videos, KF_FLAG_DONT_VERIFY, QUERY_USER_NOTIFICATION_STATE,
     QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
@@ -1249,6 +1249,31 @@ pub fn try_foreground(hwnd: isize) -> ForegroundTry {
     // input attachment is undone before returning.
     unsafe {
         let foreground = GetForegroundWindow();
+        if foreground == target {
+            if GetFocus() != target {
+                let _ = SetFocus(Some(target));
+            }
+            return ForegroundTry {
+                attach_tried: false,
+                attached: false,
+                set: true,
+                ours: true,
+            };
+        }
+        // Try a direct foreground switch first: when Windows already grants this process
+        // foreground rights (e.g. from the keyboard hook or a recent interaction), this
+        // avoids the synchronous cross-process input-queue lock of `AttachThreadInput`.
+        if SetForegroundWindow(target).as_bool() && GetForegroundWindow() == target {
+            if GetFocus() != target {
+                let _ = SetFocus(Some(target));
+            }
+            return ForegroundTry {
+                attach_tried: false,
+                attached: false,
+                set: true,
+                ours: true,
+            };
+        }
         let their_thread = GetWindowThreadProcessId(foreground, None);
         let our_thread = GetCurrentThreadId();
         let attach_tried = their_thread != 0 && their_thread != our_thread;

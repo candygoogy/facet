@@ -257,6 +257,7 @@ impl State {
         session.shell_anim = None;
         self.end_slow_pointer();
         self.hover_watch = None;
+        self.reset_latches();
         // Its words go with it; a result still to come is dropped.
         self.text.cancel();
         // The Text extractor's rectangle is not a choice the next capture starts with, nor
@@ -324,15 +325,17 @@ impl State {
             self.renderer.set_gpu_priority(before);
         }
         self.stop_fade_timer();
-        // Add `WS_EX_NOACTIVATE` to every window and restore foreground before hiding, then
-        // hide non-foreground monitor windows before any foreground overlay window so hiding
-        // `windows[0]` never transiently activates `windows[1]` on multi-monitor setups.
-        for w in &self.windows {
-            super::set_no_activate(w.hwnd, true);
+        // On multi-monitor setups, add `WS_EX_NOACTIVATE` to every window before hiding so
+        // hiding `windows[0]` never transiently activates `windows[1]`.
+        if self.windows.len() > 1 {
+            for w in &self.windows {
+                super::set_no_activate(w.hwnd, true);
+            }
         }
         self.restore_foreground_if_ours(&mut session);
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
+        let test_mode = self.test_mode;
         let hide_one = |w: &mut super::Window| {
             w.image = None;
             w.backdrop.clear();
@@ -347,9 +350,11 @@ impl State {
             unsafe {
                 let _ = ShowWindow(w.hwnd, SW_HIDE);
             }
-            // Reset style bits while hidden (off the next open's hot path) so the next
-            // focused `show_with()` needs zero `SetWindowLongPtrW` syscalls.
-            super::set_ex_style(w.hwnd, false, false);
+            // Reset style bits while hidden (off the next open's hot path) and flush Win32's
+            // cached frame/ex-style state so the next focused `show_with()` starts clean.
+            if super::set_ex_style(w.hwnd, false, false) && !test_mode {
+                super::flush_hidden_ex_style(w.hwnd);
+            }
         };
         for (i, w) in self.windows.iter_mut().enumerate() {
             if Some(i) != fg_index {

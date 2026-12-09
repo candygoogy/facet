@@ -51,10 +51,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR,
     HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, PostMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
+    MA_NOACTIVATE, PostMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
     WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
@@ -552,6 +552,9 @@ struct Window {
     /// commit; coalesced with the next `paint_windows` commit so `State::show` commits once
     /// before showing instead of twice.
     commit_pending: bool,
+    /// Last bounds applied to `hwnd` so subsequent `SetWindowPos` calls pass
+    /// `SWP_NOMOVE | SWP_NOSIZE` when the window's geometry has not changed.
+    placed: Option<Rect>,
 }
 
 /// A late-latched frame of a drag, waiting for its time.
@@ -563,19 +566,24 @@ struct Latch {
     due: bool,
 }
 
-/// Late latching of drags ([`late_latch`]): the timer late-latched frames wait for (`None`
-/// when late latching is off) and the margin they keep before the compositor's frame.
+/// Conservative late-latch margin for Window-mode hover spring animations: hover frames paint
+/// in ~0.30 ms (7x headroom), so waking 2.0 ms before the compositor's next refresh cuts fast
+/// window-sweep response latency by ~1.5-2.0 ms without risking missed refreshes.
+const HOVER_LATCH_MARGIN: Duration = Duration::from_millis(2);
+
+/// Late latching of drags (`SNIP_LATE_LATCH`) and active Window-mode hover springs
+/// ([`HOVER_LATCH_MARGIN`]): the shared high-resolution waitable timer and adaptive drag margin.
 struct LateLatch {
     timer: Option<LatchTimer>,
+    drag_enabled: bool,
     margin: Margin,
 }
 
 impl LateLatch {
-    /// Off unless [`late_latch::SWITCH_VAR`] turns it on, and Windows has a high resolution
-    /// timer.
     fn new() -> LateLatch {
         LateLatch {
-            timer: late_latch::enabled().then(LatchTimer::new).flatten(),
+            timer: LatchTimer::new(),
+            drag_enabled: late_latch::enabled(),
             margin: Margin::default(),
         }
     }
@@ -2709,12 +2717,20 @@ impl Overlay {
         self.push_frame_waits(&mut waits).then_some(waits)
     }
 
+    /// Releases pooled backdrop surfaces kept across warm captures once the renderer goes idle.
+    pub fn trim_idle(&self) {
+        let state = self.state.borrow();
+        for w in &state.windows {
+            w.backdrop.trim_idle();
+        }
+    }
+
     /// Appends unique frame wait handles for this overlay into `waits`, returning `true` when
     /// the overlay wants frame turns (even if `waits` receives no handles, e.g. unpaced
     /// targets). Lets the main loop reuse one `Vec<HANDLE>` across 240 Hz frames.
     pub(crate) fn push_frame_waits(&self, waits: &mut Vec<HANDLE>) -> bool {
         let state = self.state.borrow();
-        let frame_driven = state.frame_driven();
+        let latch_active = state.latch_active();
         let watching = state.watching();
         let polling = state.catches_up();
         if !state.animating() && !watching && !polling {
@@ -2722,7 +2738,7 @@ impl Overlay {
         }
         let mut latched = false;
         for w in &state.windows {
-            let held = frame_driven && w.latch.is_some();
+            let held = latch_active && w.latch.is_some();
             latched |= held;
             let needs = !held && (w.stale || polling);
             if !needs {
@@ -2886,7 +2902,8 @@ fn release_cursor_clip() {
 
 /// Sets `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT` on `hwnd` in a single `GWL_EXSTYLE`
 /// round-trip, skipping `SetWindowLongPtrW` entirely when the bits already match.
-pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) {
+/// Returns `true` when `GWL_EXSTYLE` actually changed.
+pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) -> bool {
     // SAFETY: our own window, on its thread; plain values.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -2905,8 +2922,33 @@ pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) {
         }
         if wanted != style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+            true
+        } else {
+            false
         }
     }
+}
+
+/// Flushes cached extended-style changes on a hidden overlay window via `SWP_FRAMECHANGED`
+/// so Win32/DWM commit the reset bits off the next open's critical path.
+pub(super) fn flush_hidden_ex_style(hwnd: HWND) {
+    // SAFETY: our own hidden window, on its thread; no geometry, z-order, or activation changes.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_NOOWNERZORDER
+                | SWP_FRAMECHANGED,
+        )
+    };
 }
 
 /// Gives `hwnd` the `WS_EX_NOACTIVATE` style, or takes it away: a window with it is not
@@ -3077,6 +3119,7 @@ impl State {
                 signal_qpc: None,
                 guard_look: None,
                 commit_pending: false,
+                placed: Some(b),
             });
         }
         self.built_on = self.renderer.generation();
@@ -3327,23 +3370,9 @@ impl State {
             w.image = Some(self.renderer.texture_image(texture)?);
             w.backdrop.clear();
         }
-        // Whether a frozen picture may hold the pointer: the method and what Desktop
-        // Duplication said about the pointer, per monitor.
-        for (index, note) in frozen.notes().iter().enumerate() {
-            let pointer = note.duplication_pointer;
-            info!(
-                monitor = index,
-                method = ?note.method,
-                dda_pointer_updated = pointer.map(|p| p.updated),
-                dda_pointer_separate = pointer.map(|p| p.separate),
-                dda_pointer_at = ?pointer.map(|p| (p.x, p.y)),
-                pointer_drawn_here = pointer.map(|p| p.drawn_here),
-                pointer_in_picture = note.pointer_in_picture(),
-                pointer_avoided = note.pointer_avoided(),
-                clean_pending = note.clean() == CleanPicture::Pending,
-                "overlay freeze"
-            );
-        }
+        // Captured here and logged after Frame 1 paints so synchronous file logging never
+        // sits on the hotkey-to-first-frame critical path.
+        let freeze_notes = frozen.notes();
         let bar = match extractor {
             Some(o) => extractor_bar(&monitor, o.auto_copy, o.remove_line_breaks, false, false),
             None => capture_bar(
@@ -3379,16 +3408,33 @@ impl State {
         // MMCSS: `true` with the thread's priority within the task raised, `false` without;
         // the error when the thread could not join the task.
         let mmcss = priority.mmcss();
-        info!(
-            ?activation,
-            gpu_priority,
-            process_raised,
-            thread_raised,
-            mmcss_task = snip_win::MMCSS_TASK,
-            mmcss_high = mmcss.as_ref().ok().copied(),
-            mmcss_error = mmcss.as_ref().err().map(|e| e.to_string()),
-            "overlay priority"
-        );
+        let log_open_diag = || {
+            for (index, note) in freeze_notes.iter().enumerate() {
+                let pointer = note.duplication_pointer;
+                info!(
+                    monitor = index,
+                    method = ?note.method,
+                    dda_pointer_updated = pointer.map(|p| p.updated),
+                    dda_pointer_separate = pointer.map(|p| p.separate),
+                    dda_pointer_at = ?pointer.map(|p| (p.x, p.y)),
+                    pointer_drawn_here = pointer.map(|p| p.drawn_here),
+                    pointer_in_picture = note.pointer_in_picture(),
+                    pointer_avoided = note.pointer_avoided(),
+                    clean_pending = note.clean() == CleanPicture::Pending,
+                    "overlay freeze"
+                );
+            }
+            info!(
+                ?activation,
+                gpu_priority,
+                process_raised,
+                thread_raised,
+                mmcss_task = snip_win::MMCSS_TASK,
+                mmcss_high = mmcss.as_ref().ok().copied(),
+                mmcss_error = mmcss.as_ref().err().map(|e| e.to_string()),
+                "overlay priority"
+            );
+        };
         // Another program may have set the pointer's shape since the last session.
         self.cursor_set.set(None);
         self.cursor_fresh.set(false);
@@ -3608,14 +3654,17 @@ impl State {
             let mut shell_anim = shell_before.and_then(|_| {
                 snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
             });
-            let show_flags = if unfocused {
-                SWP_SHOWWINDOW | SWP_NOACTIVATE
-            } else {
-                SWP_SHOWWINDOW
-            };
             for w in &mut self.windows {
                 set_ex_style(w.hwnd, unfocused, false);
                 let b = w.monitor.bounds;
+                let mut show_flags = if unfocused || Some(w.hwnd) != focus_window {
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE
+                } else {
+                    SWP_SHOWWINDOW
+                };
+                if w.placed == Some(b) {
+                    show_flags |= SWP_NOMOVE | SWP_NOSIZE;
+                }
                 if !self.test_mode {
                     // SAFETY: our own window.
                     unsafe {
@@ -3630,6 +3679,7 @@ impl State {
                         )
                     }
                     .map_err(win("SetWindowPos"))?;
+                    w.placed = Some(b);
                 }
             }
             foreground_at = Instant::now();
@@ -3777,6 +3827,7 @@ impl State {
                 "overlay: shown, step by step"
             );
             self.show_steps = Some(steps);
+            log_open_diag();
             // Raw input once the first frame is up: `RIDEV_INPUTSINK` while unfocused to
             // catch a foreground game pinning the cursor, otherwise foreground-only for the
             // slow pointer.
@@ -3786,6 +3837,8 @@ impl State {
                 self.start_slow_pointer();
             }
             self.scan_hidden();
+        } else {
+            log_open_diag();
         }
         Ok(())
     }
@@ -4874,11 +4927,44 @@ impl State {
     }
 
     /// Whether a drag's frames are late latched ([`late_latch`]): only the selection's,
-    /// whose paint times the latch's margin learns from.
-    fn latches(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.press == Some(Press::Selection) && s.selection.follows_pointer())
+    /// whose paint times the latch's margin learns from, when `SNIP_LATE_LATCH` is on.
+    fn drag_latches(&self) -> bool {
+        self.latch.drag_enabled
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.press == Some(Press::Selection) && s.selection.follows_pointer())
+    }
+
+    /// Whether an active Window-mode hover animation late-latches its spring ticks so fast
+    /// window sweeps sample the live pointer 2.0 ms before the compositor's refresh instead
+    /// of at the very start of the interval.
+    fn hover_latches(&self) -> bool {
+        self.hover_watch.is_some()
+            && self.session.as_ref().is_some_and(|s| {
+                s.press.is_none() && s.selection.mode() == Mode::Window && !s.is_picker()
+            })
+    }
+
+    /// Whether `Window::latch` may currently hold a frame until its timer fires.
+    pub(super) fn latch_active(&self) -> bool {
+        self.frame_driven() || self.hover_latches()
+    }
+
+    /// Whether adaptive drag late-latching is active (`Margin::observe` / `record_paint`).
+    pub(super) fn latches(&self) -> bool {
+        self.drag_latches()
+    }
+
+    /// Margin before the compositor's next frame for the active late-latching mode, if any.
+    fn latch_margin(&self) -> Option<Duration> {
+        if self.drag_latches() && !self.latch.margin.gave_up() {
+            Some(self.latch.margin.get())
+        } else if self.hover_latches() {
+            Some(HOVER_LATCH_MARGIN)
+        } else {
+            None
+        }
     }
 
     /// Whether a drag's frame catches the pointer up when it is painted
@@ -5060,6 +5146,7 @@ impl State {
                 // A new rate, perhaps: the drags' refreshes are measured against it afresh.
                 for w in &mut self.windows {
                     w.vblank.forget_rate();
+                    w.refresh_hz = None;
                 }
                 self.cancel(CloseReason::DisplayChanged);
                 return None;
@@ -6835,7 +6922,14 @@ impl State {
         // The Text extractor's next step, at the first frame it is due.
         self.extractor_due(Instant::now());
         let frame_driven = self.frame_driven();
-        let latching = self.latches() && self.latch.timer.is_some() && !self.latch.margin.gave_up();
+        let latch_active = self.latch_active();
+        let latch_margin = self
+            .latch
+            .timer
+            .is_some()
+            .then(|| self.latch_margin())
+            .flatten();
+        let latching = latch_margin.is_some();
         if let Some(timer) = &mut self.latch.timer
             && signalled == Some(timer.handle())
         {
@@ -6859,9 +6953,12 @@ impl State {
                 w.signal_qpc = Some(woke_qpc.unwrap_or_else(vblank_guard::qpc_now));
                 w.guard_look = None;
             }
-            if latching && w.stale && w.latch.is_none() {
+            if let Some(margin) = latch_margin
+                && w.stale
+                && w.latch.is_none()
+            {
                 let clock = w.stack.compositor_clock();
-                w.latch = latch_window(w, clock, self.latch.margin.get());
+                w.latch = latch_window(w, clock, margin);
                 held_now |= w.latch.is_some();
             }
         }
@@ -6869,8 +6966,8 @@ impl State {
         let now = Instant::now();
         let mut due = false;
         for w in &mut self.windows {
-            if !frame_driven {
-                // The drag ended while a frame waited: it shows as other frames do.
+            if !latch_active {
+                // The drag or hover sweep ended while a frame waited: show as other frames do.
                 w.latch = None;
             } else if let Some(l) = &mut w.latch
                 && !l.due
@@ -6881,8 +6978,11 @@ impl State {
             }
         }
         // Window mode: a highlight change since the last frame shows now, if its window can
-        // take a frame.
-        self.watch_pointer();
+        // take a frame. Skip when we just armed a late-latch timer so the live pointer is
+        // sampled when the timer fires 2 ms before the compositor's refresh.
+        if !held_now {
+            self.watch_pointer();
+        }
         // The frame of a window that paints now shows the pointer where it is now; not
         // needed when the window signalled waits for its time.
         if due || (signalled.is_some() && !held_now) {
@@ -6963,11 +7063,11 @@ impl State {
     /// Arms the latch timer for the earliest late-latched frame that waits, or disarms it
     /// when none does.
     fn arm_latch_timer(&mut self) {
-        let frame_driven = self.frame_driven();
+        let latch_active = self.latch_active();
         let next = self
             .windows
             .iter()
-            .filter_map(|w| w.latch.filter(|l| frame_driven && !l.due).map(|l| l.at))
+            .filter_map(|w| w.latch.filter(|l| latch_active && !l.due).map(|l| l.at))
             .min();
         if let Some(timer) = &mut self.latch.timer {
             match next {
@@ -6977,11 +7077,10 @@ impl State {
         }
     }
 
-    /// A drag starts or ends: no frame waits for its late latch.
-    fn reset_latches(&mut self) {
+    /// A drag or hover sweep starts or ends: no frame waits for its late latch.
+    pub(super) fn reset_latches(&mut self) {
         for w in &mut self.windows {
             w.latch = None;
-            w.refresh_hz = None;
         }
         if let Some(timer) = &mut self.latch.timer {
             timer.disarm();
