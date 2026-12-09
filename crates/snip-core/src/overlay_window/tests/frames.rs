@@ -738,3 +738,140 @@ fn full_screen_with_quick_markup_copies_on_enter_at_once() {
     assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
     assert_eq!(copied(&mut overlay), Some(Region::Rect(bounds)));
 }
+
+#[test]
+fn hover_latches_only_while_highlight_target_matches_shown() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let windows = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(0, 0, 480, 720),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(480, 0, 960, 720),
+            title: "middle".to_owned(),
+        },
+    ];
+    overlay.show(frozen, windows, Mode::Window, true).unwrap();
+    POINTER.with(|p| p.set(Some(at(100, 100))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    overlay.state.borrow_mut().on_move(at(100, 100), false);
+    overlay.state.borrow_mut().paint().unwrap();
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(s.highlight_shown, Some(Some(1)));
+        assert!(state.hover_latches());
+        assert!(state.latch_active());
+        assert_eq!(state.latch_margin(), Some(HOVER_LATCH_MARGIN));
+    }
+    // Switching hover target to another window (before it paints) disables hover latching
+    // so the new highlight paints immediately on the next frame signal.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let s = state.session.as_mut().unwrap();
+        let _ = s.selection.on_pointer(Pointer::Move(at(600, 100)));
+        assert_eq!(s.selection.hover_window().map(|w| w.id), Some(2));
+        assert_eq!(s.highlight_shown, Some(Some(1)));
+        assert!(!state.hover_latches());
+        assert!(!state.latch_active());
+        assert!(state.latch_margin().is_none());
+    }
+    // Moving off all windows onto uncovered space also disables hover latching until painted.
+    {
+        let mut state = overlay.state.borrow_mut();
+        {
+            let s = state.session.as_mut().unwrap();
+            let _ = s.selection.on_pointer(Pointer::Move(at(1100, 100)));
+            assert_eq!(s.selection.hover_window().map(|w| w.id), None);
+        }
+        assert!(!state.hover_latches());
+        assert!(!state.latch_active());
+        // Move back to window 2 and paint: hover latching resumes for its spring ticks.
+        let s = state.session.as_mut().unwrap();
+        let _ = s.selection.on_pointer(Pointer::Move(at(600, 100)));
+    }
+    overlay.state.borrow_mut().paint().unwrap();
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(s.highlight_shown, Some(Some(2)));
+        assert!(state.hover_latches());
+        assert!(state.latch_active());
+    }
+}
+
+#[test]
+fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let side_by_side = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(0, 0, 640, 720),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(640, 0, 1280, 720),
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, side_by_side, Mode::Window, true)
+        .unwrap();
+    POINTER.with(|p| p.set(Some(at(100, 100))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    overlay.state.borrow_mut().on_move(at(100, 100), false);
+    overlay.state.borrow_mut().paint().unwrap();
+    // Arm an active hover latch on window 0, as `on_frame` does when a frame signal arrives
+    // during an ongoing hover-spring animation on the same window.
+    {
+        let mut state = overlay.state.borrow_mut();
+        assert!(state.hover_latches());
+        state.latch.timer = LatchTimer::new();
+        let w = &mut state.windows[0];
+        w.signal_taken = true;
+        w.stale = true;
+        w.latch = Some(Latch {
+            at: Instant::now() + Duration::from_secs(1),
+            due: false,
+        });
+        state.arm_latch_timer();
+    }
+    // A redraw while the highlight target is unchanged stays held behind the armed latch.
+    let before = paints(&overlay);
+    std::thread::sleep(Duration::from_millis(2));
+    overlay.state.borrow_mut().redraw();
+    assert_eq!(paints(&overlay), before);
+    assert!(overlay.state.borrow().windows[0].latch.is_some());
+    assert!(overlay.state.borrow().windows[0].signal_taken);
+    // Moving onto a different window immediately releases the armed latch, paints at once,
+    // clears `w.latch`, and consumes `w.signal_taken`.
+    let timing_before = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .highlight_timing
+        .summary();
+    POINTER.with(|p| p.set(Some(at(900, 100))));
+    overlay.state.borrow_mut().on_move(at(900, 100), false);
+    assert_eq!(paints(&overlay), before + 1);
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    assert!(w.latch.is_none());
+    assert!(!w.signal_taken);
+    let s = state.session.as_ref().unwrap();
+    assert_eq!(s.highlight_shown, Some(Some(2)));
+    let timing_after = s.highlight_timing.summary();
+    assert_eq!(timing_after.at_once, timing_before.at_once + 1);
+    assert_eq!(timing_after.deferred, timing_before.deferred);
+    assert!(state.hover_latches());
+}

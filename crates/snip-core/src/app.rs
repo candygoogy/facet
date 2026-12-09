@@ -2774,15 +2774,12 @@ impl App {
             }
             None => {}
         }
-        if self.waiting.toast.is_none() && !self.waiting.card && !self.stage.holds_windows() {
-            if let Some(d) = self.waiting.timing.take() {
-                d.log();
-            }
-            // Restore foreground to the app beneath once toast/card have painted so
-            // cross-process `SetForegroundWindow` never delays clipboard or transient pop-ups.
-            if let Some(o) = &mut self.overlay {
-                o.restore_pending_foreground();
-            }
+        if self.waiting.toast.is_none()
+            && !self.waiting.card
+            && !self.stage.holds_windows()
+            && let Some(d) = self.waiting.timing.take()
+        {
+            d.log();
         }
     }
 
@@ -4190,15 +4187,9 @@ impl App {
             }
             OverlayResult::ColorCopied { text, at } => {
                 self.copy_colour(&text, at);
-                if let Some(o) = &mut self.overlay {
-                    o.restore_pending_foreground();
-                }
             }
             OverlayResult::TextCopied { text, at } => {
                 self.copy_extracted_text(&text, at);
-                if let Some(o) = &mut self.overlay {
-                    o.restore_pending_foreground();
-                }
             }
         }
         // Defer synchronous TOML settings writes until after GPU readback / clipboard handoff.
@@ -4485,9 +4476,6 @@ impl App {
                 Ok(r) => (Coming::Read(r), drawing),
                 Err(e) => {
                     error!("capture: cannot read the selection back: {e}");
-                    if let Some(o) = &mut self.overlay {
-                        o.restore_pending_foreground();
-                    }
                     return;
                 }
             },
@@ -4564,9 +4552,6 @@ impl App {
                 self.reading = None;
                 self.stage = Stage::Idle;
                 self.waiting.timing = None;
-                if let Some(o) = &mut self.overlay {
-                    o.restore_pending_foreground();
-                }
             }
         }
     }
@@ -4747,9 +4732,6 @@ impl App {
         let Some(stage) = self.stage.answer(capture, !copy_failed) else {
             if let Err(e) = result {
                 warn!("an earlier capture was not copied: {e}");
-            }
-            if let Some(o) = &mut self.overlay {
-                o.restore_pending_foreground();
             }
             return;
         };

@@ -51,10 +51,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR,
     HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, PostMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
+    MA_NOACTIVATE, PostMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
     WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
@@ -2402,14 +2402,6 @@ impl Overlay {
         }
     }
 
-    /// Restores foreground to the window the overlay opened over if an exit fade deferred
-    /// foreground handoff until after clipboard delivery completed.
-    pub(crate) fn restore_pending_foreground(&mut self) {
-        if let Ok(mut state) = self.state.try_borrow_mut() {
-            state.restore_pending_foreground();
-        }
-    }
-
     /// How the open overlay was shown; `None` when it is closed.
     pub fn activation(&self) -> Option<Activation> {
         self.state.borrow().session.as_ref().map(|s| s.activation)
@@ -2902,8 +2894,7 @@ fn release_cursor_clip() {
 
 /// Sets `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT` on `hwnd` in a single `GWL_EXSTYLE`
 /// round-trip, skipping `SetWindowLongPtrW` entirely when the bits already match.
-/// Returns `true` when `GWL_EXSTYLE` actually changed.
-pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) -> bool {
+pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) {
     // SAFETY: our own window, on its thread; plain values.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -2922,33 +2913,8 @@ pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) -
         }
         if wanted != style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
-            true
-        } else {
-            false
         }
     }
-}
-
-/// Flushes cached extended-style changes on a hidden overlay window via `SWP_FRAMECHANGED`
-/// so Win32/DWM commit the reset bits off the next open's critical path.
-pub(super) fn flush_hidden_ex_style(hwnd: HWND) {
-    // SAFETY: our own hidden window, on its thread; no geometry, z-order, or activation changes.
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE
-                | SWP_NOSIZE
-                | SWP_NOZORDER
-                | SWP_NOACTIVATE
-                | SWP_NOOWNERZORDER
-                | SWP_FRAMECHANGED,
-        )
-    };
 }
 
 /// Gives `hwnd` the `WS_EX_NOACTIVATE` style, or takes it away: a window with it is not
@@ -4407,16 +4373,6 @@ impl State {
         }
     }
 
-    /// Restores foreground for an active exit fade whose foreground handoff was deferred
-    /// past clipboard delivery.
-    pub(super) fn restore_pending_foreground(&mut self) {
-        let Some(mut exit) = self.exit.take() else {
-            return;
-        };
-        self.restore_foreground_if_ours(&mut exit.session);
-        self.exit = Some(exit);
-    }
-
     /// Breaks out of a foreground game's cursor lock: clears `WS_EX_NOACTIVATE`, attempts to
     /// take the foreground, and releases any `ClipCursor` once focus is acquired.
     ///
@@ -4939,10 +4895,18 @@ impl State {
     /// Whether an active Window-mode hover animation late-latches its spring ticks so fast
     /// window sweeps sample the live pointer 2.0 ms before the compositor's refresh instead
     /// of at the very start of the interval.
+    ///
+    /// Returns `false` while a new highlight target is waiting to be painted (or before the
+    /// first Window-mode highlight has been shown): highlight switches repaint a larger dirty
+    /// area than ongoing spring ticks, so they must paint immediately with the full refresh
+    /// interval of headroom rather than waiting until [`HOVER_LATCH_MARGIN`] before vblank.
     fn hover_latches(&self) -> bool {
         self.hover_watch.is_some()
             && self.session.as_ref().is_some_and(|s| {
-                s.press.is_none() && s.selection.mode() == Mode::Window && !s.is_picker()
+                s.press.is_none()
+                    && s.selection.mode() == Mode::Window
+                    && !s.is_picker()
+                    && s.highlight_shown == Some(s.selection.hover_window().map(|w| w.id))
             })
     }
 

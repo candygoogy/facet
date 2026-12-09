@@ -890,7 +890,7 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
 }
 
 #[test]
-fn screenshot_confirm_makes_overlay_click_through_immediately_and_defers_foreground_restore() {
+fn screenshot_confirm_sets_click_through_only_and_lets_hide_restore_foreground() {
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
@@ -934,9 +934,9 @@ fn screenshot_confirm_makes_overlay_click_through_immediately_and_defers_foregro
     settle_frames(&mut overlay);
     let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
 
-    // Confirming a screenshot drag makes the fading overlay click-through and non-activating
-    // immediately at 0 ms, but defers synchronous SetForegroundWindow until after clipboard
-    // delivery (`restore_pending_foreground`).
+    // Confirming a screenshot drag makes the fading overlay click-through immediately via
+    // `WS_EX_TRANSPARENT` only, without toggling `WS_EX_NOACTIVATE` or calling synchronous
+    // `SetForegroundWindow` (letting `ShowWindow(SW_HIDE)` return foreground natively).
     overlay.state.borrow_mut().on_down(at(100, 100));
     overlay.state.borrow_mut().on_move(at(500, 400), true);
     overlay.state.borrow_mut().on_up(at(500, 400));
@@ -947,22 +947,94 @@ fn screenshot_confirm_makes_overlay_click_through_immediately_and_defers_foregro
     // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
     let style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
     assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0);
-    assert_ne!(style & WS_EX_NOACTIVATE.0 as isize, 0);
+    assert_eq!(
+        style & WS_EX_NOACTIVATE.0 as isize,
+        0,
+        "copy fade must not set WS_EX_NOACTIVATE"
+    );
     assert_eq!(
         RESTORED.get(),
         0,
-        "screenshot confirm must defer foreground restore until after clipboard delivery"
+        "copy fade must not call synchronous SetForegroundWindow"
     );
 
-    overlay.restore_pending_foreground();
+    // Ending the exit fade still avoids synchronous SetForegroundWindow and clears
+    // WS_EX_TRANSPARENT while hidden.
+    overlay.end_exit();
+    assert_eq!(
+        RESTORED.get(),
+        0,
+        "ending a copy fade must let ShowWindow(SW_HIDE) restore foreground natively"
+    );
+    // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
+    let hidden_style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
+    assert_eq!(hidden_style & WS_EX_TRANSPARENT.0 as isize, 0);
+    assert_eq!(hidden_style & WS_EX_NOACTIVATE.0 as isize, 0);
+}
+
+#[test]
+fn esc_cancel_with_fade_sets_click_through_noactivate_and_restores_foreground() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    };
+
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static RESTORED: Cell<isize> = const { Cell::new(0) };
+    }
+    fn current_fg() -> isize {
+        FG.get()
+    }
+    fn take_fg_ok(hwnd: isize) -> bool {
+        FG.set(hwnd);
+        true
+    }
+    fn record_restore(hwnd: isize) {
+        RESTORED.set(hwnd);
+        FG.set(hwnd);
+    }
+
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = current_fg;
+        state.take_foreground = take_fg_ok;
+        state.restore_foreground = record_restore;
+    }
+
+    FG.set(GAME);
+    RESTORED.set(0);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Focused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
+
+    // Pressing Esc starts a cancel exit fade, immediately setting both
+    // WS_EX_TRANSPARENT and WS_EX_NOACTIVATE and restoring foreground to GAME.
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Cancelled, _))
+    ));
     assert_eq!(
         RESTORED.get(),
         GAME,
-        "restore_pending_foreground must return focus to shown_over"
+        "Esc cancel fade must restore foreground to shown_over immediately"
     );
+    // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
+    let style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
+    assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0);
+    assert_ne!(style & WS_EX_NOACTIVATE.0 as isize, 0);
 
-    // Ending the exit fade resets both style bits while hidden so the next focused open
-    // needs zero SetWindowLongPtrW calls.
     overlay.end_exit();
     // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
     let hidden_style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };

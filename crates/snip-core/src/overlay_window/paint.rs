@@ -432,6 +432,7 @@ impl State {
         let highlight_now = (selection.mode() == Mode::Window && s.press.is_none() && !exiting)
             .then(|| selection.hover_window().map(|w| w.id));
         let mut highlight_painted = false;
+        let mut latch_cleared = false;
         // This frame would show a highlight other than the one shown.
         let changes_highlight = matches!(
             (highlight_now, s.highlight_shown),
@@ -738,7 +739,9 @@ impl State {
                 }
                 if painted {
                     let deferred = w.deferred.take();
-                    let latch = w.latch.take().filter(|l| l.due && latch_active);
+                    let prev_latch = w.latch.take();
+                    latch_cleared |= prev_latch.is_some();
+                    let latch = prev_latch.filter(|l| l.due && latch_active);
                     if latch.is_some() && latching {
                         self.latch.margin.latched();
                     }
@@ -957,6 +960,9 @@ impl State {
                 *since = started;
             }
             self.extend_fade(started + fade_length);
+        }
+        if latch_cleared {
+            self.arm_latch_timer();
         }
         Ok(())
     }

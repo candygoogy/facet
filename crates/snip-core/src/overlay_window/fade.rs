@@ -335,7 +335,6 @@ impl State {
         self.restore_foreground_if_ours(&mut session);
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
-        let test_mode = self.test_mode;
         let hide_one = |w: &mut super::Window| {
             w.image = None;
             w.backdrop.clear();
@@ -350,11 +349,8 @@ impl State {
             unsafe {
                 let _ = ShowWindow(w.hwnd, SW_HIDE);
             }
-            // Reset style bits while hidden (off the next open's hot path) and flush Win32's
-            // cached frame/ex-style state so the next focused `show_with()` starts clean.
-            if super::set_ex_style(w.hwnd, false, false) && !test_mode {
-                super::flush_hidden_ex_style(w.hwnd);
-            }
+            // Reset style bits while hidden so the next focused `show_with()` starts clean.
+            super::set_ex_style(w.hwnd, false, false);
         };
         for (i, w) in self.windows.iter_mut().enumerate() {
             if Some(i) != fg_index {
@@ -404,15 +400,22 @@ impl State {
         restore_now: bool,
     ) {
         session.pacing = Some(FramePacing::default());
-        // Make every overlay window click-through and non-activating immediately at 0 ms so
-        // clicks reach the app beneath right away. Synchronous `SetForegroundWindow` runs
-        // immediately for cancels and recording handoffs, and right after clipboard delivery
-        // for screenshot/colour/text copies so it never adds ~4-5 ms in front of clipboard.
-        for w in &self.windows {
-            super::set_ex_style(w.hwnd, true, true);
-        }
+        // For cancels and recording handoffs (`restore_now`), make every overlay window
+        // click-through and non-activating immediately at 0 ms and restore foreground to the
+        // window underneath. For screenshot/colour/text copy fades (`!restore_now`), set only
+        // `WS_EX_TRANSPARENT` so clicks pass straight through and activate the clicked app
+        // natively, and clear `shown_over` so `ShowWindow(SW_HIDE)` returns foreground cleanly
+        // when the fade ends without toggling `WS_EX_NOACTIVATE` or calling `SetForegroundWindow`.
         if restore_now {
+            for w in &self.windows {
+                super::set_ex_style(w.hwnd, true, true);
+            }
             self.restore_foreground_if_ours(&mut session);
+        } else {
+            for w in &self.windows {
+                super::set_ex_style(w.hwnd, false, true);
+            }
+            session.shown_over = 0;
         }
         let now = Instant::now();
         let from = super::session_dim_opacity(&session, now);
