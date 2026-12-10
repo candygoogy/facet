@@ -143,7 +143,7 @@ pub fn crop_toolbar(scale_percent: u32) -> Bar {
     build(groups, state, scale_percent)
 }
 
-/// The name of palette entry `i` (30 is Transparent).
+/// The name of palette entry `i` (30 is No fill).
 pub(crate) fn swatch_name(i: u8) -> &'static str {
     PALETTE
         .get(usize::from(i))

@@ -225,7 +225,7 @@ pub enum ControlId {
     MoreFolder,
     /// "Settings", in the More menu: Facet's Settings window.
     MoreSettings,
-    /// A colour of the palette (its index; 30 is Transparent).
+    /// A colour of the palette (its index; 30 is No fill).
     Swatch(u8),
     /// The thickness slider.
     Thickness,
