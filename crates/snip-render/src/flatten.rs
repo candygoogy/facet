@@ -434,6 +434,85 @@ fn unpremultiply_pixel(px: &mut [u8; 4]) {
     }
 }
 
+/// Paints what a capture of `out` (drawing coordinates) shows into `target`, a target the
+/// size of `out`'s bounds (a pin's picture): `parts`, each an image and where its top-left
+/// pixel is in drawing coordinates (the frozen monitors), with `doc`'s objects painted over
+/// them, cut to `out`; pixels nothing covers are transparent. All of it on the graphics
+/// card, so no pixel makes a trip to the processor: the pixels [`flatten_parts`] reads back.
+/// The painting is shown by the target's next present.
+pub fn paint_capture(
+    r: &Renderer,
+    target: &mut Target,
+    parts: &[(&Image, Point)],
+    doc: Option<&Document>,
+    out: &Region,
+) -> Result<(), WinError> {
+    let bounds = bounds_of(out);
+    // With a drawing, the flattening's own painting (blurs read what is under them), then
+    // one copy of it; without, each part is copied straight in.
+    let flat = match doc.filter(|d| d.objects().next().is_some()) {
+        Some(doc) => Some(paint_parts_into(r, parts, doc, bounds)?),
+        None => None,
+    };
+    let flat_image = flat.as_ref().map(Target::as_image);
+    let placed: Vec<(&Image, Point)> = match &flat_image {
+        Some(image) => vec![(
+            image,
+            Point {
+                x: bounds.left,
+                y: bounds.top,
+            },
+        )],
+        None => parts.to_vec(),
+    };
+    let mut p = target.begin()?;
+    p.clear([0, 0, 0, 0]);
+    match out {
+        Region::Path(path) => {
+            let shape: Vec<PointF> = path
+                .points()
+                .iter()
+                .map(|q| PointF {
+                    x: (q.x - bounds.left) as f32,
+                    y: (q.y - bounds.top) as f32,
+                })
+                .collect();
+            p.clip_polygon(&shape, |p| copy_parts(p, &placed, bounds));
+        }
+        Region::Rect(_) => copy_parts(&mut p, &placed, bounds),
+    }
+    p.finish()
+}
+
+/// Copies the part of each image of `parts` (placed at its point) that falls in `bounds`,
+/// pixel for pixel, into a painting whose origin is `bounds`' top-left corner.
+fn copy_parts(p: &mut crate::Painter<'_>, parts: &[(&Image, Point)], bounds: Rect) {
+    for &(image, at) in parts {
+        let s = image.size();
+        let placed = Rect {
+            left: at.x,
+            top: at.y,
+            right: at.x + s.w as i32,
+            bottom: at.y + s.h as i32,
+        };
+        let Some(part) = placed.intersect(&bounds) else {
+            continue;
+        };
+        let src = part.translate(-at.x, -at.y);
+        let dest = part.translate(-bounds.left, -bounds.top);
+        p.bitmap(
+            image,
+            src,
+            RectF {
+                left: dest.left as f32,
+                top: dest.top as f32,
+                right: dest.right as f32,
+                bottom: dest.bottom as f32,
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -101,6 +101,7 @@ use crate::overlay_window::{
     Activation, CloseReason, ExtractorOptions, FrameTurn, Overlay, OverlayResult, WarmShow,
     paints_first,
 };
+use crate::pin::{PinEvent, PinId, PinManager, PinOptions};
 use crate::preview_window::Preview;
 use crate::record_flow::{
     ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
@@ -1538,6 +1539,9 @@ struct Reading {
     /// display-affinity windows over the desktop, so `on_read` can skip a redundant UI scan.
     skip_hidden_scan: bool,
     started: Instant,
+    /// The capture was pinned: its picture is saved as auto-save says and kept as the
+    /// pin's PNG, never copied, with no sound, toast or card.
+    pin: Option<PinId>,
 }
 
 /// How the picture of a [`Reading`] comes.
@@ -1734,6 +1738,11 @@ pub struct App {
     idle_trim: IdleTrim,
     /// The open editor windows, each on its own picture ("Mark up").
     editors: Vec<Editor>,
+    /// The pictures pinned to the screen.
+    pins: PinManager,
+    /// The pin the next [`App::deliver`] reads the picture back for (auto-save and the pin's
+    /// PNG; no clipboard), set just before it.
+    pin_delivery: Option<PinId>,
     /// Core asking the editors with unsaved edits, one after the other, before it quits or
     /// the session ends ([`App::advance_unsaved`]).
     unsaved_round: Option<UnsavedRound>,
@@ -1946,6 +1955,8 @@ impl App {
             warm_fs_check: None,
             idle_trim: IdleTrim::default(),
             editors: Vec::new(),
+            pins: PinManager::new(PinOptions::default()),
+            pin_delivery: None,
             unsaved_round: None,
             device_generation: renderer.as_ref().map_or(0, |r| r.generation()),
             renderer,
@@ -2801,6 +2812,7 @@ impl App {
             warn!("preview: cannot prepare its window: {e}");
         }
         info!(toast_ms, card_ms = ms_since(t), "transient windows made");
+        self.pins.prepare_spare(&renderer);
         drop(renderer);
         self.prepare_tray_menu();
     }
@@ -2829,6 +2841,8 @@ impl App {
             warn!(unsaved, "editor: closed with unsaved changes as Core ends");
         }
         self.editors.clear();
+        // Pins do not survive Core.
+        self.pins.drop_all();
         // A tool chosen in the last moments is not lost.
         if self.tool_due.take().is_some() {
             // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
@@ -2909,6 +2923,7 @@ impl App {
         self.sync_display_hold();
         self.sync_record_ahead();
         self.serve_editors();
+        self.serve_pins();
         self.follow_device();
         self.renew_retired_overlay();
         self.schedule_tool_write();
@@ -3004,6 +3019,14 @@ impl App {
         }
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
+        // The pins' pictures were on the old device.
+        if self.pins.count() > 0 {
+            warn!(
+                pins = self.pins.count(),
+                "pin: the graphics device was lost; pins closed"
+            );
+        }
+        self.pins.drop_all();
         for e in &self.editors {
             e.follow_device();
         }
@@ -4185,6 +4208,9 @@ impl App {
             OverlayResult::SaveAs(region, drawing) => {
                 self.deliver(region, drawing, true, frozen, true, skip_hidden_scan);
             }
+            OverlayResult::Pin(region, drawing) => {
+                self.pin_capture(region, drawing, frozen, skip_hidden_scan);
+            }
             OverlayResult::ColorCopied { text, at } => {
                 self.copy_colour(&text, at);
             }
@@ -4502,6 +4528,7 @@ impl App {
             corner_card,
             skip_hidden_scan,
             started: confirmed,
+            pin: self.pin_delivery.take(),
         });
         // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
         self.poll_reading(false);
@@ -4663,6 +4690,10 @@ impl App {
         };
         if let Some(d) = self.waiting.timing.as_mut().filter(|d| d.capture == r.id) {
             d.read_ms = Some(ms_since(d.confirmed));
+        }
+        if let Some(pin) = r.pin {
+            self.on_pin_read(&r, pin, bitmap);
+            return;
         }
         if black && !r.corner_card {
             warn!("capture: the picture is all black (protected content?)");
@@ -5232,6 +5263,167 @@ impl App {
         if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
             self.queue_save(capture, SaveTarget::Exact(path), format);
         }
+    }
+
+    // ---------- Pins ----------
+
+    /// How many pictures are pinned to the screen (the tray menu's "Close all pins (N)").
+    pub fn pin_count(&self) -> usize {
+        self.pins.count()
+    }
+
+    /// Closes every pin, each fading out (the tray menu's and the pin menu's "Close all
+    /// pins").
+    pub fn close_all_pins(&mut self) {
+        self.pins.close_all();
+    }
+
+    /// Pins the capture of `region`, Quick markup's `drawing` painted in: the pin shows at
+    /// once in the selection's place, its picture copied on the graphics card from the
+    /// frozen monitors, under the overlay's closing windows. The picture is then read back
+    /// as a capture's is, off the UI thread's path, for auto-save and the pin's PNG; nothing
+    /// reaches the clipboard and no sound, toast or card follows: the pin is the
+    /// confirmation.
+    fn pin_capture(
+        &mut self,
+        region: Region,
+        drawing: Option<Document>,
+        mut frozen: Frozen,
+        skip_hidden_scan: bool,
+    ) {
+        let started = Instant::now();
+        // As for a copy: never the pointer in the picture.
+        if frozen.clean_pending() {
+            frozen.settle();
+        }
+        let pinned = match self.overlay.as_ref() {
+            Some(overlay) => {
+                let renderer = overlay.renderer();
+                let below = overlay.window_handles();
+                let bounds = region_bounds(&region);
+                let mut images = Vec::new();
+                let mut failed = None;
+                for m in frozen.layout().monitors() {
+                    if let (Some(_), Some(texture)) =
+                        (m.bounds.intersect(&bounds), frozen.texture(m.id))
+                    {
+                        match renderer.texture_image(texture) {
+                            Ok(image) => images.push((
+                                image,
+                                Point {
+                                    x: m.bounds.left,
+                                    y: m.bounds.top,
+                                },
+                            )),
+                            Err(e) => failed = Some(e),
+                        }
+                    }
+                }
+                match failed {
+                    Some(e) => Err(e),
+                    None => {
+                        let parts: Vec<_> = images.iter().map(|(i, at)| (i, *at)).collect();
+                        self.pins
+                            .pin(&renderer, &parts, drawing.as_ref(), &region, &below)
+                    }
+                }
+            }
+            None => Err(WinError::new(
+                "pin: no renderer",
+                windows::Win32::Foundation::E_FAIL.0,
+            )),
+        };
+        match pinned {
+            Ok(pin) => {
+                info!(pin = pin.0, ms = ms_since(started), "capture: pinned");
+                self.pin_delivery = Some(pin);
+                self.deliver(region, drawing, false, frozen, false, skip_hidden_scan);
+                self.pin_delivery = None;
+            }
+            Err(e) => error!("capture: cannot pin the selection: {e}"),
+        }
+    }
+
+    /// The picture of pinned capture `r` is back: saved as auto-save says (as any capture
+    /// is), then encoded as the pin's PNG on a worker thread. The last capture, its card and
+    /// the clipboard are left as they are.
+    fn on_pin_read(&mut self, r: &Reading, pin: PinId, bitmap: Bitmap) {
+        let id = r.id;
+        if self.stage == Stage::Reading(id) {
+            self.stage = Stage::Idle;
+        }
+        if self
+            .waiting
+            .timing
+            .as_ref()
+            .is_some_and(|d| d.capture == id)
+        {
+            self.waiting.timing = None;
+        }
+        let bitmap = Arc::new(bitmap);
+        let plan = file_plan(false, self.settings.screenshots.auto_save, || {
+            self.screenshots_folder()
+        });
+        match plan {
+            FilePlan::AutoInto(folder) => {
+                let format = self.settings.screenshots.format;
+                let name = file_name(Kind::Screenshot, local_now(), extension(format));
+                if self.saver.is_none() {
+                    self.saver = SaveWorker::start(self.mailbox.clone());
+                }
+                let job = SaveJob {
+                    capture: id,
+                    bitmap: Arc::clone(&bitmap),
+                    target: SaveTarget::Auto { folder, name },
+                    format,
+                };
+                let sent = self
+                    .saver
+                    .as_ref()
+                    .and_then(|s| s.jobs.as_ref())
+                    .is_some_and(|jobs| jobs.send(job).is_ok());
+                if !sent {
+                    warn!("capture: pinned, not saved: the saving thread cannot start");
+                }
+            }
+            FilePlan::Cannot(reason) => warn!("capture: pinned, not saved: {reason}"),
+            FilePlan::Nothing | FilePlan::AskWhere => {}
+        }
+        let mb = self.mailbox.clone();
+        let spawned = std::thread::Builder::new()
+            .name("snip-pin-png".into())
+            .spawn(move || {
+                let png = snip_output::encode_png(&bitmap);
+                mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    app.pins.set_png(pin, png);
+                })));
+            });
+        if let Err(e) = spawned {
+            warn!("pin: cannot encode its picture: {e}");
+        }
+    }
+
+    /// Settles the pins' closes and hands their events on; makes a new spare pin window
+    /// once one was used, when the overlay does not need the UI thread.
+    fn serve_pins(&mut self) {
+        for event in self.pins.take_events() {
+            self.on_pin_event(event);
+        }
+        if self.pins.wants_spare()
+            && let Some(o) = self
+                .overlay
+                .as_ref()
+                .filter(|o| !o.is_open() && !o.is_fading())
+        {
+            let renderer = o.renderer();
+            self.pins.prepare_spare(&renderer);
+        }
+    }
+
+    /// What happened to a pin. The pin settles its own input (drag, zoom, opacity, close);
+    /// its chrome and menu answer here.
+    fn on_pin_event(&mut self, event: PinEvent) {
+        debug!(?event, "pin");
     }
 
     /// Lets go of the last picture once its preview is gone (and none waits to show) and

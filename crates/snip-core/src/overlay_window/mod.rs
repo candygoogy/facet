@@ -122,6 +122,9 @@ pub enum OverlayResult {
     Copy(Region, Option<Document>),
     /// Save this region as a file: Ctrl+S or Save as; with its drawing, as for `Copy`.
     SaveAs(Region, Option<Document>),
+    /// Pin this region to the screen; with its drawing, as for `Copy`. Never copied to the
+    /// clipboard.
+    Pin(Region, Option<Document>),
     /// The colour picker's value was clicked: copy `text` (as the bar showed it) to the
     /// clipboard and say "Colour copied" on the monitor of `at`, the picker's bar.
     ColorCopied {
@@ -151,6 +154,7 @@ impl std::fmt::Debug for OverlayResult {
         match self {
             OverlayResult::Copy(r, d) => f.debug_tuple("Copy").field(r).field(d).finish(),
             OverlayResult::SaveAs(r, d) => f.debug_tuple("SaveAs").field(r).field(d).finish(),
+            OverlayResult::Pin(r, d) => f.debug_tuple("Pin").field(r).field(d).finish(),
             OverlayResult::ColorCopied { text, at } => f
                 .debug_struct("ColorCopied")
                 .field("text", text)
