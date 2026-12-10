@@ -387,6 +387,9 @@ impl Options {
         if let Some(store) = test_registry() {
             let mut options = Options::headless(Box::new(store));
             options.system_changes = !skip;
+            // The end-to-end copy runs on the real desktop, games included: it reads the
+            // real window in front, as the program does.
+            options.full_screen_check = snip_win::full_screen_game_monitor;
             return options;
         }
         Options {
