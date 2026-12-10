@@ -446,6 +446,10 @@ pub const LIST: Duration = Duration::from_millis(table::LIST_MS);
 /// Fluent's "normal" (250 ms): something that moves or changes size.
 pub const NORMAL: Duration = Duration::from_millis(table::NORMAL_MS);
 
+/// How long an action may wait before its button says it is busy (New's "Starting…",
+/// Done's "Saving…"): a wait shorter than this shows nothing, so a quick one never flickers.
+pub const BUSY_AFTER: Duration = Duration::from_millis(400);
+
 /// How long a control that comes or goes in a row, or a thumb or mark that moves, takes: the
 /// renderer's 250 ms, as the capture bar's Photo/Video pill.
 pub const REVEAL: Duration = NORMAL;
