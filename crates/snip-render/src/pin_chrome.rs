@@ -51,7 +51,7 @@ use crate::controls::paint::{
 use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
 use crate::easing::{CubicCurve, CubicPiece, accelerate_curve, decelerate, open_curve};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
-use crate::pin_layer::{PinLayer, compositor_animation, lerp_animation};
+use crate::pin_layer::{PinLayer, compositor_animation};
 use crate::renderer::{Renderer, SurfaceLayer, win};
 
 /// The close button's side and its inset from the picture's top-right corner, in DIPs; on a
@@ -138,7 +138,7 @@ const THROUGH_BADGE: f32 = 0.6;
 const BADGE_FROM: f32 = 1.35;
 
 /// The hint the first few times the pointer rests on a pin. Facet's own string.
-pub const PIN_HINT: &str = "Scroll to zoom";
+pub const PIN_HINT: &str = "Ctrl + scroll to zoom";
 /// The tooltip on a click-through pin's badge, the one part of it that still takes the mouse.
 /// Facet's own string.
 pub const PIN_THROUGH_TIP: &str = "Click to turn off click-through";
@@ -812,8 +812,8 @@ impl ChromeLook {
 type RingKey = ([u8; 4], [u8; 4], bool);
 
 /// A nine-slice: eight visuals that show one small picture round the pin, clipped and
-/// stretched ([`frame_slices`]), each through its own transform (set in place, or played
-/// as the pin's zoom glides, [`PinChrome::glide`]), and the art the picture was painted for.
+/// stretched ([`frame_slices`]), each through its own transform, and the art the picture
+/// was painted for.
 struct Nine {
     parts: [IDCompositionVisual; 8],
     transforms: [IDCompositionMatrixTransform; 8],
@@ -971,9 +971,8 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
 pub struct PinChrome {
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
-    /// Everything, moved by where the pin is in its window while the window is held larger
-    /// ([`PinChrome::set_shift`]).
-    root: IDCompositionVisual,
+    /// Everything, kept with the chrome.
+    _root: IDCompositionVisual,
     /// The frame: a visual at the pin's top-left pixel, over the one the pin's layer fades,
     /// closes and grows ([`PinLayer::set_frame`]), over the shadows, then the glow, the
     /// ring, its lift and the badge.
@@ -1064,7 +1063,7 @@ impl Renderer {
             hint: Fade::new(&device, b.hint)?,
             device,
             _target: b.target,
-            root: b.root,
+            _root: b.root,
             frame_origin: b.frame_origin,
             rest: b.rest,
             up: b.up,
@@ -1297,101 +1296,6 @@ impl PinChrome {
         usize::from(small) + 2 * usize::from(self.through.get())
     }
 
-    /// The pin's zoom glides from a pin of `from` pixels (as it shows now) to the size the
-    /// chrome is laid out for ([`PinChrome::layout`], called first), on `unit` (0 to 1, the
-    /// picture's own curve): the frame's slices and the close button follow the picture's
-    /// edges all the way, played by the compositor from the next commit. Along an axis too
-    /// short at either end for a slice's stretch, the frame is at its end at once.
-    pub(crate) fn glide(
-        &self,
-        from: Size,
-        from_at: (f32, f32),
-        unit: &CubicCurve,
-    ) -> Result<(), WinError> {
-        let to = self.pin.get();
-        let animation = |a: f32, b: f32| lerp_animation(&self.device, unit, a, b);
-        let run = || -> windows::core::Result<()> {
-            for nine in [&self.rest, &self.up, &self.glow, &self.ring, &self.lift] {
-                let Some(art) = nine.art.get() else { continue };
-                // Along one axis: the middle span's stretch and offset and the last span's
-                // offset, which alone change with the pin's length.
-                let axis = |a: u32, b: u32| -> windows::core::Result<Option<[IDCompositionAnimation; 3]>> {
-                    let (a, b) = (a as i32, b as i32);
-                    if a == b || a <= 2 * art.inner || b <= 2 * art.inner {
-                        return Ok(None);
-                    }
-                    let (fa, fb) = (frame_axis(art, a), frame_axis(art, b));
-                    Ok(Some([
-                        animation(fa[1].2, fb[1].2)?,
-                        animation(fa[1].3, fb[1].3)?,
-                        animation(fa[2].3, fb[2].3)?,
-                    ]))
-                };
-                let (xs, ys) = (axis(from.w, to.w)?, axis(from.h, to.h)?);
-                let cells = (0..3)
-                    .flat_map(|row| (0..3).map(move |col| (row, col)))
-                    .filter(|&cell| cell != (1, 1));
-                for (t, (row, col)) in nine.transforms.iter().zip(cells) {
-                    // SAFETY: plain calls on live objects of one device; the animations
-                    // are copied. Elements by row and column: (0, 0) the x stretch, (1, 1)
-                    // the y stretch, (2, 0) and (2, 1) the offset.
-                    unsafe {
-                        if let Some(x) = &xs {
-                            match col {
-                                1 => {
-                                    t.SetMatrixElement(0, 0, &x[0])?;
-                                    t.SetMatrixElement(2, 0, &x[1])?;
-                                }
-                                2 => t.SetMatrixElement(2, 0, &x[2])?,
-                                _ => {}
-                            }
-                        }
-                        if let Some(y) = &ys {
-                            match row {
-                                1 => {
-                                    t.SetMatrixElement(1, 1, &y[0])?;
-                                    t.SetMatrixElement(2, 1, &y[1])?;
-                                }
-                                2 => t.SetMatrixElement(2, 1, &y[2])?,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            // The close button's looks, from where they showed (the frame's start, `from_at`)
-            // to their place (the same size at both ends; else they are there at once).
-            let scale = self.scale.get();
-            let (a, b) = (pin_close_button(from, scale), pin_close_button(to, scale));
-            if is_small(from, scale) == is_small(to, scale) {
-                let m = self.margin.get() as f32;
-                let x = animation(m + from_at.0 + a.left as f32, m + b.left as f32)?;
-                let y = animation(m + from_at.1 + a.top as f32, m + b.top as f32)?;
-                for v in &self.looks {
-                    // SAFETY: plain calls on a live visual; the animations are copied.
-                    unsafe {
-                        v.SetOffsetX(&x)?;
-                        v.SetOffsetY(&y)?;
-                    }
-                }
-            }
-            Ok(())
-        };
-        run().map_err(win("render: pin chrome glide"))
-    }
-
-    /// Moves everything `shift` pixels into the window, static from the next commit: where
-    /// the pin is in its window while the window is held larger than it.
-    pub(crate) fn set_shift(&self, shift: (f32, f32)) -> Result<(), WinError> {
-        // SAFETY: plain values into a live visual.
-        unsafe {
-            self.root
-                .SetOffsetX2(shift.0)
-                .and_then(|()| self.root.SetOffsetY2(shift.1))
-        }
-        .map_err(win("render: pin chrome shift"))
-    }
-
     /// The close button is under the pointer (`hot`) and held (`pressed`): its looks blend
     /// over [`motion::FASTER_MS`].
     pub fn button_state(&self, hot: bool, pressed: bool) -> Result<(), WinError> {
@@ -1530,7 +1434,7 @@ impl PinChrome {
                     };
                     // SAFETY: plain values into a live visual and its transform, of one
                     // device. The clip is in the visual's own pixels: its transform moves it
-                    // with the content. A static matrix ends a glide's animation.
+                    // with the content.
                     unsafe {
                         visual.SetClip2(&clip)?;
                         transform.SetMatrix(&matrix)?;

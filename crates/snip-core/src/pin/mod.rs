@@ -6,8 +6,8 @@
 //! so pinning makes no trip to the processor. One hidden window waits ready
 //! ([`PinManager::prepare_spare`]), so a pin shows within a frame of the request.
 //!
-//! The pin's own input is handled by its window: a drag moves it, the wheel (and Ctrl+wheel)
-//! zooms around the pointer, Shift+wheel and the thumb wheel change the opacity, a middle
+//! The pin's own input is handled by its window: a drag moves it, Ctrl+wheel (and a
+//! touchpad pinch) zooms around the pointer, Shift+wheel and the thumb wheel change the opacity, a middle
 //! click resets both, the arrow keys nudge it, a double-click or Esc closes it. A pin can
 //! let the mouse through ([`PinManager::set_click_through`]); the last one closed can be
 //! brought back ([`PinManager::take_closed`], [`PinManager::restore`]). What the rest of
@@ -82,7 +82,7 @@ pub enum PinEvent {
         /// Its window now.
         rect: Rect,
     },
-    /// The wheel (or [`PinManager::set_zoom`]) zoomed the pin to `zoom` (1.0 is 100 %); its
+    /// Ctrl+wheel (or [`PinManager::set_zoom`]) zoomed the pin to `zoom` (1.0 is 100 %); its
     /// window is `rect` now.
     Zoomed {
         /// The pin.
@@ -457,7 +457,6 @@ impl PinManager {
             }
             let margin = c.layer.margin();
             s.follower.set(Some((c.hwnd, margin)));
-            // Round the window, which a glide may hold larger than the pin.
             let window = window::window_rect(pin_hwnd);
             window::show_chrome_at(c.hwnd, window, margin, self.options.show);
         }
@@ -771,7 +770,7 @@ impl PinManager {
                 y: (r.top + r.bottom) / 2,
             };
             let zoom = zoom.clamp(snip_geometry::PIN_MIN_ZOOM, snip_geometry::PIN_MAX_ZOOM);
-            window::set_zoom(p.window.hwnd, &p.window.state, zoom, centre, true);
+            window::set_zoom(p.window.hwnd, &p.window.state, zoom, centre);
         }
     }
 
@@ -795,7 +794,7 @@ impl PinManager {
         }
     }
 
-    /// Back to 100 % size about its centre and full opacity, gliding (as a middle click).
+    /// Back to 100 % size about its centre and full opacity (as a middle click).
     pub fn reset_view(&self, id: PinId) {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
             window::reset_view(p.window.hwnd, &p.window.state);

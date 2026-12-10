@@ -121,7 +121,7 @@ Clicking the notification opens the capture in an editor window, which adds crop
 
 ### Pin to screen
 
-The Pin button on the Quick markup toolbar, or Ctrl+T, keeps a capture on top of your other windows, right where you selected it. Drag it anywhere, scroll to zoom, Ctrl+scroll to make it see-through, and right-click for copy, save, open in the editor or close. Double-click or Esc closes it. Pins are captured like any other window, and they go when Facet quits. The editor's "…" menu and Ctrl+T pin from there too.
+The Pin button on the Quick markup toolbar, or Ctrl+T, keeps a capture on top of your other windows, right where you selected it. Drag it anywhere, Ctrl+scroll to zoom, Shift+scroll to make it see-through, and right-click for copy, save, open in the editor or close. Double-click or Esc closes it. Pins are captured like any other window, and they go when Facet quits. The editor's "…" menu and Ctrl+T pin from there too.
 
 ### Text
 

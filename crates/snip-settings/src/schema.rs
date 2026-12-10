@@ -191,7 +191,7 @@ pub struct Screenshots {
     /// hint over a zone with levels; it stops at 3, and sets 3 once the wheel has stepped a
     /// level. Default 0. Not in the Settings window.
     pub zones_hint_shown: u8,
-    /// How many times a pin has shown its "Scroll to zoom" hint; it stops at 3, and sets 3
+    /// How many times a pin has shown its "Ctrl + scroll to zoom" hint; it stops at 3, and sets 3
     /// once a pin has been zoomed. Default 0. Not in the Settings window.
     pub pin_hint_shown: u8,
 }

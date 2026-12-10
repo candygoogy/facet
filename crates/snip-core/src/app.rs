@@ -4456,7 +4456,7 @@ impl App {
         });
     }
 
-    /// A pin showed its hint "Scroll to zoom", or a pin was zoomed: the count is remembered
+    /// A pin showed its hint "Ctrl + scroll to zoom", or a pin was zoomed: the count is remembered
     /// in the settings file (`[screenshots] pin_hint_shown`), as
     /// [`App::remember_magnifier_hint`] writes its own.
     fn remember_pin_hint(&mut self, times: u8) {

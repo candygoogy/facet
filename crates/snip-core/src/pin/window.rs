@@ -1,5 +1,5 @@
-//! One pin's window and its input: drag moves it, the wheel (and Ctrl+wheel, so a touchpad
-//! pinch) zooms around the pointer, Shift+wheel and the thumb wheel change its opacity, a
+//! One pin's window and its input: drag moves it, Ctrl+wheel (so a touchpad pinch, which
+//! comes as that) zooms around the pointer and the wheel alone does nothing, Shift+wheel and the thumb wheel change its opacity, a
 //! middle click resets both, the arrow keys nudge it, a double-click or Esc closes it. It
 //! can let the mouse through ([`click_through`]), all but its badge: a click there takes the
 //! mouse back ([`sync_badge`]).
@@ -14,21 +14,18 @@
 //! pin's window so a pin taken from the spare shows with its frame ([`ChromeWindow`]). The
 //! close button's clicks land in the pin's own window, which knows where the button is.
 
+use snip_geometry::design::motion;
+use snip_geometry::{
+    PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen,
+    pin_opacity_wheel, pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
+};
+use snip_render::{
+    ChromeLook, PinChrome, PinLayer, Renderer, pin_badge, pin_close_button, text_on_accent,
+};
+use snip_win::WinError;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::time::Instant;
-
-use snip_geometry::design::motion;
-use snip_geometry::{
-    PIN_GRAB_DIP, PIN_WHEEL_NOTCH, Point, Rect, Size, dip_to_px, pin_clamp_drag,
-    pin_keep_on_screen, pin_opacity_wheel, pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
-};
-use snip_render::{
-    ChromeLook, PinChrome, PinLayer, Renderer, decelerate, pin_badge, pin_close_button,
-    text_on_accent,
-};
-use snip_win::WinError;
 use tracing::warn;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
@@ -69,12 +66,10 @@ const NAME: PCWSTR = w!("Pinned screenshot");
 const TIMER_CLOSED: usize = 1;
 /// Timer id: the pointer has rested on the pin: its hint may show.
 const TIMER_HINT: usize = 2;
-/// Timer id: a zoom's glide has played; a window held larger for it takes the pin's size.
-const TIMER_SETTLE: usize = 3;
 /// Timer id: the pointer has rested on a click-through pin's badge: its tooltip may show.
 const TIMER_TIP: usize = 4;
 /// Every timer a pin window sets.
-const TIMERS: [usize; 4] = [TIMER_CLOSED, TIMER_HINT, TIMER_SETTLE, TIMER_TIP];
+const TIMERS: [usize; 3] = [TIMER_CLOSED, TIMER_HINT, TIMER_TIP];
 /// The window class of a click-through pin's badge ([`sync_badge`]).
 const BADGE_CLASS: PCWSTR = w!("snip.pinbadge");
 /// The badge's window hands its mouse message (`wParam`, with its `lParam`) to the pin's.
@@ -83,8 +78,9 @@ const WM_BADGE: u32 = WM_APP + 0x50;
 const HINT_REST_MS: u32 = 350;
 /// How far the pointer moves with the button down before the pin is picked up, in DIPs.
 const DRAG_SLOP_DIP: f32 = 3.0;
-/// `MK_SHIFT` in a wheel message's key state.
+/// `MK_SHIFT` and `MK_CONTROL` in a wheel message's key state.
 const MK_SHIFT: usize = 0x0004;
+const MK_CONTROL: usize = 0x0008;
 /// How far an arrow key nudges a focused pin, in pixels; with Shift, the larger.
 const NUDGE_PX: (i32, i32) = (1, 10);
 
@@ -119,13 +115,8 @@ pub(super) struct PinState {
     zoom_held: Cell<i32>,
     /// Wheel units short of an opacity percent, kept for the next ([`pin_opacity_wheel`]).
     opacity_rest: Cell<i32>,
-    /// The zoom's glide under way, if any: where the picture showed as it began.
-    glide: Cell<Option<Glide>>,
     /// It lets the mouse through to the windows under it ([`click_through`]).
     pub(super) through: Cell<bool>,
-    /// While a shrinking zoom glides, its window is held as large as what shows: the pin's
-    /// own rect then ([`pin_rect`], [`settle`]).
-    pub(super) held: Cell<Option<Rect>>,
     /// A window of the pin's chrome that moves and sizes with it, in the same window call,
     /// `margin` pixels larger each side ([`super::PinManager::set_follower`]).
     pub(super) follower: Cell<Option<(HWND, i32)>>,
@@ -239,9 +230,7 @@ impl PinWindow {
             hovered: Cell::new(false),
             zoom_held: Cell::new(0),
             opacity_rest: Cell::new(0),
-            glide: Cell::new(None),
             through: Cell::new(false),
-            held: Cell::new(None),
             follower: Cell::new(None),
             closing: Cell::new(false),
             animate: Cell::new(animate),
@@ -277,9 +266,7 @@ impl PinWindow {
         s.hovered.set(false);
         s.zoom_held.set(0);
         s.opacity_rest.set(0);
-        s.glide.set(None);
         s.through.set(false);
-        s.held.set(None);
         s.follower.set(None);
         s.closing.set(false);
         s.animate.set(animate);
@@ -341,7 +328,7 @@ impl PinWindow {
 
     /// The window's rect on the virtual desktop.
     pub(super) fn rect(&self) -> Rect {
-        pin_rect(self.hwnd, &self.state)
+        window_rect(self.hwnd)
     }
 }
 
@@ -364,7 +351,6 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     if s.closing.get() {
         return;
     }
-    settle(hwnd, s);
     s.closing.set(true);
     set_click_through(hwnd, true);
     s.grab.set(None);
@@ -549,13 +535,7 @@ fn close_button(hwnd: HWND, s: &PinState) -> Option<Rect> {
     if s.chrome.borrow().is_none() || s.closing.get() {
         return None;
     }
-    // In a window held larger for a glide, the pin is in a part of it.
-    let window = window_rect(hwnd);
-    let pin = pin_rect(hwnd, s);
-    Some(
-        pin_close_button(pin.size(), scale_of(hwnd))
-            .translate(pin.left - window.left, pin.top - window.top),
-    )
+    Some(pin_close_button(window_rect(hwnd).size(), scale_of(hwnd)))
 }
 
 /// The pointer is at `client` in the pin: the close button lights or goes dark.
@@ -675,88 +655,34 @@ pub(super) fn show_chrome_at(chrome: HWND, pin: Rect, margin: i32, show: bool) {
     };
 }
 
-/// A zoom's glide under way: where the picture showed as it began and where it goes (its
-/// top-left pixel on the virtual desktop), and when it began.
-#[derive(Debug, Clone, Copy)]
-struct Glide {
-    start: Instant,
-    from_zoom: f32,
-    to_zoom: f32,
-    from_at: (f32, f32),
-    to_at: (f32, f32),
-}
-
-/// How the picture shows now: its zoom and its top-left pixel on the virtual desktop, part
-/// way through a glide or at rest at `rect` (the pin's own rect, [`pin_rect`]).
-fn shown(s: &PinState, rect: Rect) -> (f32, (f32, f32)) {
-    let at = (rect.left as f32, rect.top as f32);
-    let Some(g) = s.glide.get() else {
-        return (s.zoom.get(), at);
-    };
-    let t = g.start.elapsed().as_secs_f32() / (motion::FASTER_MS as f32 / 1000.0);
-    if t >= 1.0 {
-        s.glide.set(None);
-        return (s.zoom.get(), at);
-    }
-    let p = decelerate(t);
-    let mix = |a: f32, b: f32| a + (b - a) * p;
-    (
-        mix(g.from_zoom, g.to_zoom),
-        (mix(g.from_at.0, g.to_at.0), mix(g.from_at.1, g.to_at.1)),
-    )
-}
-
-/// Zooms the pin `notches` steps around `anchor` (on the virtual desktop), gliding (the
-/// zoom keys).
+/// Zooms the pin `notches` steps around `anchor` (on the virtual desktop): the zoom keys.
 pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
     let zoom = pin_zoom_step(s.zoom.get(), notches);
-    set_zoom(hwnd, s, zoom, anchor, true);
+    set_zoom(hwnd, s, zoom, anchor);
 }
 
-/// The wheel moved `delta` units over the pin, with the pointer at `anchor`: it zooms by
-/// every unit ([`pin_zoom_wheel`]); a whole notch glides, finer movement follows the wheel
-/// exactly.
+/// Ctrl+wheel (or a touchpad pinch) moved `delta` units over the pin, with the pointer at
+/// `anchor`: it zooms by every unit ([`pin_zoom_wheel`]), so a smooth wheel or a pinch
+/// follows the hand and a notch is one step.
 fn wheel_zoom(hwnd: HWND, s: &PinState, delta: i32, anchor: Point) {
     let (zoom, held) = pin_zoom_wheel(s.zoom.get(), delta, s.zoom_held.get());
     s.zoom_held.set(held);
-    set_zoom(hwnd, s, zoom, anchor, delta % PIN_WHEEL_NOTCH == 0);
+    set_zoom(hwnd, s, zoom, anchor);
 }
 
-/// The pin's own rect on the virtual desktop: its window's, or, while the window is held
-/// larger for a glide ([`PinState::held`]), the part the pin takes in it.
-pub(super) fn pin_rect(hwnd: HWND, s: &PinState) -> Rect {
-    s.held.get().unwrap_or_else(|| window_rect(hwnd))
-}
-
-/// The smallest rect holding `a` and `b`.
-fn union(a: Rect, b: Rect) -> Rect {
-    Rect {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
-    }
-}
-
-/// Sets the pin's zoom to `zoom` around `anchor`, in one window batch with its chrome. With
-/// `glide` (and animations on) the picture and its frame glide there from where they show
-/// now over [`motion::FASTER_MS`] on the compositor: a growing pin's window takes its new
-/// size at once; a shrinking one's stays as large as what shows (the two rects' union) until
-/// the glide ends ([`TIMER_SETTLE`], [`settle`]), so the picture is never cut. Without, the
-/// pin is there in the same frame. While the pin is dragged it never glides: the drag moves
-/// the window, which must be the pin's own, and keeps holding the same point of the picture.
-pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point, glide: bool) {
+/// Sets the pin's zoom to `zoom` around `anchor`, at once: the picture's scale and its
+/// chrome's layout in one commit, the window and its chrome's window in one window batch,
+/// so the picture, its window and its frame change together. There is no glide: the
+/// window's size and the compositor's scale cannot be made to land in the same frame all
+/// through one, and a smooth wheel or a pinch moves in small steps anyway. While the pin is
+/// dragged, the drag keeps holding the same point of the picture.
+pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
     let old = s.zoom.get();
     if zoom == old {
         return;
     }
-    let glide = glide && s.animate.get() && s.grab.get().is_none();
-    if !glide {
-        settle(hwnd, s);
-    }
-    let before = pin_rect(hwnd, s);
+    let before = window_rect(hwnd);
     let rect = pin_zoom_around(before, s.picture.get(), zoom, anchor);
-    let (from_zoom, from_at) = shown(s, before);
     s.zoom.set(zoom);
     if let Some(mut drag) = s.grab.get() {
         drag.at = zoomed_point(drag.at, before, rect, anchor, zoom / old);
@@ -765,91 +691,22 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point, glide
     if let Err(e) = s.layer.set_zoom(zoom) {
         warn!("pin: cannot zoom: {e}");
     }
-    let chrome = s.chrome.borrow();
-    if let Some(c) = chrome.as_ref() {
-        // Laid out for the new size before the commit, so the ring moves with it.
-        let _ = c
-            .layer
-            .layout(None, rect.size(), scale_of(hwnd), chrome_look(s));
-    }
-    s.glide.set(None);
-    let mut window = rect;
-    if glide {
-        // What shows now is inside the window now; what will show is `rect`.
-        let hold = union(window_rect(hwnd), rect);
-        let shift = ((rect.left - hold.left) as f32, (rect.top - hold.top) as f32);
-        let from_offset = (from_at.0 - hold.left as f32, from_at.1 - hold.top as f32);
-        let glided = s.layer.glide(
-            chrome.as_ref().map(|c| &c.layer),
-            from_zoom,
-            zoom,
-            from_offset,
-            shift,
-        );
-        match glided {
-            Ok(()) => {
-                s.glide.set(Some(Glide {
-                    start: Instant::now(),
-                    from_zoom,
-                    to_zoom: zoom,
-                    from_at,
-                    to_at: (rect.left as f32, rect.top as f32),
-                }));
-                if hold != rect {
-                    window = hold;
-                    s.held.set(Some(rect));
-                    // A grace frame after the curve, so its last frame has shown. A timer
-                    // of the same id is replaced: a glide that supersedes one waits anew.
-                    let ms = motion::FASTER_MS as u32 + 17;
-                    // SAFETY: our window, on this thread; no callback, so WM_TIMER is
-                    // posted to it.
-                    unsafe { SetTimer(Some(hwnd), TIMER_SETTLE, ms, None) };
-                } else {
-                    take_held(hwnd, s);
-                }
-            }
-            Err(e) => warn!("pin: cannot glide its zoom: {e}"),
+    {
+        let chrome = s.chrome.borrow();
+        if let Some(c) = chrome.as_ref() {
+            // Laid out for the new size before the commit, so the ring moves with it.
+            let _ = c
+                .layer
+                .layout(None, rect.size(), scale_of(hwnd), chrome_look(s));
         }
     }
-    if s.glide.get().is_none() && take_held(hwnd, s).is_some() {
-        // The glide could not start: the pin at its place at once.
-        let _ = s.layer.unshift(chrome.as_ref().map(|c| &c.layer));
-    }
-    drop(chrome);
-    place(hwnd, s, window, true);
+    place(hwnd, s, rect, true);
     s.commit("the zoom");
     s.note(PinEvent::Zoomed {
         id: s.id.get(),
         zoom,
         rect,
     });
-}
-
-/// The window held larger for a glide takes the pin's own rect again, with its chrome, in
-/// one batch, the picture and frame at its corner in the same commit: the glide's end (or
-/// anything that needs the window as the pin, a drag, a nudge, a close, cutting it short).
-pub(super) fn settle(hwnd: HWND, s: &PinState) {
-    let Some(rect) = take_held(hwnd, s) else {
-        return;
-    };
-    s.glide.set(None);
-    {
-        let chrome = s.chrome.borrow();
-        if let Err(e) = s.layer.unshift(chrome.as_ref().map(|c| &c.layer)) {
-            warn!("pin: cannot settle its glide: {e}");
-        }
-    }
-    place(hwnd, s, rect, true);
-    s.commit("its glide's end");
-}
-
-/// The window is no longer held larger for a glide: the rect it was held for, if it was.
-/// The timer that would settle it goes too, whatever ended the hold, so it never fires on
-/// with nothing to settle.
-fn take_held(hwnd: HWND, s: &PinState) -> Option<Rect> {
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_SETTLE) };
-    s.held.take()
 }
 
 /// Stops every timer of the window ([`TIMERS`]): a window put away or reused for another
@@ -868,25 +725,6 @@ fn zoomed_point(at: Point, before: Rect, after: Rect, anchor: Point, ratio: f32)
     Point {
         x: map(before.left + at.x, anchor.x).round() as i32 - after.left,
         y: map(before.top + at.y, anchor.y).round() as i32 - after.top,
-    }
-}
-
-/// The pin moved `dx`, `dy` pixels without a zoom (a drag, a nudge, a display change):
-/// a glide under way, and the rect a window is held for, move with it, so neither starts
-/// the next zoom from, or settles back to, where the pin was.
-fn moved_by(s: &PinState, dx: i32, dy: i32) {
-    if let Some(mut g) = s.glide.get() {
-        if g.start.elapsed().as_millis() >= u128::from(motion::FASTER_MS) {
-            s.glide.set(None);
-        } else {
-            let (dx, dy) = (dx as f32, dy as f32);
-            g.from_at = (g.from_at.0 + dx, g.from_at.1 + dy);
-            g.to_at = (g.to_at.0 + dx, g.to_at.1 + dy);
-            s.glide.set(Some(g));
-        }
-    }
-    if let Some(held) = s.held.get() {
-        s.held.set(Some(held.translate(dx, dy)));
     }
 }
 
@@ -913,13 +751,13 @@ pub(super) fn set_opacity(s: &PinState, percent: u8, fade: bool) {
     });
 }
 
-/// Back to 100 % size (about its centre) and full opacity, gliding (a middle click).
+/// Back to 100 % size (about its centre) and full opacity (a middle click).
 pub(super) fn reset_view(hwnd: HWND, s: &PinState) {
     s.zoom_held.set(0);
     s.opacity_rest.set(0);
     // The opacity first: the zoom's news comes last, so the label shows "100%".
     set_opacity(s, 100, true);
-    set_zoom(hwnd, s, 1.0, centre(pin_rect(hwnd, s)), true);
+    set_zoom(hwnd, s, 1.0, centre(window_rect(hwnd)));
 }
 
 /// The middle of `r`.
@@ -933,7 +771,6 @@ pub(super) fn centre(r: Rect) -> Point {
 /// Moves the pin `dx`, `dy` pixels (the arrow keys), keeping a part to grab on the desktop,
 /// its chrome with it.
 fn nudge(hwnd: HWND, s: &PinState, dx: i32, dy: i32) {
-    settle(hwnd, s);
     let r = window_rect(hwnd);
     let desktop = snip_win::monitors()
         .map(|l| l.virtual_bounds())
@@ -1024,7 +861,7 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
         }
         return;
     }
-    let pin = pin_rect(hwnd, s);
+    let pin = window_rect(hwnd);
     let r = pin_badge(pin.size(), scale_of(hwnd)).translate(pin.left, pin.top);
     // Directly above the chrome (the window above it goes first), unless it is already.
     // SAFETY: a plain query; none above gives an error.
@@ -1202,7 +1039,6 @@ fn badge_input(hwnd: HWND, s: &PinState, msg: u32, lp: LPARAM) {
 /// After a display change: moves the pin onto the nearest monitor, at once, if too little
 /// of it is left on any. True when it moved.
 pub(super) fn keep_on_screen(hwnd: HWND, s: &PinState) -> bool {
-    settle(hwnd, s);
     snip_win::invalidate_monitors_cache();
     let Ok(layout) = snip_win::monitors() else {
         return false;
@@ -1321,15 +1157,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         }
         WM_LBUTTONDOWN if !s.closing.get() => {
             cancel_hint(hwnd, s, true);
-            // A window held larger for a glide takes the pin's rect: the point held is
-            // then that much nearer its corner.
-            let (window, pin) = (window_rect(hwnd), pin_rect(hwnd, s));
-            settle(hwnd, s);
             let press = client_point(lp);
-            let press = Point {
-                x: press.x - (pin.left - window.left),
-                y: press.y - (pin.top - window.top),
-            };
             // What the drag needs, worked out once rather than at every move.
             let desktop = snip_win::monitors()
                 .map(|l| l.virtual_bounds())
@@ -1401,15 +1229,15 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL if !s.closing.get() => {
             // Every unit counts: a smooth wheel or a touchpad moves less than a notch. The
-            // thumb wheel's right and Shift+wheel's up make the pin more opaque; the wheel and
-            // Ctrl+wheel (a touchpad pinch comes as that) zoom.
+            // thumb wheel's right and Shift+wheel's up make the pin more opaque; Ctrl+wheel
+            // (a touchpad pinch comes as that) zooms; the wheel alone does nothing.
             let delta = i32::from((wp.0 >> 16) as u16 as i16);
             if msg == WM_MOUSEHWHEEL || wp.0 & MK_SHIFT != 0 {
                 let (percent, rest) =
                     pin_opacity_wheel(s.opacity.get(), delta, s.opacity_rest.get());
                 s.opacity_rest.set(rest);
                 set_opacity(s, percent, false);
-            } else {
+            } else if wp.0 & MK_CONTROL != 0 {
                 wheel_zoom(hwnd, s, delta, screen_point(lp));
             }
             Some(LRESULT(0))
@@ -1508,10 +1336,6 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                     at: s.pointer.get(),
                 });
             }
-            Some(LRESULT(0))
-        }
-        WM_TIMER if wp.0 == TIMER_SETTLE => {
-            settle(hwnd, s);
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_TIP => {
@@ -1660,10 +1484,6 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
 /// in the same frame. A move alone is one cheap call: the content is DirectComposition's
 /// and moves with the window.
 fn place(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
-    if !resize && (s.glide.get().is_some() || s.held.get().is_some()) {
-        let from = window_rect(hwnd);
-        moved_by(s, rect.left - from.left, rect.top - from.top);
-    }
     place_windows(hwnd, s, rect, resize);
     if s.through.get() {
         sync_badge(hwnd, s);
