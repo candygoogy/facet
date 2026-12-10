@@ -15,10 +15,11 @@ use snip_geometry::{
     WindowInfo,
 };
 use snip_render::{
-    Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ControlId, ControlState, DrawingView,
-    Flyout, FlyoutKind, Highlights, LensView, LensZoom, MarkupView, Motion, OverlayView, Renderer,
-    START_OVER_HINT, TextView, Tooltip, WordLines, capture_bar, changed_parts, flyout, footprint,
-    hint_beside, lens, paint_marks, paint_marks_parts, qr_chip, selection_strip, tooltip_for,
+    Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ColorFormat, ControlId, ControlState,
+    DrawingView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, MarkupView, Motion,
+    OverlayView, Renderer, START_OVER_HINT, TextView, Tooltip, WordLines, capture_bar,
+    changed_parts, color_picker_bar, flyout, footprint, hint_beside, lens, paint_marks,
+    paint_marks_parts, qr_chip, selection_strip, tooltip_for,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -393,6 +394,49 @@ fn the_start_over_hint_repaints_only_around_itself() {
     fading.hint_fade = Some(0.5);
     let changed = check(&after, &fading);
     assert!(covered(&changed) < 400 * 150, "{changed:?}");
+}
+
+/// The colour picker's bar with its value showing `ink` (alpha 0: none yet), as the
+/// overlay sets the live colour under the pointer in place.
+fn picker_with_live(ink: [u8; 4]) -> Frame {
+    let mut f = Frame::new(Mode::Rectangle, Vec::new());
+    f.bar = color_picker_bar(&monitor(), [0; 4], ColorFormat::Hex, true);
+    let value = f
+        .bar
+        .ink
+        .iter_mut()
+        .find(|(id, _)| *id == ControlId::HexValue)
+        .unwrap();
+    value.1 = ink;
+    f
+}
+
+#[test]
+fn the_picker_bars_live_colour_repaints_only_its_value() {
+    let none = picker_with_live([0; 4]);
+    let red = picker_with_live([0x30, 0x3b, 0xff, 0xff]);
+    let blue = picker_with_live([0xff, 0x80, 0x10, 0xff]);
+    let value = none
+        .bar
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::HexValue)
+        .unwrap()
+        .rect;
+    // 4 DIPs of room at 125 %.
+    let room = Rect {
+        left: value.left - 5,
+        top: value.top - 5,
+        right: value.right + 5,
+        bottom: value.bottom + 5,
+    };
+    for (before, after) in [(&none, &red), (&red, &blue)] {
+        let changed = check(before, after);
+        assert!(covered(&changed) > 0, "{changed:?}");
+        for r in parts(&changed) {
+            assert!(r.intersect(&room) == Some(*r), "{r:?} outside {room:?}");
+        }
+    }
 }
 
 /// The lens at `at`'s pixel, settled at x6, over the selection of `f`.

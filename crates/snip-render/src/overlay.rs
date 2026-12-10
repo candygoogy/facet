@@ -1843,6 +1843,9 @@ pub fn paint_marks_parts(
 /// DIPs.
 /// They reach under 5; the rest is room.
 const MARKS_REACH_DIP: f32 = 8.0;
+/// How far the colour picker bar's value may paint past its control, in DIPs: its text's
+/// raise and antialiasing, with room.
+const BAR_VALUE_ROOM_DIP: f32 = 4.0;
 /// How far a bar paints past its panel, in DIPs: its shadow (8 DIPs down, blurred by 8),
 /// with room.
 const BAR_REACH_DIP: f32 = 48.0;
@@ -1912,6 +1915,9 @@ pub struct Footprint {
     snap_guides: Option<(SnapGuides, Rect)>,
     /// Selection frame fade-out opacity (by bits) during a recording hand-off (`view.exiting`).
     exiting_marks_fade: Option<u32>,
+    /// A hash of the colour picker bar's value (its ink), and where it paints: kept out of
+    /// the bar's slot, so a live colour that follows the pointer repaints only the value.
+    bar_value: Option<(u64, Rect)>,
     bars: Bars,
 }
 
@@ -2270,22 +2276,35 @@ fn hint_area(view: &OverlayView<'_>) -> Option<Rect> {
 /// Per-slot `(look_hash, area_with_shadow)` for every panel in [`BAR_AREAS`], isolating
 /// each bar, menu, strip, flyout, tooltip, key tips, ghost and morph so changing one slot
 /// never dirties the others.
-fn bar_slots(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<(u64, Rect)>; BAR_AREAS] {
+fn bar_slots(
+    view: &OverlayView<'_>,
+    shape: &Shape<'_>,
+    value_apart: bool,
+) -> [Option<(u64, Rect)>; BAR_AREAS] {
     let reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
     let m = view.motion;
     let entrance = |e: &crate::controls::Entrance| (e.opacity.to_bits(), e.slide.to_bits());
     let has_id = |controls: &[Control], id: ControlId| controls.iter().any(|c| c.id == id);
-    let hash_bar_body = |b: &Bar, h: &mut DefaultHasher| {
+    // With `value_apart`, the colour picker's value is left to [`Footprint::bar_value`]: a
+    // live colour that changes repaints the value alone, not the whole bar and its shadow.
+    let hash_body = |b: &Bar, value_apart: bool, h: &mut DefaultHasher| {
         b.rect.hash(h);
         b.controls.hash(h);
         b.scale_percent.hash(h);
         b.mode.hash(h);
-        b.ink.hash(h);
+        if value_apart {
+            for ink in b.ink.iter().filter(|(id, _)| !is_picker_value(*id)) {
+                ink.hash(h);
+            }
+        } else {
+            b.ink.hash(h);
+        }
         b.menu.open.hash(h);
         b.menu.button.hash(h);
         b.menu.items.is_empty().hash(h);
         b.menu_aside.as_ref().map(|aside| aside.button).hash(h);
     };
+    let hash_bar_body = |b: &Bar, h: &mut DefaultHasher| hash_body(b, false, h);
     let hash_bar_motion =
         |controls: &[Control], focus: Option<ControlId>, h: &mut DefaultHasher| {
             focus.filter(|&id| has_id(controls, id)).hash(h);
@@ -2365,7 +2384,7 @@ fn bar_slots(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<(u64, Rect)>;
     let slot_bar = bar.map(|b| {
         let morph = m.bar_morph.as_ref().filter(|mo| mo.of(b));
         let mut h = DefaultHasher::new();
-        hash_bar_body(b, &mut h);
+        hash_body(b, value_apart, &mut h);
         hash_bar_motion(&b.controls, view.focus, &mut h);
         m.bar_entrance.as_ref().map(entrance).hash(&mut h);
         if let Some(mo) = morph {
@@ -2722,8 +2741,9 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     } else {
         None
     };
+    let bar_value = bar_value_print(view);
     let bars = Bars {
-        slots: bar_slots(view, &shape),
+        slots: bar_slots(view, &shape, bar_value.is_some()),
     };
     Footprint {
         whole: Whole {
@@ -2797,8 +2817,36 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
             .flatten()
             .filter(|f| *f > 0.0)
             .map(f32::to_bits),
+        bar_value,
         bars,
     }
+}
+
+/// A colour picker bar's value control (HEX or RGB).
+fn is_picker_value(id: ControlId) -> bool {
+    matches!(id, ControlId::HexValue | ControlId::RgbValue)
+}
+
+/// The capture bar's colour picker value as [`Footprint::bar_value`]: a hash of its ink
+/// and where its swatch and text paint. `None`, and the value stays in the bar's own hash,
+/// while the bar is away, exits, enters or morphs (then it does not paint where its
+/// controls are), or shows no value control.
+fn bar_value_print(view: &OverlayView<'_>) -> Option<(u64, Rect)> {
+    let m = view.motion;
+    let b = view.bar;
+    if view.exiting || m.bar_away || m.bar_entrance.is_some() || m.bar_morph.is_some() {
+        return None;
+    }
+    let mut h = DefaultHasher::new();
+    let mut area: Option<Rect> = None;
+    for (id, ink) in b.ink.iter().filter(|(id, _)| is_picker_value(*id)) {
+        let c = b.controls.iter().find(|c| c.id == *id)?;
+        (id, ink).hash(&mut h);
+        area = Some(area.map_or(c.rect, |a| a.union(&c.rect)));
+    }
+    // Room for the text's raise and antialiasing past the control's edge.
+    let room = dip_to_px(BAR_VALUE_ROOM_DIP, b.scale_percent).max(1);
+    area.map(|a| (h.finish(), grow_px(a, room)))
 }
 
 /// A toast as a [`Footprint`] tells it apart: a hash of it, and where it paints.
@@ -2937,6 +2985,15 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     }
     if before.label != now.label {
         parts.extend(before.label.iter().chain(&now.label).map(|(_, r)| *r));
+    }
+    if before.bar_value != now.bar_value {
+        parts.extend(
+            before
+                .bar_value
+                .iter()
+                .chain(&now.bar_value)
+                .map(|(_, r)| *r),
+        );
     }
     if before.magnifier != now.magnifier {
         parts.extend(
