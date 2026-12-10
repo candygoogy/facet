@@ -103,7 +103,7 @@ $programs = @(
 
 Push-Location -LiteralPath $root
 $oldRustFlags = $env:RUSTFLAGS
-$oldEncodedRustFlags = $env:CARGO_ENCODE_RUSTFLAGS
+$oldEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
         throw "Inno Setup's compiler is not at $Iscc"
@@ -145,17 +145,17 @@ try {
     )
     if ($rustFlags | Where-Object { $_ -match '\s' }) {
         $env:RUSTFLAGS = $null
-        $env:CARGO_ENCODE_RUSTFLAGS = $rustFlags -join [char]0x1f
+        $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]0x1f
     }
     else {
-        $env:CARGO_ENCODE_RUSTFLAGS = $null
+        $env:CARGO_ENCODED_RUSTFLAGS = $null
         $env:RUSTFLAGS = $rustFlags -join ' '
     }
     $build = @('build', '--release', '--locked', '--target-dir', $releaseDir)
     foreach ($p in $programs) { $build += @('-p', $p.Crate) }
     Invoke-Cargo -Heavy -Arguments $build
     $env:RUSTFLAGS = $oldRustFlags
-    $env:CARGO_ENCODE_RUSTFLAGS = $oldEncodedRustFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedRustFlags
 
     Write-Host '== files'
     if (Test-Path -LiteralPath $filesDir) {
@@ -202,6 +202,6 @@ catch {
 }
 finally {
     $env:RUSTFLAGS = $oldRustFlags
-    $env:CARGO_ENCODE_RUSTFLAGS = $oldEncodedRustFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedRustFlags
     Pop-Location
 }
