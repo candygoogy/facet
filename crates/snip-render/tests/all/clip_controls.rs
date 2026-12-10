@@ -457,6 +457,8 @@ fn gif_panel_pictures() {
             size_unknown: false,
             progress: None,
             size_fade: 1.0,
+            size_was: None,
+            dims_fade: 1.0,
             work_fade: 1.0,
         };
         let mut panel = gif_panel(rect(300, 432, 346, 440), 100, &idle);
@@ -502,6 +504,8 @@ fn clip_gif_panel_pictures() {
             size_unknown: false,
             progress: None,
             size_fade: 1.0,
+            size_was: None,
+            dims_fade: 1.0,
             work_fade: 1.0,
         };
         let mut panel = gif_panel(rect(300, 432, 346, 440), 100, &idle);
@@ -650,6 +654,8 @@ fn gif_panel_size_unknown_pictures() {
             size_unknown: true,
             progress: None,
             size_fade: 1.0,
+            size_was: None,
+            dims_fade: 1.0,
             work_fade: 1.0,
         };
         let panel = gif_panel(rect(470, 432, 516, 440), 100, &state);
@@ -660,4 +666,87 @@ fn gif_panel_size_unknown_pictures() {
             &t.read_back().unwrap(),
         );
     }
+}
+
+/// The size line's "W × H px" cross-fades from the old width's size to the new one's, and
+/// the chosen quality dims with the work's cross-fade instead of at once.
+#[test]
+fn gif_panel_line_and_dim_follow_their_fades() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let backdrop = Backdrop::new(0.0);
+    let idle = GifPanelState {
+        quality: 24,
+        width: 640,
+        seconds: 12,
+        size: Size { w: 640, h: 360 },
+        bytes: Some(3_250_586),
+        size_unknown: false,
+        progress: None,
+        size_fade: 1.0,
+        size_was: None,
+        dims_fade: 1.0,
+        work_fade: 1.0,
+    };
+    let paint = |s: &GifPanelState| {
+        let panel = gif_panel(rect(300, 432, 346, 440), 100, s);
+        let mut t = r.offscreen(Size { w: 360, h: 448 }).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear(mica(true));
+        paint_gif_panel(&mut p, &panel, s, &look(true, None, &backdrop));
+        p.finish().unwrap();
+        (t.read_back().unwrap(), panel)
+    };
+    // A wider width chosen: the line starts as the old size and ends as the new.
+    let wider = GifPanelState {
+        width: 800,
+        size: Size { w: 800, h: 450 },
+        ..idle.clone()
+    };
+    let fading = |k: f32| GifPanelState {
+        size_was: Some(idle.size),
+        dims_fade: k,
+        ..wider.clone()
+    };
+    let old_line = GifPanelState {
+        size: idle.size,
+        ..wider.clone()
+    };
+    assert!(
+        paint(&fading(0.0)).0 == paint(&old_line).0,
+        "it starts as the old size"
+    );
+    assert!(
+        paint(&fading(1.0)).0 == paint(&wider).0,
+        "it ends as the new size"
+    );
+    let mid = paint(&fading(0.5)).0;
+    assert!(mid != paint(&old_line).0 && mid != paint(&wider).0);
+
+    // Work starting: the chosen card has not dimmed yet at the cross-fade's start.
+    let (before, panel) = paint(&idle);
+    let card = panel
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::GifHigh)
+        .unwrap()
+        .rect;
+    let region = |b: &Bitmap| -> Vec<u8> {
+        (card.top..card.bottom)
+            .flat_map(|y| {
+                let row = (y as usize * b.size.w as usize + card.left as usize) * 4;
+                b.bgra[row..row + (card.right - card.left) as usize * 4].to_vec()
+            })
+            .collect()
+    };
+    let starting = GifPanelState {
+        progress: Some((false, 0)),
+        work_fade: 0.0,
+        ..idle.clone()
+    };
+    let working = GifPanelState {
+        work_fade: 1.0,
+        ..starting.clone()
+    };
+    assert!(region(&paint(&starting).0) == region(&before));
+    assert!(region(&paint(&working).0) != region(&before));
 }

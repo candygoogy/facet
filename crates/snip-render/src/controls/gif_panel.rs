@@ -13,6 +13,7 @@ use super::clip_bar::{
     paint_text_button, plain_bar,
 };
 use super::content_dialog::{DialogContent, content_dialog, paint_content_dialog};
+use super::looks::segment_thumb_rect;
 use super::paint::{fade, focus_ring_around, glyph, theme};
 use super::preview::{accent_disabled, mix_color};
 use super::{Bar, ControlId, ControlState};
@@ -40,6 +41,11 @@ pub struct GifPanelState {
     pub progress: Option<(bool, u8)>,
     /// How far "…" has turned into the size, 0.0 to 1.0 (a cross-fade; 1.0 once settled).
     pub size_fade: f32,
+    /// The GIF's size before the width last changed, while "N seconds · W × H px" cross-fades
+    /// from it over `dims_fade` (0.0 to 1.0, as `size_fade`); `None` once settled.
+    pub size_was: Option<Size>,
+    /// See `size_was`.
+    pub dims_fade: f32,
     /// How far Copy and Export have turned into the progress row while there is
     /// `progress`, 0.0 to 1.0 (a cross-fade both ways; 1.0 once settled).
     pub work_fade: f32,
@@ -274,7 +280,12 @@ fn paint_gif_panel_now(
     let t = theme(look.dark);
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let r = rows(scale);
-    let working = state.progress.is_some();
+    // While work starts or stops the choices dim with the buttons' cross-fade.
+    let dim = if state.progress.is_some() {
+        state.work_fade.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     paint_panel(p, bar.rect, scale, look);
     let panel = RectF::from(bar.rect);
     let inner = RectF {
@@ -323,14 +334,14 @@ fn paint_gif_panel_now(
 
     for c in &bar.controls {
         match c.id {
-            ControlId::GifHigh => radio_card(p, c, scale, working, radio_dots[0], look),
-            ControlId::GifLow => radio_card(p, c, scale, working, radio_dots[1], look),
+            ControlId::GifHigh => radio_card(p, c, scale, dim, radio_dots[0], look),
+            ControlId::GifLow => radio_card(p, c, scale, dim, radio_dots[1], look),
             ControlId::GifCopy => paint_text_button(p, c, scale, false, look),
             ControlId::GifExport => paint_text_button(p, c, scale, true, look),
             _ => {}
         }
     }
-    width_chips(p, bar, working, pill_pos, look);
+    width_chips(p, bar, dim, pill_pos, look);
     size_info(p, row(r.info, INFO_LINE_DIP), state, look, scale);
 
     // While work starts or stops, Copy and Export cross-fade with the progress row.
@@ -423,12 +434,13 @@ fn progress_row(
 
 /// A quality row: a WinUI radio button, then the quality's name with its frame rate at the
 /// right on one line and what it means on the next; filled and edged in the accent when
-/// chosen; dimmed while the panel `working`.
+/// chosen; dimmed `dim` of the way (0.0 to 1.0) while the panel works, and as it is
+/// disabled.
 fn radio_card(
     p: &mut Painter<'_>,
     c: &super::Control,
     scale: u32,
-    working: bool,
+    dim: f32,
     dot_dip: f32,
     look: &ClipLook<'_>,
 ) {
@@ -438,7 +450,21 @@ fn radio_card(
     let radius = px(RADIUS_DIP);
     let w = px(1.0).max(1.0);
     let blend = look.motion.blend(c.id);
-    let disabled = working || c.state == ControlState::Disabled;
+    // How disabled it looks: the panel's dim, or its own state's share.
+    let off = {
+        let share = |s: ControlState| {
+            if s == ControlState::Disabled {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let own = blend.map_or(share(c.state), |b| {
+            share(b.from) + (share(c.state) - share(b.from)) * b.t.clamp(0.0, 1.0)
+        });
+        own.max(dim).clamp(0.0, 1.0)
+    };
+    let dimmed = |on: [u8; 4], off_ink: [u8; 4]| mix_color(on, off_ink, off);
     let card_fill = |state: ControlState| match state {
         // A contrast theme marks the chosen card by its Highlight edge alone.
         ControlState::Checked if t.contrast.is_some() => [0, 0, 0, 0],
@@ -454,7 +480,7 @@ fn radio_card(
         p.fill_round_rect(r, radius, fill);
     }
     let card_edge = |state: ControlState| {
-        if state == ControlState::Checked && !disabled {
+        if state == ControlState::Checked {
             t.contrast.map_or(fade(look.accent, 0.45), |c| c.highlight)
         } else {
             t.divider
@@ -464,6 +490,7 @@ fn radio_card(
     if let Some(b) = blend {
         edge = mix_color(card_edge(b.from), edge, b.t);
     }
+    let edge = dimmed(edge, t.divider);
     p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, edge);
 
     let (title, message, rate) = match c.id {
@@ -475,14 +502,15 @@ fn radio_card(
         _ => ("High", "Larger file, clearer image", "24 frames/second"),
     };
     // On a contrast theme's Highlight fill, everything in HighlightText.
-    let lit = t.contrast.filter(|_| fill[3] > 0x7f && !disabled);
-    let (primary, secondary) = if disabled {
-        (t.icon_disabled, t.icon_disabled)
-    } else if let Some(c) = lit {
-        (c.highlight_text, c.highlight_text)
-    } else {
-        (t.icon, t.icon_secondary)
+    let lit = t.contrast.filter(|_| fill[3] > 0x7f && off < 0.5);
+    let (primary, secondary) = match lit {
+        Some(c) => (c.highlight_text, c.highlight_text),
+        None => (t.icon, t.icon_secondary),
     };
+    let (primary, secondary) = (
+        dimmed(primary, t.icon_disabled),
+        dimmed(secondary, t.icon_disabled),
+    );
 
     // The radio: an outlined circle, or the accent with a dot of the text-on-accent colour.
     let rad = px(RADIO_DIP) / 2.0;
@@ -516,21 +544,13 @@ fn radio_card(
     if checked < 1.0 {
         let off_a = 1.0 - checked;
         p.fill_ellipse(centre, rad, rad, fade(t.track, off_a));
-        let ring = if disabled {
-            t.icon_disabled
-        } else {
-            t.slider_rail
-        };
+        let ring = dimmed(t.slider_rail, t.icon_disabled);
         p.stroke_ellipse(centre, rad - w / 2.0, rad - w / 2.0, w, fade(ring, off_a));
     }
     if checked > 0.0 {
         // Disabled: AccentFillColorDisabled with TextOnAccentFillColorDisabled, as WinUI.
         let (disabled_fill, disabled_dot) = accent_disabled(look.dark);
-        let ring = match lit {
-            _ if disabled => disabled_fill,
-            Some(c) => c.highlight_text,
-            None => look.accent,
-        };
+        let ring = dimmed(lit.map_or(look.accent, |c| c.highlight_text), disabled_fill);
         p.fill_ellipse(centre, rad, rad, fade(ring, checked));
         // A contrast theme's dot: HighlightText in the Highlight radio, Highlight in the
         // HighlightText one of a lit card.
@@ -540,12 +560,12 @@ fn radio_card(
             (None, None) => ring,
         };
         // TextOnAccentFillColorPrimary.
-        let on_accent = match (disabled, look.dark) {
-            (true, _) => disabled_dot,
+        let on_accent = match look.dark {
             _ if t.contrast.is_some() => contrast_dot,
-            (false, true) => [0x00, 0x00, 0x00, 0xff],
-            (false, false) => [0xff, 0xff, 0xff, 0xff],
+            true => [0x00, 0x00, 0x00, 0xff],
+            false => [0xff, 0xff, 0xff, 0xff],
         };
+        let on_accent = dimmed(on_accent, disabled_dot);
         let dot = dot_px * checked;
         if dot > 0.0 {
             p.fill_ellipse(centre, dot, dot, fade(on_accent, checked));
@@ -591,30 +611,11 @@ fn radio_card(
     }
 }
 
-/// The raised pill's rectangle across `rects` at continuous chip index `pos` (`0.0..=len-1`).
-fn chip_pill_rect(rects: &[Rect], pos: f32) -> Option<RectF> {
-    let last = rects.len().checked_sub(1)?;
-    let p = pos.clamp(0.0, last as f32);
-    let lo = (p.floor() as usize).min(last);
-    let hi = (lo + 1).min(last);
-    let frac = p - lo as f32;
-    let a = RectF::from(rects[lo]);
-    if lo == hi || frac <= 0.0 {
-        return Some(a);
-    }
-    let b = RectF::from(rects[hi]);
-    Some(RectF {
-        left: a.left + (b.left - a.left) * frac,
-        top: a.top + (b.top - a.top) * frac,
-        right: a.right + (b.right - a.right) * frac,
-        bottom: a.bottom + (b.bottom - a.bottom) * frac,
-    })
-}
-
-/// The width chooser: the three widths on a recessed track, the chosen one raised (the
-/// blur flyout's looks) with its pill sliding between chips; dimmed while the panel is
-/// `working`.
-fn width_chips(p: &mut Painter<'_>, bar: &Bar, working: bool, pill_pos: f32, look: &ClipLook<'_>) {
+/// The width chooser: the three widths on a recessed track, one segmented control's design
+/// with the flyouts' shapes and blur looks ([`crate::segment_glide`]): a raised thumb gliding
+/// to the chosen width, the labels in one weight (the chosen one in the primary ink);
+/// dimmed `dim` of the way (0.0 to 1.0) while the panel works.
+fn width_chips(p: &mut Painter<'_>, bar: &Bar, dim: f32, pill_pos: f32, look: &ClipLook<'_>) {
     let scale = bar.scale_percent;
     let t = theme(look.dark);
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
@@ -655,14 +656,13 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, working: bool, pill_pos: f32, loo
     }
     // Single raised pill gliding across the track.
     let rects: Vec<Rect> = chips.iter().map(|c| c.rect).collect();
-    if let Some(pill) = chip_pill_rect(&rects, pill_pos) {
+    if let Some(pill) = segment_thumb_rect(&rects, pill_pos) {
         p.fill_round_rect(pill, radius, t.raised);
         if let Some(edge) = t.raised_edge {
             p.stroke_round_rect(pill.grow(-w / 2.0), radius - w / 2.0, w, edge);
         }
     }
     let chip_color = |state: ControlState| match state {
-        _ if working => t.icon_disabled,
         ControlState::Disabled => t.icon_disabled,
         ControlState::Hovered | ControlState::Pressed if t.contrast.is_some() => t.on_fill(t.icon),
         ControlState::Checked => t.icon,
@@ -670,16 +670,15 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, working: bool, pill_pos: f32, loo
     };
     for c in chips {
         let r = RectF::from(c.rect);
-        let on = c.state == ControlState::Checked;
         let mut color = chip_color(c.state);
         if let Some(b) = look.motion.blend(c.id) {
             color = mix_color(chip_color(b.from), color, b.t);
         }
-        let weight = if on { 600 } else { 400 };
+        let color = mix_color(color, t.icon_disabled, dim);
         p.text(
             clip_label(c.id),
             r,
-            &text(14.0, weight, TextAlign::Center, scale),
+            &text(14.0, 400, TextAlign::Center, scale),
             color,
         );
         if look.focus == Some(c.id) {
@@ -729,17 +728,32 @@ fn size_info(
         Some(size) => p.text(size, area, size_style, size_color),
         None => p.text("…", area, &strong, t.icon),
     }
-    let dims = super::record_bar::size_text(state.size);
-    let what = format!("{} seconds \u{b7} {dims} px", state.seconds);
-    p.text(
-        &what,
-        RectF {
-            right: area.right - size_w - px(INFO_GAP_DIP),
-            ..area
-        },
-        &text(12.0, 400, TextAlign::Start, scale),
-        t.icon_secondary,
-    );
+    let what = |size: Size| {
+        let dims = super::record_bar::size_text(size);
+        format!("{} seconds \u{b7} {dims} px", state.seconds)
+    };
+    let left = RectF {
+        right: area.right - size_w - px(INFO_GAP_DIP),
+        ..area
+    };
+    let plain = text(12.0, 400, TextAlign::Start, scale);
+    // A new width's size cross-fades in over the old, as the file size beside it.
+    let dims_fade = state.dims_fade.clamp(0.0, 1.0);
+    match state
+        .size_was
+        .filter(|was| dims_fade < 1.0 && *was != state.size)
+    {
+        Some(was) => {
+            let (old, new) = (what(was), what(state.size));
+            p.opacity_within(left, 1.0 - dims_fade, |p| {
+                p.text(&old, left, &plain, t.icon_secondary);
+            });
+            p.opacity_within(left, dims_fade, |p| {
+                p.text(&new, left, &plain, t.icon_secondary);
+            });
+        }
+        None => p.text(&what(state.size), left, &plain, t.icon_secondary),
+    }
 }
 
 /// The dialog's title, as Snipping Tool's.
@@ -785,39 +799,5 @@ mod tests {
         assert_eq!(format_size(999_999), "977 KB");
         assert_eq!(format_size(1_572_864), "1.5 MB");
         assert_eq!(format_size(1_048_575), "1.0 MB");
-    }
-
-    #[test]
-    fn width_chip_pill_position_interpolates_across_chips() {
-        let r = |left, right| Rect {
-            left,
-            top: 10,
-            right,
-            bottom: 38,
-        };
-        let chips = [r(0, 100), r(102, 202), r(204, 304)];
-        assert_eq!(chip_pill_rect(&chips, 0.0), Some(RectF::from(chips[0])));
-        assert_eq!(chip_pill_rect(&chips, 1.0), Some(RectF::from(chips[1])));
-        assert_eq!(chip_pill_rect(&chips, 2.0), Some(RectF::from(chips[2])));
-        let mid = chip_pill_rect(&chips, 0.5);
-        assert_eq!(
-            mid,
-            Some(RectF {
-                left: 51.0,
-                top: 10.0,
-                right: 151.0,
-                bottom: 38.0,
-            })
-        );
-        let q = chip_pill_rect(&chips, 1.25);
-        assert_eq!(
-            q,
-            Some(RectF {
-                left: 127.5,
-                top: 10.0,
-                right: 227.5,
-                bottom: 38.0,
-            })
-        );
     }
 }
