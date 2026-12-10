@@ -27,7 +27,7 @@ use snip_win::WinError;
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
 
-use window::{ChromeWindow, Note, Notes, PinWindow};
+use window::{Note, Notes, PinWindow};
 
 /// Names one pin for as long as Core runs; never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -287,6 +287,18 @@ impl PinManager {
         window.state.zoom.set(look.zoom);
         window.state.opacity.set(look.opacity);
         let rect = pin_rect(look.at, size, look.zoom);
+        // The frame, laid out first: painting it again (only on a monitor of another scale
+        // than the spare's) commits the layer.
+        let scale = scale_at(rect).unwrap_or_else(|| window::scale_of(window.hwnd));
+        if let Some(c) = window.state.chrome.borrow().as_ref() {
+            let chrome_look = window::chrome_look(&window.state);
+            if let Err(e) = c
+                .layer
+                .layout_frame(renderer, rect.size(), scale, chrome_look)
+            {
+                warn!("pin: cannot lay out its frame: {e}");
+            }
+        }
         let shown = (|| {
             let layer = &window.state.layer;
             let mut target = renderer.pin_picture(layer, size)?;
@@ -307,6 +319,11 @@ impl PinManager {
             .collect();
         let under = window::lowest_of(&hwnds);
         window.show_at(rect, under, self.options.show);
+        if let Some(c) = window.state.chrome.borrow().as_ref() {
+            let margin = c.layer.margin();
+            window.state.follower.set(Some((c.hwnd, margin)));
+            window::show_chrome_at(c.hwnd, rect, margin, self.options.show);
+        }
         info!(id = id.0, w = size.w, h = size.h, "pin: shown");
         self.pins.push(Pin {
             id,
@@ -316,9 +333,9 @@ impl PinManager {
         Ok(())
     }
 
-    /// Makes the pin's chrome when it has none (its first hover; never on the pin's
-    /// path), or lays it out again for the pin's size and scale now, and shows it as the
-    /// pin's state asks: its outline and close button fade in while it is hovered.
+    /// Lays the pin's chrome out again for the pin's size and scale now (making it if the
+    /// window could not make it ahead), and shows it as the pin's state asks: its outline
+    /// and close button fade in while it is hovered.
     pub fn show_chrome(&self, renderer: &Renderer, id: PinId) {
         let Some(p) = self.find(id) else { return };
         let s = &p.window.state;
@@ -330,19 +347,7 @@ impl PinManager {
         let look = window::chrome_look(s);
         let rect = p.window.rect();
         if s.chrome.borrow().is_none() {
-            let made = window::create_chrome_window().and_then(|hwnd| {
-                window::set_owner(hwnd, pin_hwnd);
-                match renderer.pin_chrome(&s.layer, hwnd.0 as isize, scale, look) {
-                    Ok(layer) => Ok(ChromeWindow { hwnd, layer }),
-                    Err(e) => {
-                        // SAFETY: the window made above, on this thread.
-                        let _ =
-                            unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
-                        Err(e)
-                    }
-                }
-            });
-            match made {
+            match window::make_chrome(renderer, &s.layer, pin_hwnd, scale, look) {
                 Ok(c) => *s.chrome.borrow_mut() = Some(c),
                 Err(e) => {
                     warn!("pin: cannot make its chrome: {e}");
@@ -523,6 +528,14 @@ impl PinManager {
         self.pins.iter().find(|p| p.id == id)
     }
 
+    /// The pin's chrome window's rect on the virtual desktop: its frame shows from the
+    /// pin's first frame, hovered or not.
+    pub fn chrome_rect(&self, id: PinId) -> Option<Rect> {
+        let p = self.find(id)?;
+        let chrome = p.window.state.chrome.borrow();
+        chrome.as_ref().map(|c| window::window_rect(c.hwnd))
+    }
+
     /// The pin's window, for the chrome to follow.
     pub fn hwnd(&self, id: PinId) -> Option<isize> {
         self.find(id).map(|p| p.window.hwnd.0 as isize)
@@ -659,6 +672,18 @@ impl PinManager {
 
 /// What a pin is made again from after a device loss: its id, window, zoom, opacity, PNG.
 type Rebuilt = (PinId, Rect, f32, u8, Option<Arc<Vec<u8>>>);
+
+/// The scale of the monitor under the middle of `rect`, where a window there takes its
+/// scale from.
+fn scale_at(rect: Rect) -> Option<u32> {
+    let middle = Point {
+        x: rect.left + rect.width() as i32 / 2,
+        y: rect.top + rect.height() as i32 / 2,
+    };
+    snip_win::monitors()
+        .ok()
+        .map(|l| l.nearest(middle).scale_percent)
+}
 
 /// How a new pin shows.
 #[derive(Debug, Clone, Copy)]

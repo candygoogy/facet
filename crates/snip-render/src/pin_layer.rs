@@ -4,8 +4,12 @@
 //! Zoom and opacity are properties of the picture's visual, so changing them paints
 //! nothing and allocates nothing: the window grows or shrinks around the same pixels. A
 //! static pin costs nothing per frame (no swap chain, no presents, no timers).
+//!
+//! The pin's frame (its edge and shadow, [`crate::PinChrome`]) lives in the chrome's
+//! window, left out of captures, but on this device: the layer gives it the same opacity,
+//! close and entrance as the picture, in the same commit.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use snip_geometry::{Size, design::motion};
@@ -47,6 +51,11 @@ pub struct PinLayer {
     shrink: Cell<Option<IDCompositionScaleTransform>>,
     /// The picture's size in pixels, once it has one.
     size: Cell<Size>,
+    /// The opacity set last ([`PinLayer::set_opacity`]), for a frame that comes later.
+    opacity: Cell<f32>,
+    /// The frame's visual in the chrome's window, in the pin's coordinates
+    /// ([`PinLayer::set_frame`]), with its own opacity effect.
+    frame: RefCell<Option<(IDCompositionVisual, IDCompositionEffectGroup)>>,
 }
 
 impl Renderer {
@@ -86,6 +95,8 @@ impl Renderer {
                 effect,
                 shrink: Cell::new(None),
                 size: Cell::new(Size::default()),
+                opacity: Cell::new(1.0),
+                frame: RefCell::new(None),
             })
         }
     }
@@ -161,9 +172,33 @@ impl PinLayer {
         .map_err(win("render: PinLayer::set_zoom"))
     }
 
-    /// The whole pin shows at `opacity` (0.0 to 1.0).
+    /// The whole pin shows at `opacity` (0.0 to 1.0), its frame with it.
     pub fn set_opacity(&self, opacity: f32) -> Result<(), WinError> {
-        set_opacity(&self.root, &self.effect, opacity).map_err(win("render: PinLayer::set_opacity"))
+        self.opacity.set(opacity);
+        set_opacity(&self.root, &self.effect, opacity)
+            .and_then(|()| match self.frame.borrow().as_ref() {
+                Some((visual, effect)) => set_opacity(visual, effect, opacity),
+                None => Ok(()),
+            })
+            .map_err(win("render: PinLayer::set_opacity"))
+    }
+
+    /// Has `visual` (the frame's, on this device, its origin on the picture's top-left
+    /// pixel) show and leave with the picture: its opacity, close and entrance from now on.
+    pub(crate) fn set_frame(&self, visual: &IDCompositionVisual) -> Result<(), WinError> {
+        // SAFETY: plain calls on a live device and a visual of it.
+        let effect = unsafe { self.device.CreateEffectGroup() }
+            .map_err(win("render: PinLayer::set_frame"))?;
+        // Its parts never overlap, so the opacity multiplies each without an off-screen
+        // surface, as the picture's does.
+        let _ = visual
+            .cast::<IDCompositionVisual2>()
+            // SAFETY: a plain call on a live visual.
+            .and_then(|v| unsafe { v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY) });
+        set_opacity(visual, &effect, self.opacity.get())
+            .map_err(win("render: PinLayer::set_frame"))?;
+        self.frame.replace(Some((visual.clone(), effect)));
+        Ok(())
     }
 
     /// The close: from `opacity` to nothing and from its size to [`CLOSE_SCALE`] about the
@@ -192,6 +227,18 @@ impl PinLayer {
                 self.root.SetTransform(&scale)?;
                 self.effect.SetOpacity(&fade_anim)?;
                 self.root.SetEffect(&self.effect)?;
+                // The frame: the same curves about the same centre (its origin is the
+                // picture's), on a transform of its own.
+                if let Some((visual, effect)) = self.frame.borrow().as_ref() {
+                    let frame = self.device.CreateScaleTransform()?;
+                    frame.SetCenterX2(window.w as f32 / 2.0)?;
+                    frame.SetCenterY2(window.h as f32 / 2.0)?;
+                    frame.SetScaleX(&shrink_anim)?;
+                    frame.SetScaleY(&shrink_anim)?;
+                    visual.SetTransform(&frame)?;
+                    effect.SetOpacity(&fade_anim)?;
+                    visual.SetEffect(effect)?;
+                }
             }
             self.shrink.set(Some(scale));
             Ok(())
@@ -229,14 +276,20 @@ impl PinLayer {
             // SAFETY: plain calls on live objects of one device; the animations are copied
             // by the calls that take them.
             unsafe {
-                let scale = self.device.CreateScaleTransform()?;
-                scale.SetScaleX(&scale_x)?;
-                scale.SetScaleY(&scale_y)?;
-                self.root.SetTransform(&scale)?;
-                self.root.SetOffsetX(&x)?;
-                self.root.SetOffsetY(&y)?;
-                self.effect.SetOpacity(&fade)?;
-                self.root.SetEffect(&self.effect)?;
+                let frame = self.frame.borrow();
+                let frame = frame.as_ref();
+                let wholes = std::iter::once((&self.root, &self.effect))
+                    .chain(frame.map(|(visual, effect)| (visual, effect)));
+                for (visual, effect) in wholes {
+                    let scale = self.device.CreateScaleTransform()?;
+                    scale.SetScaleX(&scale_x)?;
+                    scale.SetScaleY(&scale_y)?;
+                    visual.SetTransform(&scale)?;
+                    visual.SetOffsetX(&x)?;
+                    visual.SetOffsetY(&y)?;
+                    effect.SetOpacity(&fade)?;
+                    visual.SetEffect(effect)?;
+                }
             }
             Ok(())
         };
@@ -259,19 +312,26 @@ impl PinLayer {
     /// memory back once the compositor lets go of it: for a window kept for reuse.
     pub fn clear(&self) -> Result<(), WinError> {
         self.size.set(Size::default());
+        self.opacity.set(1.0);
         let mut identity = D2D1_BRUSH_PROPERTIES::default().transform;
         identity.M11 = 1.0;
         identity.M22 = 1.0;
-        // SAFETY: plain calls on live visuals.
-        unsafe {
-            self.picture
-                .SetContent(None::<&windows::core::IUnknown>)
-                .and_then(|()| self.root.SetTransform2(&identity))
-                .and_then(|()| self.root.SetOffsetX2(0.0))
-                .and_then(|()| self.root.SetOffsetY2(0.0))
-                .and_then(|()| self.root.SetEffect(None::<&IDCompositionEffect>))
-        }
-        .map_err(win("render: PinLayer::clear"))
+        let frame = self.frame.borrow();
+        let reset = |visual: &IDCompositionVisual| {
+            // SAFETY: plain calls on a live visual.
+            unsafe {
+                visual
+                    .SetTransform2(&identity)
+                    .and_then(|()| visual.SetOffsetX2(0.0))
+                    .and_then(|()| visual.SetOffsetY2(0.0))
+                    .and_then(|()| visual.SetEffect(None::<&IDCompositionEffect>))
+            }
+        };
+        // SAFETY: a plain call on a live visual.
+        unsafe { self.picture.SetContent(None::<&windows::core::IUnknown>) }
+            .and_then(|()| reset(&self.root))
+            .and_then(|()| frame.as_ref().map_or(Ok(()), |(visual, _)| reset(visual)))
+            .map_err(win("render: PinLayer::clear"))
     }
 }
 

@@ -6,8 +6,9 @@
 //! What the user does to it that the window cannot settle by itself (a close, a right-click,
 //! the pointer entering) goes into the manager's queue as a [`Note`].
 //!
-//! Its chrome (outline, close button, zoom label) is a second window, owned by the pin's,
-//! left out of captures and click-through, made on the first hover ([`ChromeWindow`]). The
+//! Its chrome (the frame at rest, the outline, close button and zoom label on hover) is a
+//! second window, owned by the pin's, left out of captures and click-through, made with the
+//! pin's window so a pin taken from the spare shows with its frame ([`ChromeWindow`]). The
 //! close button's clicks land in the pin's own window, which knows where the button is.
 
 use std::cell::{Cell, RefCell};
@@ -101,7 +102,7 @@ pub(super) struct PinState {
     /// The pointer is over the close button, and the main button went down on it.
     button_hot: Cell<bool>,
     button_down: Cell<bool>,
-    /// The chrome, once the pin has been hovered.
+    /// The chrome, made with the window (none only when it could not be made).
     pub(super) chrome: RefCell<Option<ChromeWindow>>,
     notes: Notes,
 }
@@ -144,6 +145,13 @@ impl PinWindow {
                 return Err(e);
             }
         };
+        let look = ChromeLook {
+            animate,
+            ..current_look()
+        };
+        let chrome = make_chrome(renderer, &layer, hwnd, scale_of(hwnd), look)
+            .inspect_err(|e| warn!("pin: cannot make its chrome ahead: {e}"))
+            .ok();
         let state = Rc::new(PinState {
             id: Cell::new(PinId(0)),
             layer,
@@ -159,7 +167,7 @@ impl PinWindow {
             focused: Cell::new(false),
             button_hot: Cell::new(false),
             button_down: Cell::new(false),
-            chrome: RefCell::new(None),
+            chrome: RefCell::new(chrome),
             notes: Rc::clone(notes),
         });
         // The window procedure holds one count of the state until WM_NCDESTROY.
@@ -273,9 +281,19 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
         }
     }
     let _ = s.layer.commit();
-    // SAFETY: our window, on this thread.
-    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    hide_windows(hwnd, s);
     s.notes.borrow_mut().push_back(Note::Gone(id));
+}
+
+/// Hides the pin's window and its chrome's (whose frame would stay without it).
+fn hide_windows(hwnd: HWND, s: &PinState) {
+    // SAFETY: our windows, on this thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        if let Some(c) = s.chrome.borrow().as_ref() {
+            let _ = ShowWindow(c.hwnd, SW_HIDE);
+        }
+    }
 }
 
 /// The chrome shows what the pin's state asks: the outline while it is hovered or has the
@@ -303,11 +321,40 @@ pub(super) fn sync_chrome(s: &PinState) {
 
 /// The chrome's look now: Windows' theme and accent, and the pin's animation setting.
 pub(super) fn chrome_look(s: &PinState) -> ChromeLook {
+    ChromeLook {
+        animate: s.animate.get(),
+        ..current_look()
+    }
+}
+
+/// Windows' theme and accent now, animated.
+fn current_look() -> ChromeLook {
     let dark = snip_win::is_dark_mode();
     ChromeLook {
         dark,
         accent: snip_win::accent_color_for_theme(dark),
-        animate: s.animate.get(),
+        animate: true,
+    }
+}
+
+/// Makes the chrome of the pin window `pin` (whose layer is `layer`): its window, owned by
+/// the pin's and hidden, and what it shows, at `scale` percent in `look`.
+pub(super) fn make_chrome(
+    renderer: &Renderer,
+    layer: &PinLayer,
+    pin: HWND,
+    scale: u32,
+    look: ChromeLook,
+) -> Result<ChromeWindow, WinError> {
+    let hwnd = create_chrome_window()?;
+    set_owner(hwnd, pin);
+    match renderer.pin_chrome(layer, hwnd.0 as isize, scale, look) {
+        Ok(layer) => Ok(ChromeWindow { hwnd, layer }),
+        Err(e) => {
+            // SAFETY: the window made above, on this thread.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            Err(e)
+        }
     }
 }
 
@@ -729,8 +776,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         WM_TIMER if wp.0 == TIMER_CLOSED => {
             // SAFETY: our window's timer, on this thread.
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLOSED) };
-            // SAFETY: our window, on this thread.
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            hide_windows(hwnd, s);
             s.notes.borrow_mut().push_back(Note::Gone(id));
             Some(LRESULT(0))
         }

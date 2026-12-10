@@ -1,7 +1,7 @@
-//! A pin's chrome (pin to screen, look A "Quiet"): on hover, a 1 DIP accent outline round
-//! the picture (2 DIP while the pin has the keyboard focus) and a small close button in its
-//! top-right corner; while the wheel zooms or fades it, a label under it ("150%",
-//! "Opacity 60%"). Nothing shows at rest.
+//! A pin's chrome (pin to screen, look A "Quiet"): at rest, the frame the editor's picture
+//! has (a 1 DIP edge and a soft shadow); on hover, a 1 DIP accent outline over the edge
+//! (2 DIP while the pin has the keyboard focus) and a small close button in its top-right
+//! corner; while the wheel zooms or fades it, a label under it ("150%", "Opacity 60%").
 //!
 //! The chrome lives in a window of its own, left out of captures, that follows the pin
 //! `margin` pixels larger each side ([`pin_chrome_margin`]). Its visuals are on the pin's
@@ -12,7 +12,11 @@
 //!
 //! The outline is four thin visuals over one tiny accent surface, scaled with
 //! nearest-neighbour sampling, so it costs no memory for its length; the button's three
-//! looks (rest, hover, pressed) are small surfaces painted once per scale.
+//! looks (rest, hover, pressed) are small surfaces painted once per scale. The frame is a
+//! nine-slice: the edge and shadow of a small square painted once per scale, shown by eight
+//! visuals that clip and stretch it round the pin ([`frame_slices`]), so a zoom only moves
+//! them. The pin's layer gives the frame its opacity, close and entrance
+//! ([`PinLayer::set_frame`]).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -22,6 +26,7 @@ use snip_geometry::design::motion;
 use snip_geometry::{Rect, RectF, Size, dip_to_px};
 use snip_win::WinError;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionDevice,
@@ -31,9 +36,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 
-use crate::controls::paint::{glyph, label_rect, paint_label, paint_label_panel};
+use crate::controls::paint::{
+    ShadowDip, glyph, label_rect, paint_label, paint_label_panel, shadow_layers,
+};
+use crate::controls::paint_picture_edge;
 use crate::easing::{CubicCurve, CubicPiece, accelerate_curve, decelerate};
-use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle};
+use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
 use crate::pin_layer::{PinLayer, compositor_animation};
 use crate::renderer::{Renderer, SurfaceLayer, win};
 
@@ -56,10 +64,120 @@ const LABEL_HOLD_MS: u64 = 800;
 const CLOSE_HOT: [u8; 4] = [0x1c, 0x2b, 0xc4, 0xff];
 const CLOSE_PRESSED: [u8; 4] = [0x1a, 0x27, 0xb0, 0xe6];
 
+/// The pin's shadow at rest, the board's `box-shadow: 0 8px 16px rgb(0 0 0 / 0.34)`: down,
+/// blur standard deviation (half the CSS blur), colour.
+const FRAME_SHADOW: ShadowDip = (8.0, 8.0, [0x00, 0x00, 0x00, 0x57]);
+
 /// How far the chrome's window reaches past the pin each side, in pixels at
-/// `scale_percent`: room for the focus outline and the label under the pin.
+/// `scale_percent`: room for the focus outline, the label under the pin and the shadow.
 pub fn pin_chrome_margin(scale_percent: u32) -> i32 {
-    dip_to_px(LABEL_GAP_DIP + LABEL_HEIGHT_DIP + 2.0, scale_percent) + LABEL_SHADOW_PX
+    let label = dip_to_px(LABEL_GAP_DIP + LABEL_HEIGHT_DIP + 2.0, scale_percent) + LABEL_SHADOW_PX;
+    label.max(FrameArt::at(scale_percent).reach)
+}
+
+/// The frame's picture, painted once per scale: a square `2 * inner + 1` pixels a side, its
+/// top-left `reach` pixels in, with its edge and shadow round it. Within `inner` pixels of
+/// an edge the shadow along that edge is as it is along a long one: the middle row and
+/// column can be stretched to any length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameArt {
+    /// Room past the square each side: the shadow's reach, down included.
+    pub(crate) reach: i32,
+    /// Half the square, less its middle pixel.
+    pub(crate) inner: i32,
+}
+
+impl FrameArt {
+    /// At `scale_percent`.
+    pub(crate) fn at(scale_percent: u32) -> FrameArt {
+        let s = scale_percent as f32 / 100.0;
+        let (dy, sigma, _) = FRAME_SHADOW;
+        let inner = (3.0 * sigma * s).ceil() as i32;
+        FrameArt {
+            reach: inner + (dy * s).ceil() as i32 + 1,
+            inner,
+        }
+    }
+
+    /// The square's side.
+    fn side(self) -> i32 {
+        2 * self.inner + 1
+    }
+
+    /// The picture's side.
+    pub(crate) fn size(self) -> i32 {
+        self.side() + 2 * self.reach
+    }
+}
+
+/// One part of the frame: the part of its picture inside `clip` (the picture's pixels),
+/// scaled by `scale` and moved by `offset` into the pin's pixels (its picture's top-left
+/// pixel at 0, 0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Slice {
+    pub(crate) clip: RectF,
+    pub(crate) scale: (f32, f32),
+    pub(crate) offset: (f32, f32),
+    /// Stretched along an axis: sampled nearest-neighbour.
+    pub(crate) stretched: bool,
+}
+
+/// Along one axis of a pin `len` pixels long: the frame picture's three spans
+/// (`[from, to)`, scale, offset). The first ends and the last starts at the pin's middle when
+/// the pin is shorter than the square, so they never overlap; the middle one is empty then.
+fn frame_axis(art: FrameArt, len: i32) -> [(f32, f32, f32, f32); 3] {
+    let (reach, inner) = (art.reach, art.inner);
+    let square_end = reach + art.side();
+    let mid = reach + inner;
+    let half = len / 2;
+    let first = (0, mid.min(reach + half), 1, -reach);
+    let middle = if len > 2 * inner {
+        let scale = len - 2 * inner;
+        (mid, mid + 1, scale, inner - scale * mid)
+    } else {
+        (mid, mid, 1, 0)
+    };
+    let last_offset = len - square_end;
+    let last = (
+        (mid + 1).max(square_end - (len - half)),
+        art.size(),
+        1,
+        last_offset,
+    );
+    [first, middle, last]
+        .map(|(a, b, scale, offset)| (a as f32, b as f32, scale as f32, offset as f32))
+}
+
+/// The frame's eight parts round a pin of `pin` pixels (the middle one would be under the
+/// picture).
+pub(crate) fn frame_slices(art: FrameArt, pin: Size) -> [Slice; 8] {
+    let xs = frame_axis(art, pin.w as i32);
+    let ys = frame_axis(art, pin.h as i32);
+    let mut out = [Slice {
+        clip: RectF::default(),
+        scale: (1.0, 1.0),
+        offset: (0.0, 0.0),
+        stretched: false,
+    }; 8];
+    let parts = (0..3)
+        .flat_map(|row| (0..3).map(move |col| (row, col)))
+        .filter(|&(row, col)| (row, col) != (1, 1));
+    for (slot, (row, col)) in out.iter_mut().zip(parts) {
+        let (x0, x1, sx, ox) = xs[col];
+        let (y0, y1, sy, oy) = ys[row];
+        *slot = Slice {
+            clip: RectF {
+                left: x0,
+                top: y0,
+                right: x1,
+                bottom: y1,
+            },
+            scale: (sx, sy),
+            offset: (ox, oy),
+            stretched: row == 1 || col == 1,
+        };
+    }
+    out
 }
 
 /// Where the close button of a pin `pin` pixels in size is, in the pin window's pixels, at
@@ -272,6 +390,11 @@ pub struct ChromeLook {
 pub struct PinChrome {
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
+    /// The frame: a visual at the pin's top-left pixel, over the one the pin's layer fades,
+    /// closes and grows ([`PinLayer::set_frame`]), over the eight parts.
+    frame_origin: IDCompositionVisual,
+    frame_parts: [IDCompositionVisual; 8],
+    frame_art: Cell<Option<FrameArt>>,
     /// The outline's four sides under one fade.
     ring: Fade,
     sides: [IDCompositionVisual; 4],
@@ -292,6 +415,8 @@ pub struct PinChrome {
     margin: Cell<i32>,
     scale: Cell<u32>,
     small: Cell<bool>,
+    /// The scale, look and button size the outline and button were painted for.
+    painted: Cell<Option<(u32, ChromeLook, bool)>>,
     focused: Cell<bool>,
     look: Cell<ChromeLook>,
 }
@@ -299,7 +424,8 @@ pub struct PinChrome {
 impl Renderer {
     /// The chrome of `layer`'s pin in window `hwnd` (with `WS_EX_NOREDIRECTIONBITMAP`, left
     /// out of captures, following the pin [`pin_chrome_margin`] larger each side), on the
-    /// pin's device, hidden: made on the pin's first hover, never on the pin's path.
+    /// pin's device, its outline and button hidden: made with the pin's window, ahead of
+    /// the pin. Its frame shows, and fades with the pin, from now on.
     pub fn pin_chrome(
         &self,
         layer: &PinLayer,
@@ -315,6 +441,22 @@ impl Renderer {
             unsafe {
                 let target = device.CreateTargetForHwnd(hwnd, true)?;
                 let root = device.CreateVisual()?;
+                let frame_origin = device.CreateVisual()?;
+                let frame = device.CreateVisual()?;
+                let frame_parts: [IDCompositionVisual; 8] = [
+                    device.CreateVisual()?,
+                    device.CreateVisual()?,
+                    device.CreateVisual()?,
+                    device.CreateVisual()?,
+                    device.CreateVisual()?,
+                    device.CreateVisual()?,
+                    device.CreateVisual()?,
+                    device.CreateVisual()?,
+                ];
+                for part in &frame_parts {
+                    frame.AddVisual(part, true, None::<&IDCompositionVisual>)?;
+                }
+                frame_origin.AddVisual(&frame, true, None::<&IDCompositionVisual>)?;
                 let ring_root = device.CreateVisual()?;
                 let sides = [
                     device.CreateVisual()?,
@@ -349,12 +491,17 @@ impl Renderer {
                 button_root.AddVisual(&hot_root, true, None::<&IDCompositionVisual>)?;
                 button_root.AddVisual(&pressed_root, true, None::<&IDCompositionVisual>)?;
                 let label = device.CreateVisual()?;
+                // Back to front: the frame, the outline over its edge, the button, the label.
+                root.AddVisual(&frame_origin, true, None::<&IDCompositionVisual>)?;
                 root.AddVisual(&ring_root, true, None::<&IDCompositionVisual>)?;
                 root.AddVisual(&button_root, true, None::<&IDCompositionVisual>)?;
                 root.AddVisual(&label, true, None::<&IDCompositionVisual>)?;
                 target.SetRoot(&root)?;
                 Ok((
                     target,
+                    frame_origin,
+                    frame,
+                    frame_parts,
                     ring_root,
                     sides,
                     ring_surface,
@@ -368,6 +515,9 @@ impl Renderer {
         };
         let (
             target,
+            frame_origin,
+            frame,
+            frame_parts,
             ring_root,
             sides,
             ring_surface,
@@ -385,6 +535,9 @@ impl Renderer {
             label: Fade::new(&device, label)?,
             device,
             _target: target,
+            frame_origin,
+            frame_parts,
+            frame_art: Cell::new(None),
             sides,
             _ring_surface: ring_surface.clone(),
             looks,
@@ -394,11 +547,18 @@ impl Renderer {
             margin: Cell::new(pin_chrome_margin(scale_percent)),
             scale: Cell::new(scale_percent),
             small: Cell::new(false),
+            painted: Cell::new(None),
             focused: Cell::new(false),
             look: Cell::new(look),
         };
         chrome.paint_ring(self, &ring_surface)?;
         chrome.paint_button(self)?;
+        chrome
+            .painted
+            .set(Some((scale_percent, look, chrome.small.get())));
+        chrome.paint_frame(self)?;
+        chrome.place()?;
+        layer.set_frame(&frame)?;
         Ok(chrome)
     }
 }
@@ -419,20 +579,50 @@ impl PinChrome {
         scale_percent: u32,
         look: ChromeLook,
     ) -> Result<(), WinError> {
-        let repaint = scale_percent != self.scale.get()
-            || look != self.look.get()
-            || is_small(pin, scale_percent) != self.small.get();
+        self.lay_out(renderer, pin, scale_percent, look, true)
+    }
+
+    /// As [`PinChrome::layout`], but paints only the frame again: for a pin being made,
+    /// whose outline and button wait for its first hover.
+    pub fn layout_frame(
+        &self,
+        renderer: &Renderer,
+        pin: Size,
+        scale_percent: u32,
+        look: ChromeLook,
+    ) -> Result<(), WinError> {
+        self.lay_out(Some(renderer), pin, scale_percent, look, false)
+    }
+
+    fn lay_out(
+        &self,
+        renderer: Option<&Renderer>,
+        pin: Size,
+        scale_percent: u32,
+        look: ChromeLook,
+        hover: bool,
+    ) -> Result<(), WinError> {
         self.scale.set(scale_percent);
         self.look.set(look);
         self.margin.set(pin_chrome_margin(scale_percent));
         self.pin.set(pin);
-        if repaint && let Some(r) = renderer {
+        if let Some(r) = renderer
+            && self.frame_art.get() != Some(FrameArt::at(scale_percent))
+        {
+            self.paint_frame(r)?;
+        }
+        let key = (scale_percent, look, is_small(pin, scale_percent));
+        if hover
+            && self.painted.get() != Some(key)
+            && let Some(r) = renderer
+        {
             self.paint_ring(r, &self._ring_surface)?;
             self.paint_button(r)?;
             let text = self.label_text.borrow().clone();
             if !text.is_empty() {
                 self.paint_label(r, &text)?;
             }
+            self.painted.set(Some(key));
         }
         self.place()
     }
@@ -531,7 +721,32 @@ impl PinChrome {
             (m + w, m, t, h),
         ];
         let button = pin_close_button(pin, self.scale.get());
+        let parts = self.frame_art.get().map(|art| frame_slices(art, pin));
         let run = || -> windows::core::Result<()> {
+            // SAFETY: plain values into a live visual of one device.
+            unsafe {
+                self.frame_origin.SetOffsetX2(m)?;
+                self.frame_origin.SetOffsetY2(m)?;
+            }
+            for (visual, part) in self.frame_parts.iter().zip(parts.iter().flatten()) {
+                let mut matrix = D2D1_BRUSH_PROPERTIES::default().transform;
+                matrix.M11 = part.scale.0;
+                matrix.M22 = part.scale.1;
+                matrix.M31 = part.offset.0;
+                matrix.M32 = part.offset.1;
+                let clip = D2D_RECT_F {
+                    left: part.clip.left,
+                    top: part.clip.top,
+                    right: part.clip.right,
+                    bottom: part.clip.bottom,
+                };
+                // SAFETY: plain values into a live visual of one device. The clip is in the
+                // visual's own pixels: its transform moves it with the content.
+                unsafe {
+                    visual.SetClip2(&clip)?;
+                    visual.SetTransform2(&matrix)?;
+                }
+            }
             for (visual, (x, y, sw, sh)) in self.sides.iter().zip(sides) {
                 let mut matrix = D2D1_BRUSH_PROPERTIES::default().transform;
                 matrix.M11 = sw;
@@ -633,6 +848,87 @@ impl PinChrome {
         paint(&mut p);
         p.finish()?;
         target.present()
+    }
+
+    /// The frame's picture at the scale now, for its eight parts: the square's 1 DIP edge
+    /// (the editor picture's), and over it the shadow, only outside the square as CSS
+    /// draws a box shadow.
+    fn paint_frame(&self, renderer: &Renderer) -> Result<(), WinError> {
+        let scale = self.scale.get();
+        let art = FrameArt::at(scale);
+        let side = art.size() as u32;
+        let size = Size { w: side, h: side };
+        // SAFETY: plain calls on live objects of one device, on this thread.
+        let surface = unsafe {
+            let surface = self
+                .device
+                .CreateSurface(
+                    side,
+                    side,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )
+                .map_err(win("render: pin frame CreateSurface"))?;
+            let slices = frame_slices(art, Size::default());
+            for (part, slice) in self.frame_parts.iter().zip(slices) {
+                part.SetContent(&surface)
+                    .map_err(win("render: pin frame SetContent"))?;
+                if slice.stretched {
+                    part.SetBitmapInterpolationMode(
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    )
+                    .map_err(win("render: pin frame"))?;
+                }
+            }
+            surface
+        };
+        let (reach, end) = (art.reach as f32, (art.reach + art.side()) as f32);
+        let square = Rect {
+            left: art.reach,
+            top: art.reach,
+            right: art.reach + art.side(),
+            bottom: art.reach + art.side(),
+        };
+        let all = side as f32;
+        let bands = [
+            RectF {
+                left: 0.0,
+                top: 0.0,
+                right: all,
+                bottom: reach,
+            },
+            RectF {
+                left: 0.0,
+                top: end,
+                right: all,
+                bottom: all,
+            },
+            RectF {
+                left: 0.0,
+                top: reach,
+                right: reach,
+                bottom: end,
+            },
+            RectF {
+                left: end,
+                top: reach,
+                right: all,
+                bottom: end,
+            },
+        ];
+        let layers = shadow_layers([FRAME_SHADOW], scale);
+        // Kept only while painting: the shadow is made once per scale.
+        let backdrop = Backdrop::new(0.0);
+        self.paint_into(renderer, &self.frame_parts[0], &surface, size, |p| {
+            paint_picture_edge(p, square, false, scale);
+            for band in bands {
+                p.clip(band, |p| {
+                    p.soft_shadow(&backdrop, RectF::from(square), 0.0, &layers, 1.0);
+                });
+            }
+        })?;
+        self.frame_art.set(Some(art));
+        Ok(())
     }
 
     fn paint_ring(
@@ -742,6 +1038,38 @@ mod tests {
         assert_eq!((scaled.right, scaled.top, scaled.width()), (391, 9, 42));
         // The chrome's window has room for the label under the pin.
         assert!(pin_chrome_margin(100) >= 8 + 24);
+    }
+
+    /// The frame's parts cover the frame round any pin once each: along each axis they
+    /// meet end to end from `reach` before the pin to `reach` past it, the edge and shadow
+    /// unstretched at the corners and the middle stretched only on a pin long enough.
+    #[test]
+    fn the_frame_slices_tile_round_pins_of_any_size() {
+        for scale in [100, 150, 200] {
+            let art = FrameArt::at(scale);
+            assert!(
+                art.reach <= pin_chrome_margin(scale),
+                "the shadow fits its window"
+            );
+            for len in [1, 7, art.inner * 2, art.side(), art.side() + 1, 400] {
+                let spans: Vec<(f32, f32)> = frame_axis(art, len)
+                    .iter()
+                    .map(|&(a, b, scale, offset)| (a * scale + offset, b * scale + offset))
+                    .filter(|(a, b)| b > a)
+                    .collect();
+                assert_eq!(spans[0].0, -art.reach as f32, "{scale}% {len}");
+                assert_eq!(spans.last().unwrap().1, (len + art.reach) as f32);
+                for pair in spans.windows(2) {
+                    assert_eq!(pair[0].1, pair[1].0, "{scale}% {len}: {spans:?}");
+                }
+                let [first, middle, last] = frame_axis(art, len);
+                assert_eq!((first.2, last.2), (1.0, 1.0));
+                assert_eq!(middle.1 > middle.0, len > 2 * art.inner);
+            }
+        }
+        let parts = frame_slices(FrameArt::at(100), Size { w: 400, h: 300 });
+        assert_eq!(parts.iter().filter(|p| p.stretched).count(), 4);
+        assert_eq!(parts[0].scale, (1.0, 1.0));
     }
 
     #[test]

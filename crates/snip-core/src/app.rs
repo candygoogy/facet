@@ -5440,7 +5440,7 @@ impl App {
     }
 
     /// What happened to a pin. The pin settles its own input (drag, zoom, opacity, close,
-    /// its close button); its chrome is made on its first hover, its label shows its zoom
+    /// its close button); its chrome comes with it, its label shows its zoom
     /// and opacity, and its menu and keys answer here.
     fn on_pin_event(&mut self, event: PinEvent) {
         debug!(?event, "pin");
