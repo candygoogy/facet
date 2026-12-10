@@ -1640,11 +1640,13 @@ impl PinChrome {
                     }
                 }
             }
+            // Each look has room for the rest look's shadow round it ([`PinChrome::paint_button`]).
+            let pad = LABEL_SHADOW_PX as f32;
             for v in &self.looks {
                 // SAFETY: plain values into a live visual of one device.
                 unsafe {
-                    v.SetOffsetX2(m + button.left as f32)?;
-                    v.SetOffsetY2(m + button.top as f32)?;
+                    v.SetOffsetX2(m + button.left as f32 - pad)?;
+                    v.SetOffsetY2(m + button.top as f32 - pad)?;
                 }
             }
             Ok(())
@@ -1891,15 +1893,18 @@ impl PinChrome {
         let side_px = dip_to_px(side, scale);
         let glyph_dip = if small { GLYPH_DIP.1 } else { GLYPH_DIP.0 };
         let dark = self.look.get().dark;
+        // Room round the panel for its shadow, as the label has ([`PinChrome::place`] moves
+        // the looks out by it).
+        let pad = LABEL_SHADOW_PX;
         let size = Size {
-            w: side_px as u32,
-            h: side_px as u32,
+            w: (side_px + 2 * pad) as u32,
+            h: (side_px + 2 * pad) as u32,
         };
         let r = RectF {
-            left: 0.0,
-            top: 0.0,
-            right: side_px as f32,
-            bottom: side_px as f32,
+            left: pad as f32,
+            top: pad as f32,
+            right: (pad + side_px) as f32,
+            bottom: (pad + side_px) as f32,
         };
         let radius = dip_to_px(4.0, scale) as f32;
         let style = TextStyle {
