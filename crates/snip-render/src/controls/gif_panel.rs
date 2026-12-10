@@ -46,6 +46,9 @@ pub struct GifPanelState {
     pub size_was: Option<Size>,
     /// See `size_was`.
     pub dims_fade: f32,
+    /// How visible `size_was` was when `dims_fade` began, 0.0 to 1.0: below 1.0 when the
+    /// width changed again mid-fade, so the text on screen fades on from where it was.
+    pub size_was_opacity: f32,
     /// How far Copy and Export have turned into the progress row while there is
     /// `progress`, 0.0 to 1.0 (a cross-fade both ways; 1.0 once settled).
     pub work_fade: f32,
@@ -745,7 +748,8 @@ fn size_info(
     {
         Some(was) => {
             let (old, new) = (what(was), what(state.size));
-            p.opacity_within(left, 1.0 - dims_fade, |p| {
+            let was_opacity = state.size_was_opacity.clamp(0.0, 1.0);
+            p.opacity_within(left, was_opacity * (1.0 - dims_fade), |p| {
                 p.text(&old, left, &plain, t.icon_secondary);
             });
             p.opacity_within(left, dims_fade, |p| {

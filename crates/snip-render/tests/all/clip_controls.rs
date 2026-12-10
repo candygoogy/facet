@@ -459,6 +459,7 @@ fn gif_panel_pictures() {
             size_fade: 1.0,
             size_was: None,
             dims_fade: 1.0,
+            size_was_opacity: 1.0,
             work_fade: 1.0,
         };
         let mut panel = gif_panel(rect(300, 432, 346, 440), 100, &idle);
@@ -506,6 +507,7 @@ fn clip_gif_panel_pictures() {
             size_fade: 1.0,
             size_was: None,
             dims_fade: 1.0,
+            size_was_opacity: 1.0,
             work_fade: 1.0,
         };
         let mut panel = gif_panel(rect(300, 432, 346, 440), 100, &idle);
@@ -656,6 +658,7 @@ fn gif_panel_size_unknown_pictures() {
             size_fade: 1.0,
             size_was: None,
             dims_fade: 1.0,
+            size_was_opacity: 1.0,
             work_fade: 1.0,
         };
         let panel = gif_panel(rect(470, 432, 516, 440), 100, &state);
@@ -685,6 +688,7 @@ fn gif_panel_line_and_dim_follow_their_fades() {
         size_fade: 1.0,
         size_was: None,
         dims_fade: 1.0,
+        size_was_opacity: 1.0,
         work_fade: 1.0,
     };
     let paint = |s: &GifPanelState| {
@@ -705,6 +709,7 @@ fn gif_panel_line_and_dim_follow_their_fades() {
     let fading = |k: f32| GifPanelState {
         size_was: Some(idle.size),
         dims_fade: k,
+        size_was_opacity: 1.0,
         ..wider.clone()
     };
     let old_line = GifPanelState {

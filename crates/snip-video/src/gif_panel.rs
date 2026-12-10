@@ -360,6 +360,7 @@ impl GifPanel {
             size_fade,
             size_was: None,
             dims_fade: 1.0,
+            size_was_opacity: 1.0,
             work_fade,
         }
     }

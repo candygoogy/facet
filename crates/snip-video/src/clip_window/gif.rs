@@ -101,7 +101,8 @@ pub(super) struct GifUi {
     /// "N seconds · W × H px" cross-fading from the size before the width changed
     /// (`dims_ghost`), as the file size beside it fades ([`TIP`]).
     dims: Presence,
-    dims_ghost: Option<Size>,
+    /// The size faded from, and how visible it was when `dims` began.
+    dims_ghost: Option<(Size, f32)>,
     /// The progress row as it was, while it fades back into the buttons (a failure) or the
     /// panel closes on a finished job.
     work_ghost: Option<(bool, u8)>,
@@ -191,6 +192,26 @@ impl GifUi {
     /// Whether it needs frames: moving, or one more after it moved.
     pub(super) fn moving(&self, now: Instant, animate: bool) -> bool {
         self.moved || self.dialog_smoke_moved || self.running(now, animate)
+    }
+
+    /// The width changed while "N seconds · W × H px" showed `dims_before` (fading in, if a
+    /// width changed a moment ago, over the size before it): the new size cross-fades in
+    /// over what is on screen. Of the two sizes a fade under way shows, the more visible
+    /// stays as the ghost at the opacity it has, so a second click never snaps the text.
+    fn width_changed(&mut self, dims_before: Size, now: Instant, animate: bool) {
+        let shown = GifUi::amount(&self.dims, now);
+        self.dims_ghost = Some(match self.dims_ghost_at(now) {
+            Some((was, opacity)) if opacity > shown => (was, opacity),
+            _ => (dims_before, shown),
+        });
+        self.dims = Presence::new(TIP, animate);
+        self.dims.set(true, now);
+    }
+
+    /// The size the dims fade from and how visible it is at `now`, while the fade runs.
+    fn dims_ghost_at(&self, now: Instant) -> Option<(Size, f32)> {
+        let (was, from) = self.dims_ghost?;
+        Some((was, from * (1.0 - GifUi::amount(&self.dims, now))))
     }
 
     /// How far a presence is in, 0.0 to 1.0.
@@ -474,8 +495,9 @@ impl State {
         if v.progress.is_none() {
             v.progress = self.gif.work_ghost;
         }
-        if let Some(was) = self.gif.dims_ghost {
+        if let Some((was, from)) = self.gif.dims_ghost {
             v.size_was = Some(was);
+            v.size_was_opacity = from;
             v.dims_fade = GifUi::amount(&self.gif.dims, now);
         }
         if v.bytes.is_none()
@@ -600,15 +622,14 @@ impl State {
                 if !changed {
                     return;
                 }
+                remember(g.choice);
+                let settled = g.size_settled();
                 if let ControlId::GifWidth(w) = id {
                     self.gif.width_pill.set(width_index(w), now, self.animate);
                     // The new size cross-fades in over the old.
-                    self.gif.dims_ghost = Some(dims_before);
-                    self.gif.dims = Presence::new(TIP, self.animate);
-                    self.gif.dims.set(true, now);
+                    self.gif.width_changed(dims_before, now, self.animate);
                 }
-                remember(g.choice);
-                if !g.size_settled() {
+                if !settled {
                     // The size fades back into "…" until this width's estimate is there.
                     if before.is_some() {
                         self.gif.size_ghost = before;
@@ -1235,6 +1256,36 @@ mod tests {
         assert!(!g.dialog_shown.shown());
         assert!(g.shown.shown());
         assert!(GifUi::amount(&g.shown, next) > 0.0, "the panel shows");
+    }
+
+    /// A second width chosen mid-fade: the size more visible on screen stays as the ghost at
+    /// the opacity it had, rather than the one fading in snapping to full and the new
+    /// fade starting from nothing.
+    #[test]
+    fn a_second_width_mid_fade_fades_on_from_what_is_on_screen() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let (a, b) = (Size { w: 480, h: 270 }, Size { w: 640, h: 360 });
+        let mut g = GifUi::new(true);
+        g.width_changed(a, t0, true);
+        assert_eq!(g.dims_ghost_at(t0), Some((a, 1.0)));
+        // Early in the fade: `a` is still the more visible; it stays, as faded as it was.
+        let early = ms(30);
+        let (was, before) = g.dims_ghost_at(early).unwrap();
+        assert!(was == a && before > 0.5 && before < 1.0, "{before}");
+        g.width_changed(b, early, true);
+        let (was, after) = g.dims_ghost_at(early).unwrap();
+        assert_eq!(was, a);
+        assert!((after - before).abs() < 1e-4, "{before} -> {after}");
+        // Late in that fade: `c`, fading in over `a`, is the more visible; a third width
+        // makes it the ghost at the opacity it had, not at full.
+        let (c, late) = (Size { w: 800, h: 450 }, ms(30 + 110));
+        let c_shown = GifUi::amount(&g.dims, late);
+        assert!(c_shown > 0.5 && c_shown < 1.0, "{c_shown}");
+        g.width_changed(c, late, true);
+        let (was, after) = g.dims_ghost_at(late).unwrap();
+        assert_eq!(was, c);
+        assert!((after - c_shown).abs() < 1e-4, "{c_shown} -> {after}");
     }
 
     /// Halfway through its close, the too-long dialog has faded out evenly to half while its
