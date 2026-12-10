@@ -95,9 +95,13 @@ const CIRCLE_BANG: &str = "\u{F13C}";
 const CIRCLE_CROSS: &str = "\u{F13D}";
 
 /// The bar's tint and its glyph's colour (WinUI's SystemFillColor*Background and
-/// SystemFillColor*).
+/// SystemFillColor*). In a contrast theme, Window and WindowText: the glyph tells the
+/// severity, not a colour.
 fn colours(severity: Severity, p: &Palette) -> (Hsla, Hsla) {
     let rgb = |hex: u32| -> Hsla { gpui::rgb(hex).into() };
+    if p.high_contrast {
+        return (p.layer, p.text);
+    }
     match (severity, p.dark) {
         (Severity::Caution, false) => (rgb(0xfff4ce), rgb(0x9d5d00)),
         (Severity::Caution, true) => (rgb(0x433519), rgb(0xfce100)),
@@ -158,22 +162,26 @@ impl RenderOnce for InfoBar {
         // WinUI lays the mark's glyph over a filled circle in the severity's colour, aligned
         // with the first line of text (`InfoBarIconMargin`: 0,16,14,16 -> 15 px inside the 1 px
         // border, matching the 20 px first text line).
-        let icon =
-            div()
-                .relative()
-                .flex_none()
-                .size(px(16.0))
-                .mt(px(15.0))
-                .mb(px(15.0))
-                .mr(px(14.0))
-                .child(glyph(CIRCLE_FILL, 16.0).text_color(mark))
-                .child(div().absolute().inset_0().child(
-                    glyph(inner, 16.0).text_color(if p.dark {
+        let icon = div()
+            .relative()
+            .flex_none()
+            .size(px(16.0))
+            .mt(px(15.0))
+            .mb(px(15.0))
+            .mr(px(14.0))
+            .child(glyph(CIRCLE_FILL, 16.0).text_color(mark))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(glyph(inner, 16.0).text_color(if p.high_contrast {
+                        p.layer
+                    } else if p.dark {
                         Hsla::black()
                     } else {
                         Hsla::white()
-                    }),
-                ));
+                    })),
+            );
         let has_action = self.action.is_some();
         div()
             .flex()
@@ -184,8 +192,14 @@ impl RenderOnce for InfoBar {
             .pr(px(if has_action { 8.0 } else { 15.0 }))
             .rounded(px(crate::theme::RADIUS_CONTROL))
             .bg(tint)
-            .border_1()
-            .border_color(p.card_stroke)
+            // A contrast theme's 2 px WindowText edge, as its other surfaces have.
+            .map(|this| {
+                if p.high_contrast {
+                    this.border_2().border_color(p.text)
+                } else {
+                    this.border_1().border_color(p.card_stroke)
+                }
+            })
             .child(icon)
             .child(
                 div()
@@ -265,6 +279,35 @@ mod tests {
             SEE_THE_LOG
         );
         assert_eq!(said(WriteError::WouldNotRead), SEE_THE_LOG);
+    }
+
+    /// In a contrast theme the bar is Window with its glyph in WindowText, whatever the
+    /// severity; otherwise each severity keeps its tint.
+    #[test]
+    fn contrast_theme_bars_take_the_system_colours() {
+        use crate::theme::Palette;
+
+        let hc = snip_win::HighContrastColors {
+            window: [0x00, 0x00, 0x00],
+            window_text: [0xff, 0xff, 0xff],
+            highlight: [0xd6, 0xb4, 0xfd],
+            highlight_text: [0x2b, 0x2b, 0x2b],
+            gray_text: [0xa6, 0xa6, 0xa6],
+            hotlight: [0x80, 0x80, 0xff],
+            btn_face: [0x00, 0x00, 0x00],
+            btn_text: [0xff, 0xff, 0xff],
+            face_3d: [0x00, 0x00, 0x00],
+        };
+        let p = Palette::high_contrast(&hc);
+        for severity in [Severity::Caution, Severity::Critical] {
+            assert_eq!(super::colours(severity, &p), (p.layer, p.text));
+        }
+        let mut dark = p;
+        dark.high_contrast = false;
+        assert_ne!(
+            super::colours(Severity::Caution, &dark),
+            super::colours(Severity::Critical, &dark)
+        );
     }
 
     #[gpui::test]
