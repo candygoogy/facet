@@ -94,6 +94,70 @@ fn the_picker_s_bar_is_the_shared_one() {
     assert_eq!(*bar, shared.with_states_of(bar));
 }
 
+/// Win+Shift+C: the overlay opens straight in the picker, with no dim, its bar (no Back)
+/// at the top of the monitor under the pointer, and the magnifier at the pointer in the
+/// first frame, read ahead of the whole desktop. The bar stays on its monitor; Esc closes
+/// the overlay.
+#[test]
+fn the_picker_s_key_opens_the_overlay_straight_in_the_picker() {
+    let monitor = |id, left| Monitor {
+        id: MonitorId(id),
+        bounds: rect(left, 0, left + 1280, 720),
+        scale_percent: 100,
+        hdr: false,
+    };
+    let layout = Layout::new(vec![monitor(1, 0), monitor(2, 1280)]).unwrap();
+    let (mut overlay, layout) = hidden_overlay_on(layout, true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 1500, y: 300 });
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    assert!(picking(&overlay));
+    use ControlId::*;
+    assert_eq!(
+        bar_ids(&overlay),
+        [HexValue, ColorFormat, CopyOnClick, Close]
+    );
+    let bar_on_the_second_monitor = |overlay: &Overlay| {
+        let state = overlay.state.borrow();
+        let bar = state.session.as_ref().unwrap().bar.rect;
+        bar.left >= 1280 && bar.top < 100
+    };
+    assert!(bar_on_the_second_monitor(&overlay));
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let view = picker
+            .view()
+            .expect("the magnifier shows from the first frame");
+        // The pattern's pixel at 1500,300: 220,300 on the second monitor.
+        assert_eq!(centre_cell(&view), Some([220, 44, 7, 255]));
+        assert!(
+            !picker.desktop_in(),
+            "the first frame waited for the whole desktop"
+        );
+    }
+    settle_frames(&mut overlay);
+    assert!(!bands_shown(&overlay), "the dim shows");
+    // The pointer crosses to the first monitor.
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 300, y: 200 });
+    overlay.state.borrow_mut().on_move(at(300, 200), false);
+    assert!(bar_on_the_second_monitor(&overlay));
+    {
+        let state = overlay.state.borrow();
+        let view = state.session.as_ref().unwrap().picker().unwrap().view();
+        assert_eq!(centre_cell(&view.unwrap()), Some([44, 200, 7, 255]));
+    }
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(!overlay.is_open());
+    assert_eq!(
+        overlay.state.borrow().cancelled_by,
+        Some("Esc in the overlay's window")
+    );
+    // Its unseen capture bar was nobody's choice: the next screenshot keeps the user's.
+    assert_eq!(overlay.last_choices(), None);
+    settle_frames(&mut overlay);
+}
+
 #[test]
 fn back_returns_to_the_capture_bar() {
     let mut overlay = overlay_with_the_picker(true);

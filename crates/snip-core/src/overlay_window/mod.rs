@@ -1476,6 +1476,12 @@ impl Session {
         self.mode.picker()
     }
 
+    /// Whether the colour picker was opened by its own key, with no capture bar to go back
+    /// to ([`Picker::can_return`]).
+    fn picker_by_key(&self) -> bool {
+        self.picker().is_some_and(|p| !p.can_return)
+    }
+
     /// Mutable access to the active colour picker, if any.
     fn picker_mut(&mut self) -> Option<&mut Picker> {
         match &mut self.mode {
@@ -1857,6 +1863,8 @@ struct State {
     /// Whether the next session opens over a full-screen app/game (and its monitor rect if
     /// known), set by Core from [`snip_win::FullScreenCheck`] right before `show`.
     full_screen_next: Option<Option<Rect>>,
+    /// The next session opens straight in the colour picker ([`Overlay::show_picker`]).
+    picker_next: bool,
     /// Whether the most recent `OverlayResult::Record` targets a full-screen game monitor
     /// and should omit topmost recording chrome (`RecordJob::quiet_game`).
     record_quiet_game: bool,
@@ -2051,6 +2059,7 @@ impl Overlay {
             record_from_start_bar: true,
             record_bar_reveal_delay_ms: 0,
             full_screen_next: None,
+            picker_next: false,
             record_quiet_game: false,
             record_countdown_override: None,
             key_from_hook: false,
@@ -2250,6 +2259,56 @@ impl Overlay {
             Some(options),
             false,
         );
+        if shown.is_err() {
+            state.close();
+        }
+        shown
+    }
+
+    /// Shows the overlay over `frozen` straight in the colour picker, as its own key
+    /// (Win+Shift+C) opens it: no dim, the picker's bar at the top of the monitor under the
+    /// pointer, without Back (Esc closes the overlay), and the magnifier at the pointer from
+    /// the first frame. Otherwise as [`Overlay::show_with`].
+    pub fn show_picker(&mut self, frozen: Frozen, activation: Activation) -> Result<(), WinError> {
+        self.show_picker_inner(frozen, activation, false)
+    }
+
+    /// Like [`Overlay::show_picker`] when the caller already verified
+    /// [`snip_win::desktop_is_interactive`] on this turn.
+    pub(crate) fn show_picker_checked(
+        &mut self,
+        frozen: Frozen,
+        activation: Activation,
+    ) -> Result<(), WinError> {
+        self.show_picker_inner(frozen, activation, true)
+    }
+
+    fn show_picker_inner(
+        &mut self,
+        frozen: Frozen,
+        activation: Activation,
+        desktop_checked: bool,
+    ) -> Result<(), WinError> {
+        let ptr = self.state_ptr();
+        let mut state = self.state.borrow_mut();
+        if (!desktop_checked && !(state.desktop_check)()) || state.session.is_some() {
+            return Ok(());
+        }
+        state.end_exit(false);
+        if state.needs_windows(frozen.layout()) {
+            state.rebuild(frozen.layout().clone(), ptr)?;
+        }
+        state.picker_next = true;
+        let shown = state.show(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            activation,
+            None,
+            false,
+        );
+        state.picker_next = false;
         if shown.is_err() {
             state.close();
         }
@@ -3288,6 +3347,9 @@ impl State {
         let started = Instant::now();
         self.show_steps = None;
         let full_screen_app = self.full_screen_next.take();
+        // Opened by the colour picker's key: no dim, no entrance; the picker replaces the
+        // capture bar before the first frame.
+        let picker = std::mem::take(&mut self.picker_next) && extractor.is_none();
         // GetCursorPos, which tests replace: a test never depends on where the real pointer is.
         let cursor = (self.pointer_now)();
         let monitor = cursor
@@ -3297,6 +3359,7 @@ impl State {
             .ok_or(failed("overlay: empty layout"))?;
         // The bar is on the monitor under the pointer.
         let video = extractor.is_none()
+            && !picker
             && self.video_available
             && (self.video_next
                 || (!self.unified_overlay && record::REMEMBER_RECORD_SIDE && self.video_last));
@@ -3512,7 +3575,7 @@ impl State {
             highlight_timing: HighlightTiming::default(),
             highlight_whole: 0,
             highlight_shown: None,
-            stage: if animating || defer_entrance {
+            stage: if (animating || defer_entrance) && !picker {
                 Stage::Before
             } else {
                 Stage::Settled
@@ -3548,12 +3611,15 @@ impl State {
         // capture's frame, its selection and bars, which the window would show as it
         // appears ([`Window::veiled`]). `commit_pending` coalesces these property updates
         // with `paint_hidden()`'s single `Commit()` per window.
+        if picker {
+            self.open_picker_by_key(cursor);
+        }
         let base_dim = dim_for_theme(dark);
         for w in &mut self.windows {
             w.stack.set_dim_theme(dark)?;
             w.stack.set_dim_size(w.monitor.bounds.size())?;
             w.backdrop.set_dim(base_dim);
-            w.stack.set_dim(if animating || defer_entrance {
+            w.stack.set_dim(if animating || defer_entrance || picker {
                 0.0
             } else {
                 1.0

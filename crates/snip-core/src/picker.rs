@@ -9,14 +9,19 @@
 //! whole desktop is read back once when the picker opens ([`start_read`], without
 //! waiting), and each move then copies its pixels from memory.
 //!
+//! Opened by its own key ([`Picker::by_key`]) the picker opens with the overlay, the
+//! pointer already on the pixel wanted: the 11 × 11 pixels around it are read first, so
+//! the first frame's magnifier never waits for the whole desktop, which is read from the
+//! same freeze meanwhile.
+//!
 //! The editor shows the same bar for its colour picker; the functions at the end run it in
 //! both windows.
 
 use snip_capture::{Frozen, Readback, start_read};
 use snip_geometry::{Bitmap, Layout, Point, Rect, Region, Selection};
 use snip_render::{
-    Bar, BarResponse, Cells, ColorFormat, ControlId, ControlState, Magnifier, MagnifierView,
-    MenuKey, Readout, cells_around, magnifier,
+    Bar, BarResponse, Cells, ColorFormat, ControlId, ControlState, MAGNIFIER_CELLS, Magnifier,
+    MagnifierView, MenuKey, Readout, cells_around, magnifier,
 };
 use snip_settings::PickerCopyFormat;
 use tracing::{info, warn};
@@ -52,6 +57,12 @@ pub(crate) struct Picker {
     /// Where the desktop's pixels start: the virtual desktop's top-left.
     origin: Point,
     pixels: Pixels,
+    /// The pixels around the pointer where the picker opened by its key, read ahead of the
+    /// whole desktop: they serve that point until the desktop's pixels are in.
+    first: Option<(Point, Bitmap)>,
+    /// Opened from the capture bar's More tools: Back (and Esc) return to it. Opened by its
+    /// own key there is no capture bar to return to: no Back, and Esc closes the overlay.
+    pub(crate) can_return: bool,
 }
 
 impl Picker {
@@ -76,6 +87,28 @@ impl Picker {
                 y: bounds.top,
             },
             pixels: read(frozen, bounds),
+            first: None,
+            can_return: true,
+        }
+    }
+
+    /// Opens the picker by its own key, with the overlay over `frozen` just frozen: no Back
+    /// ([`Picker::can_return`]). The pixels around the pointer at `at` are read first and
+    /// waited for (a copy of 11 × 11 pixels), then the whole desktop's read is started
+    /// without waiting: the first frame's magnifier shows at `at` without waiting for it.
+    pub(crate) fn by_key(
+        frozen: &Frozen,
+        layout: &Layout,
+        capture_bar: Bar,
+        blank: Selection,
+        format: ColorFormat,
+        at: Option<Point>,
+    ) -> Picker {
+        let first = at.and_then(|at| read_around(frozen, layout, at).map(|cells| (at, cells)));
+        Picker {
+            first,
+            can_return: false,
+            ..Picker::new(frozen, layout, capture_bar, blank, format)
         }
     }
 
@@ -84,6 +117,7 @@ impl Picker {
     pub(crate) fn reread(&mut self, frozen: &Frozen, layout: &Layout) {
         self.pixels = read(frozen, layout.virtual_bounds());
         self.shown = None;
+        self.first = None;
     }
 
     /// The desktop's pixels, waiting for the graphics card the first time if it has not
@@ -105,6 +139,7 @@ impl Picker {
                 }
             };
         }
+        self.first = None;
         match &self.pixels {
             Pixels::Ready(b) => Some(b),
             Pixels::Reading(_) | Pixels::Failed => None,
@@ -112,7 +147,14 @@ impl Picker {
     }
 
     /// The pixels around `at`, the pixel under it in the middle; `None` without pixels.
+    /// Those read ahead for the point the picker opened at serve it while the desktop's
+    /// are still on their way, so it never waits for them.
     fn cells(&mut self, at: Point) -> Option<Bitmap> {
+        if let (Some((p, cells)), Pixels::Reading(_)) = (&self.first, &self.pixels)
+            && *p == at
+        {
+            return Some(cells.clone());
+        }
         let origin = self.origin;
         let source = self.pixels()?;
         Some(cells_around(source, origin, at))
@@ -156,6 +198,12 @@ impl Picker {
         })
     }
 
+    /// Whether the whole desktop's pixels are in memory (not still on their way).
+    #[cfg(test)]
+    pub(crate) fn desktop_in(&self) -> bool {
+        matches!(self.pixels, Pixels::Ready(_))
+    }
+
     /// The colour's value as the bar shows it, or `None` without a colour.
     pub(crate) fn value(&self) -> Option<String> {
         (self.color[3] > 0).then(|| self.format.text(self.color))
@@ -167,6 +215,28 @@ fn centre(cells: &Bitmap) -> [u8; 4] {
     cells
         .pixel(cells.size.w / 2, cells.size.h / 2)
         .unwrap_or_default()
+}
+
+/// The [`MAGNIFIER_CELLS`]² pixels of `frozen` around `at` (as [`cells_around`] gives
+/// them), read back from the graphics card and waited for; `None` when they cannot be read.
+fn read_around(frozen: &Frozen, layout: &Layout, at: Point) -> Option<Bitmap> {
+    let half = (MAGNIFIER_CELLS / 2) as i32;
+    let around = Rect {
+        left: at.x - half,
+        top: at.y - half,
+        right: at.x + half + 1,
+        bottom: at.y + half + 1,
+    };
+    let part = around.intersect(&layout.virtual_bounds())?;
+    let picture = start_read(frozen, &Region::Rect(part))
+        .and_then(|mut r| r.wait())
+        .inspect_err(|e| warn!("colour picker: cannot read the pixels at the pointer: {e}"))
+        .ok()?;
+    let origin = Point {
+        x: part.left,
+        y: part.top,
+    };
+    Some(cells_around(&picture.bitmap, origin, at))
 }
 
 fn read(frozen: &Frozen, bounds: Rect) -> Pixels {

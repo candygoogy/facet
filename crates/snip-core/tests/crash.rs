@@ -31,7 +31,8 @@ use windows::core::PWSTR;
 const EXE: &str = env!("CARGO_BIN_EXE_facet");
 /// Every key takeover off: no keyboard hook, no hotkey.
 const SETTINGS: &str = "[shortcuts]\ntake_screenshot_key = false\ntake_record_key = false\n\
-                        take_print_screen = false\ntake_text_key = false\n";
+                        take_print_screen = false\ntake_text_key = false\n\
+                        take_picker_key = false\n";
 const POLL: Duration = Duration::from_millis(50);
 
 /// One copy of facet.exe a test started or saw restarted.

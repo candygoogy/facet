@@ -464,6 +464,19 @@ pub fn color_picker_bar(
     format: ColorFormat,
     copy_on_click: bool,
 ) -> Bar {
+    color_picker_bar_for(monitor, color, format, copy_on_click, true)
+}
+
+/// [`color_picker_bar`], with Back only when `can_return` (opened from the capture bar's
+/// More tools). Opened by its own key there is no capture bar to go back to: the bar
+/// starts with the colour.
+pub fn color_picker_bar_for(
+    monitor: &Monitor,
+    color: [u8; 4],
+    format: ColorFormat,
+    copy_on_click: bool,
+    can_return: bool,
+) -> Bar {
     let value_dip = match format {
         ColorFormat::Hex => HEX_VALUE_DIP,
         ColorFormat::Rgb => RGB_VALUE_DIP,
@@ -478,11 +491,14 @@ pub fn color_picker_bar(
         controls,
         track: false,
     };
-    let groups = vec![
-        group(vec![(
+    let mut groups = Vec::with_capacity(4);
+    if can_return {
+        groups.push(group(vec![(
             control(ControlId::Back, ControlState::Normal),
             BUTTON_DIP,
-        )]),
+        )]));
+    }
+    groups.extend([
         group(vec![
             (control(value_id, value_state), value_dip),
             (
@@ -498,7 +514,7 @@ pub fn color_picker_bar(
             control(ControlId::Close, ControlState::Normal),
             BUTTON_DIP,
         )]),
-    ];
+    ]);
     let b = monitor.bounds;
     let scale = monitor.scale_percent;
     let centre_x = b.left + (b.right - b.left) / 2;
@@ -633,6 +649,26 @@ mod tests {
         );
         let video = capture_bar(&monitor(), Mode::Rectangle, true, true, true, true);
         assert_eq!(ids(&video), [ModeMenu, Photo, Video, Close]);
+    }
+
+    #[test]
+    fn color_picker_bar_shows_back_only_when_can_return() {
+        use super::{color_picker_bar, color_picker_bar_for};
+        use crate::controls::Bar;
+        use crate::controls::magnifier::ColorFormat as Format;
+        use ControlId::*;
+        let m = monitor();
+        let direct = color_picker_bar_for(&m, [0; 4], Format::Hex, true, false);
+        assert_eq!(ids(&direct), [HexValue, ColorFormat, CopyOnClick, Close]);
+        let from_more_tools = color_picker_bar(&m, [0; 4], Format::Hex, true);
+        assert_eq!(
+            ids(&from_more_tools),
+            [Back, HexValue, ColorFormat, CopyOnClick, Close]
+        );
+        // Both centred at the top of the monitor.
+        let centre = |b: &Bar| (b.rect.left + b.rect.right) / 2;
+        assert!((centre(&direct) - centre(&from_more_tools)).abs() <= 1);
+        assert_eq!(direct.rect.top, from_more_tools.rect.top);
     }
 
     #[test]

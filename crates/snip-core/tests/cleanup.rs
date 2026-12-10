@@ -102,6 +102,7 @@ const SNIP_WROTE: [(&str, &str, &str, &str); 10] = [
 const SETTINGS: &str = "[general]\nfirst_run_done = true\nstart_at_sign_in = true\n\
                         tray_icon = false\n[shortcuts]\ntake_screenshot_key = false\n\
                         take_record_key = false\ntake_text_key = false\n\
+                        take_picker_key = false\n\
                         take_print_screen = true\nalways_win_shift_s = true\n\
                         [screenshots]\nnotification = \"windows\"\n";
 const POLL: Duration = Duration::from_millis(50);

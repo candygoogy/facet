@@ -283,7 +283,10 @@ impl State {
                 quick_markup,
                 ..
             } => {
-                self.last_choices = Some((picker.capture_bar.mode, *quick_markup));
+                // Opened by its own key, its unseen capture bar was nobody's choice.
+                if picker.can_return {
+                    self.last_choices = Some((picker.capture_bar.mode, *quick_markup));
+                }
                 self.picker_format = picker.format;
             }
         }

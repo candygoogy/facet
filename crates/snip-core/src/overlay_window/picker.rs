@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use snip_geometry::{Mode, Point, Selection, dip_to_px};
-use snip_render::{color_picker_bar, open_curve};
+use snip_render::{color_picker_bar_for, open_curve};
 
 use super::misclick::over_capture_bar;
 use super::{
@@ -100,6 +100,49 @@ impl State {
         self.redraw();
     }
 
+    /// The overlay opens by the colour picker's key ([`super::Overlay::show_picker`]): the
+    /// session just made turns into the picker before its first frame, with no Back
+    /// ([`Picker::by_key`]). The capture bar made for the monitor under the pointer stays
+    /// unseen and places the picker's bar there; the magnifier shows at `pointer`.
+    pub(super) fn open_picker_by_key(&mut self, pointer: Option<Point>) {
+        {
+            let Some(s) = &mut self.session else { return };
+            let &SessionMode::Snip {
+                quick_markup,
+                unified_overlay,
+            } = &s.mode
+            else {
+                return;
+            };
+            let Some(frozen) = s.frozen.as_ref() else {
+                return;
+            };
+            let reach = dip_to_px(HANDLE_REACH_DIP, s.bar.scale_percent);
+            let blank = Selection::new(Mode::Rectangle, self.layout.clone(), Vec::new(), reach);
+            let picker = Picker::by_key(
+                frozen,
+                &self.layout,
+                s.bar.clone(),
+                blank,
+                self.picker_format,
+                pointer,
+            );
+            s.mode = SessionMode::Picker {
+                picker: Box::new(picker),
+                quick_markup,
+                unified_overlay,
+            };
+            s.stage = Stage::Settled;
+            s.picker_dim = None;
+        }
+        self.picker_bar();
+        let Some(s) = &mut self.session else { return };
+        let at = pointer.filter(|p| !over_capture_bar(s, *p));
+        if let Some(picker) = s.picker_mut() {
+            picker.follow(at, &self.layout);
+        }
+    }
+
     /// Back, or Esc: the capture bar returns as it was, with the selection, its toolbar
     /// and the drawing, and the dim fades back in.
     pub(super) fn close_picker(&mut self) {
@@ -185,8 +228,8 @@ impl State {
         };
         let monitor = self.layout.nearest(centre).clone();
         let on = self.picker_copy_on_click;
-        let (color, format) = (p.color, p.format);
-        let fresh = color_picker_bar(&monitor, color, format, on);
+        let (color, format, can_return) = (p.color, p.format, p.can_return);
+        let fresh = color_picker_bar_for(&monitor, color, format, on, can_return);
         s.bar = bar_again(&s.bar, fresh, color, format, on);
     }
 
@@ -241,7 +284,8 @@ impl State {
     }
 
     /// A key while the colour picker is open, as its bar takes it in every window
-    /// ([`bar_key`]): Esc closes its menu, else goes Back; Enter picks the colour under the
+    /// ([`bar_key`]): Esc closes its menu, else goes Back (opened by its own key, with no
+    /// capture bar to go back to, it closes the overlay); Enter picks the colour under the
     /// pointer unless a button has the focus; the arrows move in the open menu; Tab moves
     /// the focus. Other keys are not the picker's.
     pub(super) fn picker_key(&mut self, vk: u16, mods: Mods) -> bool {
@@ -252,7 +296,11 @@ impl State {
             BarKey::NotMine => return false,
             BarKey::Used => self.redraw(),
             BarKey::Activate(id) => self.activate(id),
-            BarKey::Back => self.close_picker(),
+            BarKey::Back if !s.picker_by_key() => self.close_picker(),
+            BarKey::Back => {
+                let hook = self.key_from_hook;
+                self.cancel_by(Cancel::Escape { hook });
+            }
             BarKey::Pick => {
                 if let Some(p) = (self.pointer_now)().or_else(cursor_pos) {
                     self.pick_at(p);

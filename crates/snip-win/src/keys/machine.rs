@@ -16,6 +16,8 @@ pub enum Trigger {
     /// The Text extractor: the overlay opens for a rectangle whose text is
     /// recognised.
     TextExtractor,
+    /// The colour picker: the overlay opens straight in it.
+    ColorPicker,
 }
 
 /// One key event as the hook sees it.

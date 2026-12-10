@@ -1317,6 +1317,9 @@ enum Start {
     /// The Text extractor's overlay: a rectangle whose text is recognised,
     /// [`Trigger::TextExtractor`]. Never an instant capture: the picture is not delivered.
     TextExtractor,
+    /// The overlay opened straight in the colour picker, [`Trigger::ColorPicker`]. Never an
+    /// instant capture: the picture is not delivered.
+    ColorPicker,
     /// The overlay opens on its Record side, in this mode or else the
     /// remembered one; never an instant capture.
     Record(Option<Mode>),
@@ -1379,7 +1382,7 @@ fn instant_game_record_monitor(
 fn instant_region(start: Start, layout: &Layout) -> Option<Rect> {
     match start {
         Start::FullScreenNow => Some(layout.virtual_bounds()),
-        Start::Overlay(_) | Start::TextExtractor | Start::Record(_) => None,
+        Start::Overlay(_) | Start::TextExtractor | Start::ColorPicker | Start::Record(_) => None,
     }
 }
 
@@ -2045,7 +2048,10 @@ impl App {
                 self.drop_warm(DropReason::Unused);
             }
             Trigger::Record => self.capture(Start::Record(None)),
-            Trigger::Screenshot | Trigger::FullScreenNow | Trigger::TextExtractor
+            Trigger::Screenshot
+            | Trigger::FullScreenNow
+            | Trigger::TextExtractor
+            | Trigger::ColorPicker
                 if self.paused =>
             {
                 self.drop_warm(DropReason::Unused);
@@ -2057,6 +2063,7 @@ impl App {
             Trigger::Screenshot => self.capture(Start::Overlay(None)),
             Trigger::FullScreenNow => self.capture(Start::FullScreenNow),
             Trigger::TextExtractor => self.capture(Start::TextExtractor),
+            Trigger::ColorPicker => self.capture(Start::ColorPicker),
         }
     }
 
@@ -3938,7 +3945,7 @@ impl App {
         // PrtScn opens no overlay, so it needs no look.
         let check = if matches!(
             start,
-            Start::Overlay(_) | Start::TextExtractor | Start::Record(_)
+            Start::Overlay(_) | Start::TextExtractor | Start::ColorPicker | Start::Record(_)
         ) {
             Some(reused_check.unwrap_or_else(self.full_screen_check))
         } else {
@@ -4042,7 +4049,7 @@ impl App {
         }
         let mode = match start {
             Start::Overlay(mode) | Start::Record(mode) => mode,
-            Start::FullScreenNow | Start::TextExtractor => None,
+            Start::FullScreenNow | Start::TextExtractor | Start::ColorPicker => None,
         };
         let (mode, quick_markup) = match self.remembered {
             Some((m, q)) => (mode.unwrap_or(m), q),
@@ -4084,6 +4091,8 @@ impl App {
                 remove_line_breaks: t.extractor_remove_line_breaks,
             };
             overlay.show_extractor_checked(frozen, options, activation)
+        } else if start == Start::ColorPicker {
+            overlay.show_picker_checked(frozen, activation)
         } else if mode == Mode::Window {
             let windows = window_snapshot();
             overlay.show_with_checked(frozen, windows, mode, quick_markup, activation)
@@ -4111,6 +4120,7 @@ impl App {
                 ?activation,
                 clean_pending,
                 text_extractor = start == Start::TextExtractor,
+                color_picker = start == Start::ColorPicker,
                 "capture: overlay shown"
             );
         }
@@ -5660,6 +5670,9 @@ type Bindings = Vec<(Shortcut, Trigger)>;
 /// `[text] enabled`) and its own takeover switch: otherwise Windows and other programs get
 /// it.
 ///
+/// The colour picker's key (Win+Shift+C) is taken with its own takeover switch, as the
+/// Text extractor's.
+///
 /// The recording keys (Win+Shift+R with its takeover switch, and the extra recording key)
 /// are bound only while recording is on (`record`, [`Settings::recording_offered`]):
 /// otherwise Windows keeps Win+Shift+R, and no failed shortcut names the hidden recording
@@ -5682,6 +5695,9 @@ fn key_bindings(s: &snip_settings::Shortcuts, text: bool, record: bool) -> (Bind
     }
     if s.take_text_key && text {
         hooked.push((s.text_extractor, Trigger::TextExtractor));
+    }
+    if s.take_picker_key {
+        hooked.push((s.color_picker, Trigger::ColorPicker));
     }
     if s.take_print_screen {
         let prt_scn = Shortcut {
@@ -6469,6 +6485,7 @@ mod tests {
             Start::Overlay(None),
             Start::Overlay(Some(Mode::Window)),
             Start::TextExtractor,
+            Start::ColorPicker,
             Start::Record(None),
         ] {
             assert_eq!(instant_region(start, &layout), None);
@@ -6676,6 +6693,27 @@ mod tests {
         // It goes to the hook, as Win+Shift+S does.
         let (hooked, _) = key_bindings(&on, true, false);
         assert!(hooked.contains(&(win_shift_t, Trigger::TextExtractor)));
+    }
+
+    #[test]
+    fn win_shift_c_goes_to_the_hook_only_with_its_switch_on() {
+        let win_shift_c: Shortcut = "Win+Shift+C".parse().unwrap();
+        let bound = |s: &snip_settings::Shortcuts| {
+            let (hooked, registered) = key_bindings(s, false, false);
+            assert!(registered.iter().all(|(_, t)| *t != Trigger::ColorPicker));
+            hooked
+                .into_iter()
+                .filter(|(_, t)| *t == Trigger::ColorPicker)
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        // On by default, also with text recognition off.
+        assert_eq!(bound(&snip_settings::Shortcuts::default()), [win_shift_c]);
+        let off = snip_settings::Shortcuts {
+            take_picker_key: false,
+            ..snip_settings::Shortcuts::default()
+        };
+        assert_eq!(bound(&off), []);
     }
 
     #[test]
@@ -7492,6 +7530,7 @@ take_screenshot_key = false
 take_record_key = false
 take_print_screen = false
 take_text_key = false
+take_picker_key = false
 extra_screenshot = \"{key}\"
 [screenshots]
 preview_seconds = {preview}
