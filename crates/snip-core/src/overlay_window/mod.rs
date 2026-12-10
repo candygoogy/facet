@@ -59,8 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
     WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -2000,7 +2000,7 @@ impl SystemLook {
         let dark = snip_win::is_dark_mode();
         SystemLook {
             dark,
-            accent: snip_win::accent_color_for_theme(dark),
+            accent: snip_render::contrast::accent_for_theme(dark),
             transparency_effects: snip_win::transparency_effects_enabled(),
             energy_saver: snip_win::energy_saver_on(),
             animations: snip_win::animations_enabled(),
@@ -4286,13 +4286,13 @@ impl State {
     /// Applies a live dark/light theme flip while a session is open: switches the
     /// compositor's Studio Vignette surface, updates each window's acrylic backdrop dim,
     /// and repaints the marks layer in the new theme.
-    fn refresh_theme(&mut self, dark: bool) {
+    fn refresh_theme(&mut self, dark: bool, contrast: bool) {
         let Some(s) = &mut self.session else { return };
-        if s.dark == dark {
+        if s.dark == dark && !contrast {
             return;
         }
         s.dark = dark;
-        s.accent = snip_win::accent_color_for_theme(dark);
+        s.accent = snip_render::contrast::accent_for_theme(dark);
         let base_dim = dim_for_theme(dark);
         for w in &mut self.windows {
             if let Ok(switched) = w.stack.set_dim_theme(dark)
@@ -5289,12 +5289,16 @@ impl State {
                 return Some(LRESULT(0));
             }
             WM_SETTINGCHANGE
+            | WM_SYSCOLORCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED
             | WM_THEMECHANGED
             | WM_POWERBROADCAST => {
                 self.system_look = None;
-                if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) {
-                    self.refresh_theme(snip_win::is_dark_mode());
+                // A contrast theme turned on, off or changed: the colours this process
+                // paints with are read again here, never on the way to a frame.
+                let contrast = snip_render::contrast::heard(msg);
+                if contrast || matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+                    self.refresh_theme(snip_win::is_dark_mode(), contrast);
                 }
                 return None;
             }

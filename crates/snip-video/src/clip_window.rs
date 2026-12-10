@@ -36,8 +36,7 @@ use snip_media::{
 use snip_output::unique_path;
 use snip_render::window::transient::work_area_for;
 use snip_render::window::{
-    MICA_BASE_DARK, MICA_BASE_LIGHT, frame_client_size, frame_outer_for, frame_scale,
-    mica_or_solid, register_frame_class,
+    frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
 };
 use snip_render::{
     Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, Category,
@@ -63,8 +62,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, MINMAXINFO, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CAPTURECHANGED, WM_CLOSE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
@@ -1488,7 +1487,7 @@ impl State {
             scale,
             client,
             dark,
-            accent: snip_win::accent_color_for_theme(dark),
+            accent: snip_render::contrast::accent_for_theme(dark),
             mica,
             animate,
             timeline: timeline_bar(layout.timeline, 1, 0, None),
@@ -2281,7 +2280,7 @@ impl State {
 
     fn theme_changed(&mut self) {
         self.dark = snip_win::is_dark_mode();
-        self.accent = snip_win::accent_color_for_theme(self.dark);
+        self.accent = snip_render::contrast::accent_for_theme(self.dark);
         self.mica = mica_or_solid(self.hwnd.0 as isize, self.dark);
         self.backdrop = Backdrop::new(0.0);
         self.toast_backdrop = Backdrop::new(0.0);
@@ -2311,8 +2310,9 @@ impl State {
                 self.min_size(lp);
                 Some(LRESULT(0))
             }
-            WM_SETTINGCHANGE => {
-                if snip_win::is_theme_change(msg, lp.0) {
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                let contrast = snip_render::contrast::heard(msg);
+                if contrast || snip_win::is_theme_change(msg, lp.0) {
                     self.theme_changed();
                 }
                 None
@@ -3654,12 +3654,8 @@ impl State {
     fn paint_scene(&self, p: &mut Painter<'_>, area: Rect, now: Instant) {
         let scale = self.scale;
         let px = |dip: f32| dip_to_px(dip, scale) as f32;
-        if !self.mica {
-            let base = if self.dark {
-                MICA_BASE_DARK
-            } else {
-                MICA_BASE_LIGHT
-            };
+        if snip_render::window::frame_paints_base(self.mica) {
+            let base = snip_render::window::mica_base(self.dark);
             p.fill_rect(RectF::from(area), base);
         }
         // The video on its black plate (culled when dirty `area` only touches controls).

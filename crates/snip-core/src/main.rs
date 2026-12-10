@@ -154,6 +154,8 @@ fn main() -> ExitCode {
         // is still its own. Past the wait another copy runs, and this launch goes to it.
         let _ = wait_for_instance_free(&instance, RESTART_WAIT);
     }
+    // Windows' contrast theme, read once here and again only on its change messages.
+    snip_render::contrast::refresh();
     let guard = match single_instance(&instance, &args) {
         Ok(Launch::Forwarded) => {
             if let Command::Screenclip(switch) = command {

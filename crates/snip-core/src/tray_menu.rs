@@ -28,13 +28,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Point, Rect};
+use snip_render::contrast::accent_for_theme as accent_color_for_theme;
 use snip_render::{
     CLOSE, COMMAND_MENU_OPEN, ControlState, FLYOUT_SLIDE_DIP, Image, Looks, Renderer, Surface,
     TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView, TrayResponse, accelerate,
     decelerate, paint_tray_menu, place_tray_menu, row_pace, tray_menu,
 };
 use snip_settings::Settings;
-use snip_win::{WinError, accent_color_for_theme, animations_enabled, is_dark_mode};
+use snip_win::{WinError, animations_enabled, is_dark_mode};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
