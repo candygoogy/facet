@@ -713,6 +713,20 @@ fn button_dip(pin: Size, scale_percent: u32) -> (f32, f32) {
     }
 }
 
+/// Where a hint's panel may go in the chrome's window of `window` pixels, within `bounds`
+/// (the pointer's monitor there): `pad` pixels in from the window's edges, so the shadow
+/// round the panel ([`HINT_SHADOW_DIP`]) is never cut off by the window, as it was beside a
+/// small pin. The monitor's own edges stay as they are.
+fn hint_room(bounds: Rect, window: Size, pad: i32) -> Rect {
+    let inner = Rect {
+        left: pad,
+        top: pad,
+        right: window.w as i32 - pad,
+        bottom: window.h as i32 - pad,
+    };
+    bounds.intersect(&inner).unwrap_or(bounds)
+}
+
 /// How a fade eases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ease {
@@ -1520,7 +1534,14 @@ impl PinChrome {
             self.hint_painted.set(Some(key));
         }
         let (text_px, pad) = self.hint_metrics.get();
-        let t = hint_beside(text, text_px, pointer, bounds, self.scale.get());
+        let m = self.margin.get();
+        let pin = self.pin.get();
+        let window = Size {
+            w: (pin.w as i32 + 2 * m) as u32,
+            h: (pin.h as i32 + 2 * m) as u32,
+        };
+        let room = hint_room(bounds, window, pad);
+        let t = hint_beside(text, text_px, pointer, room, self.scale.get());
         // SAFETY: plain values into a live visual.
         unsafe {
             self.hint
@@ -1959,6 +1980,68 @@ mod tests {
         assert!(least.left >= badge_clear(true, 100) + 2 && least.bottom + 3 <= 30);
         // The chrome's window has room for the label under the pin.
         assert!(pin_chrome_margin(100) >= 8 + 24);
+    }
+
+    /// A hint keeps its shadow inside the chrome's window: its room is the window less the
+    /// shadow's reach, within the monitor; at the monitor's edge, the monitor's.
+    #[test]
+    fn a_hint_keeps_its_shadow_inside_the_chrome_window() {
+        let window = Size { w: 270, h: 270 };
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            right: 270,
+            bottom: 270,
+        };
+        let room = hint_room(whole, window, 32);
+        assert_eq!(
+            room,
+            Rect {
+                left: 32,
+                top: 32,
+                right: 238,
+                bottom: 238
+            }
+        );
+        // A monitor's edge through the window: kept there.
+        let monitor = Rect {
+            left: -500,
+            top: 0,
+            right: 100,
+            bottom: 900,
+        };
+        assert_eq!(hint_room(monitor, window, 32).right, 100);
+        // Beside a 20 px pin at 100 %, the hint and its shadow fit in the window.
+        let pin = Size { w: 20, h: 20 };
+        let m = pin_chrome_margin(100);
+        let window = Size {
+            w: pin.w + 2 * m as u32,
+            h: pin.h + 2 * m as u32,
+        };
+        let pad = dip_to_px(HINT_SHADOW_DIP, 100);
+        let room = hint_room(whole_of(window), window, pad);
+        let pointer = Point {
+            x: m + 19,
+            y: m + 19,
+        };
+        let t = hint_beside(PIN_HINT, 120.0, pointer, room, 100);
+        assert!(
+            t.rect.left - pad >= 0 && t.rect.right + pad <= window.w as i32,
+            "{t:?}"
+        );
+        assert!(
+            t.rect.top - pad >= 0 && t.rect.bottom + pad <= window.h as i32,
+            "{t:?}"
+        );
+    }
+
+    fn whole_of(size: Size) -> Rect {
+        Rect {
+            left: 0,
+            top: 0,
+            right: size.w as i32,
+            bottom: size.h as i32,
+        }
     }
 
     /// The frame's parts cover the frame round any pin once each: along each axis they
