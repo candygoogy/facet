@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use snip_geometry::{Rect, Zone, ZoneKind, ZoneTree};
+use snip_geometry::{Rect, WindowInfo, Zone, ZoneKind, ZoneTree};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetParent, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -140,11 +140,15 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// What a request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    /// The top-level windows ([`crate::window_snapshot`]); the job's `id` and `window` are
+    /// unused.
+    Windows,
     Children,
     Parts,
 }
 
 struct Job {
+    stage: Stage,
     session: u64,
     id: u64,
     window: Rect,
@@ -152,6 +156,8 @@ struct Job {
 }
 
 enum Outcome {
+    /// The top-level windows, front to back.
+    Windows(Vec<WindowInfo>),
     /// The tree with this stage's zones.
     Tree(ZoneTree),
     /// Nothing, for good: the window is gone, is Facet's own, or its application was too
@@ -194,6 +200,9 @@ pub struct ZoneSource {
     session: Arc<AtomicU64>,
     wake: Option<Wake>,
     cache: HashMap<u64, Entry>,
+    /// The top-level windows of this session, once listed.
+    windows: Option<Vec<WindowInfo>>,
+    windows_asked: bool,
 }
 
 impl ZoneSource {
@@ -228,6 +237,8 @@ impl ZoneSource {
             session,
             wake: None,
             cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
         })
     }
 
@@ -242,6 +253,8 @@ impl ZoneSource {
     pub fn end_session(&mut self) {
         self.session.fetch_add(1, Ordering::Relaxed);
         self.cache.clear();
+        self.windows = None;
+        self.windows_asked = false;
         self.wake = None;
         while self.done.try_recv().is_ok() {}
     }
@@ -257,7 +270,8 @@ impl ZoneSource {
             *entry = Entry::new(window);
         }
         let session = self.session.load(Ordering::Relaxed);
-        let job = |wake: &Option<Wake>| Job {
+        let job = |stage: Stage, wake: &Option<Wake>| Job {
+            stage,
             session,
             id,
             window,
@@ -265,21 +279,49 @@ impl ZoneSource {
         };
         if entry.children == State::NotAsked {
             entry.children = State::Waiting;
-            let _ = self.children.send(job(&self.wake));
+            let _ = self.children.send(job(Stage::Children, &self.wake));
         }
         if parts && entry.parts == State::NotAsked {
             entry.parts = State::Waiting;
-            let _ = self.parts.send(job(&self.wake));
+            let _ = self.parts.send(job(Stage::Parts, &self.wake));
         }
     }
 
-    /// Takes in what the workers finished. True when a tree changed, so the overlay hit
-    /// tests again.
+    /// Asks once per session for the top-level windows, listed on a worker thread as
+    /// [`crate::window_snapshot`] does (Rectangle mode opens without them, so its first
+    /// frame never waits for `EnumWindows`). [`ZoneSource::windows`] has them after a
+    /// [`ZoneSource::poll`] that returned true.
+    pub fn request_windows(&mut self) {
+        if self.windows_asked {
+            return;
+        }
+        self.windows_asked = true;
+        let _ = self.children.send(Job {
+            stage: Stage::Windows,
+            session: self.session.load(Ordering::Relaxed),
+            id: 0,
+            window: Rect::default(),
+            wake: self.wake.clone(),
+        });
+    }
+
+    /// The top-level windows of this session, front to back, once listed.
+    pub fn windows(&self) -> Option<&[WindowInfo]> {
+        self.windows.as_deref()
+    }
+
+    /// Takes in what the workers finished. True when a tree or the window list changed, so
+    /// the overlay hit tests again.
     pub fn poll(&mut self) -> bool {
         let session = self.session.load(Ordering::Relaxed);
         let mut changed = false;
         while let Ok(done) = self.done.try_recv() {
             if done.session != session {
+                continue;
+            }
+            if let Outcome::Windows(list) = done.outcome {
+                self.windows = Some(list);
+                changed = true;
                 continue;
             }
             let Some(entry) = self.cache.get_mut(&done.id) else {
@@ -297,13 +339,15 @@ impl ZoneSource {
                         changed = true;
                     }
                 }
-                (Stage::Children, _) => entry.children = State::Done,
+                (Stage::Children | Stage::Windows, _) => entry.children = State::Done,
                 (Stage::Parts, Outcome::Tree(tree)) => {
                     entry.parts = State::Done;
                     entry.tree = tree;
                     changed = true;
                 }
-                (Stage::Parts, Outcome::Nothing) => entry.parts = State::Done,
+                (Stage::Parts, Outcome::Nothing | Outcome::Windows(_)) => {
+                    entry.parts = State::Done;
+                }
                 (Stage::Parts, Outcome::Later) => entry.parts = State::NotAsked,
             }
         }
@@ -340,7 +384,7 @@ fn hwnd_of(id: u64) -> HWND {
 }
 
 fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> bool {
-    let wake = matches!(outcome, Outcome::Tree(_));
+    let wake = matches!(outcome, Outcome::Tree(_) | Outcome::Windows(_));
     let sent = done
         .send(Done {
             session: job.session,
@@ -362,6 +406,13 @@ fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> boo
 fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU64) {
     while let Ok(job) = jobs.recv() {
         if job.session != session.load(Ordering::Relaxed) {
+            continue;
+        }
+        if job.stage == Stage::Windows {
+            let list = crate::window_snapshot();
+            if !finish(done, &job, Stage::Windows, Outcome::Windows(list)) {
+                return;
+            }
             continue;
         }
         let zones = child_zones_in(hwnd_of(job.id), job.window);
@@ -658,7 +709,15 @@ mod tests {
         assert!(chain.iter().all(|z| z.kind != ZoneKind::Part));
         assert!(wakes.load(Ordering::Relaxed) >= 1);
 
+        // The top-level windows, listed on the worker, once a session.
+        source.request_windows();
+        pump_until(|| {
+            source.poll();
+            source.windows().map(<[WindowInfo]>::len)
+        });
+
         source.end_session();
         assert!(source.get(id).is_none());
+        assert!(source.windows().is_none());
     }
 }
