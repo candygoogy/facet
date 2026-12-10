@@ -49,6 +49,8 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::Save => ("Save as (Ctrl + S)", '\u{E74E}'),
         // `DeleteButton/ToolTipService/ToolTip`; Delete.
         ControlId::Discard => ("Discard screenshot (Esc)", '\u{E74D}'),
+        // Facet's own (Snipping Tool has no pin); Pin.
+        ControlId::Pin => ("Pin to screen (Ctrl + T)", '\u{E718}'),
         // `SelectButton/ToolTipService/ToolTip`; TouchPointer (the font has no arrow cursor).
         ControlId::Select => ("Select (Ctrl + W)", '\u{E7C9}'),
         // TODO(F7 observe): pen, highlighter and eraser have no string in the sheet.
@@ -83,6 +85,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::ZoomLevel => ("Zoom", '\u{0}'),
         ControlId::More => ("More", '\u{E712}'),
         ControlId::MoreSave => ("Save", '\u{E74E}'),
+        ControlId::MorePin => ("Pin to screen", '\u{E718}'),
         ControlId::MoreFolder => ("Open screenshots folder", '\u{E838}'),
         ControlId::MoreSettings => ("Settings", '\u{E713}'),
         ControlId::Swatch(i) => (super::toolbar::swatch_name(i), '\u{0}'),
@@ -552,14 +555,19 @@ pub fn color_picker_bar_for(
 // TODO(F7 observe): where the Quick markup toolbar sits: `place_toolbar`.
 pub(crate) const STRIP_GAP_DIP: f32 = 8.0;
 
-/// The three-button strip (Copy, Save as, Discard) shown beside a finished selection while
+/// The four-button strip (Pin, Copy, Save as, Discard) shown beside a finished selection while
 /// Quick markup is on, placed by [`place_toolbar`] on `monitor`. The full Quick markup
 /// toolbar replaces it. Its menu is empty and never opens.
 pub fn selection_strip(monitor: &Monitor, selection: Rect) -> Bar {
     let scale = monitor.scale_percent;
-    let buttons = [ControlId::Copy, ControlId::Save, ControlId::Discard]
-        .map(|id| (control(id, ControlState::Normal), BUTTON_DIP))
-        .to_vec();
+    let buttons = [
+        ControlId::Pin,
+        ControlId::Copy,
+        ControlId::Save,
+        ControlId::Discard,
+    ]
+    .map(|id| (control(id, ControlState::Normal), BUTTON_DIP))
+    .to_vec();
     let (rect, controls) = row(
         vec![Group {
             controls: buttons,

@@ -53,7 +53,7 @@ fn text_tools_hidden_off_and_on() {
     let hidden = toolbar(ToolbarKind::Overlay, TextTools::Hidden);
     assert_eq!(
         ids(&hidden),
-        [drawing.as_slice(), &[Undo, Redo, Copy, Save, Discard]].concat()
+        [drawing.as_slice(), &[Undo, Redo, Pin, Copy, Save, Discard]].concat()
     );
 
     let off = toolbar(ToolbarKind::Overlay, TextTools::Off);
@@ -61,7 +61,7 @@ fn text_tools_hidden_off_and_on() {
         ids(&off),
         [
             drawing.as_slice(),
-            &[ScanText, Undo, Redo, Copy, Save, Discard]
+            &[ScanText, Undo, Redo, Pin, Copy, Save, Discard]
         ]
         .concat()
     );
@@ -84,7 +84,7 @@ fn text_tools_hidden_off_and_on() {
         [
             drawing.as_slice(),
             &text,
-            &[Undo, Redo, Copy, Save, Discard]
+            &[Undo, Redo, Pin, Copy, Save, Discard]
         ]
         .concat()
     );

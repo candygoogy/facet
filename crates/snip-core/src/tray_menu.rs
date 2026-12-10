@@ -13,6 +13,10 @@
 //! [`CLOSE`]; the motion only fades and moves the window ([`Placement`]). A capture picked
 //! from it closes it at once, so nothing of it stays over the overlay.
 //!
+//! The same window serves a pin's right-click menu ([`TrayMenuContent::pin_opacity`]): it
+//! opens at the pointer, below and to the right of it where there is room, and its opacity
+//! row is a slider that follows a drag or the arrow keys, the menu staying open.
+//!
 //! Narrator: the window's client object is annotated (Microsoft Active Accessibility's
 //! dynamic annotation, `IAccPropServices`) as the row that is lit: its name, its role (a
 //! menu item, or a check box for the shortcuts' switch with its state), its keys; each
@@ -45,9 +49,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_SHIFT, VK_SPACE,
-    VK_TAB, VK_UP,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT,
+    VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DefWindowProcW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_STATECHANGE,
@@ -67,6 +71,8 @@ use snip_render::window::transient::{self, Frame, Host, HostSlot, Phase, Placeme
 const CLASS: PCWSTR = w!("snip.traymenu");
 /// The window's name.
 const NAME: PCWSTR = w!("Facet menu");
+/// The window's name as a pin's menu.
+const PIN_NAME: PCWSTR = w!("Pin menu");
 /// MSAA's `STATE_SYSTEM_FOCUSABLE` (oleacc.h), which the crate has only under another type.
 const STATE_SYSTEM_FOCUSABLE: u32 = 0x0010_0000;
 /// The timer of [`poll_unactivated`], and how often it looks: often enough to see the
@@ -91,6 +97,8 @@ pub(crate) fn menu_content(settings: &Settings, paused: bool) -> TrayMenuContent
         screenshot_keys: keys.screenshot,
         record_keys: keys.record,
         text_keys: keys.text,
+        pins: 0,
+        pin_opacity: None,
     }
 }
 
@@ -188,7 +196,7 @@ enum Described {
     /// Nothing lit: the menu itself.
     Menu,
     /// A menu item, its keys as `Win+Shift+S`.
-    Item(&'static str, String),
+    Item(String, String),
     /// The shortcuts' switch, on or off.
     Switch(bool),
 }
@@ -196,6 +204,8 @@ enum Described {
 /// The annotations of the window's client object for Narrator.
 struct Annotations {
     service: IAccPropServices,
+    /// The menu's own name: "Facet", or "Pin menu".
+    menu_name: String,
 }
 
 impl Annotations {
@@ -210,15 +220,23 @@ impl Annotations {
             unsafe { CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| warn!("tray menu: no accessibility annotations: {e}"))
                 .ok()?;
-        Some(Annotations { service })
+        Some(Annotations {
+            service,
+            menu_name: "Facet".into(),
+        })
     }
 
     /// Describes `hwnd`'s client object as `what`; with `event`, tells Narrator so.
     fn describe(&self, hwnd: HWND, what: &Described, event: Option<u32>) {
         let (name, role, state, keys) = match what {
-            Described::Menu => ("Facet".to_string(), ROLE_SYSTEM_MENUPOPUP, 0, String::new()),
+            Described::Menu => (
+                self.menu_name.clone(),
+                ROLE_SYSTEM_MENUPOPUP,
+                0,
+                String::new(),
+            ),
             Described::Item(label, keys) => (
-                (*label).to_string(),
+                label.clone(),
                 ROLE_SYSTEM_MENUITEM,
                 STATE_SYSTEM_FOCUSED | STATE_SYSTEM_FOCUSABLE,
                 keys.clone(),
@@ -375,22 +393,25 @@ impl Inner {
         match self.menu.highlight {
             None => Described::Menu,
             Some(TrayItem::Shortcuts) => Described::Switch(!self.menu.content.paused),
-            Some(item) => {
-                let keys = match item {
-                    TrayItem::NewScreenshot => &self.menu.content.screenshot_keys,
-                    TrayItem::NewRecording => &self.menu.content.record_keys,
-                    TrayItem::TextExtractor => &self.menu.content.text_keys,
-                    _ => &Vec::new(),
-                };
-                Described::Item(item.label(), keys.join("+"))
-            }
+            Some(TrayItem::PinOpacity) => Described::Item(
+                format!(
+                    "Opacity, {} percent",
+                    self.menu.content.pin_opacity.unwrap_or(100)
+                ),
+                String::new(),
+            ),
+            Some(item) => Described::Item(
+                self.menu.label(item).into_owned(),
+                self.menu.keys(item).join("+"),
+            ),
         }
     }
 }
 
 struct Shared {
     inner: RefCell<Inner>,
-    on_pick: Box<dyn Fn(TrayItem)>,
+    /// A row was picked, with the pin menu's opacity then.
+    on_pick: Box<dyn Fn(TrayItem, Option<u8>)>,
     slot: HostSlot,
     hwnd: Cell<Option<HWND>>,
     /// The menu has ended: nothing more happens.
@@ -476,16 +497,20 @@ impl TrayMenuWindow {
 
     /// Opens the menu of `content` for a click at `at` on the tray icon at `icon`, with the
     /// window waiting in `slot` (or a new one), and gives it the foreground. `on_pick` runs
-    /// on this thread for each row picked: the switch (the menu stays open; its
-    /// [`TrayMenuContent::paused`] has turned over) or a command (the menu closes).
+    /// on this thread for each row picked, with the pin menu's opacity then: the switch or
+    /// the opacity row (the menu stays open; its [`TrayMenuContent::paused`] has turned
+    /// over, or its opacity changed) or a command (the menu closes). A pin's menu
+    /// ([`TrayMenuContent::pin_opacity`]) opens at `at`, the pointer, with no icon.
     pub(crate) fn open(
         renderer: &Renderer,
         slot: &HostSlot,
         at: Point,
         icon: Option<Rect>,
         content: TrayMenuContent,
-        on_pick: impl Fn(TrayItem) + 'static,
+        on_pick: impl Fn(TrayItem, Option<u8>) + 'static,
     ) -> Result<TrayMenuWindow, WinError> {
+        let pin = content.pin_opacity.is_some();
+        let name = if pin { PIN_NAME } else { NAME };
         let near = icon.unwrap_or(Rect {
             left: at.x,
             top: at.y,
@@ -495,7 +520,11 @@ impl TrayMenuWindow {
         let (work, scale) = transient::work_area_for(near)?;
         let paused = content.paused;
         let menu = tray_menu(content, scale);
-        let (rect, above) = place_tray_menu(at, icon, menu.size, work, scale);
+        let (rect, above) = if pin {
+            place_at_pointer(at, menu.size, work)
+        } else {
+            place_tray_menu(at, icon, menu.size, work, scale)
+        };
         let animate = animations_enabled();
         let slide = if above {
             FLYOUT_SLIDE_DIP
@@ -515,7 +544,7 @@ impl TrayMenuWindow {
         let surface = host.place(
             rect.translate(0, placed.y - rect.top),
             first.opacity,
-            NAME,
+            name,
             dark,
         )?;
         let hwnd = host.hwnd();
@@ -552,7 +581,12 @@ impl TrayMenuWindow {
             slot: Rc::clone(slot),
             hwnd: Cell::new(Some(hwnd)),
             done: Cell::new(false),
-            a11y: annotations(),
+            a11y: annotations().map(|a| {
+                Rc::new(Annotations {
+                    service: a.service.clone(),
+                    menu_name: if pin { "Pin menu" } else { "Facet" }.into(),
+                })
+            }),
         });
         // The window holds one reference until the menu ends ([`detach`]).
         let raw = Rc::into_raw(Rc::clone(&shared));
@@ -612,7 +646,7 @@ impl TrayMenuWindow {
                 };
             }
         }
-        info!(scale, above, "tray menu: open");
+        info!(scale, above, pin, "tray menu: open");
         Ok(window)
     }
 
@@ -839,8 +873,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if outcome.close_now {
         finish(&shared);
     }
-    if let Some(item) = outcome.picked {
-        (shared.on_pick)(item);
+    if let Some((item, opacity)) = outcome.picked {
+        (shared.on_pick)(item, opacity);
     }
     match outcome.result {
         Some(r) => r,
@@ -854,8 +888,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 struct Outcome {
     /// The message's result; `None` for the default handling.
     result: Option<LRESULT>,
-    /// A row was picked: tell the owner.
-    picked: Option<TrayItem>,
+    /// A row was picked: tell the owner, with the pin menu's opacity.
+    picked: Option<(TrayItem, Option<u8>)>,
     /// End the menu now, without its leave (a capture was picked).
     close_now: bool,
     /// Tell Narrator this, with this event.
@@ -872,6 +906,8 @@ fn menu_key(vk: u16) -> Option<TrayKey> {
         v if v == VK_RETURN.0 => TrayKey::Enter,
         v if v == VK_SPACE.0 => TrayKey::Space,
         v if v == VK_ESCAPE.0 => TrayKey::Escape,
+        v if v == VK_LEFT.0 => TrayKey::Left,
+        v if v == VK_RIGHT.0 => TrayKey::Right,
         v if v == VK_TAB.0 => {
             if key_down(VK_SHIFT.0) {
                 TrayKey::Up
@@ -939,7 +975,9 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
                 // SAFETY: a live, complete TRACKMOUSEEVENT for our window.
                 let _ = unsafe { TrackMouseEvent(&mut track) };
             }
-            if inner.menu.hover(Some(client_point(lp))) {
+            if inner.menu.dragging {
+                inner.menu.drag(client_point(lp))
+            } else if inner.menu.hover(Some(client_point(lp))) {
                 TrayResponse::Changed
             } else {
                 TrayResponse::None
@@ -956,10 +994,20 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             out.result = handled;
-            inner.menu.press(client_point(lp))
+            let r = inner.menu.press(client_point(lp));
+            if inner.menu.dragging {
+                // The slider's thumb follows the pointer past the menu's edges.
+                // SAFETY: our window, on this thread.
+                unsafe { SetCapture(hwnd) };
+            }
+            r
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             out.result = handled;
+            if inner.menu.dragging {
+                // SAFETY: releasing the mouse is harmless when this window does not hold it.
+                let _ = unsafe { ReleaseCapture() };
+            }
             inner.menu.release(client_point(lp))
         }
         WM_PAINT => {
@@ -988,9 +1036,20 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
                 TrayItem::NewScreenshot | TrayItem::NewRecording | TrayItem::TextExtractor => {
                     out.close_now = true;
                 }
-                TrayItem::OpenFacet | TrayItem::Settings | TrayItem::Quit => inner.leave(),
+                // The slider row: the menu stays open.
+                TrayItem::PinOpacity => {}
+                TrayItem::OpenFacet
+                | TrayItem::Settings
+                | TrayItem::Quit
+                | TrayItem::ClosePins
+                | TrayItem::PinCopy
+                | TrayItem::PinSaveAs
+                | TrayItem::PinEdit
+                | TrayItem::PinZoom100
+                | TrayItem::PinClose
+                | TrayItem::PinCloseAll => inner.leave(),
             }
-            out.picked = Some(item);
+            out.picked = Some((item, inner.menu.pin_opacity()));
         }
     }
     let now = inner.description();
@@ -1003,6 +1062,34 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
         out.describe = Some((now, event));
     }
     out
+}
+
+/// Where a pin's menu of `size` goes for a right-click at `at`, in the work area `work`, and
+/// whether it opens above the pointer: below and to the right of it, as Windows' context
+/// menus open, flipped up or left where there is no room; kept inside the work area.
+fn place_at_pointer(at: Point, size: snip_geometry::Size, work: Rect) -> (Rect, bool) {
+    let (w, h) = (size.w as i32, size.h as i32);
+    let left = if at.x + w <= work.right {
+        at.x
+    } else {
+        at.x - w
+    };
+    let (top, above) = if at.y + h <= work.bottom {
+        (at.y, false)
+    } else {
+        (at.y - h, true)
+    };
+    let left = left.min(work.right - w).max(work.left);
+    let top = top.min(work.bottom - h).max(work.top);
+    (
+        Rect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        },
+        above,
+    )
 }
 
 /// Whether a menu that never had the activation ends at a poll: the foreground moved to
@@ -1072,6 +1159,21 @@ mod tests {
         );
         assert!(!leaves_unactivated(false, false, false), "nothing happened");
         assert!(!leaves_unactivated(false, false, true));
+    }
+
+    #[test]
+    fn a_pin_menu_opens_below_right_of_the_pointer_and_flips_at_the_edges() {
+        let size = snip_geometry::Size { w: 240, h: 300 };
+        let work = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let (r, above) = place_at_pointer(Point { x: 100, y: 100 }, size, work);
+        assert_eq!((r.left, r.top, above), (100, 100, false));
+        let (r, above) = place_at_pointer(Point { x: 1800, y: 900 }, size, work);
+        assert_eq!((r.right, r.bottom, above), (1800, 900, true));
     }
 
     #[test]

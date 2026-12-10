@@ -277,9 +277,26 @@ impl Default for EditorOptions {
     }
 }
 
+/// What an editor window's "Pin to screen" pins ([`Editor::pin_source`]).
+pub struct PinSource {
+    /// The picture, on Core's graphics device.
+    pub image: Image,
+    /// The same picture in memory, for reading the pinned picture back.
+    pub picture: Arc<Bitmap>,
+    /// Its drawing.
+    pub drawing: snip_draw::Document,
+    /// The part pinned, in picture pixels: the crop, else the whole picture.
+    pub part: Rect,
+    /// Where that part shows on the screen now, physical pixels.
+    pub shown: Rect,
+}
+
 /// What an editor window asks Core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorRequest {
+    /// Pin the picture as it is now to the screen ("Pin to screen" in More, Ctrl+T); the
+    /// window stays open. Core reads it with [`Editor::pin_source`].
+    Pin,
     /// Open the screenshots folder ("Open screenshots folder" in More).
     OpenFolder,
     /// Open Facet's Settings ("Settings" in More).
@@ -999,6 +1016,40 @@ impl Editor {
     pub fn toast(&self) -> Option<String> {
         let s = self.state.try_borrow().ok()?;
         s.toast_shown().map(|t| t.message.text.to_string())
+    }
+
+    /// What "Pin to screen" pins: the picture on the graphics card, its drawing, the part
+    /// shown (the crop, else all of it, in picture pixels) and where that part is on the
+    /// screen now (physical pixels, as the view shows it at its zoom). `None` while the
+    /// window is busy or has no picture on the graphics card.
+    pub fn pin_source(&self) -> Option<PinSource> {
+        let s = self.state.try_borrow().ok()?;
+        let image = s.image.clone()?;
+        let part = s.markup.doc.crop().unwrap_or_else(|| s.full());
+        let view = s.view();
+        let corner = |x: i32, y: i32| {
+            view.point(PointF {
+                x: x as f32,
+                y: y as f32,
+            })
+        };
+        let (a, b) = (corner(part.left, part.top), corner(part.right, part.bottom));
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: our window; `origin` is a live local.
+        let _ = unsafe { ClientToScreen(s.hwnd, &mut origin) };
+        let shown = Rect {
+            left: origin.x + a.x.round() as i32,
+            top: origin.y + a.y.round() as i32,
+            right: origin.x + b.x.round() as i32,
+            bottom: origin.y + b.y.round() as i32,
+        };
+        Some(PinSource {
+            image,
+            picture: Arc::clone(&s.picture),
+            drawing: s.markup.doc.clone(),
+            part,
+            shown,
+        })
     }
 
     /// A copy of the drawing, for tests.
@@ -2270,6 +2321,10 @@ impl State {
                 self.finish_drag();
                 self.save_as();
             }
+            EditorKey::Pin => {
+                self.finish_drag();
+                self.requests.push(EditorRequest::Pin);
+            }
             EditorKey::Undo => self.history(true),
             EditorKey::Redo => self.history(false),
             EditorKey::Blur => {
@@ -2421,6 +2476,10 @@ impl State {
             ControlId::MoreSave => {
                 close(self);
                 self.save_over_file();
+            }
+            ControlId::MorePin => {
+                close(self);
+                self.requests.push(EditorRequest::Pin);
             }
             ControlId::MoreFolder => {
                 close(self);

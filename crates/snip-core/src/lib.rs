@@ -16,6 +16,7 @@ mod markup;
 mod notify;
 mod overlay_window;
 mod picker;
+mod pin;
 mod pointer_watch;
 mod preview_window;
 mod record_flow;
@@ -43,10 +44,11 @@ pub use command::{
     parse_command,
 };
 pub use editor::{MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, Zoom, window_size};
-pub use editor_window::{Editor, EditorOptions, EditorRequest};
+pub use editor_window::{Editor, EditorOptions, EditorRequest, PinSource};
 pub use ipc_server::{KeptIpc, answer, core_pipe_name, keep_ipc, request_for, start_ipc};
 pub use notify::{ClipNotice, Notice, Notifier, NotifierFactory, no_notifier, windows_notifier};
 pub use overlay_window::{CloseReason, Overlay, OverlayResult};
+pub use pin::{PinEvent, PinId, PinManager, PinOptions};
 pub use preview_window::Preview;
 pub use record_flow::{RecordRefusal, RecordSelection, start_recording};
 pub use snip_render::window::Toast;

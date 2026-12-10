@@ -51,7 +51,7 @@ const RECORD_LABELLED_DIP: f32 = 96.0;
 /// The markup toolbar of `kind`, its top-left at 0, 0.
 ///
 /// Overlay: Select, Pen, Highlighter, Eraser, Shapes, Blur | text tools | Undo, Redo |
-/// Copy, Save as, Discard [| Record]. Editor: Undo, Redo | Select, Pen, Highlighter,
+/// Pin, Copy, Save as, Discard [| Record]. Editor: Undo, Redo | Select, Pen, Highlighter,
 /// Eraser, Shapes, Blur | text tools | Crop | Colour picker | Zoom | Save as, Copy, More.
 /// The active tool is checked; Undo and Redo are disabled when there is nothing to undo or
 /// redo. Pen and highlighter carry their ink colour ([`Bar::ink`]). The text tools group
@@ -88,7 +88,12 @@ pub fn markup_toolbar(
     let drawing = vec![Select, Pen, Highlighter, Eraser, Shapes, Blur];
     let groups: Vec<Vec<ControlId>> = match kind {
         ToolbarKind::Overlay => {
-            let mut groups = vec![drawing, text, vec![Undo, Redo], vec![Copy, Save, Discard]];
+            let mut groups = vec![
+                drawing,
+                text,
+                vec![Undo, Redo],
+                vec![Pin, Copy, Save, Discard],
+            ];
             if record_action == RecordAction::Available {
                 groups.push(vec![RecordSelection]);
             }
@@ -235,6 +240,7 @@ mod tests {
                 ScanText,
                 Undo,
                 Redo,
+                Pin,
                 Copy,
                 Save,
                 Discard,
@@ -286,6 +292,7 @@ mod tests {
                 ScanText,
                 Undo,
                 Redo,
+                Pin,
                 Copy,
                 Save,
                 Discard,

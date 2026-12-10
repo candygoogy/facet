@@ -1,0 +1,988 @@
+//! One pin's window and its input: drag moves it, the wheel zooms around the pointer,
+//! Ctrl+wheel changes its opacity, a double-click or Esc closes it.
+//!
+//! A borderless, topmost tool window (no taskbar button, not in Alt+Tab) whose only content
+//! is the picture's DirectComposition visual ([`PinLayer`]). It is captured like any window.
+//! What the user does to it that the window cannot settle by itself (a close, a right-click,
+//! the pointer entering) goes into the manager's queue as a [`Note`].
+//!
+//! Its chrome (the frame at rest, the outline, close button and zoom label on hover) is a
+//! second window, owned by the pin's, left out of captures and click-through, made with the
+//! pin's window so a pin taken from the spare shows with its frame ([`ChromeWindow`]). The
+//! close button's clicks land in the pin's own window, which knows where the button is.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use snip_geometry::design::motion;
+use snip_geometry::{
+    PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen,
+    pin_opacity_step, pin_zoom_around, pin_zoom_step,
+};
+use snip_render::{ChromeLook, PinChrome, PinLayer, Renderer, pin_close_button};
+use snip_win::WinError;
+use tracing::warn;
+use windows::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
+    DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZEALL, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_SETCURSOR, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{PCWSTR, w};
+
+use super::{PinEvent, PinId};
+
+/// The window class.
+const CLASS: PCWSTR = w!("snip.pin");
+/// The chrome window's class.
+const CHROME_CLASS: PCWSTR = w!("snip.pinchrome");
+/// The window's name, read by Narrator.
+const NAME: PCWSTR = w!("Pinned screenshot");
+/// Timer id: the close's fade has played; the window can go.
+const TIMER_CLOSED: usize = 1;
+/// One notch of a mouse wheel.
+const WHEEL_DELTA: i32 = 120;
+/// `MK_CONTROL` in a wheel message's key state.
+const MK_CONTROL: usize = 0x0008;
+
+/// What a pin's window tells its manager.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Note {
+    /// For the manager's owner, as it is.
+    Event(PinEvent),
+    /// The close (and its fade) is over: the window can go or wait for reuse.
+    Gone(PinId),
+}
+
+/// The queue the windows write into and the manager reads.
+pub(super) type Notes = Rc<RefCell<VecDeque<Note>>>;
+
+/// The state of one pin window, shared by its [`PinWindow`] and its window procedure.
+pub(super) struct PinState {
+    pub(super) id: Cell<PinId>,
+    pub(super) layer: PinLayer,
+    /// The picture's size in pixels.
+    pub(super) picture: Cell<Size>,
+    pub(super) zoom: Cell<f32>,
+    /// In percent.
+    pub(super) opacity: Cell<u8>,
+    /// While the main button drags it.
+    grab: Cell<Option<Drag>>,
+    hovered: Cell<bool>,
+    /// Wheel movement short of a notch (high-resolution wheels), kept for the next.
+    wheel_rest: Cell<i32>,
+    /// A window of the pin's chrome that moves and sizes with it, in the same window call,
+    /// `margin` pixels larger each side ([`super::PinManager::set_follower`]).
+    pub(super) follower: Cell<Option<(HWND, i32)>>,
+    /// It is closing (or closed): it takes no more input.
+    pub(super) closing: Cell<bool>,
+    /// Windows' animation effects were on when it was made.
+    pub(super) animate: Cell<bool>,
+    /// It has the keyboard focus: its outline shows, 2 DIP.
+    focused: Cell<bool>,
+    /// The pointer is over the close button, and the main button went down on it.
+    button_hot: Cell<bool>,
+    button_down: Cell<bool>,
+    /// The chrome, made with the window (none only when it could not be made).
+    pub(super) chrome: RefCell<Option<ChromeWindow>>,
+    notes: Notes,
+}
+
+/// A pin's chrome window and what it shows.
+pub(super) struct ChromeWindow {
+    pub(super) hwnd: HWND,
+    pub(super) layer: PinChrome,
+}
+
+impl Drop for ChromeWindow {
+    fn drop(&mut self) {
+        // SAFETY: our window, on this thread; a window already gone with its owner only
+        // makes the call fail.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+impl PinState {
+    fn note(&self, event: PinEvent) {
+        self.notes.borrow_mut().push_back(Note::Event(event));
+    }
+}
+
+/// A pin window and its state. Dropping it destroys the window.
+pub(super) struct PinWindow {
+    pub(super) hwnd: HWND,
+    pub(super) state: Rc<PinState>,
+}
+
+impl PinWindow {
+    /// Makes a hidden pin window with its DirectComposition layer, ready for a picture.
+    pub(super) fn new(renderer: &Renderer, notes: &Notes, animate: bool) -> Result<Self, WinError> {
+        let hwnd = create_window()?;
+        let layer = match renderer.for_pin_window(hwnd.0 as isize) {
+            Ok(l) => l,
+            Err(e) => {
+                // SAFETY: the window made above, on this thread, with no state attached.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return Err(e);
+            }
+        };
+        let look = ChromeLook {
+            animate,
+            ..current_look()
+        };
+        let chrome = make_chrome(renderer, &layer, hwnd, scale_of(hwnd), look)
+            .inspect_err(|e| warn!("pin: cannot make its chrome ahead: {e}"))
+            .ok();
+        let state = Rc::new(PinState {
+            id: Cell::new(PinId(0)),
+            layer,
+            picture: Cell::new(Size::default()),
+            zoom: Cell::new(1.0),
+            opacity: Cell::new(100),
+            grab: Cell::new(None),
+            hovered: Cell::new(false),
+            wheel_rest: Cell::new(0),
+            follower: Cell::new(None),
+            closing: Cell::new(false),
+            animate: Cell::new(animate),
+            focused: Cell::new(false),
+            button_hot: Cell::new(false),
+            button_down: Cell::new(false),
+            chrome: RefCell::new(chrome),
+            notes: Rc::clone(notes),
+        });
+        // The window procedure holds one count of the state until WM_NCDESTROY.
+        let raw = Rc::into_raw(Rc::clone(&state));
+        // SAFETY: our window, on this thread; the pointer is taken back in WM_NCDESTROY.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
+        Ok(PinWindow { hwnd, state })
+    }
+
+    /// Readies a window for a new pin `id` of `picture` pixels: 100 %, opaque, input on.
+    pub(super) fn reset(&self, id: PinId, picture: Size, animate: bool) {
+        let s = &self.state;
+        s.id.set(id);
+        s.picture.set(picture);
+        s.zoom.set(1.0);
+        s.opacity.set(100);
+        s.grab.set(None);
+        s.hovered.set(false);
+        s.wheel_rest.set(0);
+        s.follower.set(None);
+        s.closing.set(false);
+        s.animate.set(animate);
+        s.focused.set(false);
+        s.button_hot.set(false);
+        s.button_down.set(false);
+        set_click_through(self.hwnd, false);
+    }
+
+    /// Puts the window at `rect` on the virtual desktop and shows it without taking the
+    /// focus: on top of every topmost window, or directly under `below` (our own window).
+    pub(super) fn show_at(&self, rect: Rect, below: Option<HWND>, show: bool) {
+        let after = below.unwrap_or(HWND_TOPMOST);
+        let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+        // SAFETY: our window; plain values.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(after),
+                rect.left,
+                rect.top,
+                rect.width() as i32,
+                rect.height() as i32,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | visibility,
+            )
+        };
+    }
+
+    /// Hides the window and lets go of its picture, for reuse.
+    pub(super) fn park(&self) {
+        if let Some(c) = self.state.chrome.borrow().as_ref() {
+            let _ = c.layer.hide_now();
+            // SAFETY: our window, on this thread.
+            let _ = unsafe { ShowWindow(c.hwnd, SW_HIDE) };
+        }
+        self.state.follower.set(None);
+        // SAFETY: our window, on this thread.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        if let Err(e) = self
+            .state
+            .layer
+            .clear()
+            .and_then(|()| self.state.layer.commit())
+        {
+            warn!("pin: cannot clear a window for reuse: {e}");
+        }
+    }
+
+    /// The window's rect on the virtual desktop.
+    pub(super) fn rect(&self) -> Rect {
+        window_rect(self.hwnd)
+    }
+}
+
+impl Drop for PinWindow {
+    fn drop(&mut self) {
+        // SAFETY: our window, on this thread; WM_NCDESTROY lets go of the state's count.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+/// Starts closing the pin of `hwnd`'s state: gone for input at once, then a fade of
+/// [`motion::FAST_MS`] played by the compositor (or nothing, with animations off), after
+/// which [`Note::Gone`] tells the manager.
+pub(super) fn start_close(hwnd: HWND, s: &PinState) {
+    if s.closing.replace(true) {
+        return;
+    }
+    set_click_through(hwnd, true);
+    s.grab.set(None);
+    // SAFETY: releasing the mouse is harmless when this window does not hold it.
+    let _ = unsafe { ReleaseCapture() };
+    let id = s.id.get();
+    s.note(PinEvent::Closing(id));
+    s.button_hot.set(false);
+    s.button_down.set(false);
+    if let Some(c) = s.chrome.borrow().as_ref() {
+        let _ = c.layer.hide_now();
+    }
+    if s.animate.get() {
+        let size = window_rect(hwnd).size();
+        let opacity = f32::from(s.opacity.get()) / 100.0;
+        let faded = s
+            .layer
+            .fade_out(size, opacity)
+            .and_then(|()| s.layer.commit());
+        // A grace frame or two after the curve, so its last frame has shown.
+        let ms = motion::FAST_MS as u32 + 17;
+        // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it.
+        if faded.is_ok() && unsafe { SetTimer(Some(hwnd), TIMER_CLOSED, ms, None) } != 0 {
+            return;
+        }
+    }
+    let _ = s.layer.commit();
+    hide_windows(hwnd, s);
+    s.notes.borrow_mut().push_back(Note::Gone(id));
+}
+
+/// Hides the pin's window and its chrome's (whose frame would stay without it).
+fn hide_windows(hwnd: HWND, s: &PinState) {
+    // SAFETY: our windows, on this thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        if let Some(c) = s.chrome.borrow().as_ref() {
+            let _ = ShowWindow(c.hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// The chrome shows what the pin's state asks: the outline while it is hovered or has the
+/// focus, the close button while it is hovered, the button's own hover and press. Shown
+/// from the next commit.
+pub(super) fn sync_chrome(s: &PinState) {
+    let chrome = s.chrome.borrow();
+    let Some(c) = chrome.as_ref() else { return };
+    if s.closing.get() {
+        return;
+    }
+    let hovered = s.hovered.get() || s.grab.get().is_some();
+    let shown = c
+        .layer
+        .set_focused(s.focused.get())
+        .and_then(|()| c.layer.show(hovered || s.focused.get(), hovered))
+        .and_then(|()| {
+            c.layer
+                .button_state(s.button_hot.get(), s.button_down.get())
+        });
+    if let Err(e) = shown {
+        warn!("pin: cannot show its chrome: {e}");
+    }
+}
+
+/// The chrome's look now: Windows' theme and accent, and the pin's animation setting.
+pub(super) fn chrome_look(s: &PinState) -> ChromeLook {
+    ChromeLook {
+        animate: s.animate.get(),
+        ..current_look()
+    }
+}
+
+/// Windows' theme and accent now, animated.
+fn current_look() -> ChromeLook {
+    let dark = snip_win::is_dark_mode();
+    ChromeLook {
+        dark,
+        accent: snip_win::accent_color_for_theme(dark),
+        animate: true,
+    }
+}
+
+/// Makes the chrome of the pin window `pin` (whose layer is `layer`): its window, owned by
+/// the pin's and hidden, and what it shows, at `scale` percent in `look`.
+pub(super) fn make_chrome(
+    renderer: &Renderer,
+    layer: &PinLayer,
+    pin: HWND,
+    scale: u32,
+    look: ChromeLook,
+) -> Result<ChromeWindow, WinError> {
+    let hwnd = create_chrome_window()?;
+    set_owner(hwnd, pin);
+    match renderer.pin_chrome(layer, hwnd.0 as isize, scale, look) {
+        Ok(layer) => Ok(ChromeWindow { hwnd, layer }),
+        Err(e) => {
+            // SAFETY: the window made above, on this thread.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            Err(e)
+        }
+    }
+}
+
+/// The window's scale, in percent.
+pub(super) fn scale_of(hwnd: HWND) -> u32 {
+    // SAFETY: a plain query; a bad handle gives 0.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    (dpi * 100 + 48) / 96
+}
+
+/// The close button's place in the pin window, while the chrome shows it.
+fn close_button(hwnd: HWND, s: &PinState) -> Option<Rect> {
+    if s.chrome.borrow().is_none() || s.closing.get() {
+        return None;
+    }
+    Some(pin_close_button(window_rect(hwnd).size(), scale_of(hwnd)))
+}
+
+/// The pointer is at `client` in the pin: the close button lights or goes dark.
+fn track_button(hwnd: HWND, s: &PinState, client: Option<Point>) {
+    let hot = match (client, close_button(hwnd, s)) {
+        (Some(p), Some(b)) => s.grab.get().is_none() && b.contains(p),
+        _ => false,
+    };
+    if s.button_hot.replace(hot) != hot {
+        sync_chrome(s);
+        let _ = s.layer.commit();
+    }
+}
+
+/// Makes the chrome window of the pin window `owner`: owned by it (always just above
+/// it), click-through, never activated, left out of captures, hidden.
+pub(super) fn create_chrome_window() -> Result<HWND, WinError> {
+    // SAFETY: no module name: the handle of this program, which is never freed.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| WinError::new("pin: GetModuleHandleW", e.code().0))?;
+    let instance = HINSTANCE::from(module);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(chrome_wndproc),
+        hInstance: instance,
+        lpszClassName: CHROME_CLASS,
+        ..Default::default()
+    };
+    // SAFETY: `wc` is complete and its strings are static.
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        let e = windows::core::Error::from_thread();
+        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(WinError::new("pin: RegisterClassExW (chrome)", e.code().0));
+        }
+    }
+    // SAFETY: the class is registered; its strings are static.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE,
+            CHROME_CLASS,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .map_err(|e| WinError::new("pin: CreateWindowExW (chrome)", e.code().0))?;
+    // SAFETY: our window; plain values.
+    let _ = unsafe {
+        SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0),
+            255,
+            LWA_ALPHA,
+        )
+    };
+    snip_win::leave_out_of_captures(hwnd);
+    Ok(hwnd)
+}
+
+/// Owns `chrome` by `owner`, so it stays just above the pin (and goes with it).
+pub(super) fn set_owner(chrome: HWND, owner: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::GWLP_HWNDPARENT;
+    // SAFETY: our windows, on this thread; a popup's "parent" slot is its owner.
+    unsafe { SetWindowLongPtrW(chrome, GWLP_HWNDPARENT, owner.0 as isize) };
+}
+
+/// The chrome window's procedure: it shows only, and takes no input.
+extern "system" fn chrome_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCCALCSIZE => LRESULT(0),
+        // SAFETY: the default handling of our own window's message.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Shows the chrome window round the pin at `pin` (its window rect), `margin` larger each
+/// side, without taking the focus: just above the pin, as its owner keeps it.
+pub(super) fn show_chrome_at(chrome: HWND, pin: Rect, margin: i32, show: bool) {
+    let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    // SAFETY: our window; plain values.
+    let _ = unsafe {
+        SetWindowPos(
+            chrome,
+            None,
+            pin.left - margin,
+            pin.top - margin,
+            pin.width() as i32 + 2 * margin,
+            pin.height() as i32 + 2 * margin,
+            SWP_NOACTIVATE | SWP_NOZORDER | visibility,
+        )
+    };
+}
+
+/// Zooms the pin `notches` wheel notches around `anchor` (on the virtual desktop): the
+/// window resizes about the pointer and the picture scales with it in the same turn.
+pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
+    let zoom = pin_zoom_step(s.zoom.get(), notches);
+    set_zoom(hwnd, s, zoom, anchor);
+}
+
+/// Sets the pin's zoom to `zoom` around `anchor`.
+pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
+    if zoom == s.zoom.get() {
+        return;
+    }
+    let rect = pin_zoom_around(window_rect(hwnd), s.picture.get(), zoom, anchor);
+    s.zoom.set(zoom);
+    if let Err(e) = s.layer.set_zoom(zoom) {
+        warn!("pin: cannot zoom: {e}");
+    }
+    if let Some(c) = s.chrome.borrow().as_ref() {
+        // Laid out for the new size before the commit, so the outline moves with it.
+        let _ = c
+            .layer
+            .layout(None, rect.size(), scale_of(hwnd), chrome_look(s));
+    }
+    place(hwnd, s, rect, true);
+    if let Err(e) = s.layer.commit() {
+        warn!("pin: cannot show the zoom: {e}");
+    }
+    s.note(PinEvent::Zoomed {
+        id: s.id.get(),
+        zoom,
+        rect,
+    });
+}
+
+/// Changes the pin's opacity `notches` steps.
+pub(super) fn opacity_by(s: &PinState, notches: i32) {
+    set_opacity(s, pin_opacity_step(s.opacity.get(), notches));
+}
+
+/// Sets the pin's opacity, in percent.
+pub(super) fn set_opacity(s: &PinState, percent: u8) {
+    if percent == s.opacity.get() {
+        return;
+    }
+    s.opacity.set(percent);
+    let shown = s
+        .layer
+        .set_opacity(f32::from(percent) / 100.0)
+        .and_then(|()| s.layer.commit());
+    if let Err(e) = shown {
+        warn!("pin: cannot change its opacity: {e}");
+    }
+    s.note(PinEvent::Opacity {
+        id: s.id.get(),
+        percent,
+    });
+}
+
+/// After a display change: moves the pin onto the nearest monitor, at once, if too little
+/// of it is left on any. True when it moved.
+pub(super) fn keep_on_screen(hwnd: HWND, s: &PinState) -> bool {
+    snip_win::invalidate_monitors_cache();
+    let Ok(layout) = snip_win::monitors() else {
+        return false;
+    };
+    let monitors: Vec<(Rect, u32)> = layout
+        .monitors()
+        .iter()
+        .map(|m| (m.bounds, m.scale_percent))
+        .collect();
+    let Some(rect) = pin_keep_on_screen(window_rect(hwnd), &monitors) else {
+        return false;
+    };
+    place(hwnd, s, rect, false);
+    s.note(PinEvent::Moved {
+        id: s.id.get(),
+        rect,
+    });
+    true
+}
+
+/// The window procedure.
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: GWLP_USERDATA holds the pointer `PinWindow::new` stored, alive until
+    // WM_NCDESTROY takes it back; zero before.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PinState;
+    if msg == WM_NCDESTROY {
+        if !raw.is_null() {
+            // SAFETY: the pointer from `Rc::into_raw`, taken back once.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Rc::from_raw(raw));
+            }
+        }
+        // SAFETY: the default handling of our own window's message.
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    if raw.is_null() {
+        // SAFETY: as above.
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    // SAFETY: alive until WM_NCDESTROY (above); a count is taken for this call, as the
+    // procedure may be re-entered by the calls it makes.
+    let s = unsafe {
+        Rc::increment_strong_count(raw);
+        Rc::from_raw(raw)
+    };
+    match handle(hwnd, &s, msg, wp, lp) {
+        Some(r) => r,
+        // SAFETY: as above.
+        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// A message's own handling; `None` for the default.
+fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let id = s.id.get();
+    match msg {
+        // The client area is the whole window.
+        WM_NCCALCSIZE => Some(LRESULT(0)),
+        WM_NCHITTEST => Some(LRESULT(if s.closing.get() {
+            HTTRANSPARENT as isize
+        } else {
+            HTCLIENT as isize
+        })),
+        WM_SETCURSOR if s.button_hot.get() && (lp.0 & 0xffff) as u32 == HTCLIENT => {
+            // The arrow over the close button; the move pointer elsewhere (the class's).
+            // SAFETY: a system cursor; no module.
+            if let Ok(arrow) = unsafe { LoadCursorW(None, IDC_ARROW) } {
+                // SAFETY: a plain call with a system cursor.
+                unsafe { SetCursor(Some(arrow)) };
+            }
+            Some(LRESULT(1))
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !s.closing.get() && s.button_hot.get() => {
+            // The close button takes the press; it closes the pin when let go over it.
+            s.button_down.set(true);
+            // SAFETY: our window, on this thread.
+            unsafe { SetCapture(hwnd) };
+            sync_chrome(s);
+            let _ = s.layer.commit();
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP if s.button_down.get() => {
+            s.button_down.set(false);
+            // SAFETY: releasing the mouse is harmless when this window does not hold it.
+            let _ = unsafe { ReleaseCapture() };
+            let over = close_button(hwnd, s).is_some_and(|b| b.contains(client_point(lp)));
+            if over {
+                start_close(hwnd, s);
+            } else {
+                sync_chrome(s);
+                let _ = s.layer.commit();
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN if !s.closing.get() => {
+            // What the drag needs, worked out once rather than at every move.
+            let desktop = snip_win::monitors()
+                .map(|l| l.virtual_bounds())
+                .unwrap_or_else(|_| window_rect(hwnd));
+            // SAFETY: our window.
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            s.grab.set(Some(Drag {
+                at: client_point(lp),
+                desktop,
+                keep: dip_to_px(PIN_GRAB_DIP as f32, (dpi * 100 + 48) / 96),
+            }));
+            // SAFETY: our window, on this thread.
+            unsafe { SetCapture(hwnd) };
+            Some(LRESULT(0))
+        }
+        WM_MOUSEMOVE => {
+            if !s.hovered.get() && !s.closing.get() {
+                s.hovered.set(true);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: `tme` is a live local, filled in.
+                let _ = unsafe { TrackMouseEvent(&mut tme) };
+                s.note(PinEvent::HoverEnter(id));
+                sync_chrome(s);
+                let _ = s.layer.commit();
+            }
+            if let Some(drag) = s.grab.get() {
+                drag_to(hwnd, s, drag, client_point(lp));
+            } else if !s.button_down.get() {
+                track_button(hwnd, s, Some(client_point(lp)));
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            end_drag(hwnd, s);
+            // SAFETY: releasing the mouse is harmless when this window does not hold it.
+            let _ = unsafe { ReleaseCapture() };
+            Some(LRESULT(0))
+        }
+        WM_CAPTURECHANGED => {
+            end_drag(hwnd, s);
+            if s.button_down.replace(false) {
+                sync_chrome(s);
+                let _ = s.layer.commit();
+            }
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            s.button_hot.set(false);
+            if s.hovered.replace(false) {
+                s.note(PinEvent::HoverLeave(id));
+                sync_chrome(s);
+                let _ = s.layer.commit();
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDBLCLK => {
+            start_close(hwnd, s);
+            Some(LRESULT(0))
+        }
+        WM_MOUSEWHEEL if !s.closing.get() => {
+            let delta = i32::from((wp.0 >> 16) as u16 as i16);
+            let rest = s.wheel_rest.get() + delta;
+            let notches = rest / WHEEL_DELTA;
+            s.wheel_rest.set(rest % WHEEL_DELTA);
+            if notches != 0 {
+                if wp.0 & MK_CONTROL != 0 {
+                    opacity_by(s, notches);
+                } else {
+                    zoom_by(hwnd, s, notches, screen_point(lp));
+                }
+            }
+            Some(LRESULT(0))
+        }
+        WM_CONTEXTMENU if !s.closing.get() => {
+            // From the keyboard (Shift+F10, the menu key) the point is (-1, -1): the menu
+            // opens near the pin's top-left corner.
+            let at = screen_point(lp);
+            let at = if at.x == -1 && at.y == -1 {
+                let r = window_rect(hwnd);
+                Point {
+                    x: r.left + 12,
+                    y: r.top + 12,
+                }
+            } else {
+                at
+            };
+            s.note(PinEvent::ContextMenu { id, at });
+            Some(LRESULT(0))
+        }
+        WM_KEYDOWN if !s.closing.get() => {
+            if wp.0 == usize::from(VK_ESCAPE.0) {
+                start_close(hwnd, s);
+            } else {
+                s.note(PinEvent::Key {
+                    id,
+                    vk: wp.0 as u16,
+                    ctrl: key_down(VK_CONTROL.0),
+                    shift: key_down(VK_SHIFT.0),
+                });
+            }
+            Some(LRESULT(0))
+        }
+        WM_SETFOCUS => {
+            s.focused.set(true);
+            sync_chrome(s);
+            let _ = s.layer.commit();
+            s.note(PinEvent::Focus { id, focused: true });
+            Some(LRESULT(0))
+        }
+        WM_KILLFOCUS => {
+            s.focused.set(false);
+            sync_chrome(s);
+            let _ = s.layer.commit();
+            s.note(PinEvent::Focus { id, focused: false });
+            Some(LRESULT(0))
+        }
+        // The picture's pixels are the truth: a pin keeps its size in physical pixels on a
+        // monitor of another scale (the suggested rect is not taken); only the chrome
+        // follows the new scale.
+        // The spare window (no pin, or a closed one) only takes the default handling.
+        WM_DPICHANGED | WM_DISPLAYCHANGE if s.closing.get() || id.0 == 0 => None,
+        WM_DPICHANGED => {
+            let dpi = u32::from((wp.0 & 0xffff) as u16);
+            s.note(PinEvent::DpiChanged {
+                id,
+                scale_percent: (dpi * 100 + 48) / 96,
+            });
+            Some(LRESULT(0))
+        }
+        WM_DISPLAYCHANGE => {
+            keep_on_screen(hwnd, s);
+            None
+        }
+        WM_TIMER if wp.0 == TIMER_CLOSED => {
+            // SAFETY: our window's timer, on this thread.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLOSED) };
+            hide_windows(hwnd, s);
+            s.notes.borrow_mut().push_back(Note::Gone(id));
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+/// The drag ends; the place it ended at is news.
+fn end_drag(hwnd: HWND, s: &PinState) {
+    if s.grab.take().is_some() && !s.closing.get() {
+        s.note(PinEvent::Moved {
+            id: s.id.get(),
+            rect: window_rect(hwnd),
+        });
+    }
+}
+
+/// A drag of the pin by the main button.
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    /// Where the pointer holds the window, in the window.
+    at: Point,
+    /// The virtual desktop's bounds.
+    desktop: Rect,
+    /// How much of the pin stays on the desktop, in pixels.
+    keep: i32,
+}
+
+/// The pointer is at `client` in the window, which `drag` holds: the window moves so the
+/// point held is under the pointer again, keeping a part to grab on the desktop.
+fn drag_to(hwnd: HWND, s: &PinState, drag: Drag, client: Point) {
+    let r = window_rect(hwnd);
+    let moved = r.translate(client.x - drag.at.x, client.y - drag.at.y);
+    let to = pin_clamp_drag(moved, drag.desktop, drag.keep);
+    if to != r {
+        place(hwnd, s, to, false);
+    }
+}
+
+/// Moves the window to `rect` (and sizes it, with `resize`), keeping its Z order and the
+/// focus, with its follower ([`PinState::follower`]) in the same window call so both move
+/// in the same frame. A move alone is one cheap call: the content is DirectComposition's
+/// and moves with the window.
+fn place(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
+    let mut flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+    if !resize {
+        flags |= SWP_NOSIZE | SWP_NOSENDCHANGING;
+    }
+    let (w, h) = (rect.width() as i32, rect.height() as i32);
+    if let Some((follower, margin)) = s.follower.get() {
+        // SAFETY: our windows; plain values. A failed batch is let go of by Windows.
+        let moved = unsafe {
+            BeginDeferWindowPos(2)
+                .and_then(|d| DeferWindowPos(d, hwnd, None, rect.left, rect.top, w, h, flags))
+                .and_then(|d| {
+                    DeferWindowPos(
+                        d,
+                        follower,
+                        None,
+                        rect.left - margin,
+                        rect.top - margin,
+                        w + 2 * margin,
+                        h + 2 * margin,
+                        flags,
+                    )
+                })
+                .and_then(|d| EndDeferWindowPos(d))
+        };
+        if moved.is_ok() {
+            return;
+        }
+    }
+    // SAFETY: our window; plain values.
+    let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, w, h, flags) };
+}
+
+/// The window's rect on the virtual desktop; empty when it cannot be read.
+pub(super) fn window_rect(hwnd: HWND) -> Rect {
+    let mut r = RECT::default();
+    // SAFETY: `r` is a live local; a bad handle makes the call fail.
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return Rect::default();
+    }
+    Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+/// Lets clicks through the window (closing) or not.
+fn set_click_through(hwnd: HWND, on: bool) {
+    // SAFETY: our window; plain values.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let t = WS_EX_TRANSPARENT.0 as isize;
+        let next = if on { style | t } else { style & !t };
+        if next != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: a plain read of this thread's key state.
+    unsafe { GetKeyState(i32::from(vk)) < 0 }
+}
+
+/// A mouse message's point, in the window's client area.
+fn client_point(lp: LPARAM) -> Point {
+    Point {
+        x: i32::from(lp.0 as u16 as i16),
+        y: i32::from((lp.0 >> 16) as u16 as i16),
+    }
+}
+
+/// A wheel or context-menu message's point, on the virtual desktop.
+fn screen_point(lp: LPARAM) -> Point {
+    client_point(lp)
+}
+
+/// Of our windows `hwnds`, the one lowest in the Z order (`None` when there are none or
+/// none is found): a new pin goes directly under it, so under all of them.
+pub(super) fn lowest_of(hwnds: &[HWND]) -> Option<HWND> {
+    let mut lowest = None;
+    for &h in hwnds {
+        // Is any other one below `h`? Walk down from `h`.
+        let mut next = h;
+        let mut other_below = false;
+        // The topmost band is short; the walk stops there in practice.
+        for _ in 0..4096 {
+            // SAFETY: a plain query; a gone window ends the walk.
+            match unsafe { GetWindow(next, GW_HWNDNEXT) } {
+                Ok(n) if !n.is_invalid() => {
+                    if hwnds.contains(&n) {
+                        other_below = true;
+                        break;
+                    }
+                    next = n;
+                }
+                _ => break,
+            }
+        }
+        if !other_below {
+            lowest = Some(h);
+            break;
+        }
+    }
+    lowest
+}
+
+/// Makes a hidden pin window.
+fn create_window() -> Result<HWND, WinError> {
+    // SAFETY: no module name: the handle of this program, which is never freed.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| WinError::new("pin: GetModuleHandleW", e.code().0))?;
+    let instance = HINSTANCE::from(module);
+    // SAFETY: a system cursor; no module.
+    let cursor = unsafe { LoadCursorW(None, IDC_SIZEALL) }.unwrap_or_default();
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(wndproc),
+        hInstance: instance,
+        hCursor: cursor,
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    // SAFETY: `wc` is complete and its strings are static.
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        let e = windows::core::Error::from_thread();
+        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(WinError::new("pin: RegisterClassExW", e.code().0));
+        }
+    }
+    // SAFETY: the class is registered; its strings are static. The state is attached
+    // after creation.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED,
+            CLASS,
+            NAME,
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .map_err(|e| WinError::new("pin: CreateWindowExW", e.code().0))?;
+    // A layered window shows nothing until its opacity is set; the pin's own opacity is
+    // the compositor's ([`PinLayer::set_opacity`]), so this stays opaque. Layered, so it can
+    // let clicks through while it closes.
+    // SAFETY: our window; plain values.
+    let _ = unsafe {
+        SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0),
+            255,
+            LWA_ALPHA,
+        )
+    };
+    Ok(hwnd)
+}

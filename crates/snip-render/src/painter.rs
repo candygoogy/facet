@@ -2274,6 +2274,70 @@ impl<'a> Painter<'a> {
         drop(ManuallyDrop::into_inner(params.geometricMask));
     }
 
+    /// Paints with `f`, keeping only the pixels whose centres lie inside the polygon
+    /// through `points` (closed, even-odd, hard edges): the pixels a Freeform selection's
+    /// mask keeps. Fewer than three points: `f` paints unclipped. Should the shape fail, `f`
+    /// paints unclipped and [`Painter::finish`] reports it.
+    pub fn clip_polygon(&mut self, points: &[PointF], f: impl FnOnce(&mut Painter<'a>)) {
+        let [first, rest @ ..] = points else {
+            f(self);
+            return;
+        };
+        if rest.len() < 2 {
+            f(self);
+            return;
+        }
+        let res = &self.target.res;
+        // SAFETY: the geometry is closed before it is used; each stack chunk outlives the
+        // `AddLines` call that reads it.
+        let shape: windows::core::Result<ID2D1Geometry> = unsafe {
+            res.factory.CreatePathGeometry().and_then(|geometry| {
+                let sink = geometry.Open()?;
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
+                add_lines_chunked(&sink, rest);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                Ok(geometry.into())
+            })
+        };
+        let shape = match shape {
+            Ok(s) => s,
+            Err(e) => {
+                self.fail(win("render: clip_polygon")(e));
+                f(self);
+                return;
+            }
+        };
+        let everywhere = RectF {
+            left: f32::MIN,
+            top: f32::MIN,
+            right: f32::MAX,
+            bottom: f32::MAX,
+        };
+        let mut params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rect(everywhere),
+            geometricMask: ManuallyDrop::new(Some(shape)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+            maskTransform: Default::default(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        params.maskTransform.M11 = 1.0;
+        params.maskTransform.M22 = 1.0;
+        // SAFETY: pushed and popped around `f`; the layer keeps its own reference to the
+        // shape while it is pushed.
+        unsafe { self.target.res.ctx.PushLayer(&params, None) };
+        self.layers += 1;
+        f(self);
+        self.layers -= 1;
+        // SAFETY: pops the layer pushed above.
+        unsafe { self.target.res.ctx.PopLayer() };
+        // The shape was only lent to the parameters; this releases it.
+        drop(ManuallyDrop::into_inner(params.geometricMask));
+    }
+
     /// The width in pixels that [`Painter::text`] gives `s` in `style`; 0 when it cannot be
     /// measured (reported by [`Painter::finish`]).
     pub fn text_width(&mut self, s: &str, style: &TextStyle) -> f32 {

@@ -48,6 +48,7 @@ fn overlay_toolbar_order() {
             Blur,
             Undo,
             Redo,
+            Pin,
             Copy,
             Save,
             Discard

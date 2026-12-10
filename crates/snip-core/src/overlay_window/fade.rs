@@ -58,6 +58,7 @@ impl State {
         let restore_now = !matches!(
             result,
             OverlayResult::Copy(..)
+                | OverlayResult::Pin(..)
                 | OverlayResult::ColorCopied { .. }
                 | OverlayResult::TextCopied { .. }
         );

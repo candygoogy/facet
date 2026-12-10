@@ -56,6 +56,8 @@ pub fn access_keys(id: ControlId) -> Option<&'static str> {
         ControlId::Redo => Some("R"),
         ControlId::RecordSelection => Some("V"),
         ControlId::Copy => Some("C"),
+        // Facet's own: P is Shapes', so Pin's second letter.
+        ControlId::Pin => Some("I"),
         _ => None,
     }
 }

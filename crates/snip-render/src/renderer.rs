@@ -208,7 +208,7 @@ impl DeviceState {
         self.lost.set(true);
     }
 
-    fn check(&self) -> Result<(), WinError> {
+    pub(crate) fn check(&self) -> Result<(), WinError> {
         if self.is_lost() { Err(lost()) } else { Ok(()) }
     }
 }
@@ -414,7 +414,7 @@ impl Renderer {
     }
 
     /// The device now (it changes when [`Renderer::recover_if_lost`] makes a new one).
-    fn dev(&self) -> Rc<DeviceState> {
+    pub(crate) fn dev(&self) -> Rc<DeviceState> {
         Rc::clone(&self.dev.borrow())
     }
 
@@ -926,7 +926,7 @@ impl Renderer {
     }
 
     /// A new device context set up for painting in physical pixels.
-    fn context(&self) -> Result<ID2D1DeviceContext, WinError> {
+    pub(crate) fn context(&self) -> Result<ID2D1DeviceContext, WinError> {
         // SAFETY: plain calls on live objects.
         unsafe {
             let ctx = self
@@ -939,6 +939,26 @@ impl Renderer {
             ctx.SetTextRenderingParams(&self.text_params);
             Ok(ctx)
         }
+    }
+
+    /// A target that paints into `surface` with `ctx`, `size` pixels: its own bitmap is a
+    /// stand-in, never shown, as the context paints into the surface only between a
+    /// painting's begin and end.
+    pub(crate) fn surface_target(
+        &self,
+        ctx: ID2D1DeviceContext,
+        size: Size,
+        surface: SurfaceLayer,
+    ) -> Result<Target, WinError> {
+        let stand_in = new_bitmap(
+            &ctx,
+            Size { w: 1, h: 1 },
+            D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1_ALPHA_MODE_PREMULTIPLIED,
+        )?;
+        let mut t = self.target(ctx, size, stand_in, None)?;
+        t.surface = Some(surface);
+        Ok(t)
     }
 
     fn target(
@@ -1193,16 +1213,16 @@ fn d2d_rect(r: RectF) -> D2D_RECT_F {
 /// A target painted into a DirectComposition surface (the picture layer of
 /// [`Renderer::for_layered_window`]): one buffer, shown from the commit that follows each
 /// painting. A surface has no frame statistics and cannot be read back.
-struct SurfaceLayer {
+pub(crate) struct SurfaceLayer {
     /// The window's layers' device, whose commit shows the surface.
-    device: IDCompositionDevice,
+    pub(crate) device: IDCompositionDevice,
     /// The visual whose content the surface is.
-    visual: IDCompositionVisual,
-    surface: IDCompositionSurface,
+    pub(crate) visual: IDCompositionVisual,
+    pub(crate) surface: IDCompositionSurface,
     /// While a painting is under way (from [`Target::begin`] to the painter's end), where
     /// the surface's pixels are in the DXGI surface it paints into (DirectComposition may
     /// keep several surfaces in one).
-    drawing: Option<RectF>,
+    pub(crate) drawing: Option<RectF>,
 }
 
 impl SurfaceLayer {
@@ -1608,7 +1628,7 @@ impl Layers {
 
 /// `visual` at `opacity` through `effect`, or with no effect at all when fully opaque, which
 /// costs the compositor nothing.
-fn set_opacity(
+pub(crate) fn set_opacity(
     visual: &IDCompositionVisual,
     effect: &IDCompositionEffectGroup,
     opacity: f32,
@@ -1714,7 +1734,9 @@ fn bind_swap_chain(
 
 /// A picture on the device, ready to draw with [`Painter::bitmap`].
 ///
-/// Belongs to the device it was made on; after [`Renderer::recover`] make it again.
+/// Belongs to the device it was made on; after [`Renderer::recover`] make it again. A clone
+/// is another handle to the same picture on the device, not a copy of its pixels.
+#[derive(Clone)]
 pub struct Image {
     pub(crate) bitmap: ID2D1Bitmap1,
     size: Size,
@@ -2563,7 +2585,7 @@ impl Drop for ReadBack {
 /// An animation's begin time, `frames_ago` compositor frames before `now` (both in the
 /// compositor's time, `freq` ticks a second) at the composition rate `rate` (numerator,
 /// denominator, frames a second); `now` when the rate is unknown.
-fn begin_time(now: i64, freq: i64, rate: (u32, u32), frames_ago: u32) -> i64 {
+pub(crate) fn begin_time(now: i64, freq: i64, rate: (u32, u32), frames_ago: u32) -> i64 {
     let (num, den) = rate;
     if frames_ago == 0 || num == 0 || freq <= 0 {
         return now;

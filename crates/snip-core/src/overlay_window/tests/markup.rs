@@ -542,3 +542,35 @@ fn unified_overlay_allows_scan_text_then_copy_or_record_without_switching_modes(
         )) if zone == rect(200, 200, 801, 601)
     ));
 }
+
+/// Pin to screen: the Pin button and Ctrl+T pin the standing selection with its drawing,
+/// never as a copy.
+#[test]
+fn pin_button_and_ctrl_t_pin_the_selection() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_unified_overlay(true);
+    for by_key in [false, true] {
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show(frozen, Vec::new(), Mode::Rectangle, false)
+            .unwrap();
+        settle_frames(&mut overlay);
+        overlay.state.borrow_mut().on_down(at(200, 200));
+        overlay.state.borrow_mut().on_move(at(600, 400), true);
+        overlay.state.borrow_mut().on_up(at(600, 400));
+        settle_frames(&mut overlay);
+        assert!(overlay.take_result().is_none());
+        if by_key {
+            assert!(overlay.state.borrow_mut().on_key(u16::from(b'T'), CTRL));
+        } else {
+            click_button(&mut overlay, ControlId::Pin);
+        }
+        assert!(
+            matches!(
+                overlay.take_result(),
+                Some((OverlayResult::Pin(Region::Rect(r), _), _)) if r == rect(200, 200, 601, 401)
+            ),
+            "by key: {by_key}"
+        );
+    }
+}

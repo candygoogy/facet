@@ -25,6 +25,8 @@ mod painter;
     reason = "test support: a failed picture comparison fails the test"
 )]
 mod picture_test;
+mod pin_chrome;
+mod pin_layer;
 mod renderer;
 pub mod window;
 
@@ -114,11 +116,13 @@ pub use draw::{
     paint_selection_frame,
 };
 pub use easing::{
-    CubicCurve, CubicPiece, accelerate, cubic_bezier, decelerate, decelerate_inverse, move_curve,
-    open, open_curve, open_inverse, snipping_dim, snipping_dim_curve, snipping_reveal,
+    CubicCurve, CubicPiece, accelerate, accelerate_curve, cubic_bezier, decelerate,
+    decelerate_inverse, move_curve, open, open_curve, open_inverse, snipping_dim,
+    snipping_dim_curve, snipping_reveal,
 };
 pub use flatten::{
-    Flattening, flatten, flatten_image, flatten_parts, start_flatten_image, start_flatten_parts,
+    Flattening, flatten, flatten_image, flatten_parts, paint_capture, start_flatten_image,
+    start_flatten_parts,
 };
 pub use overlay::{
     Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, MarkupView,
@@ -130,6 +134,8 @@ pub use overlay::{
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 #[cfg(feature = "test-support")]
 pub use picture_test::{assert_picture, write_picture};
+pub use pin_chrome::{ChromeLook, PinChrome, pin_chrome_margin, pin_close_button};
+pub use pin_layer::PinLayer;
 pub use renderer::{
     Backend, CompositorClock, Image, Layers, MarksSet, PictureLayer, ReadBack, Renderer,
     SwapSample, Target,

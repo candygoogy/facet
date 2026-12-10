@@ -26,6 +26,7 @@ fn menu_picture(dark: bool, paused: bool, lit: TrayItem) -> Bitmap {
             screenshot_keys: keys("S"),
             record_keys: Vec::new(),
             text_keys: keys("T"),
+            ..TrayMenuContent::default()
         },
         100,
     );

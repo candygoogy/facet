@@ -211,6 +211,17 @@ pub fn open_curve(seconds: f64) -> CubicCurve {
     )
 }
 
+/// [`accelerate`] (`cubic-bezier(0.7, 0, 1, 0.5)`, things leaving) played over `seconds`,
+/// as cubic pieces in time for the compositor to animate.
+pub fn accelerate_curve(seconds: f64) -> CubicCurve {
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::ACCELERATE;
+    bezier_curve(
+        [f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2)],
+        seconds,
+        DIM_PIECES,
+    )
+}
+
 /// The easing curve `cubic-bezier(p)` over `seconds` as `pieces` Hermite pieces. The pieces
 /// split the Bézier's own parameter evenly, so they are short in time where the curve turns
 /// fast. `p`'s x coordinates must lie in 0..=1 and not both be 0 (the slope at the ends must
