@@ -11,7 +11,9 @@ use gpui::{
     Anchor, AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, SharedString, Styled as _, div,
 };
-use snip_settings::{ImageFormat, MagnifierMode, ModeName, PickerCopyFormat, Settings, StartTool};
+use snip_settings::{
+    ImageFormat, MagnifierMode, ModeName, PickerCopyFormat, RectangleZones, Settings, StartTool,
+};
 use std::path::{Component, Path, PathBuf};
 
 use super::{Model, SELECT_WIDTH, setting_selector, switch_card, switch_card_disabled};
@@ -45,6 +47,13 @@ const MAGNIFIER_MODES: [(MagnifierMode, &str); 3] = [
     (MagnifierMode::Off, "Off"),
     (MagnifierMode::Ctrl, "While Ctrl is held"),
     (MagnifierMode::Auto, "When dragging slowly"),
+];
+
+/// What a hover in Rectangle mode lights and a click takes.
+const RECTANGLE_ZONES: [(RectangleZones, &str); 3] = [
+    (RectangleZones::Parts, "Windows and parts"),
+    (RectangleZones::Windows, "Windows only"),
+    (RectangleZones::Off, "Off"),
 ];
 
 /// The colour picker's formats (`ColorFormat/HEX/Name`, `ColorFormat/RGB/Name`).
@@ -145,6 +154,24 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         )
         .icon(SNAP_BORDERS_GLYPH)
         .description("Snap edges to nearby borders; hold Ctrl to place by hand")
+        .into_any_element(),
+        SettingsCard::new(
+            "screenshots.rectangle_zones.card",
+            "Pick windows and parts with a click",
+        )
+        .icon(glyph::MOUSE)
+        .description("In Rectangle mode, click what is lit under the pointer; drag to draw")
+        .child(select_control(
+            model,
+            "screenshots.rectangle_zones",
+            "Pick windows and parts with a click",
+            &RECTANGLE_ZONES,
+            sh.rectangle_zones,
+            |s, v| s.screenshots.rectangle_zones = v,
+            None,
+            None,
+            false,
+        ))
         .into_any_element(),
         SettingsCard::new("screenshots.start_tool.card", "Start with")
             .icon(glyph::SLIDERS)

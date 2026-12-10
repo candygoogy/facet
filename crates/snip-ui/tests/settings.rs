@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
-use snip_settings::{AfterStop, ModeName, Notification, Settings};
+use snip_settings::{AfterStop, ModeName, Notification, RectangleZones, Settings};
 use snip_ui::Page;
 use snip_ui::client::{CoreClient, CoreLink, SettingsStore};
 use snip_ui::settings::{
@@ -1261,6 +1261,34 @@ fn combined_capture_mode_and_magnetic_edges_write_their_keys(cx: &mut TestAppCon
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("unified_overlay = true\n"), "{text}");
     assert!(text.contains("magnetic_edges = true\n"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Pick windows and parts with a click" is a drop-down under "Land edges on borders" that
+/// writes `[screenshots] rectangle_zones`.
+#[gpui::test]
+fn rectangle_zones_drop_down_writes_its_key(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("rectangle-zones", None);
+    let cx = open_tall(cx, &core, &path, Page::Screenshots);
+
+    click(cx, &setting_selector("screenshots.rectangle_zones"));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    draw(cx);
+    cx.simulate_keystrokes("down enter");
+    draw(cx);
+    assert_eq!(
+        read(&path).screenshots.rectangle_zones,
+        RectangleZones::Windows
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(
+            "rectangle_zones = \"windows\"
+"
+        ),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
