@@ -358,6 +358,22 @@ pub struct Options {
     pub copy_file: CopyFileFn,
     /// How the display is kept on while a recording runs.
     pub display_hold: DisplayHoldFn,
+    /// Reads whether a full-screen app or game is in front
+    /// ([`snip_win::full_screen_game_monitor`] in the product; [`no_full_screen`] in tests,
+    /// so what the user has in front never changes what a test sees).
+    pub full_screen_check: fn() -> FullScreenCheck,
+}
+
+/// Nothing full-screen in front: the desktop, as [`Options::headless`] sees it.
+pub fn no_full_screen() -> FullScreenCheck {
+    FullScreenCheck {
+        state: snip_win::NotificationState::AcceptsNotifications,
+        covers_monitor: false,
+        pointer_hidden: false,
+        pointer_clipped: false,
+        non_game_app: false,
+        monitor: None,
+    }
 }
 
 impl Options {
@@ -371,6 +387,9 @@ impl Options {
         if let Some(store) = test_registry() {
             let mut options = Options::headless(Box::new(store));
             options.system_changes = !skip;
+            // The end-to-end copy runs on the real desktop, games included: it reads the
+            // real window in front, as the program does.
+            options.full_screen_check = snip_win::full_screen_game_monitor;
             return options;
         }
         Options {
@@ -396,6 +415,7 @@ impl Options {
             reveal: Box::new(select_in_explorer),
             copy_file: Box::new(|path| snip_output::copy_files(&[path.to_path_buf()])),
             display_hold: Box::new(keep_display_on),
+            full_screen_check: snip_win::full_screen_game_monitor,
         }
     }
 
@@ -437,6 +457,7 @@ impl Options {
                 Ok(())
             }),
             display_hold: Box::new(|on| info!(on, "display: not held in this run")),
+            full_screen_check: no_full_screen,
         }
     }
 }
@@ -1788,8 +1809,7 @@ pub struct App {
     display_hold: DisplayHoldFn,
     /// The display is held on ([`App::sync_display_hold`]).
     display_held: bool,
-    /// Reads whether a full-screen app/game is in front ([`snip_win::full_screen_game_monitor`];
-    /// tests replace it).
+    /// Reads whether a full-screen app/game is in front ([`Options::full_screen_check`]).
     full_screen_check: fn() -> FullScreenCheck,
     quit: bool,
 }
@@ -1824,6 +1844,7 @@ impl App {
             reveal,
             copy_file,
             display_hold,
+            full_screen_check,
         } = options;
         let _ = std::fs::create_dir_all(&data_dir);
         crate::record_flow::sweep_temporary_soon(&data_dir);
@@ -2003,7 +2024,7 @@ impl App {
             copy_file,
             display_hold,
             display_held: false,
-            full_screen_check: snip_win::full_screen_game_monitor,
+            full_screen_check,
             quit: false,
         };
         app.install_keys();
@@ -8295,6 +8316,7 @@ preview_seconds = {preview}
             reveal: Box::new(|_| {}),
             copy_file: Box::new(|_| Ok(())),
             display_hold: Box::new(|_| {}),
+            full_screen_check: no_full_screen,
         };
         let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
         // A locked PC or a sleeping display sends notices that close an open overlay, at
@@ -8394,6 +8416,7 @@ enabled = false
             reveal: Box::new(|_| {}),
             copy_file: Box::new(|_| Ok(())),
             display_hold: Box::new(|_| {}),
+            full_screen_check: no_full_screen,
         };
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.overlay.as_mut().unwrap().hide_for_tests();
@@ -8500,6 +8523,7 @@ enabled = false
             reveal: Box::new(|_| {}),
             copy_file: Box::new(|_| Ok(())),
             display_hold: Box::new(|_| {}),
+            full_screen_check: no_full_screen,
         };
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.ignore_system_closes = true;
@@ -8639,6 +8663,7 @@ enabled = false
             reveal: Box::new(|_| {}),
             copy_file: Box::new(|_| Ok(())),
             display_hold: Box::new(|_| {}),
+            full_screen_check: no_full_screen,
         };
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.overlay.as_mut().unwrap().hide_for_tests();
