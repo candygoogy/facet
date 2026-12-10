@@ -207,6 +207,21 @@ pub(crate) fn paint_hint_with(
     backdrop: &Backdrop,
     under: Option<&Under<'_>>,
 ) {
+    paint_hint_in(p, t, dark, scale_percent, opacity, backdrop, under, false);
+}
+
+/// [`paint_hint_with`], its digits in tabular figures when `tabular`.
+#[allow(clippy::too_many_arguments)]
+fn paint_hint_in(
+    p: &mut Painter<'_>,
+    t: &Tooltip,
+    dark: bool,
+    scale_percent: u32,
+    opacity: f32,
+    backdrop: &Backdrop,
+    under: Option<&Under<'_>>,
+    tabular: bool,
+) {
     if opacity <= 0.0 {
         return;
     }
@@ -245,7 +260,12 @@ pub(crate) fn paint_hint_with(
             bottom: r.bottom - px(HINT_PAD_BOTTOM_DIP),
         };
         if t.bold.is_none() {
-            p.text(&t.text, text, &hint_text_style(scale_percent), theme.icon);
+            let style = hint_text_style(scale_percent);
+            if tabular {
+                p.text_tabular(&t.text, text, &style, theme.icon);
+            } else {
+                p.text(&t.text, text, &style, theme.icon);
+            }
             return;
         }
         // Run by run from the left, centred across as one line.
@@ -377,4 +397,18 @@ pub fn paint_tooltip_with(
     backdrop: &Backdrop,
 ) {
     paint_hint_with(p, t, dark, scale_percent, opacity, backdrop, None);
+}
+
+/// [`paint_tooltip_with`] for a chip that shows a number that changes (the editor's zoom
+/// percentage): its digits in tabular figures, all as wide as the "0"s it was sized with
+/// ([`tooltip_above`]), so they do not shift sideways from one step to the next.
+pub fn paint_tooltip_tabular(
+    p: &mut Painter<'_>,
+    t: &Tooltip,
+    dark: bool,
+    scale_percent: u32,
+    opacity: f32,
+    backdrop: &Backdrop,
+) {
+    paint_hint_in(p, t, dark, scale_percent, opacity, backdrop, None, true);
 }

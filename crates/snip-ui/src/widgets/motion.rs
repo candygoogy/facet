@@ -446,6 +446,10 @@ pub const LIST: Duration = Duration::from_millis(table::LIST_MS);
 /// Fluent's "normal" (250 ms): something that moves or changes size.
 pub const NORMAL: Duration = Duration::from_millis(table::NORMAL_MS);
 
+/// How long an action may wait before its button says it is busy (New's "Starting…",
+/// Done's "Saving…"): a wait shorter than this shows nothing, so a quick one never flickers.
+pub const BUSY_AFTER: Duration = Duration::from_millis(400);
+
 /// How long a control that comes or goes in a row, or a thumb or mark that moves, takes: the
 /// renderer's 250 ms, as the capture bar's Photo/Video pill.
 pub const REVEAL: Duration = NORMAL;
@@ -512,12 +516,8 @@ pub fn accelerate() -> Easing {
 /// Snipping Tool's curve for a list revealed from its chosen row, `cubic-bezier(0, 0.48, 0,
 /// 0.86)`, as the overlay's mode menu (snip-render's `easing::snipping_reveal`).
 pub fn list_reveal() -> Easing {
-    Easing::CubicBezier {
-        x1: 0.0,
-        y1: 0.48,
-        x2: 0.0,
-        y2: 0.86,
-    }
+    let [x1, y1, x2, y2] = table::LIST_REVEAL;
+    Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
 /// [`decelerate`] as a plain function, for GPUI's own `Animation`.
@@ -589,6 +589,24 @@ pub fn faded<T: Interpolate + PartialEq + 'static>(
         ElementId::from((id.clone(), channel)),
         target,
         Transition::new(HOVER_FADE).easing(decelerate()),
+        window,
+        cx,
+    )
+}
+
+/// How far down a drop-down's chevron sits now, in DIPs, while its button is `pressed` or
+/// not: [`table::CHEVRON_DIP`] down over [`HOVER_FADE`] and back over [`FAST`], both on
+/// [`decelerate`], from wherever it got to, as the renderer's bars and flyouts.
+pub fn chevron_dip(id: &ElementId, pressed: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let (target, span) = if pressed {
+        (table::CHEVRON_DIP, HOVER_FADE)
+    } else {
+        (0.0, FAST)
+    };
+    transition(
+        ElementId::from((id.clone(), "chevron-dip")),
+        target,
+        Transition::new(span).easing(decelerate()),
         window,
         cx,
     )

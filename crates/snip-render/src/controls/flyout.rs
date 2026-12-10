@@ -11,7 +11,7 @@ use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
 use super::capture_bar::{CHEVRON, menu_keys, new_control};
 use super::looks::thumb_centre_dip;
-use super::motion::{FLYOUT_SLIDE_DIP, Motion};
+use super::motion::{DIP_DIP, FLYOUT_SLIDE_DIP, Motion};
 use super::paint::{
     SWITCH_TRACK_DIP, SliderParts, SwitchLook, fade, focus_ring_around, glyph, mix, paint_keycaps,
     paint_slider, paint_switch, panel, theme,
@@ -1324,10 +1324,13 @@ impl FlyoutPainting<'_> {
             self.on_fill(c, t.icon),
             1,
         );
+        // The chevron dips while the field is pressed, as the bars' drop-downs.
+        let dip = self.motion.dip(c.id, c.state == ControlState::Pressed) * self.px(DIP_DIP);
         let chevron = RectF {
             left: r.right - self.px(24.0),
             right: r.right - self.px(6.0),
-            ..r
+            top: r.top + dip,
+            bottom: r.bottom + dip,
         };
         let style = TextStyle {
             family: ICON_FONT,

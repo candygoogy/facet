@@ -342,7 +342,8 @@ impl BarLooks {
 /// The looks inside an open flyout: its rows light at once and fade out over
 /// [`ROW_FADE`]; a colour swatch's ring fades in and out over [`RING_FADE`]; a switch's
 /// knob slides over [`KNOB_SLIDE`]; the slider thumb's accent centre grows and shrinks
-/// over [`BUTTON_BLEND`] ([`thumb_centre_dip`]). A flyout of another kind starts afresh.
+/// over [`BUTTON_BLEND`] ([`thumb_centre_dip`]); a colour field's chevron dips while it is
+/// pressed ([`Dips`]). A flyout of another kind starts afresh.
 #[derive(Debug, Clone)]
 pub struct FlyoutLooks {
     enabled: bool,
@@ -353,6 +354,8 @@ pub struct FlyoutLooks {
     knobs: Looks<ControlId, bool>,
     /// The slider thumb's accent centre, in DIPs, while the flyout has a slider.
     thumb: Option<ScalarBlend>,
+    /// The colour fields' chevrons dipping while pressed, as the bars' drop-downs.
+    dips: Dips,
 }
 
 impl FlyoutLooks {
@@ -365,6 +368,7 @@ impl FlyoutLooks {
             rings: Looks::new(enabled, button_pace),
             knobs: Looks::new(enabled, |_, _| KNOB_SLIDE),
             thumb: None,
+            dips: Dips::new(enabled),
         }
     }
 
@@ -377,8 +381,11 @@ impl FlyoutLooks {
             self.rings.clear();
             self.knobs.clear();
             self.thumb = None;
+            self.dips = Dips::new(self.enabled);
         }
         let Some(f) = flyout else { return };
+        self.dips
+            .update(f.controls.iter().map(|c| (c.id, c.state)), now);
         let slider = f.slider_id();
         let thumb = f
             .controls
@@ -426,6 +433,7 @@ impl FlyoutLooks {
             .thumb
             .filter(|b| b.running(now, self.enabled))
             .map(|b| b.at(now, self.enabled));
+        motion.dips.extend(self.dips.shown(now));
     }
 
     /// Whether anything in the flyout still blends at `now`.
@@ -434,6 +442,7 @@ impl FlyoutLooks {
             || self.rings.running(now)
             || self.knobs.running(now)
             || self.thumb.is_some_and(|b| b.running(now, self.enabled))
+            || self.dips.running(now)
     }
 }
 
@@ -523,6 +532,38 @@ mod tests {
         assert!(knob.is_some_and(|k| k.1 > 0.3 && k.1 < 1.0), "{knob:?}");
         f.add_to(&mut m, t0 + KNOB_SLIDE);
         assert!(m.knobs.is_empty());
+    }
+
+    /// A colour field's chevron in the Shapes flyout dips while pressed, as the bars'
+    /// drop-downs do, and is back up once the release has run its course.
+    #[test]
+    fn a_pressed_colour_field_s_chevron_dips() {
+        let r = |right, bottom| Rect {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        };
+        let kind = FlyoutKind::Shapes(snip_draw::ShapeKind::Rectangle);
+        let mut open = super::super::flyout(kind, r(40, 40), r(800, 600), 100, &Style::default());
+        let t0 = Instant::now();
+        let mut f = FlyoutLooks::new(true);
+        f.update(Some(&open), t0);
+        let field = |open: &mut Flyout, state| {
+            let c = open.controls.iter_mut();
+            c.filter(|c| c.id == ControlId::FillColor)
+                .for_each(|c| c.state = state);
+        };
+        field(&mut open, ControlState::Pressed);
+        f.update(Some(&open), t0);
+        let mut m = Motion::SETTLED;
+        f.add_to(&mut m, t0 + ms(20));
+        let dip = m.dip(ControlId::FillColor, true);
+        assert!(dip > 0.0 && dip < 1.0, "{dip}");
+        field(&mut open, N);
+        f.update(Some(&open), t0 + ms(200));
+        assert!(f.running(t0 + ms(250)));
+        assert!(!f.running(t0 + ms(400)));
     }
 
     #[test]

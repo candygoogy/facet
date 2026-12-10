@@ -38,8 +38,8 @@ use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
 use crate::widgets::motion::{
-    Easing, FAST, HOVER_FADE, LIST, NORMAL, Presence, Transition, decelerate, faded, list_reveal,
-    mix, transition,
+    Easing, FAST, HOVER_FADE, LIST, NORMAL, Presence, Transition, chevron_dip, decelerate, faded,
+    list_reveal, mix, transition,
 };
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
@@ -1258,17 +1258,7 @@ impl RenderOnce for FacetSelect {
         // The raised look's lines fade with the grey.
         let raised = 1.0 - grey;
         let show_std_bevel = (!quiet || lifted) && raised > 0.0 && !is_pressed;
-        let chevron_y = if disabled {
-            0.0
-        } else {
-            faded(
-                &id,
-                "select-chevron-y",
-                if is_pressed { 1.0_f32 } else { 0.0 },
-                window,
-                cx,
-            )
-        };
+        let chevron_y = chevron_dip(&id, is_pressed, window, cx);
         let edge = p.accent_edge.opacity(armed_mix);
         let lifted_border = if armed_mix > 0.0 {
             p.ctrl_stroke.blend(edge)

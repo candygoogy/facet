@@ -64,8 +64,8 @@ use snip_render::{
     measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas, paint_chip_with,
     paint_command_row, paint_crop, paint_document_list, paint_flyout_with, paint_list,
     paint_magnifier, paint_picture_edge, paint_selection_frame, paint_text_layer_faded,
-    paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves, toast_moving, tooltip_above,
-    tooltip_for,
+    paint_tooltip_tabular, paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves,
+    toast_moving, tooltip_above, tooltip_for,
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
@@ -5472,13 +5472,13 @@ impl State {
         if let Some((t, a)) = self.zoom_chip_motion.ghost(now)
             && area.intersect(&grow(t.rect, reach)).is_some()
         {
-            paint_tooltip_with(p, &t, self.dark, self.scale, a.opacity, &self.backdrop);
+            paint_tooltip_tabular(p, &t, self.dark, self.scale, a.opacity, &self.backdrop);
         }
         if let Some(t) = &self.zoom_chip
             && area.intersect(&grow(t.rect, reach)).is_some()
         {
             let opacity = self.zoom_chip_motion.live(now).map_or(1.0, |a| a.opacity);
-            paint_tooltip_with(p, t, self.dark, self.scale, opacity, &self.backdrop);
+            paint_tooltip_tabular(p, t, self.dark, self.scale, opacity, &self.backdrop);
         }
         self.paint_question(p, now);
     }

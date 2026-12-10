@@ -19,7 +19,7 @@ use crate::widgets::controls::{
 };
 use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface};
 use crate::widgets::icon::glyph;
-use crate::widgets::motion::faded;
+use crate::widgets::motion::{chevron_dip, faded};
 use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Builds a menu's entries whenever the menu is open.
@@ -330,13 +330,7 @@ impl RenderOnce for MenuButton {
         };
         let show_std_bevel = standard && !is_pressed;
         let chevron_y = if self.kind == MenuButtonKind::SplitAccent {
-            faded(
-                &id,
-                "split-chevron-y",
-                if is_pressed { 1.0_f32 } else { 0.0 },
-                window,
-                cx,
-            )
+            chevron_dip(&id, is_pressed, window, cx)
         } else {
             0.0
         };

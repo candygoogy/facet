@@ -68,7 +68,8 @@ pub fn snipping_dim(t: f32) -> f32 {
 /// Snipping Tool's mode menu revealed from its top, `cubic-bezier(0, 0.48, 0, 0.86)`: the
 /// share of the menu shown, fitted in the same run (90 % at 55 % of the time).
 pub fn snipping_reveal(t: f32) -> f32 {
-    cubic_bezier(0.0, 0.48, 0.0, 0.86, t)
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::LIST_REVEAL;
+    cubic_bezier(x1, y1, x2, y2, t)
 }
 
 /// One piece of a [`CubicCurve`]: from `begin` seconds into the curve, the value

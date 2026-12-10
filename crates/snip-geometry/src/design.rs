@@ -152,6 +152,10 @@ pub mod motion {
     /// 95 % of the way in 85 ms, within a pixel of a 1000-pixel jump in 180 ms. At 120 the flight
     /// read as a jump on a 240 Hz screen, and 60 was still a little quick.
     pub const SPRING_PER_S: f32 = 48.0;
+    /// How far a drop-down's chevron dips while its button is pressed, in DIPs (WinUI's
+    /// DropDownButton and ComboBox chevron): down over [`FASTER_MS`], back over [`FAST_MS`],
+    /// on [`DECELERATE`] both ways. The same on the bars, the flyouts and the windows.
+    pub const CHEVRON_DIP: f32 = 2.0;
     /// Fluent's decelerate curve (`cubic-bezier(0, 0, 0, 1)`), for what enters or opens.
     pub const DECELERATE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     /// Fluent's accelerate curve (`cubic-bezier(0.7, 0, 1, 0.5)`), for what leaves or
@@ -163,6 +167,9 @@ pub mod motion {
     /// Even ease in and out (`cubic-bezier(0.33, 0, 0.67, 1)`): heights or positions closing
     /// or moving with layout.
     pub const MOVE: [f32; 4] = [0.33, 0.0, 0.67, 1.0];
+    /// Snipping Tool's list revealed from its chosen row (`cubic-bezier(0, 0.48, 0, 0.86)`):
+    /// the overlay's mode menu and the windows' drop-down lists, over [`LIST_MS`].
+    pub const LIST_REVEAL: [f32; 4] = [0.0, 0.48, 0.0, 0.86];
     /// Purpose alias for [`DECELERATE`]: menus and toasts appearing.
     pub const APPEAR: [f32; 4] = DECELERATE;
     /// Purpose alias for [`ACCELERATE`]: slides and reveals leaving.

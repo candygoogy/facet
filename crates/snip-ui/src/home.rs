@@ -45,7 +45,7 @@ use crate::client::{CoreLink, SettingsStore};
 use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::controls::{
     ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_surface, accent_veil, focus_ring,
-    shows_focus,
+    shows_focus, swap_strengths,
 };
 use crate::widgets::dial::delay_fraction;
 use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
@@ -54,7 +54,7 @@ use crate::widgets::icon::glyph::{ADD, CHEVRON_DOWN, MORE};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, keys_of};
 use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
-use crate::widgets::motion::{Transition, hover_fade, set_hover, transition};
+use crate::widgets::motion::{BUSY_AFTER, Transition, hover_fade, set_hover, transition};
 use crate::widgets::scene::{SCENE_H, SelectionScene};
 use crate::widgets::segmented::{Segment, Segmented};
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
@@ -340,6 +340,8 @@ pub struct Home {
     down: bool,
     /// New or Record was pressed: the window is on its way out.
     leaving: bool,
+    /// Leaving has waited on Core longer than [`BUSY_AFTER`]: New says "Starting…".
+    busy: bool,
     /// The screenshot key as the settings hold it, when snip takes it ("Win+Shift+S").
     key: Option<SharedString>,
     /// snip takes the Print screen key.
@@ -415,6 +417,7 @@ impl Home {
             bar_turns: 0,
             down: false,
             leaving: false,
+            busy: false,
             key: None,
             print_screen: false,
             scene,
@@ -640,6 +643,17 @@ impl Home {
             return;
         }
         self.leaving = true;
+        // A slow start says so on New; a quick one shows nothing.
+        cx.spawn(async move |home, cx| {
+            cx.background_executor().timer(BUSY_AFTER).await;
+            let _ = home.update(cx, |home, cx| {
+                if home.leaving {
+                    home.busy = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         let core = Arc::clone(&self.core);
         let hide = Arc::clone(&self.hide);
         cx.spawn_in(window, async move |home, cx| {
@@ -655,6 +669,7 @@ impl Home {
                     home.change(
                         |home| {
                             home.leaving = false;
+                            home.busy = false;
                             home.down = true;
                         },
                         cx,
@@ -813,6 +828,9 @@ impl Home {
         let p_out = pressed_state.clone();
         let p_click = pressed_state;
         let delay = tip_delay_in(cx);
+        // While Core starts slowly, "+ New" swaps to "Starting…" (a button's content swap).
+        let busy = self.busy;
+        let (first, second) = swap_strengths(&ElementId::from("new"), busy, window, cx);
         let home = cx.entity().downgrade();
         let offer = Offer {
             recording: self.recording,
@@ -849,7 +867,7 @@ impl Home {
                     .type_body()
                     .cursor_pointer()
                     .role(Role::Button)
-                    .aria_label(NEW_NAME)
+                    .aria_label(if busy { STARTING } else { NEW_NAME })
                     .debug_selector(|| NEW_SELECTOR.into())
                     .tooltip(tip(NEW_TIP))
                     .tooltip_show_delay(delay)
@@ -890,8 +908,30 @@ impl Home {
                         }
                         home.capture(window, cx);
                     }))
-                    .child(glyph(ADD, 14.0))
-                    .child(NEW)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(first < 1.0, |this| this.opacity(first))
+                            .child(glyph(ADD, 14.0))
+                            .child(NEW),
+                    )
+                    // Over the whole button, padding included: "Starting…" is a little
+                    // wider than "+ New".
+                    .when(second > 0.0, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
+                                .opacity(second)
+                                .child(STARTING),
+                        )
+                    })
                     .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p))),
             )
             .child(

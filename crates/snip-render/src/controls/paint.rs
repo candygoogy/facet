@@ -494,6 +494,8 @@ pub(crate) fn has_chevron(id: ControlId) -> bool {
                 | ControlId::MoreTools
                 | ControlId::RedactOptions
                 | ControlId::ColorFormat
+                | ControlId::OutlineColor
+                | ControlId::FillColor
         )
 }
 

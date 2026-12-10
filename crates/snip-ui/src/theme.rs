@@ -65,10 +65,10 @@ pub const FONT_ICONS: &str = "Segoe Fluent Icons";
 /// Corners, in three steps: inside a control (a thumb,
 /// a menu row, a small keycap).
 pub const RADIUS_INNER: f32 = 4.0;
-/// A control's corners: buttons, fields, navigation items (WinUI's `ControlCornerRadius`,
-/// as the renderer's buttons).
+/// A control's corners: buttons, fields, navigation items, settings cards (WinUI's
+/// `ControlCornerRadius`, as the renderer's buttons and `SettingsCard`).
 pub const RADIUS_CONTROL: f32 = 4.0;
-/// A surface's corners: cards, menus, the page layer.
+/// A surface's corners: menus, the page layer.
 pub const RADIUS_SURFACE: f32 = 8.0;
 /// The one exception: Home's scene.
 pub const RADIUS_SCENE: f32 = 12.0;
@@ -118,14 +118,6 @@ pub trait TypeRamp: Styled + Sized {
         self.font_family(FONT_DISPLAY)
             .text_size(px(20.0))
             .line_height(px(28.0))
-            .font_weight(FontWeight::SEMIBOLD)
-    }
-
-    /// The title of a summary card: 16 on 22, semibold, Text optical size.
-    fn type_card_title(self) -> Self {
-        self.font_family(FONT_TEXT)
-            .text_size(px(16.0))
-            .line_height(px(22.0))
             .font_weight(FontWeight::SEMIBOLD)
     }
 

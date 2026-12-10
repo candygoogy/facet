@@ -677,6 +677,27 @@ fn swap_alphas(s: f32) -> (f32, f32) {
     (old.clamp(0.0, 1.0), new.clamp(0.0, 1.0))
 }
 
+/// A content swap of the element `id` towards its second content (`on`) or back: how strong
+/// the first content and the second are now. It runs 250 ms linearly; its two halves take
+/// their own curves ([`swap_alphas`]). A [`PushButton`]'s swap, and Home's New while it waits.
+pub(crate) fn swap_strengths(
+    id: &ElementId,
+    on: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> (f32, f32) {
+    let v: f32 = transition(
+        ElementId::from((id.clone(), "swap")),
+        if on { 1.0_f32 } else { 0.0 },
+        Transition::new(NORMAL).easing(Easing::Linear),
+        window,
+        cx,
+    );
+    let v = v.clamp(0.0, 1.0);
+    let (old, new) = swap_alphas(if on { v } else { 1.0 - v });
+    if on { (old, new) } else { (new, old) }
+}
+
 impl PushButton {
     /// A standard button.
     pub fn new(id: impl Into<ElementId>) -> PushButton {
@@ -854,20 +875,10 @@ impl RenderOnce for PushButton {
             .tab_stop(true)
         });
         let show_ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
-        // A swap runs 250 ms linearly; its two halves take their own curves (swap_alphas).
-        let swapped = self.swap.as_ref().map(|swap| {
-            let v: f32 = transition(
-                ElementId::from((self.id.clone(), "swap")),
-                if swap.on { 1.0_f32 } else { 0.0 },
-                Transition::new(NORMAL).easing(Easing::Linear),
-                window,
-                cx,
-            );
-            let v = v.clamp(0.0, 1.0);
-            let (old, new) = swap_alphas(if swap.on { v } else { 1.0 - v });
-            // The first content's and the swapped content's strengths.
-            if swap.on { (old, new) } else { (new, old) }
-        });
+        let swapped = self
+            .swap
+            .as_ref()
+            .map(|swap| swap_strengths(&self.id, swap.on, window, cx));
         // How grey it is, 0 to 1: fill, edge and text go to their disabled values over
         // 167 ms on decelerate, both ways, as the switch's greyed look (at once without
         // animations, and on the first frame). An inert button only shows its state.

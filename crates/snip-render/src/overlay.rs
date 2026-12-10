@@ -2451,6 +2451,12 @@ fn bar_slots(
         for (id, knob) in &m.knobs {
             (id, knob.to_bits()).hash(&mut h);
         }
+        // Its colour fields' chevrons dipping.
+        for (id, dip) in &m.dips {
+            if has_id(&f.controls, *id) {
+                (*id, dip.to_bits()).hash(&mut h);
+            }
+        }
         (h.finish(), flyout_area(f))
     });
 

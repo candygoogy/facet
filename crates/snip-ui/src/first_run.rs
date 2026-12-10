@@ -44,7 +44,9 @@ use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::{AppIcon, glyph};
 use crate::widgets::info_bar::{Problem, settings_not_written};
 use crate::widgets::keycaps::{Keycaps, keys_of_shortcut};
-use crate::widgets::motion::{Fold, HOVER_FADE, Transition, decelerate, kept, transition};
+use crate::widgets::motion::{
+    BUSY_AFTER, Fold, HOVER_FADE, Transition, decelerate, kept, transition,
+};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
@@ -70,6 +72,8 @@ pub const UNDONE: &str =
     "Snipping Tool stays installed. Turning a switch off later undoes what Facet changed.";
 /// The button that writes the choices.
 pub const DONE: &str = "Done";
+/// What Done says while a slow write runs ([`BUSY_AFTER`]).
+pub const SAVING: &str = "Saving\u{2026}";
 
 /// Test lookups (`VisualTestContext::debug_bounds`); recorded only in test builds.
 pub const DONE_SELECTOR: &str = "first-run-done";
@@ -158,6 +162,8 @@ pub struct FirstRunPage {
     problem: Option<Problem>,
     /// A "Done" write is currently running on the background executor.
     writing: bool,
+    /// The write has run longer than [`BUSY_AFTER`]: Done says "Saving…".
+    busy: bool,
     /// The choices were written: the window's closing writes nothing more.
     written: bool,
     /// When the entrance began: `None` before the first frame, `Some(None)` when there is
@@ -190,6 +196,7 @@ impl FirstRunPage {
             body_scroll: ScrollHandle::new(),
             problem: None,
             writing: false,
+            busy: false,
             written: false,
             entered: None,
             _activation: activation,
@@ -256,6 +263,17 @@ impl FirstRunPage {
         };
         let edits = self.edits();
         self.writing = true;
+        // A slow write says so; a quick one shows nothing.
+        cx.spawn(async move |page, cx| {
+            cx.background_executor().timer(BUSY_AFTER).await;
+            let _ = page.update(cx, |p, cx| {
+                if p.writing {
+                    p.busy = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.spawn_in(window, async move |page, cx| {
             let result = cx
                 .background_executor()
@@ -265,6 +283,7 @@ impl FirstRunPage {
                 .await;
             let _ = page.update_in(cx, |p, window, cx| {
                 p.writing = false;
+                p.busy = false;
                 match result {
                     Ok(written) => {
                         p.store.settle(Some(written), &[]);
@@ -350,10 +369,11 @@ impl FirstRunPage {
     }
 
     /// Done: the one accent button (every accent button's design), with the focus when the
-    /// page opens.
+    /// page opens. A write that takes longer than [`BUSY_AFTER`] swaps its word to "Saving…".
     fn done_button(&self, cx: &mut Context<Self>) -> AnyElement {
         PushButton::new("done")
             .label(DONE)
+            .swaps_to_label(SAVING, self.busy)
             .kind(ButtonKind::Accent)
             .focus(&self.done_focus)
             .min_width(96.0)
