@@ -594,6 +594,24 @@ pub fn faded<T: Interpolate + PartialEq + 'static>(
     )
 }
 
+/// How far down a drop-down's chevron sits now, in DIPs, while its button is `pressed` or
+/// not: [`table::CHEVRON_DIP`] down over [`HOVER_FADE`] and back over [`FAST`], both on
+/// [`decelerate`], from wherever it got to, as the renderer's bars and flyouts.
+pub fn chevron_dip(id: &ElementId, pressed: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let (target, span) = if pressed {
+        (table::CHEVRON_DIP, HOVER_FADE)
+    } else {
+        (0.0, FAST)
+    };
+    transition(
+        ElementId::from((id.clone(), "chevron-dip")),
+        target,
+        Transition::new(span).easing(decelerate()),
+        window,
+        cx,
+    )
+}
+
 /// The hover of the element `id`: whether the pointer is over it (feed it to the element's
 /// `on_hover` through [`set_hover`]), and how lit it is now, from 0 to 1, through a
 /// [`HOVER_FADE`].

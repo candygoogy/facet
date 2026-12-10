@@ -567,7 +567,7 @@ pub struct Blend {
 
 /// How far a drop-down's chevron dips while its button is pressed, in DIPs (WinUI's
 /// DropDownButton and ComboBox chevron).
-pub const DIP_DIP: f32 = 2.0;
+pub const DIP_DIP: f32 = table::CHEVRON_DIP;
 /// The dip's way down, on a press, and back up, on the release (decelerate both ways).
 const DIP_DOWN: Duration = Duration::from_millis(table::FASTER_MS);
 const DIP_UP: Duration = Duration::from_millis(table::FAST_MS);
