@@ -132,6 +132,9 @@ const PIN_GLYPH: char = '\u{E718}';
 const PIN_FILL_GLYPH: char = '\u{E842}';
 /// The badge's glyph on a click-through pin: TouchPointer, the clicks go through it.
 const THROUGH_GLYPH: char = '\u{E7C9}';
+/// How far TouchPointer is raised in the badge, in DIPs (at least a pixel): its box sits
+/// about this much low in its em square, so centred as text it looked a pixel low.
+const THROUGH_RAISE_DIP: f32 = 0.6;
 /// The badge's opacity on a click-through pin: dimmed, as the pin no longer takes the mouse.
 const THROUGH_BADGE: f32 = 0.6;
 /// The badge lands from this scale, [`motion::FASTER_MS`] after the pin shows.
@@ -620,7 +623,15 @@ pub(crate) fn paint_badge_face(
         align: TextAlign::Center,
     };
     if through {
-        glyph(p, THROUGH_GLYPH, circle, &style, ink);
+        let raise = (THROUGH_RAISE_DIP * scale_percent as f32 / 100.0)
+            .round()
+            .max(1.0);
+        let raised = RectF {
+            top: circle.top - raise,
+            bottom: circle.bottom - raise,
+            ..circle
+        };
+        glyph(p, THROUGH_GLYPH, raised, &style, ink);
     } else {
         glyph(p, PIN_FILL_GLYPH, circle, &style, ink);
         glyph(p, PIN_GLYPH, circle, &style, ink);
@@ -2253,6 +2264,46 @@ mod tests {
             assert!(depth(cx - rim, cy)[3] > 0x20, "{what}: hairline beside");
             assert_eq!(face(cx - rim, cy)[3], 0, "{what}: face outside");
             assert_eq!(face(cx, cy + rim)[3], 0, "{what}: face outside");
+        }
+    }
+
+    /// The click-through glyph (TouchPointer) sits centred in the badge's circle at every
+    /// scale: its box within a pixel of the centre, and its ink (heavier low down, the
+    /// hand) no more than a little under it. Centred as text, it sat 1 to 2 pixels low.
+    #[test]
+    fn the_click_through_glyph_is_centred_in_the_badge() {
+        let accent = [0xb8, 0x5f, 0x00, 0xff];
+        for scale in [100, 125, 150, 175, 200] {
+            for small in [false, true] {
+                let side = badge_side(small, scale);
+                let px = painted(side, |p| {
+                    paint_badge_face(p, (small, true), (accent, [0xff; 4]), scale);
+                });
+                let (c, _) = badge_circle(small, scale);
+                let (mut y0, mut y1, mut sum, mut n) = (side, 0, 0.0, 0.0);
+                for y in 0..side {
+                    for x in 0..side {
+                        let ink = (f32::from(px(x, y)[1]) - f32::from(accent[1]))
+                            / f32::from(0xff - accent[1]);
+                        if ink > 0.5 {
+                            (y0, y1) = (y0.min(y), y1.max(y + 1));
+                        }
+                        sum += ink.max(0.0) * (y as f32 + 0.5);
+                        n += ink.max(0.0);
+                    }
+                }
+                let what = format!("{scale}% small {small}");
+                let mid = (y0 + y1) as f32 / 2.0;
+                assert!(
+                    (mid - c.y).abs() <= 1.0,
+                    "{what}: box about {mid}, circle {c:?}"
+                );
+                let ink = sum / n;
+                assert!(
+                    (-0.5..=1.25).contains(&(ink - c.y)),
+                    "{what}: ink about {ink}, circle {c:?}"
+                );
+            }
         }
     }
 
