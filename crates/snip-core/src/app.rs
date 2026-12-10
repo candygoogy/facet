@@ -5371,8 +5371,8 @@ impl App {
     /// once in the selection's place, its picture copied on the graphics card from the
     /// frozen monitors, under the overlay's closing windows. The picture is then read back
     /// as a capture's is, off the UI thread's path, for auto-save and the pin's PNG; nothing
-    /// reaches the clipboard and no sound, toast or card follows: the pin is the
-    /// confirmation.
+    /// reaches the clipboard and no sound or card follows: the pin is the confirmation, and
+    /// once the picture is back the toast says "Pinned to screen" ([`App::say_pinned`]).
     fn pin_capture(
         &mut self,
         region: Region,
@@ -5478,7 +5478,25 @@ impl App {
             FilePlan::Cannot(reason) => warn!("capture: pinned, not saved: {reason}"),
             FilePlan::Nothing | FilePlan::AskWhere => {}
         }
+        // As Copy's toast, once the picture is back: never during the overlay's fade.
+        if let Some(area) = self.pins.rect(pin) {
+            self.say_pinned(area);
+        }
         self.encode_pin_png(pin, bitmap);
+    }
+
+    /// A pin was made at `area` from a capture: the top toast says "Pinned to screen" on its
+    /// monitor, with the Pin glyph, when `copied_toast` is on (as Copy's toast).
+    fn say_pinned(&mut self, area: Rect) {
+        if self.settings.screenshots.copied_toast {
+            self.show_toast(
+                area,
+                ToastSays::Say(
+                    snip_render::ToastKind::Pinned,
+                    snip_render::TOAST_TEXT_PINNED,
+                ),
+            );
+        }
     }
 
     /// Settles the pins' closes and hands their events on; makes a new spare pin window
@@ -5797,6 +5815,12 @@ impl App {
             }
         };
         info!(pin = id.0, "editor: pinned");
+        // The editor stays: its own toast under its command row says it, as its Copy does.
+        if self.settings.screenshots.copied_toast
+            && let Some(editor) = self.editors.get(i)
+        {
+            editor.say_pinned();
+        }
         // The PNG's pixels come back from the graphics card on a later turn, never waited
         // for here ([`App::poll_pin_flattens`]).
         match snip_render::start_flatten_image(
@@ -8831,6 +8855,36 @@ enabled = false
         }]);
         assert_eq!(app.toasts_said, [crate::record_flow::TOO_SHORT]);
 
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pin made from a capture says "Pinned to screen" on the top toast, once; with the
+    /// "copied" toast turned off, nothing. Headless: the toast is only asked for.
+    #[test]
+    fn a_new_pin_says_pinned_to_screen_unless_the_copied_toast_is_off() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-pinned-toast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.toml"), "").unwrap();
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        assert!(app.settings.screenshots.copied_toast, "on by default");
+        let area = Rect {
+            left: 100,
+            top: 120,
+            right: 500,
+            bottom: 420,
+        };
+        app.say_pinned(area);
+        assert_eq!(app.toasts_said, [snip_render::TOAST_TEXT_PINNED]);
+        app.toasts_said.clear();
+        app.settings.screenshots.copied_toast = false;
+        app.say_pinned(area);
+        assert!(app.toasts_said.is_empty());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

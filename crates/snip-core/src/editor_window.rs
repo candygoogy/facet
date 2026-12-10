@@ -1018,6 +1018,14 @@ impl Editor {
         s.toast_shown().map(|t| t.message.text.to_string())
     }
 
+    /// Its picture was pinned to the screen: the toast under the command row says "Pinned
+    /// to screen", with the Pin glyph. Nothing while the window is busy.
+    pub fn say_pinned(&self) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.show_toast(ToastKind::Pinned, snip_render::TOAST_TEXT_PINNED.into());
+        }
+    }
+
     /// What "Pin to screen" pins: the picture on the graphics card, its drawing, the part
     /// shown (the crop, else all of it, in picture pixels) and where that part is on the
     /// screen now (physical pixels, as the view shows it at its zoom). `None` while the
