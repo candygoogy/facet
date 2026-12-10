@@ -47,6 +47,21 @@ impl ColorFormat {
         }
     }
 
+    /// [`ColorFormat::text`] written into `buf`, with no allocation: the picker's bar
+    /// writes its value at every frame while it follows the pointer. 24 bytes hold the
+    /// longest, `rgb(255, 255, 255)`.
+    pub fn write(self, c: [u8; 4], buf: &mut [u8; 24]) -> &str {
+        use std::io::Write as _;
+        let [b, g, r, _] = c;
+        let mut rest = &mut buf[..];
+        let _ = match self {
+            ColorFormat::Hex => write!(rest, "#{r:02X}{g:02X}{b:02X}"),
+            ColorFormat::Rgb => write!(rest, "rgb({r}, {g}, {b})"),
+        };
+        let len = 24 - rest.len();
+        std::str::from_utf8(&buf[..len]).unwrap_or_default()
+    }
+
     /// The control showing a value in this format.
     pub fn value_id(self) -> ControlId {
         match self {

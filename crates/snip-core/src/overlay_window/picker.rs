@@ -10,7 +10,17 @@ use super::{
     Cancel, HANDLE_REACH_DIP, Mods, OverlayResult, PICKER_DIM_TIME, PickerDim, SessionMode, Stage,
     State, Tip, cursor_pos, release_looks, session_dim_opacity,
 };
-use crate::picker::{BarKey, Picker, bar_again, bar_key, copy_format};
+use crate::picker::{BarKey, Picker, bar_again, bar_key, copy_format, show_colour};
+
+/// With no colour fixed, the bar of `s` shows the picker's live colour, the one under the
+/// pointer (in place: no new bar). True when it changed. Not for Narrator: only a fixed
+/// colour is the bar's value.
+pub(super) fn show_live(s: &mut super::Session) -> bool {
+    match s.picker().and_then(Picker::live) {
+        Some(c) => show_colour(&mut s.bar, c),
+        None => false,
+    }
+}
 
 impl State {
     /// Opens the colour picker: its bar replaces the capture bar (kept for Back),
@@ -142,6 +152,7 @@ impl State {
         if let Some((picker, frozen)) = s.picker_and_frozen() {
             picker.follow(at, &self.layout, frozen);
         }
+        show_live(s);
     }
 
     /// Back, or Esc: the capture bar returns as it was, with the selection, its toolbar
@@ -219,7 +230,7 @@ impl State {
     }
 
     /// Makes the picker's bar again for its colour and format, where the capture bar is,
-    /// keeping its buttons' looks.
+    /// keeping its buttons' looks; with no colour fixed, it shows the live one.
     pub(super) fn picker_bar(&mut self) {
         let Some(s) = &mut self.session else { return };
         let Some(p) = s.picker() else { return };
@@ -232,12 +243,14 @@ impl State {
         let (color, format, can_return) = (p.color, p.format, p.can_return);
         let fresh = color_picker_bar_for(&monitor, color, format, on, can_return);
         s.bar = bar_again(&s.bar, fresh, color, format, on);
+        show_live(s);
     }
 
     /// The pointer moved to `p` while the colour picker is open: the bar's hover and
-    /// tooltip follow it, and on the screen the magnifier. Repaints only when something
-    /// shows differently: a move on the screen repaints the magnifier where it was and
-    /// where it is, nothing else.
+    /// tooltip follow it, and on the screen the magnifier, and with no colour fixed the
+    /// bar's live value. Repaints only when something shows differently: a move on the
+    /// screen repaints the magnifier where it was and where it is, and the bar only when
+    /// the colour under the pointer changed.
     pub(super) fn picker_move(&mut self, p: Point) {
         let Some(s) = &mut self.session else { return };
         let mut changed = s.bar.hover(Some(p));
@@ -247,6 +260,7 @@ impl State {
             Some((picker, frozen)) => picker.follow((!on_bar).then_some(p), &self.layout, frozen),
             None => return,
         };
+        changed |= show_live(s);
         if !pressed {
             changed |= self.track_tip(Some(p));
         }

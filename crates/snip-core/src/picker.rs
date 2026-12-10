@@ -1,8 +1,9 @@
 //! The overlay's colour picker reached from the capture bar's
 //! More tools menu, it replaces the capture bar with its own bar and shows a magnifier
-//! beside the pointer, with the value under it. A click fixes the colour on the bar;
-//! clicking its value there copies it. The bar shows only fixed colours, so a move repaints
-//! the magnifier and nothing else.
+//! beside the pointer, with the value under it. Until a colour is fixed the bar shows the
+//! one under the pointer, live (its value in the secondary ink, not clickable), from the
+//! magnifier's own pixels: a move repaints the magnifier, and the bar only when that colour
+//! changes. A click fixes the colour on the bar; clicking its value there copies it.
 //!
 //! The magnifier needs the frozen screen's pixels at every move. Reading 11 × 11 pixels
 //! back from the graphics card at each move would wait for the card each time, so the
@@ -73,6 +74,9 @@ pub(crate) struct Picker {
     /// The colour on the bar (`[b, g, r, a]`; alpha 0: none yet), fixed by a click (or
     /// Enter).
     pub(crate) color: [u8; 4],
+    /// The colour under the pointer as the magnifier last showed it (alpha 0: none yet):
+    /// the bar shows it until a colour is fixed ([`Picker::live`]).
+    live: [u8; 4],
     /// The magnifier and the pixels it shows, while the pointer is on the screen (not on
     /// the bar).
     shown: Option<(Magnifier, Bitmap)>,
@@ -121,6 +125,7 @@ impl Picker {
             blank,
             format,
             color: [0; 4],
+            live: [0; 4],
             shown: None,
             origin: Point {
                 x: bounds.left,
@@ -305,6 +310,12 @@ impl Picker {
             // Its first appearance only: set again while shown, it stays as it is.
             self.entrance.set(true, Instant::now());
         }
+        if let Some((_, cells)) = &next {
+            let c = centre(cells);
+            if c[3] > 0 {
+                self.live = c;
+            }
+        }
         self.shown = next;
         changed
     }
@@ -346,6 +357,12 @@ impl Picker {
     #[cfg(test)]
     pub(crate) fn desktop_in(&self) -> bool {
         matches!(self.pixels, Pixels::Ready(_))
+    }
+
+    /// The colour under the pointer the bar shows while none is fixed; `None` once one
+    /// is, or before the magnifier has shown a pixel.
+    pub(crate) fn live(&self) -> Option<[u8; 4]> {
+        (self.color[3] == 0 && self.live[3] > 0).then_some(self.live)
     }
 
     /// The colour's value as the bar shows it, or `None` without a colour.
@@ -445,6 +462,22 @@ pub(crate) fn bar_again(
         }
     }
     b
+}
+
+/// The bar shows `c` as its value's colour, in place (no new bar): the live colour under
+/// the pointer, while none is fixed. True when it changed.
+pub(crate) fn show_colour(bar: &mut Bar, c: [u8; 4]) -> bool {
+    let value = bar
+        .ink
+        .iter_mut()
+        .find(|(id, _)| matches!(id, ControlId::HexValue | ControlId::RgbValue));
+    match value {
+        Some((_, ink)) if *ink != c => {
+            *ink = c;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The format "Copy on click" copies in: the setting's, or with `last` the format of the

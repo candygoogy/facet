@@ -4171,6 +4171,7 @@ impl State {
             let (mode, frozen) = (&mut s.mode, s.frozen.as_ref());
             if let (SessionMode::Picker { picker, .. }, Some(frozen)) = (mode, frozen) {
                 picker.reread(frozen, &self.layout, at);
+                picker::show_live(s);
                 if !replaced {
                     self.redraw();
                 }

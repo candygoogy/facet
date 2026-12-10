@@ -1553,7 +1553,9 @@ impl Painting<'_> {
 
     /// The colour picker bar's value (a swatch and the colour's text, from the bar's ink
     /// of the control; nothing without a colour) and its format drop-down (the checked
-    /// format's name and a chevron).
+    /// format's name and a chevron). A disabled value with a colour is the live one, under
+    /// the pointer before a colour is fixed: its text in the secondary ink, Copy's glyph
+    /// disabled.
     fn picker_button(&self, p: &mut Painter<'_>, c: &Control, icon_style: &TextStyle) {
         let t = self.t;
         let r = RectF::from(c.rect);
@@ -1631,14 +1633,24 @@ impl Painting<'_> {
         };
         let fades = &self.motion.copy_fades;
         paint_copy_glyph(p, c, '\u{E8C8}', copy, &copy_style, color, t.success, fades);
-        let text = ColorFormat::of(c.id).unwrap_or_default().text(ink);
+        let mut buf = [0; 24];
+        let text = ColorFormat::of(c.id)
+            .unwrap_or_default()
+            .write(ink, &mut buf);
         let label = RectF {
             left: swatch.right + self.px(8.0),
             right: copy.left,
             top: r.top - raise,
             bottom: r.bottom - raise,
         };
-        p.text(&text, label, &label_style, color);
+        // Live (the colour under the pointer, nothing fixed yet: the value cannot be
+        // clicked), in the secondary ink; fixed, in the primary.
+        let text_color = if c.state == ControlState::Disabled {
+            t.icon_secondary
+        } else {
+            t.icon
+        };
+        p.text(text, label, &label_style, text_color);
     }
 
     /// The open mode menu: an acrylic flyout; the current mode's item filled and marked by
