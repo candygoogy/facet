@@ -79,8 +79,14 @@ struct HeroMemory {
     /// The state last known; `None` before any.
     state: Option<HeroState>,
     title: SharedString,
-    /// How often the title changed, which keys its fade.
-    title_changes: usize,
+    /// The line's words, when the card was given them ([`SummaryCard::line_text`]).
+    line: Option<SharedString>,
+    /// How often the title or the line changed: the cross-fade runs towards this count.
+    swaps: usize,
+    /// The title and the line the last change replaced (`None` where that part stayed),
+    /// fading out over the new ones.
+    title_before: Option<SharedString>,
+    line_before: Option<SharedString>,
 }
 
 /// The segment at the start of a status line: a state's glyph and the words of a reason.
@@ -657,6 +663,8 @@ pub struct SummaryCard {
     reason: Option<&'static str>,
     title: SharedString,
     description: Option<AnyElement>,
+    /// The description's words, so that a change cross-fades from the old ones.
+    line: Option<SharedString>,
     actions: Vec<AnyElement>,
     selector: Option<DebugSelector>,
 }
@@ -695,12 +703,14 @@ impl SummaryCard {
             reason: None,
             title: title.into(),
             description: None,
+            line: None,
             actions: Vec::new(),
             selector: None,
         }
     }
 
-    /// Found by tests under `selector`, its title under `selector` + `-title`.
+    /// Found by tests under `selector`, its title under `selector` + `-title` (and the title
+    /// it replaced, while that fades out, under `selector` + `-title-before`).
     pub fn test_selector(mut self, selector: impl Into<SharedString>) -> SummaryCard {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
@@ -758,6 +768,13 @@ impl SummaryCard {
         self.description = Some(d.into_any_element());
         self
     }
+
+    /// The words the description shows: when they change, the old ones fade out over the
+    /// new ones as they fade in (83 ms, decelerate), as the title does.
+    pub fn line_text(mut self, text: impl Into<SharedString>) -> SummaryCard {
+        self.line = Some(text.into());
+        self
+    }
 }
 
 impl ParentElement for SummaryCard {
@@ -809,26 +826,54 @@ impl RenderOnce for SummaryCard {
                 HeroMemory {
                     state: self.state,
                     title: self.title.clone(),
-                    title_changes: 0,
+                    line: self.line.clone(),
+                    swaps: 0,
+                    title_before: None,
+                    line_before: None,
                 }
             });
-        let (last_state, title_changed) = {
+        let (last_state, title_changed, line_changed) = {
             let last = memory.read(cx);
-            (last.state, last.title != self.title)
+            (
+                last.state,
+                last.title != self.title,
+                self.line.is_some() && last.line != self.line,
+            )
         };
         let first_known = last_state.is_none() && self.state.is_some();
         let known = self.state.or(last_state);
-        if known != last_state || title_changed {
+        if known != last_state || title_changed || line_changed {
             let title = self.title.clone();
+            let line = self.line.clone();
             memory.update(cx, |m, _| {
                 m.state = known;
-                if title_changed && !first_known {
-                    m.title_changes += 1;
+                if (title_changed || line_changed) && !first_known {
+                    m.swaps += 1;
+                    m.title_before = title_changed.then(|| m.title.clone());
+                    m.line_before = if line_changed { m.line.clone() } else { None };
                 }
                 m.title = title;
+                if line_changed {
+                    m.line = line;
+                }
             });
         }
-        let title_changes = memory.read(cx).title_changes;
+        // A changed title and line cross-fade, the old over the new (83 ms, decelerate):
+        // `swap` runs from 0 to 1 as the fade does, 1 at rest (and at once without
+        // animations); the first ones are there at once.
+        let (swaps, title_before, line_before) = {
+            let m = memory.read(cx);
+            (m.swaps, m.title_before.clone(), m.line_before.clone())
+        };
+        let towards: f32 = transition(
+            ElementId::from((self.id.clone(), "hero-swap")),
+            swaps as f32,
+            Transition::new(HOVER_FADE).easing(decelerate()),
+            window,
+            cx,
+        );
+        let swap = (1.0 - (swaps as f32 - towards)).clamp(0.0, 1.0);
+        let crossing = swap < 1.0;
         let state = known.unwrap_or_default();
         let lead = match (self.lead, self.tile) {
             (Some(lead), _) => Some(lead),
@@ -856,7 +901,7 @@ impl RenderOnce for SummaryCard {
         let shown = seg_now.is_some();
         let seg_id = ElementId::from((self.id.clone(), "status"));
         let seg_kept = kept(&seg_id, seg_now, window, cx);
-        // A changed title fades in (83 ms, decelerate); the first one is there at once.
+        let before_selector = title_selector.clone();
         let title = div()
             .when_some(title_selector, |this, s| {
                 this.debug_selector(move || s.format_with("-title"))
@@ -864,17 +909,28 @@ impl RenderOnce for SummaryCard {
             .type_subtitle()
             .text_color(p.text)
             .child(self.title);
-        let title = if title_changes > 0 {
-            title
-                .with_animation(
-                    ("hero-title-in", title_changes),
-                    Animation::new(HOVER_FADE).with_easing(decelerate_at),
-                    |this, t| this.opacity(t),
+        let title = match title_before.filter(|_| crossing) {
+            Some(before) => div()
+                .relative()
+                .child(title.opacity(swap))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .when_some(before_selector, |this, s| {
+                            this.debug_selector(move || s.format_with("-title-before"))
+                        })
+                        .type_subtitle()
+                        .text_color(p.text)
+                        .opacity(1.0 - swap)
+                        .child(before),
                 )
-                .into_any_element()
-        } else {
-            title.into_any_element()
+                .into_any_element(),
+            None => title.into_any_element(),
         };
+        let line_before = line_before.filter(|_| crossing);
         let line = (self.description.is_some() || seg_kept.is_some()).then(|| {
             div()
                 .flex()
@@ -892,7 +948,23 @@ impl RenderOnce for SummaryCard {
                     )
                 })
                 .when_some(self.description, |this, d| {
-                    this.child(div().flex_1().min_w_0().child(d))
+                    this.child(div().flex_1().min_w_0().map(|this| {
+                        match line_before {
+                            Some(before) => {
+                                this.relative().child(div().opacity(swap).child(d)).child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .truncate()
+                                        .opacity(1.0 - swap)
+                                        .child(before),
+                                )
+                            }
+                            None => this.child(d),
+                        }
+                    }))
                 })
         });
         div()
@@ -1373,6 +1445,72 @@ mod tests {
                 "zero frames after disabled fade settles"
             );
         }
+    }
+
+    struct SwapHost {
+        title: &'static str,
+        line: &'static str,
+    }
+
+    impl Render for SwapHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(gpui::px(600.0)).p_4().child(
+                SummaryCard::new("swap", self.title)
+                    .tile(glyph::SETTINGS)
+                    .test_selector("swap")
+                    .description(div().truncate().child(self.line))
+                    .line_text(self.line),
+            )
+        }
+    }
+
+    /// A new title and line cross-fade with the old ones over 83 ms, the old gone after;
+    /// without animations the new ones are there at once.
+    #[gpui::test]
+    fn a_summary_card_cross_fades_its_title_and_line(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (host, cx) = cx.add_window_view(|_, _| SwapHost {
+            title: "Facet is running",
+            line: "Shortcuts are active",
+        });
+        draw(cx);
+        let frames =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
+        let set = |cx: &mut VisualTestContext, title: &'static str, line: &'static str| {
+            host.update(cx, |h, cx| {
+                h.title = title;
+                h.line = line;
+                cx.notify();
+            });
+            draw(cx);
+        };
+        assert!(cx.debug_bounds("swap-title-before").is_none());
+
+        set(
+            cx,
+            "Shortcuts are paused",
+            "Shortcuts stay off until you resume them",
+        );
+        assert!(
+            cx.debug_bounds("swap-title-before").is_some(),
+            "the old title fades out over the new"
+        );
+        assert!(frames(cx) > 0, "the cross-fade runs");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        draw(cx);
+        let _ = frames(cx);
+        draw(cx);
+        assert!(
+            cx.debug_bounds("swap-title-before").is_none(),
+            "the old title is gone once the fade is over"
+        );
+        assert_eq!(frames(cx), 0, "nothing runs at rest");
+
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        set(cx, "Facet is running", "Shortcuts are active");
+        assert!(cx.debug_bounds("swap-title-before").is_none());
+        assert_eq!(frames(cx), 0, "without animations it changes at once");
     }
 
     struct HeroHost {

@@ -33,13 +33,13 @@ use snip_geometry::design::menu as m;
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_CONTROL, TypeRamp as _, palette, text_width};
 use crate::widgets::DebugSelector;
-use crate::widgets::controls::{Toggle, control_bevel, focus_ring, shows_focus};
+use crate::widgets::controls::{Toggle, control_bevel, faded_lines, focus_ring, shows_focus};
 use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
 use crate::widgets::motion::{
     Easing, FAST, HOVER_FADE, LIST, NORMAL, Presence, Transition, decelerate, faded, list_reveal,
-    transition,
+    mix, transition,
 };
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
@@ -50,6 +50,8 @@ const SEP_H: f32 = 1.0 + 2.0 * m::SEPARATOR_GAP;
 const MAX_LIST_H: f32 = 348.0;
 /// A field's height.
 const FIELD_H: f32 = 32.0;
+/// A quiet field's strength while disabled (it has no fill to grey).
+const QUIET_DISABLED: f32 = 0.55;
 
 /// Leading visual of a menu row.
 #[derive(Clone)]
@@ -1149,6 +1151,16 @@ impl RenderOnce for FacetSelect {
         } else {
             0.0
         };
+        // How grey it is, 0 to 1: fill, label, chevron and the quiet field's strength go to
+        // their disabled looks over 167 ms on decelerate, both ways, as a button's do.
+        let grey: f32 = transition(
+            ElementId::from((id.clone(), "greyed")),
+            if self.disabled { 1.0_f32 } else { 0.0 },
+            Transition::new(FAST).easing(decelerate()),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
         let (rest, lit, pressed) = if quiet && !lifted {
             let rest = if p.high_contrast {
                 p.quiet
@@ -1156,8 +1168,6 @@ impl RenderOnce for FacetSelect {
                 gpui::transparent_black()
             };
             (rest, p.subtle_hover, p.subtle_pressed)
-        } else if self.disabled {
-            (p.ctrl_disabled, p.ctrl_disabled, p.ctrl_disabled)
         } else {
             (p.ctrl, p.ctrl_hover, p.ctrl_pressed)
         };
@@ -1171,6 +1181,11 @@ impl RenderOnce for FacetSelect {
                 window,
                 cx,
             )
+        };
+        let fill = if quiet && !lifted {
+            fill
+        } else {
+            mix(fill, p.ctrl_disabled, grey)
         }
         .blend(p.accent.opacity(p.accent_soft.a * armed_mix));
 
@@ -1183,9 +1198,7 @@ impl RenderOnce for FacetSelect {
         }
         .or(self.placeholder)
         .unwrap_or_default();
-        let label_colour = if self.disabled {
-            p.text_disabled
-        } else if p.high_contrast && (hovered || is_pressed) {
+        let label_live = if p.high_contrast && (hovered || is_pressed) {
             p.on_accent
         } else if is_pressed {
             p.text_secondary
@@ -1194,6 +1207,7 @@ impl RenderOnce for FacetSelect {
         } else {
             p.text
         };
+        let label_colour = mix(label_live, p.text_disabled, grey);
         // The quiet field hugs its label; a new label's width is reached over 250 ms.
         // Cache the DirectWrite measurement per `(label, armed, scale_factor)` on `slot`.
         let width = if quiet {
@@ -1241,7 +1255,9 @@ impl RenderOnce for FacetSelect {
         let slot_key = slot.clone();
         let disabled = self.disabled;
         let tnum = self.tnum;
-        let show_std_bevel = (!quiet || lifted) && !disabled && !is_pressed;
+        // The raised look's lines fade with the grey.
+        let raised = 1.0 - grey;
+        let show_std_bevel = (!quiet || lifted) && raised > 0.0 && !is_pressed;
         let chevron_y = if disabled {
             0.0
         } else {
@@ -1278,7 +1294,9 @@ impl RenderOnce for FacetSelect {
                         .pr(px(8.0))
                         .border_1()
                         .border_color(lifted_border)
-                        .when(show_std_bevel, |this| this.shadow(control_bevel(&p)))
+                        .when(show_std_bevel, |this| {
+                            this.shadow(faded_lines(control_bevel(&p), raised))
+                        })
                 } else if quiet {
                     this.gap(px(8.0))
                         .pl(px(10.0))
@@ -1299,7 +1317,9 @@ impl RenderOnce for FacetSelect {
                         .pr(px(10.0))
                         .border_1()
                         .border_color(p.ctrl_stroke)
-                        .when(show_std_bevel, |this| this.shadow(control_bevel(&p)))
+                        .when(show_std_bevel, |this| {
+                            this.shadow(faded_lines(control_bevel(&p), raised))
+                        })
                 }
             })
             .role(Role::ComboBox)
@@ -1353,7 +1373,9 @@ impl RenderOnce for FacetSelect {
                         }
                     })
             })
-            .when(disabled && quiet && !lifted, |this| this.opacity(0.55))
+            .when(quiet && !lifted && grey > 0.0, |this| {
+                this.opacity(1.0 - (1.0 - QUIET_DISABLED) * grey)
+            })
             .when_some(self.dial_fraction, |this, frac| {
                 this.child(DelayDial::animated(id.clone(), frac).ink(label_colour))
             })
@@ -1374,13 +1396,15 @@ impl RenderOnce for FacetSelect {
                     .relative()
                     .top(px(chevron_y))
                     .when(quiet, |this| this.ml(px(2.0)))
-                    .text_color(if disabled {
-                        p.text_disabled
-                    } else if p.high_contrast && (hovered || is_pressed) {
-                        p.on_accent
-                    } else {
-                        p.text_secondary
-                    }),
+                    .text_color(mix(
+                        if p.high_contrast && (hovered || is_pressed) {
+                            p.on_accent
+                        } else {
+                            p.text_secondary
+                        },
+                        p.text_disabled,
+                        grey,
+                    )),
             )
             .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)));
 

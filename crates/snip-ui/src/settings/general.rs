@@ -137,7 +137,7 @@ fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
         .icon(glyph::PLAY)
         .label("Resume shortcuts")
         .swaps_to(glyph::PAUSE, PAUSE, !is_paused)
-        .disabled(m.paused.is_none())
+        .pending(m.paused.is_none())
         .setting_selector("general.summary.pause")
         .on_click(move |_, _, cx| {
             action_model.update(cx, |m, cx| m.set_paused(!is_paused, cx));
@@ -148,6 +148,7 @@ fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
         .state(hero_state(state))
         .setting_selector("general.summary")
         .description(status)
+        .line_text(subtitle)
         .child(action)
         .into_any_element()
 }
