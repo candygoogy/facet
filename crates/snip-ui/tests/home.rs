@@ -365,39 +365,6 @@ fn a_picked_row_gives_the_focus_back_to_its_trigger(cx: &mut TestAppContext) {
     );
 }
 
-/// The More menu opens (with its entrance) and its Settings item opens the settings.
-#[gpui::test]
-fn the_more_menu_opens_the_settings(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let opened = Arc::new(AtomicU32::new(0));
-    let cx = {
-        let opened = Arc::clone(&opened);
-        let settings = settings("more", false);
-        let link = core.link();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
-            Home::new(
-                link,
-                settings,
-                move |_, _| {
-                    opened.fetch_add(1, Ordering::Relaxed);
-                },
-                window,
-                cx,
-            )
-        });
-        draw(cx);
-        cx
-    };
-
-    let more = cx.debug_bounds(home::MORE_SELECTOR).expect("a More button");
-    click(cx, more);
-    // The menu has the focus: up wraps to its last item, Quit Facet; Settings is above it.
-    cx.simulate_keystrokes("up up enter");
-    draw(cx);
-
-    assert_eq!(opened.load(Ordering::Relaxed), 1);
-}
-
 /// The settings `text`, in a file of the test's own.
 fn settings_with(tag: &str, text: &str) -> SettingsStore {
     SettingsStore::open(Some(settings_file(tag, text)), Box::new(Quiet))

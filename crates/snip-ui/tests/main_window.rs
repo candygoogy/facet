@@ -147,17 +147,15 @@ fn window_size(cx: &mut VisualTestContext) -> Size<Pixels> {
     cx.update(|window, _| window.bounds().size)
 }
 
-/// Home's "…" → Settings turns the same window to Settings; the back button, Esc and
+/// Home's gear turns the same window to Settings; the back button, Esc and
 /// Alt+Left turn it back.
 #[gpui::test]
-fn the_more_menu_turns_the_same_window_to_settings_and_back(cx: &mut TestAppContext) {
-    let (main, cx, _core) = open(cx, "more", Open::Home);
+fn the_gear_turns_the_same_window_to_settings_and_back(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "gear", Open::Home);
     let windows = cx.update(|_, cx| cx.windows().len());
     assert!(present(cx, home::MORE_SELECTOR.into()));
 
-    click(cx, home::MORE_SELECTOR.into());
-    // The menu has the focus: up wraps to its last item, Quit Facet; Settings is above it.
-    cx.simulate_keystrokes("up up enter");
+    click(cx, home::SETTINGS_SELECTOR.into());
     draw(cx);
     settle(cx);
     assert_eq!(view(cx, &main), View::Settings);

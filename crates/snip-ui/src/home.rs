@@ -11,10 +11,10 @@
 //! New's chevron opens "New snip options" (Snipping Tool's name for its flyout): the actions,
 //! New screenshot, New recording (while recording is on) and Text extractor (while text
 //! recognition is on), each with its keys, as the tray menu lists them. "…" holds the tray's
-//! Shortcuts switch and Settings. While snip's shortcuts are paused an InfoBar says so, with
-//! Resume. Each time the window becomes the active one it reads the settings file again and
-//! asks Core's state, so keys or a pause changed in the settings window meanwhile show here
-//! too.
+//! Shortcuts switch and Quit; the gear opens Settings. While snip's shortcuts are paused an
+//! InfoBar says so, with Resume. Each time the window becomes the active one it reads the
+//! settings file again and asks Core's state, so keys or a pause changed in the settings
+//! window meanwhile show here too.
 //!
 //! New (and each action of its options) takes the window out of the picture first (cloaked,
 //! one compositor pass later, or closed and [`HIDE_WAIT`] later when it can't be cloaked),
@@ -102,7 +102,7 @@ pub const NEW_RECORDING: &str = "New recording";
 pub const TEXT_EXTRACTOR: &str = "Text extractor";
 /// "…": the switch that pauses snip's shortcuts or resumes them, as the tray's.
 pub const SHORTCUTS: &str = "Shortcuts";
-/// The menu item that opens the settings window (`SettingsButton`).
+/// The gear that opens the settings window (`SettingsButton`): its tooltip and name.
 pub const SETTINGS: &str = "Settings";
 /// Shown when Core neither answers nor can be started.
 pub const NOT_RUNNING: &str = "Facet isn\u{2019}t running and couldn\u{2019}t be started";
@@ -714,7 +714,8 @@ impl Home {
     }
 
     /// Settings, where a new user looks first: a subtle 32x32 gear at the command bar's right
-    /// end, after the delay. "…" keeps its Settings item too.
+    /// end, after the delay, and the only way to Settings from Home (the user, 2026-12-10: once in
+    /// "…" as well was one too many).
     fn settings_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = Rc::clone(&self.open_settings);
         div()
@@ -844,12 +845,11 @@ impl Home {
     }
 
     /// The "…" menu: the tray's Shortcuts switch (pauses or resumes them; the menu stays
-    /// open as it turns), and Settings. When hosted in the 32-DIP title bar (`in_title_bar`),
+    /// open as it turns), and Quit. Settings is the gear on the command bar. When hosted in the 32-DIP title bar (`in_title_bar`),
     /// uses compact `32×28` sizing (`14 px` glyph) and inactive-window dimming.
     fn more_button(&self, in_title_bar: bool, cx: &mut Context<Self>) -> AnyElement {
         let home = cx.entity().downgrade();
         let paused = self.paused;
-        let open_settings = Rc::clone(&self.open_settings);
         let core = Arc::clone(&self.core);
         let mut btn = MenuButton::new("more", MORE, MORE_NAME).focus(&self.more_focus);
         if in_title_bar {
@@ -858,7 +858,6 @@ impl Home {
         btn.debug_selector(|| MORE_SELECTOR.into())
             .facet_menu(Anchor::TopRight, menu::MORE_WIDTH, move |cx| {
                 let toggle = home.clone();
-                let open = Rc::clone(&open_settings);
                 // The state shown now, which a turn of the switch changes at once.
                 let paused = home.upgrade().map_or(paused, |h| h.read(cx).paused);
                 vec![
@@ -874,12 +873,6 @@ impl Home {
                                     h.set_paused(pause, window, cx);
                                 });
                             }),
-                    ),
-                    MenuEntry::Separator,
-                    MenuEntry::Item(
-                        MenuItem::new(SETTINGS)
-                            .glyph(glyph::SETTINGS)
-                            .on_select(move |window, cx| open(window, cx)),
                     ),
                     MenuEntry::Separator,
                     // Core asks about unsaved editors before it ends; this window closes.
