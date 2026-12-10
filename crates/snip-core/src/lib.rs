@@ -36,8 +36,8 @@ mod window_copy;
 
 pub use app::{
     App, AppHandle, Applied, CALL_WAIT, CopyFileFn, DATA_DIR_VAR, NO_SYSTEM_CHANGES_VAR, Options,
-    RevealFn, TEST_REGISTRY_VAR, TrayFactory, TrayIcon, UiLauncher, ran_before, system_store,
-    test_registry,
+    RevealFn, TEST_REGISTRY_VAR, TrayFactory, TrayIcon, UiLauncher, no_full_screen, ran_before,
+    system_store, test_registry,
 };
 pub use command::{
     Command, LINK_ECHO, Switch, USAGE, UiWindow, link_is_echo, mode_from_name, name_from_mode,
