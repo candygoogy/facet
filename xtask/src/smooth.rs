@@ -34,8 +34,11 @@ corner and edge, move body, extractor drag (a large rectangle on the Text extrac
 overlay, Win+Shift+T; each slow and fast), region drag and extractor drag after still
 (slow, after the overlay stood still for 6 s; `--only still`), extractor drag during
 no-text card (slow, started as the card a first drag left slides in), esc exit, confirm
-toast card, second capture, freeform large and window sweep (slow, fast). Slow is 500 px/s,
-fast 4000 px/s.
+toast card, second capture, zones hover (Rectangle mode's zones over the pattern's windows),
+picker move (the colour picker opened by Win+Shift+C), pin drag (a pin made with Ctrl+T,
+dragged by its body), editor pen (six pen strokes in an editor opened from the card, edits
+copying themselves), freeform large and window sweep (each slow and fast), and pin zoom
+(Ctrl+wheel in and out). Slow is 500 px/s, fast 4000 px/s.
 
 Pass mark per scenario: no late frame (at most one among its first two frames), latency
 p95 at most two refresh intervals. Exit code 0 only if every scenario passes. Beside them

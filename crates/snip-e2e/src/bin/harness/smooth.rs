@@ -125,6 +125,11 @@ const OVERLAY: &str = "snip-overlay";
 const CARD: &str = "snip.preview";
 const TOAST: &str = "snip.toast";
 const PART: &str = "snip-e2e-pattern-part";
+const PIN: &str = "snip.pin";
+/// The editor scenario's pen strokes, and the pause between two of them (ms): shorter than
+/// the editor's hold of its automatic copy, as a hand writing.
+const EDITOR_STROKES: i32 = 6;
+const EDITOR_PAUSE_MS: f64 = 120.0;
 const ESC: u16 = 0x1B;
 
 // ---------- Scenarios ----------
@@ -153,6 +158,16 @@ enum Kind {
     SecondCapture,
     Freeform,
     WindowSweep,
+    /// Rectangle mode's zones: the pointer, no button held, across the pattern's windows.
+    ZonesHover,
+    /// The colour picker opened by its key (Win+Shift+C), the pointer across the screen.
+    PickerMove,
+    /// A pin (Ctrl+T on a selection) dragged by its body.
+    PinDrag,
+    /// A pin zoomed with Ctrl+wheel, in and out.
+    PinZoom,
+    /// Pen strokes in an editor opened from the corner card, "Edits copy themselves" on.
+    EditorPen,
 }
 
 impl Kind {
@@ -180,6 +195,11 @@ impl Kind {
             Kind::SecondCapture => "second capture",
             Kind::Freeform => "freeform large",
             Kind::WindowSweep => "window sweep",
+            Kind::ZonesHover => "zones hover",
+            Kind::PickerMove => "picker move",
+            Kind::PinDrag => "pin drag",
+            Kind::PinZoom => "pin zoom",
+            Kind::EditorPen => "editor pen",
         }
     }
 
@@ -220,6 +240,10 @@ impl Kind {
                 | Kind::RegionSecondDrag
                 | Kind::Freeform
                 | Kind::WindowSweep
+                | Kind::ZonesHover
+                | Kind::PickerMove
+                | Kind::PinDrag
+                | Kind::EditorPen
         )
     }
 
@@ -358,6 +382,12 @@ fn all_scenarios() -> Vec<Scenario> {
     v.push(one(Kind::EscExit));
     v.push(one(Kind::Confirm));
     v.push(one(Kind::SecondCapture));
+    // Rectangle mode's newer parts: zones, the picker's key, pins, the editor's pen.
+    both(&mut v, Kind::ZonesHover);
+    both(&mut v, Kind::PickerMove);
+    both(&mut v, Kind::PinDrag);
+    v.push(one(Kind::PinZoom));
+    both(&mut v, Kind::EditorPen);
     both(&mut v, Kind::Freeform);
     both(&mut v, Kind::WindowSweep);
     v
@@ -706,6 +736,35 @@ fn close_overlay(pid: u32, geo: &Geo) -> Result<Option<&'static str>, String> {
         }
     }
     Err("the overlay does not close (Esc and the Close button did nothing)".to_owned())
+}
+
+/// Closes every pin of `pid`: Esc on each (a click on it first gives it the keys), then a
+/// double-click; an error when one stays.
+fn close_pins(pid: u32) -> Result<(), String> {
+    let open = || {
+        sys::windows_of(pid, PIN)
+            .into_iter()
+            .filter(|&h| sys::is_visible(h))
+            .collect::<Vec<_>>()
+    };
+    for h in open() {
+        let Some([l, t, r, b]) = sys::window_rect(h) else {
+            continue;
+        };
+        let c = ((l + r) / 2, (t + b) / 2);
+        click(c);
+        std::thread::sleep(Duration::from_millis(100));
+        sys::press_key(ESC);
+        if !sys::wait_for(Duration::from_millis(800), || !sys::is_visible(h)) {
+            click(c);
+            click(c);
+        }
+    }
+    if sys::wait_for(Duration::from_secs(2), || open().is_empty()) {
+        Ok(())
+    } else {
+        Err("a pin stays open (Esc and a double-click did nothing)".to_owned())
+    }
 }
 
 // ---------- One scenario ----------
@@ -1065,6 +1124,124 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// A pin of a 900 x 600 selection in the middle of the primary monitor (Ctrl+T), its
+    /// entrance over; the pin's window rectangle.
+    fn make_pin(&self) -> Result<Rect, String> {
+        let (ctx, pid, geo) = (self.ctx, self.pid, self.geo);
+        open_overlay(ctx, pid, geo)?;
+        let w = geo.p.width() as i32;
+        let (a, b, _) = geo.boxed(w / 2 - 450, 900, 600, 0);
+        self.make_box(a, b);
+        if !sys::press_ctrl(u16::from(b'T')) {
+            return Err("Ctrl+T was refused".to_owned());
+        }
+        let pin = || {
+            sys::windows_of(pid, PIN)
+                .into_iter()
+                .find(|&h| sys::is_visible(h))
+        };
+        if !sys::wait_for(Duration::from_secs(2), || pin().is_some()) {
+            return Err("no pin appeared after Ctrl+T".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        let [left, top, right, bottom] = pin()
+            .and_then(sys::window_rect)
+            .ok_or("the pin has no rectangle")?;
+        Ok(Rect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    /// A pin ([`Run::make_pin`]) dragged by its body there and back, or zoomed with
+    /// Ctrl+wheel in and out, notch by notch.
+    fn pin_moves(&self, out: &mut Outcome, sc: Scenario) -> Result<(), String> {
+        let geo = self.geo;
+        let pin = self.make_pin()?;
+        let c = ((pin.left + pin.right) / 2, (pin.top + pin.bottom) / 2);
+        place(c, 200);
+        self.begin(out, job(self.ctx, geo, None))?;
+        if sc.kind == Kind::PinDrag {
+            let dx = 600.min(geo.p.right - geo.margin() - pin.right).max(100);
+            let steps = [
+                Step::Down,
+                Step::Move((c.0 + dx, c.1), sc.speed),
+                Step::Move(c, sc.speed),
+                Step::Hold(60.0),
+                Step::Up,
+            ];
+            play(&self.ctx.clock, c, &steps, sc.rate);
+        } else {
+            // As a hand turns a notched wheel: in, then out again.
+            for notches in [1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1] {
+                sys::ctrl_wheel(notches);
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+        self.end(out, 400)
+    }
+
+    /// Confirms a large selection, opens the corner card's Mark up, brings the editor in
+    /// reach and chooses its Pen; the editor's window.
+    fn open_editor(&self) -> Result<isize, String> {
+        let (ctx, pid, geo) = (self.ctx, self.pid, self.geo);
+        open_overlay(ctx, pid, geo)?;
+        let (a, b, _) = geo.boxed(geo.margin(), 2400, 1400, 0);
+        self.make_box(a, b);
+        let cards = ctx.log.count(super::CARD_AT_REST);
+        sys::press_enter();
+        let card = super::hover_card(pid)?;
+        let clicked = super::click_card(ctx, card, true, cards)?;
+        let (h, _) = super::wait_for_editor(pid, "Untitled - Facet", clicked)?;
+        let chosen = super::reach_editor(ctx, h).and_then(|()| {
+            let (_, _, row) = super::editor_row(ctx, h)?;
+            let (x, y) = super::centre_of(super::row_button(&row, ControlId::Pen)?);
+            super::click(x, y)
+        });
+        if let Err(e) = chosen {
+            let _ = super::close_editor(pid, h);
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(h)
+    }
+
+    /// [`EDITOR_STROKES`] diagonal pen strokes across editor `h`'s canvas at the scenario's
+    /// speed, a short pause between them as between a hand's strokes: each ends an edit,
+    /// which "Edits copy themselves" copies.
+    fn editor_strokes(&self, out: &mut Outcome, h: isize, sc: Scenario) -> Result<(), String> {
+        let (_, _, row) = super::editor_row(self.ctx, h)?;
+        let client = super::rect_of(sys::client_rect(h).ok_or("the editor has no client area")?);
+        let top = row.rect.bottom + self.geo.px(40.0);
+        let (left, right) = (
+            client.left + self.geo.px(60.0),
+            client.right - self.geo.px(60.0),
+        );
+        let bottom = client.bottom - self.geo.px(40.0);
+        if right - left < 400 || bottom - top < 200 {
+            return Err(format!("the editor's canvas is too small: {client:?}"));
+        }
+        let mut steps = Vec::new();
+        for k in 0..EDITOR_STROKES {
+            let x = left + (right - left) * k / EDITOR_STROKES;
+            let from = (x, top);
+            let to = ((x + (right - left) / 3).min(right), bottom);
+            steps.extend([
+                Step::Move(from, SETUP_SPEED),
+                Step::Down,
+                Step::Move(to, sc.speed),
+                Step::Up,
+                Step::Hold(EDITOR_PAUSE_MS),
+            ]);
+        }
+        place((left, top), 200);
+        self.begin(out, job(self.ctx, self.geo, None))?;
+        play(&self.ctx.clock, (left, top), &steps, sc.rate);
+        self.end(out, 500)
+    }
+
     fn scenario(&self, sc: Scenario, out: &mut Outcome) -> Result<(), String> {
         let (ctx, pid, geo) = (self.ctx, self.pid, self.geo);
         let clock = &ctx.clock;
@@ -1375,6 +1552,54 @@ impl Run<'_> {
                 if !visible(pid, OVERLAY) {
                     out.notes.push("the overlay was not seen open".to_owned());
                 }
+            }
+            Kind::ZonesHover => {
+                // The window sweep's path, in Rectangle mode with nothing pressed: each
+                // window, and its parts, light up as the pointer crosses them.
+                if geo.parts.len() < 2 {
+                    return Err(format!(
+                        "pattern.exe --windows shows {} extra windows",
+                        geo.parts.len()
+                    ));
+                }
+                open_overlay(ctx, pid, geo)?;
+                let (first, last) = (geo.parts[0], geo.parts[geo.parts.len() - 1]);
+                let y = (first.top + first.bottom) / 2;
+                let a = (first.left - geo.px(60.0), y);
+                let b = (last.right + geo.px(60.0), y);
+                place(a, 300);
+                self.begin(out, job(ctx, geo, None))?;
+                play(clock, a, &[Step::Move(b, speed)], sc.rate);
+                self.end(out, 300)?;
+            }
+            Kind::PickerMove => {
+                // The picker's magnifier and value follow the pointer along a row.
+                open_with(ctx, pid, geo, sys::press_win_shift_c)?;
+                let y = geo.p.height() as i32 / 2;
+                let a = (m, y);
+                let b = (geo.p.right - m, y);
+                place(a, 300);
+                self.begin(out, job(ctx, geo, None))?;
+                play(clock, a, &[Step::Move(b, speed)], sc.rate);
+                self.end(out, 300)?;
+            }
+            Kind::PinDrag | Kind::PinZoom => {
+                let result = self.pin_moves(out, sc);
+                let closed = close_pins(pid);
+                result?;
+                closed?;
+            }
+            Kind::EditorPen => {
+                let h = self.open_editor()?;
+                let result = self.editor_strokes(out, h, sc);
+                // Undone, so closing asks nothing; then closed.
+                for _ in 0..EDITOR_STROKES {
+                    sys::press_ctrl(u16::from(b'Z'));
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                let closed = super::close_editor(pid, h);
+                result?;
+                closed?;
             }
             Kind::Freeform => {
                 open_overlay(ctx, pid, geo)?;
@@ -2629,7 +2854,33 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len(), "{names:?}");
-        assert_eq!(all.len(), 41);
+        assert_eq!(all.len(), 50);
+        let newer = chosen(
+            &[
+                "zones".to_owned(),
+                "picker".to_owned(),
+                "pin-".to_owned(),
+                "editor".to_owned(),
+            ],
+            false,
+        );
+        let names: Vec<String> = newer.iter().map(Scenario::name).collect();
+        assert_eq!(
+            names,
+            [
+                "zones hover slow",
+                "zones hover fast",
+                "picker move slow",
+                "picker move fast",
+                "pin drag slow",
+                "pin drag fast",
+                "pin zoom",
+                "editor pen slow",
+                "editor pen fast"
+            ]
+        );
+        // None of them is a drag of the overlay's: `--no-recorder` leaves them out.
+        assert!(newer.iter().all(|s| !s.kind.drags()));
         let blur = chosen(&["blur".to_owned()], false);
         let names: Vec<String> = blur.iter().map(Scenario::name).collect();
         assert_eq!(names, ["blur drag large slow", "blur drag large fast"]);
