@@ -1,6 +1,7 @@
 //! The "Screenshot copied to clipboard" toast window. It
 //! says "Screenshot copied and saved" when the screenshot is auto-saved too, "Colour
-//! copied" for the colour picker's value, and any other line it is given ([`ToastSays`]).
+//! copied" with the colour's swatch and value for the colour picker's, and any other line
+//! it is given ([`ToastSays`]).
 //!
 //! A topmost transient window ([`super::transient`]) at the top centre of the work area of
 //! the monitor the capture came from, with Windows' acrylic behind it. It never takes the
@@ -39,7 +40,8 @@ use crate::painter::Painter;
 use crate::renderer::Renderer;
 use crate::{
     PREVIEW_BLEND, Surface, ToastKind, ToastLayout, ToastMessage, ToastSays, ToastView,
-    paint_toast, paint_toast_surface, replace_progress, toast_layout, toast_rect, toast_text_width,
+    paint_toast, paint_toast_surface, replace_progress, toast_layout, toast_message_width,
+    toast_rect, toast_text_width,
 };
 
 /// How long the toast of something done stays at rest between its entrance and its leave:
@@ -63,17 +65,21 @@ const CLASS: PCWSTR = w!("snip.toast");
 /// The window's name, read by Narrator: what it says ([`ToastSays::text`]).
 const NAME: PCWSTR = w!("Screenshot copied to clipboard");
 const NAME_SAVED: PCWSTR = w!("Screenshot copied and saved");
-const NAME_COLOUR: PCWSTR = w!("Colour copied");
 const NAME_WINDOW: PCWSTR = w!("Window copied to clipboard");
 const NAME_TEXT: PCWSTR = w!("Text copied");
 
 /// The window's name for what it says: a static name for the fixed texts; any other line,
-/// made wide into `buf`, which the name borrows.
+/// and a colour's ("Colour copied, #07C82C"), made wide into `buf`, which the name borrows.
 fn name_of(says: ToastSays, buf: &mut Vec<u16>) -> PCWSTR {
     match says {
         ToastSays::Copied => NAME,
         ToastSays::CopiedAndSaved => NAME_SAVED,
-        ToastSays::ColourCopied => NAME_COLOUR,
+        ToastSays::ColourCopied(c) => {
+            let line = format!("{}, {}", says.text(), c.value());
+            buf.clear();
+            buf.extend(line.encode_utf16().chain(std::iter::once(0)));
+            PCWSTR(buf.as_ptr())
+        }
         ToastSays::WindowCopied => NAME_WINDOW,
         ToastSays::TextCopied => NAME_TEXT,
         ToastSays::Say(_, text) => {
@@ -310,8 +316,16 @@ thread_local! {
     static WIDTHS: RefCell<TextWidths> = RefCell::default();
 }
 
-/// The width of the toast's text `says` at `scale`, measured once per thread.
+/// The width of the toast's line `says` at `scale`, measured once per thread; a colour's
+/// value each time, so the kept widths never grow with the colours picked.
 fn text_width(renderer: &Renderer, says: ToastSays, scale: u32) -> Result<f32, WinError> {
+    let message = ToastMessage {
+        kind: says.kind(),
+        text: says.text(),
+    };
+    if let ToastSays::ColourCopied(_) = says {
+        return toast_message_width(renderer, &message, scale);
+    }
     WIDTHS.with(|w| {
         w.borrow_mut().get_or_measure(says, scale, || {
             toast_text_width(renderer, says.text(), scale)

@@ -45,11 +45,12 @@ pub use controls::preview::{
 pub use controls::toast::{
     BAR_TOAST_GAP_DIP, BarToast, HIDES_ITSELF_TEXT, NO_WINDOWS_TEXT, TOAST_ENTER_DIP,
     TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE, TOAST_TEXT, TOAST_TEXT_COLOUR,
-    TOAST_TEXT_SAVED, TOAST_TEXT_TEXT, TOAST_TEXT_WINDOW, ToastAnchor, ToastKind, ToastLayout,
-    ToastMessage, ToastSays, ToastSide, ToastText, ToastView, bar_toast, bar_toast_rect,
-    hides_itself_line, kept_line, lasting_toast_clock, measure_toast_text, paint_bar_toast,
-    paint_toast, paint_toast_surface, toast_gone, toast_layout, toast_leaves, toast_motion,
-    toast_moving, toast_rect, toast_side, toast_text, toast_text_width,
+    TOAST_TEXT_SAVED, TOAST_TEXT_TEXT, TOAST_TEXT_WINDOW, ToastAnchor, ToastColour, ToastKind,
+    ToastLayout, ToastMessage, ToastSays, ToastSide, ToastText, ToastView, bar_toast,
+    bar_toast_rect, hides_itself_line, kept_line, lasting_toast_clock, measure_toast_text,
+    paint_bar_toast, paint_toast, paint_toast_surface, toast_gone, toast_layout, toast_leaves,
+    toast_message_width, toast_motion, toast_moving, toast_rect, toast_side, toast_text,
+    toast_text_width,
 };
 pub use controls::{
     Appear, Appearing, BAR, BLEND, Bar, BarAnimations, BarResponse, Behind, Blend, CLOSE,

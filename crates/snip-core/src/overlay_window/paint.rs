@@ -289,6 +289,8 @@ impl State {
             let magnetic_moving = !picking
                 && (s.magnetic.step_visuals(now, s.animations)
                     || s.magnetic.pulse_running(now, s.animations));
+            // The key-opened picker's magnifier fading in where it first appears.
+            let magnifier_moving = s.mode.picker().is_some_and(|p| p.magnifier_moving(now));
             (
                 motion,
                 s.motion.running(now)
@@ -296,7 +298,8 @@ impl State {
                     || looks_moving
                     || marks_moving
                     || start_gliding
-                    || magnetic_moving,
+                    || magnetic_moving
+                    || magnifier_moving,
             )
         };
         // The Text extractor's glow turns on while it is held after the overlay closed;
@@ -392,7 +395,7 @@ impl State {
             }
             if let Some(p) = picker {
                 return MarkupView {
-                    magnifier: p.view(),
+                    magnifier: p.view(now),
                     tooltip: s.tip.shown.as_ref(),
                     hint: shown_hint(&s.hint, &s.hint_leaving, &motion),
                     toast,

@@ -2,13 +2,13 @@
 
 use std::time::Instant;
 
-use snip_geometry::{Mode, Point, Selection, dip_to_px};
-use snip_render::{color_picker_bar_for, open_curve};
+use snip_geometry::{Mode, Point, Rect, Selection, dip_to_px};
+use snip_render::{ToastColour, color_picker_bar_for, open_curve};
 
 use super::misclick::over_capture_bar;
 use super::{
-    Cancel, HANDLE_REACH_DIP, Mods, PICKER_DIM_TIME, PickerDim, SessionMode, Stage, State, Tip,
-    cursor_pos, release_looks, session_dim_opacity,
+    Cancel, HANDLE_REACH_DIP, Mods, OverlayResult, PICKER_DIM_TIME, PickerDim, SessionMode, Stage,
+    State, Tip, cursor_pos, release_looks, session_dim_opacity,
 };
 use crate::picker::{BarKey, Picker, bar_again, bar_key, copy_format};
 
@@ -126,6 +126,7 @@ impl State {
                 blank,
                 self.picker_format,
                 pointer,
+                s.animations,
             );
             s.mode = SessionMode::Picker {
                 picker: Box::new(picker),
@@ -254,20 +255,37 @@ impl State {
         }
     }
 
-    /// A click (or Enter) at `p` while the colour picker is open: the colour there is
-    /// fixed on the bar. With "Copy on click" it also goes to the clipboard at once
-    /// and the bar confirms it in place: the value's copy button shows the check for
-    /// 1.5 s ([`snip_render::CopiedCheck`]); the picker stays open. A new colour not copied
-    /// ends a check showing: the bar no longer shows what was copied.
-    pub(super) fn pick_at(&mut self, p: Point) {
+    /// A click (or Enter) at `p` while the colour picker is open, Shift held or not
+    /// (`shift`): the colour there is fixed on the bar. With "Copy on click" it also goes
+    /// to the clipboard at once. In the picker opened by its key a click without Shift
+    /// then closes the overlay, and the "Colour copied" toast shows the colour on the
+    /// monitor clicked. Otherwise the bar confirms it in place: the value's copy button
+    /// shows the check for 1.5 s ([`snip_render::CopiedCheck`]); the picker stays open. A
+    /// new colour not copied ends a check showing: the bar no longer shows what was copied.
+    pub(super) fn pick_at(&mut self, p: Point, shift: bool) {
         let now = Instant::now();
         let Some(s) = &mut self.session else { return };
+        let by_key = s.picker_by_key();
         let Some(picker) = s.picker_mut() else { return };
         let changed = picker.fix(p);
         let colour = picker.color;
         let value = picker.format.value_id();
-        let copy = (self.picker_copy_on_click && colour[3] > 0)
-            .then(|| copy_format(self.picker_copy_format, self.picker_last_copied).text(colour));
+        let format = copy_format(self.picker_copy_format, self.picker_last_copied);
+        if by_key && !shift && self.picker_copy_on_click && colour[3] > 0 {
+            let colour = ToastColour {
+                color: colour,
+                format,
+            };
+            let at = Rect {
+                left: p.x,
+                top: p.y,
+                right: p.x + 1,
+                bottom: p.y + 1,
+            };
+            self.finish(OverlayResult::ColorCopied { colour, at });
+            return;
+        }
+        let copy = (self.picker_copy_on_click && colour[3] > 0).then(|| format.text(colour));
         let copied = copy.is_some_and(|text| (self.copy_text)(&text));
         if copied {
             s.copied.copied(value, now);
@@ -303,7 +321,7 @@ impl State {
             }
             BarKey::Pick => {
                 if let Some(p) = (self.pointer_now)().or_else(cursor_pos) {
-                    self.pick_at(p);
+                    self.pick_at(p, mods.shift);
                 }
             }
         }

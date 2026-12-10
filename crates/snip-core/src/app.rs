@@ -4195,8 +4195,8 @@ impl App {
             OverlayResult::SaveAs(region, drawing) => {
                 self.deliver(region, drawing, true, frozen, true, skip_hidden_scan);
             }
-            OverlayResult::ColorCopied { text, at } => {
-                self.copy_colour(&text, at);
+            OverlayResult::ColorCopied { colour, at } => {
+                self.copy_colour(colour, at);
             }
             OverlayResult::TextCopied { text, at } => {
                 self.copy_extracted_text(&text, at);
@@ -4373,16 +4373,17 @@ impl App {
         }
     }
 
-    /// The colour picker's value `text` was clicked on its bar at `at`: it goes to the
-    /// clipboard as text and, when `copied_toast` is on, the toast says "Colour copied" on
-    /// that monitor (`ColorPicker/ConfirmationMessage`). No sound and no
-    /// corner card: no screenshot was taken.
-    fn copy_colour(&mut self, text: &str, at: Rect) {
-        match snip_output::clipboard::copy_text(text) {
+    /// The colour picker's `colour` was copied, from its bar or by a click, at `at`: its
+    /// value goes to the clipboard as text and, when `copied_toast` is on, the toast says
+    /// "Colour copied" (`ColorPicker/ConfirmationMessage`) on that monitor, with the
+    /// colour's swatch and value. No sound and no corner card: no screenshot was taken.
+    fn copy_colour(&mut self, colour: snip_render::ToastColour, at: Rect) {
+        let text = colour.value();
+        match snip_output::clipboard::copy_text(&text) {
             Ok(()) => {
                 info!(text, "colour picker: the value is on the clipboard");
                 if toast_wanted(false, &self.settings.screenshots) {
-                    self.waiting.toast = Some((at, ToastSays::ColourCopied));
+                    self.waiting.toast = Some((at, ToastSays::ColourCopied(colour)));
                 }
             }
             Err(e) => {

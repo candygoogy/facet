@@ -3199,6 +3199,8 @@ impl State {
             ControlId::FormatHex | ControlId::FormatRgb => {
                 if let Some(format) = ColorFormat::of(id) {
                     self.picker_format = format;
+                    // As in the overlay: the format chosen is the one `last` copies.
+                    self.picker_last_copied = format;
                 }
                 self.picker_bar_again();
             }

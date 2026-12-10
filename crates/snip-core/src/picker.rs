@@ -12,16 +12,19 @@
 //! Opened by its own key ([`Picker::by_key`]) the picker opens with the overlay, the
 //! pointer already on the pixel wanted: the 11 × 11 pixels around it are read first, so
 //! the first frame's magnifier never waits for the whole desktop, which is read from the
-//! same freeze meanwhile.
+//! same freeze meanwhile. With no dim to ride, its magnifier fades in over 83 ms where it
+//! first appears ([`snip_render::LOUPE`]).
 //!
 //! The editor shows the same bar for its colour picker; the functions at the end run it in
 //! both windows.
 
+use std::time::Instant;
+
 use snip_capture::{Frozen, Readback, start_read};
 use snip_geometry::{Bitmap, Layout, Point, Rect, Region, Selection};
 use snip_render::{
-    Bar, BarResponse, Cells, ColorFormat, ControlId, ControlState, MAGNIFIER_CELLS, Magnifier,
-    MagnifierView, MenuKey, Readout, cells_around, magnifier,
+    Bar, BarResponse, Cells, ColorFormat, ControlId, ControlState, LOUPE, MAGNIFIER_CELLS,
+    Magnifier, MagnifierView, MenuKey, Presence, Readout, cells_around, magnifier,
 };
 use snip_settings::PickerCopyFormat;
 use tracing::{info, warn};
@@ -63,6 +66,9 @@ pub(crate) struct Picker {
     /// Opened from the capture bar's More tools: Back (and Esc) return to it. Opened by its
     /// own key there is no capture bar to return to: no Back, and Esc closes the overlay.
     pub(crate) can_return: bool,
+    /// The magnifier's first appearance: opened by its key it fades in ([`LOUPE`]); from
+    /// More tools it rides the dim's fade and shows at once.
+    entrance: Presence,
 }
 
 impl Picker {
@@ -89,6 +95,7 @@ impl Picker {
             pixels: read(frozen, bounds),
             first: None,
             can_return: true,
+            entrance: Presence::shown_at_once(LOUPE, false),
         }
     }
 
@@ -96,6 +103,8 @@ impl Picker {
     /// ([`Picker::can_return`]). The pixels around the pointer at `at` are read first and
     /// waited for (a copy of 11 × 11 pixels), then the whole desktop's read is started
     /// without waiting: the first frame's magnifier shows at `at` without waiting for it.
+    /// Where it first appears the magnifier fades in, with `animations` (Windows'
+    /// "Animation effects") on.
     pub(crate) fn by_key(
         frozen: &Frozen,
         layout: &Layout,
@@ -103,11 +112,13 @@ impl Picker {
         blank: Selection,
         format: ColorFormat,
         at: Option<Point>,
+        animations: bool,
     ) -> Picker {
         let first = at.and_then(|at| read_around(frozen, layout, at).map(|cells| (at, cells)));
         Picker {
             first,
             can_return: false,
+            entrance: Presence::new(LOUPE, animations),
             ..Picker::new(frozen, layout, capture_bar, blank, format)
         }
     }
@@ -169,6 +180,10 @@ impl Picker {
             Some((magnifier(at, m.bounds, m.scale_percent), cells))
         });
         let changed = next != self.shown;
+        if self.shown.is_none() && next.is_some() {
+            // Its first appearance only: set again while shown, it stays as it is.
+            self.entrance.set(true, Instant::now());
+        }
         self.shown = next;
         changed
     }
@@ -188,14 +203,20 @@ impl Picker {
         changed
     }
 
-    /// The magnifier as the overlay paints it, while it shows.
-    pub(crate) fn view(&self) -> Option<MagnifierView<'_>> {
+    /// The magnifier as the overlay paints it at `now`, while it shows.
+    pub(crate) fn view(&self, now: Instant) -> Option<MagnifierView<'_>> {
+        let opacity = self.entrance.at(now).map_or(1.0, |a| a.opacity);
         self.shown.as_ref().map(|(m, cells)| MagnifierView {
             magnifier: *m,
             cells: Cells::Pixels(cells),
             readout: Readout::Colour,
-            opacity: 1.0,
+            opacity,
         })
+    }
+
+    /// Whether the magnifier still fades in at `now`: it needs a frame at every refresh.
+    pub(crate) fn magnifier_moving(&self, now: Instant) -> bool {
+        self.shown.is_some() && self.entrance.running(now)
     }
 
     /// Whether the whole desktop's pixels are in memory (not still on their way).

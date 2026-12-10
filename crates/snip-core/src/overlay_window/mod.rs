@@ -122,12 +122,15 @@ pub enum OverlayResult {
     Copy(Region, Option<Document>),
     /// Save this region as a file: Ctrl+S or Save as; with its drawing, as for `Copy`.
     SaveAs(Region, Option<Document>),
-    /// The colour picker's value was clicked: copy `text` (as the bar showed it) to the
-    /// clipboard and say "Colour copied" on the monitor of `at`, the picker's bar.
+    /// The colour picker's value was clicked, or a colour was clicked in the picker opened
+    /// by its key: copy `colour`'s value to the clipboard and say "Colour copied", with
+    /// its swatch and value, on the monitor of `at` (the picker's bar, or the pixel
+    /// clicked).
     ColorCopied {
-        /// The value, such as `#FF3B30` or `rgb(255, 59, 48)`.
-        text: String,
-        /// The picker's bar, in virtual-desktop pixels.
+        /// The colour and the format of its value, such as `#FF3B30` or
+        /// `rgb(255, 59, 48)` ([`snip_render::ToastColour::value`]).
+        colour: snip_render::ToastColour,
+        /// The picker's bar or the pixel clicked, in virtual-desktop pixels.
         at: Rect,
     },
     /// The Text extractor found the area's text with "Automatically copy
@@ -151,9 +154,9 @@ impl std::fmt::Debug for OverlayResult {
         match self {
             OverlayResult::Copy(r, d) => f.debug_tuple("Copy").field(r).field(d).finish(),
             OverlayResult::SaveAs(r, d) => f.debug_tuple("SaveAs").field(r).field(d).finish(),
-            OverlayResult::ColorCopied { text, at } => f
+            OverlayResult::ColorCopied { colour, at } => f
                 .debug_struct("ColorCopied")
-                .field("text", text)
+                .field("text", &colour.value())
                 .field("at", at)
                 .finish(),
             // The recognised text is never logged: its length only.
@@ -5722,7 +5725,7 @@ impl State {
         // The colour picker: a click on the screen fixes the colour under it.
         if s.is_picker() {
             s.press = Some(Press::Swallowed);
-            self.pick_at(p);
+            self.pick_at(p, self.mouse_shift);
             return;
         }
         // A QR chip, under the toolbar and its flyout: its buttons act on release.
@@ -7175,18 +7178,24 @@ impl State {
                 if let (Some(p), Some(format)) = (s.picker_mut(), ColorFormat::of(id)) {
                     p.format = format;
                     self.picker_format = format;
+                    // The format chosen on the bar is the one `last` copies from now on.
+                    self.picker_last_copied = format;
                 }
                 self.picker_bar();
                 self.redraw();
             }
             ControlId::HexValue | ControlId::RgbValue => {
                 if let Some(p) = s.picker()
-                    && let Some(text) = p.value()
+                    && p.value().is_some()
                 {
                     // Copied by hand: `last` copies in this format from now on.
                     self.picker_last_copied = p.format;
+                    let colour = snip_render::ToastColour {
+                        color: p.color,
+                        format: p.format,
+                    };
                     let at = s.bar.rect;
-                    self.finish(OverlayResult::ColorCopied { text, at });
+                    self.finish(OverlayResult::ColorCopied { colour, at });
                 }
             }
             ControlId::CopyOnClick => {
