@@ -179,3 +179,88 @@ fn a_device_loss_rebuilds_pins_from_their_png() {
     assert!(pins.png(kept).is_some());
     assert_eq!(pins.take_events(), vec![PinEvent::Closed(waiting)]);
 }
+
+/// Alt+F4 (Windows' `SC_CLOSE`) and `WM_CLOSE` on a pin close it the pin's own way, with
+/// its Closing and Closed: the window is never destroyed behind the manager's back, and
+/// it waits as the spare.
+#[test]
+fn alt_f4_and_wm_close_close_the_pin_its_own_way() {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND};
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    for (msg, wp) in [(WM_SYSCOMMAND, SC_CLOSE as usize), (WM_CLOSE, 0)] {
+        let id = pins
+            .pin_bitmap(&renderer, &pattern(20, 20), Point { x: 0, y: 0 })
+            .unwrap();
+        let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+        // SAFETY: a message to our own window, on its thread.
+        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(LPARAM(0))) };
+        // SAFETY: a plain query.
+        let alive = unsafe { IsWindow(Some(hwnd)) }.as_bool();
+        assert!(alive, "message {msg:#x}");
+        assert_eq!(
+            pins.take_events(),
+            vec![PinEvent::Closing(id), PinEvent::Closed(id)]
+        );
+        assert_eq!(pins.count(), 0);
+    }
+    // The spare (a closed pin's window) is alive and makes the next pin.
+    let id = pins
+        .pin_bitmap(&renderer, &pattern(20, 20), Point { x: 0, y: 0 })
+        .unwrap();
+    assert!(pins.rect(id).is_some_and(|r| r.width() == 20));
+}
+
+/// A pin closing when the device is lost is not made again: it ends, with its Closed.
+#[test]
+fn a_device_loss_does_not_revive_a_closing_pin() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    let picture = pattern(20, 20);
+    let kept = pins
+        .pin_bitmap(&renderer, &picture, Point { x: 0, y: 0 })
+        .unwrap();
+    let closing = pins
+        .pin_bitmap(&renderer, &picture, Point { x: 100, y: 0 })
+        .unwrap();
+    for id in [kept, closing] {
+        pins.set_png(id, snip_output::encode_png(&picture));
+    }
+    pins.take_events();
+    pins.close(closing);
+
+    let (made, closed) = pins.rebuild(&renderer);
+    assert_eq!((made, closed), (1, vec![]));
+    assert_eq!(pins.ids(), vec![kept]);
+    assert_eq!(
+        pins.take_events(),
+        vec![PinEvent::Closing(closing), PinEvent::Closed(closing)]
+    );
+}
+
+/// Copy, Save as or Open in editor asked before the pin's PNG came waits for it (the
+/// last asked), and comes back with it; a closed pin keeps none.
+#[test]
+fn a_request_before_the_png_waits_for_it() {
+    use snip_core::PinRequest;
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    let picture = pattern(20, 20);
+    let id = pins
+        .pin_bitmap(&renderer, &picture, Point { x: 0, y: 0 })
+        .unwrap();
+    assert!(pins.wait_for_png(id, PinRequest::Copy));
+    assert!(pins.wait_for_png(id, PinRequest::SaveAs));
+    assert_eq!(
+        pins.set_png(id, snip_output::encode_png(&picture)),
+        Some(PinRequest::SaveAs)
+    );
+    // Done once.
+    assert_eq!(pins.set_png(id, snip_output::encode_png(&picture)), None);
+
+    pins.close(id);
+    assert!(!pins.wait_for_png(id, PinRequest::Edit));
+}
