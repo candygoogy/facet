@@ -727,6 +727,45 @@ fn hint_room(bounds: Rect, window: Size, pad: i32) -> Rect {
     bounds.intersect(&inner).unwrap_or(bounds)
 }
 
+/// Where the label's surface (`label` pixels, its shadow's room round it) goes in the chrome's
+/// window of a pin of `pin` pixels with `margin` round it, at `scale_percent`, kept on the
+/// pin's monitor (`monitor`, in the window's pixels): centred under the pin, [`LABEL_GAP_DIP`]
+/// below it; where the monitor ends sooner, inside the pin's bottom edge; on a pin too low
+/// to hold it there, above the pin and its badge. Across, never past the monitor's sides
+/// (beside a small pin at the screen's edge it was cut off there).
+pub(crate) fn label_at(
+    pin: Size,
+    margin: i32,
+    label: Size,
+    monitor: Rect,
+    scale_percent: u32,
+) -> Point {
+    let gap = dip_to_px(LABEL_GAP_DIP, scale_percent);
+    let shadow = LABEL_SHADOW_PX;
+    let (w, h) = (label.w as i32, label.h as i32);
+    let panel = h - 2 * shadow;
+    let window = Rect {
+        left: 0,
+        top: 0,
+        right: pin.w as i32 + 2 * margin,
+        bottom: pin.h as i32 + 2 * margin,
+    };
+    let room = monitor.intersect(&window).unwrap_or(window);
+    let x = (margin + pin.w as i32 / 2 - w / 2)
+        .min(room.right - w)
+        .max(room.left);
+    let below = margin + pin.h as i32 + gap;
+    let y = if below + panel <= room.bottom {
+        below
+    } else if pin.h as i32 >= panel + 2 * gap {
+        margin + pin.h as i32 - gap - panel
+    } else {
+        let badge = pin_badge(pin, scale_percent).top.min(0);
+        margin + badge - gap - panel
+    };
+    Point { x, y: y - shadow }
+}
+
 /// How a fade eases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ease {
@@ -1510,14 +1549,15 @@ impl PinChrome {
         Ok(())
     }
 
-    /// Shows `text` in the label under the pin (inside its bottom edge with `inside`, where
-    /// there is no room under it), held a moment after the last call and then faded.
-    pub fn label(&self, renderer: &Renderer, text: &str, inside: bool) -> Result<(), WinError> {
+    /// Shows `text` in the label under the pin, kept on its monitor (`monitor`, in the
+    /// chrome window's pixels) as [`label_at`] places it, held a moment after the last call
+    /// and then faded.
+    pub fn label(&self, renderer: &Renderer, text: &str, monitor: Rect) -> Result<(), WinError> {
         if *self.label_text.borrow() != text {
             self.paint_label(renderer, text)?;
             self.label_text.replace(text.to_string());
         }
-        self.place_label(inside)?;
+        self.place_label(monitor)?;
         let curve = label_curve(self.look.get().animate);
         self.label.play(&self.device, curve)
     }
@@ -1565,10 +1605,6 @@ impl PinChrome {
         let animate = self.look.get().animate;
         self.hint
             .to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)
-    }
-
-    fn px(&self, dip: f32) -> i32 {
-        dip_to_px(dip, self.scale.get())
     }
 
     /// Places the frame, the ring, its glow and lift, the badge and the button for the
@@ -1654,26 +1690,20 @@ impl PinChrome {
         run().map_err(win("render: pin chrome layout"))
     }
 
-    fn place_label(&self, inside: bool) -> Result<(), WinError> {
-        let pin = self.pin.get();
-        let m = self.margin.get();
-        let size = self.label_size.get();
-        let window_w = pin.w as i32 + 2 * m;
-        let x =
-            (m + pin.w as i32 / 2 - size.w as i32 / 2).clamp(0, (window_w - size.w as i32).max(0));
-        let gap = self.px(LABEL_GAP_DIP);
-        let label_h = size.h as i32 - 2 * LABEL_SHADOW_PX;
-        let y = if inside {
-            m + pin.h as i32 - gap - label_h - LABEL_SHADOW_PX
-        } else {
-            m + pin.h as i32 + gap - LABEL_SHADOW_PX
-        };
+    fn place_label(&self, monitor: Rect) -> Result<(), WinError> {
+        let at = label_at(
+            self.pin.get(),
+            self.margin.get(),
+            self.label_size.get(),
+            monitor,
+            self.scale.get(),
+        );
         // SAFETY: plain values into a live visual.
         unsafe {
             self.label
                 .visual
-                .SetOffsetX2(x as f32)
-                .and_then(|()| self.label.visual.SetOffsetY2(y as f32))
+                .SetOffsetX2(at.x as f32)
+                .and_then(|()| self.label.visual.SetOffsetY2(at.y as f32))
         }
         .map_err(win("render: pin chrome label"))
     }
@@ -2052,6 +2082,57 @@ mod tests {
             right: size.w as i32,
             bottom: size.h as i32,
         }
+    }
+
+    /// The label goes under the pin, inside its bottom edge near the monitor's bottom, above
+    /// a pin too low for that, and never past the monitor's sides.
+    #[test]
+    fn the_label_stays_on_the_pins_monitor() {
+        let m = pin_chrome_margin(100);
+        let label = Size { w: 108, h: 30 };
+        let pin = Size { w: 400, h: 300 };
+        let far = Rect {
+            left: -10_000,
+            top: -10_000,
+            right: 10_000,
+            bottom: 10_000,
+        };
+        // Under the pin, centred: 8 px down, less the shadow's 3.
+        let at = label_at(pin, m, label, far, 100);
+        assert_eq!(
+            at,
+            Point {
+                x: m + 200 - 54,
+                y: m + 300 + 8 - 3
+            }
+        );
+        // The monitor ends 10 px under the pin: inside its bottom edge.
+        let low = Rect {
+            bottom: m + 310,
+            ..far
+        };
+        let at = label_at(pin, m, label, low, 100);
+        assert_eq!(at.y, m + 300 - 8 - 24 - 3);
+        // A 20 px pin there: above it and its badge.
+        let tiny = Size { w: 20, h: 20 };
+        let low = Rect {
+            bottom: m + 30,
+            ..far
+        };
+        let at = label_at(tiny, m, label, low, 100);
+        let badge = pin_badge(tiny, 100);
+        assert!(
+            at.y + 3 + 24 <= m + badge.top - 8,
+            "{at:?} over the badge {badge:?}"
+        );
+        // At the monitor's left edge (the pin's left edge on it): not past it.
+        let edge = Rect { left: m, ..far };
+        assert_eq!(label_at(tiny, m, label, edge, 100).x, m);
+        let edge = Rect {
+            right: m + 20,
+            ..far
+        };
+        assert_eq!(label_at(tiny, m, label, edge, 100).x, m + 20 - 108);
     }
 
     /// The frame's parts cover the frame round any pin once each: along each axis they
