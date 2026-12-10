@@ -13,6 +13,8 @@ use super::*;
 struct FakeZones {
     windows: Vec<WindowInfo>,
     trees: HashMap<u64, ZoneTree>,
+    /// The shell's desktop windows among `windows`.
+    desktop: Vec<u64>,
 }
 
 impl ZoneProvider for FakeZones {
@@ -21,6 +23,9 @@ impl ZoneProvider for FakeZones {
     fn request_windows(&mut self) {}
     fn windows(&self) -> Option<&[WindowInfo]> {
         Some(&self.windows)
+    }
+    fn is_desktop(&self, id: u64) -> bool {
+        self.desktop.contains(&id)
     }
     fn request(&mut self, _id: u64, _window: Rect, _parts: bool) {}
     fn poll(&mut self) -> bool {
@@ -46,10 +51,19 @@ fn button() -> Rect {
 /// A point on the button.
 const ON_BUTTON: Point = Point { x: 250, y: 230 };
 
+/// The shell's desktop window (Program Manager), behind the app, over the whole screen.
+const DESKTOP: u64 = 1;
+
 /// A hidden overlay in Rectangle mode, opened as Core opens it (no window list), with the
 /// stand-in's zones and the setting as `setting`.
 fn overlay_with_zones(quick_markup: bool, setting: RectangleZones) -> Overlay {
+    overlay_with(quick_markup, setting, false)
+}
+
+/// [`overlay_with_zones`], with magnetic edges on when `magnetic` is set.
+fn overlay_with(quick_markup: bool, setting: RectangleZones, magnetic: bool) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_magnetic_edges(magnetic);
     let zone = |rect, kind, control| Zone {
         rect,
         kind,
@@ -68,12 +82,20 @@ fn overlay_with_zones(quick_markup: bool, setting: RectangleZones) -> Overlay {
         let mut state = overlay.state.borrow_mut();
         state.rectangle_zones = setting;
         state.zone_source = Some(Box::new(FakeZones {
-            windows: vec![WindowInfo {
-                id: 77,
-                bounds: window(),
-                title: "App".into(),
-            }],
+            windows: vec![
+                WindowInfo {
+                    id: 77,
+                    bounds: window(),
+                    title: "App".into(),
+                },
+                WindowInfo {
+                    id: DESKTOP,
+                    bounds: rect(0, 0, 1280, 720),
+                    title: "Program Manager".into(),
+                },
+            ],
             trees: HashMap::from([(77, tree)]),
+            desktop: vec![DESKTOP],
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -140,6 +162,56 @@ fn zone_drag_past_the_threshold_draws_a_rectangle_from_the_press() {
         region,
         Some(Region::Rect(Rect::from_points(ON_BUTTON, end)))
     );
+}
+
+#[test]
+fn zone_drag_from_a_lit_zone_snaps_its_start_corner_as_without_one() {
+    let overlay = overlay_with(true, RectangleZones::Parts, true);
+    // On the button, 3 px in from its top-left corner: the zone is lit, the corner's
+    // viewfinder is not.
+    let press = at(203, 203);
+    let end = at(420, 420);
+    overlay.state.borrow_mut().on_move(press, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.state.borrow_mut().on_down(press);
+    overlay.state.borrow_mut().on_move(end, true);
+    assert_eq!(lit(&overlay), None, "the zone goes once it is a drag");
+    overlay.state.borrow_mut().on_up(end);
+    let (region, _, _) = selection_and_strip(&overlay);
+    let corner = region.map(|r| {
+        let b = region_bounds(&r);
+        at(b.left, b.top)
+    });
+    assert_eq!(
+        corner,
+        Some(at(200, 200)),
+        "the start corner snaps to the button's as a press with no zone lit would"
+    );
+}
+
+#[test]
+fn zone_release_past_the_threshold_with_no_move_between_is_a_drag() {
+    let overlay = overlay_with_zones(true, RectangleZones::Parts);
+    let end = at(400, 400);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_up(end);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(
+        region,
+        Some(Region::Rect(Rect::from_points(ON_BUTTON, end))),
+        "a rectangle, not the zone"
+    );
+}
+
+#[test]
+fn zone_bare_desktop_lights_nothing_and_a_click_takes_nothing() {
+    let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
+    let bare = at(1000, 650);
+    overlay.state.borrow_mut().on_move(bare, false);
+    assert_eq!(lit(&overlay), None, "the shell's desktop is never a zone");
+    click_at(&mut overlay, bare);
+    assert!(overlay.take_result().is_none());
 }
 
 #[test]

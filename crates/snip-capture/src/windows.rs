@@ -6,8 +6,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows::core::BOOL;
 
@@ -134,6 +135,20 @@ fn describe_bounds(h: HWND, virtual_screen: Option<Rect>) -> Option<Rect> {
         return None;
     }
     Some(bounds)
+}
+
+/// True for the shell's desktop windows (`Progman`, "Program Manager", and `WorkerW`, which
+/// hold the wallpaper and the icons' `SHELLDLL_DefView`): they span every monitor, so they
+/// are never a zone of their own.
+pub(crate) fn is_shell_desktop(h: HWND) -> bool {
+    // Room for a longer name, so one that starts with either is not cut to it.
+    let mut buf = [0u16; 16];
+    // SAFETY: the stack buffer is valid for its slice length, which the call is given.
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    let class = &buf[..usize::try_from(n).unwrap_or(0).min(buf.len())];
+    ["Progman", "WorkerW"]
+        .iter()
+        .any(|name| class.iter().copied().eq(name.encode_utf16()))
 }
 
 pub(crate) fn is_cloaked(h: HWND) -> bool {

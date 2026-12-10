@@ -334,12 +334,20 @@ impl Selection {
                             Outcome::Redraw
                         }
                     }
-                    // A click on a lit zone takes it, as if it had been dragged out.
-                    Pointer::Up(_) if self.zone.is_some() => match self.zone.take() {
-                        Some(zone) => self.select(Region::Rect(zone)),
-                        None => Outcome::None,
-                    },
+                    // A click on a lit zone takes it, as if it had been dragged out; a release
+                    // past the drag threshold from the press is a drag, the zone let go.
+                    Pointer::Up(_)
+                        if self.zone.is_some()
+                            && anchor.x.abs_diff(current.x) < MIN_DRAG_PX.unsigned_abs()
+                            && anchor.y.abs_diff(current.y) < MIN_DRAG_PX.unsigned_abs() =>
+                    {
+                        match self.zone.take() {
+                            Some(zone) => self.select(Region::Rect(zone)),
+                            None => Outcome::None,
+                        }
+                    }
                     Pointer::Up(_) => {
+                        self.zone = None;
                         let dragged_far_enough = anchor.x.abs_diff(current.x)
                             >= MIN_DRAG_PX.unsigned_abs()
                             && anchor.y.abs_diff(current.y) >= MIN_DRAG_PX.unsigned_abs();
@@ -687,11 +695,18 @@ impl Selection {
     }
 
     /// A press that holds a lit zone moved too far for a click: the zone goes, and the drag
-    /// draws its rectangle from the press point as it would have without one. True when a
-    /// zone went.
-    pub fn release_zone(&mut self) -> bool {
+    /// draws its rectangle from the press point as it would have without one, or from
+    /// `anchor` (the press point snapped, as a press with no zone lit would have been). True
+    /// when a zone went.
+    pub fn release_zone(&mut self, anchor: Option<Point>) -> bool {
         if !matches!(self.phase, Phase::Dragging { .. }) || self.zone.take().is_none() {
             return false;
+        }
+        if let Some(p) = anchor {
+            let p = self.clamp_point(p);
+            if let Phase::Dragging { anchor, .. } = &mut self.phase {
+                *anchor = p;
+            }
         }
         self.revision += 1;
         true

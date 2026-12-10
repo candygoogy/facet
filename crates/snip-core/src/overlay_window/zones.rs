@@ -56,6 +56,8 @@ pub(crate) trait ZoneProvider {
     fn request_windows(&mut self);
     /// The top-level windows, front to back, once listed.
     fn windows(&self) -> Option<&[WindowInfo]>;
+    /// True when top-level window `id` is the shell's desktop, never a zone.
+    fn is_desktop(&self, id: u64) -> bool;
     /// Asks for the zones of window `id` whose visible frame is `window`.
     fn request(&mut self, id: u64, window: Rect, parts: bool);
     /// Takes in what came in; true when the overlay should hit test again.
@@ -76,6 +78,9 @@ impl ZoneProvider for ZoneSource {
     }
     fn windows(&self) -> Option<&[WindowInfo]> {
         ZoneSource::windows(self)
+    }
+    fn is_desktop(&self, id: u64) -> bool {
+        ZoneSource::is_desktop(self, id)
     }
     fn request(&mut self, id: u64, window: Rect, parts: bool) {
         ZoneSource::request(self, id, window, parts);
@@ -238,18 +243,7 @@ impl State {
     pub(super) fn hover_zone(&mut self, p: Point) -> bool {
         let Some(s) = &self.session else { return false };
         if s.press == Some(Press::Selection) {
-            let Some(s) = &mut self.session else {
-                return false;
-            };
-            let far = s.zones.press_at.is_none_or(|at| {
-                at.x.abs_diff(p.x) >= MIN_DRAG_PX.unsigned_abs()
-                    || at.y.abs_diff(p.y) >= MIN_DRAG_PX.unsigned_abs()
-            });
-            if far && s.selection.zone().is_some() {
-                s.zones.press_at = None;
-                return s.selection.release_zone();
-            }
-            return false;
+            return self.let_go_zone(p);
         }
         if s.press.is_some() {
             return false;
@@ -269,6 +263,40 @@ impl State {
             self.arm_lens_timer(Instant::now());
         }
         changed
+    }
+
+    /// A press that holds a lit zone, with the pointer at `p`: once `p` is [`MIN_DRAG_PX`]
+    /// from where it went down on either axis, it is a drag. The zone goes, and the drag
+    /// starts where a press with no zone lit would have: with magnetic edges, from the
+    /// snapped start corner. True when the zone went. Every way the pointer reaches the
+    /// selection during a press (a move, a frame's catch-up, the release, a lost release)
+    /// passes here first.
+    pub(super) fn let_go_zone(&mut self, p: Point) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        if s.press != Some(Press::Selection) || s.selection.zone().is_none() {
+            return false;
+        }
+        let at = s.zones.press_at;
+        let far = at.is_none_or(|at| {
+            at.x.abs_diff(p.x) >= MIN_DRAG_PX.unsigned_abs()
+                || at.y.abs_diff(p.y) >= MIN_DRAG_PX.unsigned_abs()
+        });
+        if !far {
+            return false;
+        }
+        s.zones.press_at = None;
+        let anchor = match at {
+            Some(at) if self.magnetic_edges && s.selection.mode() == Mode::Rectangle => {
+                Some(self.snap_start_corner(at))
+            }
+            _ => None,
+        };
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        s.selection.release_zone(anchor)
     }
 
     /// When the hint about the wheel is due, if the pointer rests till then: while it has
@@ -343,10 +371,15 @@ impl State {
         } else {
             s.selection.windows()
         };
-        // Front to back; the overlay's own windows cover every monitor and are never zones.
+        // Front to back; the overlay's own windows and the shell's desktop cover every
+        // monitor and are never zones (bare desktop lights nothing).
         let hit = list
             .iter()
-            .find(|w| w.bounds.contains(p) && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id))
+            .find(|w| {
+                w.bounds.contains(p)
+                    && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
+                    && !src.is_desktop(w.id)
+            })
             .map(|w| (w.id, w.bounds));
         s.zones.window = hit.map(|(id, _)| id);
         let Some((id, bounds)) = hit else {

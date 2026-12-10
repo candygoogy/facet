@@ -8,6 +8,7 @@
 //! client and takes one snapshot of the window at a time, so a slow application never holds
 //! up child windows of the next one.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::windows::{frame_bounds, is_cloaked};
+use crate::windows::{frame_bounds, is_cloaked, is_shell_desktop};
 
 /// The smallest child window offered, in pixels on each side.
 pub const MIN_CHILD_PX: u32 = 8;
@@ -204,6 +205,9 @@ pub struct ZoneSource {
     /// The top-level windows of this session, once listed.
     windows: Option<Vec<WindowInfo>>,
     windows_asked: bool,
+    /// Which top-level windows are the shell's desktop ([`ZoneSource::is_desktop`]), as
+    /// looked up this session.
+    desktop: RefCell<HashMap<u64, bool>>,
 }
 
 impl ZoneSource {
@@ -240,6 +244,7 @@ impl ZoneSource {
             cache: HashMap::new(),
             windows: None,
             windows_asked: false,
+            desktop: RefCell::new(HashMap::new()),
         })
     }
 
@@ -256,6 +261,7 @@ impl ZoneSource {
         self.cache.clear();
         self.windows = None;
         self.windows_asked = false;
+        self.desktop.get_mut().clear();
         self.wake = None;
         while self.done.try_recv().is_ok() {}
     }
@@ -311,8 +317,20 @@ impl ZoneSource {
         self.windows.as_deref()
     }
 
-    /// Takes in what the workers finished. True when a tree or the window list changed, so
-    /// the overlay hit tests again.
+    /// True when top-level window `id` is the shell's desktop (Progman or WorkerW, under
+    /// the icons and the wallpaper): it spans every monitor, so it is never a zone. Looked
+    /// up once per window and session (a class name, no message to the shell).
+    pub fn is_desktop(&self, id: u64) -> bool {
+        *self
+            .desktop
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| is_shell_desktop(hwnd_of(id)))
+    }
+
+    /// Takes in what the workers finished. True when a tree or the window list changed, or
+    /// a window's parts were put off for a newer request, so the overlay hit tests again
+    /// (and asks again for the window still under the pointer).
     pub fn poll(&mut self) -> bool {
         let session = self.session.load(Ordering::Relaxed);
         let mut changed = false;
@@ -349,7 +367,10 @@ impl ZoneSource {
                 (Stage::Parts, Outcome::Nothing | Outcome::Windows(_)) => {
                     entry.parts = State::Done;
                 }
-                (Stage::Parts, Outcome::Later) => entry.parts = State::NotAsked,
+                (Stage::Parts, Outcome::Later) => {
+                    entry.parts = State::NotAsked;
+                    changed = true;
+                }
             }
         }
         changed
@@ -384,8 +405,10 @@ fn hwnd_of(id: u64) -> HWND {
     HWND(id as usize as *mut core::ffi::c_void)
 }
 
+/// Sends what a job came to and wakes the overlay, whatever it is: each outcome changes or
+/// releases the window's state, which only [`ZoneSource::poll`] takes in (a job put off
+/// for a newer one must be asked again if the pointer is still on its window).
 fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> bool {
-    let wake = matches!(outcome, Outcome::Tree(_) | Outcome::Windows(_));
     let sent = done
         .send(Done {
             session: job.session,
@@ -395,10 +418,7 @@ fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> boo
             outcome,
         })
         .is_ok();
-    if sent
-        && wake
-        && let Some(w) = &job.wake
-    {
+    if sent && let Some(w) = &job.wake {
         w();
     }
     sent
@@ -672,6 +692,50 @@ mod tests {
             parts.len(),
             tree.len()
         );
+    }
+
+    #[test]
+    fn zone_parts_put_off_for_a_newer_request_wake_the_overlay_and_are_asked_again() {
+        // A source with no workers: the test plays the parts worker.
+        let (children, _children_jobs) = channel();
+        let (parts, parts_jobs) = channel();
+        let (done_tx, done) = channel();
+        let mut source = ZoneSource {
+            children,
+            parts,
+            done,
+            session: Arc::new(AtomicU64::new(0)),
+            wake: None,
+            cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
+            desktop: RefCell::new(HashMap::new()),
+        };
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        source.begin_session(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        let (a, b) = (rect(0, 0, 400, 300), rect(500, 0, 900, 300));
+        // The pointer crosses window 1 to window 2: the worker puts 1 off for 2, and 2 has
+        // no parts.
+        source.request(1, a, true);
+        source.request(2, b, true);
+        let job_a = parts_jobs.try_recv().unwrap();
+        let job_b = parts_jobs.try_recv().unwrap();
+        assert!(finish(&done_tx, &job_a, Stage::Parts, Outcome::Later));
+        assert!(finish(&done_tx, &job_b, Stage::Parts, Outcome::Nothing));
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            2,
+            "every outcome wakes the overlay"
+        );
+        assert!(source.poll(), "the overlay hit tests again");
+        // Back on window 1 (or still there): it is asked again.
+        source.request(1, a, true);
+        assert_eq!(parts_jobs.try_recv().map(|j| j.id).ok(), Some(1));
+        source.request(2, b, true);
+        assert!(parts_jobs.try_recv().is_err(), "window 2 is done");
     }
 
     #[test]
