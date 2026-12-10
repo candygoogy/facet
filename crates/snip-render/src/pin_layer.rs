@@ -5,9 +5,10 @@
 //! nothing and allocates nothing: the window grows or shrinks around the same pixels. A
 //! static pin costs nothing per frame (no swap chain, no presents, no timers).
 //!
-//! The pin's frame (its edge and shadow, [`crate::PinChrome`]) lives in the chrome's
-//! window, left out of captures, but on this device: the layer gives it the same opacity,
-//! close and entrance as the picture, in the same commit.
+//! The pin's frame (its edge and shadow, and its accent ring, [`crate::PinChrome`]) lives in
+//! the chrome's window, left out of captures, but on this device: the layer gives it the
+//! same close and entrance as the picture, in the same commit, and its opacity: the edge
+//! and shadow the picture's, the ring never under [`RING_FLOOR`] ([`frame_opacities`]).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -35,6 +36,25 @@ use crate::renderer::{Renderer, SurfaceLayer, Target, begin_time, is_loss, set_o
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
 const CLOSE_SCALE: f32 = 0.96;
 
+/// The least opacity of a pin's accent ring: a pin made see-through (Ctrl+wheel) still
+/// shows clearly that it is pinned.
+pub(crate) const RING_FLOOR: f32 = 0.6;
+
+/// The opacities of a pin's frame at the pin's `opacity`: its edge and shadow follow the
+/// picture; its ring follows it down to [`RING_FLOOR`] and no further.
+pub(crate) fn frame_opacities(opacity: f32) -> (f32, f32) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    (opacity, opacity.max(RING_FLOOR))
+}
+
+/// The frame's visuals in the chrome's window ([`PinLayer::set_frame`]), each with its own
+/// opacity effect: the whole (the close and the entrance), the edge and shadow, the ring.
+struct Frame {
+    root: (IDCompositionVisual, IDCompositionEffectGroup),
+    shadow: (IDCompositionVisual, IDCompositionEffectGroup),
+    ring: (IDCompositionVisual, IDCompositionEffectGroup),
+}
+
 /// The DirectComposition objects of one pin window: a root visual, which fades and shrinks
 /// as a whole (opacity, the close), over the picture's visual, whose content is the picture
 /// and whose transform is the zoom.
@@ -53,9 +73,9 @@ pub struct PinLayer {
     size: Cell<Size>,
     /// The opacity set last ([`PinLayer::set_opacity`]), for a frame that comes later.
     opacity: Cell<f32>,
-    /// The frame's visual in the chrome's window, in the pin's coordinates
-    /// ([`PinLayer::set_frame`]), with its own opacity effect.
-    frame: RefCell<Option<(IDCompositionVisual, IDCompositionEffectGroup)>>,
+    /// The frame's visuals in the chrome's window, in the pin's coordinates
+    /// ([`PinLayer::set_frame`]).
+    frame: RefCell<Option<Frame>>,
 }
 
 impl Renderer {
@@ -172,32 +192,47 @@ impl PinLayer {
         .map_err(win("render: PinLayer::set_zoom"))
     }
 
-    /// The whole pin shows at `opacity` (0.0 to 1.0), its frame with it.
+    /// The whole pin shows at `opacity` (0.0 to 1.0), its frame with it: its edge and
+    /// shadow at the same, its ring at no less than [`RING_FLOOR`].
     pub fn set_opacity(&self, opacity: f32) -> Result<(), WinError> {
         self.opacity.set(opacity);
         set_opacity(&self.root, &self.effect, opacity)
             .and_then(|()| match self.frame.borrow().as_ref() {
-                Some((visual, effect)) => set_opacity(visual, effect, opacity),
+                Some(frame) => frame_set_opacity(frame, opacity),
                 None => Ok(()),
             })
             .map_err(win("render: PinLayer::set_opacity"))
     }
 
-    /// Has `visual` (the frame's, on this device, its origin on the picture's top-left
-    /// pixel) show and leave with the picture: its opacity, close and entrance from now on.
-    pub(crate) fn set_frame(&self, visual: &IDCompositionVisual) -> Result<(), WinError> {
-        // SAFETY: plain calls on a live device and a visual of it.
-        let effect = unsafe { self.device.CreateEffectGroup() }
+    /// Has the frame (`root`, on this device, its origin on the picture's top-left pixel,
+    /// over `shadow`, its edge and shadow, and `ring`, its accent ring) show and leave with
+    /// the picture: its close and entrance, and its opacity ([`frame_opacities`]), from now
+    /// on.
+    pub(crate) fn set_frame(
+        &self,
+        root: &IDCompositionVisual,
+        shadow: &IDCompositionVisual,
+        ring: &IDCompositionVisual,
+    ) -> Result<(), WinError> {
+        // SAFETY: plain calls on a live device.
+        let effect = || unsafe { self.device.CreateEffectGroup() };
+        let made = (|| Ok::<_, windows::core::Error>((effect()?, effect()?, effect()?)))()
             .map_err(win("render: PinLayer::set_frame"))?;
-        // Its parts never overlap, so the opacity multiplies each without an off-screen
-        // surface, as the picture's does.
-        let _ = visual
+        // Each opacity multiplies the content under it without an off-screen surface, as
+        // the picture's does (the children take the mode).
+        let _ = root
             .cast::<IDCompositionVisual2>()
             // SAFETY: a plain call on a live visual.
             .and_then(|v| unsafe { v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY) });
-        set_opacity(visual, &effect, self.opacity.get())
+        let frame = Frame {
+            root: (root.clone(), made.0),
+            shadow: (shadow.clone(), made.1),
+            ring: (ring.clone(), made.2),
+        };
+        set_opacity(&frame.root.0, &frame.root.1, 1.0)
+            .and_then(|()| frame_set_opacity(&frame, self.opacity.get()))
             .map_err(win("render: PinLayer::set_frame"))?;
-        self.frame.replace(Some((visual.clone(), effect)));
+        self.frame.replace(Some(frame));
         Ok(())
     }
 
@@ -208,6 +243,8 @@ impl PinLayer {
         let seconds = motion::FAST_MS as f64 / 1000.0;
         let unit = accelerate_curve(seconds);
         let fade = unit.lerp(opacity.clamp(0.0, 1.0), 0.0);
+        // The frame's whole goes from 1: its parts keep their own opacities under it.
+        let frame_fade = unit.lerp(1.0, 0.0);
         let shrink = unit.lerp(1.0, CLOSE_SCALE);
         let run = || -> windows::core::Result<()> {
             let scale = match self.shrink.take() {
@@ -216,6 +253,7 @@ impl PinLayer {
                 None => unsafe { self.device.CreateScaleTransform()? },
             };
             let fade_anim = compositor_animation(&self.device, &fade)?;
+            let frame_fade_anim = compositor_animation(&self.device, &frame_fade)?;
             let shrink_anim = compositor_animation(&self.device, &shrink)?;
             // SAFETY: plain calls on live objects of one device; the animations are copied
             // by the calls that take them.
@@ -229,14 +267,18 @@ impl PinLayer {
                 self.root.SetEffect(&self.effect)?;
                 // The frame: the same curves about the same centre (its origin is the
                 // picture's), on a transform of its own.
-                if let Some((visual, effect)) = self.frame.borrow().as_ref() {
+                if let Some(Frame {
+                    root: (visual, effect),
+                    ..
+                }) = self.frame.borrow().as_ref()
+                {
                     let frame = self.device.CreateScaleTransform()?;
                     frame.SetCenterX2(window.w as f32 / 2.0)?;
                     frame.SetCenterY2(window.h as f32 / 2.0)?;
                     frame.SetScaleX(&shrink_anim)?;
                     frame.SetScaleY(&shrink_anim)?;
                     visual.SetTransform(&frame)?;
-                    effect.SetOpacity(&fade_anim)?;
+                    effect.SetOpacity(&frame_fade_anim)?;
                     visual.SetEffect(effect)?;
                 }
             }
@@ -279,7 +321,7 @@ impl PinLayer {
                 let frame = self.frame.borrow();
                 let frame = frame.as_ref();
                 let wholes = std::iter::once((&self.root, &self.effect))
-                    .chain(frame.map(|(visual, effect)| (visual, effect)));
+                    .chain(frame.map(|f| (&f.root.0, &f.root.1)));
                 for (visual, effect) in wholes {
                     let scale = self.device.CreateScaleTransform()?;
                     scale.SetScaleX(&scale_x)?;
@@ -330,9 +372,16 @@ impl PinLayer {
         // SAFETY: a plain call on a live visual.
         unsafe { self.picture.SetContent(None::<&windows::core::IUnknown>) }
             .and_then(|()| reset(&self.root))
-            .and_then(|()| frame.as_ref().map_or(Ok(()), |(visual, _)| reset(visual)))
+            .and_then(|()| frame.as_ref().map_or(Ok(()), |f| reset(&f.root.0)))
             .map_err(win("render: PinLayer::clear"))
     }
+}
+
+/// The frame's edge and shadow and its ring at the pin's `opacity` ([`frame_opacities`]).
+fn frame_set_opacity(frame: &Frame, opacity: f32) -> windows::core::Result<()> {
+    let (shadow, ring) = frame_opacities(opacity);
+    set_opacity(&frame.shadow.0, &frame.shadow.1, shadow)
+        .and_then(|()| set_opacity(&frame.ring.0, &frame.ring.1, ring))
 }
 
 /// `curve` as a DirectComposition animation of `device` starting at the compositor's
@@ -359,5 +408,21 @@ pub(crate) fn compositor_animation(
         }
         animation.End(curve.duration, curve.end)?;
         Ok(animation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A see-through pin keeps its ring clearly shown; its edge and shadow follow the
+    /// picture.
+    #[test]
+    fn the_ring_of_a_see_through_pin_stays_at_its_floor() {
+        assert_eq!(frame_opacities(1.0), (1.0, 1.0));
+        assert_eq!(frame_opacities(0.8), (0.8, 0.8));
+        assert_eq!(frame_opacities(0.6), (0.6, 0.6));
+        assert_eq!(frame_opacities(0.2), (0.2, RING_FLOOR));
+        assert_eq!(frame_opacities(0.0), (0.0, RING_FLOOR));
     }
 }

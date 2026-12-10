@@ -48,6 +48,9 @@ pub const TOAST_TEXT_COLOUR: &str = "Colour copied";
 /// Tool).
 pub const TOAST_TEXT_WINDOW: &str = "Window copied to clipboard";
 
+/// What the toast says when a picture was pinned to the screen ([`ToastKind::Pinned`]).
+pub const TOAST_TEXT_PINNED: &str = "Pinned to screen";
+
 /// What the toast says when the Text extractor copied an area's text (Scan
 /// text's own `QR_TEXT_COPIED`, "Text copied").
 pub const TOAST_TEXT_TEXT: &str = snip_text::QR_TEXT_COPIED;
@@ -180,6 +183,9 @@ pub enum ToastKind {
     /// A colour was copied: done, as [`ToastKind::Done`], with the colour's swatch in the
     /// icon's place and its value after the text.
     Colour(ToastColour),
+    /// A picture was pinned to the screen: done, as [`ToastKind::Done`], with the Pin glyph
+    /// (U+E718) in the green circle instead of the check.
+    Pinned,
 }
 
 impl ToastKind {
@@ -189,7 +195,9 @@ impl ToastKind {
     pub const fn hold(self) -> Duration {
         // Holds, not motion: how long a message stays readable, outside the motion table.
         match self {
-            ToastKind::Done | ToastKind::Colour(_) => Duration::from_millis(1500),
+            ToastKind::Done | ToastKind::Colour(_) | ToastKind::Pinned => {
+                Duration::from_millis(1500)
+            }
             ToastKind::Note | ToastKind::Problem => Duration::from_millis(3000),
         }
     }
@@ -254,6 +262,10 @@ const STATUS_CIRCLE: &str = "\u{F136}";
 const STATUS_CHECK: &str = "\u{F13E}";
 const STATUS_INFO: &str = "\u{F13F}";
 const STATUS_EXCLAMATION: &str = "\u{F13C}";
+/// The Pin glyph, smaller than the status glyphs (which fill the circle's em box) so it
+/// sits inside the circle.
+const STATUS_PIN: &str = "\u{E718}";
+const PIN_GLYPH_DIP: f32 = 10.0;
 
 /// The text's style at `scale_percent`: Body, regular.
 fn text_style(scale_percent: u32) -> TextStyle {
@@ -756,7 +768,7 @@ fn paint_insides(p: &mut Painter<'_>, l: &ToastLayout, message: &ToastMessage<'_
     let px = |dip: f32| dip_to_px(dip, l.scale_percent) as f32;
     let icon = RectF::from(l.icon);
     let status = match message.kind {
-        ToastKind::Done => Some((t.success, STATUS_CHECK)),
+        ToastKind::Done | ToastKind::Pinned => Some((t.success, STATUS_CHECK)),
         ToastKind::Note => Some((t.note, STATUS_INFO)),
         ToastKind::Problem => Some((t.caution, STATUS_EXCLAMATION)),
         ToastKind::Colour(c) => {
@@ -779,7 +791,15 @@ fn paint_insides(p: &mut Painter<'_>, l: &ToastLayout, message: &ToastMessage<'_
             align: TextAlign::Center,
         };
         p.text(STATUS_CIRCLE, icon, &style, circle);
-        p.text(glyph, icon, &style, t.on_status);
+        if message.kind == ToastKind::Pinned {
+            let pin = TextStyle {
+                size: px(PIN_GLYPH_DIP),
+                ..style
+            };
+            p.text(STATUS_PIN, icon, &pin, t.on_status);
+        } else {
+            p.text(glyph, icon, &style, t.on_status);
+        }
     }
     let style = text_style(l.scale_percent);
     let text = RectF::from(l.text);
@@ -945,6 +965,7 @@ mod tests {
     #[test]
     fn each_kind_holds_its_time() {
         assert_eq!(ToastKind::Done.hold(), ms(1500));
+        assert_eq!(ToastKind::Pinned.hold(), ms(1500));
         assert_eq!(ToastKind::Note.hold(), ms(3000));
         assert_eq!(ToastKind::Problem.hold(), ms(3000));
         // The hold starts once the toast is in, after 250 ms; the leave takes 167 ms.

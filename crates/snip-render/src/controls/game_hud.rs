@@ -1524,7 +1524,9 @@ fn paint_icon_slot(
             bottom: (cy - side / 2.0).round() + side,
         };
         let (circle, glyph_str) = match kind {
-            ToastKind::Done | ToastKind::Colour(_) => (palette.success, STATUS_CHECK),
+            ToastKind::Done | ToastKind::Colour(_) | ToastKind::Pinned => {
+                (palette.success, STATUS_CHECK)
+            }
             ToastKind::Note => (palette.note, STATUS_INFO),
             ToastKind::Problem => (palette.caution, STATUS_EXCLAMATION),
         };

@@ -6,7 +6,8 @@
 //! What the user does to it that the window cannot settle by itself (a close, a right-click,
 //! the pointer entering) goes into the manager's queue as a [`Note`].
 //!
-//! Its chrome (the frame at rest, the outline, close button and zoom label on hover) is a
+//! Its chrome (the frame and the accent ring always, the close button on hover, the zoom
+//! label) is a
 //! second window, owned by the pin's, left out of captures and click-through, made with the
 //! pin's window so a pin taken from the spare shows with its frame ([`ChromeWindow`]). The
 //! close button's clicks land in the pin's own window, which knows where the button is.
@@ -101,7 +102,7 @@ pub(super) struct PinState {
     pub(super) closing: Cell<bool>,
     /// Windows' animation effects were on when it was made.
     pub(super) animate: Cell<bool>,
-    /// It has the keyboard focus: its outline shows, 2 DIP.
+    /// It has the keyboard focus: its ring shows whole.
     focused: Cell<bool>,
     /// The pointer is over the close button, and the main button went down on it.
     button_hot: Cell<bool>,
@@ -333,9 +334,9 @@ fn hide_windows(hwnd: HWND, s: &PinState) {
     }
 }
 
-/// The chrome shows what the pin's state asks: the outline while it is hovered or has the
-/// focus, the close button while it is hovered, the button's own hover and press. Shown
-/// from the next commit.
+/// The chrome shows what the pin's state asks: the ring whole while it is hovered or has
+/// the focus (else at rest), the close button while it is hovered, the button's own hover
+/// and press. Shown from the next commit.
 pub(super) fn sync_chrome(s: &PinState) {
     let chrome = s.chrome.borrow();
     let Some(c) = chrome.as_ref() else { return };
@@ -345,8 +346,7 @@ pub(super) fn sync_chrome(s: &PinState) {
     let hovered = s.hovered.get() || s.grab.get().is_some();
     let shown = c
         .layer
-        .set_focused(s.focused.get())
-        .and_then(|()| c.layer.show(hovered || s.focused.get(), hovered))
+        .show(hovered || s.focused.get(), hovered)
         .and_then(|()| {
             c.layer
                 .button_state(s.button_hot.get(), s.button_down.get())
@@ -383,12 +383,22 @@ fn current_look() -> ChromeLook {
     look
 }
 
-/// Windows' theme and accent, read now, animated.
+/// Windows' theme and accent, read now, animated: in High Contrast, its highlight colour
+/// for the accent.
 fn read_look() -> ChromeLook {
     let dark = snip_win::is_dark_mode();
+    let contrast = snip_win::high_contrast_colors();
+    let accent = match contrast {
+        Some(c) => {
+            let [r, g, b] = c.highlight;
+            [b, g, r, 0xff]
+        }
+        None => snip_win::accent_color_for_theme(dark),
+    };
     ChromeLook {
         dark,
-        accent: snip_win::accent_color_for_theme(dark),
+        accent,
+        high_contrast: contrast.is_some(),
         animate: true,
     }
 }
@@ -575,7 +585,7 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
         warn!("pin: cannot zoom: {e}");
     }
     if let Some(c) = s.chrome.borrow().as_ref() {
-        // Laid out for the new size before the commit, so the outline moves with it.
+        // Laid out for the new size before the commit, so the ring moves with it.
         let _ = c
             .layer
             .layout(None, rect.size(), scale_of(hwnd), chrome_look(s));
@@ -927,36 +937,42 @@ fn drag_to(hwnd: HWND, s: &PinState, drag: Drag, client: Point) {
 /// in the same frame. A move alone is one cheap call: the content is DirectComposition's
 /// and moves with the window.
 fn place(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
+    // No SWP_NOSENDCHANGING in the batch: although documented for it, DeferWindowPos
+    // refuses that flag (ERROR_INVALID_PARAMETER), and every drag move then left the
+    // follower behind. Single calls take it, and skip a message with it.
     let mut flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+    let mut single = flags;
     if !resize {
-        flags |= SWP_NOSIZE | SWP_NOSENDCHANGING;
+        flags |= SWP_NOSIZE;
+        single = flags | SWP_NOSENDCHANGING;
     }
     let (w, h) = (rect.width() as i32, rect.height() as i32);
-    if let Some((follower, margin)) = s.follower.get() {
-        // SAFETY: our windows; plain values. A failed batch is let go of by Windows.
-        let moved = unsafe {
-            BeginDeferWindowPos(2)
-                .and_then(|d| DeferWindowPos(d, hwnd, None, rect.left, rect.top, w, h, flags))
-                .and_then(|d| {
-                    DeferWindowPos(
-                        d,
-                        follower,
-                        None,
-                        rect.left - margin,
-                        rect.top - margin,
-                        w + 2 * margin,
-                        h + 2 * margin,
-                        flags,
-                    )
-                })
-                .and_then(|d| EndDeferWindowPos(d))
-        };
-        if moved.is_ok() {
-            return;
+    let Some((follower, margin)) = s.follower.get() else {
+        // SAFETY: our window; plain values.
+        let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, w, h, single) };
+        return;
+    };
+    let (fx, fy, fw, fh) = (
+        rect.left - margin,
+        rect.top - margin,
+        w + 2 * margin,
+        h + 2 * margin,
+    );
+    // SAFETY: our windows; plain values. A failed batch is let go of by Windows.
+    let moved = unsafe {
+        BeginDeferWindowPos(2)
+            .and_then(|d| DeferWindowPos(d, hwnd, None, rect.left, rect.top, w, h, flags))
+            .and_then(|d| DeferWindowPos(d, follower, None, fx, fy, fw, fh, flags))
+            .and_then(|d| EndDeferWindowPos(d))
+    };
+    if moved.is_err() {
+        // Both windows still move, one call each, so the chrome never stays behind.
+        // SAFETY: our windows; plain values.
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, rect.left, rect.top, w, h, single);
+            let _ = SetWindowPos(follower, None, fx, fy, fw, fh, single);
         }
     }
-    // SAFETY: our window; plain values.
-    let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, w, h, flags) };
 }
 
 /// The window's rect on the virtual desktop; empty when it cannot be read.

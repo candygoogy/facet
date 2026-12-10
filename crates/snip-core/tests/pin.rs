@@ -9,7 +9,9 @@ use snip_core::{PinEvent, PinManager, PinOptions};
 use snip_geometry::{Bitmap, Point, Rect, Size};
 use snip_render::{Backend, Renderer};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SendMessageW, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+};
 
 fn pattern(w: u32, h: u32) -> Bitmap {
     let mut b = Bitmap::new(Size { w, h });
@@ -263,4 +265,59 @@ fn a_request_before_the_png_waits_for_it() {
 
     pins.close(id);
     assert!(!pins.wait_for_png(id, PinRequest::Edit));
+}
+
+#[test]
+fn a_pin_chrome_follows_every_drag_move() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    pins.prepare_spare(&renderer);
+    let at = Point { x: 200, y: 180 };
+    let id = pins.pin_bitmap(&renderer, &pattern(80, 60), at).unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let initial_pin = pins.rect(id).unwrap();
+    let initial_chrome = pins.chrome_rect(id).unwrap();
+    let margin = initial_pin.left - initial_chrome.left;
+    assert!(margin > 0);
+    assert_eq!(
+        initial_chrome,
+        Rect {
+            left: initial_pin.left - margin,
+            top: initial_pin.top - margin,
+            right: initial_pin.right + margin,
+            bottom: initial_pin.bottom + margin,
+        }
+    );
+
+    let grab = Point { x: 20, y: 15 };
+    // SAFETY: messages to our own hidden window, on its thread.
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lparam(grab)));
+        for delta in [
+            Point { x: 10, y: 5 },
+            Point { x: 37, y: -12 },
+            Point { x: -18, y: 44 },
+            Point { x: 120, y: 80 },
+        ] {
+            let cur = Point {
+                x: grab.x + delta.x,
+                y: grab.y + delta.y,
+            };
+            SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(lparam(cur)));
+            let p = pins.rect(id).unwrap();
+            let c = pins.chrome_rect(id).unwrap();
+            assert_eq!(
+                c,
+                Rect {
+                    left: p.left - margin,
+                    top: p.top - margin,
+                    right: p.right + margin,
+                    bottom: p.bottom + margin,
+                },
+                "after delta {delta:?}: pin={p:?} chrome={c:?}"
+            );
+        }
+        SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam(grab)));
+    }
 }

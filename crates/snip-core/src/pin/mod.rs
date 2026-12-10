@@ -33,7 +33,7 @@ use window::{Note, Notes, PinWindow};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PinId(pub u64);
 
-/// Something that happened to a pin, for the pin's chrome and menu (outline, close button,
+/// Something that happened to a pin, for the pin's chrome and menu (ring, close button,
 /// right-click menu; their windows follow the pin) to answer. Points and rects are physical
 /// pixels on the virtual desktop.
 #[derive(Debug, Clone, PartialEq)]
@@ -242,6 +242,7 @@ impl PinManager {
             zoom: 1.0,
             opacity: 100,
             grow_from: None,
+            lift: true,
         };
         self.make(renderer, id, parts, drawing, region, below, look)?;
         self.next_id += 1;
@@ -267,6 +268,7 @@ impl PinManager {
             zoom: 1.0,
             opacity: 100,
             grow_from,
+            lift: true,
         };
         self.make(renderer, id, parts, drawing, region, &[], look)?;
         self.next_id += 1;
@@ -312,9 +314,11 @@ impl PinManager {
         let scale = scale_at(rect).unwrap_or_else(|| window::scale_of(window.hwnd));
         if let Some(c) = window.state.chrome.borrow().as_ref() {
             let chrome_look = window::chrome_look(&window.state);
+            // The ring's lift plays from the commit that shows the picture, just below.
             if let Err(e) = c
                 .layer
                 .layout_frame(renderer, rect.size(), scale, chrome_look)
+                .and_then(|()| c.layer.pinned(look.lift))
             {
                 warn!("pin: cannot lay out its frame: {e}");
             }
@@ -359,8 +363,8 @@ impl PinManager {
     }
 
     /// Lays the pin's chrome out again for the pin's size and scale now (making it if the
-    /// window could not make it ahead), and shows it as the pin's state asks: its outline
-    /// and close button fade in while it is hovered.
+    /// window could not make it ahead), and shows it as the pin's state asks: its ring
+    /// brightens and its close button fades in while it is hovered.
     pub fn show_chrome(&self, renderer: &Renderer, id: PinId) {
         let Some(p) = self.find(id) else { return };
         if self.lay_out_chrome(renderer, p) {
@@ -500,6 +504,7 @@ impl PinManager {
                     zoom,
                     opacity,
                     grow_from: None,
+                    lift: false,
                 };
                 let parts = [(&image, Point { x: 0, y: 0 })];
                 self.make(renderer, id, &parts, None, &region, &[], look)
@@ -642,7 +647,7 @@ impl PinManager {
         }
     }
 
-    /// Has `follower` (a window of the pin's chrome, such as its outline and close
+    /// Has `follower` (a window of the pin's chrome, such as its ring and close
     /// button) move and size with the pin, `margin` pixels larger each side, in the same
     /// window call as the pin, so the two never part for a frame; `None` stops it.
     pub fn set_follower(&self, id: PinId, follower: Option<isize>, margin: i32) {
@@ -771,6 +776,8 @@ struct Look {
     opacity: u8,
     /// Where the picture shows now (an editor's), for it to grow from into place.
     grow_from: Option<Rect>,
+    /// Its ring lifts and settles as it shows: a new pin, not one made again.
+    lift: bool,
 }
 
 /// The window rect of a pin of `size` pixels at `zoom` whose window's top-left corner is
