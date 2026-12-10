@@ -326,6 +326,18 @@ fn encode_png_with(
     Ok(out)
 }
 
+/// The most bytes a decoded picture (4 per pixel) may take: 16384 x 16384, Direct2D's
+/// largest bitmap. A picture from outside (the clipboard) claiming more in its header is
+/// refused before anything is allocated for it.
+pub const MAX_DECODED_BYTES: u64 = 1 << 30;
+
+/// Whether a picture of `w` by `h` pixels may be decoded: it has pixels and takes at most
+/// [`MAX_DECODED_BYTES`].
+pub fn decodable(w: u32, h: u32) -> bool {
+    let bytes = (u64::from(w) * u64::from(h)).checked_mul(4);
+    w > 0 && h > 0 && bytes.is_some_and(|n| n <= MAX_DECODED_BYTES)
+}
+
 /// A PNG of any colour type, as a premultiplied bitmap. `None` if it does not decode.
 pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
     // The default limit (64 MiB) is below a picture spanning several 4K monitors.
@@ -333,7 +345,13 @@ pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
+    // png's limits leave out the output buffer, sized from the header alone.
+    let (w, h) = (reader.info().width, reader.info().height);
+    let len = reader.output_buffer_size()?;
+    if !decodable(w, h) || len as u64 > MAX_DECODED_BYTES {
+        return None;
+    }
+    let mut buf = vec![0; len];
     let info = reader.next_frame(&mut buf).ok()?;
     let samples = info.color_type.samples();
     let size = Size {
@@ -594,6 +612,24 @@ pub(crate) mod tests {
         let bytes = encode_png_fast(&b, || false).unwrap();
         assert_eq!(decode_png(&bytes), decode_png(&encode_png(&b)));
         assert_eq!(decode_png(&bytes).map(|d| d.size), Some(b.size));
+    }
+
+    /// A PNG whose header claims a picture far too large to hold (as one on the clipboard
+    /// could) is refused before its pixels are allocated, instead of aborting the program.
+    #[test]
+    fn a_png_claiming_a_huge_picture_is_refused() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1_000_000, 1_000_000);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_chunk(png::chunk::IDAT, &[0x78, 0x9c, 0x03, 0x00])
+                .unwrap();
+        }
+        assert_eq!(decode_png(&bytes), None);
+        assert!(!decodable(16_385, 16_384) && decodable(16_384, 16_384));
+        assert!(!decodable(0, 1) && !decodable(u32::MAX, u32::MAX));
     }
 
     /// The colour type in the header of `bytes`.
