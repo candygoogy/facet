@@ -18,7 +18,9 @@
 //! painted once per scale (and accent), shown by eight visuals that clip and stretch it
 //! round the pin ([`frame_slices`]), so a zoom only moves them. The button's three looks
 //! (rest, hover, pressed) are small surfaces painted once per scale. The pin's layer gives
-//! the frame, ring and lift their opacity, close and entrance ([`PinLayer::set_frame`]).
+//! the frame, ring and lift their close and entrance, and their opacity: the frame's the
+//! picture's, the ring's never under [`crate::pin_layer::RING_FLOOR`], so a see-through pin
+//! still shows it is pinned ([`PinLayer::set_frame`]).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -650,12 +652,17 @@ impl Renderer {
                 let root = device.CreateVisual()?;
                 let frame_origin = device.CreateVisual()?;
                 let frame_root = device.CreateVisual()?;
-                // Back to front in the frame: the edge and shadow, the ring, its lift.
-                let frame = Nine::new(&device, &frame_root)?;
+                // Back to front in the frame: the edge and shadow, then the ring and its
+                // lift, each group under the opacity the pin's layer gives it.
+                let shadow_group = device.CreateVisual()?;
+                let ring_group = device.CreateVisual()?;
+                frame_root.AddVisual(&shadow_group, true, None::<&IDCompositionVisual>)?;
+                frame_root.AddVisual(&ring_group, true, None::<&IDCompositionVisual>)?;
+                let frame = Nine::new(&device, &shadow_group)?;
                 let ring_root = device.CreateVisual()?;
                 let lift_root = device.CreateVisual()?;
-                frame_root.AddVisual(&ring_root, true, None::<&IDCompositionVisual>)?;
-                frame_root.AddVisual(&lift_root, true, None::<&IDCompositionVisual>)?;
+                ring_group.AddVisual(&ring_root, true, None::<&IDCompositionVisual>)?;
+                ring_group.AddVisual(&lift_root, true, None::<&IDCompositionVisual>)?;
                 let ring = Nine::new(&device, &ring_root)?;
                 let lift = Nine::new(&device, &lift_root)?;
                 frame_origin.AddVisual(&frame_root, true, None::<&IDCompositionVisual>)?;
@@ -681,7 +688,7 @@ impl Renderer {
                 Ok((
                     target,
                     frame_origin,
-                    frame_root,
+                    (frame_root, shadow_group, ring_group),
                     frame,
                     ring_root,
                     ring,
@@ -698,7 +705,7 @@ impl Renderer {
         let (
             target,
             frame_origin,
-            frame_root,
+            (frame_root, shadow_group, ring_group),
             frame,
             ring_root,
             ring,
@@ -744,7 +751,7 @@ impl Renderer {
         chrome.paint_rings(self)?;
         chrome.ring_fade.set_now(look.ring_rest())?;
         chrome.place()?;
-        layer.set_frame(&frame_root)?;
+        layer.set_frame(&frame_root, &shadow_group, &ring_group)?;
         Ok(chrome)
     }
 }
