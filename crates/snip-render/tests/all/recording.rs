@@ -456,6 +456,7 @@ fn record_bar_sheet(dark: bool) -> Bitmap {
                 state: s,
                 since_ms: *phase,
                 changed: false,
+                word_from: 0.0,
                 dark,
                 accent: ACCENT,
                 surface: Surface::Solid,
@@ -512,6 +513,7 @@ fn handover_sheet(dark: bool) -> Bitmap {
                     state: &s,
                     since_ms: 0,
                     changed: false,
+                    word_from: 0.0,
                     dark,
                     accent: ACCENT,
                     surface: Surface::Solid,
@@ -593,6 +595,7 @@ fn mic_level_sheet(dark: bool) -> Bitmap {
                     state: &s,
                     since_ms: 400,
                     changed: false,
+                    word_from: 0.0,
                     dark,
                     accent: ACCENT,
                     surface: Surface::Solid,
@@ -761,6 +764,7 @@ fn time_slot_paint_touches_only_the_slot() {
             state: s,
             since_ms,
             changed: false,
+            word_from: 0.0,
             dark: true,
             accent: ACCENT,
             surface: Surface::Solid,
@@ -854,5 +858,60 @@ fn time_slot_paint_touches_only_the_slot() {
     assert_eq!(
         time_slot_repaint_ms(&slot_view(&bar, &paused, &settled, 1_050)),
         0
+    );
+}
+
+/// On a resume, "Paused" fades out with the change from where it stood: the slot starts as
+/// the paused one showing the word, and ends as a recording one that never paused.
+#[test]
+fn resume_fades_the_paused_word_out() {
+    let paused = state(true, RecMic::Off);
+    let going = state(false, RecMic::Off);
+    let bar = record_bar(rect(20, -400, 420, 0), rect(0, -400, 440, 64), 100, &going);
+    let settled = Motion::SETTLED;
+    let view = |s, since_ms, changed, word_from| RecordBarView {
+        bar: &bar,
+        state: s,
+        since_ms,
+        changed,
+        word_from,
+        dark: true,
+        accent: ACCENT,
+        surface: Surface::Solid,
+        focus: None,
+        motion: &settled,
+        animate: false,
+        handover: None,
+        mic_level: 0.0,
+    };
+    let r = Renderer::new(Backend::Software).unwrap();
+    let slot = |v: &RecordBarView<'_>| {
+        let mut t = r.offscreen(Size { w: 440, h: 64 }).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear([0x2b, 0x24, 0x1f, 0xff]);
+        paint_time_slot(&mut p, v);
+        p.finish().unwrap();
+        t.read_back().unwrap()
+    };
+    // Animated so the change runs; the dot's pulse is held still by the views below.
+    let resumed = |since_ms, word_from| RecordBarView {
+        animate: true,
+        ..view(&going, since_ms, true, word_from)
+    };
+    let word_shown = RecordBarView {
+        animate: true,
+        ..view(&paused, 500, false, 0.0)
+    };
+    assert!(
+        slot(&resumed(0, 1.0)) == slot(&word_shown),
+        "the resume starts from the word"
+    );
+    assert!(
+        slot(&resumed(40, 1.0)) != slot(&resumed(40, 0.0)),
+        "the word is still fading out midway"
+    );
+    assert!(
+        slot(&resumed(200, 1.0)) == slot(&resumed(200, 0.0)),
+        "the word is gone once the change is over"
     );
 }

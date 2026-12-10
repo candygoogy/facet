@@ -84,8 +84,8 @@ pub use controls::{
     CountdownFrame, Handover, MicMeter, PULSE_FRAME_MS, RECORD_BAR_NAME, RecMic, RecordBarState,
     RecordBarView, StartBarState, border_opacity, border_rect, countdown_frame, countdown_leave,
     countdown_rect, countdown_zero, format_elapsed, meter_follow, mic_cell, mic_share,
-    paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot, record_bar,
-    size_text, start_bar, start_size, time_slot_repaint_ms,
+    paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot,
+    paused_word_share, record_bar, size_text, start_bar, start_size, time_slot_repaint_ms,
 };
 pub use controls::{
     BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE, ScalarBlend,

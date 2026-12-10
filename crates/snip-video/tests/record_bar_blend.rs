@@ -155,6 +155,7 @@ fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder
             state: &state,
             since_ms: u64::from(frame) * 33,
             changed: false,
+            word_from: 0.0,
             dark: false,
             accent,
             surface: Surface::System,

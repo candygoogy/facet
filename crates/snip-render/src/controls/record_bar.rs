@@ -546,6 +546,9 @@ pub struct RecordBarView<'a> {
     /// The current state began with a pause or resume (not with the recording's start), so
     /// the pause glyph and the mark cross-fade from the other state's.
     pub changed: bool,
+    /// "Paused"'s share of the time slot when the last resume came ([`paused_word_share`]),
+    /// which fades out over the resume's cross-fade; 0.0 otherwise.
+    pub word_from: f32,
     /// Windows' dark mode.
     pub dark: bool,
     /// The accent, `[b, g, r, a]`: switched-on switches.
@@ -609,6 +612,7 @@ pub(crate) fn paint_record_bar_insides(
         state,
         since_ms: 0,
         changed: false,
+        word_from: 0.0,
         dark,
         accent,
         surface: Surface::Solid,
@@ -710,6 +714,7 @@ pub(crate) fn paint_start_to_record_morph(
         state,
         since_ms: 0,
         changed: false,
+        word_from: 0.0,
         dark,
         accent,
         surface: Surface::Solid,
@@ -1158,6 +1163,24 @@ fn surface(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
     }
 }
 
+/// "Paused"'s share of the time slot `since_ms` after a pause (0.0 the time, 1.0 the word):
+/// they take turns each second, cross-fading over [`PAUSED_FADE_MS`].
+pub fn paused_word_share(since_ms: u64, animate: bool) -> f32 {
+    let at = since_ms % (2 * PAUSED_TURN_MS);
+    let fading = |ms: u64| {
+        if animate {
+            (ms as f32 / PAUSED_FADE_MS).min(1.0)
+        } else {
+            1.0
+        }
+    };
+    if at < PAUSED_TURN_MS {
+        fading(at)
+    } else {
+        1.0 - fading(at - PAUSED_TURN_MS)
+    }
+}
+
 /// The time slot of `view` in `slot`: the mark (the pulsing dot, or the amber pause mark)
 /// and the time, or "Paused" in turns with it; `change` is how far the last pause or
 /// resume has got.
@@ -1198,23 +1221,12 @@ fn paint_time(p: &mut Painter<'_>, view: &RecordBarView<'_>, slot: RectF, change
         glyph(p, PAUSED_MARK, mark, &style, fade(t.caution, pause_mark));
     }
 
-    // The word's share: 0 shows the time, 1 "Paused"; in turns of a second while paused.
+    // The word's share: 0 shows the time, 1 "Paused"; in turns of a second while paused,
+    // and fading out with the resume's cross-fade from where it was.
     let word = if paused {
-        let at = view.since_ms % (2 * PAUSED_TURN_MS);
-        let fading = |ms: u64| {
-            if view.animate {
-                (ms as f32 / PAUSED_FADE_MS).min(1.0)
-            } else {
-                1.0
-            }
-        };
-        if at < PAUSED_TURN_MS {
-            fading(at)
-        } else {
-            1.0 - fading(at - PAUSED_TURN_MS)
-        }
+        paused_word_share(view.since_ms, view.animate)
     } else {
-        0.0
+        view.word_from * (1.0 - change)
     };
     let scale = view.bar.scale_percent;
     let (style, text) = (slot_text_style(scale), slot_text_rect(slot, scale));

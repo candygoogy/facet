@@ -35,8 +35,8 @@ use snip_render::{
     Appear, BAR, Backdrop, Bar, BarAnimations, ControlId, ControlState, Handover, MicMeter,
     Presence, RecMic, RecordBarState, RecordBarView, Renderer, StartBarState, Surface, TIP,
     TOOLBAR_SLIDE_DIP, Tooltip, decelerate, paint_record_bar, paint_tooltip_with,
-    record_bar_with_slot, record_slot_px, slot_fit_key, start_bar, start_slot_px,
-    time_slot_repaint_ms, tooltip_for,
+    paused_word_share, record_bar_with_slot, record_slot_px, slot_fit_key, start_bar,
+    start_slot_px, time_slot_repaint_ms, tooltip_for,
 };
 use snip_win::{WinError, announce};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -513,6 +513,8 @@ pub struct ControlBar {
     /// Since the recording began, or since the last pause or resume (`changed`).
     since: Instant,
     changed: bool,
+    /// "Paused"'s share of the time slot when the last resume came, which fades out with it.
+    word_from: f32,
     pressed: Option<ControlId>,
     /// Whether the pressed button was switched on (a sound switch): it shows pressed, then
     /// switched on again if the press is let go off it.
@@ -651,6 +653,7 @@ impl ControlBar {
             animate: look.animate,
             since: now,
             changed: false,
+            word_from: 0.0,
             pressed: None,
             pressed_checked: false,
             pointer: None,
@@ -910,6 +913,12 @@ impl ControlBar {
     pub fn set_state(&mut self, state: RecordBarState, now: Instant) {
         let said = state_speech(&self.state, &state);
         if state.paused != self.state.paused {
+            self.word_from = if self.state.paused {
+                let since_ms = now.saturating_duration_since(self.since).as_millis() as u64;
+                paused_word_share(since_ms, self.animate && !self.counting)
+            } else {
+                0.0
+            };
             self.since = now;
             self.changed = true;
         }
@@ -1711,6 +1720,7 @@ impl ControlBar {
             state: &self.state,
             since_ms,
             changed: self.changed,
+            word_from: self.word_from,
             dark: self.dark,
             accent: self.accent,
             surface: self.front().surface,
