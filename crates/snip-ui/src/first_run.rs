@@ -53,7 +53,7 @@ use crate::widgets::tooltip::tip_trail;
 /// The page's title.
 pub const TITLE: &str = "Welcome to Facet";
 /// The line under it.
-pub const INTRO: &str = "Choose which keys Facet takes over. To change them later, open Facet from Start, then \u{2026} > Settings.";
+pub const INTRO: &str = "Choose which keys Facet takes over. To change them later, open Facet from Start and select Settings, the gear at the top right.";
 /// The first group's header.
 pub const KEYS: &str = "Keys";
 /// The second group's header.
