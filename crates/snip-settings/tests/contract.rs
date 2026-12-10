@@ -96,9 +96,11 @@ extractor_remove_line_breaks = false
             print_screen_full_screen: true,
             take_text_key: true,
             take_picker_key: true,
+            take_pin_clipboard_key: false,
             always_win_shift_s: true,
             extra_screenshot: Some("Ctrl+Alt+F9".parse::<Shortcut>().unwrap()),
             extra_record: Some("Ctrl+Alt+F10".parse::<Shortcut>().unwrap()),
+            pin_clipboard: None,
         },
         screenshots: Screenshots {
             quick_markup: false,
@@ -125,6 +127,7 @@ extractor_remove_line_breaks = false
             rectangle_zones: RectangleZones::Parts,
             zones_hint_shown: 2,
             pin_hint_shown: 1,
+            pins: true,
         },
         recording: Recording {
             enabled: true,

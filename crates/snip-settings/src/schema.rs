@@ -77,6 +77,10 @@ pub struct Shortcuts {
     pub take_text_key: bool,
     /// Take the colour picker's key before other programs see it. Default on.
     pub take_picker_key: bool,
+    /// Take the key of "Pin from clipboard" ([`Shortcuts::pin_clipboard`]) before other
+    /// programs see it. Default off; it is left alone anyway while `[screenshots] pins` is
+    /// off or no key is set.
+    pub take_pin_clipboard_key: bool,
     /// "Always use this tool for Win+Shift+S": snip registers as a handler of
     /// `ms-screenclip:` links, so the key opens snip also over administrator windows, where
     /// the hook can't see it, once the user picks snip in Default apps. Default off.
@@ -87,6 +91,11 @@ pub struct Shortcuts {
     /// An extra record key of the user's own. Default none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_record: Option<Shortcut>,
+    /// The key of "Pin from clipboard": the picture on the clipboard is pinned to the
+    /// screen. Default none (Snipaste's F3 is Find next in most programs), and bound only
+    /// with `take_pin_clipboard_key` on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_clipboard: Option<Shortcut>,
 }
 
 impl Default for Shortcuts {
@@ -109,9 +118,11 @@ impl Default for Shortcuts {
             print_screen_full_screen: false,
             take_text_key: true,
             take_picker_key: true,
+            take_pin_clipboard_key: false,
             always_win_shift_s: false,
             extra_screenshot: None,
             extra_record: None,
+            pin_clipboard: None,
         }
     }
 }
@@ -194,6 +205,10 @@ pub struct Screenshots {
     /// How many times a pin has shown its "Ctrl + scroll to zoom" hint; it stops at 3, and sets 3
     /// once a pin has been zoomed. Default 0. Not in the Settings window.
     pub pin_hint_shown: u8,
+    /// Pin to screen: Quick markup's Pin button, Ctrl+T on the overlay and in the editor,
+    /// the editor's "Pin to screen", "Pin from clipboard" and the pin rows of the tray menu.
+    /// Default on; off hides them all and closes the pins that are open.
+    pub pins: bool,
 }
 
 impl Default for Screenshots {
@@ -223,6 +238,7 @@ impl Default for Screenshots {
             rectangle_zones: RectangleZones::Parts,
             zones_hint_shown: 0,
             pin_hint_shown: 0,
+            pins: true,
         }
     }
 }
@@ -978,10 +994,13 @@ pub struct MenuKeys {
     pub record: Vec<String>,
     /// Text extractor's.
     pub text: Vec<String>,
+    /// Pin from clipboard's, while its key is set and taken.
+    pub pin_clipboard: Vec<String>,
 }
 
 impl Shortcuts {
-    /// The keys menus show for New screenshot, New recording and Text extractor.
+    /// The keys menus show for New screenshot, New recording, Text extractor and Pin from
+    /// clipboard.
     pub fn menu_keys(&self) -> MenuKeys {
         let parts = |k: Shortcut| {
             let mut out = Vec::with_capacity(5);
@@ -1016,6 +1035,10 @@ impl Shortcuts {
             } else {
                 Vec::new()
             },
+            pin_clipboard: match self.pin_clipboard {
+                Some(k) if self.take_pin_clipboard_key => parts(k),
+                _ => Vec::new(),
+            },
         }
     }
 }
@@ -1042,6 +1065,11 @@ mod tests {
         // Win+Shift+C opens the colour picker, taken over by default.
         assert_eq!(s.shortcuts.color_picker.to_string(), "Win+Shift+C");
         assert!(s.shortcuts.take_picker_key);
+        // Pin to screen is on; Pin from clipboard has no key until the user sets one, and
+        // its switch is off.
+        assert!(s.screenshots.pins);
+        assert_eq!(s.shortcuts.pin_clipboard, None);
+        assert!(!s.shortcuts.take_pin_clipboard_key);
         assert!(
             s.text.enabled && !s.text.extractor_auto_copy && s.text.extractor_remove_line_breaks
         );
@@ -1132,10 +1160,11 @@ mod tests {
              preview = false\npreview_errors = false\nnotification = \"card\"\nsound = false\n\
              copied_toast = false\nauto_copy_edits = false\npicker_copy_on_click = false\n\
              picker_copy_format = \"rgb\"\nmagnifier_slow_pointer = false\n\
-             start_tool = \"pen\"\nlast_tool = \"shapes\"\n\
+             start_tool = \"pen\"\nlast_tool = \"shapes\"\npins = false\n\
              [shortcuts]\nextra_record = \"Ctrl+Alt+F10\"\ntake_text_key = false\n\
              text_extractor = \"Ctrl+Alt+T\"\ntake_picker_key = false\n\
-             color_picker = \"Ctrl+Alt+C\"\n\
+             color_picker = \"Ctrl+Alt+C\"\npin_clipboard = \"Ctrl+Alt+V\"\n\
+             take_pin_clipboard_key = true\n\
              [recording]\nfps = 30\nafter_stop = \"notify\"\nauto_save = false\n\
              [text]\nextractor_auto_copy = true\nextractor_remove_line_breaks = false\n\
              [general]\npaused = true\n",
@@ -1157,11 +1186,14 @@ mod tests {
         w.magnifier_slow_pointer = false;
         w.start_tool = StartTool::Pen;
         w.last_tool = ToolName::Shapes;
+        w.pins = false;
         want.shortcuts.extra_record = Some("Ctrl+Alt+F10".parse::<Shortcut>().unwrap());
         want.shortcuts.take_text_key = false;
         want.shortcuts.text_extractor = "Ctrl+Alt+T".parse::<Shortcut>().unwrap();
         want.shortcuts.take_picker_key = false;
         want.shortcuts.color_picker = "Ctrl+Alt+C".parse::<Shortcut>().unwrap();
+        want.shortcuts.pin_clipboard = Some("Ctrl+Alt+V".parse::<Shortcut>().unwrap());
+        want.shortcuts.take_pin_clipboard_key = true;
         want.recording.fps = 30;
         want.recording.after_stop = AfterStop::Notify;
         want.recording.auto_save = false;

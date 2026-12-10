@@ -216,11 +216,13 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         print_screen_full_screen => toml_bool,
         take_text_key => toml_bool,
         take_picker_key => toml_bool,
+        take_pin_clipboard_key => toml_bool,
         always_win_shift_s => toml_bool,
     );
     diff_opt_shortcuts!(edits, "shortcuts", old.shortcuts, new.shortcuts;
         extra_screenshot,
         extra_record,
+        pin_clipboard,
     );
     diff_fields!(edits, "screenshots", old.screenshots, new.screenshots;
         quick_markup => toml_bool,
@@ -247,6 +249,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         rectangle_zones => |v: &crate::RectangleZones| toml_quoted(v.as_str()),
         zones_hint_shown => toml_u8,
         pin_hint_shown => toml_u8,
+        pins => toml_bool,
     );
     diff_fields!(edits, "recording", old.recording, new.recording;
         enabled => toml_bool,
@@ -475,9 +478,11 @@ mod tests {
         new.shortcuts.print_screen_full_screen = !old.shortcuts.print_screen_full_screen;
         new.shortcuts.take_text_key = !old.shortcuts.take_text_key;
         new.shortcuts.take_picker_key = !old.shortcuts.take_picker_key;
+        new.shortcuts.take_pin_clipboard_key = !old.shortcuts.take_pin_clipboard_key;
         new.shortcuts.always_win_shift_s = !old.shortcuts.always_win_shift_s;
         new.shortcuts.extra_screenshot = Some(alt_key);
         new.shortcuts.extra_record = Some(alt_key);
+        new.shortcuts.pin_clipboard = Some(alt_key);
         new.screenshots.quick_markup = !old.screenshots.quick_markup;
         new.screenshots.mode = ModeName::FullScreen;
         new.screenshots.auto_save = !old.screenshots.auto_save;
@@ -502,6 +507,7 @@ mod tests {
         new.screenshots.rectangle_zones = crate::RectangleZones::Off;
         new.screenshots.zones_hint_shown = 3;
         new.screenshots.pin_hint_shown = 3;
+        new.screenshots.pins = !old.screenshots.pins;
         new.recording.enabled = !old.recording.enabled;
         new.recording.fps = 30;
         new.recording.system_sound = !old.recording.system_sound;
