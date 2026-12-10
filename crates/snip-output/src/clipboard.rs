@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::encode::{decode_png, encode_png_fast, is_valid, premultiply, unpremultiply};
+use crate::encode::{decodable, decode_png, encode_png_fast, is_valid, premultiply, unpremultiply};
 
 /// Why a copy failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -940,9 +940,12 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     let bits = read_u32(b, 12)? >> 16;
     let compression = read_u32(b, 16)?;
     let colours = read_u32(b, 32)? as usize;
-    if bits != 32 || w == 0 || height == 0 {
+    let h = height.unsigned_abs();
+    if bits != 32 || !decodable(w, h) {
         return None;
     }
+    let stride = (w as usize).checked_mul(4)?;
+    let len = stride.checked_mul(h as usize)?;
     let mut offset = header;
     let mut has_alpha_mask = false;
     match compression {
@@ -955,16 +958,24 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
             }
             if header == 40 {
                 offset += 12;
-            } else if header >= 56 && read_u32(b, 52) == Some(ALPHA_MASK) {
-                has_alpha_mask = true;
+            } else {
+                if header >= 56 && read_u32(b, 52) == Some(ALPHA_MASK) {
+                    has_alpha_mask = true;
+                }
+                // Windows makes a CF_DIBV5 from a CF_DIB with BI_BITFIELDS by widening the
+                // header and copying the rest as it is, the masks after the 40-byte header
+                // included: skip them when they are there and the block has room for them.
+                let after = [header, header + 4, header + 8].map(|at| read_u32(b, at));
+                let room = header.checked_add(12)?.checked_add(len)? <= b.len();
+                if room && after == masks.map(Some) {
+                    offset += 12;
+                }
             }
         }
         _ => return None,
     }
     offset = offset.checked_add(colours.checked_mul(4)?)?;
-    let h = height.unsigned_abs();
-    let stride = (w as usize).checked_mul(4)?;
-    let data = b.get(offset..)?.get(..stride.checked_mul(h as usize)?)?;
+    let data = b.get(offset..)?.get(..len)?;
     let alpha_used = has_alpha_mask || data.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
     let mut bgra = Vec::with_capacity(data.len());
     let mut push_row = |row: &[u8]| {
@@ -992,12 +1003,12 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
     }
     let w = u32::try_from(read_u32(b, 4)? as i32).ok()?;
     let height = read_u32(b, 8)? as i32;
-    if w == 0 || height == 0 {
+    let h = height.unsigned_abs();
+    if !decodable(w, h) {
         return None;
     }
     let colours = read_u32(b, 32)? as usize;
     let offset = header.checked_add(colours.checked_mul(4)?)?;
-    let h = height.unsigned_abs();
     let row = (w as usize).checked_mul(3)?;
     let stride = row.checked_add(3)? & !3;
     let data = b.get(offset..)?.get(..stride.checked_mul(h as usize)?)?;
@@ -1186,6 +1197,26 @@ mod tests {
         drop(request);
         assert!(matches!(rx.try_recv(), Ok(Err(ClipError::Win(_)))));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Windows makes a CF_DIBV5 from a CF_DIB with BI_BITFIELDS by widening the header and
+    /// copying the rest as it is: the DIB's three colour masks stay between the 124-byte
+    /// header (which holds them too) and the pixels.
+    #[test]
+    fn a_dibv5_with_its_masks_after_the_header_too_is_read_past_them() {
+        let mut header = [0u32; V5_HEADER / 4];
+        header[..4].copy_from_slice(&[V5_HEADER as u32, 2, (-1i32) as u32, 1 | (32 << 16)]);
+        header[4] = BI_BITFIELDS;
+        header[5] = 8;
+        header[10..13].copy_from_slice(&[RED_MASK, GREEN_MASK, BLUE_MASK]);
+        let mut b: Vec<u8> = header.iter().flat_map(|f| f.to_le_bytes()).collect();
+        for mask in [RED_MASK, GREEN_MASK, BLUE_MASK] {
+            b.extend_from_slice(&mask.to_le_bytes());
+        }
+        b.extend_from_slice(&[1, 2, 3, 0, 4, 5, 6, 0]);
+        let read = picture_of(|| None, || Some(b), || None).unwrap();
+        assert_eq!(read.size, Size { w: 2, h: 1 });
+        assert_eq!(read.bgra, [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 
     #[test]
