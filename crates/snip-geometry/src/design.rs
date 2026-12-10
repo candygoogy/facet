@@ -167,6 +167,9 @@ pub mod motion {
     /// Even ease in and out (`cubic-bezier(0.33, 0, 0.67, 1)`): heights or positions closing
     /// or moving with layout.
     pub const MOVE: [f32; 4] = [0.33, 0.0, 0.67, 1.0];
+    /// Snipping Tool's list revealed from its chosen row (`cubic-bezier(0, 0.48, 0, 0.86)`):
+    /// the overlay's mode menu and the windows' drop-down lists, over [`LIST_MS`].
+    pub const LIST_REVEAL: [f32; 4] = [0.0, 0.48, 0.0, 0.86];
     /// Purpose alias for [`DECELERATE`]: menus and toasts appearing.
     pub const APPEAR: [f32; 4] = DECELERATE;
     /// Purpose alias for [`ACCELERATE`]: slides and reveals leaving.

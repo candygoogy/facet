@@ -516,12 +516,8 @@ pub fn accelerate() -> Easing {
 /// Snipping Tool's curve for a list revealed from its chosen row, `cubic-bezier(0, 0.48, 0,
 /// 0.86)`, as the overlay's mode menu (snip-render's `easing::snipping_reveal`).
 pub fn list_reveal() -> Easing {
-    Easing::CubicBezier {
-        x1: 0.0,
-        y1: 0.48,
-        x2: 0.0,
-        y2: 0.86,
-    }
+    let [x1, y1, x2, y2] = table::LIST_REVEAL;
+    Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
 /// [`decelerate`] as a plain function, for GPUI's own `Animation`.
