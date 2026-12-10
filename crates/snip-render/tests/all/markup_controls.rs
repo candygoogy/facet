@@ -4,7 +4,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{ids, inside, rect};
+use crate::common::{default_accent, ids, inside, rect, write_readme_still};
 use snip_draw::{BlurToolLook, PALETTE, ShapeKind, Tool, default_style};
 use snip_geometry::{Mode, Monitor, MonitorId, Point, Rect, Size};
 use snip_render::{
@@ -922,6 +922,11 @@ fn a_flyout_s_acrylic_is_made_once_while_it_opens() {
 /// The overlay toolbar at 200 %, the pen chosen, with the keyboard focus on `focus`, on a
 /// mid-grey.
 fn focused_toolbar_picture(dark: bool, focus: Option<ControlId>) -> snip_geometry::Bitmap {
+    toolbar_picture(dark, [0xd4, 0x78, 0x00, 0xff], focus)
+}
+
+/// [`focused_toolbar_picture`] with the accent `accent`.
+fn toolbar_picture(dark: bool, accent: [u8; 4], focus: Option<ControlId>) -> snip_geometry::Bitmap {
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 1200, h: 112 };
     let mut t = r.offscreen(size).unwrap();
@@ -942,9 +947,21 @@ fn focused_toolbar_picture(dark: bool, focus: Option<ControlId>) -> snip_geometr
     } else {
         [0xc0, 0xc0, 0xc0, 0xff]
     });
-    paint_bar(&mut p, &bar, dark, [0xd4, 0x78, 0x00, 0xff], focus);
+    paint_bar(&mut p, &bar, dark, accent, focus);
     p.finish().unwrap();
     t.read_back().unwrap()
+}
+
+/// The README's stills `docs\images\markup-toolbar-{dark,light}.png`: the toolbar of
+/// [`toolbar_focus_ring_pictures`] in the app's real accent, with no focus ring. How to
+/// regenerate: see [`write_readme_still`].
+#[test]
+#[ignore = "writes docs/images with SNIP_README_STILLS=1"]
+fn readme_stills_markup_toolbar() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let still = toolbar_picture(dark, default_accent(dark), None);
+        write_readme_still(&format!("markup-toolbar-{theme}"), &still);
+    }
 }
 
 /// A toolbar button with the keyboard focus (audit b13) shows the capture bar's double

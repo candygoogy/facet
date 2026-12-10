@@ -14,6 +14,8 @@ use snip_render::{
     prepare_overlay, selection_strip, vignette_alpha,
 };
 
+use crate::common::{default_accent, write_readme_still};
+
 const MONITOR: Rect = Rect {
     left: 0,
     top: 0,
@@ -102,6 +104,19 @@ fn with_selected<T>(
     exiting: bool,
     f: impl FnOnce(&Renderer, &Image, &OverlayView<'_>) -> T,
 ) -> T {
+    let accent = [0xd4, 0x78, 0x00, 0xff];
+    with_selected_accent(dark, scale_percent, dim, exiting, accent, f)
+}
+
+/// [`with_selected`] with the accent `accent`.
+fn with_selected_accent<T>(
+    dark: bool,
+    scale_percent: u32,
+    dim: f32,
+    exiting: bool,
+    accent: [u8; 4],
+    f: impl FnOnce(&Renderer, &Image, &OverlayView<'_>) -> T,
+) -> T {
     let monitor = Monitor {
         id: MonitorId(1),
         bounds: MONITOR,
@@ -138,7 +153,7 @@ fn with_selected<T>(
             h: 201,
         })),
         dark,
-        accent: [0xd4, 0x78, 0x00, 0xff],
+        accent,
         motion: Motion::settled(),
         backdrop: &Backdrop::new(0.6),
         transparency: true,
@@ -146,6 +161,25 @@ fn with_selected<T>(
         markup: MarkupView::default(),
     };
     f(&r, &image, &view)
+}
+
+/// The README's stills `docs\images\selection-{dark,light}.png`: the scene of
+/// [`overlay_pictures`] in the app's real accent. How to regenerate: see
+/// [`write_readme_still`].
+#[test]
+#[ignore = "writes docs/images with SNIP_README_STILLS=1"]
+fn readme_stills_selection() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let still = with_selected_accent(
+            dark,
+            100,
+            0.6,
+            false,
+            default_accent(dark),
+            |r, image, view| paint(r, view.monitor, |p| paint_overlay(p, image, view)),
+        );
+        write_readme_still(&format!("selection-{theme}"), &still);
+    }
 }
 
 #[test]

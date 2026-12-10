@@ -107,3 +107,28 @@ pub fn changed_only_in(a: &Bitmap, b: &Bitmap, inside: Rect) -> usize {
     }
     changed
 }
+
+/// Windows' default blue as the app paints it: AccentLight2 in the dark theme, AccentDark1
+/// in the light one.
+pub fn default_accent(dark: bool) -> [u8; 4] {
+    if dark {
+        [0xff, 0xc2, 0x4c, 0xff]
+    } else {
+        [0xb8, 0x5f, 0x00, 0xff]
+    }
+}
+
+/// Writes `b` as the README still `docs\images\<name>.png` when `SNIP_README_STILLS=1`;
+/// returns whether it did. The stills' tests are `#[ignore]`d; regenerate all of them with
+/// `SNIP_README_STILLS=1 cargo test -p snip-render --test all readme_stills -- --ignored`
+/// and look at each before committing.
+pub fn write_readme_still(name: &str, b: &Bitmap) -> bool {
+    if std::env::var_os("SNIP_README_STILLS").is_none_or(|v| v != "1") {
+        return false;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/images")
+        .join(format!("{name}.png"));
+    snip_render::write_picture(&path, b).unwrap();
+    true
+}

@@ -89,7 +89,7 @@ cd $env:LOCALAPPDATA\Programs\Facet
 
 ## Features
 
-The animations were filmed by `cargo xtask demo` over a made-up desktop it draws itself. The two stills of the capture screen were drawn off-screen by the renderer's picture tests (`crates/snip-render/tests/pictures`), which is why they show test patterns.
+The animations were filmed by `cargo xtask demo` over a made-up desktop it draws itself. The two stills of the capture screen were drawn off-screen by the renderer's tests (`crates/snip-render/tests/all`, the `readme_stills` ones), which is why they show test patterns.
 
 ### Screenshots
 
@@ -98,7 +98,7 @@ Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/selection-dark.png">
-    <img src="docs/images/selection-light.png" width="600" alt="A rectangle selected over a test pattern. A label gives its size, 301 x 201; it has handles on every corner and side; the capture bar sits above it and the copy, save and discard buttons below.">
+    <img src="docs/images/selection-light.png" width="600" alt="A rectangle selected over a test pattern. A label gives its size, 301 x 201; it has handles on every corner and side; the capture bar sits above it and the pin, copy, save and discard buttons below.">
   </picture>
 </p>
 
@@ -111,7 +111,7 @@ Clicking the notification opens the capture in an editor window, which adds crop
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/markup-toolbar-dark.png">
-    <img src="docs/images/markup-toolbar-light.png" width="600" alt="The Quick markup toolbar: select, pen, highlighter, eraser, shapes, blur, text, undo, redo, copy, save and discard. A ring marks the highlighter, which has the keyboard focus.">
+    <img src="docs/images/markup-toolbar-light.png" width="600" alt="The Quick markup toolbar: select, pen, highlighter, eraser, shapes, blur, text, undo, redo, pin, copy, save and discard. The pen is chosen.">
   </picture>
 </p>
 
