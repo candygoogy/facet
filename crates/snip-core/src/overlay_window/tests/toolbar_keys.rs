@@ -169,7 +169,7 @@ fn esc_returns_the_focus_to_the_selection() {
 }
 
 /// An Alt tap shows the toolbar's key tips after the capture bar's (no video here, so no
-/// S; Undo and Redo, disabled, have none); H chooses the highlighter; E leaves only ER's
+/// S; Undo and Redo, disabled, have none; I is Pin); H chooses the highlighter; E leaves only ER's
 /// tip, and R then chooses the eraser.
 #[test]
 fn an_alt_tap_shows_the_toolbar_s_key_tips_and_a_letter_picks_its_tool() {
@@ -177,7 +177,7 @@ fn an_alt_tap_shows_the_toolbar_s_key_tips_and_a_letter_picks_its_tool() {
     alt_tap(&overlay);
     assert_eq!(
         tips(&overlay),
-        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "C"])
+        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "I", "C"])
     );
     assert!(key(&overlay, u16::from(b'H'), NO_MODS));
     assert_eq!(tool_of(&overlay), Tool::Highlighter);
