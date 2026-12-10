@@ -65,7 +65,8 @@ use snip_render::{
     measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas, paint_chip_with,
     paint_command_row, paint_crop, paint_document_list, paint_flyout_with, paint_list,
     paint_magnifier, paint_picture_edge, paint_selection_frame, paint_text_layer_faded,
-    paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves, toast_moving, tooltip_for,
+    paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves, toast_moving, tooltip_above,
+    tooltip_for,
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
@@ -117,6 +118,12 @@ const CLASS: PCWSTR = w!("snip editor");
 const WM_EDITOR_WAKE: u32 = WM_APP + 0x51;
 /// The tooltip's timer: the pointer has rested on a button for Windows' hover time.
 const TOOLTIP_TIMER: usize = 0x534E_4554;
+/// The zoom chip's timer: its hold after the last zoom step is over.
+const ZOOM_CHIP_TIMER: usize = 0x534E_5A43;
+/// How long the zoom chip stays after the last step, as the lens after an arrow key.
+const ZOOM_CHIP_HOLD: Duration = Duration::from_millis(800);
+/// The zoom chip's bottom, above the canvas's bottom edge, in DIPs.
+const ZOOM_CHIP_ABOVE_DIP: f32 = 16.0;
 /// The toast's timer: it starts to leave, or it has gone.
 const TOAST_TIMER: usize = 0x534E_4341;
 /// The check's timer: a copy button's check goes back to Copy's glyph.
@@ -355,6 +362,8 @@ struct Shown {
     /// With a hash of its kind and place: a flyout of another kind, or one moved, opens.
     flyout: Option<(Print, u64)>,
     tooltip: Option<Print>,
+    /// The zoom chip.
+    zoom_chip: Option<Print>,
     magnifier: Option<Print>,
     crop: Option<Rect>,
     /// The toast under the command row.
@@ -486,6 +495,9 @@ struct State {
     /// pixels, made once per drawing revision and crop.
     painted: Option<(PaintedKey, Arc<Bitmap>, Point)>,
     tooltip: Option<Tooltip>,
+    /// How far the picture is zoomed, in the tooltip's look over the canvas's bottom
+    /// ([`State::show_zoom_chip`]), while the zoom changes and [`ZOOM_CHIP_HOLD`] after.
+    zoom_chip: Option<Tooltip>,
     /// The button the pointer rests on, waiting for the tooltip's time.
     resting: Option<ControlId>,
     /// The toolbar (or chip) a tooltip showed on, while the pointer stays over it: another
@@ -573,6 +585,8 @@ struct State {
     zoom_glide: Option<ZoomGlide>,
     /// The tooltip, fading in and out ([`snip_render::TIP`]).
     tip_motion: Appearing<Tooltip>,
+    /// The zoom chip, fading in and out as a tooltip.
+    zoom_chip_motion: Appearing<Tooltip>,
     /// Scan text's highlights and its QR chips, fading in and out ([`snip_render::TIP`]).
     words_motion: Appearing<Highlights>,
     chips_motion: Appearing<Vec<Chip>>,
@@ -841,6 +855,7 @@ impl Editor {
             magnifier: None,
             painted: None,
             tooltip: None,
+            zoom_chip: None,
             tip_warm: None,
             hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
             resting: None,
@@ -888,6 +903,7 @@ impl Editor {
             zoom_glide: None,
             picker_leaving: None,
             tip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
+            zoom_chip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
             words_motion: Appearing::new(snip_render::TIP, animations, Highlights::same_scan),
             chips_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
             row_motion: Appearing::new(snip_render::BLEND, animations, |a, b| {
@@ -1555,8 +1571,32 @@ impl State {
         let now = Instant::now();
         let from = self.shown_view_at(now);
         let origin = self.visible();
+        let before = self.zoom.factor;
         change(self);
         self.glide_from(from, origin, now);
+        if self.zoom.factor != before {
+            self.show_zoom_chip();
+        }
+    }
+
+    /// The zoom changed: the chip says the new percentage at once, fading in if it was not
+    /// showing, and stays [`ZOOM_CHIP_HOLD`] after this last step.
+    fn show_zoom_chip(&mut self) {
+        let c = self.canvas();
+        let percent = (self.zoom.factor * 100.0).round() as u32;
+        // Its bottom sits ZOOM_CHIP_ABOVE_DIP over the canvas's bottom edge: the tooltip's
+        // own gap below `top` is taken off.
+        let bottom = c.bottom - self.px(ZOOM_CHIP_ABOVE_DIP) + self.px(6.0);
+        self.zoom_chip = Some(tooltip_above(
+            format!("{percent}%"),
+            (c.left + c.right) / 2,
+            (bottom, bottom),
+            self.scale,
+            c,
+        ));
+        let ms = u32::try_from(ZOOM_CHIP_HOLD.as_millis()).unwrap_or(800);
+        // SAFETY: our window and timer.
+        unsafe { SetTimer(Some(self.hwnd), ZOOM_CHIP_TIMER, ms, None) };
     }
 
     /// The view glides from `from` (zoom and pan), shown at `since` for the part of the
@@ -1583,12 +1623,16 @@ impl State {
     /// gliding stops where it lands.
     fn set_view(&mut self, zoom: Zoom, pan: PointF) {
         self.zoom_glide = None;
+        let zoomed = zoom.factor != self.zoom.factor;
         self.zoom = zoom;
         self.pan = pan;
         self.fitted = false;
         self.clamp();
         self.parts.push(self.canvas());
         self.sync_zoom_slider();
+        if zoomed {
+            self.show_zoom_chip();
+        }
     }
 
     fn canvas_centre(&self) -> PointF {
@@ -1703,6 +1747,12 @@ impl State {
             }
             WM_TIMER if wp.0 == TOOLTIP_TIMER => {
                 self.show_tooltip();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == ZOOM_CHIP_TIMER => {
+                // SAFETY: our window and timer.
+                let _ = unsafe { KillTimer(Some(self.hwnd), ZOOM_CHIP_TIMER) };
+                self.zoom_chip = None;
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == WHEEL_TIMER => {
@@ -3789,6 +3839,7 @@ impl State {
         // messages of its destruction get the default handling.
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TOOLTIP_TIMER);
+            let _ = KillTimer(Some(self.hwnd), ZOOM_CHIP_TIMER);
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -4287,6 +4338,7 @@ impl State {
                 )
             }),
             tooltip: self.tooltip.as_ref().map(|t| print_of(t, t.rect)),
+            zoom_chip: self.zoom_chip.as_ref().map(|t| print_of(t, t.rect)),
             magnifier: self
                 .magnifier
                 .as_ref()
@@ -4434,6 +4486,11 @@ impl State {
             }
             if now.tooltip != last.tooltip {
                 for t in [&now.tooltip, &last.tooltip].into_iter().flatten() {
+                    self.parts.push(grow(t.rect, reach));
+                }
+            }
+            if now.zoom_chip != last.zoom_chip {
+                for t in [&now.zoom_chip, &last.zoom_chip].into_iter().flatten() {
                     self.parts.push(grow(t.rect, reach));
                 }
             }
@@ -4603,6 +4660,7 @@ impl State {
             k.motion.update(&k.bar, None, now);
         }
         self.tip_motion.update(self.tooltip.as_ref(), now);
+        self.zoom_chip_motion.update(self.zoom_chip.as_ref(), now);
         self.update_question(now);
         if let Some(row) = self.markup.shown_toolbar() {
             if self.row_motion.showing() {
@@ -4687,6 +4745,21 @@ impl State {
             let ghost = self.tip_motion.ghost(now).map(|(t, _)| t.rect);
             for r in self
                 .tooltip
+                .as_ref()
+                .map(|t| t.rect)
+                .into_iter()
+                .chain(ghost)
+            {
+                self.parts.push(grow(r, reach));
+            }
+            self.deferred = true;
+        }
+        // The zoom chip while it fades in or out.
+        if self.zoom_chip_motion.running(now) {
+            let reach = self.px(SHADOW_REACH_DIP);
+            let ghost = self.zoom_chip_motion.ghost(now).map(|(t, _)| t.rect);
+            for r in self
+                .zoom_chip
                 .as_ref()
                 .map(|t| t.rect)
                 .into_iter()
@@ -5262,6 +5335,17 @@ impl State {
             && area.intersect(&grow(t.rect, reach)).is_some()
         {
             let opacity = self.tip_motion.live(now).map_or(1.0, |a| a.opacity);
+            paint_tooltip_with(p, t, self.dark, self.scale, opacity, &self.backdrop);
+        }
+        if let Some((t, a)) = self.zoom_chip_motion.ghost(now)
+            && area.intersect(&grow(t.rect, reach)).is_some()
+        {
+            paint_tooltip_with(p, &t, self.dark, self.scale, a.opacity, &self.backdrop);
+        }
+        if let Some(t) = &self.zoom_chip
+            && area.intersect(&grow(t.rect, reach)).is_some()
+        {
+            let opacity = self.zoom_chip_motion.live(now).map_or(1.0, |a| a.opacity);
             paint_tooltip_with(p, t, self.dark, self.scale, opacity, &self.backdrop);
         }
         self.paint_question(p, now);
@@ -6429,6 +6513,27 @@ mod tests {
         e.state.borrow_mut().schedule();
         assert_eq!(made(&e).0, 5);
         assert!(e.toast().is_some());
+    }
+
+    /// A zoom says how far the picture is zoomed in a chip over the canvas's bottom, which
+    /// goes once its hold after the last step is over; opening the editor shows none.
+    #[test]
+    fn a_zoom_shows_its_percentage_in_a_chip_until_the_hold_ends() {
+        let e = plain_editor(None, false);
+        assert!(e.state.borrow().zoom_chip.is_none());
+        key(&e, EditorKey::ZoomIn);
+        let (text, rect, canvas, factor, above) = {
+            let s = e.state.borrow();
+            let chip = s.zoom_chip.clone().expect("a chip after a zoom");
+            let above = s.px(ZOOM_CHIP_ABOVE_DIP);
+            (chip.text, chip.rect, s.canvas(), s.zoom.factor, above)
+        };
+        assert_eq!(text, format!("{}%", (factor * 100.0).round() as u32));
+        let centre = (rect.left + rect.right) / 2;
+        assert!((centre - (canvas.left + canvas.right) / 2).abs() <= 1);
+        assert_eq!(rect.bottom, canvas.bottom - above);
+        send(&e, WM_TIMER, ZOOM_CHIP_TIMER, Point { x: 0, y: 0 });
+        assert!(e.state.borrow().zoom_chip.is_none());
     }
 
     #[test]
