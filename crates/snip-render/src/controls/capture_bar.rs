@@ -459,8 +459,9 @@ const FORMAT_MENU_DIP: f32 = 120.0;
 /// The colour picker's bar ("Colour picker toolbar") where the capture bar is on
 /// `monitor`: Back; the colour `color` (`[b, g, r, a]`) as a swatch and its value in
 /// `format`, which a click copies; the format drop-down (HEX, RGB; HSL is left out, the
-/// spec names two); Close. A colour with alpha 0 is none yet: the value shows nothing and
-/// cannot be clicked. The colour is the bar's [`Bar::ink`] of the value control.
+/// spec names two); Close. A colour with alpha 0 is none fixed yet: the value cannot be
+/// clicked, and shows nothing until the colour under the pointer is set as the bar's
+/// [`Bar::ink`] of the value control (live, in the secondary ink). The colour is that ink.
 pub fn color_picker_bar(
     monitor: &Monitor,
     color: [u8; 4],

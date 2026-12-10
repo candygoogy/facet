@@ -494,6 +494,38 @@ fn a_click_fixes_the_colour_and_its_value_is_copied() {
     assert_eq!(snip_render::format_hex([44, 200, 7, 255]), "#07C82C");
 }
 
+/// The bar's value colour and whether it can be clicked (fixed).
+fn bar_value(overlay: &Overlay) -> ([u8; 4], bool) {
+    let state = overlay.state.borrow();
+    let bar = &state.session.as_ref().unwrap().bar;
+    let (id, ink) = bar.ink[0];
+    let state = bar.controls.iter().find(|c| c.id == id).unwrap().state;
+    (ink, state != ControlState::Disabled)
+}
+
+/// Before a pick the bar shows the colour under the pointer, live (not clickable), and
+/// follows it; a click fixes it, and moving on no longer changes it.
+#[test]
+fn before_a_pick_the_bar_shows_the_colour_under_the_pointer() {
+    let mut overlay = overlay_with_the_picker(false);
+    overlay.state.borrow_mut().on_move(at(300, 200), false);
+    assert_eq!(bar_value(&overlay), ([44, 200, 7, 255], false));
+    overlay.state.borrow_mut().on_move(at(310, 210), false);
+    assert_eq!(bar_value(&overlay), ([54, 210, 7, 255], false));
+    click_at(&mut overlay, at(310, 210));
+    assert_eq!(bar_value(&overlay), ([54, 210, 7, 255], true));
+    overlay.state.borrow_mut().on_move(at(320, 220), false);
+    assert_eq!(bar_value(&overlay), ([54, 210, 7, 255], true));
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+
+    // Opened by its key, the pixel under the pointer is on the bar from the first frame.
+    let mut overlay = picker_by_key(false, PickerCopyFormat::Hex, false);
+    assert_eq!(bar_value(&overlay), ([44, 200, 7, 255], false));
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
 #[test]
 fn enter_picks_the_colour_under_the_pointer() {
     let mut overlay = overlay_with_the_picker(false);

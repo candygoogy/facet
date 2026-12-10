@@ -294,6 +294,7 @@ impl State {
             if let SessionMode::Picker { picker, .. } = &mut s.mode
                 && picker.poll(&self.layout)
             {
+                super::picker::show_live(s);
                 for w in &mut self.windows {
                     w.stale = true;
                 }

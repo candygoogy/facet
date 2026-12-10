@@ -30,6 +30,17 @@ fn hex_and_rgb_text() {
         ColorFormat::Rgb.text([0x66, 0x5d, 0xdc, 255]),
         "rgb(220, 93, 102)"
     );
+    // Written in place for the bar's live value, the same text.
+    let mut buf = [0; 24];
+    let white = [255, 255, 255, 255];
+    assert_eq!(
+        ColorFormat::Rgb.write(white, &mut buf),
+        "rgb(255, 255, 255)"
+    );
+    assert_eq!(
+        ColorFormat::Hex.write([0x66, 0x5d, 0xdc, 255], &mut buf),
+        "#DC5D66"
+    );
 }
 
 // ---------- the magnifier ----------
@@ -328,6 +339,9 @@ fn colour_picker_pictures() {
         false,
     );
     rgb.click(centre(button(&rgb, ControlId::ColorFormat)));
+    // Before a pick: the colour under the pointer, live (secondary ink, Copy disabled).
+    let mut live = color_picker_bar(&m, [0; 4], ColorFormat::Hex, false);
+    live.ink = vec![(ControlId::HexValue, PICKED)];
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         assert_picture(
             &format!("more-tools-{theme}"),
@@ -340,6 +354,10 @@ fn colour_picker_pictures() {
         assert_picture(
             &format!("colour-picker-format-{theme}"),
             &bar_picture(&rgb, wide, dark),
+        );
+        assert_picture(
+            &format!("colour-picker-live-{theme}"),
+            &bar_picture(&live, size, dark),
         );
     }
 }

@@ -98,7 +98,7 @@ use crate::editor::{
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
 use crate::markup::{InkTrail, Markup, PointerKind, Route, text_tools_for};
-use crate::picker::{BarKey, bar_again, bar_key, copy_format};
+use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, TextActions, TextSink, TextState, chip_of, message_text, qr_click,
@@ -2089,6 +2089,7 @@ impl State {
                 cells_around(&pixels, origin, px),
             )
         });
+        self.show_live();
     }
 
     fn left_up(&mut self, p: Point, mods: Mods) {
@@ -3161,6 +3162,25 @@ impl State {
         let (color, format, on) = (self.picked, self.picker_format, self.picker_copy_on_click);
         if let Some(k) = &mut self.picker {
             k.bar = bar_again(&k.bar, fresh, color, format, on);
+        }
+        self.show_live();
+    }
+
+    /// With no colour picked, the bar shows the one under the pointer, live: the
+    /// magnifier's middle pixel, as a click would pick it (in place, no new bar).
+    fn show_live(&mut self) {
+        if self.picked[3] != 0 {
+            return;
+        }
+        let Some((_, cells)) = &self.magnifier else {
+            return;
+        };
+        let mid = MAGNIFIER_CELLS / 2;
+        let Some(c) = cells.pixel(mid, mid).filter(|c| c[3] > 0) else {
+            return;
+        };
+        if let Some(k) = &mut self.picker {
+            show_colour(&mut k.bar, [c[0], c[1], c[2], 0xff]);
         }
     }
 
@@ -6494,10 +6514,13 @@ mod tests {
         let px = |dip: f32| dip_to_px(dip, scale);
         assert_eq!(bar.rect.top, px(COMMAND_ROW_DIP) + px(8.0));
         assert!(((bar.rect.left + bar.rect.right) / 2 - client.w as i32 / 2).abs() <= 1);
-        // The magnifier at the pointer over the picture; the bar shows picks only.
+        // The magnifier at the pointer over the picture; before a pick the bar shows the
+        // colour under it, live: its value cannot be clicked yet.
         send(&e, WM_MOUSEMOVE, 0, over(&e, 30.5, 250.5));
         assert_eq!(e.magnifier_centre(), Some(pattern_colour(30, 250)));
-        assert_eq!(picker_bar(&e).ink, bar.ink);
+        let live = picker_bar(&e);
+        assert_eq!(live.ink, vec![(HexValue, pattern_colour(30, 250))]);
+        assert_eq!(state_of(&live, HexValue), Some(ControlState::Disabled));
         assert!(copied().is_empty());
         // The magnifier never shows over the bar.
         send(&e, WM_MOUSEMOVE, 0, centre(bar.rect));
