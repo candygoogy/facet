@@ -496,3 +496,55 @@ fn selection_magnifier_glides_when_it_flips() {
     assert_eq!(still.place(c, bounds, 100, t0), target);
     assert!(!still.running(t0));
 }
+
+/// Fixing the colour blends the value's text and Copy's glyph from the live inks into the
+/// fixed ones, with the button's own look, instead of switching at once.
+#[test]
+fn a_fixed_colour_blends_from_the_live_inks() {
+    let m = monitor(rect(0, 0, 400, 180), 100);
+    let fixed = color_picker_bar(&m, PICKED, ColorFormat::Hex, false);
+    let mut live = color_picker_bar(&m, [0; 4], ColorFormat::Hex, false);
+    live.ink = vec![(ControlId::HexValue, PICKED)];
+    let r = Renderer::new(Backend::Software).unwrap();
+    let paint = |bar: &Bar, t: Option<f32>| {
+        let motion = snip_render::Motion {
+            blends: t
+                .map(|t| snip_render::Blend {
+                    id: ControlId::HexValue,
+                    from: ControlState::Disabled,
+                    t,
+                })
+                .into_iter()
+                .collect(),
+            ..snip_render::Motion::SETTLED
+        };
+        let mut target = r.offscreen(Size { w: 400, h: 180 }).unwrap();
+        let mut p = target.begin().unwrap();
+        p.clear([0x40, 0x40, 0x40, 0xff]);
+        let backdrop = Backdrop::new(0.0);
+        snip_render::paint_bar_with(
+            &mut p,
+            bar,
+            true,
+            [0xd4, 0x78, 0x00, 0xff],
+            None,
+            &motion,
+            &backdrop,
+            None,
+        );
+        p.finish().unwrap();
+        target.read_back().unwrap()
+    };
+    let value = button(&fixed, ControlId::HexValue);
+    let region = |b: &Bitmap| -> Vec<u8> {
+        (value.top..value.bottom)
+            .flat_map(|y| {
+                let row = (y as usize * b.size.w as usize + value.left as usize) * 4;
+                b.bgra[row..row + (value.right - value.left) as usize * 4].to_vec()
+            })
+            .collect()
+    };
+    assert!(region(&paint(&fixed, Some(0.0))) == region(&paint(&live, None)));
+    assert!(region(&paint(&fixed, Some(0.5))) != region(&paint(&fixed, None)));
+    assert!(paint(&fixed, Some(1.0)) == paint(&fixed, None));
+}
