@@ -1536,6 +1536,7 @@ mod tests {
                 "Blur",
                 "Undo",
                 "Redo",
+                "Pin to screen",
                 "Copy",
                 "Save as",
                 "Discard screenshot",
