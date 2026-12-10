@@ -207,22 +207,29 @@ impl PinLayer {
     }
 
     /// The zoom glides to the one set last ([`PinLayer::set_zoom`], called first, with the
-    /// window already at its new size): from `from_zoom` with the picture's top-left pixel
-    /// at `from_offset` in the window, over [`motion::FASTER_MS`] on decelerate, its frame
-    /// in `chrome` (laid out for the new size first) following its edges all the way.
-    /// Played by the compositor from the next commit; nothing is painted.
+    /// window already placed for the glide): from `from_zoom` with the picture's top-left
+    /// pixel at `from_offset` in the window, to its place at `shift` in the window (not 0
+    /// while the window is held larger than the pin, so a picture shrinking is never cut),
+    /// over [`motion::FASTER_MS`] on decelerate, its frame in `chrome` (laid out for the new
+    /// size first, and shifted as the picture) following its edges all the way. Played by
+    /// the compositor from the next commit; nothing is painted.
     pub fn glide(
         &self,
         chrome: Option<&PinChrome>,
         from_zoom: f32,
         to_zoom: f32,
         from_offset: (f32, f32),
+        shift: (f32, f32),
     ) -> Result<(), WinError> {
         let unit = glide_curve();
+        // The frame's origin is the picture's place, `shift` into the chrome's.
+        let frame_from = (from_offset.0 - shift.0, from_offset.1 - shift.1);
         let run = || -> windows::core::Result<()> {
             let scale = lerp_animation(&self.device, unit, from_zoom, to_zoom)?;
-            let x = lerp_animation(&self.device, unit, from_offset.0, 0.0)?;
-            let y = lerp_animation(&self.device, unit, from_offset.1, 0.0)?;
+            let x = lerp_animation(&self.device, unit, from_offset.0, shift.0)?;
+            let y = lerp_animation(&self.device, unit, from_offset.1, shift.1)?;
+            let fx = lerp_animation(&self.device, unit, frame_from.0, 0.0)?;
+            let fy = lerp_animation(&self.device, unit, frame_from.1, 0.0)?;
             // SAFETY: plain calls on live objects of one device; the animations are copied
             // by the calls that take them.
             unsafe {
@@ -230,17 +237,42 @@ impl PinLayer {
                 self.zoom.SetScaleY(&scale)?;
                 self.picture.SetOffsetX(&x)?;
                 self.picture.SetOffsetY(&y)?;
-                // The frame's origin is the picture's top-left pixel.
                 if let Some(frame) = self.frame.borrow().as_ref() {
-                    frame.root.0.SetOffsetX(&x)?;
-                    frame.root.0.SetOffsetY(&y)?;
+                    frame.root.0.SetOffsetX(&fx)?;
+                    frame.root.0.SetOffsetY(&fy)?;
                 }
             }
             Ok(())
         };
         run().map_err(win("render: PinLayer::glide"))?;
         match chrome {
-            Some(c) => c.glide(pin_size(self.size.get(), from_zoom), unit),
+            Some(c) => c
+                .set_shift(shift)
+                .and_then(|()| c.glide(pin_size(self.size.get(), from_zoom), frame_from, unit)),
+            None => Ok(()),
+        }
+    }
+
+    /// The window is no longer held larger than the pin (it has its own size again): the
+    /// picture and its frame, in `chrome`, sit at the window's corner from the next commit.
+    pub fn unshift(&self, chrome: Option<&PinChrome>) -> Result<(), WinError> {
+        // SAFETY: plain values into live visuals; static values end the glide's offsets.
+        unsafe {
+            self.picture
+                .SetOffsetX2(0.0)
+                .and_then(|()| self.picture.SetOffsetY2(0.0))
+                .and_then(|()| match self.frame.borrow().as_ref() {
+                    Some(frame) => frame
+                        .root
+                        .0
+                        .SetOffsetX2(0.0)
+                        .and_then(|()| frame.root.0.SetOffsetY2(0.0)),
+                    None => Ok(()),
+                })
+        }
+        .map_err(win("render: PinLayer::unshift"))?;
+        match chrome {
+            Some(c) => c.set_shift((0.0, 0.0)),
             None => Ok(()),
         }
     }

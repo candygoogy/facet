@@ -448,7 +448,9 @@ impl PinManager {
             }
             let margin = c.layer.margin();
             s.follower.set(Some((c.hwnd, margin)));
-            window::show_chrome_at(c.hwnd, rect, margin, self.options.show);
+            // Round the window, which a glide may hold larger than the pin.
+            let window = window::window_rect(pin_hwnd);
+            window::show_chrome_at(c.hwnd, window, margin, self.options.show);
         }
         window::sync_chrome(s);
         true
@@ -504,7 +506,7 @@ impl PinManager {
         }
         let chrome = s.chrome.borrow();
         let c = chrome.as_ref()?;
-        let pin = p.window.rect();
+        let pin = window::window_rect(p.window.hwnd);
         let area = window::window_rect(c.hwnd);
         let pointer = Point {
             x: pin.left + at.x,

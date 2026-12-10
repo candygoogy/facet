@@ -793,6 +793,7 @@ fn child(
 /// The visuals a chrome is made of, before they are wrapped in fades.
 struct Built {
     target: IDCompositionTarget,
+    root: IDCompositionVisual,
     frame_origin: IDCompositionVisual,
     frame_root: IDCompositionVisual,
     shadow_group: IDCompositionVisual,
@@ -860,6 +861,7 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
         target.SetRoot(&root)?;
         Ok(Built {
             target,
+            root,
             frame_origin,
             frame_root,
             shadow_group,
@@ -891,6 +893,9 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
 pub struct PinChrome {
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
+    /// Everything, moved by where the pin is in its window while the window is held larger
+    /// ([`PinChrome::set_shift`]).
+    root: IDCompositionVisual,
     /// The frame: a visual at the pin's top-left pixel, over the one the pin's layer fades,
     /// closes and grows ([`PinLayer::set_frame`]), over the shadows, then the glow, the
     /// ring, its lift and the badge.
@@ -981,6 +986,7 @@ impl Renderer {
             hint: Fade::new(&device, b.hint)?,
             device,
             _target: b.target,
+            root: b.root,
             frame_origin: b.frame_origin,
             rest: b.rest,
             up: b.up,
@@ -1218,7 +1224,12 @@ impl PinChrome {
     /// picture's own curve): the frame's slices and the close button follow the picture's
     /// edges all the way, played by the compositor from the next commit. Along an axis too
     /// short at either end for a slice's stretch, the frame is at its end at once.
-    pub(crate) fn glide(&self, from: Size, unit: &CubicCurve) -> Result<(), WinError> {
+    pub(crate) fn glide(
+        &self,
+        from: Size,
+        from_at: (f32, f32),
+        unit: &CubicCurve,
+    ) -> Result<(), WinError> {
         let to = self.pin.get();
         let animation = |a: f32, b: f32| lerp_animation(&self.device, unit, a, b);
         let run = || -> windows::core::Result<()> {
@@ -1270,23 +1281,37 @@ impl PinChrome {
                     }
                 }
             }
-            // The close button's looks, by their left edge (the same size at both ends).
+            // The close button's looks, from where they showed (the frame's start, `from_at`)
+            // to their place (the same size at both ends; else they are there at once).
             let scale = self.scale.get();
-            let (a, b) = (
-                pin_close_button(from, scale).left,
-                pin_close_button(to, scale).left,
-            );
-            if a != b && is_small(from, scale) == is_small(to, scale) {
+            let (a, b) = (pin_close_button(from, scale), pin_close_button(to, scale));
+            if is_small(from, scale) == is_small(to, scale) {
                 let m = self.margin.get() as f32;
-                let x = animation(m + a as f32, m + b as f32)?;
+                let x = animation(m + from_at.0 + a.left as f32, m + b.left as f32)?;
+                let y = animation(m + from_at.1 + a.top as f32, m + b.top as f32)?;
                 for v in &self.looks {
-                    // SAFETY: a plain call on a live visual; the animation is copied.
-                    unsafe { v.SetOffsetX(&x)? };
+                    // SAFETY: plain calls on a live visual; the animations are copied.
+                    unsafe {
+                        v.SetOffsetX(&x)?;
+                        v.SetOffsetY(&y)?;
+                    }
                 }
             }
             Ok(())
         };
         run().map_err(win("render: pin chrome glide"))
+    }
+
+    /// Moves everything `shift` pixels into the window, static from the next commit: where
+    /// the pin is in its window while the window is held larger than it.
+    pub(crate) fn set_shift(&self, shift: (f32, f32)) -> Result<(), WinError> {
+        // SAFETY: plain values into a live visual.
+        unsafe {
+            self.root
+                .SetOffsetX2(shift.0)
+                .and_then(|()| self.root.SetOffsetY2(shift.1))
+        }
+        .map_err(win("render: pin chrome shift"))
     }
 
     /// The close button is under the pointer (`hot`) and held (`pressed`): its looks blend

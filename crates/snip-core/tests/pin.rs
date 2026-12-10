@@ -441,11 +441,63 @@ fn a_pin_fades_on_shift_wheel_and_thumb_wheel_and_resets_on_middle_click() {
     assert_eq!(pins.zoom(id), Some(1.0));
     wheel(hwnd, 3, false, at);
     assert!(pins.zoom(id).unwrap() > 1.3);
+    pins.take_events();
     // SAFETY: a message to our own window, on its thread.
     unsafe { SendMessageW(hwnd, WM_MBUTTONDOWN, Some(WPARAM(0x10)), Some(lparam(at))) };
     assert_eq!(pins.zoom(id), Some(1.0));
     assert_eq!(pins.opacity(id), Some(100));
     assert_eq!(pins.rect(id).unwrap().size(), Size { w: 40, h: 30 });
+    // The zoom's news comes last, so the label says "100%", not the opacity.
+    let events = pins.take_events();
+    assert!(matches!(events.last(), Some(PinEvent::Zoomed { zoom, .. }) if *zoom == 1.0));
+    assert!(events.contains(&PinEvent::Opacity { id, percent: 100 }));
+}
+
+/// A zoom out glides without cutting the picture: the window (and its chrome) stays as large
+/// as it was until the glide's end, then takes the pin's size in one batch; a zoom in grows
+/// the window at once.
+#[test]
+fn a_pin_zooming_out_keeps_its_window_until_the_glide_ends() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_TIMER};
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = PinManager::new(PinOptions {
+        show: false,
+        animate: Some(true),
+    });
+    pins.prepare_spare(&renderer);
+    let id = pins
+        .pin_bitmap(&renderer, &pattern(200, 100), Point { x: 300, y: 200 })
+        .unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let window = || {
+        let mut r = RECT::default();
+        // SAFETY: a plain query of our own window.
+        unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
+        rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    };
+    let centre = Point { x: 400, y: 250 };
+    // In: the window grows at once.
+    wheel(hwnd, 1, false, centre);
+    assert_eq!(window(), pins.rect(id).unwrap());
+    let big = window();
+    // Out: the pin is smaller, its window held at the larger size, its chrome round it.
+    wheel(hwnd, -1, false, centre);
+    let pin = pins.rect(id).unwrap();
+    assert_eq!(pin.size(), Size { w: 200, h: 100 });
+    assert_eq!(window(), big);
+    let chrome = pins.chrome_rect(id).unwrap();
+    assert_eq!(big.left - chrome.left, chrome.right - big.right);
+    // The glide's end (its timer, sent): the window takes the pin's rect, the chrome too.
+    // SAFETY: a message to our own window, on its thread.
+    unsafe { SendMessageW(hwnd, WM_TIMER, Some(WPARAM(3)), Some(LPARAM(0))) };
+    assert_eq!(window(), pin);
+    let chrome = pins.chrome_rect(id).unwrap();
+    assert_eq!(pin.left - chrome.left, chrome.right - pin.right);
+    assert_eq!(pin.top - chrome.top, chrome.bottom - pin.bottom);
+    pins.take_events();
+    assert!(!pins.take_failed());
 }
 
 /// The arrow keys nudge a focused pin a pixel, ten with Shift (read from the keyboard's
