@@ -343,6 +343,7 @@ fn record_bar_follows_the_contrast_theme() {
                     state: s,
                     since_ms: 1_500,
                     changed: false,
+                    word_from: 0.0,
                     dark: true,
                     accent: ACCENT,
                     surface: Surface::System,

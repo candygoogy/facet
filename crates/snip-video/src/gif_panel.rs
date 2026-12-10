@@ -358,6 +358,8 @@ impl GifPanel {
                 .as_ref()
                 .and_then(|w| w.percent.map(|p| (w.copying, p))),
             size_fade,
+            size_was: None,
+            dims_fade: 1.0,
             work_fade,
         }
     }

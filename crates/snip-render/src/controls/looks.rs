@@ -15,7 +15,7 @@ use snip_geometry::design::motion as table;
 
 use super::motion::{Blend, Dips, Motion, item_state, progress, shown_state};
 use super::{Bar, ControlId, ControlState, Flyout, FlyoutKind};
-use crate::easing::{decelerate, decelerate_inverse};
+use crate::easing::{decelerate, decelerate_inverse, open};
 
 /// How long a button takes to blend into a new look, both ways: WinUI's button brush
 /// transition (`ControlFasterAnimationDuration`), as the bars' buttons.
@@ -57,25 +57,72 @@ pub fn row_pace(from: ControlState, to: ControlState) -> Duration {
     }
 }
 
-/// A number eased on [`decelerate`] towards its target over a set time: a size that
-/// grows or shrinks with a control's state (a slider thumb's accent centre, a radio
-/// button's dot). A new target starts from the value shown at that moment.
+/// How long a segmented control's raised thumb takes to glide to the segment chosen: the
+/// motion table's 250 ms on [`open`], as the capture bar's Photo/Video pill and the
+/// windows' segmented control ([`segment_glide`]).
+pub const SEGMENT_GLIDE: Duration = Duration::from_millis(table::NORMAL_MS);
+
+/// A segmented control's thumb at segment `index` (0, 1, 2…), still: each new choice glides
+/// it there over [`SEGMENT_GLIDE`] on [`open`]. One design for every row of segments on a
+/// track (the GIF panel's widths, the blur flyout's looks, the shapes): one raised thumb
+/// gliding, hover and press on the buttons' pace ([`button_pace`]), the labels in one
+/// weight.
+pub const fn segment_glide(index: f32) -> ScalarBlend {
+    ScalarBlend::with_curve(index, SEGMENT_GLIDE, open)
+}
+
+/// The raised thumb's rectangle across the segments `rects` at continuous index `pos`
+/// (`0.0..=len-1`), between two segments while it glides.
+pub(crate) fn segment_thumb_rect(
+    rects: &[snip_geometry::Rect],
+    pos: f32,
+) -> Option<snip_geometry::RectF> {
+    use snip_geometry::RectF;
+    let last = rects.len().checked_sub(1)?;
+    let p = pos.clamp(0.0, last as f32);
+    let lo = (p.floor() as usize).min(last);
+    let hi = (lo + 1).min(last);
+    let frac = p - lo as f32;
+    let a = RectF::from(rects[lo]);
+    if lo == hi || frac <= 0.0 {
+        return Some(a);
+    }
+    let b = RectF::from(rects[hi]);
+    Some(RectF {
+        left: a.left + (b.left - a.left) * frac,
+        top: a.top + (b.top - a.top) * frac,
+        right: a.right + (b.right - a.right) * frac,
+        bottom: a.bottom + (b.bottom - a.bottom) * frac,
+    })
+}
+
+/// A number eased on [`decelerate`] (or another curve) towards its target over a set time:
+/// a size that grows or shrinks with a control's state (a slider thumb's accent centre, a
+/// radio button's dot), a segmented control's thumb. A new target starts from the value
+/// shown at that moment.
 #[derive(Debug, Clone, Copy)]
 pub struct ScalarBlend {
     from: f32,
     target: f32,
     since: Option<Instant>,
     duration: Duration,
+    curve: fn(f32) -> f32,
 }
 
 impl ScalarBlend {
-    /// At `value`, still; each change of target takes `duration`.
+    /// At `value`, still; each change of target takes `duration`, on [`decelerate`].
     pub const fn new(value: f32, duration: Duration) -> ScalarBlend {
+        ScalarBlend::with_curve(value, duration, decelerate)
+    }
+
+    /// At `value`, still; each change of target takes `duration`, on `curve`.
+    pub const fn with_curve(value: f32, duration: Duration, curve: fn(f32) -> f32) -> ScalarBlend {
         ScalarBlend {
             from: value,
             target: value,
             since: None,
             duration,
+            curve,
         }
     }
 
@@ -108,7 +155,7 @@ impl ScalarBlend {
         if elapsed >= self.duration || self.duration.is_zero() {
             return self.target;
         }
-        let k = decelerate(elapsed.as_secs_f32() / self.duration.as_secs_f32());
+        let k = (self.curve)(elapsed.as_secs_f32() / self.duration.as_secs_f32());
         self.from + (self.target - self.from) * k
     }
 
@@ -354,6 +401,9 @@ pub struct FlyoutLooks {
     knobs: Looks<ControlId, bool>,
     /// The slider thumb's accent centre, in DIPs, while the flyout has a slider.
     thumb: Option<ScalarBlend>,
+    /// Its segmented control's raised thumb, at the chosen segment's index, while it has one
+    /// ([`segment_glide`]).
+    segment: Option<ScalarBlend>,
     /// The colour fields' chevrons dipping while pressed, as the bars' drop-downs.
     dips: Dips,
 }
@@ -368,6 +418,7 @@ impl FlyoutLooks {
             rings: Looks::new(enabled, button_pace),
             knobs: Looks::new(enabled, |_, _| KNOB_SLIDE),
             thumb: None,
+            segment: None,
             dips: Dips::new(enabled),
         }
     }
@@ -381,6 +432,7 @@ impl FlyoutLooks {
             self.rings.clear();
             self.knobs.clear();
             self.thumb = None;
+            self.segment = None;
             self.dips = Dips::new(self.enabled);
         }
         let Some(f) = flyout else { return };
@@ -399,12 +451,26 @@ impl FlyoutLooks {
             (Some(target), None) => self.thumb = Some(ScalarBlend::new(target, BUTTON_BLEND)),
             (None, _) => self.thumb = None,
         }
+        let chosen = f
+            .controls
+            .iter()
+            .filter(|c| super::flyout::is_segment(c.id))
+            .position(|c| c.state == ControlState::Checked)
+            .map(|i| i as f32);
+        match (chosen, &mut self.segment) {
+            (Some(at), Some(glide)) => {
+                glide.set(at, now, self.enabled);
+            }
+            (Some(at), None) => self.segment = Some(segment_glide(at)),
+            (None, _) => self.segment = None,
+        }
         let shown = |id: &ControlId| f.controls.iter().any(|c| c.id == *id);
         self.rows.retain(shown);
         self.rings.retain(shown);
         self.knobs.retain(shown);
         for c in &f.controls {
-            if matches!(c.id, ControlId::Swatch(_)) {
+            // Swatches and segments are buttons: their own pace, not a menu row's.
+            if matches!(c.id, ControlId::Swatch(_)) || super::flyout::is_segment(c.id) {
                 self.rings.set(c.id, c.state, now);
             } else {
                 self.rows.set(c.id, c.state, now);
@@ -433,6 +499,10 @@ impl FlyoutLooks {
             .thumb
             .filter(|b| b.running(now, self.enabled))
             .map(|b| b.at(now, self.enabled));
+        motion.flyout_segment = self
+            .segment
+            .filter(|b| b.running(now, self.enabled))
+            .map(|b| b.at(now, self.enabled));
         motion.dips.extend(self.dips.shown(now));
     }
 
@@ -442,6 +512,7 @@ impl FlyoutLooks {
             || self.rings.running(now)
             || self.knobs.running(now)
             || self.thumb.is_some_and(|b| b.running(now, self.enabled))
+            || self.segment.is_some_and(|b| b.running(now, self.enabled))
             || self.dips.running(now)
     }
 }
@@ -458,6 +529,34 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_segment_thumb_glides_between_segments_on_the_open_curve() {
+        let r = |left, right| Rect {
+            left,
+            top: 10,
+            right,
+            bottom: 38,
+        };
+        let segs = [r(0, 100), r(102, 202), r(204, 304)];
+        assert_eq!(segment_thumb_rect(&segs, 2.0), Some(segs[2].into()));
+        let mid = segment_thumb_rect(&segs, 0.5).unwrap();
+        assert_eq!((mid.left, mid.right), (51.0, 151.0));
+        assert_eq!(segment_thumb_rect(&[], 0.0), None);
+        // The glide: under way at once, there after 250 ms, a new choice from where it is.
+        let t0 = Instant::now();
+        let mut g = segment_glide(0.0);
+        assert!(g.set(2.0, t0, true));
+        let early = g.at(t0 + ms(40), true);
+        assert!(early > 0.0 && early < 1.0, "{early}");
+        assert!(g.running(t0 + ms(249), true));
+        assert_eq!(g.at(t0 + SEGMENT_GLIDE, true), 2.0);
+        assert!(!g.running(t0 + SEGMENT_GLIDE, true));
+        // Without "Animation effects": there at once.
+        let mut still = segment_glide(0.0);
+        still.set(1.0, t0, false);
+        assert_eq!(still.at(t0, false), 1.0);
     }
 
     #[test]

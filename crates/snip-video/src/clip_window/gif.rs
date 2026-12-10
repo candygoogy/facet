@@ -13,7 +13,9 @@ use super::*;
 use std::cell::Cell;
 
 use snip_media::{GIF_MAX_SECONDS, GifSizes, estimate_gif_sizes, export_gif};
-use snip_render::{GIF_WIDTHS, GifPanelState, gif_too_long_dialog, paint_gif_too_long_dialog};
+use snip_render::{
+    GIF_WIDTHS, GifPanelState, gif_too_long_dialog, paint_gif_too_long_dialog, segment_glide,
+};
 
 use super::temp_work::TempWorker;
 use super::trimming::RemoveOnDrop;
@@ -88,13 +90,18 @@ pub(super) struct GifUi {
     dialog_anims: BarAnimations,
     /// Checked radio dot radii (`[High, Low]`): 6 -> 7 -> 5 DIP over 83 ms decelerate.
     radio_dots: [ScalarBlend; 2],
-    /// Sliding width-chip pill index (`0.0..=2.0`) over 167 ms decelerate.
+    /// The width chips' raised thumb, at the chosen width's index (`0.0..=2.0`): the
+    /// segmented controls' glide ([`segment_glide`]).
     width_pill: ScalarBlend,
     /// Smoothed progress bar fill (`0.0..=1.0`) over 167 ms decelerate.
     progress_chase: ScalarBlend,
     /// "…" turning into the size, and the buttons into the progress row.
     size: Presence,
     work: Presence,
+    /// "N seconds · W × H px" cross-fading from the size before the width changed
+    /// (`dims_ghost`), as the file size beside it fades ([`TIP`]).
+    dims: Presence,
+    dims_ghost: Option<Size>,
     /// The progress row as it was, while it fades back into the buttons (a failure) or the
     /// panel closes on a finished job.
     work_ghost: Option<(bool, u8)>,
@@ -124,10 +131,12 @@ impl GifUi {
             panel_anims: BarAnimations::new(animate),
             dialog_anims: BarAnimations::new(animate),
             radio_dots: [ScalarBlend::new(6.0, STATE_BLEND); 2],
-            width_pill: ScalarBlend::new(1.0, FAST_EASE),
+            width_pill: segment_glide(1.0),
             progress_chase: ScalarBlend::new(0.0, FAST_EASE),
             size: Presence::new(TIP, animate),
             work: Presence::new(TIP, animate),
+            dims: Presence::shown_at_once(TIP, animate),
+            dims_ghost: None,
             work_ghost: None,
             size_ghost: None,
             cache: Vec::new(),
@@ -154,6 +163,7 @@ impl GifUi {
             || self.dialog_shown.running(now)
             || self.size.running(now)
             || self.work.running(now)
+            || self.dims.running(now)
             || self.panel_anims.running(now)
             || self.dialog_anims.running(now)
             || self.radio_dots[0].running(now, animate)
@@ -317,6 +327,8 @@ impl State {
         };
         self.gif.work = Presence::new(TIP, self.animate);
         self.gif.size_ghost = None;
+        self.gif.dims = Presence::shown_at_once(TIP, self.animate);
+        self.gif.dims_ghost = None;
         self.gif.progress_chase.snap(0.0);
         if let Some(g) = &self.gif.panel {
             self.gif.width_pill.snap(width_index(g.choice.width));
@@ -462,6 +474,10 @@ impl State {
         if v.progress.is_none() {
             v.progress = self.gif.work_ghost;
         }
+        if let Some(was) = self.gif.dims_ghost {
+            v.size_was = Some(was);
+            v.dims_fade = GifUi::amount(&self.gif.dims, now);
+        }
         if v.bytes.is_none()
             && !v.size_unknown
             && let Some(ghost) = self.gif.size_ghost
@@ -574,6 +590,7 @@ impl State {
                     return;
                 };
                 let before = g.size_settled().then(|| g.bytes());
+                let dims_before = g.view(1.0, 1.0).size;
                 let changed = match id {
                     ControlId::GifHigh => g.set_quality(snip_media::GifQuality::High),
                     ControlId::GifLow => g.set_quality(snip_media::GifQuality::Low),
@@ -585,6 +602,10 @@ impl State {
                 }
                 if let ControlId::GifWidth(w) = id {
                     self.gif.width_pill.set(width_index(w), now, self.animate);
+                    // The new size cross-fades in over the old.
+                    self.gif.dims_ghost = Some(dims_before);
+                    self.gif.dims = Presence::new(TIP, self.animate);
+                    self.gif.dims.set(true, now);
                 }
                 remember(g.choice);
                 if !g.size_settled() {
@@ -993,6 +1014,9 @@ impl State {
             && !self.gif.size.running(now)
         {
             self.gif.size_ghost = None;
+        }
+        if self.gif.dims_ghost.is_some() && !self.gif.dims.running(now) {
+            self.gif.dims_ghost = None;
         }
         if self.gif.work_ghost.is_some() && !self.gif.work.shown() && !self.gif.work.running(now) {
             // The buttons are back.

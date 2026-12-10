@@ -1714,7 +1714,7 @@ impl Painting<'_> {
     /// of the control; nothing without a colour) and its format drop-down (the checked
     /// format's name and a chevron). A disabled value with a colour is the live one, under
     /// the pointer before a colour is fixed: its text in the secondary ink, Copy's glyph
-    /// disabled.
+    /// disabled. Fixing it blends them into the enabled inks, as the button's own look.
     fn picker_button(&self, p: &mut Painter<'_>, c: &Control, icon_style: &TextStyle) {
         let t = self.t;
         let r = RectF::from(c.rect);
@@ -1725,11 +1725,22 @@ impl Painting<'_> {
             align: TextAlign::Start,
         };
         let raise = self.px(ITEM_LABEL_RAISE_DIP);
-        let color = if c.state == ControlState::Disabled {
-            t.icon_disabled
-        } else {
-            t.icon
+        // An ink of each look, blending from the old look's as the button does.
+        let blend = self.motion.blend(c.id);
+        let ink_of = |disabled: [u8; 4], enabled: [u8; 4]| {
+            let of = |s: ControlState| {
+                if s == ControlState::Disabled {
+                    disabled
+                } else {
+                    enabled
+                }
+            };
+            match blend {
+                Some(b) => mix(of(b.from), of(c.state), b.t),
+                None => of(c.state),
+            }
         };
+        let color = ink_of(t.icon_disabled, t.icon);
         if c.id == ControlId::ColorFormat {
             let name = self
                 .bar
@@ -1807,11 +1818,7 @@ impl Painting<'_> {
         };
         // Live (the colour under the pointer, nothing fixed yet: the value cannot be
         // clicked), in the secondary ink; fixed, in the primary.
-        let text_color = if c.state == ControlState::Disabled {
-            t.icon_secondary
-        } else {
-            t.icon
-        };
+        let text_color = ink_of(t.icon_secondary, t.icon);
         p.text(text, label, &label_style, text_color);
     }
 

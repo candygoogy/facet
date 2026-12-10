@@ -529,6 +529,21 @@ pub(crate) enum Across {
 /// fits. Across, as `across` lines it up, then moved in to stay `margin` from the sides.
 /// Wherever it cannot keep its margins it is centred in the bounds, and wherever it is
 /// larger than they are its top-left corner stays inside them.
+/// Whether `id` is a segment of a flyout's segmented control (the shapes, the blur looks):
+/// one raised thumb glides between them ([`crate::segment_glide`]).
+pub(crate) fn is_segment(id: ControlId) -> bool {
+    matches!(
+        id,
+        ControlId::ShapeRectangle
+            | ControlId::ShapeOval
+            | ControlId::ShapeLine
+            | ControlId::ShapeArrow
+            | ControlId::BlurLookBlur
+            | ControlId::BlurLookPixelate
+            | ControlId::BlurLookBlackBox
+    )
+}
+
 pub(crate) fn place(
     size: (i32, i32),
     anchor: Rect,
@@ -885,17 +900,16 @@ impl FlyoutPainting<'_> {
             }
             FlyoutKind::Blur => {
                 self.looks(p);
-                // With Pixelate the slider sets the blocks' size (snip's own string).
-                let pixelate = f.controls.iter().any(|c| {
-                    c.id == ControlId::BlurLookPixelate && c.state == ControlState::Checked
-                });
-                let label = if pixelate {
-                    "Pixel size"
-                } else {
-                    "Blur intensity"
-                };
+                // With Pixelate the slider sets the blocks' size (snip's own string); the
+                // label cross-fades as the look's segment does.
+                let pixelate = f
+                    .controls
+                    .iter()
+                    .find(|c| c.id == ControlId::BlurLookPixelate)
+                    .map_or(0.0, |c| self.weight(c, |s| s == ControlState::Checked));
+                let labels = [("Pixel size", pixelate), ("Blur intensity", 1.0 - pixelate)];
                 let shown = self.f.slider.map_or(0, |s| s.value.round() as i32);
-                self.slider(p, label, &shown.to_string(), &body, &value);
+                self.slider_with(p, &labels, &shown.to_string(), &body, &value);
             }
             FlyoutKind::Shapes(_) => {
                 self.shapes(p);
@@ -1117,6 +1131,18 @@ impl FlyoutPainting<'_> {
         body: &TextStyle,
         value: &TextStyle,
     ) {
+        self.slider_with(p, &[(label_text, 1.0)], shown, body, value);
+    }
+
+    /// [`Self::slider`] with its label cross-fading between `labels`, each at its share.
+    fn slider_with(
+        &self,
+        p: &mut Painter<'_>,
+        labels: &[(&str, f32)],
+        shown: &str,
+        body: &TextStyle,
+        value: &TextStyle,
+    ) {
         let Some(s) = self.f.slider else { return };
         let t = theme(self.dark);
         let r = RectF::from(self.f.rect);
@@ -1126,7 +1152,13 @@ impl FlyoutPainting<'_> {
             top: s.thumb.top as f32 - self.px(TITLE + 6.0 - (SLIDER_ROW - THUMB) / 2.0),
             bottom: s.thumb.top as f32 - self.px(6.0 - (SLIDER_ROW - THUMB) / 2.0),
         };
-        p.text(label_text, label, body, t.icon);
+        for &(text, share) in labels {
+            if share >= 1.0 {
+                p.text(text, label, body, t.icon);
+            } else if share > 0.0 {
+                p.opacity_within(label, share, |p| p.text(text, label, body, t.icon));
+            }
+        }
         p.text(shown, label, value, t.icon_secondary);
         let id = self.f.slider_id();
         let control = self.f.controls.iter().find(|c| c.id == id);
@@ -1158,19 +1190,9 @@ impl FlyoutPainting<'_> {
                 )
             })
             .collect();
-        let (Some(first), Some(last)) = (shapes.first(), shapes.last()) else {
+        let Some(radius) = self.segment_track(p, &shapes) else {
             return;
         };
-        let pad = self.px(2.0);
-        let track = RectF {
-            left: first.rect.left as f32,
-            top: first.rect.top as f32,
-            right: last.rect.right as f32,
-            bottom: first.rect.bottom as f32,
-        }
-        .grow(pad);
-        let radius = self.px(4.0);
-        p.fill_round_rect(track, radius + pad, t.track);
         let icon = TextStyle {
             family: ICON_FONT,
             size: self.px(16.0),
@@ -1180,11 +1202,6 @@ impl FlyoutPainting<'_> {
         for c in shapes {
             let r = RectF::from(c.rect);
             let checked = self.weight(c, |s| s == ControlState::Checked);
-            self.raised(p, r, radius, checked);
-            let fill = self.fill(c);
-            if fill[3] > 0 {
-                p.fill_round_rect(r, radius, fill);
-            }
             let color = self.on_fill(c, mix(t.icon, self.accent, checked));
             if c.id == ControlId::ShapeLine {
                 let (cx, cy, h) = (
@@ -1211,7 +1228,48 @@ impl FlyoutPainting<'_> {
         }
     }
 
+    /// A segmented control's track under `segments` (the shapes, the blur looks), as the GIF
+    /// panel's widths: the recessed track, each segment's hover or press fill, and one raised
+    /// thumb gliding to the chosen segment ([`crate::segment_glide`]). Returns the segments'
+    /// corners; `None` without segments.
+    fn segment_track(&self, p: &mut Painter<'_>, segments: &[&Control]) -> Option<f32> {
+        let t = theme(self.dark);
+        let (first, last) = (segments.first()?, segments.last()?);
+        let pad = self.px(2.0);
+        let track = RectF {
+            left: first.rect.left as f32,
+            top: first.rect.top as f32,
+            right: last.rect.right as f32,
+            bottom: first.rect.bottom as f32,
+        }
+        .grow(pad);
+        let radius = self.px(4.0);
+        p.fill_round_rect(track, radius + pad, t.track);
+        for c in segments {
+            let fill = self.fill(c);
+            if fill[3] > 0 {
+                p.fill_round_rect(RectF::from(c.rect), radius, fill);
+            }
+        }
+        let chosen = segments
+            .iter()
+            .position(|c| c.state == ControlState::Checked)
+            .map(|i| i as f32);
+        let rects: Vec<Rect> = segments.iter().map(|c| c.rect).collect();
+        if let Some(thumb) = self
+            .motion
+            .flyout_segment
+            .or(chosen)
+            .and_then(|at| super::looks::segment_thumb_rect(&rects, at))
+        {
+            self.raised(p, thumb, radius, 1.0);
+        }
+        Some(radius)
+    }
+
     /// The blur flyout's three looks on their track: icon and name, the current one raised.
+    /// The chosen look's icon takes the accent; the names are in one weight, the chosen one
+    /// in the primary ink and the others in the secondary, as the GIF panel's widths.
     fn looks(&self, p: &mut Painter<'_>) {
         let t = theme(self.dark);
         let looks: Vec<&Control> = self
@@ -1227,19 +1285,9 @@ impl FlyoutPainting<'_> {
                 )
             })
             .collect();
-        let (Some(first), Some(last)) = (looks.first(), looks.last()) else {
+        let Some(radius) = self.segment_track(p, &looks) else {
             return;
         };
-        let pad = self.px(2.0);
-        let track = RectF {
-            left: first.rect.left as f32,
-            top: first.rect.top as f32,
-            right: last.rect.right as f32,
-            bottom: first.rect.bottom as f32,
-        }
-        .grow(pad);
-        let radius = self.px(4.0);
-        p.fill_round_rect(track, radius + pad, t.track);
         let icon = TextStyle {
             family: ICON_FONT,
             size: self.px(16.0),
@@ -1250,14 +1298,9 @@ impl FlyoutPainting<'_> {
         for c in looks {
             let r = RectF::from(c.rect);
             let checked = self.weight(c, |s| s == ControlState::Checked);
-            self.raised(p, r, radius, checked);
-            let fill = self.fill(c);
-            if fill[3] > 0 {
-                p.fill_round_rect(r, radius, fill);
-            }
             let (icon_color, text_color) = (
                 self.on_fill(c, mix(t.icon, self.accent, checked)),
-                self.on_fill(c, t.icon),
+                self.on_fill(c, mix(t.icon_secondary, t.icon, checked)),
             );
             let text_w = p.text_width(c.tooltip, &label);
             let (icon_w, gap) = (self.px(16.0), self.px(8.0));

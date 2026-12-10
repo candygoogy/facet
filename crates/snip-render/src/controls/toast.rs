@@ -495,6 +495,22 @@ pub fn toast_motion(
     Some((from * (1.0 - share(out, TOAST_LEAVE)), to_go))
 }
 
+/// How a toast beside its bar goes on when a newer one takes its place, as the toast window
+/// does (the toast host's `replaced`): the old one was shown `since` ago, holding `hold`
+/// (and `dismissed`, if it was). `Some` is the newer one's clock: it keeps the old one's
+/// place and opacity, with no second entrance (still entering, the entrance goes on and the
+/// newer hold counts from its end; at rest, the hold starts again now), and the content
+/// cross-fades ([`paint_bar_toast_replacing`]). `None` when the old one is leaving or gone,
+/// or without "Animation effects": the newer one comes in as any toast does.
+pub fn bar_toast_replaced(
+    since: Duration,
+    hold: Duration,
+    dismissed: Option<Duration>,
+    animations: bool,
+) -> Option<Duration> {
+    (animations && since < toast_leaves(hold, dismissed, true)).then(|| since.min(TOAST_ENTRANCE))
+}
+
 /// When a toast holding `hold` starts to leave, from its start: after its entrance and
 /// hold, or when `dismissed` if sooner. Without "Animation effects", when it is gone.
 pub fn toast_leaves(hold: Duration, dismissed: Option<Duration>, animations: bool) -> Duration {
@@ -889,6 +905,40 @@ pub(crate) fn paint_bar_toast_in(
     });
 }
 
+/// Paints the toast `to` taking the place of `from` ([`bar_toast_replaced`]), `t` of the way
+/// (0.0 to 1.0, [`crate::replace_progress`]), as [`paint_bar_toast`] does: `to`'s panel
+/// once, moved and faded as `to` is, with `from`'s icon and text fading out where they
+/// were and `to`'s fading in, as the toast window's content cross-fades.
+pub fn paint_bar_toast_replacing(
+    p: &mut Painter<'_>,
+    from: &BarToast<'_>,
+    to: &BarToast<'_>,
+    t: f32,
+    dark: bool,
+    backdrop: &Backdrop,
+) {
+    if to.opacity == 0 {
+        return;
+    }
+    let (old, new) = (
+        toast_layout(from.rest, from.scale),
+        toast_layout(to.rest, to.scale),
+    );
+    let paint = |p: &mut Painter<'_>| {
+        panel(p, to.rest, to.scale, dark, RADIUS_DIP, backdrop, None);
+        if t < 1.0 {
+            p.opacity(1.0 - t, |p| paint_insides(p, &old, &from.message, dark));
+        }
+        if t > 0.0 {
+            p.opacity(t, |p| paint_insides(p, &new, &to.message, dark));
+        }
+    };
+    p.translate(0.0, to.offset as f32, |p| match to.opacity {
+        255 => paint(p),
+        a => p.opacity(f32::from(a) / 255.0, paint),
+    });
+}
+
 /// Paints `toast` beside its bar, its shadow kept in `backdrop`: the editor's, under its
 /// command row (clip it to the canvas). Acrylic over `behind` (Windows' "Transparency
 /// effects" on), as the window's flyouts are ([`super::flyout::paint_flyout_with`]): its
@@ -1222,5 +1272,22 @@ mod tests {
         // Taken away while still coming in: from where it was.
         let coming = at(100, None).unwrap();
         assert_eq!(at(100, Some(0)), Some(coming));
+    }
+
+    #[test]
+    fn a_newer_bar_toast_keeps_the_old_ones_place_unless_it_was_leaving() {
+        let hold = ms(3000);
+        // Still coming in: the entrance goes on where it is.
+        assert_eq!(bar_toast_replaced(ms(100), hold, None, true), Some(ms(100)));
+        // At rest: at rest still, and the newer hold starts now.
+        assert_eq!(
+            bar_toast_replaced(ms(1500), hold, None, true),
+            Some(TOAST_ENTRANCE)
+        );
+        // Leaving, dismissed, or without "Animation effects": the newer one comes in afresh.
+        let leaves = toast_leaves(hold, None, true);
+        assert_eq!(bar_toast_replaced(leaves, hold, None, true), None);
+        assert_eq!(bar_toast_replaced(ms(700), hold, Some(ms(600)), true), None);
+        assert_eq!(bar_toast_replaced(ms(100), hold, None, false), None);
     }
 }

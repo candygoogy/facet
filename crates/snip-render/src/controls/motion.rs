@@ -810,6 +810,9 @@ pub struct Motion {
     /// The open flyout's slider thumb while its accent centre grows or shrinks: its radius
     /// in DIPs ([`crate::FlyoutLooks`]); `None`: the radius of its state.
     pub flyout_thumb: Option<f32>,
+    /// The open flyout's segmented control while its raised thumb glides: the thumb's
+    /// continuous segment index ([`crate::segment_glide`]); `None`: on the chosen segment.
+    pub flyout_segment: Option<f32>,
     /// The pen and highlighter buttons whose ink bar still blends into a new ink: each with
     /// the ink it had and how far the change is, 0.0 to 1.0 (eased).
     pub ink_fades: Vec<(ControlId, [u8; 4], f32)>,
@@ -861,6 +864,7 @@ impl Motion {
         flyout_blends: Vec::new(),
         knobs: Vec::new(),
         flyout_thumb: None,
+        flyout_segment: None,
         ink_fades: Vec::new(),
         marks: SelectionMotion::SETTLED,
         record_morph: None,
@@ -1540,6 +1544,7 @@ impl BarAnimations {
             flyout_blends: Vec::new(),
             knobs: Vec::new(),
             flyout_thumb: None,
+            flyout_segment: None,
             ink_fades: self.inks.fades(now),
             marks: SelectionMotion::SETTLED,
             record_morph: None,

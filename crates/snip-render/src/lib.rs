@@ -50,10 +50,10 @@ pub use controls::toast::{
     TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE, TOAST_TEXT, TOAST_TEXT_COLOUR,
     TOAST_TEXT_NO_PICTURE, TOAST_TEXT_PINNED, TOAST_TEXT_SAVED, TOAST_TEXT_TEXT, TOAST_TEXT_WINDOW,
     ToastAnchor, ToastColour, ToastKind, ToastLayout, ToastMessage, ToastSays, ToastSide,
-    ToastText, ToastView, bar_toast, bar_toast_rect, hides_itself_line, kept_line,
-    lasting_toast_clock, measure_toast_text, paint_bar_toast, paint_toast, paint_toast_surface,
-    toast_gone, toast_layout, toast_leaves, toast_message_width, toast_motion, toast_moving,
-    toast_rect, toast_side, toast_text, toast_text_width,
+    ToastText, ToastView, bar_toast, bar_toast_rect, bar_toast_replaced, hides_itself_line,
+    kept_line, lasting_toast_clock, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
+    paint_toast, paint_toast_surface, toast_gone, toast_layout, toast_leaves, toast_message_width,
+    toast_motion, toast_moving, toast_rect, toast_side, toast_text, toast_text_width,
 };
 pub use controls::{
     Appear, Appearing, BAR, BLEND, Bar, BarAnimations, BarResponse, Behind, Blend, CLOSE,
@@ -84,12 +84,12 @@ pub use controls::{
     CountdownFrame, Handover, MicMeter, PULSE_FRAME_MS, RECORD_BAR_NAME, RecMic, RecordBarState,
     RecordBarView, StartBarState, border_opacity, border_rect, countdown_frame, countdown_leave,
     countdown_rect, countdown_zero, format_elapsed, meter_follow, mic_cell, mic_share,
-    paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot, record_bar,
-    size_text, start_bar, start_size, time_slot_repaint_ms,
+    paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot,
+    paused_word_share, record_bar, size_text, start_bar, start_size, time_slot_repaint_ms,
 };
 pub use controls::{
-    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE, ScalarBlend,
-    button_pace, row_pace, same_flyout,
+    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
+    SEGMENT_GLIDE, ScalarBlend, button_pace, row_pace, same_flyout, segment_glide,
 };
 pub use controls::{
     CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, GIF_TOO_LONG_MESSAGE,

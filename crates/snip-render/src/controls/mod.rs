@@ -83,8 +83,8 @@ pub use layout::place_toolbar;
 pub(crate) use lens::prepare_lens;
 pub use lens::{LENS_SIDE_DIP, LENS_ZOOM, Lens, LensLook, LensMotion, LensView, LensZoom, lens};
 pub use looks::{
-    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE, ScalarBlend,
-    button_pace, row_pace,
+    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
+    SEGMENT_GLIDE, ScalarBlend, button_pace, row_pace, segment_glide,
 };
 pub(crate) use magnifier::prepare_magnifier;
 pub use magnifier::{
@@ -111,8 +111,8 @@ pub use record_bar::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, Handover, MicMeter, PULSE_FRAME_MS,
     RECORD_BAR_NAME, RecMic, RecordBarState, RecordBarView, StartBarState, border_opacity,
     border_rect, format_elapsed, meter_follow, mic_cell, mic_share, paint_border, paint_mic_cell,
-    paint_record_bar, paint_time_slot, record_bar, size_text, start_bar, start_size,
-    time_slot_repaint_ms,
+    paint_record_bar, paint_time_slot, paused_word_share, record_bar, size_text, start_bar,
+    start_size, time_slot_repaint_ms,
 };
 pub use record_bar::{
     SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
