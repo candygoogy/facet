@@ -45,7 +45,7 @@ Medians of 3× interleaved `--release` runs on the same PC (peak memory is proce
 
 </details>
 
-Not in Facet yet: scrolling capture, pinning a capture to the screen, and languages other than English. Some of these may come, and ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues) (see [CONTRIBUTING.md](CONTRIBUTING.md)). A few things stay out for good, because Facet never goes online: no telemetry, no cloud upload or sharing, no AI services and no automatic updates.
+Not in Facet yet: scrolling capture and languages other than English. Some of these may come, and ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues) (see [CONTRIBUTING.md](CONTRIBUTING.md)). A few things stay out for good, because Facet never goes online: no telemetry, no cloud upload or sharing, no AI services and no automatic updates.
 
 ## Install
 
@@ -55,7 +55,7 @@ Facet needs Windows 11 22H2 or later on an x64 PC.
 2. Run it. It installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and asks for no administrator rights.
 3. The installer is not code-signed, so Windows SmartScreen shows "Windows protected your PC". Click **More info**, then **Run anyway**. To be sure the file is the one that was published, [verify your download](#verify-your-download) first.
 
-Facet starts when Setup finishes and shows a Welcome page, where you choose which keys it takes over and whether it starts at sign-in. Until you click Done or close the page, which applies the choices on it the same way, it takes no key and changes no Windows setting. If setup is ever cut short, Home and Settings say so and offer to finish it. Later, open Facet from the Start menu for its Home window (start a capture, with a delay if you like) and its Settings, in Home's "…" menu. The editor's "…" menu opens Settings too.
+Facet starts when Setup finishes and shows a Welcome page, where you choose which keys it takes over and whether it starts at sign-in. Until you click Done or close the page, which applies the choices on it the same way, it takes no key and changes no Windows setting. If setup is ever cut short, Home and Settings say so and offer to finish it. Later, open Facet from the Start menu for its Home window (start a capture, with a delay if you like) and its Settings, behind the gear at the top right of Home. The editor's "…" menu opens Settings too.
 
 To remove it, use Windows' Installed apps. The uninstaller puts back every Windows setting Facet changed and asks whether to delete your Facet settings too.
 
@@ -67,11 +67,12 @@ To remove it, use Windows' Installed apps. The uninstaller puts back every Windo
 | PrtScn | The same. A setting makes it take the whole screen at once instead |
 | Win+Shift+R | Opens the capture screen ready to record. Pressed during a recording, it stops it |
 | Win+Shift+T | Text extractor: drag over some text, then pick the words to copy or copy them all (see [Text](#text)) |
+| Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB and close; Shift+click copies and keeps picking |
 | Alt+PrtScn | Windows copies the active window, as it always did; Facet adds a short message to confirm it |
 
-On the capture screen, Enter or Ctrl+C copies the selection, Ctrl+S saves it under a name you choose, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
+On the capture screen, Enter or Ctrl+C copies the selection, Ctrl+S saves it under a name you choose, Ctrl+T pins it to the screen, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
 
-Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" turns Facet's keys off until you resume them.
+Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" turns Facet's keys off until you resume them, even across a restart.
 
 Keys pressed over a window that runs as administrator never reach Facet, which does not run as administrator itself. To have Win+Shift+S open Facet there too, switch on "Always use this tool for Win+Shift+S" on the same page and pick Facet in Windows' Default apps.
 
@@ -92,7 +93,7 @@ The animations were filmed by `cargo xtask demo` over a made-up desktop it draws
 
 ### Screenshots
 
-Capture a rectangle, a window, a whole screen or a freeform shape. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing (Settings also offers opt-in border snapping and a combined capture mode that lets you select an area first, then copy, mark up, scan text or start recording it without switching modes). The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
+Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle mode, the window or the part of a window under the pointer (a panel, a sidebar, a button) lights up before you press: click to take it, drag to draw your own rectangle, or scroll to pick a larger or smaller part. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing (Settings also offers opt-in border snapping and a combined capture mode that lets you select an area first, then copy, mark up, scan text or start recording it without switching modes). The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
 
 <p align="center">
   <picture>
@@ -117,6 +118,10 @@ Clicking the notification opens the capture in an editor window, which adds crop
 <p align="center">
   <img src="docs/images/editor.gif" width="720" alt="The editor window with a captured document: an arrow is chosen from the Shapes menu and drawn, a line of text is highlighted in yellow, then the picture is cropped.">
 </p>
+
+### Pin to screen
+
+The Pin button on the Quick markup toolbar, or Ctrl+T, keeps a capture on top of your other windows, right where you selected it. Drag it anywhere, scroll to zoom, Ctrl+scroll to make it see-through, and right-click for copy, save, open in the editor or close. Double-click or Esc closes it. Pins are captured like any other window, and they go when Facet quits. The editor's "…" menu and Ctrl+T pin from there too.
 
 ### Text
 
