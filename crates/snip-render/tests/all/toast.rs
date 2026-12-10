@@ -6,8 +6,9 @@
 use crate::common::rect;
 use snip_geometry::{Bitmap, Size};
 use snip_render::{
-    Backend, Renderer, Surface, ToastKind, ToastMessage, ToastSays, ToastView, assert_picture,
-    paint_toast, paint_toast_surface, toast_layout, toast_rect, toast_text, toast_text_width,
+    Backend, ColorFormat, Renderer, Surface, ToastColour, ToastKind, ToastMessage, ToastSays,
+    ToastView, assert_picture, paint_toast, paint_toast_surface, toast_layout, toast_message_width,
+    toast_rect, toast_text, toast_text_width,
 };
 
 #[test]
@@ -64,13 +65,12 @@ fn toast_painted(
     surface: Surface,
     paint: &dyn Fn(&mut snip_render::Painter<'_>, &ToastView<'_>),
 ) -> (Bitmap, snip_render::ToastLayout) {
-    let text = message.text;
     let scale = 100;
     let r = Renderer::new(Backend::Software).unwrap();
     let placed = toast_rect(
         rect(0, 0, 600, 400),
         scale,
-        toast_text_width(&r, text, scale).unwrap(),
+        toast_message_width(&r, &message, scale).unwrap(),
     );
     let toast = rect(
         MARGIN,
@@ -188,5 +188,50 @@ fn toast_says_a_line() {
             &format!("toast-say-problem-{theme}"),
             &toast_message_picture(dark, message),
         );
+    }
+}
+
+/// "Colour copied": the one toast, the colour's swatch in the icon's slot (16 DIP, its
+/// 1 DIP edge so a white or black swatch reads on the acrylic) and its value after the
+/// text, which makes the toast wider.
+#[test]
+fn a_colour_toast_shows_its_swatch_and_value() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    for (color, format) in [
+        ([44, 200, 7, 255], ColorFormat::Hex),
+        ([0xff, 0xff, 0xff, 0xff], ColorFormat::Rgb),
+        ([0, 0, 0, 0xff], ColorFormat::Hex),
+    ] {
+        let colour = ToastColour { color, format };
+        let says = ToastSays::ColourCopied(colour);
+        let message = ToastMessage {
+            kind: says.kind(),
+            text: says.text(),
+        };
+        let plain = toast_text_width(&r, says.text(), 100).unwrap();
+        let value = toast_text_width(&r, &colour.value(), 100).unwrap();
+        let wide = toast_message_width(&r, &message, 100).unwrap();
+        assert_eq!(wide, plain + 8.0 + value, "{colour:?}");
+        for dark in [true, false] {
+            let (picture, layout) = toast_painted(dark, message, Surface::Solid, &paint_toast);
+            let px = |x: i32, y: i32| picture.pixel(x as u32, y as u32).unwrap();
+            let icon = layout.icon;
+            assert_eq!(icon.right - icon.left, 16);
+            let (cx, cy) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
+            assert_eq!(px(cx, cy), color, "{colour:?} {dark}: the swatch's middle");
+            // Its edge: light on dark, dark on light (over a swatch of its own tone it
+            // cannot show, nor does it need to).
+            let own_tone = color == if dark { [0xff; 4] } else { [0, 0, 0, 0xff] };
+            if !own_tone {
+                assert_ne!(px(cx, icon.top), color, "{colour:?} {dark}: its edge");
+            }
+            // The value's pixels, past the text and the gap.
+            let from = layout.text.left + plain.ceil() as i32 + 8;
+            let inked = (from..layout.text.right)
+                .flat_map(|x| (layout.text.top..layout.text.bottom).map(move |y| (x, y)))
+                .filter(|&(x, y)| px(x, y) != px(layout.text.right, y))
+                .count();
+            assert!(inked > 40, "{colour:?} {dark}: the value shows ({inked})");
+        }
     }
 }

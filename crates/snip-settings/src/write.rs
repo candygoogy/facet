@@ -209,11 +209,13 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         screenshot => toml_shortcut,
         record => toml_shortcut,
         text_extractor => toml_shortcut,
+        color_picker => toml_shortcut,
         take_screenshot_key => toml_bool,
         take_record_key => toml_bool,
         take_print_screen => toml_bool,
         print_screen_full_screen => toml_bool,
         take_text_key => toml_bool,
+        take_picker_key => toml_bool,
         always_win_shift_s => toml_bool,
     );
     diff_opt_shortcuts!(edits, "shortcuts", old.shortcuts, new.shortcuts;
@@ -463,11 +465,13 @@ mod tests {
         new.shortcuts.screenshot = alt_key;
         new.shortcuts.record = alt_key;
         new.shortcuts.text_extractor = alt_key;
+        new.shortcuts.color_picker = alt_key;
         new.shortcuts.take_screenshot_key = !old.shortcuts.take_screenshot_key;
         new.shortcuts.take_record_key = !old.shortcuts.take_record_key;
         new.shortcuts.take_print_screen = !old.shortcuts.take_print_screen;
         new.shortcuts.print_screen_full_screen = !old.shortcuts.print_screen_full_screen;
         new.shortcuts.take_text_key = !old.shortcuts.take_text_key;
+        new.shortcuts.take_picker_key = !old.shortcuts.take_picker_key;
         new.shortcuts.always_win_shift_s = !old.shortcuts.always_win_shift_s;
         new.shortcuts.extra_screenshot = Some(alt_key);
         new.shortcuts.extra_record = Some(alt_key);

@@ -259,6 +259,9 @@ pub(crate) struct Model {
     notified: Option<bool>,
     /// Task Manager's Startup apps has Facet turned off; `None` until read off the UI thread.
     startup_off: Option<bool>,
+    /// PowerToys' Color Picker's key while PowerToys has it on, read off the UI thread with
+    /// `notified`.
+    powertoys_picker: Option<crate::powertoys::PowerToysKey>,
     /// Why the last change could not be written.
     problem: Option<SharedString>,
     /// Changes shown but not yet handed to a write.
@@ -314,6 +317,7 @@ impl Model {
             setup_done: None,
             notified: None,
             startup_off: None,
+            powertoys_picker: None,
             problem: None,
             queued: Vec::new(),
             writing: None,
@@ -524,23 +528,29 @@ impl Model {
         .detach();
     }
 
-    /// Reads off the UI thread whether Windows has had a notification from Facet and whether
-    /// Task Manager's Startup apps has disabled Facet's Run entry.
+    /// Reads off the UI thread whether Windows has had a notification from Facet, whether
+    /// Task Manager's Startup apps has disabled Facet's Run entry, and PowerToys' Color
+    /// Picker's key while it is on.
     fn check_notified(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |model, cx| {
-            let (notified, startup_off) = cx
+            let (notified, startup_off, powertoys_picker) = cx
                 .background_executor()
                 .spawn(async move {
                     (
                         snip_win::windows_records::has_notified(&RegistryStore),
                         snip_win::windows_records::startup_off_in_windows(),
+                        crate::powertoys::color_picker_key(),
                     )
                 })
                 .await;
             let _ = model.update(cx, |m, cx| {
-                if m.notified != Some(notified) || m.startup_off != Some(startup_off) {
+                if m.notified != Some(notified)
+                    || m.startup_off != Some(startup_off)
+                    || m.powertoys_picker != powertoys_picker
+                {
                     m.notified = Some(notified);
                     m.startup_off = Some(startup_off);
+                    m.powertoys_picker = powertoys_picker;
                     cx.notify();
                 }
             });

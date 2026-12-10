@@ -100,16 +100,18 @@ pub(crate) enum Which {
     Screenshot,
     Record,
     TextExtractor,
+    ColorPicker,
     ExtraScreenshot,
     ExtraRecord,
 }
 
 impl Which {
     /// Every shortcut setting, in the page's order.
-    pub(crate) const ALL: [Which; 5] = [
+    pub(crate) const ALL: [Which; 6] = [
         Which::Screenshot,
         Which::Record,
         Which::TextExtractor,
+        Which::ColorPicker,
         Which::ExtraScreenshot,
         Which::ExtraRecord,
     ];
@@ -128,6 +130,7 @@ impl Which {
             Which::Screenshot => glyph::CAMERA,
             Which::Record => glyph::VIDEO,
             Which::TextExtractor => glyph::FONT,
+            Which::ColorPicker => glyph::EYEDROPPER,
             Which::ExtraScreenshot | Which::ExtraRecord => glyph::ADD,
         }
     }
@@ -138,6 +141,7 @@ impl Which {
             Which::Screenshot => "screenshot",
             Which::Record => "record",
             Which::TextExtractor => "text_extractor",
+            Which::ColorPicker => "color_picker",
             Which::ExtraScreenshot => "extra_screenshot",
             Which::ExtraRecord => "extra_record",
         }
@@ -149,6 +153,7 @@ impl Which {
             Which::Screenshot => "shortcuts.screenshot",
             Which::Record => "shortcuts.record",
             Which::TextExtractor => "shortcuts.text_extractor",
+            Which::ColorPicker => "shortcuts.color_picker",
             Which::ExtraScreenshot => "shortcuts.extra_screenshot",
             Which::ExtraRecord => "shortcuts.extra_record",
         }
@@ -159,6 +164,7 @@ impl Which {
             Which::Screenshot => "Screenshot shortcut",
             Which::Record => "Recording shortcut",
             Which::TextExtractor => "Text extractor shortcut",
+            Which::ColorPicker => "Colour picker shortcut",
             Which::ExtraScreenshot => "Extra screenshot shortcut",
             Which::ExtraRecord => "Extra recording shortcut",
         }
@@ -170,6 +176,7 @@ impl Which {
             Which::Screenshot => "Change the Screenshot shortcut",
             Which::Record => "Change the Recording shortcut",
             Which::TextExtractor => "Change the Text extractor shortcut",
+            Which::ColorPicker => "Change the Colour picker shortcut",
             Which::ExtraScreenshot => "Change the Extra screenshot shortcut",
             Which::ExtraRecord => "Change the Extra recording shortcut",
         }
@@ -190,6 +197,7 @@ impl Which {
             Which::Screenshot => Some(win_shift('S')),
             Which::Record => Some(win_shift('R')),
             Which::TextExtractor => Some(win_shift('T')),
+            Which::ColorPicker => Some(win_shift('C')),
             Which::ExtraScreenshot | Which::ExtraRecord => None,
         }
     }
@@ -200,6 +208,7 @@ impl Which {
             Which::Screenshot => "Reset to Win + Shift + S",
             Which::Record => "Reset to Win + Shift + R",
             Which::TextExtractor => "Reset to Win + Shift + T",
+            Which::ColorPicker => "Reset to Win + Shift + C",
             Which::ExtraScreenshot | Which::ExtraRecord => "Reset to None",
         }
     }
@@ -210,6 +219,7 @@ impl Which {
             Which::Screenshot => "caps-in-shortcuts.screenshot",
             Which::Record => "caps-in-shortcuts.record",
             Which::TextExtractor => "caps-in-shortcuts.text_extractor",
+            Which::ColorPicker => "caps-in-shortcuts.color_picker",
             Which::ExtraScreenshot => "caps-in-shortcuts.extra_screenshot",
             Which::ExtraRecord => "caps-in-shortcuts.extra_record",
         }
@@ -230,6 +240,7 @@ impl Which {
             Which::Screenshot => Some(k.screenshot),
             Which::Record => Some(k.record),
             Which::TextExtractor => Some(k.text_extractor),
+            Which::ColorPicker => Some(k.color_picker),
             Which::ExtraScreenshot => k.extra_screenshot,
             Which::ExtraRecord => k.extra_record,
         }
@@ -242,9 +253,13 @@ impl Which {
             (Which::Screenshot, Some(v)) => k.screenshot = v,
             (Which::Record, Some(v)) => k.record = v,
             (Which::TextExtractor, Some(v)) => k.text_extractor = v,
+            (Which::ColorPicker, Some(v)) => k.color_picker = v,
             (Which::ExtraScreenshot, v) => k.extra_screenshot = v,
             (Which::ExtraRecord, v) => k.extra_record = v,
-            (Which::Screenshot | Which::Record | Which::TextExtractor, None) => {}
+            (
+                Which::Screenshot | Which::Record | Which::TextExtractor | Which::ColorPicker,
+                None,
+            ) => {}
         }
     }
 
@@ -266,6 +281,11 @@ impl Which {
                 |s| s.shortcuts.take_text_key,
                 |s, v| s.shortcuts.take_text_key = v,
             )),
+            Which::ColorPicker => Some((
+                "shortcuts.take_picker_key",
+                |s| s.shortcuts.take_picker_key,
+                |s, v| s.shortcuts.take_picker_key = v,
+            )),
             Which::ExtraScreenshot | Which::ExtraRecord => None,
         }
     }
@@ -281,6 +301,10 @@ impl Which {
                 "Left to Windows while text recognition is off"
             }
             Which::TextExtractor => "Copies the text in an area. Off leaves it to Windows",
+            // Windows has no Win+Shift+C: other programs may (PowerToys' Color Picker).
+            Which::ColorPicker => {
+                "Picks a colour from the screen. Off leaves the key to other programs"
+            }
             Which::ExtraScreenshot => "Optional second shortcut for screenshots",
             Which::ExtraRecord => "Optional second shortcut for screen recordings",
         }
@@ -749,6 +773,54 @@ impl RenderOnce for Problems {
     }
 }
 
+/// The note under the colour picker's key while PowerToys' Color Picker, on, has the same
+/// key and Facet takes it too; `None` otherwise.
+fn powertoys_line(m: &Model) -> Option<String> {
+    let k = &m.settings().shortcuts;
+    m.powertoys_picker
+        .filter(|pt| k.take_picker_key && pt.is(k.color_picker))
+        .map(|_| {
+            format!(
+                "PowerToys Color Picker also uses {}. Only one of them opens. Change one of \
+                 the two keys, or turn this switch off.",
+                spaced(&k.color_picker.to_string())
+            )
+        })
+}
+
+/// Test lookup of the note [`powertoys_line`] makes.
+pub const POWERTOYS_SELECTOR: &str = "shortcuts-powertoys-picker";
+
+/// The PowerToys note under the colour picker's key, in an InfoBar that unfolds as it
+/// comes and folds away, its line kept, when it goes.
+#[derive(IntoElement)]
+struct PowerToysNote {
+    line: Option<String>,
+}
+
+impl RenderOnce for PowerToysNote {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let showing = self.line.is_some();
+        let line = kept(
+            &ElementId::from("shortcut-powertoys"),
+            self.line,
+            window,
+            cx,
+        );
+        let bar = line.map(|line| {
+            let text = div()
+                .when(showing, |this| {
+                    this.debug_selector(|| POWERTOYS_SELECTOR.to_owned())
+                })
+                .child(SharedString::from(line));
+            InfoBar::new(Severity::Caution, text).into_any_element()
+        });
+        Fold::new("shortcut-powertoys", showing, bar)
+            .max_height(96.0)
+            .gap(CARD_GAP)
+    }
+}
+
 /// A shortcut's caps (or its listening field) as one button: a click starts recording, or
 /// stops it.
 #[derive(IntoElement)]
@@ -1065,6 +1137,14 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     out.push(section_header("Other shortcuts", false, cx));
     for which in Which::shown(s).filter(|w| *w != Which::Screenshot) {
         out.push(shortcut_card(model, m, which, cx));
+        if which == Which::ColorPicker {
+            out.push(
+                PowerToysNote {
+                    line: powertoys_line(m),
+                }
+                .into_any_element(),
+            );
+        }
     }
 
     out.push(section_header("Print screen key", false, cx));

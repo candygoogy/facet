@@ -24,6 +24,8 @@ snip-geometry = { path = "../snip-geometry" }
 snip-ipc = { path = "../snip-ipc" }
 snip-settings = { path = "../snip-settings" }
 snip-win = { path = "../snip-win" }
+# Reads PowerToys' settings files (Settings > Shortcuts notes a Color Picker on the same key).
+serde_json = "1"
 tracing.workspace = true
 
 [build-dependencies]

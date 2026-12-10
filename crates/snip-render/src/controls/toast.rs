@@ -11,7 +11,9 @@
 //! **The rule for every message:** a message never gets its own design. It is this toast,
 //! called with a [`ToastKind`] (which picks the icon and how long it stays), one line of
 //! text, and the bar it belongs to (which picks the place). Something that needs more (a
-//! second sentence, a button, a picture) is not a message. When a bar already shows what
+//! second sentence, a button, a picture) is not a message. The one exception is a colour
+//! copied ([`ToastKind::Colour`]): its swatch takes the icon's slot and its value follows
+//! the text. When a bar already shows what
 //! was copied, the bar confirms it in place with a check on its copy button
 //! ([`crate::CopiedCheck`]); otherwise the toast.
 //!
@@ -27,6 +29,7 @@ use snip_geometry::{Rect, RectF, Size, dip_to_px};
 use snip_win::WinError;
 
 use super::flyout::Behind;
+use super::magnifier::ColorFormat;
 use super::paint::{SHADOW_REACH_DIP, acrylic_layers, panel};
 use super::preview::Surface;
 use crate::easing::decelerate;
@@ -104,8 +107,9 @@ pub enum ToastSays {
     Copied,
     /// [`TOAST_TEXT_SAVED`]: the screenshot is auto-saved too.
     CopiedAndSaved,
-    /// [`TOAST_TEXT_COLOUR`]: the colour picker's value is on the clipboard.
-    ColourCopied,
+    /// [`TOAST_TEXT_COLOUR`]: the colour picker's value is on the clipboard; the toast shows
+    /// its swatch and value ([`ToastKind::Colour`]).
+    ColourCopied(ToastColour),
     /// [`TOAST_TEXT_WINDOW`]: Windows' Alt+PrtScn put the active window on the clipboard.
     WindowCopied,
     /// [`TOAST_TEXT_TEXT`]: the Text extractor put an area's text on the clipboard.
@@ -129,7 +133,7 @@ impl ToastSays {
         match self {
             ToastSays::Copied => TOAST_TEXT,
             ToastSays::CopiedAndSaved => TOAST_TEXT_SAVED,
-            ToastSays::ColourCopied => TOAST_TEXT_COLOUR,
+            ToastSays::ColourCopied(_) => TOAST_TEXT_COLOUR,
             ToastSays::WindowCopied => TOAST_TEXT_WINDOW,
             ToastSays::TextCopied => TOAST_TEXT_TEXT,
             ToastSays::Say(_, text) => text,
@@ -137,12 +141,29 @@ impl ToastSays {
     }
 
     /// What it is: [`ToastKind::Done`] for the fixed texts, which all say something was
-    /// copied.
+    /// copied; [`ToastKind::Colour`] for a colour.
     pub fn kind(self) -> ToastKind {
         match self {
             ToastSays::Say(kind, _) => kind,
+            ToastSays::ColourCopied(c) => ToastKind::Colour(c),
             _ => ToastKind::Done,
         }
+    }
+}
+
+/// A colour a toast shows ([`ToastKind::Colour`]): its swatch and its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ToastColour {
+    /// The colour, `[b, g, r, a]`.
+    pub color: [u8; 4],
+    /// How its value is written, as it was copied.
+    pub format: ColorFormat,
+}
+
+impl ToastColour {
+    /// Its value, such as `#07C82C` or `rgb(7, 200, 44)`.
+    pub fn value(self) -> String {
+        self.format.text(self.color)
     }
 }
 
@@ -156,6 +177,9 @@ pub enum ToastKind {
     Note,
     /// Something went wrong, nothing lost (a recognition failure): an amber "!", 3 s.
     Problem,
+    /// A colour was copied: done, as [`ToastKind::Done`], with the colour's swatch in the
+    /// icon's place and its value after the text.
+    Colour(ToastColour),
 }
 
 impl ToastKind {
@@ -165,7 +189,7 @@ impl ToastKind {
     pub const fn hold(self) -> Duration {
         // Holds, not motion: how long a message stays readable, outside the motion table.
         match self {
-            ToastKind::Done => Duration::from_millis(1500),
+            ToastKind::Done | ToastKind::Colour(_) => Duration::from_millis(1500),
             ToastKind::Note | ToastKind::Problem => Duration::from_millis(3000),
         }
     }
@@ -218,6 +242,12 @@ const TEXT_MAX_DIP: f32 = 480.0;
 const MAX_LINES: u8 = 3;
 /// OverlayCornerRadius, for the surfaces it paints.
 const RADIUS_DIP: f32 = 8.0;
+/// A colour's swatch in the icon's slot: ControlCornerRadius, and its 1 DIP edge, so a
+/// white or a black swatch still reads on the acrylic.
+const SWATCH_RADIUS_DIP: f32 = 4.0;
+const SWATCH_EDGE_DIP: f32 = 1.0;
+/// Between the text and a colour's value, in DIPs.
+const VALUE_GAP_DIP: f32 = 8.0;
 
 /// Icon font glyphs: the InfoBar's filled circle and what is drawn on it.
 const STATUS_CIRCLE: &str = "\u{F136}";
@@ -243,6 +273,22 @@ pub fn toast_text_width(
     scale_percent: u32,
 ) -> Result<f32, WinError> {
     measure_toast_text(renderer, text, scale_percent).map(|t| t.width)
+}
+
+/// The width in pixels of what `message` writes on its line at `scale_percent`: its text,
+/// and for a colour ([`ToastKind::Colour`]) the gap and its value after it. [`toast_rect`]
+/// takes it.
+pub fn toast_message_width(
+    renderer: &Renderer,
+    message: &ToastMessage<'_>,
+    scale_percent: u32,
+) -> Result<f32, WinError> {
+    let text = toast_text_width(renderer, message.text, scale_percent)?;
+    let ToastKind::Colour(c) = message.kind else {
+        return Ok(text);
+    };
+    let value = toast_text_width(renderer, &c.value(), scale_percent)?;
+    Ok(text + dip_to_px(VALUE_GAP_DIP, scale_percent) as f32 + value)
 }
 
 /// A toast's text measured at a scale ([`measure_toast_text`]): how wide it paints, in
@@ -642,6 +688,10 @@ struct Theme {
     caution: [u8; 4],
     /// The glyph on the circle (TextFillColorInverse).
     on_status: [u8; 4],
+    /// A colour's value (TextFillColorSecondary).
+    value: [u8; 4],
+    /// A colour swatch's edge: the board's 40 % white on dark, its match on light.
+    swatch_edge: [u8; 4],
 }
 
 /// The card's values (`controls::preview`), so both read alike.
@@ -653,6 +703,8 @@ const DARK: Theme = Theme {
     note: [0xff, 0xcd, 0x60, 0xff],
     caution: [0x00, 0xe1, 0xfc, 0xff],
     on_status: [0x00, 0x00, 0x00, 0xff],
+    value: [0xff, 0xff, 0xff, 0xc5],
+    swatch_edge: [0xff, 0xff, 0xff, 0x66],
 };
 
 const LIGHT: Theme = Theme {
@@ -663,6 +715,8 @@ const LIGHT: Theme = Theme {
     note: [0xb8, 0x5f, 0x00, 0xff],
     caution: [0x00, 0x5d, 0x9d, 0xff],
     on_status: [0xff, 0xff, 0xff, 0xff],
+    value: [0x00, 0x00, 0x00, 0x9e],
+    swatch_edge: [0x00, 0x00, 0x00, 0x66],
 };
 
 /// Paints the toast of `view`: surface (acrylic layers for [`Surface::System`], all of it
@@ -695,24 +749,38 @@ pub fn paint_toast_surface(p: &mut Painter<'_>, view: &ToastView<'_>) {
     }
 }
 
-/// The icon and the text of `message` laid out by `l`.
+/// The icon and the text of `message` laid out by `l`: for a colour, its swatch in the
+/// icon's place and its value after the text.
 fn paint_insides(p: &mut Painter<'_>, l: &ToastLayout, message: &ToastMessage<'_>, dark: bool) {
     let t = if dark { &DARK } else { &LIGHT };
     let px = |dip: f32| dip_to_px(dip, l.scale_percent) as f32;
     let icon = RectF::from(l.icon);
-    let (circle, glyph) = match message.kind {
-        ToastKind::Done => (t.success, STATUS_CHECK),
-        ToastKind::Note => (t.note, STATUS_INFO),
-        ToastKind::Problem => (t.caution, STATUS_EXCLAMATION),
+    let status = match message.kind {
+        ToastKind::Done => Some((t.success, STATUS_CHECK)),
+        ToastKind::Note => Some((t.note, STATUS_INFO)),
+        ToastKind::Problem => Some((t.caution, STATUS_EXCLAMATION)),
+        ToastKind::Colour(c) => {
+            paint_swatch(
+                p,
+                icon,
+                c.color,
+                px(SWATCH_RADIUS_DIP),
+                px(SWATCH_EDGE_DIP),
+                t,
+            );
+            None
+        }
     };
-    let style = TextStyle {
-        family: ICON_FONT,
-        size: px(ICON_DIP),
-        weight: 400,
-        align: TextAlign::Center,
-    };
-    p.text(STATUS_CIRCLE, icon, &style, circle);
-    p.text(glyph, icon, &style, t.on_status);
+    if let Some((circle, glyph)) = status {
+        let style = TextStyle {
+            family: ICON_FONT,
+            size: px(ICON_DIP),
+            weight: 400,
+            align: TextAlign::Center,
+        };
+        p.text(STATUS_CIRCLE, icon, &style, circle);
+        p.text(glyph, icon, &style, t.on_status);
+    }
     let style = text_style(l.scale_percent);
     let text = RectF::from(l.text);
     if l.lines > 1 {
@@ -720,6 +788,26 @@ fn paint_insides(p: &mut Painter<'_>, l: &ToastLayout, message: &ToastMessage<'_
     } else {
         p.text(message.text, text, &style, t.text);
     }
+    if let ToastKind::Colour(c) = message.kind {
+        let left = text.left + p.text_width(message.text, &style) + px(VALUE_GAP_DIP);
+        let value = RectF { left, ..text };
+        p.text_passing(&c.value(), value, &style, t.value);
+    }
+}
+
+/// A colour's swatch filling `r` (`color` as `[b, g, r, a]`, shown opaque), its corners
+/// `radius` and its `edge` pixels wide inside it.
+fn paint_swatch(p: &mut Painter<'_>, r: RectF, color: [u8; 4], radius: f32, edge: f32, t: &Theme) {
+    let [b, g, red, _] = color;
+    p.fill_round_rect(r, radius, [b, g, red, 0xff]);
+    let half = edge / 2.0;
+    let inner = RectF {
+        left: r.left + half,
+        top: r.top + half,
+        right: r.right - half,
+        bottom: r.bottom - half,
+    };
+    p.stroke_round_rect(inner, radius - half, edge, t.swatch_edge);
 }
 
 /// Paints `toast` beside its bar: the bars' panel (acrylic over `under`, their tint
@@ -798,7 +886,16 @@ mod tests {
     fn the_text_says_saved_only_when_saved() {
         assert_eq!(toast_text(false), "Screenshot copied to clipboard");
         assert_eq!(toast_text(true), "Screenshot copied and saved");
-        assert_eq!(ToastSays::ColourCopied.text(), "Colour copied");
+        let colour = ToastColour {
+            color: [44, 200, 7, 255],
+            format: ColorFormat::Hex,
+        };
+        assert_eq!(ToastSays::ColourCopied(colour).text(), "Colour copied");
+        assert_eq!(
+            ToastSays::ColourCopied(colour).kind(),
+            ToastKind::Colour(colour)
+        );
+        assert_eq!(ToastKind::Colour(colour).hold(), ToastKind::Done.hold());
         assert_eq!(ToastSays::WindowCopied.text(), "Window copied to clipboard");
         assert_eq!(ToastSays::TextCopied.text(), "Text copied");
         assert_eq!(ToastSays::screenshot(true).text(), toast_text(true));

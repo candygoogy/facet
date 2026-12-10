@@ -112,15 +112,21 @@ const PAD_X: f32 = 36.0;
 /// The key rows, in the Shortcuts page's order; Record only while recording is on.
 fn key_rows(s: &Settings) -> impl Iterator<Item = Which> + use<> {
     let recording = s.recording_offered();
-    [Which::Screenshot, Which::Record, Which::TextExtractor]
-        .into_iter()
-        .filter(move |w| *w != Which::Record || recording)
+    [
+        Which::Screenshot,
+        Which::Record,
+        Which::TextExtractor,
+        Which::ColorPicker,
+    ]
+    .into_iter()
+    .filter(move |w| *w != Which::Record || recording)
 }
 
 /// A key row's glyph.
 fn key_icon(which: Which) -> &'static str {
     match which {
         Which::TextExtractor => glyph::FONT,
+        Which::ColorPicker => glyph::EYEDROPPER,
         Which::Record => glyph::VIDEO,
         _ => glyph::CAMERA,
     }
@@ -133,6 +139,7 @@ fn key_description(which: Which, s: &Settings) -> &'static str {
         Which::Record => "Starts a screen recording",
         Which::TextExtractor if !s.text.enabled => "Left to Windows while text recognition is off",
         Which::TextExtractor => "Copies the text in an area",
+        Which::ColorPicker => "Picks a colour from the screen",
         _ => "Opens the screenshot overlay",
     }
 }

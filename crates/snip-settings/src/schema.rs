@@ -60,6 +60,9 @@ pub struct Shortcuts {
     pub record: Shortcut,
     /// The Text extractor's key. Default `Win+Shift+T`, as Snipping Tool's.
     pub text_extractor: Shortcut,
+    /// The colour picker's key: the overlay opens straight in the colour picker. Default
+    /// `Win+Shift+C` (Windows has no Win+Shift+C; PowerToys' Color Picker defaults to it).
+    pub color_picker: Shortcut,
     /// Take the screenshot key over from Windows. Default on.
     pub take_screenshot_key: bool,
     /// Take the record key over from Windows. Default on.
@@ -72,6 +75,8 @@ pub struct Shortcuts {
     /// Take the Text extractor's key over from Windows. Default on; it is left alone
     /// anyway while `[text] enabled` is off.
     pub take_text_key: bool,
+    /// Take the colour picker's key before other programs see it. Default on.
+    pub take_picker_key: bool,
     /// "Always use this tool for Win+Shift+S": snip registers as a handler of
     /// `ms-screenclip:` links, so the key opens snip also over administrator windows, where
     /// the hook can't see it, once the user picks snip in Default apps. Default off.
@@ -97,11 +102,13 @@ impl Default for Shortcuts {
             screenshot: win_shift('S'),
             record: win_shift('R'),
             text_extractor: win_shift('T'),
+            color_picker: win_shift('C'),
             take_screenshot_key: true,
             take_record_key: true,
             take_print_screen: true,
             print_screen_full_screen: false,
             take_text_key: true,
+            take_picker_key: true,
             always_win_shift_s: false,
             extra_screenshot: None,
             extra_record: None,
@@ -974,6 +981,9 @@ mod tests {
         // Win+Shift+T, taken over; the words are picked by hand, as in Snipping Tool.
         assert_eq!(s.shortcuts.text_extractor.to_string(), "Win+Shift+T");
         assert!(s.shortcuts.take_text_key);
+        // Win+Shift+C opens the colour picker, taken over by default.
+        assert_eq!(s.shortcuts.color_picker.to_string(), "Win+Shift+C");
+        assert!(s.shortcuts.take_picker_key);
         assert!(
             s.text.enabled && !s.text.extractor_auto_copy && s.text.extractor_remove_line_breaks
         );
@@ -1066,7 +1076,8 @@ mod tests {
              picker_copy_format = \"rgb\"\nmagnifier_slow_pointer = false\n\
              start_tool = \"pen\"\nlast_tool = \"shapes\"\n\
              [shortcuts]\nextra_record = \"Ctrl+Alt+F10\"\ntake_text_key = false\n\
-             text_extractor = \"Ctrl+Alt+T\"\n\
+             text_extractor = \"Ctrl+Alt+T\"\ntake_picker_key = false\n\
+             color_picker = \"Ctrl+Alt+C\"\n\
              [recording]\nfps = 30\nafter_stop = \"notify\"\nauto_save = false\n\
              [text]\nextractor_auto_copy = true\nextractor_remove_line_breaks = false\n\
              [general]\npaused = true\n",
@@ -1091,6 +1102,8 @@ mod tests {
         want.shortcuts.extra_record = Some("Ctrl+Alt+F10".parse::<Shortcut>().unwrap());
         want.shortcuts.take_text_key = false;
         want.shortcuts.text_extractor = "Ctrl+Alt+T".parse::<Shortcut>().unwrap();
+        want.shortcuts.take_picker_key = false;
+        want.shortcuts.color_picker = "Ctrl+Alt+C".parse::<Shortcut>().unwrap();
         want.recording.fps = 30;
         want.recording.after_stop = AfterStop::Notify;
         want.recording.auto_save = false;

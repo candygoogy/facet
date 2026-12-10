@@ -202,11 +202,12 @@ impl State {
             s.copied.mark(s.bar.controls.iter_mut().chain(copies), now);
             s.motion.update_chips(chips, now);
             // The first bar rides the overlay's entrance (the marks layer rises with the
-            // dim); a bar that replaces it later enters by itself.
+            // dim); a bar that replaces it later enters by itself, and so does the colour
+            // picker's opened by its key, with no dim to ride.
             // The capture bar leaves during a selection drag and while Quick markup's toolbar
             // has taken over; then it enters again.
             s.motion.set_bar_away(bar_away(s), now);
-            if !s.motion.bar_showing() && !s.motion.bar_left() {
+            if !s.motion.bar_showing() && !s.motion.bar_left() && !s.picker_by_key() {
                 s.motion.bar_at_once(&s.bar);
             }
             let flyout = s.markup.flyout.as_ref().filter(|_| !picking);
@@ -288,6 +289,8 @@ impl State {
             let magnetic_moving = !picking
                 && (s.magnetic.step_visuals(now, s.animations)
                     || s.magnetic.pulse_running(now, s.animations));
+            // The key-opened picker's magnifier fading in where it first appears.
+            let magnifier_moving = s.mode.picker().is_some_and(|p| p.magnifier_moving(now));
             (
                 motion,
                 s.motion.running(now)
@@ -295,7 +298,8 @@ impl State {
                     || looks_moving
                     || marks_moving
                     || start_gliding
-                    || magnetic_moving,
+                    || magnetic_moving
+                    || magnifier_moving,
             )
         };
         // The Text extractor's glow turns on while it is held after the overlay closed;
@@ -391,7 +395,7 @@ impl State {
             }
             if let Some(p) = picker {
                 return MarkupView {
-                    magnifier: p.view(),
+                    magnifier: p.view(now),
                     tooltip: s.tip.shown.as_ref(),
                     hint: shown_hint(&s.hint, &s.hint_leaving, &motion),
                     toast,

@@ -246,6 +246,7 @@ pub fn conflicts(s: &Settings) -> Vec<(String, String)> {
             "text_extractor",
             live(k.take_text_key && s.text.enabled, k.text_extractor),
         ),
+        ("color_picker", live(k.take_picker_key, k.color_picker)),
         ("extra_screenshot", k.extra_screenshot),
         ("extra_record", k.extra_record.filter(|_| recording)),
     ]
