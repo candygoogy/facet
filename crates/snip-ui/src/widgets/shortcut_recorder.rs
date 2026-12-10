@@ -247,6 +247,11 @@ pub fn conflicts(s: &Settings) -> Vec<(String, String)> {
             live(k.take_text_key && s.text.enabled, k.text_extractor),
         ),
         ("color_picker", live(k.take_picker_key, k.color_picker)),
+        (
+            "pin_clipboard",
+            k.pin_clipboard
+                .filter(|_| k.take_pin_clipboard_key && s.screenshots.pins),
+        ),
         ("extra_screenshot", k.extra_screenshot),
         ("extra_record", k.extra_record.filter(|_| recording)),
     ]

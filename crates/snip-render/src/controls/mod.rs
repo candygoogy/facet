@@ -124,7 +124,9 @@ pub use text_layer::{
     Highlights, TEXT_LAYER_REACH_PX, WordLines, WordRange, paint_text_layer, paint_text_layer_faded,
 };
 pub use timeline_bar::{TimelineBar, TimelineView, paint_timeline_bar, timeline_bar};
-pub use toolbar::{RecordAction, TextTools, ToolbarKind, crop_toolbar, markup_toolbar};
+pub use toolbar::{
+    RecordAction, TextTools, ToolbarKind, crop_toolbar, markup_toolbar, markup_toolbar_with_pin,
+};
 pub(crate) use tooltip::paint_hint_with;
 pub use tooltip::{
     START_OVER_AGAIN_HINT, START_OVER_HINT, Tooltip, hint_beside, hint_runs_width, hint_text_width,

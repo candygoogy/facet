@@ -51,6 +51,9 @@ pub const TOAST_TEXT_WINDOW: &str = "Window copied to clipboard";
 /// What the toast says when a picture was pinned to the screen ([`ToastKind::Pinned`]).
 pub const TOAST_TEXT_PINNED: &str = "Pinned to screen";
 
+/// What the toast says when "Pin from clipboard" finds no picture there ([`ToastKind::Note`]).
+pub const TOAST_TEXT_NO_PICTURE: &str = "There\u{2019}s no picture on the clipboard";
+
 /// What the toast says when the Text extractor copied an area's text (Scan
 /// text's own `QR_TEXT_COPIED`, "Text copied").
 pub const TOAST_TEXT_TEXT: &str = snip_text::QR_TEXT_COPIED;

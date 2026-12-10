@@ -88,7 +88,9 @@ const LINE_FADE: Duration = Duration::from_millis(snip_geometry::design::motion:
 /// The menu's content for `settings` while Core is `paused`: the switch, Text extractor
 /// with text recognition on, and each item's keys while snip has them (PrtScn for a
 /// screenshot when only it is snip's and it opens the overlay), and New recording while
-/// recording is on, as Home's New options have them.
+/// recording is on, as Home's New options have them. Pin from clipboard is not offered here:
+/// the menu offers it as it opens, while Pin to screen is on and the clipboard holds a
+/// picture.
 pub(crate) fn menu_content(settings: &Settings, paused: bool) -> TrayMenuContent {
     let keys = settings.shortcuts.menu_keys();
     TrayMenuContent {
@@ -98,6 +100,8 @@ pub(crate) fn menu_content(settings: &Settings, paused: bool) -> TrayMenuContent
         screenshot_keys: keys.screenshot,
         record_keys: keys.record,
         text_keys: keys.text,
+        pin_clipboard: false,
+        pin_clipboard_keys: keys.pin_clipboard,
         pins: 0,
         pin_opacity: None,
         click_through: 0,
@@ -1045,6 +1049,7 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
                 | TrayItem::Settings
                 | TrayItem::Quit
                 | TrayItem::ClosePins
+                | TrayItem::PinClipboard
                 | TrayItem::PinCopy
                 | TrayItem::PinSaveAs
                 | TrayItem::PinEdit

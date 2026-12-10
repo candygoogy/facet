@@ -101,27 +101,33 @@ pub(crate) enum Which {
     Record,
     TextExtractor,
     ColorPicker,
+    PinClipboard,
     ExtraScreenshot,
     ExtraRecord,
 }
 
 impl Which {
     /// Every shortcut setting, in the page's order.
-    pub(crate) const ALL: [Which; 6] = [
+    pub(crate) const ALL: [Which; 7] = [
         Which::Screenshot,
         Which::Record,
         Which::TextExtractor,
         Which::ColorPicker,
+        Which::PinClipboard,
         Which::ExtraScreenshot,
         Which::ExtraRecord,
     ];
 
-    /// The shortcuts the page shows: the recording ones only while recording is on.
+    /// The shortcuts the page shows: the recording ones only while recording is on, Pin
+    /// from clipboard's only while Pin to screen is on.
     fn shown(s: &Settings) -> impl Iterator<Item = Which> + use<> {
         let recording = s.recording_offered();
-        Which::ALL
-            .into_iter()
-            .filter(move |w| recording || !matches!(w, Which::Record | Which::ExtraRecord))
+        let pins = s.screenshots.pins;
+        Which::ALL.into_iter().filter(move |w| match w {
+            Which::Record | Which::ExtraRecord => recording,
+            Which::PinClipboard => pins,
+            _ => true,
+        })
     }
 
     /// The card's glyph.
@@ -131,6 +137,7 @@ impl Which {
             Which::Record => glyph::VIDEO,
             Which::TextExtractor => glyph::FONT,
             Which::ColorPicker => glyph::EYEDROPPER,
+            Which::PinClipboard => glyph::PIN,
             Which::ExtraScreenshot | Which::ExtraRecord => glyph::ADD,
         }
     }
@@ -142,6 +149,7 @@ impl Which {
             Which::Record => "record",
             Which::TextExtractor => "text_extractor",
             Which::ColorPicker => "color_picker",
+            Which::PinClipboard => "pin_clipboard",
             Which::ExtraScreenshot => "extra_screenshot",
             Which::ExtraRecord => "extra_record",
         }
@@ -154,6 +162,7 @@ impl Which {
             Which::Record => "shortcuts.record",
             Which::TextExtractor => "shortcuts.text_extractor",
             Which::ColorPicker => "shortcuts.color_picker",
+            Which::PinClipboard => "shortcuts.pin_clipboard",
             Which::ExtraScreenshot => "shortcuts.extra_screenshot",
             Which::ExtraRecord => "shortcuts.extra_record",
         }
@@ -165,6 +174,7 @@ impl Which {
             Which::Record => "Recording shortcut",
             Which::TextExtractor => "Text extractor shortcut",
             Which::ColorPicker => "Colour picker shortcut",
+            Which::PinClipboard => "Pin from clipboard shortcut",
             Which::ExtraScreenshot => "Extra screenshot shortcut",
             Which::ExtraRecord => "Extra recording shortcut",
         }
@@ -177,6 +187,7 @@ impl Which {
             Which::Record => "Change the Recording shortcut",
             Which::TextExtractor => "Change the Text extractor shortcut",
             Which::ColorPicker => "Change the Colour picker shortcut",
+            Which::PinClipboard => "Change the Pin from clipboard shortcut",
             Which::ExtraScreenshot => "Change the Extra screenshot shortcut",
             Which::ExtraRecord => "Change the Extra recording shortcut",
         }
@@ -198,7 +209,7 @@ impl Which {
             Which::Record => Some(win_shift('R')),
             Which::TextExtractor => Some(win_shift('T')),
             Which::ColorPicker => Some(win_shift('C')),
-            Which::ExtraScreenshot | Which::ExtraRecord => None,
+            Which::PinClipboard | Which::ExtraScreenshot | Which::ExtraRecord => None,
         }
     }
 
@@ -209,7 +220,7 @@ impl Which {
             Which::Record => "Reset to Win + Shift + R",
             Which::TextExtractor => "Reset to Win + Shift + T",
             Which::ColorPicker => "Reset to Win + Shift + C",
-            Which::ExtraScreenshot | Which::ExtraRecord => "Reset to None",
+            Which::PinClipboard | Which::ExtraScreenshot | Which::ExtraRecord => "Reset to None",
         }
     }
 
@@ -220,6 +231,7 @@ impl Which {
             Which::Record => "caps-in-shortcuts.record",
             Which::TextExtractor => "caps-in-shortcuts.text_extractor",
             Which::ColorPicker => "caps-in-shortcuts.color_picker",
+            Which::PinClipboard => "caps-in-shortcuts.pin_clipboard",
             Which::ExtraScreenshot => "caps-in-shortcuts.extra_screenshot",
             Which::ExtraRecord => "caps-in-shortcuts.extra_record",
         }
@@ -229,9 +241,12 @@ impl Which {
         Which::ALL.into_iter().find(|w| w.name() == name)
     }
 
-    /// An extra key may be none; a main key always holds one.
+    /// An extra key, and Pin from clipboard's, may be none; a main key always holds one.
     fn optional(self) -> bool {
-        matches!(self, Which::ExtraScreenshot | Which::ExtraRecord)
+        matches!(
+            self,
+            Which::PinClipboard | Which::ExtraScreenshot | Which::ExtraRecord
+        )
     }
 
     pub(crate) fn get(self, s: &Settings) -> Option<Shortcut> {
@@ -241,15 +256,21 @@ impl Which {
             Which::Record => Some(k.record),
             Which::TextExtractor => Some(k.text_extractor),
             Which::ColorPicker => Some(k.color_picker),
+            Which::PinClipboard => k.pin_clipboard,
             Which::ExtraScreenshot => k.extra_screenshot,
             Which::ExtraRecord => k.extra_record,
         }
     }
 
-    /// Sets the key; `None` leaves a main key as it is.
+    /// Sets the key; `None` leaves a main key as it is. Pin from clipboard's switch follows
+    /// its key: a key set turns it on (it has no other use), none turns it off.
     fn set(self, s: &mut Settings, value: Option<Shortcut>) {
         let k = &mut s.shortcuts;
         match (self, value) {
+            (Which::PinClipboard, v) => {
+                k.pin_clipboard = v;
+                k.take_pin_clipboard_key = v.is_some();
+            }
             (Which::Screenshot, Some(v)) => k.screenshot = v,
             (Which::Record, Some(v)) => k.record = v,
             (Which::TextExtractor, Some(v)) => k.text_extractor = v,
@@ -286,6 +307,11 @@ impl Which {
                 |s| s.shortcuts.take_picker_key,
                 |s, v| s.shortcuts.take_picker_key = v,
             )),
+            Which::PinClipboard => Some((
+                "shortcuts.take_pin_clipboard_key",
+                |s| s.shortcuts.take_pin_clipboard_key,
+                |s, v| s.shortcuts.take_pin_clipboard_key = v,
+            )),
             Which::ExtraScreenshot | Which::ExtraRecord => None,
         }
     }
@@ -304,6 +330,10 @@ impl Which {
             // Windows has no Win+Shift+C: other programs may (PowerToys' Color Picker).
             Which::ColorPicker => {
                 "Picks a colour from the screen. Off leaves the key to other programs"
+            }
+            // No key until one is set: Snipaste's F3 is Find next in most programs.
+            Which::PinClipboard => {
+                "Pins the picture on the clipboard. Off leaves the key to other programs"
             }
             Which::ExtraScreenshot => "Optional second shortcut for screenshots",
             Which::ExtraRecord => "Optional second shortcut for screen recordings",
@@ -924,6 +954,8 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
     let default = which.default_shortcut();
     let take = which.switch().map(|(key, get, set)| (key, get(s), set));
     let text_off = which == Which::TextExtractor && !s.text.enabled;
+    // Pin from clipboard's switch means nothing until a key is set.
+    let no_key = which == Which::PinClipboard && value.is_none();
     let left_to_windows = take.is_some_and(|(_, on, _)| !on) || text_off;
 
     let recording = state.is_some();
@@ -1031,9 +1063,15 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
     ));
     if let Some((key, on, set)) = take {
         let model = model.clone();
-        card = card.child(switch(key, which.title(), on, text_off, move |v, cx| {
-            model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
-        }));
+        card = card.child(switch(
+            key,
+            which.title(),
+            on,
+            text_off || no_key,
+            move |v, cx| {
+                model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
+            },
+        ));
     }
     card.into_any_element()
 }

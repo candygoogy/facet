@@ -263,6 +263,9 @@ pub struct EditorOptions {
     pub picker_copy_on_click: bool,
     /// The format "Copy on click" copies in (`picker_copy_format`).
     pub picker_copy_format: PickerCopyFormat,
+    /// Pin to screen (`[screenshots] pins`): the "..." menu's "Pin to screen" and Ctrl+T.
+    /// On by default, as the setting.
+    pub pins: bool,
 }
 
 impl Default for EditorOptions {
@@ -279,6 +282,7 @@ impl Default for EditorOptions {
             renderer: None,
             picker_copy_on_click: false,
             picker_copy_format: PickerCopyFormat::Last,
+            pins: true,
         }
     }
 }
@@ -470,6 +474,8 @@ struct State {
     /// The colour picker's "Copy on click", and the format it copies in.
     picker_copy_on_click: bool,
     picker_copy_format: PickerCopyFormat,
+    /// Pin to screen (`[screenshots] pins`): "Pin to screen" and Ctrl+T.
+    pins: bool,
     /// The format last copied by hand from the picker's bar (HEX until then).
     picker_last_copied: ColorFormat,
     /// The picker's bar's acrylic and shadows, kept apart from the flyouts' and the toast's
@@ -851,6 +857,7 @@ impl Editor {
             picker_format: ColorFormat::Hex,
             picker_copy_on_click: options.picker_copy_on_click,
             picker_copy_format: options.picker_copy_format,
+            pins: options.pins,
             picker_last_copied: ColorFormat::Hex,
             picker_backdrop: snip_render::Backdrop::new(0.0),
             picker_scene: None,
@@ -1248,6 +1255,23 @@ impl Editor {
             s.picker_copy_format = format;
             if s.picker.is_some() {
                 s.picker_bar_again();
+                s.schedule();
+            }
+        }
+    }
+
+    /// Pin to screen (`[screenshots] pins`), from the settings: off, the "..." menu has no
+    /// "Pin to screen" (an open one closes) and Ctrl+T does nothing.
+    pub fn set_pins(&self, on: bool) {
+        if let Ok(mut s) = self.state.try_borrow_mut()
+            && s.pins != on
+        {
+            s.pins = on;
+            if matches!(
+                s.markup.flyout.as_ref().map(|f| f.kind),
+                Some(FlyoutKind::More { .. })
+            ) {
+                s.markup.close_flyout();
                 s.schedule();
             }
         }
@@ -2404,10 +2428,11 @@ impl State {
                 self.finish_drag();
                 self.save_as();
             }
-            EditorKey::Pin => {
+            EditorKey::Pin if self.pins => {
                 self.finish_drag();
                 self.requests.push(EditorRequest::Pin);
             }
+            EditorKey::Pin => {}
             EditorKey::Undo => self.history(true),
             EditorKey::Redo => self.history(false),
             EditorKey::Blur => {
@@ -2497,6 +2522,7 @@ impl State {
             ControlId::Zoom => self.toggle_flyout(FlyoutKind::Zoom),
             ControlId::More => self.toggle_flyout(FlyoutKind::More {
                 save: self.file.is_some(),
+                pin: self.pins,
             }),
             ControlId::SaveAs => {
                 self.markup.close_flyout();

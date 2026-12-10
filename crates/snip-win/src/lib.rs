@@ -37,7 +37,9 @@ pub use capture_exclusion::{
     DEMO_SHOW_CHROME_VAR, demo_show_chrome, leave_out_of_captures, leave_out_of_captures_unless,
     show_chrome_from,
 };
-pub use clipboard_watch::{active_window_area, clipboard_has_foreign_bitmap, listen_to_clipboard};
+pub use clipboard_watch::{
+    active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture, listen_to_clipboard,
+};
 pub use cloak::{cloak_window, wait_for_composition};
 pub use cover_window::{COVER_STYLE, hidden_caption};
 pub use cursor::{CursorState, cursor_state};

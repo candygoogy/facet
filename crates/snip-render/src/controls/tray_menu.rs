@@ -2,7 +2,8 @@
 //! own, its numbers shared with the windows' menus ([`snip_geometry::design::menu`]). A
 //! header with the app's icon, its name over the switch's state ("Shortcuts on" or
 //! "Shortcuts are paused") and the shortcuts' switch, then New screenshot, New recording (only
-//! once recording exists) and Text extractor (only with text recognition on), each with its
+//! once recording exists), Text extractor (only with text recognition on) and Pin from
+//! clipboard (only while Pin to screen is on and the clipboard holds a picture), each with its
 //! keys as small flat keycaps, dimmed while paused; then Open Facet, Settings and Quit.
 //!
 //! The same menu, opened on a pinned picture (Pin to screen), is the pin menu
@@ -44,6 +45,8 @@ pub enum TrayItem {
     NewRecording,
     /// "Text extractor", with text recognition on.
     TextExtractor,
+    /// "Pin from clipboard", while Pin to screen is on and the clipboard holds a picture.
+    PinClipboard,
     /// "Open Facet": the Home window.
     OpenFacet,
     /// "Settings".
@@ -83,6 +86,7 @@ impl TrayItem {
             TrayItem::NewScreenshot => "New screenshot",
             TrayItem::NewRecording => "New recording",
             TrayItem::TextExtractor => "Text extractor",
+            TrayItem::PinClipboard => "Pin from clipboard",
             TrayItem::OpenFacet => "Open Facet",
             TrayItem::Settings => "Settings",
             TrayItem::Quit => "Quit Facet",
@@ -109,6 +113,8 @@ impl TrayItem {
             TrayItem::NewRecording => '\u{E714}',
             // Font, as the QR chip's text.
             TrayItem::TextExtractor => '\u{E8D2}',
+            // Pin: what it makes.
+            TrayItem::PinClipboard => '\u{E718}',
             // Home.
             TrayItem::OpenFacet => '\u{E80F}',
             TrayItem::Settings => '\u{E713}',
@@ -148,6 +154,11 @@ pub struct TrayMenuContent {
     pub record_keys: Vec<String>,
     /// The Text extractor's key's parts.
     pub text_keys: Vec<String>,
+    /// "Pin from clipboard" is offered: Pin to screen is on and the clipboard holds a
+    /// picture.
+    pub pin_clipboard: bool,
+    /// Its key's parts.
+    pub pin_clipboard_keys: Vec<String>,
     /// How many pictures are pinned: the tray menu offers "Close all pins (N)" while there
     /// are any.
     pub pins: usize,
@@ -300,6 +311,9 @@ pub fn tray_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
     }
     if content.text_extractor {
         first.push(TrayItem::TextExtractor);
+    }
+    if content.pin_clipboard {
+        first.push(TrayItem::PinClipboard);
     }
     let last = vec![TrayItem::OpenFacet, TrayItem::Settings, TrayItem::Quit];
     let mut groups = vec![first];
@@ -610,6 +624,7 @@ impl TrayMenu {
             TrayItem::NewScreenshot => self.content.screenshot_keys.clone(),
             TrayItem::NewRecording => self.content.record_keys.clone(),
             TrayItem::TextExtractor => self.content.text_keys.clone(),
+            TrayItem::PinClipboard => self.content.pin_clipboard_keys.clone(),
             TrayItem::PinCopy => fixed(&["Ctrl", "C"]),
             TrayItem::PinSaveAs => fixed(&["Ctrl", "S"]),
             TrayItem::PinZoom100 => fixed(&["Ctrl", "0"]),
@@ -967,6 +982,8 @@ mod tests {
             screenshot_keys: vec!["Win".into(), "Shift".into(), "S".into()],
             record_keys: Vec::new(),
             text_keys: vec!["Win".into(), "Shift".into(), "T".into()],
+            pin_clipboard: false,
+            pin_clipboard_keys: Vec::new(),
             pins: 0,
             pin_opacity: None,
             click_through: 0,
@@ -1005,6 +1022,30 @@ mod tests {
             "Turn off click-through (1)"
         );
         assert_eq!(m.dividers.len(), 3);
+    }
+
+    /// "Pin from clipboard" comes after the Text extractor, with its keys, only while it is
+    /// offered.
+    #[test]
+    fn the_tray_menu_offers_pin_from_clipboard_only_when_told() {
+        assert!(!items(&tray_menu(content(false), 100)).contains(&TrayItem::PinClipboard));
+        let mut c = content(false);
+        c.pin_clipboard = true;
+        c.pin_clipboard_keys = vec!["Ctrl".into(), "Alt".into(), "V".into()];
+        let m = tray_menu(c, 100);
+        let rows = items(&m);
+        let at = rows
+            .iter()
+            .position(|&i| i == TrayItem::TextExtractor)
+            .unwrap();
+        assert_eq!(rows[at + 1], TrayItem::PinClipboard);
+        assert_eq!(m.keys(TrayItem::PinClipboard), ["Ctrl", "Alt", "V"]);
+        assert_eq!(m.label(TrayItem::PinClipboard), "Pin from clipboard");
+        // In the first group: no new divider.
+        assert_eq!(
+            m.dividers.len(),
+            tray_menu(content(false), 100).dividers.len()
+        );
     }
 
     /// The pin menu: its rows and keys, and the opacity row's slider set by a drag and by

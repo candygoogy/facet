@@ -2120,6 +2120,14 @@ impl App {
             Trigger::FullScreenNow => self.capture(Start::FullScreenNow),
             Trigger::TextExtractor => self.capture(Start::TextExtractor),
             Trigger::ColorPicker => self.capture(Start::ColorPicker),
+            // No capture: the sessions made ahead are not needed. Not while paused or
+            // while a capture is under way.
+            Trigger::PinClipboard => {
+                self.drop_warm(DropReason::Unused);
+                if !self.paused && !self.busy() {
+                    self.pin_clipboard();
+                }
+            }
         }
     }
 
@@ -3184,6 +3192,7 @@ impl App {
             renderer: self.renderer.clone(),
             picker_copy_on_click: self.settings.screenshots.picker_copy_on_click,
             picker_copy_format: self.settings.screenshots.picker_copy_format,
+            pins: self.settings.screenshots.pins,
         };
         let editor = Editor::open_with(picture, file, options)?;
         self.editors.push(editor);
@@ -4166,6 +4175,7 @@ impl App {
         overlay.set_magnifier_hint_shown(s.magnifier_hint_shown);
         overlay.set_magnetic_edges(s.magnetic_edges);
         overlay.set_rectangle_zones(s.rectangle_zones);
+        overlay.set_pins(s.pins);
         overlay.set_zones_hint_shown(s.zones_hint_shown);
         overlay.set_text(t.enabled, self.mailbox.text_sink());
         overlay.set_extractor_options(ExtractorOptions {
@@ -5421,6 +5431,91 @@ impl App {
         });
     }
 
+    /// "Pin from clipboard" (Home's New options, the tray menu, its key): the picture on the
+    /// clipboard, read and decoded off this thread ([`snip_output::paste_image`]), then
+    /// pinned ([`App::on_clipboard_picture`]). False, and nothing done, while Pin to screen
+    /// is off.
+    pub(crate) fn pin_clipboard(&mut self) -> bool {
+        if !self.settings.screenshots.pins {
+            return false;
+        }
+        let mb = self.mailbox.clone();
+        let spawned = std::thread::Builder::new()
+            .name("snip-pin-paste".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let picture = snip_output::paste_image();
+                if let Some(b) = &picture {
+                    info!(
+                        w = b.size.w,
+                        h = b.size.h,
+                        ms = ms_since(started),
+                        "pin: clipboard picture read"
+                    );
+                }
+                mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    app.on_clipboard_picture(picture);
+                })));
+            });
+        if let Err(e) = spawned {
+            warn!("pin: cannot read the clipboard: {e}");
+        }
+        true
+    }
+
+    /// The clipboard's picture, read for "Pin from clipboard": pinned centred on the work
+    /// area of the monitor under the pointer, at 100 % or zoomed out to fit 80 % of it, with
+    /// a new pin's motion and the "Pinned to screen" toast; its PNG is made on a worker
+    /// thread for its menu. No picture there: the toast says so, on that monitor.
+    fn on_clipboard_picture(&mut self, picture: Option<Bitmap>) {
+        if !self.settings.screenshots.pins {
+            return;
+        }
+        let pointer = snip_win::cursor_state()
+            .map(|c| Point { x: c.x, y: c.y })
+            .unwrap_or(Point { x: 0, y: 0 });
+        let monitor = snip_win::monitors()
+            .ok()
+            .map(|l| l.nearest(pointer).bounds)
+            .unwrap_or(Rect {
+                left: pointer.x,
+                top: pointer.y,
+                right: pointer.x + 1,
+                bottom: pointer.y + 1,
+            });
+        let Some(bitmap) = picture else {
+            info!("pin: no picture on the clipboard");
+            self.show_toast(
+                monitor,
+                ToastSays::Say(
+                    snip_render::ToastKind::Note,
+                    snip_render::TOAST_TEXT_NO_PICTURE,
+                ),
+            );
+            return;
+        };
+        let Some(renderer) = self.renderer.clone() else {
+            return;
+        };
+        let work = snip_render::window::transient::work_area_for(monitor)
+            .ok()
+            .and_then(|(work, _)| work.intersect(&monitor))
+            .unwrap_or(monitor);
+        let (at, zoom) = clipboard_pin_place(bitmap.size, work);
+        let id = match self.pins.pin_bitmap_zoomed(&renderer, &bitmap, at, zoom) {
+            Ok(id) => id,
+            Err(e) => {
+                error!("pin: cannot pin the clipboard's picture: {e}");
+                return;
+            }
+        };
+        info!(pin = id.0, zoom, "pin: pinned from the clipboard");
+        if let Some(area) = self.pins.rect(id) {
+            self.say_pinned(area);
+        }
+        self.encode_pin_png(id, Arc::new(bitmap));
+    }
+
     /// Pins the capture of `region`, Quick markup's `drawing` painted in: the pin shows at
     /// once in the selection's place, its picture copied on the graphics card from the
     /// frozen monitors, under the overlay's closing windows. The picture is then read back
@@ -5871,6 +5966,9 @@ impl App {
     /// drawing and crop in, pinned at 100 % centred where the editor shows it, growing out
     /// of the editor's view; the editor stays. The PNG follows from a read-back.
     fn pin_from_editor(&mut self, i: usize) {
+        if !self.settings.screenshots.pins {
+            return;
+        }
         let Some(src) = self.editors.get(i).and_then(Editor::pin_source) else {
             return;
         };
@@ -6076,8 +6174,19 @@ impl App {
             || old.shortcuts != self.settings.shortcuts
             || old.text.enabled != self.settings.text.enabled
             || old.recording.enabled != self.settings.recording.enabled
+            || old.screenshots.pins != self.settings.screenshots.pins
         {
             self.install_keys();
+        }
+        let pins = self.settings.screenshots.pins;
+        if old.screenshots.pins != pins {
+            // Off: the pins open close, each with its fade.
+            if !pins {
+                self.close_all_pins();
+            }
+            for e in &self.editors {
+                e.set_pins(pins);
+            }
         }
         if old.general.tray_icon != self.settings.general.tray_icon {
             self.sync_tray();
@@ -6185,9 +6294,14 @@ impl App {
         }
         let mb = self.mailbox.clone();
         let mut content = crate::tray_menu::menu_content(&self.settings, self.paused);
-        content.pins = self.pins.count();
-        content.click_through = self.pins.click_through_count();
-        content.restore = self.pins.can_restore();
+        // The pin rows only while Pin to screen is on; Pin from clipboard only while the
+        // clipboard holds a picture, asked as the menu opens.
+        if self.settings.screenshots.pins {
+            content.pin_clipboard = snip_win::clipboard_has_picture();
+            content.pins = self.pins.count();
+            content.click_through = self.pins.click_through_count();
+            content.restore = self.pins.can_restore();
+        }
         let opened = TrayMenuWindow::open(
             &overlay.renderer(),
             &self.tray_menu_slot,
@@ -6215,6 +6329,12 @@ impl App {
                     }
                     TrayItem::RestorePin => {
                         mb.send(Event::Call(Box::new(|app: &mut App| app.restore_pin())));
+                        return;
+                    }
+                    TrayItem::PinClipboard => {
+                        mb.send(Event::Call(Box::new(|app: &mut App| {
+                            app.pin_clipboard();
+                        })));
                         return;
                     }
                     // The pin menu's rows: never in the tray menu.
@@ -6337,6 +6457,7 @@ impl App {
             &self.settings.shortcuts,
             self.settings.text.enabled,
             self.settings.recording_offered(),
+            self.settings.screenshots.pins,
         );
         if hooked != self.keys.hooked {
             self.install_hook(hooked);
@@ -6432,6 +6553,25 @@ fn offer_video(overlay: &mut Overlay, settings: &Settings, start: Start) {
     overlay.set_record_sound(r.system_sound, r.microphone);
 }
 
+/// How much of a monitor's work area a picture pinned from the clipboard may take, each way.
+const CLIPBOARD_PIN_FIT: f64 = 0.8;
+
+/// Where a picture of `size` pixels pinned from the clipboard goes on a monitor with work
+/// area `work`: its window's top-left corner, centred, and its zoom, 1.0 (100 %) or less so
+/// it fits [`CLIPBOARD_PIN_FIT`] of the work area each way (never under the pins' least).
+fn clipboard_pin_place(size: snip_geometry::Size, work: Rect) -> (Point, f32) {
+    let room =
+        |work: u32, picture: u32| CLIPBOARD_PIN_FIT * f64::from(work) / f64::from(picture.max(1));
+    let fit = room(work.width(), size.w).min(room(work.height(), size.h));
+    let zoom = (fit.min(1.0) as f32).max(snip_geometry::PIN_MIN_ZOOM);
+    let shown = snip_geometry::pin_size(size, zoom);
+    let at = Point {
+        x: work.left + (work.width() as i32 - shown.w as i32) / 2,
+        y: work.top + (work.height() as i32 - shown.h as i32) / 2,
+    };
+    (at, zoom)
+}
+
 /// Key bindings, each with what it starts.
 type Bindings = Vec<(Shortcut, Trigger)>;
 
@@ -6449,6 +6589,10 @@ type Bindings = Vec<(Shortcut, Trigger)>;
 /// The colour picker's key (Win+Shift+C) is taken with its own takeover switch, as the
 /// Text extractor's.
 ///
+/// The key of "Pin from clipboard" has no default: it is taken only once the user sets one,
+/// with its own takeover switch (off by default), and only while Pin to screen is on
+/// (`pins`, `[screenshots] pins`).
+///
 /// The recording keys (Win+Shift+R with its takeover switch, and the extra recording key)
 /// are bound only while recording is on (`record`, [`Settings::recording_offered`]):
 /// otherwise Windows keeps Win+Shift+R, and no failed shortcut names the hidden recording
@@ -6461,7 +6605,12 @@ type Bindings = Vec<(Shortcut, Trigger)>;
 /// modifiers held at the key-down exactly and passes every other combination on, so
 /// Windows' own Alt+PrtScn and Win+PrtScn, and apps' Ctrl+PrtScn and Shift+PrtScn, work
 /// as without snip.
-fn key_bindings(s: &snip_settings::Shortcuts, text: bool, record: bool) -> (Bindings, Bindings) {
+fn key_bindings(
+    s: &snip_settings::Shortcuts,
+    text: bool,
+    record: bool,
+    pins: bool,
+) -> (Bindings, Bindings) {
     let mut hooked = Vec::new();
     if s.take_screenshot_key {
         hooked.push((s.screenshot, Trigger::Screenshot));
@@ -6474,6 +6623,9 @@ fn key_bindings(s: &snip_settings::Shortcuts, text: bool, record: bool) -> (Bind
     }
     if s.take_picker_key {
         hooked.push((s.color_picker, Trigger::ColorPicker));
+    }
+    if let Some(key) = s.pin_clipboard.filter(|_| s.take_pin_clipboard_key && pins) {
+        hooked.push((key, Trigger::PinClipboard));
     }
     if s.take_print_screen {
         let prt_scn = Shortcut {
@@ -7474,7 +7626,8 @@ mod tests {
 
     #[test]
     fn plain_prt_scn_opens_the_overlay_by_default_and_full_screen_behind_its_switch() {
-        let (hooked, registered) = key_bindings(&snip_settings::Shortcuts::default(), true, false);
+        let (hooked, registered) =
+            key_bindings(&snip_settings::Shortcuts::default(), true, false, true);
         assert!(hooked.contains(&(prt_scn("PrtScn"), Trigger::Screenshot)));
         assert!(hooked.contains(&("Win+Shift+S".parse().unwrap(), Trigger::Screenshot)));
         assert!(hooked.iter().all(|(_, t)| *t != Trigger::FullScreenNow));
@@ -7488,7 +7641,7 @@ mod tests {
             print_screen_full_screen: true,
             ..snip_settings::Shortcuts::default()
         };
-        let (hooked, _) = key_bindings(&s, true, false);
+        let (hooked, _) = key_bindings(&s, true, false, true);
         assert!(hooked.contains(&(prt_scn("PrtScn"), Trigger::FullScreenNow)));
         assert_eq!(
             hooked
@@ -7505,7 +7658,7 @@ mod tests {
             take_print_screen: false,
             ..snip_settings::Shortcuts::default()
         };
-        let (hooked, registered) = key_bindings(&s, true, false);
+        let (hooked, registered) = key_bindings(&s, true, false, true);
         assert!(
             hooked
                 .iter()
@@ -7518,7 +7671,7 @@ mod tests {
     fn win_shift_t_is_taken_only_with_text_recognition_and_its_switch_on() {
         let win_shift_t: Shortcut = "Win+Shift+T".parse().unwrap();
         let bound = |s: &snip_settings::Shortcuts, text| {
-            let (hooked, registered) = key_bindings(s, text, false);
+            let (hooked, registered) = key_bindings(s, text, false, true);
             let all = hooked.into_iter().chain(registered);
             all.filter(|(_, t)| *t == Trigger::TextExtractor)
                 .map(|(k, _)| k)
@@ -7534,7 +7687,7 @@ mod tests {
         };
         assert_eq!(bound(&off, true), []);
         // It goes to the hook, as Win+Shift+S does.
-        let (hooked, _) = key_bindings(&on, true, false);
+        let (hooked, _) = key_bindings(&on, true, false, true);
         assert!(hooked.contains(&(win_shift_t, Trigger::TextExtractor)));
     }
 
@@ -7542,7 +7695,7 @@ mod tests {
     fn win_shift_c_goes_to_the_hook_only_with_its_switch_on() {
         let win_shift_c: Shortcut = "Win+Shift+C".parse().unwrap();
         let bound = |s: &snip_settings::Shortcuts| {
-            let (hooked, registered) = key_bindings(s, false, false);
+            let (hooked, registered) = key_bindings(s, false, false, true);
             assert!(registered.iter().all(|(_, t)| *t != Trigger::ColorPicker));
             hooked
                 .into_iter()
@@ -7559,6 +7712,101 @@ mod tests {
         assert_eq!(bound(&off), []);
     }
 
+    /// Pin from clipboard's key goes to the hook only once it is set, with its switch on
+    /// and Pin to screen on; never as a registered hotkey.
+    #[test]
+    fn the_pin_clipboard_key_goes_to_the_hook_only_when_set_and_on() {
+        let key: Shortcut = "Ctrl+Alt+V".parse().unwrap();
+        let bound = |s: &snip_settings::Shortcuts, pins: bool| {
+            let (hooked, registered) = key_bindings(s, true, false, pins);
+            assert!(registered.iter().all(|(_, t)| *t != Trigger::PinClipboard));
+            hooked
+                .into_iter()
+                .filter(|(_, t)| *t == Trigger::PinClipboard)
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        // No key and the switch off by default.
+        assert_eq!(bound(&snip_settings::Shortcuts::default(), true), []);
+        let on = snip_settings::Shortcuts {
+            pin_clipboard: Some(key),
+            take_pin_clipboard_key: true,
+            ..snip_settings::Shortcuts::default()
+        };
+        assert_eq!(bound(&on, true), [key]);
+        assert_eq!(bound(&on, false), [], "Pin to screen off");
+        let switch_off = snip_settings::Shortcuts {
+            take_pin_clipboard_key: false,
+            ..on
+        };
+        assert_eq!(bound(&switch_off, true), []);
+        let no_key = snip_settings::Shortcuts {
+            pin_clipboard: None,
+            ..on
+        };
+        assert_eq!(bound(&no_key, true), []);
+    }
+
+    /// A clipboard picture is pinned centred on the work area at 100 %, or zoomed out to
+    /// fit 80 % of it.
+    #[test]
+    fn a_clipboard_picture_is_centred_and_fits_the_work_area() {
+        let work = Rect {
+            left: 1920,
+            top: 0,
+            right: 1920 + 2000,
+            bottom: 1000,
+        };
+        let size = |w, h| snip_geometry::Size { w, h };
+        assert_eq!(
+            clipboard_pin_place(size(400, 200), work),
+            (
+                Point {
+                    x: 1920 + 800,
+                    y: 400
+                },
+                1.0
+            )
+        );
+        // 2400 x 400 must fit 1600 wide: two thirds, 1600 x 267, centred.
+        let (at, zoom) = clipboard_pin_place(size(2400, 400), work);
+        assert!((zoom - 2.0 / 3.0).abs() < 1e-6, "{zoom}");
+        assert_eq!(
+            at,
+            Point {
+                x: 1920 + 200,
+                y: 366
+            }
+        );
+        // 1000 x 1000 must fit 800 high.
+        let (_, zoom) = clipboard_pin_place(size(1000, 1000), work);
+        assert!((zoom - 0.8).abs() < 1e-6, "{zoom}");
+    }
+
+    /// Pin from clipboard: nothing while Pin to screen is off; no picture on the
+    /// clipboard gives the note toast. Headless: no clipboard is read here.
+    #[test]
+    fn pin_from_clipboard_needs_pins_on_and_notes_no_picture() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-pin-paste-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.toml"), "").unwrap();
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.on_clipboard_picture(None);
+        assert_eq!(app.toasts_said, [snip_render::TOAST_TEXT_NO_PICTURE]);
+        app.toasts_said.clear();
+        app.settings.screenshots.pins = false;
+        assert!(!app.pin_clipboard());
+        app.on_clipboard_picture(None);
+        assert!(app.toasts_said.is_empty());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_extra_key_on_prt_scn_goes_to_the_hook_too() {
         let s = snip_settings::Shortcuts {
@@ -7566,14 +7814,14 @@ mod tests {
             extra_record: Some("Ctrl+Alt+F10".parse().unwrap()),
             ..snip_settings::Shortcuts::default()
         };
-        let (hooked, _) = key_bindings(&s, true, false);
+        let (hooked, _) = key_bindings(&s, true, false, true);
         assert!(hooked.contains(&(prt_scn("Ctrl+PrtScn"), Trigger::Screenshot)));
         let extra_screenshot = snip_settings::Shortcuts {
             extra_screenshot: Some("Ctrl+Alt+F9".parse().unwrap()),
             ..snip_settings::Shortcuts::default()
         };
         assert_eq!(
-            key_bindings(&extra_screenshot, true, false).1,
+            key_bindings(&extra_screenshot, true, false, true).1,
             [("Ctrl+Alt+F9".parse().unwrap(), Trigger::Screenshot)]
         );
     }
@@ -7596,10 +7844,10 @@ mod tests {
                 .map(|(k, _)| *k)
                 .collect::<Vec<_>>()
         };
-        let (hooked, registered) = key_bindings(&s, true, true);
+        let (hooked, registered) = key_bindings(&s, true, true, true);
         assert_eq!(records(&hooked), [win_shift_r]);
         assert_eq!(records(&registered), ["Ctrl+Alt+F10".parse().unwrap()]);
-        let (hooked, registered) = key_bindings(&s, true, false);
+        let (hooked, registered) = key_bindings(&s, true, false, true);
         assert_eq!(records(&hooked), []);
         assert_eq!(records(&registered), []);
         // Its own switch off: Win+Shift+R stays Windows' with recording on too.
@@ -7607,7 +7855,7 @@ mod tests {
             take_record_key: false,
             ..snip_settings::Shortcuts::default()
         };
-        assert_eq!(records(&key_bindings(&off, true, true).0), []);
+        assert_eq!(records(&key_bindings(&off, true, true, true).0), []);
     }
 
     /// The toast first, then the card on a later turn; nothing while the overlay is open or

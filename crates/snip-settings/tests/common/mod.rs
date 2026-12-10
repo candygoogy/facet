@@ -46,16 +46,18 @@ pub fn general() -> impl Strategy<Value = General> {
 pub fn shortcuts() -> impl Strategy<Value = Shortcuts> {
     (
         (shortcut(), shortcut(), shortcut(), shortcut()),
-        any::<[bool; 7]>(),
+        any::<[bool; 8]>(),
+        proptest::option::of(shortcut()),
         proptest::option::of(shortcut()),
         proptest::option::of(shortcut()),
     )
         .prop_map(
             |(
                 (screenshot, record, text_extractor, color_picker),
-                [a, b, c, d, e, f, g],
+                [a, b, c, d, e, f, g, h],
                 extra_screenshot,
                 extra_record,
+                pin_clipboard,
             )| {
                 Shortcuts {
                     screenshot,
@@ -68,9 +70,11 @@ pub fn shortcuts() -> impl Strategy<Value = Shortcuts> {
                     print_screen_full_screen: f,
                     take_text_key: e,
                     take_picker_key: g,
+                    take_pin_clipboard_key: h,
                     always_win_shift_s: d,
                     extra_screenshot,
                     extra_record,
+                    pin_clipboard,
                 }
             },
         )
@@ -95,7 +99,7 @@ pub fn picker_format() -> impl Strategy<Value = PickerCopyFormat> {
 pub fn screenshots() -> impl Strategy<Value = Screenshots> {
     (
         (any::<[bool; 10]>(), picker_format()),
-        (magnifier_mode(), any::<bool>(), any::<u8>()),
+        (magnifier_mode(), any::<bool>(), any::<u8>(), any::<bool>()),
         prop_oneof![
             Just(ModeName::Rectangle),
             Just(ModeName::Window),
@@ -134,7 +138,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                     ],
                     picker_copy_format,
                 ),
-                (selection_magnifier, magnifier_slow_pointer, magnifier_hint_shown),
+                (selection_magnifier, magnifier_slow_pointer, magnifier_hint_shown, pins),
                 mode,
                 folder,
                 format,
@@ -166,6 +170,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 rectangle_zones,
                 zones_hint_shown,
                 pin_hint_shown,
+                pins,
             },
         )
 }

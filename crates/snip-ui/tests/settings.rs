@@ -1555,6 +1555,71 @@ fn the_colour_picker_key_has_its_row_and_switch(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Screenshots has the "Pin to screen" switch, on by default; off writes `pins = false`,
+/// and Shortcuts then hides the Pin from clipboard row.
+#[gpui::test]
+fn the_pin_to_screen_switch_writes_pins_and_hides_the_pin_key(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("pins", None);
+    let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    cx.simulate_resize(size(px(1000.0), px(1400.0)));
+    draw(cx);
+    let row = leak(setting_selector("shortcuts.pin_clipboard.keys"));
+    assert!(cx.debug_bounds(row).is_some(), "Pin from clipboard's row");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.show_page(Page::Screenshots, cx)));
+    draw(cx);
+    click(cx, &setting_selector("screenshots.pins"));
+    assert!(!read(&path).screenshots.pins);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.show_page(Page::Shortcuts, cx)));
+    draw(cx);
+    assert!(
+        cx.debug_bounds(row).is_none(),
+        "no row while Pin to screen is off"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pin from clipboard has no key at first, and its switch is off and greyed; a key set
+/// with the recorder turns the switch on, Backspace clears both.
+#[gpui::test]
+fn the_pin_clipboard_key_starts_unset_and_a_set_key_turns_it_on(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("pin-key", None);
+    let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    cx.simulate_resize(size(px(1000.0), px(1400.0)));
+    draw(cx);
+    let keys = FakeKeys::default();
+    let source = keys.source();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.pin_clipboard.caps")))
+            .is_none(),
+        "no keys yet: Set shortcut"
+    );
+    click(cx, &setting_selector("shortcuts.pin_clipboard.keys"));
+    // Left Ctrl, left Alt, V.
+    keys.press(
+        cx,
+        &[
+            RecorderEvent::KeyDown(0xA2),
+            RecorderEvent::KeyDown(0xA4),
+            RecorderEvent::KeyDown(0x56),
+        ],
+    );
+    let s = read(&path).shortcuts;
+    assert_eq!(
+        s.pin_clipboard.map(|k| k.to_string()).as_deref(),
+        Some("Ctrl+Alt+V")
+    );
+    assert!(s.take_pin_clipboard_key, "a set key turns its switch on");
+    click(cx, &setting_selector("shortcuts.pin_clipboard.keys"));
+    keys.press(cx, &[RecorderEvent::Backspace]);
+    let s = read(&path).shortcuts;
+    assert_eq!(s.pin_clipboard, None);
+    assert!(!s.take_pin_clipboard_key);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// While text recognition is off, the Text extractor take-over toggle on Shortcuts is
 /// disabled and ignores clicks.
 #[gpui::test]

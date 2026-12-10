@@ -1878,7 +1878,10 @@ fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
         bottom: client.height() as i32,
     };
     let menu = snip_render::flyout(
-        snip_render::FlyoutKind::More { save: true },
+        snip_render::FlyoutKind::More {
+            save: true,
+            pin: true,
+        },
         more.translate(-client.left, -client.top),
         local,
         scale,

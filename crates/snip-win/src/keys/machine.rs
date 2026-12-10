@@ -18,6 +18,8 @@ pub enum Trigger {
     TextExtractor,
     /// The colour picker: the overlay opens straight in it.
     ColorPicker,
+    /// Pin from clipboard: the picture on the clipboard is pinned to the screen.
+    PinClipboard,
 }
 
 /// One key event as the hook sees it.

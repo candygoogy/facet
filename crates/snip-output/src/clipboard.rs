@@ -30,7 +30,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
     MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
@@ -122,6 +122,35 @@ pub fn read_image() -> Option<Bitmap> {
         (Some(png), Some(dib)) => (png == dib).then_some(png),
         (png, dib) => png.or(dib),
     }
+}
+
+/// The picture on the clipboard as a premultiplied bitmap, for "Pin from clipboard": its
+/// "PNG" when there is one (it keeps transparency exactly), else its CF_DIBV5, else its
+/// CF_DIB (Windows makes these from a CF_BITMAP). `None` if the clipboard cannot be opened
+/// or holds no picture this reads. It may wait for another program to render a delayed
+/// format, and decodes the whole picture: call it off the UI thread.
+pub fn paste_image() -> Option<Bitmap> {
+    let _open = open_clipboard(None).ok()?;
+    picture_of(
+        || clipboard_bytes(png_format()),
+        || clipboard_bytes(u32::from(CF_DIBV5.0)),
+        || clipboard_bytes(u32::from(CF_DIB.0)),
+    )
+}
+
+/// The picture of the first of the clipboard's forms, asked for in this order, that holds
+/// one: `png`, then `dibv5`, then `dib` (only asked for when needed, since asking renders a
+/// delayed format).
+fn picture_of(
+    png: impl FnOnce() -> Option<Vec<u8>>,
+    dibv5: impl FnOnce() -> Option<Vec<u8>>,
+    dib: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Bitmap> {
+    png()
+        .and_then(|b| decode_png(&b))
+        .or_else(|| dibv5().and_then(|b| decode_dib(&b)))
+        .or_else(|| dib().and_then(|b| decode_dib(&b)))
+        .filter(|b| b.size.w > 0 && b.size.h > 0)
 }
 
 /// The Unicode text on the clipboard, up to its terminating zero, for tests. `None` if the
@@ -887,9 +916,13 @@ fn read_u32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
-/// A packed 32-bit DIB (CF_DIB or CF_DIBV5 contents, BGRA byte order) as a premultiplied
-/// bitmap. Alpha is straight; a 32-bit BI_RGB DIB whose alpha bytes are all 0 is opaque.
+/// A packed 32-bit or 24-bit DIB (CF_DIB or CF_DIBV5 contents, BGR(A) byte order) as a
+/// premultiplied bitmap. Alpha is straight; a 32-bit BI_RGB DIB whose alpha bytes are all 0
+/// is opaque, as is every 24-bit one.
 fn decode_dib(b: &[u8]) -> Option<Bitmap> {
+    if read_u32(b, 12)? >> 16 == 24 {
+        return decode_dib24(b);
+    }
     let header = read_u32(b, 0)? as usize;
     if ![40, 52, 56, 108, 124].contains(&header) {
         return None;
@@ -943,9 +976,97 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     })
 }
 
+/// A packed 24-bit BI_RGB DIB (rows padded to four bytes) as an opaque bitmap.
+fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
+    let header = read_u32(b, 0)? as usize;
+    if ![40, 52, 56, 108, 124].contains(&header) || read_u32(b, 16)? != BI_RGB {
+        return None;
+    }
+    let w = u32::try_from(read_u32(b, 4)? as i32).ok()?;
+    let height = read_u32(b, 8)? as i32;
+    if w == 0 || height == 0 {
+        return None;
+    }
+    let colours = read_u32(b, 32)? as usize;
+    let offset = header.checked_add(colours.checked_mul(4)?)?;
+    let h = height.unsigned_abs();
+    let row = (w as usize).checked_mul(3)?;
+    let stride = row.checked_add(3)? & !3;
+    let data = b.get(offset..)?.get(..stride.checked_mul(h as usize)?)?;
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    let mut push_row = |line: &[u8]| {
+        for &[pb, pg, pr] in line[..row].as_chunks::<3>().0 {
+            bgra.extend_from_slice(&[pb, pg, pr, 255]);
+        }
+    };
+    if height < 0 {
+        data.chunks_exact(stride).for_each(&mut push_row);
+    } else {
+        data.chunks_exact(stride).rev().for_each(&mut push_row);
+    }
+    Some(Bitmap {
+        size: Size { w, h },
+        bgra,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A BITMAPINFOHEADER of `w` by `height` (negative: top-down) at `bits` per pixel,
+    /// BI_RGB, then `pixels`.
+    fn dib(w: i32, height: i32, bits: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for field in [
+            40u32,
+            w as u32,
+            height as u32,
+            1 | (bits << 16),
+            BI_RGB,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        out.extend_from_slice(pixels);
+        out
+    }
+
+    #[test]
+    fn a_pasted_picture_is_read_from_a_dib_of_24_or_32_bits() {
+        // 2 x 2, bottom-up: the last row in the block is the top one. 24-bit rows are
+        // padded to 8 bytes.
+        let rows24 = [[10, 20, 30, 40, 50, 60, 0, 0], [1, 2, 3, 4, 5, 6, 0, 0]].concat();
+        let b = picture_of(|| None, || None, || Some(dib(2, 2, 24, &rows24))).unwrap();
+        assert_eq!(b.size, Size { w: 2, h: 2 });
+        assert_eq!(
+            b.bgra,
+            [1, 2, 3, 255, 4, 5, 6, 255, 10, 20, 30, 255, 40, 50, 60, 255]
+        );
+        // 32-bit, top-down, alpha bytes all 0: opaque.
+        let rows32 = [1, 2, 3, 0, 4, 5, 6, 0];
+        let b = picture_of(|| None, || None, || Some(dib(2, -1, 32, &rows32))).unwrap();
+        assert_eq!(b.bgra, [1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn a_pasted_picture_prefers_the_png_and_skips_what_is_no_picture() {
+        let mut png_pic = Bitmap::new(Size { w: 3, h: 1 });
+        png_pic.bgra.fill(255);
+        let png = crate::encode::encode_png(&png_pic);
+        let dib32 = dib(1, 1, 32, &[9, 9, 9, 255]);
+        let from_png = picture_of(|| Some(png.clone()), || None, || Some(dib32.clone()));
+        assert_eq!(from_png.unwrap().size, Size { w: 3, h: 1 });
+        // Text or garbage in a picture's place: the next form, else nothing.
+        let from_dib = picture_of(|| Some(b"not a png".to_vec()), || None, || Some(dib32));
+        assert_eq!(from_dib.unwrap().size, Size { w: 1, h: 1 });
+        assert!(picture_of(|| None, || Some(vec![0; 12]), || None).is_none());
+        assert!(picture_of(|| None, || None, || None).is_none());
+    }
 
     fn counting() -> (Reply, Receiver<Result<(), ClipError>>) {
         let (tx, rx) = mpsc::channel();

@@ -73,6 +73,37 @@ pub fn markup_toolbar(
     text_tools: TextTools,
     record_action: RecordAction,
 ) -> Bar {
+    markup_toolbar_with_pin(
+        kind,
+        scale_percent,
+        tool,
+        style,
+        can_undo,
+        can_redo,
+        text_tools,
+        record_action,
+        true,
+    )
+}
+
+/// [`markup_toolbar`], with the overlay's Pin button only while `pin` (`[screenshots]
+/// pins`): without it the last group is Copy, Save as, Discard, laid out with no gap where
+/// it was.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure toolbar layout builder; each argument is a distinct control state"
+)]
+pub fn markup_toolbar_with_pin(
+    kind: ToolbarKind,
+    scale_percent: u32,
+    tool: Tool,
+    style: &Style,
+    can_undo: bool,
+    can_redo: bool,
+    text_tools: TextTools,
+    record_action: RecordAction,
+    pin: bool,
+) -> Bar {
     use ControlId::*;
     let text = match text_tools {
         TextTools::Hidden => vec![],
@@ -88,12 +119,12 @@ pub fn markup_toolbar(
     let drawing = vec![Select, Pen, Highlighter, Eraser, Shapes, Blur];
     let groups: Vec<Vec<ControlId>> = match kind {
         ToolbarKind::Overlay => {
-            let mut groups = vec![
-                drawing,
-                text,
-                vec![Undo, Redo],
-                vec![Pin, Copy, Save, Discard],
-            ];
+            let finish = if pin {
+                vec![Pin, Copy, Save, Discard]
+            } else {
+                vec![Copy, Save, Discard]
+            };
+            let mut groups = vec![drawing, text, vec![Undo, Redo], finish];
             if record_action == RecordAction::Available {
                 groups.push(vec![RecordSelection]);
             }
@@ -310,5 +341,35 @@ mod tests {
             RecordAction::Available,
         );
         assert!(!ids(&editor).contains(&RecordSelection));
+    }
+
+    #[test]
+    fn overlay_markup_toolbar_without_pin_closes_the_gap() {
+        use ControlId::*;
+        let bar = |pin| {
+            super::markup_toolbar_with_pin(
+                ToolbarKind::Overlay,
+                100,
+                Tool::Select,
+                &default_style(),
+                false,
+                false,
+                TextTools::Off,
+                RecordAction::Hidden,
+                pin,
+            )
+        };
+        let (with, without) = (bar(true), bar(false));
+        assert!(!ids(&without).contains(&Pin));
+        let last = |b: &crate::controls::Bar| ids(b)[ids(b).len() - 3..].to_vec();
+        assert_eq!(last(&without), [Copy, Save, Discard]);
+        // Copy takes Pin's place, and the bar is one button shorter.
+        let at =
+            |b: &crate::controls::Bar, id| b.controls.iter().find(|c| c.id == id).unwrap().rect;
+        assert_eq!(at(&without, Copy).left, at(&with, Pin).left);
+        assert_eq!(
+            with.rect.width() as i32 - without.rect.width() as i32,
+            at(&with, Copy).left - at(&with, Pin).left
+        );
     }
 }

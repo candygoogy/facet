@@ -703,6 +703,39 @@ impl PinManager {
         self.pin_image(renderer, &image, at)
     }
 
+    /// Pins `bitmap` (a picture in memory: the clipboard's) as a new pin, with its window's
+    /// top-left corner at `at` on the virtual desktop and its zoom `zoom` (1.0 is 100 %,
+    /// kept within the pins' range), with a new pin's motion; it is copied to the graphics
+    /// card once.
+    pub fn pin_bitmap_zoomed(
+        &mut self,
+        renderer: &Renderer,
+        bitmap: &Bitmap,
+        at: Point,
+        zoom: f32,
+    ) -> Result<PinId, WinError> {
+        let image = renderer.image(bitmap)?;
+        let size = image.size();
+        let region = Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: size.w as i32,
+            bottom: size.h as i32,
+        });
+        let id = PinId(self.next_id);
+        let look = Look {
+            at,
+            zoom: zoom.clamp(snip_geometry::PIN_MIN_ZOOM, snip_geometry::PIN_MAX_ZOOM),
+            opacity: 100,
+            grow_from: None,
+            lift: true,
+        };
+        let parts = [(&image, Point { x: 0, y: 0 })];
+        self.make(renderer, id, &parts, None, &region, &[], look)?;
+        self.next_id += 1;
+        Ok(id)
+    }
+
     /// Pins `image`, a picture already on `renderer`'s device (the editor's), with its
     /// top-left pixel at `at` on the virtual desktop, as [`PinManager::pin`] does: copied on
     /// the graphics card.

@@ -42,10 +42,13 @@ pub enum FlyoutKind {
     FillColors,
     /// The editor's zoom commands.
     Zoom,
-    /// The editor's More menu; `save` when the picture has a file to save over.
+    /// The editor's More menu; `save` when the picture has a file to save over, `pin` while
+    /// Pin to screen is on (`[screenshots] pins`).
     More {
         /// "Save" is offered.
         save: bool,
+        /// "Pin to screen" is offered.
+        pin: bool,
     },
     /// The editor's right-click menu on the picture: Copy, Save as, Delete (only `delete`:
     /// a shape is selected), Undo and Redo (disabled when there is nothing to undo or
@@ -413,13 +416,19 @@ pub fn flyout(
                     (ControlId::ZoomFit, true),
                     (ControlId::ZoomActual, true),
                 ],
-                FlyoutKind::More { save: true } => {
-                    vec![
-                        (ControlId::MoreSave, true),
-                        (ControlId::MorePin, true),
+                FlyoutKind::More { save, pin } => {
+                    let mut ids = Vec::with_capacity(4);
+                    if save {
+                        ids.push((ControlId::MoreSave, true));
+                    }
+                    if pin {
+                        ids.push((ControlId::MorePin, true));
+                    }
+                    ids.extend([
                         (ControlId::MoreFolder, true),
                         (ControlId::MoreSettings, true),
-                    ]
+                    ]);
+                    ids
                 }
                 FlyoutKind::Context { delete, undo, redo } => {
                     let mut ids = vec![(ControlId::MenuCopy, true), (ControlId::MenuSaveAs, true)];
@@ -441,11 +450,8 @@ pub fn flyout(
                 ]
                 .map(|i| (ControlId::TextMenu(i), true))
                 .to_vec(),
-                _ => vec![
-                    (ControlId::MorePin, true),
-                    (ControlId::MoreFolder, true),
-                    (ControlId::MoreSettings, true),
-                ],
+                // The other kinds are laid out above.
+                _ => Vec::new(),
             };
             // The menus with keys are wider, so each label keeps its room before them.
             let w = px(match kind {

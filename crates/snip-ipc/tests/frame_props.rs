@@ -26,6 +26,7 @@ fn request() -> impl Strategy<Value = Request> {
             }
         ),
         Just(Request::TextExtractor),
+        Just(Request::PinClipboard),
         mode().prop_map(|mode| Request::Record { mode }),
         Just(Request::Pause),
         Just(Request::Resume),

@@ -1,13 +1,13 @@
 //! Hearing a copy Windows makes itself (Alt+PrtScn copies the active window): a listener for
 //! clipboard updates on a window, whether the clipboard now holds a bitmap another process
-//! placed, and where the active window is. Nothing here opens the clipboard or reads what it
-//! holds.
+//! placed, whether it holds a picture at all, and where the active window is. Nothing here
+//! opens the clipboard or reads what it holds.
 
 use snip_geometry::Rect;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, GetClipboardOwner, IsClipboardFormatAvailable,
-    RemoveClipboardFormatListener,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -20,6 +20,25 @@ use crate::WinError;
 const CF_BITMAP: u32 = 2;
 /// `CF_DIB`, which Windows makes from a `CF_BITMAP` (and the other way round).
 const CF_DIB: u32 = 8;
+
+/// `CF_DIBV5`, which Windows makes from either of the two above.
+const CF_DIBV5: u32 = 17;
+
+/// Whether the clipboard holds a picture Facet can pin: a bitmap in any of Windows' forms
+/// (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, each made from the others) or a "PNG". Only asks
+/// which formats are there; the clipboard is not opened, so it is cheap enough for a menu
+/// that is opening.
+pub fn clipboard_has_picture() -> bool {
+    // SAFETY: a static NUL-terminated name; registering a known name returns its id.
+    let png = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    // SAFETY: plain calls; none needs the clipboard open.
+    unsafe {
+        [CF_BITMAP, CF_DIB, CF_DIBV5, png]
+            .into_iter()
+            .filter(|f| *f != 0)
+            .any(|f| IsClipboardFormatAvailable(f).is_ok())
+    }
+}
 
 /// Starts (`on`) or stops sending `WM_CLIPBOARDUPDATE` to `hwnd` after every change of the
 /// clipboard. Call it on the thread that owns `hwnd`.
