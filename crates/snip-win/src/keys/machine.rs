@@ -212,16 +212,18 @@ impl KeyMachine {
 
     /// Whether the modifiers of a capture binding with Win (Win+Shift for Win+Shift+S) are
     /// held exactly, with no other key down and no Win binding fired since Win went down:
-    /// the binding's own key is likely next. Record bindings do not count.
+    /// the binding's own key is likely next. Record and Pin from clipboard bindings do not
+    /// count: they capture nothing a warm-up could serve.
     fn prefix_now(&self) -> bool {
         self.held & WIN != 0
             && !self.win_fired
             && self.swallowing.is_empty()
             && self.passed.is_empty()
-            && self
-                .bindings
-                .iter()
-                .any(|(s, t)| s.win && *t != Trigger::Record && self.modifiers_match(s))
+            && self.bindings.iter().any(|(s, t)| {
+                s.win
+                    && !matches!(t, Trigger::Record | Trigger::PinClipboard)
+                    && self.modifiers_match(s)
+            })
     }
 
     /// `Some(true)` when the capture prefix ([`KeyMachine::prefix_now`]) has started since
@@ -1055,6 +1057,12 @@ mod tests {
                 ]
             ),
             [None, None, None, None]
+        );
+        // Nor do Pin from clipboard bindings: they capture nothing.
+        let mut m = KeyMachine::new(vec![("Win+Alt+V".parse().unwrap(), Trigger::PinClipboard)]);
+        assert_eq!(
+            prefix_changes(&mut m, &[down(VK_LWIN), down(VK_LMENU)]),
+            [None, None]
         );
         // The user's own Win binding has its own prefix.
         let mut m = KeyMachine::new(vec![("Win+Alt+A".parse().unwrap(), Trigger::Screenshot)]);
