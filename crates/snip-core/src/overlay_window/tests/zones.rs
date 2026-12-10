@@ -7,6 +7,7 @@ use snip_capture::Wake;
 use snip_geometry::{Zone, ZoneKind, ZoneTree};
 use snip_settings::RectangleZones;
 
+use super::super::zones::{CRUMB_SHOWS, ZONES_HINT, ZONES_HINT_REST, ZONES_HINT_TIMES, breadcrumb};
 use super::*;
 
 struct FakeZones {
@@ -49,16 +50,18 @@ const ON_BUTTON: Point = Point { x: 250, y: 230 };
 /// stand-in's zones and the setting as `setting`.
 fn overlay_with_zones(quick_markup: bool, setting: RectangleZones) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let zone = |rect, kind| Zone {
+    let zone = |rect, kind, control| Zone {
         rect,
         kind,
         depth: 0,
+        control,
     };
     let tree = ZoneTree::new(
         window(),
         [
-            zone(pane(), ZoneKind::Child),
-            zone(button(), ZoneKind::Part),
+            zone(pane(), ZoneKind::Child, 0),
+            // UIA_ButtonControlTypeId.
+            zone(button(), ZoneKind::Part, 50_000),
         ],
     );
     {
@@ -173,4 +176,105 @@ fn zone_goes_while_ctrl_places_by_hand() {
     CTRL_HELD.set(false);
     overlay.state.borrow_mut().on_ctrl(false);
     assert_eq!(lit(&overlay), Some(button()));
+}
+
+/// The hint beside the pointer: its text and its semibold run's text.
+fn hint(overlay: &Overlay) -> Option<(String, Option<String>)> {
+    let state = overlay.state.borrow();
+    let (t, _) = state.session.as_ref().unwrap().hint.as_ref()?;
+    let bold = t
+        .bold
+        .map(|(a, b)| t.text[usize::from(a)..usize::from(b)].to_owned());
+    Some((t.text.to_string(), bold))
+}
+
+#[test]
+fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() {
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(
+        hint(&overlay),
+        Some((
+            "Window \u{203a} Pane \u{203a} Button".to_owned(),
+            Some("Pane".to_owned())
+        ))
+    );
+    // A long chain keeps the window, the picked level with its neighbours and the
+    // smallest; the rest is left out.
+    let level = |control| Zone {
+        rect: window(),
+        kind: ZoneKind::Part,
+        depth: 0,
+        control,
+    };
+    let mut chain = vec![Zone {
+        kind: ZoneKind::Window,
+        ..level(0)
+    }];
+    // Pane, Group, List, List item, Text, Image.
+    chain.extend([50_033, 50_026, 50_008, 50_007, 50_020, 50_006].map(level));
+    let (text, (a, b)) = breadcrumb(&chain, 3);
+    assert_eq!(
+        text,
+        "Window \u{203a} \u{2026} \u{203a} Group \u{203a} List \u{203a} List item \u{203a} \u{2026} \u{203a} Image"
+    );
+    assert_eq!(&text[usize::from(a)..usize::from(b)], "List");
+}
+
+#[test]
+fn zone_breadcrumb_goes_1_2_s_after_the_last_step_and_where_no_zone_is_lit() {
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    let shown = Instant::now();
+    overlay
+        .state
+        .borrow_mut()
+        .expire_hint(shown + CRUMB_SHOWS - Duration::from_millis(200));
+    assert!(hint(&overlay).is_some(), "still there before its time");
+    overlay.state.borrow_mut().expire_hint(shown + CRUMB_SHOWS);
+    assert_eq!(hint(&overlay), None, "gone 1.2 s after the step");
+    // Another step brings it back; leaving the window (nothing lit) takes it away.
+    assert!(overlay.state.borrow_mut().zone_wheel(-120));
+    assert!(hint(&overlay).is_some());
+    overlay.state.borrow_mut().on_move(at(1000, 650), false);
+    assert_eq!(hint(&overlay), None);
+}
+
+#[test]
+fn zone_scroll_hint_shows_on_a_rest_three_times_and_never_after_a_wheel_step() {
+    let timer_after = |o: &Overlay, ms: u64| {
+        o.state
+            .borrow_mut()
+            .on_loupe_timer(Instant::now() + Duration::from_millis(ms));
+    };
+    let rest = u64::try_from(ZONES_HINT_REST.as_millis()).unwrap();
+    for shown in 0..ZONES_HINT_TIMES {
+        let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
+        overlay.set_zones_hint_shown(shown);
+        overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+        timer_after(&overlay, rest - 200);
+        assert_eq!(hint(&overlay), None, "not before the rest");
+        timer_after(&overlay, rest + 100);
+        assert_eq!(hint(&overlay), Some((ZONES_HINT.to_owned(), None)));
+        assert_eq!(overlay.take_zones_hint_change(), Some(shown + 1));
+        // Once per capture.
+        overlay.state.borrow_mut().hide_hint();
+        overlay.state.borrow_mut().on_move(at(400, 400), false);
+        timer_after(&overlay, rest + 100);
+        assert_eq!(hint(&overlay), None);
+    }
+    // Shown three times: never again.
+    let mut done = overlay_with_zones(false, RectangleZones::Parts);
+    done.set_zones_hint_shown(ZONES_HINT_TIMES);
+    done.state.borrow_mut().on_move(ON_BUTTON, false);
+    timer_after(&done, rest + 100);
+    assert_eq!(hint(&done), None);
+    // A wheel step ends it for good: the count becomes 3 at once.
+    let mut fresh = overlay_with_zones(false, RectangleZones::Parts);
+    fresh.set_zones_hint_shown(0);
+    fresh.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert!(fresh.state.borrow_mut().zone_wheel(120));
+    assert_eq!(fresh.take_zones_hint_change(), Some(ZONES_HINT_TIMES));
 }

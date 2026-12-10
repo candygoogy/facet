@@ -119,6 +119,7 @@ unsafe extern "system" fn collect_child(h: HWND, data: LPARAM) -> BOOL {
             rect,
             kind: ZoneKind::Child,
             depth: 1,
+            control: 0,
         });
     }
     BOOL(1)
@@ -658,6 +659,7 @@ mod tests {
                 rect: at((i % 80) * 5, (i / 80) * 6, 4 + i % 3, 5),
                 kind: ZoneKind::Part,
                 depth: 2,
+                control: 0,
             })
             .collect();
         let start = Instant::now();

@@ -89,10 +89,14 @@ impl Client {
                 )
             };
             if offscreen.is_ok_and(|b| b.as_bool())
-                || control.is_ok_and(|c| c == UIA_ToolTipControlTypeId)
+                || control
+                    .as_ref()
+                    .is_ok_and(|c| *c == UIA_ToolTipControlTypeId)
             {
                 continue;
             }
+            // Only the type, for the breadcrumb's word: 0 (a plain "Part") when unread.
+            let control = control.map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
             let Ok(r) = rect else {
                 continue;
             };
@@ -110,6 +114,7 @@ impl Client {
                     rect,
                     kind: ZoneKind::Part,
                     depth: 2,
+                    control,
                 });
             }
         }

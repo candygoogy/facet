@@ -2292,6 +2292,28 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// The advance in pixels of `s` in `style` on one line, trailing spaces included: where
+    /// the next run of text starts. 0 when it cannot be measured (reported by
+    /// [`Painter::finish`]).
+    pub fn text_advance(&mut self, s: &str, style: &TextStyle) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        let Some(layout) = self.text_layout(s, style, f32::MAX, f32::MAX) else {
+            return 0.0;
+        };
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        // SAFETY: `metrics` is a live local the call fills in.
+        let measured = unsafe { layout.GetMetrics(&mut metrics) };
+        match measured {
+            Ok(()) => metrics.widthIncludingTrailingWhitespace,
+            Err(e) => {
+                self.fail(win("render: text_advance")(e));
+                0.0
+            }
+        }
+    }
+
     /// How many lines [`Painter::text_lines`] wraps `s` in `style` onto at `max_w` pixels
     /// wide, at most `max_lines`; 1 when it cannot be measured (reported by
     /// [`Painter::finish`]).

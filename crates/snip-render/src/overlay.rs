@@ -4830,10 +4830,12 @@ mod tests {
         let tip_a = Tooltip {
             text: std::borrow::Cow::Borrowed("Copy"),
             rect: rect(1200, 800, 1260, 828),
+            bold: None,
         };
         let tip_b = Tooltip {
             text: std::borrow::Cow::Borrowed("Save"),
             rect: rect(1300, 800, 1360, 828),
+            bold: None,
         };
         let backdrop = Backdrop::new(0.48);
         let fp = |tip: &Tooltip| {

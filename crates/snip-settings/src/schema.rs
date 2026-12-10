@@ -187,6 +187,10 @@ pub struct Screenshots {
     /// What a hover in Rectangle mode lights and a click takes: windows, their child windows
     /// and UI Automation parts (the default), windows and child windows only, or nothing.
     pub rectangle_zones: RectangleZones,
+    /// How many times the overlay has shown its "Scroll to pick a larger or smaller part"
+    /// hint over a zone with levels; it stops at 3, and sets 3 once the wheel has stepped a
+    /// level. Default 0. Not in the Settings window.
+    pub zones_hint_shown: u8,
 }
 
 impl Default for Screenshots {
@@ -214,6 +218,7 @@ impl Default for Screenshots {
             unified_overlay: false,
             magnetic_edges: false,
             rectangle_zones: RectangleZones::Parts,
+            zones_hint_shown: 0,
         }
     }
 }

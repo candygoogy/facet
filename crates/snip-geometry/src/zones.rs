@@ -27,6 +27,77 @@ pub struct Zone {
     /// How deep it sits: 0 for the top-level window. A [`ZoneTree`] sets it to the zone's
     /// nesting level by containment; sources fill in their own nesting as a hint.
     pub depth: u16,
+    /// A part's UI Automation ControlType id (`UIA_ButtonControlTypeId` is 50000); 0 for a
+    /// window or a child window. Only the type is kept, never the element's name or value.
+    pub control: u16,
+}
+
+impl Zone {
+    /// What the zone is, in plain English, for the breadcrumb the wheel shows: "Window",
+    /// "Pane" for a child window (UI Automation's word for a window inside a window), the
+    /// ControlType's name for a part ("Part" for one it does not know).
+    pub fn name(&self) -> &'static str {
+        match self.kind {
+            ZoneKind::Window => "Window",
+            ZoneKind::Child => "Pane",
+            ZoneKind::Part => control_type_name(self.control),
+        }
+    }
+}
+
+/// UI Automation's ControlType ids from 50000 (`UIA_ButtonControlTypeId`) to 50040
+/// (`UIA_AppBarControlTypeId`), in plain English.
+const CONTROL_TYPES: [&str; 41] = [
+    "Button",
+    "Calendar",
+    "Check box",
+    "Combo box",
+    "Edit",
+    "Link",
+    "Image",
+    "List item",
+    "List",
+    "Menu",
+    "Menu bar",
+    "Menu item",
+    "Progress bar",
+    "Radio button",
+    "Scroll bar",
+    "Slider",
+    "Spinner",
+    "Status bar",
+    "Tab bar",
+    "Tab item",
+    "Text",
+    "Tool bar",
+    "Tooltip",
+    "Tree",
+    "Tree item",
+    "Part",
+    "Group",
+    "Thumb",
+    "Data grid",
+    "Data item",
+    "Document",
+    "Split button",
+    "Window",
+    "Pane",
+    "Header",
+    "Header item",
+    "Table",
+    "Title bar",
+    "Separator",
+    "Semantic zoom",
+    "App bar",
+];
+
+/// The plain English name of UI Automation ControlType `id`; "Part" for one outside
+/// [`CONTROL_TYPES`] (and for Custom).
+fn control_type_name(id: u16) -> &'static str {
+    id.checked_sub(50_000)
+        .and_then(|i| CONTROL_TYPES.get(usize::from(i)))
+        .copied()
+        .unwrap_or("Part")
 }
 
 /// A node of the tree: the zone and its children, topmost last.
@@ -59,6 +130,7 @@ impl ZoneTree {
                 rect: window,
                 kind: ZoneKind::Window,
                 depth: 0,
+                control: 0,
             },
             children: Vec::new(),
         }];
@@ -283,6 +355,7 @@ mod tests {
             rect: r,
             kind,
             depth: 0,
+            control: 0,
         }
     }
 

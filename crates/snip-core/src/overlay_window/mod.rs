@@ -375,6 +375,9 @@ const EXTRACT_TIMER: usize = 0x534E_5845;
 const LOUPE_TIMER: usize = 0x534E_4C50;
 /// How long that hint shows.
 const HINT_SHOWS: Duration = Duration::from_secs(2);
+/// A hint's text, its semibold run ([`snip_render::Tooltip::bold`]), the monitor's scale
+/// and the text's measured width in pixels.
+type HintWidth = (String, Option<(u16, u16)>, u32, f32);
 /// Scan text's toast once text is copied: the QR chip's words for every text copy, so it tells from a capture's.
 const TEXT_COPIED: &str = QR_TEXT_COPIED;
 /// How far from a selection edge a handle can be grabbed, in DIPs.
@@ -1734,8 +1737,9 @@ struct State {
     /// The renderer's [`Renderer::generation`] the windows were made at: another one
     /// means their layers are on a lost device ([`Overlay::device`] makes them again).
     built_on: u64,
-    /// The widths of hints' texts, measured once per text and scale ([`State::hint_width`]).
-    hint_widths: Vec<(String, u32, f32)>,
+    /// The widths of hints' texts, measured once per text, semibold run and scale
+    /// ([`State::hint_width`]).
+    hint_widths: Vec<HintWidth>,
     layout: Layout,
     windows: Vec<Window>,
     session: Option<Session>,
@@ -1861,6 +1865,11 @@ struct State {
     /// Where the zones come from ([`zones`]); `None` until Core gives one, and in tests
     /// that bring none.
     zone_source: Option<Box<dyn ZoneProvider>>,
+    /// How many times the hint about the wheel over zones has shown (`[screenshots]
+    /// zones_hint_shown`).
+    zones_hint_shown: u8,
+    /// That count changed since Core last asked: its new value, for Core to write.
+    zones_hint_changed: Option<u8>,
     /// The lens's zoom as last chosen with Ctrl+wheel: kept while Facet runs, not written.
     lens_zoom: LensZoom,
     /// How many times the hint about Ctrl has shown (`[screenshots]
@@ -2081,6 +2090,8 @@ impl Overlay {
             magnetic_edges: false,
             rectangle_zones: RectangleZones::Parts,
             zone_source: None,
+            zones_hint_shown: 0,
+            zones_hint_changed: None,
             lens_zoom: LensZoom::X6,
             magnifier_hint_shown: 0,
             magnifier_hint_changed: None,
@@ -2631,6 +2642,18 @@ impl Overlay {
     /// Whether a zone source was given ([`Overlay::set_zone_source`]).
     pub(crate) fn has_zone_source(&self) -> bool {
         self.state.borrow().zone_source.is_some()
+    }
+
+    /// How many times the hint about the wheel over zones has shown, from the settings
+    /// (`[screenshots] zones_hint_shown`).
+    pub fn set_zones_hint_shown(&mut self, times: u8) {
+        self.state.borrow_mut().zones_hint_shown = times;
+    }
+
+    /// That hint's count, when it changed since the last call (it showed, or the wheel
+    /// stepped a level): for Core to write to the settings.
+    pub fn take_zones_hint_change(&mut self) -> Option<u8> {
+        self.state.borrow_mut().zones_hint_changed.take()
     }
 
     /// Whether Ctrl's lens slows the pointer to a quarter, from the settings
@@ -3225,7 +3248,7 @@ impl State {
         scales.dedup();
         for scale in scales {
             for text in [START_OVER_HINT, START_OVER_AGAIN_HINT] {
-                self.hint_width(text, scale);
+                self.hint_width(text, None, scale);
             }
         }
         Ok(())
