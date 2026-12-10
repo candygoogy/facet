@@ -421,6 +421,8 @@ pub(super) fn hide(hwnd: HWND, s: &PinState, animate: bool) {
         s.note(PinEvent::HoverLeave(s.id.get()));
     }
     sync_badge(hwnd, s);
+    // Its glow and lift settle now, so it comes back at rest.
+    sync_chrome(s);
     if let Some(c) = s.chrome.borrow().as_ref() {
         let _ = c.layer.close();
     }
@@ -1337,7 +1339,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             start_close(hwnd, s);
             Some(LRESULT(0))
         }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if !s.closing.get() => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if !s.closing.get() && !s.hidden.get() => {
             // Every unit counts: a smooth wheel or a touchpad moves less than a notch. The
             // thumb wheel's right and Shift+wheel's up make the pin more opaque; Ctrl+wheel
             // (a touchpad pinch comes as that) zooms; the wheel alone does nothing.
@@ -1365,7 +1367,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             reset_view(hwnd, s);
             Some(LRESULT(0))
         }
-        WM_CONTEXTMENU if !s.closing.get() => {
+        WM_CONTEXTMENU if !s.closing.get() && !s.hidden.get() => {
             // From the keyboard (Shift+F10, the menu key) the point is (-1, -1): the menu
             // opens near the pin's top-left corner.
             let at = screen_point(lp);
@@ -1381,6 +1383,8 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             s.note(PinEvent::ContextMenu { id, at });
             Some(LRESULT(0))
         }
+        // A hidden pin that kept the focus takes no key.
+        WM_KEYDOWN if s.hidden.get() => Some(LRESULT(0)),
         WM_KEYDOWN if !s.closing.get() => {
             let vk = wp.0 as u16;
             let step = if key_down(VK_SHIFT.0) {
