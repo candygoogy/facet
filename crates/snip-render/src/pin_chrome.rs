@@ -899,10 +899,11 @@ fn delayed(curve: CubicCurve, seconds: f64) -> CubicCurve {
     }
 }
 
-/// The label's life from `from` (its opacity now): up to 1 evenly over its share of
-/// [`motion::FAST_MS`], held [`LABEL_HOLD_MS`], then down to 0 evenly over
-/// [`motion::FAST_MS`]; with `animate` off, shown at once and gone at once after the hold.
-fn label_curve(from: f32, animate: bool) -> CubicCurve {
+/// The label's life: shown at once (it answers the wheel, notch by notch: a fade-in would
+/// lag the hand; the board's "shows at once"), held [`LABEL_HOLD_MS`] after the last
+/// change, then down to 0 evenly over [`motion::FAST_MS`], as tooltips go; with `animate`
+/// off, gone at once after the hold.
+fn label_curve(animate: bool) -> CubicCurve {
     let fast = motion::FAST_MS as f64 / 1000.0;
     let hold = LABEL_HOLD_MS as f64 / 1000.0;
     let piece = |begin: f64, constant: f32, linear: f32| CubicPiece {
@@ -919,16 +920,9 @@ fn label_curve(from: f32, animate: bool) -> CubicCurve {
             end: 0.0,
         };
     }
-    let rise = fast * f64::from(1.0 - from.clamp(0.0, 1.0));
-    let mut pieces = Vec::new();
-    if rise > 0.0 {
-        pieces.push(piece(0.0, from, ((1.0 - from) as f64 / rise) as f32));
-    }
-    pieces.push(piece(rise, 1.0, 0.0));
-    pieces.push(piece(rise + hold, 1.0, (-1.0 / fast) as f32));
     CubicCurve {
-        pieces,
-        duration: rise + hold + fast,
+        pieces: vec![piece(0.0, 1.0, 0.0), piece(hold, 1.0, (-1.0 / fast) as f32)],
+        duration: hold + fast,
         end: 0.0,
     }
 }
@@ -1513,7 +1507,7 @@ impl PinChrome {
             self.label_text.replace(text.to_string());
         }
         self.place_label(inside)?;
-        let curve = label_curve(self.label.now(), self.look.get().animate);
+        let curve = label_curve(self.look.get().animate);
         self.label.play(&self.device, curve)
     }
 
@@ -2136,16 +2130,13 @@ mod tests {
         assert_eq!(d.at(0.0), 0.0);
         assert!(d.at(0.02) > 0.6, "decelerate is mostly there early");
         assert_eq!(d.at(0.083), 1.0);
-        // The label: up over 167 ms, held 800 ms, gone 167 ms later.
-        let l = label_curve(0.0, true);
-        assert!((l.at(0.0835) - 0.5).abs() < 0.01);
-        assert_eq!(l.at(0.5), 1.0);
-        assert!((l.at(0.167 + 0.8 + 0.0835) - 0.5).abs() < 0.01);
+        // The label: shown at once, held 800 ms, gone 167 ms later, evenly.
+        let l = label_curve(true);
+        assert_eq!((l.at(0.0), l.at(0.5), l.at(0.79)), (1.0, 1.0, 1.0));
+        assert!((l.at(0.8 + 0.0835) - 0.5).abs() < 0.01);
         assert_eq!(l.at(2.0), 0.0);
-        // Shown again halfway in: the rise takes only what is left.
-        assert!((label_curve(0.5, true).duration - (0.0835 + 0.8 + 0.167)).abs() < 1e-3);
         // Animations off: at once, gone at once after the hold.
-        let off = label_curve(0.0, false);
+        let off = label_curve(false);
         assert_eq!((off.at(0.0), off.at(0.79), off.at(0.81)), (1.0, 1.0, 0.0));
         // The entrance on the motion table's normal; the badge lands a beat later.
         assert_eq!(LIFT_MS, 250);
