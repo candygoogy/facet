@@ -33,11 +33,14 @@ pub fn shortcut() -> impl Strategy<Value = Shortcut> {
 }
 
 pub fn general() -> impl Strategy<Value = General> {
-    any::<[bool; 3]>().prop_map(|[start_at_sign_in, tray_icon, first_run_done]| General {
-        start_at_sign_in,
-        tray_icon,
-        first_run_done,
-    })
+    any::<[bool; 4]>().prop_map(
+        |[start_at_sign_in, tray_icon, first_run_done, paused]| General {
+            start_at_sign_in,
+            tray_icon,
+            first_run_done,
+            paused,
+        },
+    )
 }
 
 pub fn shortcuts() -> impl Strategy<Value = Shortcuts> {

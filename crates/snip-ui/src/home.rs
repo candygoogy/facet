@@ -109,8 +109,7 @@ pub const NOT_RUNNING: &str = "Facet isn\u{2019}t running and couldn\u{2019}t be
 /// The paused InfoBar's title, message and action.
 pub const PAUSED_TITLE: &str = "Shortcuts paused";
 /// See [`PAUSED_TITLE`].
-pub const PAUSED_MESSAGE: &str =
-    "Facet\u{2019}s shortcuts are off until you resume them or Facet restarts.";
+pub const PAUSED_MESSAGE: &str = "Facet\u{2019}s shortcuts are off until you resume them.";
 /// "…": ends Core, as the tray menu's Quit Facet (the tray icon is off by default).
 pub const QUIT: &str = "Quit Facet";
 /// See [`PAUSED_TITLE`].

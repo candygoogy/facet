@@ -203,6 +203,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         start_at_sign_in => toml_bool,
         tray_icon => toml_bool,
         first_run_done => toml_bool,
+        paused => toml_bool,
     );
     diff_fields!(edits, "shortcuts", old.shortcuts, new.shortcuts;
         screenshot => toml_shortcut,
@@ -457,6 +458,7 @@ mod tests {
         new.general.start_at_sign_in = !old.general.start_at_sign_in;
         new.general.tray_icon = !old.general.tray_icon;
         new.general.first_run_done = !old.general.first_run_done;
+        new.general.paused = !old.general.paused;
         let alt_key: crate::Shortcut = "Ctrl+Alt+F10".parse().expect("a shortcut");
         new.shortcuts.screenshot = alt_key;
         new.shortcuts.record = alt_key;

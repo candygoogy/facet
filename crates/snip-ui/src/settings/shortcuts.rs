@@ -537,7 +537,7 @@ fn key_status(m: &Model) -> (bool, &'static str) {
     }
     match m.paused {
         None => (true, "Checking\u{2026}"),
-        Some(true) => (false, "Paused until resumed in General or Facet restarts"),
+        Some(true) => (false, "Paused until resumed in General"),
         Some(false)
             if Some(shortcut) == Which::Screenshot.default_shortcut()
                 && s.shortcuts.always_win_shift_s

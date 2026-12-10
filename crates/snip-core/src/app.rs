@@ -1889,6 +1889,8 @@ impl App {
             w
         });
 
+        // Pause outlasts a restart: Core starts paused when it was paused as it ended.
+        let paused = settings.general.paused;
         let mut app = App {
             tools: ToolMemory::new(
                 settings.screenshots.start_tool,
@@ -1898,7 +1900,7 @@ impl App {
             settings_path,
             settings,
             remembered: None,
-            paused: false,
+            paused,
             use_keys: keys,
             #[cfg(test)]
             ignore_system_closes: false,
@@ -5301,6 +5303,9 @@ impl App {
         if self.first_run_done {
             new.general.first_run_done = true;
         }
+        // Pause is Core's own state, written by Pause and Resume: the file's key only says
+        // how Core starts, so a file written again without it changes nothing.
+        new.general.paused = self.paused;
         if self.capture_in_progress() {
             // Settings the same as in use replace any that waited: the change was undone.
             let waits = new != self.settings;
@@ -5495,6 +5500,14 @@ impl App {
         }
         self.paused = paused;
         info!(paused, "pause");
+        // Remembered in the settings file (`[general] paused`), so it outlasts a restart.
+        self.remember(|s| s.general.paused = paused);
+        self.write_setting(
+            "general",
+            "paused",
+            if paused { "true" } else { "false" },
+            |s| s.general.paused == paused,
+        );
         if let Some(tray) = self.tray.as_mut() {
             tray.set_paused(paused);
         }

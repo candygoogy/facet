@@ -80,6 +80,7 @@ extractor_remove_line_breaks = false
             start_at_sign_in: false,
             tray_icon: true,
             first_run_done: true,
+            paused: false,
         },
         shortcuts: Shortcuts {
             screenshot: "Win+Shift+S".parse::<Shortcut>().unwrap(),
