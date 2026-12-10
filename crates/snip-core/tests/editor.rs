@@ -205,6 +205,28 @@ fn more_menu_opens_settings() {
     assert_eq!(e.take_requests(), vec![EditorRequest::OpenSettings]);
 }
 
+/// "Pin to screen" in More asks Core to pin the picture as it is; the window stays, and
+/// gives Core the picture and where it shows.
+#[test]
+fn more_menu_pins_the_picture() {
+    let e = hidden(pattern(400, 300));
+    click(&e, ControlId::More);
+    click(&e, ControlId::MorePin);
+    assert_eq!(e.take_requests(), vec![EditorRequest::Pin]);
+    assert!(e.is_open());
+    let src = e.pin_source().unwrap();
+    assert_eq!(
+        src.part,
+        Rect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300
+        }
+    );
+    assert!(src.shown.width() > 0 && src.shown.height() > 0);
+}
+
 /// A folder of this test program's own under cargo's temporary folder (never C:'s temp).
 fn scratch(tag: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("snip-editor-{tag}"));

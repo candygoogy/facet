@@ -1669,6 +1669,11 @@ pub struct App {
     tray: Option<Box<dyn TrayIcon>>,
     /// The tray icon's menu, while it is open or closing.
     tray_menu: Option<TrayMenuWindow>,
+    /// A pin's right-click menu, while open: the pin, and the menu (the tray menu's window
+    /// and design).
+    pin_menu: Option<(PinId, TrayMenuWindow)>,
+    /// The pin menu's window, kept hidden between uses.
+    pin_menu_slot: HostSlot,
     /// Its window, hidden while it waits for the next opening.
     tray_menu_slot: HostSlot,
     system: Rc<RefCell<System>>,
@@ -1918,6 +1923,8 @@ impl App {
             tray: None,
             tray_menu: None,
             tray_menu_slot: HostSlot::default(),
+            pin_menu: None,
+            pin_menu_slot: HostSlot::default(),
             system,
             events,
             mailbox,
@@ -2611,6 +2618,12 @@ impl App {
                 push_unique(h);
             }
         }
+        if let Some(handles) = self.pin_menu.as_ref().and_then(|m| m.1.frame_waits()) {
+            active = true;
+            for h in handles {
+                push_unique(h);
+            }
+        }
         for h in self.editors.iter().filter_map(Editor::frame_waits) {
             active = true;
             push_unique(h);
@@ -2711,6 +2724,12 @@ impl App {
             menu.on_frame(signalled);
             if !menu.is_open() {
                 self.tray_menu = None;
+            }
+        }
+        if let Some((_, menu)) = &self.pin_menu {
+            menu.on_frame(signalled);
+            if !menu.is_open() {
+                self.pin_menu = None;
             }
         }
         for editor in &self.editors {
@@ -2856,6 +2875,8 @@ impl App {
         self.waiting = Waiting::default();
         // Destroys their windows.
         self.tray_menu = None;
+        self.pin_menu = None;
+        self.pin_menu_slot.borrow_mut().take();
         self.toast_slot.borrow_mut().take();
         self.card_slot.borrow_mut().take();
         self.tray_menu_slot.borrow_mut().take();
@@ -2948,6 +2969,7 @@ impl App {
             || self.preview.as_ref().is_some_and(Preview::is_open)
             || self.toast.as_ref().is_some_and(Toast::is_open)
             || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
+            || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
             || self.recorder.active()
     }
 
@@ -3019,14 +3041,20 @@ impl App {
         }
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
-        // The pins' pictures were on the old device.
-        if self.pins.count() > 0 {
-            warn!(
-                pins = self.pins.count(),
-                "pin: the graphics device was lost; pins closed"
-            );
+        // The pins' pictures were on the old device: each is made again from its PNG.
+        self.pin_menu = None;
+        if self.pins.count() > 0
+            && let Some(renderer) = self.renderer.clone()
+        {
+            let (made, closed) = self.pins.rebuild(&renderer);
+            if !closed.is_empty() {
+                warn!(
+                    made,
+                    closed = closed.len(),
+                    "pin: the graphics device was lost; pins without a picture yet closed"
+                );
+            }
         }
-        self.pins.drop_all();
         for e in &self.editors {
             e.follow_device();
         }
@@ -3130,6 +3158,7 @@ impl App {
             .collect();
         for (i, r) in requests {
             match r {
+                EditorRequest::Pin => self.pin_from_editor(i),
                 EditorRequest::OpenFolder => {
                     if let Err(e) = self.screenshots_folder().and_then(|f| open_folder(&f)) {
                         warn!("editor: cannot open the screenshots folder: {e}");
@@ -3971,6 +4000,7 @@ impl App {
         // capture's toast replaces it anyway. An open tray menu goes at once.
         self.toast = None;
         self.tray_menu = None;
+        self.pin_menu = None;
         self.waiting.toast = None;
         if let Some(monitor) = instant_game_record_monitor(
             start,
@@ -5389,18 +5419,7 @@ impl App {
             FilePlan::Cannot(reason) => warn!("capture: pinned, not saved: {reason}"),
             FilePlan::Nothing | FilePlan::AskWhere => {}
         }
-        let mb = self.mailbox.clone();
-        let spawned = std::thread::Builder::new()
-            .name("snip-pin-png".into())
-            .spawn(move || {
-                let png = snip_output::encode_png(&bitmap);
-                mb.send(Event::Call(Box::new(move |app: &mut App| {
-                    app.pins.set_png(pin, png);
-                })));
-            });
-        if let Err(e) = spawned {
-            warn!("pin: cannot encode its picture: {e}");
-        }
+        self.encode_pin_png(pin, bitmap);
     }
 
     /// Settles the pins' closes and hands their events on; makes a new spare pin window
@@ -5420,10 +5439,259 @@ impl App {
         }
     }
 
-    /// What happened to a pin. The pin settles its own input (drag, zoom, opacity, close);
-    /// its chrome and menu answer here.
+    /// What happened to a pin. The pin settles its own input (drag, zoom, opacity, close,
+    /// its close button); its chrome is made on its first hover, its label shows its zoom
+    /// and opacity, and its menu and keys answer here.
     fn on_pin_event(&mut self, event: PinEvent) {
         debug!(?event, "pin");
+        let renderer = self.renderer.clone();
+        match event {
+            PinEvent::HoverEnter(id) | PinEvent::DpiChanged { id, .. } => {
+                if let Some(r) = &renderer {
+                    self.pins.show_chrome(r, id);
+                }
+            }
+            PinEvent::Zoomed { id, zoom, .. } => {
+                if let Some(r) = &renderer {
+                    let percent = (zoom * 100.0).round() as u32;
+                    self.pins.show_label(r, id, &format!("{percent}%"));
+                }
+            }
+            PinEvent::Opacity { id, percent } => {
+                if let Some(r) = &renderer {
+                    self.pins.show_label(r, id, &format!("Opacity {percent}%"));
+                }
+            }
+            PinEvent::ContextMenu { id, at } => self.open_pin_menu(id, at),
+            PinEvent::Key { id, vk, ctrl, .. } => {
+                if let Some(action) = pin_key(vk, ctrl) {
+                    self.on_pin_action(id, action);
+                }
+            }
+            PinEvent::Closing(id) => {
+                if self.pin_menu.as_ref().is_some_and(|m| m.0 == id) {
+                    self.pin_menu = None;
+                }
+            }
+            PinEvent::HoverLeave(_)
+            | PinEvent::Focus { .. }
+            | PinEvent::Moved { .. }
+            | PinEvent::Closed(_) => {}
+        }
+    }
+
+    /// Opens pin `id`'s menu at `at` (the pointer, or its corner from the keyboard).
+    fn open_pin_menu(&mut self, id: PinId, at: Point) {
+        self.pin_menu = None;
+        let Some(renderer) = self.renderer.clone() else {
+            return;
+        };
+        let content = snip_render::TrayMenuContent {
+            pin_opacity: Some(self.pins.opacity(id).unwrap_or(100)),
+            ..Default::default()
+        };
+        let mb = self.mailbox.clone();
+        let opened = TrayMenuWindow::open(
+            &renderer,
+            &self.pin_menu_slot,
+            at,
+            None,
+            content,
+            move |item, opacity| {
+                if let Some(action) = pin_menu_action(item, opacity) {
+                    mb.send(Event::Call(Box::new(move |app: &mut App| {
+                        app.on_pin_action(id, action);
+                    })));
+                }
+            },
+        );
+        match opened {
+            Ok(menu) => self.pin_menu = Some((id, menu)),
+            Err(e) => warn!("pin: cannot open its menu: {e}"),
+        }
+    }
+
+    /// Does `action` to pin `id`, from its menu or its keys.
+    fn on_pin_action(&mut self, id: PinId, action: PinAction) {
+        match action {
+            PinAction::Copy => self.copy_pin(id),
+            PinAction::SaveAs => self.save_pin_as(id),
+            PinAction::Edit => self.edit_pin(id),
+            PinAction::Zoom100 => self.pins.set_zoom(id, 1.0),
+            PinAction::ZoomBy(n) => self.pins.zoom_by(id, n),
+            PinAction::Opacity(percent) => self.pins.set_opacity(id, percent),
+            PinAction::Close => self.pins.close(id),
+            PinAction::CloseAll => self.close_all_pins(),
+            PinAction::Menu => {
+                if let Some(r) = self.pins.rect(id) {
+                    self.open_pin_menu(
+                        id,
+                        Point {
+                            x: r.left + 12,
+                            y: r.top + 12,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// The pin's picture, decoded from its PNG; `None` (and a note in the log) while the
+    /// PNG has not come yet.
+    fn pin_picture(&self, id: PinId) -> Option<(Arc<Vec<u8>>, Rect)> {
+        let png = self.pins.png(id);
+        if png.is_none() {
+            warn!(pin = id.0, "pin: its picture is not ready yet");
+        }
+        Some((png?, self.pins.rect(id)?))
+    }
+
+    /// "Copy": the pin's picture to the clipboard, decoded off this thread; the top toast
+    /// says "Copied to clipboard" (a pin has no bar to say it under).
+    fn copy_pin(&mut self, id: PinId) {
+        let Some((png, area)) = self.pin_picture(id) else {
+            return;
+        };
+        let mb = self.mailbox.clone();
+        let spawned = std::thread::Builder::new()
+            .name("snip-pin-copy".into())
+            .spawn(move || {
+                let copied = snip_output::encode::decode_png(&png)
+                    .is_some_and(|b| snip_output::copy_image(Arc::new(b)).is_ok());
+                mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    let says = if copied {
+                        ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED)
+                    } else {
+                        ToastSays::Say(
+                            snip_render::ToastKind::Problem,
+                            crate::record_flow::COPY_FAILED_TITLE,
+                        )
+                    };
+                    app.show_toast(area, says);
+                })));
+            });
+        if let Err(e) = spawned {
+            warn!("pin: cannot copy: {e}");
+        }
+    }
+
+    /// "Save as": asks where, then saves the pin's picture there.
+    fn save_pin_as(&mut self, id: PinId) {
+        let Some((png, _)) = self.pin_picture(id) else {
+            return;
+        };
+        let suggested = file_name(
+            Kind::Screenshot,
+            local_now(),
+            extension(self.settings.screenshots.format),
+        );
+        let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) else {
+            return;
+        };
+        let Some(bitmap) = snip_output::encode::decode_png(&png) else {
+            warn!("pin: cannot read its picture back");
+            return;
+        };
+        self.save_pin_job(Arc::new(bitmap), SaveTarget::Exact(path), format);
+    }
+
+    /// Hands `bitmap` to the saving thread for `target`, as no capture: its answer only
+    /// goes to the log.
+    fn save_pin_job(&mut self, bitmap: Arc<Bitmap>, target: SaveTarget, format: ImageFormat) {
+        if self.saver.is_none() {
+            self.saver = SaveWorker::start(self.mailbox.clone());
+        }
+        let job = SaveJob {
+            capture: PIN_SAVE,
+            bitmap,
+            target,
+            format,
+        };
+        let sent = self
+            .saver
+            .as_ref()
+            .and_then(|s| s.jobs.as_ref())
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        if !sent {
+            warn!("pin: not saved: the saving thread cannot start");
+        }
+    }
+
+    /// "Open in editor": the pin's picture in a new editor window, near the pin; the pin
+    /// stays.
+    fn edit_pin(&mut self, id: PinId) {
+        let Some((png, area)) = self.pin_picture(id) else {
+            return;
+        };
+        let Some(bitmap) = snip_output::encode::decode_png(&png) else {
+            warn!("pin: cannot read its picture back");
+            return;
+        };
+        if let Err(e) = self.open_editor(Arc::new(bitmap), None, Some(area)) {
+            warn!("pin: cannot open the editor: {e}");
+        }
+    }
+
+    /// "Pin to screen" in editor `i` (its More menu, Ctrl+T): its picture as it is now,
+    /// drawing and crop in, pinned at 100 % centred where the editor shows it, growing out
+    /// of the editor's view; the editor stays. The PNG follows from a read-back.
+    fn pin_from_editor(&mut self, i: usize) {
+        let Some(src) = self.editors.get(i).and_then(Editor::pin_source) else {
+            return;
+        };
+        let Some(renderer) = self.renderer.clone() else {
+            return;
+        };
+        let size = src.part.size();
+        let at = Point {
+            x: (src.shown.left + src.shown.right) / 2 - size.w as i32 / 2,
+            y: (src.shown.top + src.shown.bottom) / 2 - size.h as i32 / 2,
+        };
+        let region = Region::Rect(src.part);
+        let parts = [(&src.image, Point { x: 0, y: 0 })];
+        let pinned = self.pins.pin_at(
+            &renderer,
+            &parts,
+            Some(&src.drawing),
+            &region,
+            at,
+            Some(src.shown),
+        );
+        let id = match pinned {
+            Ok(id) => id,
+            Err(e) => {
+                error!("editor: cannot pin the picture: {e}");
+                return;
+            }
+        };
+        info!(pin = id.0, "editor: pinned");
+        match snip_render::flatten_image(
+            &renderer,
+            &src.picture,
+            &src.image,
+            &src.drawing,
+            Point { x: 0, y: 0 },
+            &region,
+        ) {
+            Ok(bitmap) => self.encode_pin_png(id, Arc::new(bitmap)),
+            Err(e) => warn!("pin: no PNG for its menu: {e}"),
+        }
+    }
+
+    /// Encodes the pin's PNG on a worker thread, for its menu's actions.
+    fn encode_pin_png(&mut self, pin: PinId, bitmap: Arc<Bitmap>) {
+        let mb = self.mailbox.clone();
+        let spawned = std::thread::Builder::new()
+            .name("snip-pin-png".into())
+            .spawn(move || {
+                let png = snip_output::encode_png(&bitmap);
+                mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    app.pins.set_png(pin, png);
+                })));
+            });
+        if let Err(e) = spawned {
+            warn!("pin: cannot encode its picture: {e}");
+        }
     }
 
     /// Lets go of the last picture once its preview is gone (and none waits to show) and
@@ -5619,14 +5887,16 @@ impl App {
             return;
         }
         let mb = self.mailbox.clone();
+        let mut content = crate::tray_menu::menu_content(&self.settings, self.paused);
+        content.pins = self.pins.count();
         let opened = TrayMenuWindow::open(
             &overlay.renderer(),
             &self.tray_menu_slot,
             at,
             icon,
-            crate::tray_menu::menu_content(&self.settings, self.paused),
-            move |item| {
-                mb.send(Event::TrayMenu(match item {
+            content,
+            move |item, _| {
+                let command = match item {
                     TrayItem::Shortcuts => TrayCommand::PauseToggle,
                     TrayItem::NewScreenshot => TrayCommand::New,
                     TrayItem::NewRecording => TrayCommand::Record,
@@ -5634,7 +5904,14 @@ impl App {
                     TrayItem::OpenFacet => TrayCommand::Home,
                     TrayItem::Settings => TrayCommand::Settings,
                     TrayItem::Quit => TrayCommand::Quit,
-                }));
+                    TrayItem::ClosePins => {
+                        mb.send(Event::Call(Box::new(|app: &mut App| app.close_all_pins())));
+                        return;
+                    }
+                    // The pin menu's rows: never in the tray menu.
+                    _ => return,
+                };
+                mb.send(Event::TrayMenu(command));
             },
         );
         match opened {
@@ -6337,6 +6614,61 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         // SAFETY: the default handling with the message's own arguments.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
+}
+
+/// The capture number a pin's "Save as" goes to the saving thread with: no capture's.
+const PIN_SAVE: u64 = u64::MAX;
+
+/// What a pin's menu or keys ask of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinAction {
+    /// Copy (Ctrl+C).
+    Copy,
+    /// Save as (Ctrl+S).
+    SaveAs,
+    /// Open in editor.
+    Edit,
+    /// Zoom 100% (Ctrl+0).
+    Zoom100,
+    /// Zoom in or out this many steps (Ctrl+plus, Ctrl+minus).
+    ZoomBy(i32),
+    /// The opacity, in percent (the menu's slider).
+    Opacity(u8),
+    /// Close.
+    Close,
+    /// Close all pins.
+    CloseAll,
+    /// Open the pin's menu (the menu key).
+    Menu,
+}
+
+/// What the pin menu's row `item` does, with the menu's opacity `opacity` then.
+fn pin_menu_action(item: TrayItem, opacity: Option<u8>) -> Option<PinAction> {
+    Some(match item {
+        TrayItem::PinCopy => PinAction::Copy,
+        TrayItem::PinSaveAs => PinAction::SaveAs,
+        TrayItem::PinEdit => PinAction::Edit,
+        TrayItem::PinZoom100 => PinAction::Zoom100,
+        TrayItem::PinOpacity => PinAction::Opacity(opacity?),
+        TrayItem::PinClose => PinAction::Close,
+        TrayItem::PinCloseAll | TrayItem::ClosePins => PinAction::CloseAll,
+        _ => return None,
+    })
+}
+
+/// What key `vk` (with Ctrl or not) does on a focused pin; Esc it handles itself.
+fn pin_key(vk: u16, ctrl: bool) -> Option<PinAction> {
+    Some(match (vk, ctrl) {
+        // C, S; 0 and VK_NUMPAD0; VK_OEM_PLUS and VK_ADD; VK_OEM_MINUS and VK_SUBTRACT.
+        (0x43, true) => PinAction::Copy,
+        (0x53, true) => PinAction::SaveAs,
+        (0x30 | 0x60, true) => PinAction::Zoom100,
+        (0xBB | 0x6B, true) => PinAction::ZoomBy(1),
+        (0xBD | 0x6D, true) => PinAction::ZoomBy(-1),
+        // VK_APPS, the menu key.
+        (0x5D, _) => PinAction::Menu,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -8275,5 +8607,32 @@ enabled = false
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pin menu's rows and a focused pin's keys map to their actions.
+    #[test]
+    fn pin_menu_rows_and_keys_map_to_actions() {
+        assert_eq!(
+            pin_menu_action(TrayItem::PinCopy, Some(100)),
+            Some(PinAction::Copy)
+        );
+        assert_eq!(
+            pin_menu_action(TrayItem::PinOpacity, Some(60)),
+            Some(PinAction::Opacity(60))
+        );
+        assert_eq!(
+            pin_menu_action(TrayItem::PinCloseAll, None),
+            Some(PinAction::CloseAll)
+        );
+        assert_eq!(
+            pin_menu_action(TrayItem::PinZoom100, None),
+            Some(PinAction::Zoom100)
+        );
+        assert_eq!(pin_menu_action(TrayItem::Settings, None), None);
+        assert_eq!(pin_key(u16::from(b'C'), true), Some(PinAction::Copy));
+        assert_eq!(pin_key(u16::from(b'S'), true), Some(PinAction::SaveAs));
+        assert_eq!(pin_key(u16::from(b'0'), true), Some(PinAction::Zoom100));
+        assert_eq!(pin_key(0xBB, true), Some(PinAction::ZoomBy(1)));
+        assert_eq!(pin_key(u16::from(b'C'), false), None);
     }
 }

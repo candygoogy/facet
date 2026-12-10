@@ -5,6 +5,11 @@
 //! once recording exists) and Text extractor (only with text recognition on), each with its
 //! keys as small flat keycaps, dimmed while paused; then Open Facet, Settings and Quit.
 //!
+//! The same menu, opened on a pinned picture (Pin to screen), is the pin menu
+//! ([`TrayMenuContent::pin_opacity`]): Copy, Save as, Open in editor; Zoom 100% and an
+//! Opacity slider row; Close and Close all pins, each with its keys as keycaps. While pins
+//! exist the tray menu also offers "Close all pins (N)".
+//!
 //! Layout and input handling are pure and in the window's own pixels (its top-left is
 //! 0, 0); [`place_tray_menu`] says where the window goes. Painting takes a [`Painter`] on
 //! the window's swap chain, over Windows' material ([`Surface`]).
@@ -12,11 +17,16 @@
 use snip_geometry::design::{keycap, menu};
 use snip_geometry::{Point, Rect, RectF, Size, dip_to_px};
 
+use std::borrow::Cow;
+
 use super::ControlState;
+use super::flyout::{slider_parts, thumb_centre_px};
+use super::looks::thumb_centre_dip;
 use super::paint::{
     SWITCH_TRACK_DIP, SwitchLook, acrylic_layers, fade, glyph, keycap_width,
-    mix as mix_premultiplied, paint_keycap, paint_switch, theme,
+    mix as mix_premultiplied, paint_keycap, paint_slider, paint_switch, theme,
 };
+use super::slider::Slider;
 use crate::controls::preview::Surface;
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::Image;
@@ -38,6 +48,22 @@ pub enum TrayItem {
     Settings,
     /// "Quit Facet".
     Quit,
+    /// "Close all pins (N)", while pictures are pinned to the screen.
+    ClosePins,
+    /// The pin menu's "Copy" (Ctrl+C).
+    PinCopy,
+    /// The pin menu's "Save as" (Ctrl+S).
+    PinSaveAs,
+    /// The pin menu's "Open in editor".
+    PinEdit,
+    /// The pin menu's "Zoom 100%" (Ctrl+0).
+    PinZoom100,
+    /// The pin menu's opacity slider row, 20 % to 100 % in steps of 10.
+    PinOpacity,
+    /// The pin menu's "Close" (Esc).
+    PinClose,
+    /// The pin menu's "Close all pins".
+    PinCloseAll,
 }
 
 impl TrayItem {
@@ -51,6 +77,13 @@ impl TrayItem {
             TrayItem::OpenFacet => "Open Facet",
             TrayItem::Settings => "Settings",
             TrayItem::Quit => "Quit Facet",
+            TrayItem::ClosePins | TrayItem::PinCloseAll => "Close all pins",
+            TrayItem::PinCopy => "Copy",
+            TrayItem::PinSaveAs => "Save as",
+            TrayItem::PinEdit => "Open in editor",
+            TrayItem::PinZoom100 => "Zoom 100%",
+            TrayItem::PinOpacity => "Opacity",
+            TrayItem::PinClose => "Close",
         }
     }
 
@@ -69,6 +102,16 @@ impl TrayItem {
             TrayItem::Settings => '\u{E713}',
             // Power button.
             TrayItem::Quit => '\u{E7E8}',
+            // Unpin.
+            TrayItem::ClosePins | TrayItem::PinCloseAll => '\u{E77A}',
+            // The editor's glyphs for the same commands.
+            TrayItem::PinCopy => '\u{E8C8}',
+            TrayItem::PinSaveAs => '\u{E792}',
+            TrayItem::PinEdit => '\u{E70F}',
+            TrayItem::PinZoom100 => '\u{E71E}',
+            // A half-filled sun: how much shows.
+            TrayItem::PinOpacity => '\u{E793}',
+            TrayItem::PinClose => '\u{E711}',
         }
     }
 }
@@ -89,6 +132,12 @@ pub struct TrayMenuContent {
     pub record_keys: Vec<String>,
     /// The Text extractor's key's parts.
     pub text_keys: Vec<String>,
+    /// How many pictures are pinned: the tray menu offers "Close all pins (N)" while there
+    /// are any.
+    pub pins: usize,
+    /// `Some`: this is the pin menu, of a pin at this opacity (percent), not the tray
+    /// menu.
+    pub pin_opacity: Option<u8>,
 }
 
 /// A key the menu handles while it has the keyboard.
@@ -108,6 +157,10 @@ pub enum TrayKey {
     Space,
     /// Closes the menu.
     Escape,
+    /// On the opacity row: one step less.
+    Left,
+    /// On the opacity row: one step more.
+    Right,
 }
 
 /// What the menu did with a key or a click.
@@ -118,7 +171,8 @@ pub enum TrayResponse {
     /// Its look changed: paint it again.
     Changed,
     /// A row was picked. The switch has already turned over ([`TrayMenuContent::paused`]),
-    /// and the menu stays open for it; any other row closes the menu.
+    /// and the menu stays open for it, as for the opacity row, whose new value is in
+    /// [`TrayMenuContent::pin_opacity`]; any other row closes the menu.
     Picked(TrayItem),
     /// Esc: close the menu.
     Close,
@@ -141,6 +195,10 @@ pub struct TrayMenu {
     pub highlight: Option<TrayItem>,
     /// The row the main button went down on, while it is held.
     pub pressed: Option<TrayItem>,
+    /// The pin menu's opacity slider, in tens of percent (2 to 10).
+    pub opacity: Option<Slider>,
+    /// The opacity slider's thumb is held.
+    pub dragging: bool,
 }
 
 // Sizes in DIPs: the menu family's ([`menu`]): 292 wide, 4 of padding, a 52-DIP header with
@@ -163,6 +221,13 @@ const ITEM_LABEL: f32 = menu::LABEL;
 const CAPS_INSET: f32 = menu::RIGHT;
 /// The switch, as the overlay's switch rows have it ([`paint_switch`]).
 const SWITCH: (f32, f32) = SWITCH_TRACK_DIP;
+/// The pin menu's opacity row: the slider's width, the value's width at its right and the
+/// space between them, the thumb, the track.
+const OPACITY_SLIDER: f32 = 96.0;
+const OPACITY_VALUE: f32 = 36.0;
+const OPACITY_GAP: f32 = 8.0;
+const OPACITY_THUMB: f32 = 20.0;
+const OPACITY_TRACK: f32 = 4.0;
 /// Space between the icon and the menu, in DIPs.
 pub const TRAY_MENU_GAP_DIP: f32 = 8.0;
 /// The menu's name, the app's.
@@ -179,6 +244,9 @@ pub fn tray_status_line(paused: bool) -> &'static str {
 
 /// Lays out the menu of `content` at `scale_percent`.
 pub fn tray_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
+    if content.pin_opacity.is_some() {
+        return pin_menu(content, scale_percent);
+    }
     let px = |dip: f32| dip_to_px(dip, scale_percent);
     let width = px(WIDTH);
     let (left, right) = (px(PAD), width - px(PAD));
@@ -213,7 +281,12 @@ pub fn tray_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
         first.push(TrayItem::TextExtractor);
     }
     let last = vec![TrayItem::OpenFacet, TrayItem::Settings, TrayItem::Quit];
-    for (group, items) in [first, last].into_iter().enumerate() {
+    let mut groups = vec![first];
+    if content.pins > 0 {
+        groups.push(vec![TrayItem::ClosePins]);
+    }
+    groups.push(last);
+    for (group, items) in groups.into_iter().enumerate() {
         if group > 0 {
             y -= px(ITEM_GAP);
             divider(&mut y);
@@ -235,10 +308,135 @@ pub fn tray_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
         dividers,
         highlight: None,
         pressed: None,
+        opacity: None,
+        dragging: false,
+    }
+}
+
+/// The pin menu of `content` (its [`TrayMenuContent::pin_opacity`] set) at
+/// `scale_percent`: the "…" menu's width, three groups of rows, no header.
+fn pin_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
+    use TrayItem::*;
+    let px = |dip: f32| dip_to_px(dip, scale_percent);
+    let width = px(menu::MORE_WIDTH);
+    let (left, right) = (px(PAD), width - px(PAD));
+    let mut rows = Vec::new();
+    let mut dividers = Vec::new();
+    let mut y = px(PAD);
+    let groups = [
+        vec![PinCopy, PinSaveAs, PinEdit],
+        vec![PinZoom100, PinOpacity],
+        vec![PinClose, PinCloseAll],
+    ];
+    for (group, items) in groups.into_iter().enumerate() {
+        if group > 0 {
+            y += px(DIVIDER_GAP) - px(ITEM_GAP);
+            let line = px(1.0).max(1);
+            dividers.push(Rect {
+                left: 0,
+                top: y,
+                right: width,
+                bottom: y + line,
+            });
+            y += line + px(DIVIDER_GAP);
+        }
+        for item in items {
+            rows.push((
+                item,
+                Rect {
+                    left,
+                    top: y,
+                    right,
+                    bottom: y + px(ITEM),
+                },
+            ));
+            y += px(ITEM) + px(ITEM_GAP);
+        }
+    }
+    y += px(PAD) - px(ITEM_GAP);
+    let opacity = rows.iter().find(|r| r.0 == PinOpacity).map(|&(_, r)| {
+        let value_left = r.right - px(CAPS_INSET) - px(OPACITY_VALUE);
+        let thumb = px(OPACITY_THUMB);
+        let slider_right = value_left - px(OPACITY_GAP) - thumb / 2;
+        let slider_left = value_left - px(OPACITY_GAP) - px(OPACITY_SLIDER) + thumb / 2;
+        let cy = (r.top + r.bottom) / 2;
+        let track = Rect {
+            left: slider_left,
+            top: cy - px(OPACITY_TRACK) / 2,
+            right: slider_right,
+            bottom: cy - px(OPACITY_TRACK) / 2 + px(OPACITY_TRACK),
+        };
+        let tens = f32::from(content.pin_opacity.unwrap_or(100)) / 10.0;
+        Slider::new(track, thumb, 2.0, 10.0, tens)
+    });
+    TrayMenu {
+        content,
+        scale_percent,
+        size: Size {
+            w: u32::try_from(width).unwrap_or(1),
+            h: u32::try_from(y).unwrap_or(1),
+        },
+        rows,
+        dividers,
+        highlight: None,
+        pressed: None,
+        opacity,
+        dragging: false,
     }
 }
 
 impl TrayMenu {
+    /// What row `item` says, and what Narrator reads for it: "Close all pins (3)" in the
+    /// tray menu.
+    pub fn label(&self, item: TrayItem) -> Cow<'static, str> {
+        match item {
+            TrayItem::ClosePins => Cow::Owned(format!("Close all pins ({})", self.content.pins)),
+            _ => Cow::Borrowed(item.label()),
+        }
+    }
+
+    /// The pin menu's opacity now, in percent.
+    pub fn pin_opacity(&self) -> Option<u8> {
+        self.content.pin_opacity
+    }
+
+    /// Where the opacity slider takes the pointer: its track and the thumb's reach either
+    /// side, the thumb's height across.
+    fn on_slider(&self, p: Point) -> bool {
+        self.opacity.is_some_and(|s| {
+            let half = (s.thumb.right - s.thumb.left) / 2;
+            Rect {
+                left: s.track.left - half,
+                top: s.thumb.top,
+                right: s.track.right + half,
+                bottom: s.thumb.bottom,
+            }
+            .contains(p)
+        })
+    }
+
+    /// The opacity slider to `tens` (2 to 10): `Picked(PinOpacity)` when it changed.
+    fn set_opacity(&mut self, tens: f32) -> TrayResponse {
+        let Some(s) = self.opacity.as_mut() else {
+            return TrayResponse::None;
+        };
+        let before = s.value;
+        s.set_value(tens);
+        if s.value == before {
+            return TrayResponse::None;
+        }
+        self.content.pin_opacity = Some((s.value * 10.0).round() as u8);
+        TrayResponse::Picked(TrayItem::PinOpacity)
+    }
+
+    /// The pointer moved to `p` with the main button held on the opacity slider: the
+    /// thumb follows it.
+    pub fn drag(&mut self, p: Point) -> TrayResponse {
+        match self.opacity {
+            Some(s) if self.dragging => self.set_opacity(s.value_at(p.x)),
+            _ => TrayResponse::None,
+        }
+    }
     /// How row `item` looks now: pressed, lit (under the pointer or chosen with the
     /// arrow keys) or at rest.
     pub fn row_state(&self, item: TrayItem) -> ControlState {
@@ -279,6 +477,17 @@ impl TrayMenu {
     pub fn press(&mut self, p: Point) -> TrayResponse {
         let hit = self.hit(p);
         self.highlight = hit;
+        if hit == Some(TrayItem::PinOpacity) {
+            // The slider row is never pressed as a whole: its thumb is taken.
+            if !self.on_slider(p) {
+                return TrayResponse::Changed;
+            }
+            self.dragging = true;
+            return match self.drag(p) {
+                TrayResponse::None => TrayResponse::Changed,
+                r => r,
+            };
+        }
         if self.pressed == hit {
             return TrayResponse::None;
         }
@@ -289,6 +498,9 @@ impl TrayMenu {
     /// The main button came up at `p`: picks the row it went down on, if it is still under
     /// the pointer.
     pub fn release(&mut self, p: Point) -> TrayResponse {
+        if std::mem::take(&mut self.dragging) {
+            return TrayResponse::Changed;
+        }
         let Some(pressed) = self.pressed.take() else {
             return TrayResponse::None;
         };
@@ -310,16 +522,30 @@ impl TrayMenu {
             .and_then(|h| self.rows.iter().position(|(i, _)| *i == h));
         let to = match key {
             TrayKey::Escape => return TrayResponse::Close,
+            TrayKey::Left | TrayKey::Right => {
+                return match (self.highlight, self.opacity) {
+                    (Some(TrayItem::PinOpacity), Some(s)) => {
+                        self.set_opacity(s.step(if key == TrayKey::Left { -1 } else { 1 }))
+                    }
+                    _ => TrayResponse::None,
+                };
+            }
             TrayKey::Enter | TrayKey::Space => {
                 return match self.highlight {
+                    // The slider row has nothing to pick: its arrows set it.
+                    Some(TrayItem::PinOpacity) => TrayResponse::None,
                     Some(item) => self.pick(item),
                     None => TrayResponse::None,
                 };
             }
             TrayKey::Home => 0,
             TrayKey::End => n - 1,
-            // Nothing lit yet: Down starts at the first item, past the header's switch.
-            TrayKey::Down => at.map_or(1.min(n - 1), |i| (i + 1) % n),
+            // Nothing lit yet: Down starts at the first item, past the header's switch
+            // (the pin menu has none).
+            TrayKey::Down => {
+                let first = usize::from(self.rows[0].0 == TrayItem::Shortcuts);
+                at.map_or(first.min(n - 1), |i| (i + 1) % n)
+            }
             TrayKey::Up => at.map_or(n - 1, |i| (i + n - 1) % n),
         };
         let item = self.rows[to].0;
@@ -338,13 +564,18 @@ impl TrayMenu {
         TrayResponse::Picked(item)
     }
 
-    /// The keys shown for `item`.
-    fn keys(&self, item: TrayItem) -> &[String] {
+    /// The keys shown for `item`, one keycap each.
+    pub fn keys(&self, item: TrayItem) -> Vec<String> {
+        let fixed = |keys: &[&str]| keys.iter().map(|k| (*k).to_string()).collect();
         match item {
-            TrayItem::NewScreenshot => &self.content.screenshot_keys,
-            TrayItem::NewRecording => &self.content.record_keys,
-            TrayItem::TextExtractor => &self.content.text_keys,
-            _ => &[],
+            TrayItem::NewScreenshot => self.content.screenshot_keys.clone(),
+            TrayItem::NewRecording => self.content.record_keys.clone(),
+            TrayItem::TextExtractor => self.content.text_keys.clone(),
+            TrayItem::PinCopy => fixed(&["Ctrl", "C"]),
+            TrayItem::PinSaveAs => fixed(&["Ctrl", "S"]),
+            TrayItem::PinZoom100 => fixed(&["Ctrl", "0"]),
+            TrayItem::PinClose => fixed(&["Esc"]),
+            _ => Vec::new(),
         }
     }
 }
@@ -514,10 +745,19 @@ pub fn paint_tray_menu(p: &mut Painter<'_>, view: &TrayMenuView<'_>) {
             left: r.left + px(ITEM_LABEL),
             ..r
         };
-        p.text(item.label(), label, &text(14.0, 400, TextAlign::Start), ink);
+        p.text(
+            &m.label(item),
+            label,
+            &text(14.0, 400, TextAlign::Start),
+            ink,
+        );
+        if item == TrayItem::PinOpacity {
+            paint_opacity(p, view, r, ink);
+            continue;
+        }
         let keys = m.keys(item);
         if !keys.is_empty() {
-            let paint = |p: &mut Painter<'_>| paint_keycaps(p, keys, r, view.dark, scale);
+            let paint = |p: &mut Painter<'_>| paint_keycaps(p, &keys, r, view.dark, scale);
             // Dimmed while paused, brightening and dimming with the switch's knob.
             let strength = keycap::PAUSED + (1.0 - keycap::PAUSED) * view.switch.clamp(0.0, 1.0);
             if strength < 1.0 {
@@ -619,6 +859,37 @@ fn paint_header(
     paint_switch(p, track, look, view.accent, view.dark, scale);
 }
 
+/// The pin menu's opacity row `r` past its label: the slider (the flyouts' look) and the
+/// value at the right, in `ink`.
+fn paint_opacity(p: &mut Painter<'_>, view: &TrayMenuView<'_>, r: RectF, ink: [u8; 4]) {
+    let m = view.menu;
+    let Some(s) = m.opacity else { return };
+    let scale = m.scale_percent;
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let state = if m.dragging {
+        ControlState::Pressed
+    } else if m.highlight == Some(TrayItem::PinOpacity) {
+        ControlState::Hovered
+    } else {
+        ControlState::Normal
+    };
+    let parts = slider_parts(&s, thumb_centre_px(thumb_centre_dip(state), scale));
+    paint_slider(p, &parts, view.accent, view.dark, scale);
+    let value = RectF {
+        left: r.right - px(CAPS_INSET) - px(OPACITY_VALUE),
+        right: r.right - px(CAPS_INSET),
+        ..r
+    };
+    let style = TextStyle {
+        family: UI_FONT,
+        size: px(12.0),
+        weight: 400,
+        align: TextAlign::End,
+    };
+    let percent = m.content.pin_opacity.unwrap_or(100);
+    p.text(&format!("{percent}%"), value, &style, ink);
+}
+
 /// The keycaps of `keys`, right-aligned in the row `r`: flat keys with a lip, never buttons.
 fn paint_keycaps(p: &mut Painter<'_>, keys: &[String], r: RectF, dark: bool, scale: u32) {
     let k = keycap::SMALL;
@@ -663,7 +934,78 @@ mod tests {
             screenshot_keys: vec!["Win".into(), "Shift".into(), "S".into()],
             record_keys: Vec::new(),
             text_keys: vec!["Win".into(), "Shift".into(), "T".into()],
+            pins: 0,
+            pin_opacity: None,
         }
+    }
+
+    /// The tray menu offers "Close all pins (N)" only while pins exist.
+    #[test]
+    fn the_tray_menu_offers_to_close_the_pins_while_there_are_any() {
+        assert!(!items(&tray_menu(content(false), 100)).contains(&TrayItem::ClosePins));
+        let mut c = content(false);
+        c.pins = 3;
+        let m = tray_menu(c, 100);
+        assert!(items(&m).contains(&TrayItem::ClosePins));
+        assert_eq!(m.label(TrayItem::ClosePins), "Close all pins (3)");
+        assert_eq!(m.dividers.len(), 3);
+    }
+
+    /// The pin menu: its rows and keys, and the opacity row's slider set by a drag and by
+    /// the arrows, the menu staying open.
+    #[test]
+    fn the_pin_menu_has_its_rows_and_an_opacity_slider() {
+        use TrayItem::*;
+        let c = TrayMenuContent {
+            pin_opacity: Some(100),
+            ..TrayMenuContent::default()
+        };
+        let mut m = tray_menu(c, 100);
+        assert_eq!(
+            items(&m),
+            [
+                PinCopy,
+                PinSaveAs,
+                PinEdit,
+                PinZoom100,
+                PinOpacity,
+                PinClose,
+                PinCloseAll
+            ]
+        );
+        assert_eq!(m.size.w, 240);
+        assert_eq!(m.keys(PinCopy), ["Ctrl", "C"]);
+        assert_eq!(m.keys(PinClose), ["Esc"]);
+        // Down starts at the first row: no header here.
+        m.key(TrayKey::Down);
+        assert_eq!(m.highlight, Some(PinCopy));
+        let s = m.opacity.unwrap();
+        let mid_y = (s.track.top + s.track.bottom) / 2;
+        // A press at the slider's left end: 20 %, and the thumb follows the drag.
+        let at = Point {
+            x: s.track.left,
+            y: mid_y,
+        };
+        assert_eq!(m.press(at), TrayResponse::Picked(PinOpacity));
+        assert_eq!(m.pin_opacity(), Some(20));
+        let mid = Point {
+            x: (s.track.left + s.track.right) / 2,
+            y: mid_y,
+        };
+        assert_eq!(m.drag(mid), TrayResponse::Picked(PinOpacity));
+        assert_eq!(m.pin_opacity(), Some(60));
+        assert_eq!(m.release(mid), TrayResponse::Changed);
+        assert_eq!(m.drag(at), TrayResponse::None);
+        // The arrows on the lit row, kept in the range.
+        assert_eq!(m.key(TrayKey::Right), TrayResponse::Picked(PinOpacity));
+        assert_eq!(m.pin_opacity(), Some(70));
+        for _ in 0..5 {
+            m.key(TrayKey::Right);
+        }
+        assert_eq!(m.pin_opacity(), Some(100));
+        assert_eq!(m.key(TrayKey::Enter), TrayResponse::None);
+        m.key(TrayKey::End);
+        assert_eq!(m.key(TrayKey::Enter), TrayResponse::Picked(PinCloseAll));
     }
 
     fn items(m: &TrayMenu) -> Vec<TrayItem> {

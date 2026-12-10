@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
-use crate::easing::{CubicCurve, accelerate_curve};
+use crate::easing::{CubicCurve, accelerate_curve, open_curve};
 use crate::renderer::{Renderer, SurfaceLayer, Target, begin_time, is_loss, set_opacity, win};
 
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
@@ -38,7 +38,7 @@ const CLOSE_SCALE: f32 = 0.96;
 /// Made ahead for a spare window ([`Renderer::for_pin_window`]); the picture comes with
 /// [`Renderer::pin_picture`]. Changes show from [`PinLayer::commit`].
 pub struct PinLayer {
-    device: IDCompositionDevice,
+    pub(crate) device: IDCompositionDevice,
     _target: IDCompositionTarget,
     root: IDCompositionVisual,
     picture: IDCompositionVisual,
@@ -180,8 +180,8 @@ impl PinLayer {
                 // SAFETY: a plain call on a live device.
                 None => unsafe { self.device.CreateScaleTransform()? },
             };
-            let fade_anim = self.animation(&fade)?;
-            let shrink_anim = self.animation(&shrink)?;
+            let fade_anim = compositor_animation(&self.device, &fade)?;
+            let shrink_anim = compositor_animation(&self.device, &shrink)?;
             // SAFETY: plain calls on live objects of one device; the animations are copied
             // by the calls that take them.
             unsafe {
@@ -199,27 +199,48 @@ impl PinLayer {
         run().map_err(win("render: PinLayer::fade_out"))
     }
 
-    /// `curve` as a DirectComposition animation starting at the compositor's current time.
-    fn animation(&self, curve: &CubicCurve) -> windows::core::Result<IDCompositionAnimation> {
-        // SAFETY: plain calls on a live device and the animation it makes.
-        unsafe {
-            let animation = self.device.CreateAnimation()?;
-            if let Ok(stats) = self.device.GetFrameStatistics() {
-                let rate = stats.currentCompositionRate;
-                let begin = begin_time(
-                    stats.currentTime,
-                    stats.timeFrequency,
-                    (rate.Numerator, rate.Denominator),
-                    0,
-                );
-                let _ = animation.SetAbsoluteBeginTime(begin);
+    /// The entrance of a pin made from a picture shown elsewhere (the editor's): from
+    /// `from` (in the window's pixels) to the whole window of `window` pixels, over
+    /// [`motion::NORMAL_MS`] on the open curve, fading in over the first
+    /// [`motion::FASTER_MS`]; played by the compositor from the next commit.
+    pub fn grow_from(&self, from: snip_geometry::Rect, window: Size) -> Result<(), WinError> {
+        let seconds = motion::NORMAL_MS as f64 / 1000.0;
+        let unit = open_curve(seconds);
+        let sx = (from.width() as f32 / window.w.max(1) as f32).max(0.01);
+        let sy = (from.height() as f32 / window.h.max(1) as f32).max(0.01);
+        let fade_s = motion::FASTER_MS as f64 / 1000.0;
+        let fade = CubicCurve {
+            pieces: vec![crate::easing::CubicPiece {
+                begin: 0.0,
+                constant: 0.0,
+                linear: (1.0 / fade_s) as f32,
+                quadratic: 0.0,
+                cubic: 0.0,
+            }],
+            duration: fade_s,
+            end: 1.0,
+        };
+        let run = || -> windows::core::Result<()> {
+            let x = compositor_animation(&self.device, &unit.lerp(from.left as f32, 0.0))?;
+            let y = compositor_animation(&self.device, &unit.lerp(from.top as f32, 0.0))?;
+            let scale_x = compositor_animation(&self.device, &unit.lerp(sx, 1.0))?;
+            let scale_y = compositor_animation(&self.device, &unit.lerp(sy, 1.0))?;
+            let fade = compositor_animation(&self.device, &fade)?;
+            // SAFETY: plain calls on live objects of one device; the animations are copied
+            // by the calls that take them.
+            unsafe {
+                let scale = self.device.CreateScaleTransform()?;
+                scale.SetScaleX(&scale_x)?;
+                scale.SetScaleY(&scale_y)?;
+                self.root.SetTransform(&scale)?;
+                self.root.SetOffsetX(&x)?;
+                self.root.SetOffsetY(&y)?;
+                self.effect.SetOpacity(&fade)?;
+                self.root.SetEffect(&self.effect)?;
             }
-            for p in &curve.pieces {
-                animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
-            }
-            animation.End(curve.duration, curve.end)?;
-            Ok(animation)
-        }
+            Ok(())
+        };
+        run().map_err(win("render: PinLayer::grow_from"))
     }
 
     /// Shows every change since the last commit, together, in one compositor frame.
@@ -246,8 +267,37 @@ impl PinLayer {
             self.picture
                 .SetContent(None::<&windows::core::IUnknown>)
                 .and_then(|()| self.root.SetTransform2(&identity))
+                .and_then(|()| self.root.SetOffsetX2(0.0))
+                .and_then(|()| self.root.SetOffsetY2(0.0))
                 .and_then(|()| self.root.SetEffect(None::<&IDCompositionEffect>))
         }
         .map_err(win("render: PinLayer::clear"))
+    }
+}
+
+/// `curve` as a DirectComposition animation of `device` starting at the compositor's
+/// current time.
+pub(crate) fn compositor_animation(
+    device: &IDCompositionDevice,
+    curve: &CubicCurve,
+) -> windows::core::Result<IDCompositionAnimation> {
+    // SAFETY: plain calls on a live device and the animation it makes.
+    unsafe {
+        let animation = device.CreateAnimation()?;
+        if let Ok(stats) = device.GetFrameStatistics() {
+            let rate = stats.currentCompositionRate;
+            let begin = begin_time(
+                stats.currentTime,
+                stats.timeFrequency,
+                (rate.Numerator, rate.Denominator),
+                0,
+            );
+            let _ = animation.SetAbsoluteBeginTime(begin);
+        }
+        for p in &curve.pieces {
+            animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
+        }
+        animation.End(curve.duration, curve.end)?;
+        Ok(animation)
     }
 }

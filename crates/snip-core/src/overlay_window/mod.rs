@@ -6808,7 +6808,9 @@ impl State {
             // The Text extractor never copies or saves the picture: Ctrl+C with
             // no word selected copies all the text, Ctrl+S and Ctrl+E do nothing.
             v if ctrl && v == u16::from(b'C') && s.is_extractor() => self.copy_all_text(),
-            v if ctrl && (v == u16::from(b'S') || v == u16::from(b'E')) && s.is_extractor() => {}
+            v if ctrl
+                && (v == u16::from(b'S') || v == u16::from(b'E') || v == u16::from(b'T'))
+                && s.is_extractor() => {}
             v if ctrl && v == u16::from(b'A') => {
                 if !s.markup.scan_text_on() {
                     return false;
@@ -6820,6 +6822,7 @@ impl State {
                 && s.is_recording()
                 && (v == u16::from(b'C')
                     || v == u16::from(b'S')
+                    || v == u16::from(b'T')
                     || v == u16::from(b'E')
                     || v == u16::from(b'Z')
                     || v == u16::from(b'Y')) => {}
@@ -6833,6 +6836,13 @@ impl State {
                 if let Some(region) = region {
                     let drawing = capture_drawing(s);
                     self.finish(OverlayResult::SaveAs(region, drawing));
+                }
+            }
+            // Ctrl+T pins the standing selection ("Pin to screen (Ctrl + T)").
+            v if ctrl && v == u16::from(b'T') => {
+                if let Some(region) = region {
+                    let drawing = capture_drawing(s);
+                    self.finish(OverlayResult::Pin(region, drawing));
                 }
             }
             v if ctrl && v == u16::from(b'E') => self.toggle_quick_markup(),
@@ -7154,6 +7164,12 @@ impl State {
                 if let Some(region) = region {
                     let drawing = capture_drawing(s);
                     self.finish(OverlayResult::SaveAs(region, drawing));
+                }
+            }
+            ControlId::Pin => {
+                if let Some(region) = region {
+                    let drawing = capture_drawing(s);
+                    self.finish(OverlayResult::Pin(region, drawing));
                 }
             }
             // The drop-down opens on its own.

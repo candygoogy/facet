@@ -23,7 +23,7 @@ mod magnifier;
 mod marks_motion;
 mod menu;
 mod motion;
-mod paint;
+pub(crate) mod paint;
 pub(crate) mod preview;
 mod record_bar;
 mod slider;
@@ -161,6 +161,8 @@ pub enum ControlId {
     Save,
     /// Discards the selection and closes the overlay (the strip).
     Discard,
+    /// Pins the selection to the screen (the strip, first in the finishing group).
+    Pin,
     /// The Select tool ("Select (Ctrl + W)"): takes hold of shapes and blurs, draws nothing.
     Select,
     /// The pen tool; again while active, its flyout.
@@ -215,6 +217,8 @@ pub enum ControlId {
     More,
     /// "Save", over the open file, in the More menu.
     MoreSave,
+    /// "Pin to screen", in the More menu: the picture as it is now, pinned.
+    MorePin,
     /// "Open screenshots folder", in the More menu.
     MoreFolder,
     /// "Settings", in the More menu: Facet's Settings window.

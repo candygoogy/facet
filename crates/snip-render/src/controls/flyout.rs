@@ -415,6 +415,7 @@ pub fn flyout(
                 FlyoutKind::More { save: true } => {
                     vec![
                         (ControlId::MoreSave, true),
+                        (ControlId::MorePin, true),
                         (ControlId::MoreFolder, true),
                         (ControlId::MoreSettings, true),
                     ]
@@ -440,6 +441,7 @@ pub fn flyout(
                 .map(|i| (ControlId::TextMenu(i), true))
                 .to_vec(),
                 _ => vec![
+                    (ControlId::MorePin, true),
                     (ControlId::MoreFolder, true),
                     (ControlId::MoreSettings, true),
                 ],

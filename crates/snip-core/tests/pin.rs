@@ -92,3 +92,61 @@ fn pin_window_zooms_around_the_pointer_and_closes_on_double_click() {
     assert_eq!(pins.count(), 0);
     assert_eq!(pins.rect(id), None);
 }
+
+fn manager() -> PinManager {
+    PinManager::new(PinOptions {
+        show: false,
+        animate: Some(false),
+    })
+}
+
+/// "Close all pins" closes every pin; the count the tray menu shows follows.
+#[test]
+fn close_all_closes_every_pin() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    for x in [0, 100, 200] {
+        pins.pin_bitmap(&renderer, &pattern(20, 20), Point { x, y: 0 })
+            .unwrap();
+    }
+    assert_eq!(pins.count(), 3);
+    pins.close_all();
+    let closed = pins
+        .take_events()
+        .into_iter()
+        .filter(|e| matches!(e, PinEvent::Closed(_)))
+        .count();
+    assert_eq!((closed, pins.count()), (3, 0));
+}
+
+/// After a device loss each pin is made again from its PNG at the same place, zoom and
+/// opacity, keeping its id; one whose PNG has not come yet closes.
+#[test]
+fn a_device_loss_rebuilds_pins_from_their_png() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    let picture = pattern(40, 30);
+    let kept = pins
+        .pin_bitmap(&renderer, &picture, Point { x: 50, y: 60 })
+        .unwrap();
+    let waiting = pins
+        .pin_bitmap(&renderer, &picture, Point { x: 300, y: 60 })
+        .unwrap();
+    pins.set_png(kept, snip_output::encode_png(&picture));
+    pins.set_zoom(kept, 2.0);
+    pins.set_opacity(kept, 60);
+    let before = pins.rect(kept);
+    pins.take_events();
+
+    let (made, closed) = pins.rebuild(&renderer);
+    assert_eq!((made, closed), (1, vec![waiting]));
+    assert_eq!(pins.ids(), vec![kept]);
+    assert_eq!(pins.rect(kept), before);
+    assert_eq!(pins.zoom(kept), Some(2.0));
+    assert_eq!(pins.opacity(kept), Some(60));
+    assert_eq!(pins.picture_size(kept), Some(Size { w: 40, h: 30 }));
+    assert!(pins.png(kept).is_some());
+    assert_eq!(pins.take_events(), vec![PinEvent::Closed(waiting)]);
+}

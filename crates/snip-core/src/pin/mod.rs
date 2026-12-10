@@ -21,13 +21,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use snip_draw::Document;
-use snip_geometry::{Bitmap, Point, Rect, Region, Size, pin_size};
+use snip_geometry::{Bitmap, Point, Rect, Region, Size, dip_to_px, pin_size};
 use snip_render::{Image, Renderer, paint_capture};
 use snip_win::WinError;
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
 
-use window::{Note, Notes, PinWindow};
+use window::{ChromeWindow, Note, Notes, PinWindow};
 
 /// Names one pin for as long as Core runs; never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -213,6 +213,63 @@ impl PinManager {
             Region::Rect(r) => *r,
             Region::Path(p) => p.bounds(),
         };
+        let id = PinId(self.next_id);
+        let look = Look {
+            at: Point {
+                x: bounds.left,
+                y: bounds.top,
+            },
+            zoom: 1.0,
+            opacity: 100,
+            grow_from: None,
+        };
+        self.make(renderer, id, parts, drawing, region, below, look)?;
+        self.next_id += 1;
+        Ok(id)
+    }
+
+    /// Pins what [`PinManager::pin`] would for `region` (here in the parts' own pixels, such
+    /// as an editor's picture's), with the picture's top-left pixel at `at` on the virtual
+    /// desktop instead of the region's place. With `grow_from` (where the picture shows
+    /// now, on the desktop) it grows from there into place as it shows.
+    pub fn pin_at(
+        &mut self,
+        renderer: &Renderer,
+        parts: &[(&Image, Point)],
+        drawing: Option<&Document>,
+        region: &Region,
+        at: Point,
+        grow_from: Option<Rect>,
+    ) -> Result<PinId, WinError> {
+        let id = PinId(self.next_id);
+        let look = Look {
+            at,
+            zoom: 1.0,
+            opacity: 100,
+            grow_from,
+        };
+        self.make(renderer, id, parts, drawing, region, &[], look)?;
+        self.next_id += 1;
+        Ok(id)
+    }
+
+    /// Makes pin `id` of `region` of `parts` with `drawing`, shown as `look` says, under
+    /// the lowest of `below`.
+    #[allow(clippy::too_many_arguments, reason = "one pin's full description")]
+    fn make(
+        &mut self,
+        renderer: &Renderer,
+        id: PinId,
+        parts: &[(&Image, Point)],
+        drawing: Option<&Document>,
+        region: &Region,
+        below: &[isize],
+        look: Look,
+    ) -> Result<(), WinError> {
+        let bounds = match region {
+            Region::Rect(r) => *r,
+            Region::Path(p) => p.bounds(),
+        };
         let size = bounds.size();
         if size.w == 0 || size.h == 0 {
             return Err(WinError::new(
@@ -225,14 +282,19 @@ impl PinManager {
             None => PinWindow::new(renderer, &self.notes, self.animate())?,
         };
         self.refill = true;
-        let id = PinId(self.next_id);
-        self.next_id += 1;
-        window.reset(id, size, self.animate());
+        let animate = self.animate();
+        window.reset(id, size, animate);
+        window.state.zoom.set(look.zoom);
+        window.state.opacity.set(look.opacity);
+        let rect = pin_rect(look.at, size, look.zoom);
         let shown = (|| {
             let layer = &window.state.layer;
             let mut target = renderer.pin_picture(layer, size)?;
-            layer.set_zoom(1.0)?;
-            layer.set_opacity(1.0)?;
+            layer.set_zoom(look.zoom)?;
+            layer.set_opacity(f32::from(look.opacity) / 100.0)?;
+            if let (Some(from), true) = (look.grow_from, animate) {
+                layer.grow_from(from.translate(-rect.left, -rect.top), rect.size())?;
+            }
             paint_capture(renderer, &mut target, parts, drawing, region)?;
             // Commits the picture, zoom and opacity together, before the window shows.
             target.present()
@@ -244,14 +306,176 @@ impl PinManager {
             .map(|&h| HWND(h as *mut core::ffi::c_void))
             .collect();
         let under = window::lowest_of(&hwnds);
-        window.show_at(pin_rect(bounds, size), under, self.options.show);
+        window.show_at(rect, under, self.options.show);
         info!(id = id.0, w = size.w, h = size.h, "pin: shown");
         self.pins.push(Pin {
             id,
             window,
             png: None,
         });
-        Ok(id)
+        Ok(())
+    }
+
+    /// Makes the pin's chrome when it has none (its first hover; never on the pin's
+    /// path), or lays it out again for the pin's size and scale now, and shows it as the
+    /// pin's state asks: its outline and close button fade in while it is hovered.
+    pub fn show_chrome(&self, renderer: &Renderer, id: PinId) {
+        let Some(p) = self.find(id) else { return };
+        let s = &p.window.state;
+        if s.closing.get() {
+            return;
+        }
+        let pin_hwnd = p.window.hwnd;
+        let scale = window::scale_of(pin_hwnd);
+        let look = window::chrome_look(s);
+        let rect = p.window.rect();
+        if s.chrome.borrow().is_none() {
+            let made = window::create_chrome_window().and_then(|hwnd| {
+                window::set_owner(hwnd, pin_hwnd);
+                match renderer.pin_chrome(&s.layer, hwnd.0 as isize, scale, look) {
+                    Ok(layer) => Ok(ChromeWindow { hwnd, layer }),
+                    Err(e) => {
+                        // SAFETY: the window made above, on this thread.
+                        let _ =
+                            unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+                        Err(e)
+                    }
+                }
+            });
+            match made {
+                Ok(c) => *s.chrome.borrow_mut() = Some(c),
+                Err(e) => {
+                    warn!("pin: cannot make its chrome: {e}");
+                    return;
+                }
+            }
+        }
+        {
+            let chrome = s.chrome.borrow();
+            let Some(c) = chrome.as_ref() else { return };
+            if let Err(e) = c.layer.layout(Some(renderer), rect.size(), scale, look) {
+                warn!("pin: cannot lay out its chrome: {e}");
+            }
+            let margin = c.layer.margin();
+            s.follower.set(Some((c.hwnd, margin)));
+            window::show_chrome_at(c.hwnd, rect, margin, self.options.show);
+        }
+        window::sync_chrome(s);
+        if let Err(e) = s.layer.commit() {
+            warn!("pin: cannot show its chrome: {e}");
+        }
+    }
+
+    /// Shows `text` in the pin's label (its zoom, its opacity), under it or, near the
+    /// bottom of its monitor, inside its bottom edge; it holds a moment and fades.
+    pub fn show_label(&self, renderer: &Renderer, id: PinId, text: &str) {
+        let Some(p) = self.find(id) else { return };
+        if p.window.state.closing.get() {
+            return;
+        }
+        self.show_chrome(renderer, id);
+        let s = &p.window.state;
+        let chrome = s.chrome.borrow();
+        let Some(c) = chrome.as_ref() else { return };
+        let rect = p.window.rect();
+        let scale = window::scale_of(p.window.hwnd);
+        let bottom = snip_win::monitors().ok().and_then(|l| {
+            l.monitors()
+                .iter()
+                .filter(|m| m.bounds.intersect(&rect).is_some())
+                .map(|m| m.bounds.bottom)
+                .max()
+        });
+        // The label and its gap need this much under the pin.
+        let room = dip_to_px(40.0, scale);
+        let inside = bottom.is_some_and(|b| rect.bottom + room > b);
+        let shown = c
+            .layer
+            .label(renderer, text, inside)
+            .and_then(|()| s.layer.commit());
+        if let Err(e) = shown {
+            warn!("pin: cannot show its label: {e}");
+        }
+    }
+
+    /// After the graphics device was lost: every pin is made again on `renderer`'s new
+    /// device from its PNG, at the same place, zoom and opacity, keeping its id. A pin
+    /// whose PNG has not come yet cannot be: it closes. Returns the pins made again and the
+    /// ones closed ([`PinEvent::Closed`] follows for those).
+    pub fn rebuild(&mut self, renderer: &Renderer) -> (usize, Vec<PinId>) {
+        let old: Vec<Rebuilt> = self
+            .pins
+            .iter()
+            .map(|p| {
+                let s = &p.window.state;
+                (
+                    p.id,
+                    p.window.rect(),
+                    s.zoom.get(),
+                    s.opacity.get(),
+                    p.png.clone(),
+                )
+            })
+            .collect();
+        // The windows and the spare held layers of the old device.
+        self.pins.clear();
+        self.spare = None;
+        self.notes.borrow_mut().clear();
+        let mut made = 0;
+        let mut closed = Vec::new();
+        for (id, rect, zoom, opacity, png) in old {
+            let bitmap = png
+                .as_deref()
+                .and_then(|b| snip_output::encode::decode_png(b));
+            let again = bitmap.ok_or_else(|| {
+                WinError::new("pin: no picture yet", windows::Win32::Foundation::E_FAIL.0)
+            });
+            let again = again.and_then(|bitmap| {
+                let image = renderer.image(&bitmap)?;
+                let size = image.size();
+                let region = Region::Rect(Rect {
+                    left: 0,
+                    top: 0,
+                    right: size.w as i32,
+                    bottom: size.h as i32,
+                });
+                let look = Look {
+                    at: Point {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    zoom,
+                    opacity,
+                    grow_from: None,
+                };
+                let parts = [(&image, Point { x: 0, y: 0 })];
+                self.make(renderer, id, &parts, None, &region, &[], look)
+            });
+            match again {
+                Ok(()) => {
+                    if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+                        p.png = png;
+                    }
+                    made += 1;
+                }
+                Err(e) => {
+                    warn!(
+                        id = id.0,
+                        "pin: cannot be made again after the device loss: {e}"
+                    );
+                    self.notes
+                        .borrow_mut()
+                        .push_back(Note::Event(PinEvent::Closed(id)));
+                    closed.push(id);
+                }
+            }
+        }
+        info!(
+            made,
+            closed = closed.len(),
+            "pin: made again on the new device"
+        );
+        (made, closed)
     }
 
     /// Pins `bitmap` (a picture in memory) with its top-left pixel at `at` on the virtual
@@ -433,14 +657,29 @@ impl PinManager {
     }
 }
 
-/// The window rect of a pin of `size` pixels at 100 % whose picture's top-left pixel is
-/// `bounds`' corner.
-fn pin_rect(bounds: Rect, size: Size) -> Rect {
-    let s = pin_size(size, 1.0);
+/// What a pin is made again from after a device loss: its id, window, zoom, opacity, PNG.
+type Rebuilt = (PinId, Rect, f32, u8, Option<Arc<Vec<u8>>>);
+
+/// How a new pin shows.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// Its window's top-left corner on the virtual desktop.
+    at: Point,
+    zoom: f32,
+    /// In percent.
+    opacity: u8,
+    /// Where the picture shows now (an editor's), for it to grow from into place.
+    grow_from: Option<Rect>,
+}
+
+/// The window rect of a pin of `size` pixels at `zoom` whose window's top-left corner is
+/// `at`.
+fn pin_rect(at: Point, size: Size, zoom: f32) -> Rect {
+    let s = pin_size(size, zoom);
     Rect {
-        left: bounds.left,
-        top: bounds.top,
-        right: bounds.left + s.w as i32,
-        bottom: bounds.top + s.h as i32,
+        left: at.x,
+        top: at.y,
+        right: at.x + s.w as i32,
+        bottom: at.y + s.h as i32,
     }
 }

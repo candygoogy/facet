@@ -1734,7 +1734,9 @@ fn bind_swap_chain(
 
 /// A picture on the device, ready to draw with [`Painter::bitmap`].
 ///
-/// Belongs to the device it was made on; after [`Renderer::recover`] make it again.
+/// Belongs to the device it was made on; after [`Renderer::recover`] make it again. A clone
+/// is another handle to the same picture on the device, not a copy of its pixels.
+#[derive(Clone)]
 pub struct Image {
     pub(crate) bitmap: ID2D1Bitmap1,
     size: Size,

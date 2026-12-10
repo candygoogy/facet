@@ -5,6 +5,10 @@
 //! is the picture's DirectComposition visual ([`PinLayer`]). It is captured like any window.
 //! What the user does to it that the window cannot settle by itself (a close, a right-click,
 //! the pointer entering) goes into the manager's queue as a [`Note`].
+//!
+//! Its chrome (outline, close button, zoom label) is a second window, owned by the pin's,
+//! left out of captures and click-through, made on the first hover ([`ChromeWindow`]). The
+//! close button's clicks land in the pin's own window, which knows where the button is.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -15,7 +19,7 @@ use snip_geometry::{
     PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen,
     pin_opacity_step, pin_zoom_around, pin_zoom_step,
 };
-use snip_render::{PinLayer, Renderer};
+use snip_render::{ChromeLook, PinChrome, PinLayer, Renderer, pin_close_button};
 use snip_win::WinError;
 use tracing::warn;
 use windows::Win32::Foundation::{
@@ -31,14 +35,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_SIZEALL,
-    KillTimer, LWA_ALPHA, LoadCursorW, RegisterClassExW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZEALL, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_SETCURSOR, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -46,6 +52,8 @@ use super::{PinEvent, PinId};
 
 /// The window class.
 const CLASS: PCWSTR = w!("snip.pin");
+/// The chrome window's class.
+const CHROME_CLASS: PCWSTR = w!("snip.pinchrome");
 /// The window's name, read by Narrator.
 const NAME: PCWSTR = w!("Pinned screenshot");
 /// Timer id: the close's fade has played; the window can go.
@@ -88,7 +96,28 @@ pub(super) struct PinState {
     pub(super) closing: Cell<bool>,
     /// Windows' animation effects were on when it was made.
     pub(super) animate: Cell<bool>,
+    /// It has the keyboard focus: its outline shows, 2 DIP.
+    focused: Cell<bool>,
+    /// The pointer is over the close button, and the main button went down on it.
+    button_hot: Cell<bool>,
+    button_down: Cell<bool>,
+    /// The chrome, once the pin has been hovered.
+    pub(super) chrome: RefCell<Option<ChromeWindow>>,
     notes: Notes,
+}
+
+/// A pin's chrome window and what it shows.
+pub(super) struct ChromeWindow {
+    pub(super) hwnd: HWND,
+    pub(super) layer: PinChrome,
+}
+
+impl Drop for ChromeWindow {
+    fn drop(&mut self) {
+        // SAFETY: our window, on this thread; a window already gone with its owner only
+        // makes the call fail.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
 }
 
 impl PinState {
@@ -127,6 +156,10 @@ impl PinWindow {
             follower: Cell::new(None),
             closing: Cell::new(false),
             animate: Cell::new(animate),
+            focused: Cell::new(false),
+            button_hot: Cell::new(false),
+            button_down: Cell::new(false),
+            chrome: RefCell::new(None),
             notes: Rc::clone(notes),
         });
         // The window procedure holds one count of the state until WM_NCDESTROY.
@@ -149,6 +182,9 @@ impl PinWindow {
         s.follower.set(None);
         s.closing.set(false);
         s.animate.set(animate);
+        s.focused.set(false);
+        s.button_hot.set(false);
+        s.button_down.set(false);
         set_click_through(self.hwnd, false);
     }
 
@@ -173,6 +209,12 @@ impl PinWindow {
 
     /// Hides the window and lets go of its picture, for reuse.
     pub(super) fn park(&self) {
+        if let Some(c) = self.state.chrome.borrow().as_ref() {
+            let _ = c.layer.hide_now();
+            // SAFETY: our window, on this thread.
+            let _ = unsafe { ShowWindow(c.hwnd, SW_HIDE) };
+        }
+        self.state.follower.set(None);
         // SAFETY: our window, on this thread.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         if let Err(e) = self
@@ -211,6 +253,11 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     let _ = unsafe { ReleaseCapture() };
     let id = s.id.get();
     s.note(PinEvent::Closing(id));
+    s.button_hot.set(false);
+    s.button_down.set(false);
+    if let Some(c) = s.chrome.borrow().as_ref() {
+        let _ = c.layer.hide_now();
+    }
     if s.animate.get() {
         let size = window_rect(hwnd).size();
         let opacity = f32::from(s.opacity.get()) / 100.0;
@@ -225,9 +272,163 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
             return;
         }
     }
+    let _ = s.layer.commit();
     // SAFETY: our window, on this thread.
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     s.notes.borrow_mut().push_back(Note::Gone(id));
+}
+
+/// The chrome shows what the pin's state asks: the outline while it is hovered or has the
+/// focus, the close button while it is hovered, the button's own hover and press. Shown
+/// from the next commit.
+pub(super) fn sync_chrome(s: &PinState) {
+    let chrome = s.chrome.borrow();
+    let Some(c) = chrome.as_ref() else { return };
+    if s.closing.get() {
+        return;
+    }
+    let hovered = s.hovered.get() || s.grab.get().is_some();
+    let shown = c
+        .layer
+        .set_focused(s.focused.get())
+        .and_then(|()| c.layer.show(hovered || s.focused.get(), hovered))
+        .and_then(|()| {
+            c.layer
+                .button_state(s.button_hot.get(), s.button_down.get())
+        });
+    if let Err(e) = shown {
+        warn!("pin: cannot show its chrome: {e}");
+    }
+}
+
+/// The chrome's look now: Windows' theme and accent, and the pin's animation setting.
+pub(super) fn chrome_look(s: &PinState) -> ChromeLook {
+    let dark = snip_win::is_dark_mode();
+    ChromeLook {
+        dark,
+        accent: snip_win::accent_color_for_theme(dark),
+        animate: s.animate.get(),
+    }
+}
+
+/// The window's scale, in percent.
+pub(super) fn scale_of(hwnd: HWND) -> u32 {
+    // SAFETY: a plain query; a bad handle gives 0.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    (dpi * 100 + 48) / 96
+}
+
+/// The close button's place in the pin window, while the chrome shows it.
+fn close_button(hwnd: HWND, s: &PinState) -> Option<Rect> {
+    if s.chrome.borrow().is_none() || s.closing.get() {
+        return None;
+    }
+    Some(pin_close_button(window_rect(hwnd).size(), scale_of(hwnd)))
+}
+
+/// The pointer is at `client` in the pin: the close button lights or goes dark.
+fn track_button(hwnd: HWND, s: &PinState, client: Option<Point>) {
+    let hot = match (client, close_button(hwnd, s)) {
+        (Some(p), Some(b)) => s.grab.get().is_none() && b.contains(p),
+        _ => false,
+    };
+    if s.button_hot.replace(hot) != hot {
+        sync_chrome(s);
+        let _ = s.layer.commit();
+    }
+}
+
+/// Makes the chrome window of the pin window `owner`: owned by it (always just above
+/// it), click-through, never activated, left out of captures, hidden.
+pub(super) fn create_chrome_window() -> Result<HWND, WinError> {
+    // SAFETY: no module name: the handle of this program, which is never freed.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| WinError::new("pin: GetModuleHandleW", e.code().0))?;
+    let instance = HINSTANCE::from(module);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(chrome_wndproc),
+        hInstance: instance,
+        lpszClassName: CHROME_CLASS,
+        ..Default::default()
+    };
+    // SAFETY: `wc` is complete and its strings are static.
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        let e = windows::core::Error::from_thread();
+        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(WinError::new("pin: RegisterClassExW (chrome)", e.code().0));
+        }
+    }
+    // SAFETY: the class is registered; its strings are static.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE,
+            CHROME_CLASS,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .map_err(|e| WinError::new("pin: CreateWindowExW (chrome)", e.code().0))?;
+    // SAFETY: our window; plain values.
+    let _ = unsafe {
+        SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0),
+            255,
+            LWA_ALPHA,
+        )
+    };
+    snip_win::leave_out_of_captures(hwnd);
+    Ok(hwnd)
+}
+
+/// Owns `chrome` by `owner`, so it stays just above the pin (and goes with it).
+pub(super) fn set_owner(chrome: HWND, owner: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::GWLP_HWNDPARENT;
+    // SAFETY: our windows, on this thread; a popup's "parent" slot is its owner.
+    unsafe { SetWindowLongPtrW(chrome, GWLP_HWNDPARENT, owner.0 as isize) };
+}
+
+/// The chrome window's procedure: it shows only, and takes no input.
+extern "system" fn chrome_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCCALCSIZE => LRESULT(0),
+        // SAFETY: the default handling of our own window's message.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Shows the chrome window round the pin at `pin` (its window rect), `margin` larger each
+/// side, without taking the focus: just above the pin, as its owner keeps it.
+pub(super) fn show_chrome_at(chrome: HWND, pin: Rect, margin: i32, show: bool) {
+    let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    // SAFETY: our window; plain values.
+    let _ = unsafe {
+        SetWindowPos(
+            chrome,
+            None,
+            pin.left - margin,
+            pin.top - margin,
+            pin.width() as i32 + 2 * margin,
+            pin.height() as i32 + 2 * margin,
+            SWP_NOACTIVATE | SWP_NOZORDER | visibility,
+        )
+    };
 }
 
 /// Zooms the pin `notches` wheel notches around `anchor` (on the virtual desktop): the
@@ -246,6 +447,12 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
     s.zoom.set(zoom);
     if let Err(e) = s.layer.set_zoom(zoom) {
         warn!("pin: cannot zoom: {e}");
+    }
+    if let Some(c) = s.chrome.borrow().as_ref() {
+        // Laid out for the new size before the commit, so the outline moves with it.
+        let _ = c
+            .layer
+            .layout(None, rect.size(), scale_of(hwnd), chrome_look(s));
     }
     place(hwnd, s, rect, true);
     if let Err(e) = s.layer.commit() {
@@ -349,6 +556,37 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         } else {
             HTCLIENT as isize
         })),
+        WM_SETCURSOR if s.button_hot.get() && (lp.0 & 0xffff) as u32 == HTCLIENT => {
+            // The arrow over the close button; the move pointer elsewhere (the class's).
+            // SAFETY: a system cursor; no module.
+            if let Ok(arrow) = unsafe { LoadCursorW(None, IDC_ARROW) } {
+                // SAFETY: a plain call with a system cursor.
+                unsafe { SetCursor(Some(arrow)) };
+            }
+            Some(LRESULT(1))
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !s.closing.get() && s.button_hot.get() => {
+            // The close button takes the press; it closes the pin when let go over it.
+            s.button_down.set(true);
+            // SAFETY: our window, on this thread.
+            unsafe { SetCapture(hwnd) };
+            sync_chrome(s);
+            let _ = s.layer.commit();
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP if s.button_down.get() => {
+            s.button_down.set(false);
+            // SAFETY: releasing the mouse is harmless when this window does not hold it.
+            let _ = unsafe { ReleaseCapture() };
+            let over = close_button(hwnd, s).is_some_and(|b| b.contains(client_point(lp)));
+            if over {
+                start_close(hwnd, s);
+            } else {
+                sync_chrome(s);
+                let _ = s.layer.commit();
+            }
+            Some(LRESULT(0))
+        }
         WM_LBUTTONDOWN if !s.closing.get() => {
             // What the drag needs, worked out once rather than at every move.
             let desktop = snip_win::monitors()
@@ -377,9 +615,13 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 // SAFETY: `tme` is a live local, filled in.
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
                 s.note(PinEvent::HoverEnter(id));
+                sync_chrome(s);
+                let _ = s.layer.commit();
             }
             if let Some(drag) = s.grab.get() {
                 drag_to(hwnd, s, drag, client_point(lp));
+            } else if !s.button_down.get() {
+                track_button(hwnd, s, Some(client_point(lp)));
             }
             Some(LRESULT(0))
         }
@@ -391,11 +633,18 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         }
         WM_CAPTURECHANGED => {
             end_drag(hwnd, s);
+            if s.button_down.replace(false) {
+                sync_chrome(s);
+                let _ = s.layer.commit();
+            }
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE => {
+            s.button_hot.set(false);
             if s.hovered.replace(false) {
                 s.note(PinEvent::HoverLeave(id));
+                sync_chrome(s);
+                let _ = s.layer.commit();
             }
             Some(LRESULT(0))
         }
@@ -447,10 +696,16 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_SETFOCUS => {
+            s.focused.set(true);
+            sync_chrome(s);
+            let _ = s.layer.commit();
             s.note(PinEvent::Focus { id, focused: true });
             Some(LRESULT(0))
         }
         WM_KILLFOCUS => {
+            s.focused.set(false);
+            sync_chrome(s);
+            let _ = s.layer.commit();
             s.note(PinEvent::Focus { id, focused: false });
             Some(LRESULT(0))
         }

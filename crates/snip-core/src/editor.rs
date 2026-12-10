@@ -291,6 +291,8 @@ pub enum EditorKey {
     Copy,
     /// Ctrl+S: Save as.
     SaveAs,
+    /// Ctrl+T: "Pin to screen", the picture as it is now.
+    Pin,
     /// Ctrl+Z.
     Undo,
     /// Ctrl+Y.
@@ -322,6 +324,7 @@ pub fn editor_key(vk: u16, ctrl: bool) -> Option<EditorKey> {
         // C, S, Z, Y, U, W, A.
         (0x43, true) => EditorKey::Copy,
         (0x53, true) => EditorKey::SaveAs,
+        (0x54, true) => EditorKey::Pin,
         (0x5A, true) => EditorKey::Undo,
         (0x59, true) => EditorKey::Redo,
         (0x55, true) => EditorKey::Blur,
@@ -756,6 +759,7 @@ mod tests {
         let k = |c: char| u16::try_from(u32::from(c)).unwrap_or(0);
         assert_eq!(editor_key(k('C'), true), Some(EditorKey::Copy));
         assert_eq!(editor_key(k('S'), true), Some(EditorKey::SaveAs));
+        assert_eq!(editor_key(k('T'), true), Some(EditorKey::Pin));
         assert_eq!(editor_key(k('Z'), true), Some(EditorKey::Undo));
         assert_eq!(editor_key(k('Y'), true), Some(EditorKey::Redo));
         assert_eq!(editor_key(k('U'), true), Some(EditorKey::Blur));
