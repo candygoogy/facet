@@ -48,7 +48,7 @@ pub use editor_window::{Editor, EditorOptions, EditorRequest, PinSource};
 pub use ipc_server::{KeptIpc, answer, core_pipe_name, keep_ipc, request_for, start_ipc};
 pub use notify::{ClipNotice, Notice, Notifier, NotifierFactory, no_notifier, windows_notifier};
 pub use overlay_window::{CloseReason, Overlay, OverlayResult};
-pub use pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
+pub use pin::{ClosedPin, PIN_HINT_TIMES, PinEvent, PinId, PinManager, PinOptions, PinRequest};
 pub use preview_window::Preview;
 pub use record_flow::{RecordRefusal, RecordSelection, start_recording};
 pub use snip_render::window::Toast;

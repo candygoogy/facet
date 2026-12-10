@@ -1,40 +1,45 @@
-//! A pin's chrome (pin to screen, look A "Quiet"): always, the frame the editor's picture
-//! has (a 1 DIP edge and a soft shadow) and round it the pinned ring, a 2 DIP border in
-//! Windows' accent with a soft accent glow outside it (80 % at rest, full while the pin is
-//! hovered or has the keyboard focus; High Contrast's highlight colour, without a glow,
-//! there); on hover, a small close button in its top-right corner; while the wheel zooms or
-//! fades it, a label under it ("150%", "Opacity 60%"). A new pin's ring starts wider and
-//! brighter and settles over [`LIFT_MS`] ([`PinChrome::pinned`]).
+//! A pin's chrome (pin to screen, look A "Badge"): always, a soft two-layer shadow under the
+//! picture, round it the pinned ring (a crisp 2 DIP border in Windows' accent with 4 DIP outer
+//! corners, the picture left square) and on its top-left corner the pin badge (Fluent's
+//! InfoBadge: an accent circle with the Pin glyph); in High Contrast, the highlight colours,
+//! without glow or badge shadow. A soft accent glow comes round the ring while the pin is
+//! hovered, focused or dragged, and the shadow deepens while it is dragged. On hover, a small
+//! close button in its top-right corner; while the wheel zooms or fades it, a label under it
+//! ("150%", "Opacity 60%"); the first few times the pointer rests on a pin, the hint
+//! [`PIN_HINT`]. A new pin's shadow rises, its ring settles from a wider one and its badge
+//! lands, over [`LIFT_MS`] ([`PinChrome::pinned`]).
 //!
 //! The chrome lives in a window of its own, left out of captures, that follows the pin
 //! `margin` pixels larger each side ([`pin_chrome_margin`]). Its visuals are on the pin's
 //! own DirectComposition device ([`PinLayer`]), so a zoom and the ring that follows it
-//! show in the same commit. Every fade is played by the compositor: the ring brightens and
-//! settles, the button comes and goes, its hover and press blend, the label holds and goes,
-//! with no frame painted and no timer. Only the label's text is painted again when it
-//! changes.
+//! show in the same commit. Every fade is played by the compositor: the shadow rises and
+//! lifts, the ring settles, the glow, the badge, the button and its hover and press, the
+//! label and the hint, with no frame painted and no timer. Only the label's text is
+//! painted again when it changes.
 //!
-//! The frame, the ring and the ring's lift are nine-slices: the art round a small square
-//! painted once per scale (and accent), shown by eight visuals that clip and stretch it
-//! round the pin ([`frame_slices`]), so a zoom only moves them. The button's three looks
-//! (rest, hover, pressed) are small surfaces painted once per scale. The pin's layer gives
-//! the frame, ring and lift their close and entrance, and their opacity: the frame's the
-//! picture's, the ring's never under [`crate::pin_layer::RING_FLOOR`], so a see-through pin
-//! still shows it is pinned ([`PinLayer::set_frame`]).
+//! The shadows, the ring, its glow and its lift are nine-slices: the art round a small
+//! square painted once per scale (and accent), shown by eight visuals that clip and stretch
+//! it round the pin ([`frame_slices`]), so a zoom only moves them. The badge (in two sizes),
+//! the button's three looks (rest, hover, pressed) and the hint are small surfaces painted
+//! once per scale. The pin's layer gives the frame its close and entrance, and its opacity:
+//! the shadow gone on a see-through pin, the ring and badge never under
+//! [`crate::pin_layer::RING_FLOOR`], so a see-through pin still shows it is pinned
+//! ([`PinLayer::set_frame`]).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::time::Instant;
 
 use snip_geometry::design::motion;
-use snip_geometry::{Rect, RectF, Size, dip_to_px};
+use snip_geometry::{Point, PointF, Rect, RectF, Size, dip_to_px};
 use snip_win::WinError;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionDevice,
-    IDCompositionEffectGroup, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionAnimation,
+    IDCompositionDevice, IDCompositionEffectGroup, IDCompositionMatrixTransform,
+    IDCompositionScaleTransform, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -43,17 +48,17 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use crate::controls::paint::{
     ShadowDip, glyph, label_rect, paint_label, paint_label_panel, shadow_layers,
 };
-use crate::controls::paint_picture_edge;
-use crate::easing::{CubicCurve, CubicPiece, accelerate_curve, decelerate};
+use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
+use crate::easing::{CubicCurve, CubicPiece, accelerate_curve, decelerate, open_curve};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
-use crate::pin_layer::{PinLayer, compositor_animation};
+use crate::pin_layer::{PinLayer, compositor_animation, lerp_animation};
 use crate::renderer::{Renderer, SurfaceLayer, win};
 
 /// The close button's side and its inset from the picture's top-right corner, in DIPs; on a
 /// small pin ([`SMALL_DIP`]) the smaller pair.
 const BUTTON_DIP: (f32, f32) = (28.0, 6.0);
 const SMALL_BUTTON_DIP: (f32, f32) = (22.0, 3.0);
-/// A pin narrower or lower than this (DIPs) takes the small button.
+/// A pin narrower or lower than this (DIPs) takes the small button and badge.
 const SMALL_DIP: (f32, f32) = (90.0, 60.0);
 /// The button's glyph (Cancel) size, and on a small pin.
 const GLYPH_DIP: (f32, f32) = (12.0, 10.0);
@@ -68,51 +73,92 @@ const LABEL_HOLD_MS: u64 = 800;
 const CLOSE_HOT: [u8; 4] = [0x1c, 0x2b, 0xc4, 0xff];
 const CLOSE_PRESSED: [u8; 4] = [0x1a, 0x27, 0xb0, 0xe6];
 
-/// The pin's shadow at rest, the board's `box-shadow: 0 8px 16px rgb(0 0 0 / 0.34)`: down,
-/// blur standard deviation (half the CSS blur), colour.
-const FRAME_SHADOW: ShadowDip = (8.0, 8.0, [0x00, 0x00, 0x00, 0x57]);
+/// The pin's shadow at rest, the board's `0 2px 4px rgb(0 0 0 / 0.24), 0 16px 40px rgb(0 0
+/// 0 / 0.44)`: per layer, down, blur standard deviation (half the CSS blur), colour.
+const REST_SHADOW: [ShadowDip; 2] = [
+    (2.0, 2.0, [0x00, 0x00, 0x00, 0x3d]),
+    (16.0, 20.0, [0x00, 0x00, 0x00, 0x70]),
+];
+/// The deeper shadow while the pin is dragged, over the resting one: `0 4px 8px rgb(0 0 0 /
+/// 0.24), 0 28px 64px rgb(0 0 0 / 0.5)`.
+const UP_SHADOW: [ShadowDip; 2] = [
+    (4.0, 4.0, [0x00, 0x00, 0x00, 0x3d]),
+    (28.0, 32.0, [0x00, 0x00, 0x00, 0x80]),
+];
 
-/// An accent ring round the pin, outside the picture: its border's width and its glow's
-/// blur (standard deviation, half the CSS blur) in DIPs, and the glow's alpha. The glow is
-/// the border's soft shadow, unmoved, only outside it.
+/// An accent ring round the pin, outside the picture: its border's width and its outer
+/// corners' radius in DIPs (the inner edge stays square, so no pixel of the picture is
+/// covered).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Ring {
     pub(crate) border_dip: f32,
-    pub(crate) glow_dip: f32,
-    pub(crate) glow_alpha: f32,
+    pub(crate) radius_dip: f32,
 }
 
-/// The pinned ring, always shown: 2 DIP and a glow of about 6 DIP. Shown at
-/// [`RING_REST`] (border 80 %, glow about 25 %), and whole (glow about 30 %) while the pin
-/// is hovered or focused.
+/// The pinned ring, always shown whole: 2 DIP, 4 DIP outer corners, no glow at rest.
 pub(crate) const PINNED_RING: Ring = Ring {
     border_dip: 2.0,
-    glow_dip: 3.0,
-    glow_alpha: 0.6,
+    radius_dip: 4.0,
 };
 
 /// The ring's lift as a pin appears, over the pinned ring and fading out over [`LIFT_MS`]
-/// on decelerate: a wider border and a glow of about 12 DIP at 50 %.
+/// on decelerate: 4 DIP with 6 DIP outer corners.
 pub(crate) const LIFT_RING: Ring = Ring {
     border_dip: 4.0,
-    glow_dip: 6.0,
-    glow_alpha: 1.0,
+    radius_dip: 6.0,
 };
 
-/// The pinned ring's opacity at rest (hovered or focused: 1).
-const RING_REST: f32 = 0.8;
+/// The glow round the pinned ring while the pin is hovered, focused or dragged: the
+/// accent's soft shadow of the ring's outer edge (CSS `0 0 8px`, at 55 %), its blur's
+/// standard deviation in DIPs and its alpha.
+const GLOW: (f32, f32) = (4.0, 0.55);
 
-/// How long a new pin's ring takes to settle from its lift.
-pub const LIFT_MS: u64 = 400;
+/// How long a new pin's entrance takes (the shadow rising, the ring settling, the badge
+/// landing): the motion table's normal.
+pub const LIFT_MS: u64 = motion::NORMAL_MS;
+
+/// The badge's diameter and glyph size in DIPs, and on a small pin ([`SMALL_DIP`]).
+const BADGE_DIP: (f32, f32) = (22.0, 12.0);
+const SMALL_BADGE_DIP: (f32, f32) = (16.0, 9.0);
+/// How far the badge's centre lies outside the picture's top-left corner, each way, in DIPs.
+const BADGE_OUT_DIP: f32 = 2.0;
+/// The badge's dark hairline (1 DIP, black 30 %) and its shadow (`0 2px 5px`, black 35 %).
+const BADGE_EDGE: [u8; 4] = [0x00, 0x00, 0x00, 0x4d];
+const BADGE_SHADOW: ShadowDip = (2.0, 2.5, [0x00, 0x00, 0x00, 0x59]);
+/// Room round the badge's circle in its art, in DIPs: the hairline, then the shadow.
+const BADGE_PAD_DIP: f32 = 11.0;
+/// Segoe Fluent Icons' Pin.
+const PIN_GLYPH: char = '\u{E718}';
+/// The badge's glyph on a click-through pin: TouchPointer, the clicks go through it.
+const THROUGH_GLYPH: char = '\u{E7C9}';
+/// The badge's opacity on a click-through pin: dimmed, as the pin no longer takes the mouse.
+const THROUGH_BADGE: f32 = 0.6;
+/// The badge lands from this scale, [`motion::FASTER_MS`] after the pin shows.
+const BADGE_FROM: f32 = 1.35;
+
+/// The hint the first few times the pointer rests on a pin. Facet's own string.
+pub const PIN_HINT: &str = "Scroll to zoom";
+/// How far a hint's shadow reaches past its panel, in DIPs (the flyout shadow's).
+const HINT_SHADOW_DIP: f32 = 32.0;
 
 /// How far the chrome's window reaches past the pin each side, in pixels at
-/// `scale_percent`: room for the ring and its lift, the label under the pin and the shadow.
+/// `scale_percent`: room for the shadows, the ring and its lift and glow, the badge, and the
+/// label under the pin.
 pub fn pin_chrome_margin(scale_percent: u32) -> i32 {
     let label = dip_to_px(LABEL_GAP_DIP + LABEL_HEIGHT_DIP + 2.0, scale_percent) + LABEL_SHADOW_PX;
-    label
-        .max(FrameArt::at(scale_percent).reach)
-        .max(FrameArt::ring(PINNED_RING, scale_percent).reach)
-        .max(FrameArt::ring(LIFT_RING, scale_percent).reach)
+    let badge = dip_to_px(BADGE_OUT_DIP, scale_percent) + badge_side(false, scale_percent) / 2;
+    [
+        label,
+        badge,
+        FrameArt::shadow(&REST_SHADOW, scale_percent).reach,
+        FrameArt::shadow(&UP_SHADOW, scale_percent).reach,
+        FrameArt::ring(PINNED_RING, scale_percent).reach,
+        FrameArt::ring(LIFT_RING, scale_percent).reach,
+        FrameArt::glow(scale_percent).reach,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(label)
 }
 
 /// A ring's border width in pixels at `scale_percent`, at least one.
@@ -120,40 +166,52 @@ fn border_px(ring: Ring, scale_percent: u32) -> i32 {
     dip_to_px(ring.border_dip, scale_percent).max(1)
 }
 
-/// The frame's picture, painted once per scale: a square `2 * inner + 1` pixels a side, its
-/// top-left `reach` pixels in, with its edge and shadow round it. Within `inner` pixels of
-/// an edge the shadow along that edge is as it is along a long one: the middle row and
-/// column can be stretched to any length.
+/// A ring's outer corners' radius in pixels at `scale_percent`, at least its border.
+fn radius_px(ring: Ring, scale_percent: u32) -> i32 {
+    dip_to_px(ring.radius_dip, scale_percent).max(border_px(ring, scale_percent))
+}
+
+/// A part of the frame's picture, painted once per scale: a square `2 * inner + 1` pixels a
+/// side, its top-left `reach` pixels in, with a shadow, a ring or a glow round it. Within
+/// `inner` pixels of an edge the art along that edge is as it is along a long one (a
+/// shadow's blur, a ring's round corner): the middle row and column can be stretched to any
+/// length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameArt {
-    /// Room past the square each side: the shadow's reach, down included.
+    /// Room past the square each side: what is painted there, a shadow's offset included.
     pub(crate) reach: i32,
     /// Half the square, less its middle pixel.
     pub(crate) inner: i32,
 }
 
 impl FrameArt {
-    /// The frame's (edge and shadow) at `scale_percent`.
-    pub(crate) fn at(scale_percent: u32) -> FrameArt {
-        let (dy, sigma, _) = FRAME_SHADOW;
-        FrameArt::of(0, sigma, dy, scale_percent)
+    /// A shadow's of `layers` at `scale_percent`.
+    pub(crate) fn shadow(layers: &[ShadowDip], scale_percent: u32) -> FrameArt {
+        let sigma = layers.iter().map(|l| l.1).fold(0.0, f32::max);
+        let dy = layers.iter().map(|l| l.0).fold(0.0, f32::max);
+        FrameArt::of(0, sigma, dy, 1, scale_percent)
     }
 
-    /// `ring`'s at `scale_percent`: its border, then its glow.
+    /// `ring`'s at `scale_percent`: its border, its round outer corners within the square's
+    /// unstretched part.
     pub(crate) fn ring(ring: Ring, scale_percent: u32) -> FrameArt {
-        FrameArt::of(
-            border_px(ring, scale_percent),
-            ring.glow_dip,
-            0.0,
-            scale_percent,
-        )
+        let border = border_px(ring, scale_percent);
+        let corner = radius_px(ring, scale_percent) - border + 1;
+        FrameArt::of(border, 0.0, 0.0, corner, scale_percent)
+    }
+
+    /// The pinned ring's glow at `scale_percent`: past the ring's border, its blur.
+    pub(crate) fn glow(scale_percent: u32) -> FrameArt {
+        let border = border_px(PINNED_RING, scale_percent);
+        let corner = radius_px(PINNED_RING, scale_percent) - border + 1;
+        FrameArt::of(border, GLOW.0, 0.0, corner, scale_percent)
     }
 
     /// For what reaches `out` pixels past the square, then a blur of `sigma` DIPs moved
-    /// `dy` DIPs down.
-    fn of(out: i32, sigma: f32, dy: f32, scale_percent: u32) -> FrameArt {
+    /// `dy` DIPs down, with at least `min_inner` pixels unstretched along each edge.
+    fn of(out: i32, sigma: f32, dy: f32, min_inner: i32, scale_percent: u32) -> FrameArt {
         let s = scale_percent as f32 / 100.0;
-        let inner = (3.0 * sigma * s).ceil().max(1.0) as i32;
+        let inner = ((3.0 * sigma * s).ceil() as i32).max(min_inner).max(1);
         FrameArt {
             reach: out + inner + (dy * s).ceil() as i32 + 1,
             inner,
@@ -284,45 +342,133 @@ fn bands_outside(r: RectF, all: f32) -> [RectF; 4] {
 }
 
 /// Paints `ring`'s art (`art`, [`FrameArt::ring`]) at `scale_percent`: its border in
-/// `accent` (premultiplied BGRA) round the square and, with `glow`, its glow in the same
-/// colour outside the border, only there, as CSS draws a box shadow. Inside the square,
-/// where the picture shows, nothing.
+/// `accent` (premultiplied BGRA) round the square, its outer corners round, its inner edge
+/// square. Inside the square, where the picture shows, nothing; outside the border, nothing
+/// (the glow is its own art, [`paint_glow_art`]).
 pub(crate) fn paint_ring_art(
     p: &mut Painter<'_>,
     art: FrameArt,
     ring: Ring,
     accent: [u8; 4],
-    glow: bool,
     scale_percent: u32,
 ) {
     let square = art.square();
     let outer = square.grow(border_px(ring, scale_percent) as f32);
-    if glow && ring.glow_alpha > 0.0 {
-        let [b, g, r, a] = accent;
-        // Straight alpha, as a shadow takes it; the accent is opaque, or made so.
-        let unpremultiply = |c: u8| {
-            if a == 0 {
-                0
-            } else {
-                (u32::from(c) * 255 / u32::from(a)).min(255) as u8
-            }
-        };
-        let colour = [
-            unpremultiply(b),
-            unpremultiply(g),
-            unpremultiply(r),
-            (ring.glow_alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
-        ];
-        let layers = shadow_layers([(0.0, ring.glow_dip, colour)], scale_percent);
-        // Kept only while painting: the glow is made once per scale and accent.
-        let backdrop = Backdrop::new(0.0);
-        for band in bands_outside(outer, art.size() as f32) {
-            p.clip(band, |p| {
-                p.soft_shadow(&backdrop, outer, 0.0, &layers, 1.0);
-            });
-        }
+    let radius = radius_px(ring, scale_percent) as f32;
+    for band in bands_outside(square, art.size() as f32) {
+        p.clip(band, |p| p.fill_round_rect(outer, radius, accent));
     }
-    p.fill_around(outer, square, accent);
+}
+
+/// Paints the pinned ring's glow (`art`, [`FrameArt::glow`]) at `scale_percent`: the soft
+/// shadow of the ring's round outer edge in `accent` at [`GLOW`]'s alpha, outside the
+/// square only (the ring covers its part of it), as CSS draws a box shadow.
+pub(crate) fn paint_glow_art(
+    p: &mut Painter<'_>,
+    art: FrameArt,
+    accent: [u8; 4],
+    scale_percent: u32,
+) {
+    let square = art.square();
+    let outer = square.grow(border_px(PINNED_RING, scale_percent) as f32);
+    let radius = radius_px(PINNED_RING, scale_percent) as f32;
+    let [b, g, r, a] = accent;
+    // Straight alpha, as a shadow takes it; the accent is opaque, or made so.
+    let unpremultiply = |c: u8| {
+        if a == 0 {
+            0
+        } else {
+            (u32::from(c) * 255 / u32::from(a)).min(255) as u8
+        }
+    };
+    let colour = [
+        unpremultiply(b),
+        unpremultiply(g),
+        unpremultiply(r),
+        (GLOW.1 * 255.0).round() as u8,
+    ];
+    let layers = shadow_layers([(0.0, GLOW.0, colour)], scale_percent);
+    // Kept only while painting: the glow is made once per scale and accent.
+    let backdrop = Backdrop::new(0.0);
+    for band in bands_outside(square, art.size() as f32) {
+        p.clip(band, |p| {
+            p.soft_shadow(&backdrop, outer, radius, &layers, 1.0)
+        });
+    }
+}
+
+/// Paints a shadow's art (`art`, [`FrameArt::shadow`] of `layers`) at `scale_percent`:
+/// the square's shadow, outside it only.
+fn paint_shadow_art(
+    p: &mut Painter<'_>,
+    art: FrameArt,
+    layers: [ShadowDip; 2],
+    scale_percent: u32,
+) {
+    let square = art.square();
+    let layers = shadow_layers(layers, scale_percent);
+    // Kept only while painting: the shadow is made once per scale.
+    let backdrop = Backdrop::new(0.0);
+    for band in bands_outside(square, art.size() as f32) {
+        p.clip(band, |p| {
+            p.soft_shadow(&backdrop, square, 0.0, &layers, 1.0)
+        });
+    }
+}
+
+/// The side of the badge's art in pixels at `scale_percent` (even: the circle's centre on a
+/// pixel corner), on a small pin with `small`.
+fn badge_side(small: bool, scale_percent: u32) -> i32 {
+    let (diameter, _) = if small { SMALL_BADGE_DIP } else { BADGE_DIP };
+    let s = scale_percent as f32 / 100.0;
+    2 * ((diameter / 2.0 + BADGE_PAD_DIP) * s).ceil() as i32
+}
+
+/// Paints the pin badge's art, `side` pixels a side ([`badge_side`]), at `scale_percent`:
+/// a circle of `fill` in its middle with the Pin glyph (with `through`, the click-through
+/// one) in `ink`, the small one with `small`; with `depth`, a dark hairline round it and a
+/// soft shadow under it.
+pub(crate) fn paint_badge_art(
+    p: &mut Painter<'_>,
+    side: i32,
+    (small, through): (bool, bool),
+    (fill, ink): ([u8; 4], [u8; 4]),
+    depth: bool,
+    scale_percent: u32,
+) {
+    let (diameter, glyph_dip) = if small { SMALL_BADGE_DIP } else { BADGE_DIP };
+    let s = scale_percent as f32 / 100.0;
+    let c = side as f32 / 2.0;
+    let r = diameter / 2.0 * s;
+    let centre = PointF { x: c, y: c };
+    let circle = RectF {
+        left: c - r,
+        top: c - r,
+        right: c + r,
+        bottom: c + r,
+    };
+    if depth {
+        let backdrop = Backdrop::new(0.0);
+        let layers = shadow_layers([BADGE_SHADOW], scale_percent);
+        p.soft_shadow(&backdrop, circle, r, &layers, 1.0);
+        let edge = (s.round()).max(1.0);
+        p.fill_ellipse(centre, r + edge, r + edge, BADGE_EDGE);
+    }
+    p.fill_ellipse(centre, r, r, fill);
+    let style = TextStyle {
+        family: ICON_FONT,
+        size: dip_to_px(glyph_dip, scale_percent) as f32,
+        weight: 400,
+        align: TextAlign::Center,
+    };
+    let mark = if through { THROUGH_GLYPH } else { PIN_GLYPH };
+    glyph(p, mark, circle, &style, ink);
+}
+
+/// The colour of the glyph on the pin's badge over `accent` (premultiplied BGRA): black or
+/// white, whichever contrasts more, as WinUI's TextOnAccentFillColorPrimary.
+pub fn text_on_accent(accent: [u8; 4]) -> [u8; 4] {
+    on_accent(accent).0
 }
 
 /// Where the close button of a pin `pin` pixels in size is, in the pin window's pixels, at
@@ -360,6 +506,8 @@ enum Ease {
     In,
     /// Fluent's accelerate: what leaves.
     Out,
+    /// Even: tooltips and hints.
+    Linear,
 }
 
 /// One opacity the compositor plays: where it was sent and when, so a fade turned back
@@ -430,6 +578,7 @@ impl Fade {
         let unit = match ease {
             Ease::In => decelerate_curve(seconds),
             Ease::Out => accelerate_curve(seconds),
+            Ease::Linear => linear_curve(seconds),
         };
         self.play(device, unit.lerp(from, to))
     }
@@ -485,6 +634,43 @@ pub(crate) fn decelerate_curve(seconds: f64) -> CubicCurve {
     }
 }
 
+/// From 0 to 1 evenly over `seconds`.
+fn linear_curve(seconds: f64) -> CubicCurve {
+    let seconds = seconds.max(1e-3);
+    CubicCurve {
+        pieces: vec![CubicPiece {
+            begin: 0.0,
+            constant: 0.0,
+            linear: (1.0 / seconds) as f32,
+            quadratic: 0.0,
+            cubic: 0.0,
+        }],
+        duration: seconds,
+        end: 1.0,
+    }
+}
+
+/// `curve` starting `seconds` late, held at its start meanwhile.
+fn delayed(curve: CubicCurve, seconds: f64) -> CubicCurve {
+    let first = curve.pieces.first().map_or(curve.end, |p| p.constant);
+    let mut pieces = vec![CubicPiece {
+        begin: 0.0,
+        constant: first,
+        linear: 0.0,
+        quadratic: 0.0,
+        cubic: 0.0,
+    }];
+    pieces.extend(curve.pieces.iter().map(|p| CubicPiece {
+        begin: p.begin + seconds,
+        ..*p
+    }));
+    CubicCurve {
+        pieces,
+        duration: curve.duration + seconds,
+        end: curve.end,
+    }
+}
+
 /// The label's life from `from` (its opacity now): up to 1 evenly over its share of
 /// [`motion::FAST_MS`], held [`LABEL_HOLD_MS`], then down to 0 evenly over
 /// [`motion::FAST_MS`]; with `animate` off, shown at once and gone at once after the hold.
@@ -524,64 +710,180 @@ fn label_curve(from: f32, animate: bool) -> CubicCurve {
 pub struct ChromeLook {
     /// Windows' dark mode.
     pub dark: bool,
-    /// The accent, for the ring (premultiplied BGRA, as the painter takes it): in High
-    /// Contrast, its highlight colour.
+    /// The accent, for the ring and the badge (premultiplied BGRA, as the painter takes it):
+    /// in High Contrast, its highlight colour.
     pub accent: [u8; 4],
-    /// Windows' High Contrast is on: the ring is its border alone, always whole.
+    /// The badge's glyph on the accent ([`text_on_accent`]): in High Contrast, its
+    /// highlight text colour.
+    pub on_accent: [u8; 4],
+    /// Windows' High Contrast is on: the ring and badge without glow or shadow.
     pub high_contrast: bool,
     /// Windows' "Animation effects": off, everything happens at once.
     pub animate: bool,
 }
 
 impl ChromeLook {
-    /// The pinned ring's opacity at rest.
-    fn ring_rest(self) -> f32 {
-        if self.high_contrast { 1.0 } else { RING_REST }
-    }
-
-    /// What the ring's art is painted for, with the scale.
+    /// What the ring's, glow's, lift's and badge's art is painted for, with the scale.
     fn ring_key(self) -> RingKey {
-        (self.accent, self.high_contrast)
+        (self.accent, self.on_accent, self.high_contrast)
     }
 }
 
-/// What the ring's and lift's art is painted for, besides the scale: the accent and
-/// whether High Contrast is on.
-type RingKey = ([u8; 4], bool);
+/// What the ring's, glow's, lift's and badge's art is painted for, besides the scale: the
+/// accent, the colour on it and whether High Contrast is on.
+type RingKey = ([u8; 4], [u8; 4], bool);
 
 /// A nine-slice: eight visuals that show one small picture round the pin, clipped and
-/// stretched ([`frame_slices`]), and the art the picture was painted for.
+/// stretched ([`frame_slices`]), each through its own transform (set in place, or played
+/// as the pin's zoom glides, [`PinChrome::glide`]), and the art the picture was painted for.
 struct Nine {
     parts: [IDCompositionVisual; 8],
+    transforms: [IDCompositionMatrixTransform; 8],
     art: Cell<Option<FrameArt>>,
 }
 
 impl Nine {
-    /// Eight new visuals, children of `parent`.
+    /// Eight new visuals, children of `parent`, each with its transform.
     fn new(
         device: &IDCompositionDevice,
         parent: &IDCompositionVisual,
     ) -> windows::core::Result<Nine> {
-        let one = || -> windows::core::Result<IDCompositionVisual> {
-            // SAFETY: plain calls on live objects of one device, on this thread.
-            unsafe {
-                let v = device.CreateVisual()?;
-                parent.AddVisual(&v, true, None::<&IDCompositionVisual>)?;
-                Ok(v)
-            }
-        };
+        let part =
+            || -> windows::core::Result<(IDCompositionVisual, IDCompositionMatrixTransform)> {
+                let v = child(device, parent)?;
+                // SAFETY: plain calls on live objects of one device, on this thread.
+                let t = unsafe {
+                    let t = device.CreateMatrixTransform()?;
+                    v.SetTransform(&t)?;
+                    t
+                };
+                Ok((v, t))
+            };
+        let made = [
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+        ];
         Ok(Nine {
-            parts: [
-                one()?,
-                one()?,
-                one()?,
-                one()?,
-                one()?,
-                one()?,
-                one()?,
-                one()?,
-            ],
+            parts: made.clone().map(|(v, _)| v),
+            transforms: made.map(|(_, t)| t),
             art: Cell::new(None),
+        })
+    }
+}
+
+/// A new visual of `device`, on top of `parent`'s children.
+fn child(
+    device: &IDCompositionDevice,
+    parent: &IDCompositionVisual,
+) -> windows::core::Result<IDCompositionVisual> {
+    // SAFETY: plain calls on live objects of one device, on this thread.
+    unsafe {
+        let v = device.CreateVisual()?;
+        parent.AddVisual(&v, true, None::<&IDCompositionVisual>)?;
+        Ok(v)
+    }
+}
+
+/// The visuals a chrome is made of, before they are wrapped in fades.
+struct Built {
+    target: IDCompositionTarget,
+    root: IDCompositionVisual,
+    frame_origin: IDCompositionVisual,
+    frame_root: IDCompositionVisual,
+    shadow_group: IDCompositionVisual,
+    ring_group: IDCompositionVisual,
+    rest_root: IDCompositionVisual,
+    rest: Nine,
+    up_root: IDCompositionVisual,
+    up: Nine,
+    glow_root: IDCompositionVisual,
+    glow: Nine,
+    ring: Nine,
+    lift_root: IDCompositionVisual,
+    lift: Nine,
+    badge_place: IDCompositionVisual,
+    badge: IDCompositionVisual,
+    badge_scale: IDCompositionScaleTransform,
+    button_root: IDCompositionVisual,
+    hot_root: IDCompositionVisual,
+    pressed_root: IDCompositionVisual,
+    looks: [IDCompositionVisual; 3],
+    label: IDCompositionVisual,
+    hint: IDCompositionVisual,
+}
+
+/// Makes the chrome's visuals for window `hwnd` on `device`, back to front: the frame (the
+/// shadows, then the glow, the ring, its lift and the badge), the button, the label, the
+/// hint.
+fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Built> {
+    // SAFETY: plain calls on live objects of one device, on this thread.
+    unsafe {
+        let target = device.CreateTargetForHwnd(hwnd, true)?;
+        let root = device.CreateVisual()?;
+        let frame_origin = child(device, &root)?;
+        let frame_root = child(device, &frame_origin)?;
+        // Each group under the opacity the pin's layer gives it.
+        let shadow_group = child(device, &frame_root)?;
+        let ring_group = child(device, &frame_root)?;
+        let rest_root = child(device, &shadow_group)?;
+        let rest = Nine::new(device, &rest_root)?;
+        let up_root = child(device, &shadow_group)?;
+        let up = Nine::new(device, &up_root)?;
+        let glow_root = child(device, &ring_group)?;
+        let glow = Nine::new(device, &glow_root)?;
+        let ring_root = child(device, &ring_group)?;
+        let ring = Nine::new(device, &ring_root)?;
+        let lift_root = child(device, &ring_group)?;
+        let lift = Nine::new(device, &lift_root)?;
+        // The badge: placed by its parent, scaled about its own centre as it lands.
+        let badge_place = child(device, &ring_group)?;
+        let badge = child(device, &badge_place)?;
+        let badge_scale = device.CreateScaleTransform()?;
+        badge.SetTransform(&badge_scale)?;
+        let button_root = child(device, &root)?;
+        let looks = [
+            child(device, &button_root)?,
+            device.CreateVisual()?,
+            device.CreateVisual()?,
+        ];
+        let hot_root = child(device, &button_root)?;
+        let pressed_root = child(device, &button_root)?;
+        hot_root.AddVisual(&looks[1], true, None::<&IDCompositionVisual>)?;
+        pressed_root.AddVisual(&looks[2], true, None::<&IDCompositionVisual>)?;
+        let label = child(device, &root)?;
+        let hint = child(device, &root)?;
+        target.SetRoot(&root)?;
+        Ok(Built {
+            target,
+            root,
+            frame_origin,
+            frame_root,
+            shadow_group,
+            ring_group,
+            rest_root,
+            rest,
+            up_root,
+            up,
+            glow_root,
+            glow,
+            ring,
+            lift_root,
+            lift,
+            badge_place,
+            badge,
+            badge_scale,
+            button_root,
+            hot_root,
+            pressed_root,
+            looks,
+            label,
+            hint,
         })
     }
 }
@@ -591,19 +893,41 @@ impl Nine {
 pub struct PinChrome {
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
+    /// Everything, moved by where the pin is in its window while the window is held larger
+    /// ([`PinChrome::set_shift`]).
+    root: IDCompositionVisual,
     /// The frame: a visual at the pin's top-left pixel, over the one the pin's layer fades,
-    /// closes and grows ([`PinLayer::set_frame`]), over the edge and shadow, then the ring,
-    /// then its lift.
+    /// closes and grows ([`PinLayer::set_frame`]), over the shadows, then the glow, the
+    /// ring, its lift and the badge.
     frame_origin: IDCompositionVisual,
-    frame: Nine,
-    /// The pinned ring under its opacity (rest, or whole when hovered or focused).
-    ring_fade: Fade,
+    /// The resting shadow, under its rise as a pin appears.
+    rest_fade: Fade,
+    rest: Nine,
+    /// The deeper shadow over it while the pin is dragged.
+    up_fade: Fade,
+    up: Nine,
+    /// The scale the shadows were painted for.
+    shadow_painted: Cell<Option<u32>>,
+    /// The glow round the ring, while the pin is hovered, focused or dragged.
+    glow_fade: Fade,
+    glow: Nine,
+    /// The pinned ring, always whole.
     ring: Nine,
     /// A new pin's lift over the ring, fading out as it settles.
     lift_fade: Fade,
     lift: Nine,
-    /// The scale, accent and High Contrast the ring and lift were painted for.
+    /// The scale and look the ring, glow, lift and badge were painted for.
     ring_painted: Cell<Option<(u32, RingKey)>>,
+    /// The badge: placed by its parent, its look (the large one, the small one) under its
+    /// fade and its landing scale.
+    badge_place: IDCompositionVisual,
+    badge: Fade,
+    badge_scale: IDCompositionScaleTransform,
+    badge_looks: RefCell<Option<[IDCompositionSurface; 4]>>,
+    /// Which look the badge shows ([`PinChrome::badge_look`]), once it shows one.
+    badge_shown: Cell<Option<usize>>,
+    /// The pin lets the mouse through: its badge shows the click-through glyph, dimmed.
+    through: Cell<bool>,
     /// The button: its rest look under a fade, its hover and pressed looks over it, each
     /// under its own.
     button: Fade,
@@ -617,6 +941,11 @@ pub struct PinChrome {
     /// The label's surface, painted again in place while a new text keeps its size (each
     /// zoom or opacity notch changes the text).
     label_surface: RefCell<Option<IDCompositionSurface>>,
+    /// The hint, painted on first use for a scale and theme, with its text's width and its
+    /// shadow's room in pixels.
+    hint: Fade,
+    hint_painted: Cell<Option<(u32, bool)>>,
+    hint_metrics: Cell<(f32, i32)>,
     /// The pin's size, the margin and the scale the chrome is laid out for, and whether the
     /// button is the small one.
     pin: Cell<Size>,
@@ -625,8 +954,6 @@ pub struct PinChrome {
     small: Cell<bool>,
     /// The scale, look and button size the button was painted for.
     painted: Cell<Option<(u32, ChromeLook, bool)>>,
-    /// The ring is whole (the pin is hovered or focused).
-    lit: Cell<bool>,
     look: Cell<ChromeLook>,
 }
 
@@ -634,7 +961,7 @@ impl Renderer {
     /// The chrome of `layer`'s pin in window `hwnd` (with `WS_EX_NOREDIRECTIONBITMAP`, left
     /// out of captures, following the pin [`pin_chrome_margin`] larger each side), on the
     /// pin's device, its button hidden: made with the pin's window, ahead of the pin. Its
-    /// frame and ring show, and fade with the pin, from now on.
+    /// frame, ring and badge show, and fade with the pin, from now on.
     pub fn pin_chrome(
         &self,
         layer: &PinLayer,
@@ -645,113 +972,58 @@ impl Renderer {
         self.dev().check()?;
         let device = layer.device.clone();
         let hwnd = HWND(hwnd as *mut c_void);
-        let made = || -> windows::core::Result<_> {
-            // SAFETY: plain calls on live objects of one device, on this thread.
-            unsafe {
-                let target = device.CreateTargetForHwnd(hwnd, true)?;
-                let root = device.CreateVisual()?;
-                let frame_origin = device.CreateVisual()?;
-                let frame_root = device.CreateVisual()?;
-                // Back to front in the frame: the edge and shadow, then the ring and its
-                // lift, each group under the opacity the pin's layer gives it.
-                let shadow_group = device.CreateVisual()?;
-                let ring_group = device.CreateVisual()?;
-                frame_root.AddVisual(&shadow_group, true, None::<&IDCompositionVisual>)?;
-                frame_root.AddVisual(&ring_group, true, None::<&IDCompositionVisual>)?;
-                let frame = Nine::new(&device, &shadow_group)?;
-                let ring_root = device.CreateVisual()?;
-                let lift_root = device.CreateVisual()?;
-                ring_group.AddVisual(&ring_root, true, None::<&IDCompositionVisual>)?;
-                ring_group.AddVisual(&lift_root, true, None::<&IDCompositionVisual>)?;
-                let ring = Nine::new(&device, &ring_root)?;
-                let lift = Nine::new(&device, &lift_root)?;
-                frame_origin.AddVisual(&frame_root, true, None::<&IDCompositionVisual>)?;
-                let button_root = device.CreateVisual()?;
-                let looks = [
-                    device.CreateVisual()?,
-                    device.CreateVisual()?,
-                    device.CreateVisual()?,
-                ];
-                let hot_root = device.CreateVisual()?;
-                let pressed_root = device.CreateVisual()?;
-                button_root.AddVisual(&looks[0], true, None::<&IDCompositionVisual>)?;
-                hot_root.AddVisual(&looks[1], true, None::<&IDCompositionVisual>)?;
-                pressed_root.AddVisual(&looks[2], true, None::<&IDCompositionVisual>)?;
-                button_root.AddVisual(&hot_root, true, None::<&IDCompositionVisual>)?;
-                button_root.AddVisual(&pressed_root, true, None::<&IDCompositionVisual>)?;
-                let label = device.CreateVisual()?;
-                // Back to front: the frame and ring, the button, the label.
-                root.AddVisual(&frame_origin, true, None::<&IDCompositionVisual>)?;
-                root.AddVisual(&button_root, true, None::<&IDCompositionVisual>)?;
-                root.AddVisual(&label, true, None::<&IDCompositionVisual>)?;
-                target.SetRoot(&root)?;
-                Ok((
-                    target,
-                    frame_origin,
-                    (frame_root, shadow_group, ring_group),
-                    frame,
-                    ring_root,
-                    ring,
-                    lift_root,
-                    lift,
-                    button_root,
-                    hot_root,
-                    pressed_root,
-                    looks,
-                    label,
-                ))
-            }
-        };
-        let (
-            target,
-            frame_origin,
-            (frame_root, shadow_group, ring_group),
-            frame,
-            ring_root,
-            ring,
-            lift_root,
-            lift,
-            button_root,
-            hot_root,
-            pressed_root,
-            looks,
-            label,
-        ) = made().map_err(win("render: pin chrome setup"))?;
+        let b = build(&device, hwnd).map_err(win("render: pin chrome setup"))?;
         let chrome = PinChrome {
-            ring_fade: Fade::new(&device, ring_root)?,
-            lift_fade: Fade::new(&device, lift_root)?,
-            button: Fade::new(&device, button_root)?,
-            hot: Fade::new(&device, hot_root)?,
-            pressed: Fade::new(&device, pressed_root)?,
-            label: Fade::new(&device, label)?,
+            rest_fade: Fade::new(&device, b.rest_root)?,
+            up_fade: Fade::new(&device, b.up_root)?,
+            glow_fade: Fade::new(&device, b.glow_root)?,
+            lift_fade: Fade::new(&device, b.lift_root)?,
+            badge: Fade::new(&device, b.badge)?,
+            button: Fade::new(&device, b.button_root)?,
+            hot: Fade::new(&device, b.hot_root)?,
+            pressed: Fade::new(&device, b.pressed_root)?,
+            label: Fade::new(&device, b.label)?,
+            hint: Fade::new(&device, b.hint)?,
             device,
-            _target: target,
-            frame_origin,
-            frame,
-            ring,
-            lift,
+            _target: b.target,
+            root: b.root,
+            frame_origin: b.frame_origin,
+            rest: b.rest,
+            up: b.up,
+            shadow_painted: Cell::new(None),
+            glow: b.glow,
+            ring: b.ring,
+            lift: b.lift,
             ring_painted: Cell::new(None),
-            looks,
+            badge_place: b.badge_place,
+            badge_scale: b.badge_scale,
+            badge_looks: RefCell::new(None),
+            badge_shown: Cell::new(None),
+            through: Cell::new(false),
+            looks: b.looks,
             label_text: RefCell::new(String::new()),
             label_size: Cell::new(Size::default()),
             label_surface: RefCell::new(None),
+            hint_painted: Cell::new(None),
+            hint_metrics: Cell::new((0.0, 0)),
             pin: Cell::new(Size::default()),
             margin: Cell::new(pin_chrome_margin(scale_percent)),
             scale: Cell::new(scale_percent),
             small: Cell::new(false),
             painted: Cell::new(None),
-            lit: Cell::new(false),
             look: Cell::new(look),
         };
         chrome.paint_button(self)?;
         chrome
             .painted
             .set(Some((scale_percent, look, chrome.small.get())));
-        chrome.paint_frame(self)?;
+        chrome.paint_shadows(self)?;
         chrome.paint_rings(self)?;
-        chrome.ring_fade.set_now(look.ring_rest())?;
+        // At rest until a pin comes ([`PinChrome::pinned`]).
+        chrome.rest_fade.set_now(1.0)?;
+        chrome.badge.set_now(1.0)?;
         chrome.place()?;
-        layer.set_frame(&frame_root, &shadow_group, &ring_group)?;
+        layer.set_frame(&b.frame_root, &b.shadow_group, &b.ring_group)?;
         Ok(chrome)
     }
 }
@@ -775,8 +1047,8 @@ impl PinChrome {
         self.lay_out(renderer, pin, scale_percent, look, true)
     }
 
-    /// As [`PinChrome::layout`], but paints only the frame and ring again: for a pin being
-    /// made, whose button waits for its first hover.
+    /// As [`PinChrome::layout`], but paints only the frame, ring and badge again: for a pin
+    /// being made, whose button waits for its first hover.
     pub fn layout_frame(
         &self,
         renderer: &Renderer,
@@ -800,16 +1072,12 @@ impl PinChrome {
         self.margin.set(pin_chrome_margin(scale_percent));
         self.pin.set(pin);
         if let Some(r) = renderer {
-            if self.frame.art.get() != Some(FrameArt::at(scale_percent)) {
-                self.paint_frame(r)?;
+            if self.shadow_painted.get() != Some(scale_percent) {
+                self.paint_shadows(r)?;
             }
             if self.ring_painted.get() != Some((scale_percent, look.ring_key())) {
                 self.paint_rings(r)?;
             }
-        }
-        // The theme may have changed the ring's rest (High Contrast).
-        if !self.lit.get() && (self.ring_fade.target.get() - look.ring_rest()).abs() > 1e-3 {
-            self.ring_fade.set_now(look.ring_rest())?;
         }
         let key = (scale_percent, look, is_small(pin, scale_percent));
         if hover
@@ -826,29 +1094,19 @@ impl PinChrome {
         self.place()
     }
 
-    /// Shows the ring whole (`lit`: while the pin is hovered or has the focus) or at rest,
-    /// and the close button (`button`: while the pin is hovered) or not, fading between.
+    /// Shows the ring's glow (`lit`: while the pin is hovered, has the focus or is dragged;
+    /// never in High Contrast) or not, and the close button (`button`: while the pin is
+    /// hovered) or not, fading between.
     pub fn show(&self, lit: bool, button: bool) -> Result<(), WinError> {
         let look = self.look.get();
-        let animate = look.animate;
-        self.lit.set(lit);
-        let (ring, ease, ms) = if lit {
-            (1.0, Ease::In, motion::FASTER_MS)
-        } else {
-            (look.ring_rest(), Ease::Out, motion::FAST_MS)
-        };
-        // A fade's time is for a whole one (0 to 1): the ring's way from rest to whole takes
-        // the full time.
-        let span = (1.0 - look.ring_rest()).max(0.05);
-        let ms = (ms as f32 / span).round() as u64;
-        self.ring_fade.to(&self.device, ring, ms, ease, animate)?;
         let fade = |f: &Fade, on: bool| {
             if on {
-                f.to(&self.device, 1.0, motion::FASTER_MS, Ease::In, animate)
+                f.to(&self.device, 1.0, motion::FASTER_MS, Ease::In, look.animate)
             } else {
-                f.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)
+                f.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, look.animate)
             }
         };
+        fade(&self.glow_fade, lit && !look.high_contrast)?;
         fade(&self.button, button)?;
         if !button {
             self.hot.set_now(0.0)?;
@@ -857,19 +1115,203 @@ impl PinChrome {
         Ok(())
     }
 
-    /// The pin has just appeared: its ring at rest, and over it the lift (a wider, brighter
-    /// border and glow) that settles into it over [`LIFT_MS`] on decelerate, played by the
-    /// compositor from the next commit; with animations off, or without `lift` (a pin made
-    /// again after a device loss), the ring at rest at once.
+    /// The pin is picked up (`up`: a drag has begun) or put down: the deeper shadow fades in
+    /// over [`motion::FAST_MS`] on decelerate, or out on accelerate.
+    pub fn lifted(&self, up: bool) -> Result<(), WinError> {
+        let animate = self.look.get().animate;
+        if up {
+            self.up_fade
+                .to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)
+        } else {
+            self.up_fade
+                .to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)
+        }
+    }
+
+    /// The pin has just appeared: its shadow rises (on the open curve), the lift over its
+    /// ring (a wider border) settles into it (on decelerate), and its badge lands from
+    /// [`BADGE_FROM`] times its size, [`motion::FASTER_MS`] later (on the open curve), each
+    /// over [`LIFT_MS`], played by the compositor from the next commit; with animations off,
+    /// or without `lift` (a pin made again after a device loss), all at rest at once.
     pub fn pinned(&self, lift: bool) -> Result<(), WinError> {
         let look = self.look.get();
-        self.lit.set(false);
-        self.ring_fade.set_now(look.ring_rest())?;
-        if !lift || !look.animate {
-            return self.lift_fade.set_now(0.0);
+        // A new pin takes the mouse.
+        if self.through.replace(false) {
+            self.place()?;
         }
-        let curve = decelerate_curve(LIFT_MS as f64 / 1000.0).lerp(1.0, 0.0);
-        self.lift_fade.play(&self.device, curve)
+        self.glow_fade.set_now(0.0)?;
+        self.up_fade.set_now(0.0)?;
+        self.hint.set_now(0.0)?;
+        let scale_to = |curve: Option<&CubicCurve>| -> Result<(), WinError> {
+            let run = || -> windows::core::Result<()> {
+                // SAFETY: plain calls on live objects of one device; the animation is copied.
+                unsafe {
+                    match curve {
+                        Some(c) => {
+                            let a = compositor_animation(&self.device, c)?;
+                            self.badge_scale.SetScaleX(&a)?;
+                            self.badge_scale.SetScaleY(&a)
+                        }
+                        None => {
+                            self.badge_scale.SetScaleX2(1.0)?;
+                            self.badge_scale.SetScaleY2(1.0)
+                        }
+                    }
+                }
+            };
+            run().map_err(win("render: pin badge"))
+        };
+        if !lift || !look.animate {
+            self.rest_fade.set_now(1.0)?;
+            self.lift_fade.set_now(0.0)?;
+            self.badge.set_now(1.0)?;
+            return scale_to(None);
+        }
+        let seconds = LIFT_MS as f64 / 1000.0;
+        let open = open_curve(seconds);
+        self.rest_fade.play(&self.device, open.clone())?;
+        self.lift_fade
+            .play(&self.device, decelerate_curve(seconds).lerp(1.0, 0.0))?;
+        let late = motion::FASTER_MS as f64 / 1000.0;
+        self.badge.play(&self.device, delayed(open.clone(), late))?;
+        scale_to(Some(&delayed(open.lerp(BADGE_FROM, 1.0), late)))
+    }
+
+    /// The pin lets the mouse through (`on`) or takes it again: its badge lands again, as
+    /// on a new pin, with the click-through glyph and dimmed to [`THROUGH_BADGE`], or with
+    /// the Pin glyph at full strength, over [`LIFT_MS`] on the open curve, played by the
+    /// compositor from the next commit (at once with animations off).
+    pub fn click_through(&self, on: bool) -> Result<(), WinError> {
+        if self.through.replace(on) == on {
+            return Ok(());
+        }
+        self.place()?;
+        let target = if on { THROUGH_BADGE } else { 1.0 };
+        let run = |scale: Option<IDCompositionAnimation>| -> windows::core::Result<()> {
+            // SAFETY: plain calls on live objects of one device; the animation is copied.
+            unsafe {
+                match scale {
+                    Some(a) => {
+                        self.badge_scale.SetScaleX(&a)?;
+                        self.badge_scale.SetScaleY(&a)
+                    }
+                    None => {
+                        self.badge_scale.SetScaleX2(1.0)?;
+                        self.badge_scale.SetScaleY2(1.0)
+                    }
+                }
+            }
+        };
+        if !self.look.get().animate {
+            self.badge.set_now(target)?;
+            return run(None).map_err(win("render: pin badge"));
+        }
+        let open = open_curve(LIFT_MS as f64 / 1000.0);
+        self.badge.play(&self.device, open.lerp(0.0, target))?;
+        let scale = compositor_animation(&self.device, &open.lerp(BADGE_FROM, 1.0))
+            .map_err(win("render: pin badge"))?;
+        run(Some(scale)).map_err(win("render: pin badge"))
+    }
+
+    /// Which of the badge's four looks shows ([`PinChrome::paint_rings`]): the large or
+    /// the small (`small`), each with the Pin glyph or, on a click-through pin, its own.
+    fn badge_look(&self, small: bool) -> usize {
+        usize::from(small) + 2 * usize::from(self.through.get())
+    }
+
+    /// The pin's zoom glides from a pin of `from` pixels (as it shows now) to the size the
+    /// chrome is laid out for ([`PinChrome::layout`], called first), on `unit` (0 to 1, the
+    /// picture's own curve): the frame's slices and the close button follow the picture's
+    /// edges all the way, played by the compositor from the next commit. Along an axis too
+    /// short at either end for a slice's stretch, the frame is at its end at once.
+    pub(crate) fn glide(
+        &self,
+        from: Size,
+        from_at: (f32, f32),
+        unit: &CubicCurve,
+    ) -> Result<(), WinError> {
+        let to = self.pin.get();
+        let animation = |a: f32, b: f32| lerp_animation(&self.device, unit, a, b);
+        let run = || -> windows::core::Result<()> {
+            for nine in [&self.rest, &self.up, &self.glow, &self.ring, &self.lift] {
+                let Some(art) = nine.art.get() else { continue };
+                // Along one axis: the middle span's stretch and offset and the last span's
+                // offset, which alone change with the pin's length.
+                let axis = |a: u32, b: u32| -> windows::core::Result<Option<[IDCompositionAnimation; 3]>> {
+                    let (a, b) = (a as i32, b as i32);
+                    if a == b || a <= 2 * art.inner || b <= 2 * art.inner {
+                        return Ok(None);
+                    }
+                    let (fa, fb) = (frame_axis(art, a), frame_axis(art, b));
+                    Ok(Some([
+                        animation(fa[1].2, fb[1].2)?,
+                        animation(fa[1].3, fb[1].3)?,
+                        animation(fa[2].3, fb[2].3)?,
+                    ]))
+                };
+                let (xs, ys) = (axis(from.w, to.w)?, axis(from.h, to.h)?);
+                let cells = (0..3)
+                    .flat_map(|row| (0..3).map(move |col| (row, col)))
+                    .filter(|&cell| cell != (1, 1));
+                for (t, (row, col)) in nine.transforms.iter().zip(cells) {
+                    // SAFETY: plain calls on live objects of one device; the animations
+                    // are copied. Elements by row and column: (0, 0) the x stretch, (1, 1)
+                    // the y stretch, (2, 0) and (2, 1) the offset.
+                    unsafe {
+                        if let Some(x) = &xs {
+                            match col {
+                                1 => {
+                                    t.SetMatrixElement(0, 0, &x[0])?;
+                                    t.SetMatrixElement(2, 0, &x[1])?;
+                                }
+                                2 => t.SetMatrixElement(2, 0, &x[2])?,
+                                _ => {}
+                            }
+                        }
+                        if let Some(y) = &ys {
+                            match row {
+                                1 => {
+                                    t.SetMatrixElement(1, 1, &y[0])?;
+                                    t.SetMatrixElement(2, 1, &y[1])?;
+                                }
+                                2 => t.SetMatrixElement(2, 1, &y[2])?,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            // The close button's looks, from where they showed (the frame's start, `from_at`)
+            // to their place (the same size at both ends; else they are there at once).
+            let scale = self.scale.get();
+            let (a, b) = (pin_close_button(from, scale), pin_close_button(to, scale));
+            if is_small(from, scale) == is_small(to, scale) {
+                let m = self.margin.get() as f32;
+                let x = animation(m + from_at.0 + a.left as f32, m + b.left as f32)?;
+                let y = animation(m + from_at.1 + a.top as f32, m + b.top as f32)?;
+                for v in &self.looks {
+                    // SAFETY: plain calls on a live visual; the animations are copied.
+                    unsafe {
+                        v.SetOffsetX(&x)?;
+                        v.SetOffsetY(&y)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        run().map_err(win("render: pin chrome glide"))
+    }
+
+    /// Moves everything `shift` pixels into the window, static from the next commit: where
+    /// the pin is in its window while the window is held larger than it.
+    pub(crate) fn set_shift(&self, shift: (f32, f32)) -> Result<(), WinError> {
+        // SAFETY: plain values into a live visual.
+        unsafe {
+            self.root
+                .SetOffsetX2(shift.0)
+                .and_then(|()| self.root.SetOffsetY2(shift.1))
+        }
+        .map_err(win("render: pin chrome shift"))
     }
 
     /// The close button is under the pointer (`hot`) and held (`pressed`): its looks blend
@@ -893,10 +1335,16 @@ impl PinChrome {
         )
     }
 
-    /// The button and label gone at once: the pin closes or is put away. The frame and
-    /// ring stay, to fade with the pin ([`PinLayer::fade_out`]).
+    /// The button, label and hint gone at once: the pin closes or is put away. The frame,
+    /// ring and badge stay, to fade with the pin ([`PinLayer::fade_out`]).
     pub fn hide_now(&self) -> Result<(), WinError> {
-        for f in [&self.button, &self.hot, &self.pressed, &self.label] {
+        for f in [
+            &self.button,
+            &self.hot,
+            &self.pressed,
+            &self.label,
+            &self.hint,
+        ] {
             f.set_now(0.0)?;
         }
         Ok(())
@@ -914,24 +1362,75 @@ impl PinChrome {
         self.label.play(&self.device, curve)
     }
 
+    /// Shows the hint [`PIN_HINT`] beside the pointer at `pointer` (in the chrome window's
+    /// pixels), in the overlay's hint look ([`hint_beside`]), kept inside `bounds` (the same
+    /// pixels): it fades in over [`motion::FAST_MS`], evenly, as tooltips do.
+    pub fn hint(&self, renderer: &Renderer, pointer: Point, bounds: Rect) -> Result<(), WinError> {
+        let key = (self.scale.get(), self.look.get().dark);
+        if self.hint_painted.get() != Some(key) {
+            self.paint_hint(renderer)?;
+            self.hint_painted.set(Some(key));
+        }
+        let (text_px, pad) = self.hint_metrics.get();
+        let t = hint_beside(PIN_HINT, text_px, pointer, bounds, self.scale.get());
+        // SAFETY: plain values into a live visual.
+        unsafe {
+            self.hint
+                .visual
+                .SetOffsetX2((t.rect.left - pad) as f32)
+                .and_then(|()| self.hint.visual.SetOffsetY2((t.rect.top - pad) as f32))
+        }
+        .map_err(win("render: pin hint"))?;
+        let animate = self.look.get().animate;
+        self.hint
+            .to(&self.device, 1.0, motion::FAST_MS, Ease::Linear, animate)
+    }
+
+    /// The hint goes, fading out over [`motion::FAST_MS`], evenly.
+    pub fn hide_hint(&self) -> Result<(), WinError> {
+        let animate = self.look.get().animate;
+        self.hint
+            .to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)
+    }
+
     fn px(&self, dip: f32) -> i32 {
         dip_to_px(dip, self.scale.get())
     }
 
-    /// Places the frame, the ring, its lift and the button for the pin's size now.
+    /// Places the frame, the ring, its glow and lift, the badge and the button for the
+    /// pin's size now.
     fn place(&self) -> Result<(), WinError> {
         let pin = self.pin.get();
+        let scale = self.scale.get();
         let m = self.margin.get() as f32;
-        let button = pin_close_button(pin, self.scale.get());
+        let button = pin_close_button(pin, scale);
+        let small = is_small(pin, scale);
+        let half = badge_side(small, scale) as f32 / 2.0;
+        let badge_at = -(dip_to_px(BADGE_OUT_DIP, scale) as f32) - half;
         let run = || -> windows::core::Result<()> {
             // SAFETY: plain values into a live visual of one device.
             unsafe {
                 self.frame_origin.SetOffsetX2(m)?;
                 self.frame_origin.SetOffsetY2(m)?;
+                self.badge_place.SetOffsetX2(badge_at)?;
+                self.badge_place.SetOffsetY2(badge_at)?;
+                self.badge_scale.SetCenterX2(half)?;
+                self.badge_scale.SetCenterY2(half)?;
             }
-            for nine in [&self.frame, &self.ring, &self.lift] {
+            let shown = self.badge_look(small);
+            if self.badge_shown.get() != Some(shown)
+                && let Some(looks) = self.badge_looks.borrow().as_ref()
+            {
+                // SAFETY: a surface of this device into a live visual of it.
+                unsafe { self.badge.visual.SetContent(&looks[shown])? };
+                self.badge_shown.set(Some(shown));
+            }
+            for nine in [&self.rest, &self.up, &self.glow, &self.ring, &self.lift] {
                 let Some(art) = nine.art.get() else { continue };
-                for (visual, part) in nine.parts.iter().zip(frame_slices(art, pin)) {
+                let slices = frame_slices(art, pin);
+                for ((visual, transform), part) in
+                    nine.parts.iter().zip(&nine.transforms).zip(slices)
+                {
                     let mut matrix = D2D1_BRUSH_PROPERTIES::default().transform;
                     matrix.M11 = part.scale.0;
                     matrix.M22 = part.scale.1;
@@ -943,11 +1442,12 @@ impl PinChrome {
                         right: part.clip.right,
                         bottom: part.clip.bottom,
                     };
-                    // SAFETY: plain values into a live visual of one device. The clip is in
-                    // the visual's own pixels: its transform moves it with the content.
+                    // SAFETY: plain values into a live visual and its transform, of one
+                    // device. The clip is in the visual's own pixels: its transform moves it
+                    // with the content. A static matrix ends a glide's animation.
                     unsafe {
                         visual.SetClip2(&clip)?;
-                        visual.SetTransform2(&matrix)?;
+                        transform.SetMatrix(&matrix)?;
                     }
                 }
             }
@@ -1085,45 +1585,104 @@ impl PinChrome {
         Ok(())
     }
 
-    /// The frame's picture at the scale now, for its eight parts: the square's 1 DIP edge
-    /// (the editor picture's), and over it the shadow, only outside the square as CSS
-    /// draws a box shadow.
-    fn paint_frame(&self, renderer: &Renderer) -> Result<(), WinError> {
+    /// The two shadows' pictures at the scale now (the resting one, the deeper one), for
+    /// their eight parts each.
+    fn paint_shadows(&self, renderer: &Renderer) -> Result<(), WinError> {
         let scale = self.scale.get();
-        let art = FrameArt::at(scale);
-        let square = art.square();
-        let (a, b) = (art.reach, art.reach + art.side());
-        let edge = Rect {
-            left: a,
-            top: a,
-            right: b,
-            bottom: b,
-        };
-        let layers = shadow_layers([FRAME_SHADOW], scale);
-        // Kept only while painting: the shadow is made once per scale.
-        let backdrop = Backdrop::new(0.0);
-        self.paint_nine(renderer, &self.frame, art, |p| {
-            paint_picture_edge(p, edge, false, scale);
-            for band in bands_outside(square, art.size() as f32) {
-                p.clip(band, |p| {
-                    p.soft_shadow(&backdrop, square, 0.0, &layers, 1.0);
-                });
-            }
-        })
+        for (nine, layers) in [(&self.rest, REST_SHADOW), (&self.up, UP_SHADOW)] {
+            let art = FrameArt::shadow(&layers, scale);
+            self.paint_nine(renderer, nine, art, |p| {
+                paint_shadow_art(p, art, layers, scale);
+            })?;
+        }
+        self.shadow_painted.set(Some(scale));
+        Ok(())
     }
 
-    /// The ring's and the lift's pictures at the scale and in the look now.
+    /// The ring's, its glow's (none in High Contrast) and its lift's pictures, and the
+    /// badge's two looks, at the scale and in the look now.
     fn paint_rings(&self, renderer: &Renderer) -> Result<(), WinError> {
         let scale = self.scale.get();
         let look = self.look.get();
-        let glow = !look.high_contrast;
         for (nine, ring) in [(&self.ring, PINNED_RING), (&self.lift, LIFT_RING)] {
             let art = FrameArt::ring(ring, scale);
             self.paint_nine(renderer, nine, art, |p| {
-                paint_ring_art(p, art, ring, look.accent, glow, scale);
+                paint_ring_art(p, art, ring, look.accent, scale);
             })?;
         }
+        let art = FrameArt::glow(scale);
+        self.paint_nine(renderer, &self.glow, art, |p| {
+            if !look.high_contrast {
+                paint_glow_art(p, art, look.accent, scale);
+            }
+        })?;
+        let colours = (look.accent, look.on_accent);
+        let badge = |small: bool, through: bool| -> Result<IDCompositionSurface, WinError> {
+            let side = badge_side(small, scale);
+            let size = Size {
+                w: side as u32,
+                h: side as u32,
+            };
+            self.paint_surface(renderer, &self.badge.visual, size, |p| {
+                paint_badge_art(
+                    p,
+                    side,
+                    (small, through),
+                    colours,
+                    !look.high_contrast,
+                    scale,
+                );
+            })
+        };
+        // In the order of [`PinChrome::badge_look`].
+        let looks = [
+            badge(false, false)?,
+            badge(true, false)?,
+            badge(false, true)?,
+            badge(true, true)?,
+        ];
+        self.badge_looks.replace(Some(looks));
+        // The look to show is set again by the next placing.
+        self.badge_shown.set(None);
         self.ring_painted.set(Some((scale, look.ring_key())));
+        Ok(())
+    }
+
+    /// The hint's panel at the scale and in the theme now, its text measured, in a surface
+    /// with room for its shadow.
+    fn paint_hint(&self, renderer: &Renderer) -> Result<(), WinError> {
+        let scale = self.scale.get();
+        let dark = self.look.get().dark;
+        let text_px = hint_text_width(renderer, PIN_HINT, scale)?;
+        let pad = dip_to_px(HINT_SHADOW_DIP, scale);
+        let far = Rect {
+            left: 0,
+            top: 0,
+            right: i32::MAX / 4,
+            bottom: i32::MAX / 4,
+        };
+        let panel = hint_beside(PIN_HINT, text_px, Point { x: 0, y: 0 }, far, scale).rect;
+        let (w, h) = (panel.width() as i32, panel.height() as i32);
+        let t = Tooltip {
+            text: PIN_HINT.into(),
+            rect: Rect {
+                left: pad,
+                top: pad,
+                right: pad + w,
+                bottom: pad + h,
+            },
+            bold: None,
+        };
+        let size = Size {
+            w: (w + 2 * pad) as u32,
+            h: (h + 2 * pad) as u32,
+        };
+        // Kept only while painting: the hint is made once per scale and theme.
+        let backdrop = Backdrop::new(0.0);
+        self.paint_surface(renderer, &self.hint.visual, size, |p| {
+            paint_tooltip_with(p, &t, dark, scale, 1.0, &backdrop);
+        })?;
+        self.hint_metrics.set((text_px, pad));
         Ok(())
     }
 
@@ -1232,11 +1791,19 @@ mod tests {
     /// unstretched at the corners and the middle stretched only on a pin long enough.
     #[test]
     fn the_frame_slices_tile_round_pins_of_any_size() {
-        for scale in [100, 150, 200] {
-            let art = FrameArt::at(scale);
+        for (scale, art) in [100, 150, 200].into_iter().flat_map(|scale| {
+            [
+                FrameArt::shadow(&REST_SHADOW, scale),
+                FrameArt::shadow(&UP_SHADOW, scale),
+                FrameArt::ring(PINNED_RING, scale),
+                FrameArt::ring(LIFT_RING, scale),
+                FrameArt::glow(scale),
+            ]
+            .map(|art| (scale, art))
+        }) {
             assert!(
                 art.reach <= pin_chrome_margin(scale),
-                "the shadow fits its window"
+                "the art fits its window"
             );
             for len in [1, 7, art.inner * 2, art.side(), art.side() + 1, 400] {
                 let spans: Vec<(f32, f32)> = frame_axis(art, len)
@@ -1254,7 +1821,7 @@ mod tests {
                 assert_eq!(middle.1 > middle.0, len > 2 * art.inner);
             }
         }
-        let parts = frame_slices(FrameArt::at(100), Size { w: 400, h: 300 });
+        let parts = frame_slices(FrameArt::shadow(&REST_SHADOW, 100), Size { w: 400, h: 300 });
         assert_eq!(parts.iter().filter(|p| p.stretched).count(), 4);
         assert_eq!(parts[0].scale, (1.0, 1.0));
     }
@@ -1276,58 +1843,145 @@ mod tests {
         // Animations off: at once, gone at once after the hold.
         let off = label_curve(0.0, false);
         assert_eq!((off.at(0.0), off.at(0.79), off.at(0.81)), (1.0, 1.0, 0.0));
+        // The entrance on the motion table's normal; the badge lands a beat later.
+        assert_eq!(LIFT_MS, 250);
+        let landing = delayed(open_curve(0.25).lerp(BADGE_FROM, 1.0), 0.083);
+        assert_eq!(
+            (landing.at(0.0), landing.at(0.08)),
+            (BADGE_FROM, BADGE_FROM)
+        );
+        assert!(landing.at(0.2) < BADGE_FROM && landing.at(0.2) > 1.0);
+        assert_eq!(landing.at(0.333), 1.0);
+        // The hint fades evenly.
+        assert!((linear_curve(0.167).at(0.0835) - 0.5).abs() < 0.01);
     }
-    /// The pinned ring's art at rest: the accent border just outside the picture, a faint
-    /// glow of the accent outside it fading out, nothing where the picture shows; in High
-    /// Contrast the border alone.
-    #[test]
-    fn the_pinned_ring_is_an_accent_border_with_a_glow_outside_it() {
+    /// `side` pixels a side painted by `paint`, read back: a pixel by its coordinates.
+    fn painted(side: i32, paint: impl FnOnce(&mut Painter<'_>)) -> impl Fn(i32, i32) -> [u8; 4] {
         let renderer = crate::Renderer::new(crate::Backend::Software).unwrap();
-        let accent = [0xd4, 0x78, 0x00, 0xff];
-        for (scale, glow) in [(100, true), (150, true), (100, false)] {
+        let side = side as u32;
+        let mut target = renderer.offscreen(Size { w: side, h: side }).unwrap();
+        let mut p = target.begin().unwrap();
+        p.clear([0, 0, 0, 0]);
+        paint(&mut p);
+        p.finish().unwrap();
+        let picture = target.read_back().unwrap();
+        move |x: i32, y: i32| {
+            let i = ((y as u32 * side + x as u32) * 4) as usize;
+            [
+                picture.bgra[i],
+                picture.bgra[i + 1],
+                picture.bgra[i + 2],
+                picture.bgra[i + 3],
+            ]
+        }
+    }
+
+    const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];
+
+    /// The pinned ring's art: a crisp accent border just outside the picture with round
+    /// outer corners, nothing over the picture, and no glow at rest; its glow (hover, focus,
+    /// drag) is its own art, the accent's soft halo outside it.
+    #[test]
+    fn the_pinned_ring_is_a_crisp_accent_border_with_round_outer_corners() {
+        for scale in [100, 150] {
             let art = FrameArt::ring(PINNED_RING, scale);
-            let side = art.size() as u32;
-            let mut target = renderer.offscreen(Size { w: side, h: side }).unwrap();
-            let mut p = target.begin().unwrap();
-            p.clear([0, 0, 0, 0]);
-            paint_ring_art(&mut p, art, PINNED_RING, accent, glow, scale);
-            p.finish().unwrap();
-            let picture = target.read_back().unwrap();
-            let px = |x: i32, y: i32| {
-                let i = ((y as u32 * side + x as u32) * 4) as usize;
-                [
-                    picture.bgra[i],
-                    picture.bgra[i + 1],
-                    picture.bgra[i + 2],
-                    picture.bgra[i + 3],
-                ]
-            };
+            let px = painted(art.size(), |p| {
+                paint_ring_art(p, art, PINNED_RING, ACCENT, scale);
+            });
             // Along the middle of the top edge (the column the pin's long edges stretch).
             let x = art.reach + art.inner;
             let t = border_px(PINNED_RING, scale);
             assert_eq!(t, dip_to_px(2.0, scale), "{scale}%");
             for y in art.reach - t..art.reach {
-                assert_eq!(px(x, y), accent, "{scale}% border at y {y}");
+                assert_eq!(px(x, y), ACCENT, "{scale}% border at y {y}");
             }
             assert_eq!(px(x, art.reach)[3], 0, "{scale}%: nothing over the picture");
+            assert_eq!(px(x, art.reach - t - 1)[3], 0, "{scale}%: no resting glow");
+            // The outer corner is round; the inner one square, at the picture's corner.
+            let corner = art.reach - t;
+            assert!(
+                px(corner, corner)[3] < 0x80,
+                "{scale}% corner {:?}",
+                px(corner, corner)
+            );
+            assert_eq!(
+                px(art.reach, art.reach - 1),
+                ACCENT,
+                "{scale}% inner corner"
+            );
+
+            let art = FrameArt::glow(scale);
+            let px = painted(art.size(), |p| paint_glow_art(p, art, ACCENT, scale));
+            let x = art.reach + art.inner;
             let next = px(x, art.reach - t - 1);
-            let far = px(x, 0);
-            if glow {
-                // About 30 % of the accent just past the border, painted (the ring shows at
-                // 80 % at rest), the accent's hue, and almost gone at the art's edge.
-                assert!((40..=110).contains(&next[3]), "{scale}% glow {next:?}");
-                assert!(
-                    next[0] > next[1] && next[1] > next[2],
-                    "{scale}% hue {next:?}"
-                );
-                assert!(far[3] < 8, "{scale}% glow reaches too far: {far:?}");
-            } else {
-                assert_eq!((next[3], far[3]), (0, 0), "High Contrast: no glow");
-            }
+            assert!((20..=110).contains(&next[3]), "{scale}% glow {next:?}");
+            assert!(
+                next[0] > next[1] && next[1] > next[2],
+                "{scale}% hue {next:?}"
+            );
+            assert!(
+                px(x, 0)[3] < 8,
+                "{scale}% glow reaches too far: {:?}",
+                px(x, 0)
+            );
+            assert_eq!(
+                px(x, art.reach + 1)[3],
+                0,
+                "{scale}%: no glow over the picture"
+            );
         }
-        // The window has room for the ring's lift, the widest of the arts.
+        // The window has room for the ring's lift and the badge.
         for scale in [100, 150, 200] {
             assert!(FrameArt::ring(LIFT_RING, scale).reach <= pin_chrome_margin(scale));
+            let badge = dip_to_px(BADGE_OUT_DIP, scale) + badge_side(false, scale) / 2;
+            assert!(badge <= pin_chrome_margin(scale));
+        }
+    }
+
+    /// The pin badge: an accent circle 22 DIP across (16 on a small pin) with the glyph in
+    /// the colour on the accent, a dark hairline and a soft shadow round it; in High
+    /// Contrast the circle and glyph alone.
+    #[test]
+    fn the_pin_badge_is_an_accent_circle_with_the_pin_glyph() {
+        // Windows' default blue, AccentDark1 (the light theme's accent): white on it.
+        let accent = [0x9e, 0x5a, 0x00, 0xff];
+        let ink = text_on_accent(accent);
+        assert_eq!(ink, [0xff, 0xff, 0xff, 0xff], "white on a dark accent");
+        assert_eq!(text_on_accent(ACCENT), [0x00, 0x00, 0x00, 0xff]);
+        for (scale, small, depth) in [
+            (100, false, true),
+            (150, false, true),
+            (100, true, true),
+            (150, false, false),
+        ] {
+            let side = badge_side(small, scale);
+            let px = painted(side, |p| {
+                paint_badge_art(p, side, (small, false), (accent, ink), depth, scale);
+            });
+            let diameter = if small { 16.0 } else { 22.0 };
+            let r = (diameter / 2.0 * scale as f32 / 100.0) as i32;
+            let c = side / 2;
+            let what = format!("{scale}% small {small} depth {depth}");
+            // Inside the circle, clear of the glyph: the accent.
+            assert_eq!(px(c, c - r + 2), accent, "{what}");
+            assert_eq!(px(c - r + 2, c), accent, "{what}");
+            // The glyph: pixels of the ink in the middle.
+            let g = dip_to_px(4.0, scale);
+            let inked = (c - g..c + g)
+                .flat_map(|y| (c - g..c + g).map(move |x| (x, y)))
+                .filter(|&(x, y)| px(x, y)[1] > 0xc0)
+                .count();
+            assert!(inked > 4, "{what}: glyph {inked}");
+            // Just outside the circle: the hairline and shadow, or nothing in High Contrast.
+            // The first pixel wholly outside the circle.
+            let rim = (diameter / 2.0 * scale as f32 / 100.0).ceil() as i32;
+            let out = px(c + rim, c);
+            if depth {
+                assert!(out[3] >= 0x4d, "{what}: edge {out:?}");
+            } else {
+                assert_eq!(out[3], 0, "{what}: no edge");
+            }
+            assert_eq!(px(0, 0)[3], 0, "{what}: the art's corner");
         }
     }
 }

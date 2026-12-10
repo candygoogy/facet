@@ -37,8 +37,8 @@ mod tray_menu;
 pub use capture_bar::{
     capture_bar, color_picker_bar, color_picker_bar_for, extractor_bar, menu_keys, selection_strip,
 };
-pub(crate) use chip::paint_chip_in;
 pub use chip::{Chip, chip_tooltip, paint_chip, paint_chip_with, place_qr_row, qr_chip};
+pub(crate) use chip::{on_accent, paint_chip_in};
 pub use clip_bar::{
     CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, VolumeFlyout, clip_bar, clip_label,
     format_exact, paint_clip_bar, paint_volume_flyout, volume_flyout,

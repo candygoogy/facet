@@ -5,15 +5,15 @@
 //! nothing and allocates nothing: the window grows or shrinks around the same pixels. A
 //! static pin costs nothing per frame (no swap chain, no presents, no timers).
 //!
-//! The pin's frame (its edge and shadow, and its accent ring, [`crate::PinChrome`]) lives in
+//! The pin's frame (its shadow, and its accent ring and badge, [`crate::PinChrome`]) lives in
 //! the chrome's window, left out of captures, but on this device: the layer gives it the
-//! same close and entrance as the picture, in the same commit, and its opacity: the edge
-//! and shadow the picture's, the ring never under [`RING_FLOOR`] ([`frame_opacities`]).
+//! same close and entrance as the picture, in the same commit, and its opacity: the shadow
+//! gone on a see-through pin, the ring never under [`RING_FLOOR`] ([`frame_opacities`]).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
-use snip_geometry::{Size, design::motion};
+use snip_geometry::{Size, design::motion, pin_size};
 use snip_win::WinError;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
@@ -31,24 +31,31 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
 use crate::easing::{CubicCurve, accelerate_curve, open_curve};
+use crate::pin_chrome::{PinChrome, decelerate_curve};
 use crate::renderer::{Renderer, SurfaceLayer, Target, begin_time, is_loss, set_opacity, win};
 
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
 const CLOSE_SCALE: f32 = 0.96;
 
-/// The least opacity of a pin's accent ring: a pin made see-through (Ctrl+wheel) still
+/// The least opacity of a pin's accent ring (and its badge): a pin made see-through still
 /// shows clearly that it is pinned.
 pub(crate) const RING_FLOOR: f32 = 0.6;
 
-/// The opacities of a pin's frame at the pin's `opacity`: its edge and shadow follow the
-/// picture; its ring follows it down to [`RING_FLOOR`] and no further.
+/// The opacity at which a see-through pin's shadow is gone (board: it fades out between
+/// 100 % and 60 %, as it would darken what the pin is compared against).
+pub(crate) const SHADOW_GONE: f32 = 0.6;
+
+/// The opacities of a pin's frame at the pin's `opacity`: its shadow at
+/// `(opacity - 60 %) / 40 %` (whole on an opaque pin, gone at [`SHADOW_GONE`]); its ring
+/// and badge follow the picture down to [`RING_FLOOR`] and no further.
 pub(crate) fn frame_opacities(opacity: f32) -> (f32, f32) {
     let opacity = opacity.clamp(0.0, 1.0);
-    (opacity, opacity.max(RING_FLOOR))
+    let shadow = ((opacity - SHADOW_GONE) / (1.0 - SHADOW_GONE)).clamp(0.0, 1.0);
+    (shadow, opacity.max(RING_FLOOR))
 }
 
 /// The frame's visuals in the chrome's window ([`PinLayer::set_frame`]), each with its own
-/// opacity effect: the whole (the close and the entrance), the edge and shadow, the ring.
+/// opacity effect: the whole (the close and the entrance), the shadow, the ring and badge.
 struct Frame {
     root: (IDCompositionVisual, IDCompositionEffectGroup),
     shadow: (IDCompositionVisual, IDCompositionEffectGroup),
@@ -66,6 +73,8 @@ pub struct PinLayer {
     _target: IDCompositionTarget,
     root: IDCompositionVisual,
     picture: IDCompositionVisual,
+    /// The picture's zoom: set in place, or played as the zoom glides.
+    zoom: IDCompositionScaleTransform,
     effect: IDCompositionEffectGroup,
     /// The close's shrink, made on first use.
     shrink: Cell<Option<IDCompositionScaleTransform>>,
@@ -98,6 +107,12 @@ impl Renderer {
             let effect = device
                 .CreateEffectGroup()
                 .map_err(win("render: CreateEffectGroup"))?;
+            let zoom = device
+                .CreateScaleTransform()
+                .map_err(win("render: CreateScaleTransform"))?;
+            picture
+                .SetTransform(&zoom)
+                .map_err(win("render: pin setup"))?;
             // Opacity applied as the pixels are composed, without an off-screen surface the
             // size of the picture (Windows 8.1 and later; else the same look, at a cost).
             let _ = root
@@ -112,6 +127,7 @@ impl Renderer {
                 _target: target,
                 root,
                 picture,
+                zoom,
                 effect,
                 shrink: Cell::new(None),
                 size: Cell::new(Size::default()),
@@ -178,22 +194,91 @@ impl PinLayer {
         } else {
             DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR
         };
-        // The type `windows` takes is reached through a struct that holds one (it does not
-        // re-export `windows_numerics`).
-        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
-        m.M11 = zoom;
-        m.M22 = zoom;
-        // SAFETY: plain values into live visuals.
+        // SAFETY: plain values into live objects; a static value ends a glide's animation.
         unsafe {
-            self.picture
-                .SetTransform2(&m)
+            self.zoom
+                .SetScaleX2(zoom)
+                .and_then(|()| self.zoom.SetScaleY2(zoom))
+                .and_then(|()| self.picture.SetOffsetX2(0.0))
+                .and_then(|()| self.picture.SetOffsetY2(0.0))
                 .and_then(|()| self.picture.SetBitmapInterpolationMode(mode))
         }
         .map_err(win("render: PinLayer::set_zoom"))
     }
 
-    /// The whole pin shows at `opacity` (0.0 to 1.0), its frame with it: its edge and
-    /// shadow at the same, its ring at no less than [`RING_FLOOR`].
+    /// The zoom glides to the one set last ([`PinLayer::set_zoom`], called first, with the
+    /// window already placed for the glide): from `from_zoom` with the picture's top-left
+    /// pixel at `from_offset` in the window, to its place at `shift` in the window (not 0
+    /// while the window is held larger than the pin, so a picture shrinking is never cut),
+    /// over [`motion::FASTER_MS`] on decelerate, its frame in `chrome` (laid out for the new
+    /// size first, and shifted as the picture) following its edges all the way. Played by
+    /// the compositor from the next commit; nothing is painted.
+    pub fn glide(
+        &self,
+        chrome: Option<&PinChrome>,
+        from_zoom: f32,
+        to_zoom: f32,
+        from_offset: (f32, f32),
+        shift: (f32, f32),
+    ) -> Result<(), WinError> {
+        let unit = glide_curve();
+        // The frame's origin is the picture's place, `shift` into the chrome's.
+        let frame_from = (from_offset.0 - shift.0, from_offset.1 - shift.1);
+        let run = || -> windows::core::Result<()> {
+            let scale = lerp_animation(&self.device, unit, from_zoom, to_zoom)?;
+            let x = lerp_animation(&self.device, unit, from_offset.0, shift.0)?;
+            let y = lerp_animation(&self.device, unit, from_offset.1, shift.1)?;
+            let fx = lerp_animation(&self.device, unit, frame_from.0, 0.0)?;
+            let fy = lerp_animation(&self.device, unit, frame_from.1, 0.0)?;
+            // SAFETY: plain calls on live objects of one device; the animations are copied
+            // by the calls that take them.
+            unsafe {
+                self.zoom.SetScaleX(&scale)?;
+                self.zoom.SetScaleY(&scale)?;
+                self.picture.SetOffsetX(&x)?;
+                self.picture.SetOffsetY(&y)?;
+                if let Some(frame) = self.frame.borrow().as_ref() {
+                    frame.root.0.SetOffsetX(&fx)?;
+                    frame.root.0.SetOffsetY(&fy)?;
+                }
+            }
+            Ok(())
+        };
+        run().map_err(win("render: PinLayer::glide"))?;
+        match chrome {
+            Some(c) => c
+                .set_shift(shift)
+                .and_then(|()| c.glide(pin_size(self.size.get(), from_zoom), frame_from, unit)),
+            None => Ok(()),
+        }
+    }
+
+    /// The window is no longer held larger than the pin (it has its own size again): the
+    /// picture and its frame, in `chrome`, sit at the window's corner from the next commit.
+    pub fn unshift(&self, chrome: Option<&PinChrome>) -> Result<(), WinError> {
+        // SAFETY: plain values into live visuals; static values end the glide's offsets.
+        unsafe {
+            self.picture
+                .SetOffsetX2(0.0)
+                .and_then(|()| self.picture.SetOffsetY2(0.0))
+                .and_then(|()| match self.frame.borrow().as_ref() {
+                    Some(frame) => frame
+                        .root
+                        .0
+                        .SetOffsetX2(0.0)
+                        .and_then(|()| frame.root.0.SetOffsetY2(0.0)),
+                    None => Ok(()),
+                })
+        }
+        .map_err(win("render: PinLayer::unshift"))?;
+        match chrome {
+            Some(c) => c.set_shift((0.0, 0.0)),
+            None => Ok(()),
+        }
+    }
+
+    /// The whole pin shows at `opacity` (0.0 to 1.0), its frame with it: its shadow fading
+    /// out on a see-through pin, its ring at no less than [`RING_FLOOR`] ([`frame_opacities`]).
     pub fn set_opacity(&self, opacity: f32) -> Result<(), WinError> {
         self.opacity.set(opacity);
         set_opacity(&self.root, &self.effect, opacity)
@@ -204,8 +289,38 @@ impl PinLayer {
             .map_err(win("render: PinLayer::set_opacity"))
     }
 
+    /// The whole pin goes from `from` to `to` opacity over [`motion::FASTER_MS`] on
+    /// decelerate, its frame with it ([`PinLayer::set_opacity`]), played by the compositor
+    /// from the next commit.
+    pub fn fade_to(&self, from: f32, to: f32) -> Result<(), WinError> {
+        self.opacity.set(to);
+        let unit = glide_curve();
+        let play = |visual: &IDCompositionVisual,
+                    effect: &IDCompositionEffectGroup,
+                    a: f32,
+                    b: f32|
+         -> windows::core::Result<()> {
+            let animation = lerp_animation(&self.device, unit, a, b)?;
+            // SAFETY: plain calls on live objects of one device; the animation is copied.
+            unsafe {
+                effect.SetOpacity(&animation)?;
+                visual.SetEffect(effect)
+            }
+        };
+        let run = || -> windows::core::Result<()> {
+            play(&self.root, &self.effect, from, to)?;
+            if let Some(frame) = self.frame.borrow().as_ref() {
+                let ((sa, ra), (sb, rb)) = (frame_opacities(from), frame_opacities(to));
+                play(&frame.shadow.0, &frame.shadow.1, sa, sb)?;
+                play(&frame.ring.0, &frame.ring.1, ra, rb)?;
+            }
+            Ok(())
+        };
+        run().map_err(win("render: PinLayer::fade_to"))
+    }
+
     /// Has the frame (`root`, on this device, its origin on the picture's top-left pixel,
-    /// over `shadow`, its edge and shadow, and `ring`, its accent ring) show and leave with
+    /// over `shadow`, its shadow, and `ring`, its accent ring and badge) show and leave with
     /// the picture: its close and entrance, and its opacity ([`frame_opacities`]), from now
     /// on.
     pub(crate) fn set_frame(
@@ -377,11 +492,60 @@ impl PinLayer {
     }
 }
 
-/// The frame's edge and shadow and its ring at the pin's `opacity` ([`frame_opacities`]).
+/// The frame's shadow and its ring at the pin's `opacity` ([`frame_opacities`]).
 fn frame_set_opacity(frame: &Frame, opacity: f32) -> windows::core::Result<()> {
     let (shadow, ring) = frame_opacities(opacity);
     set_opacity(&frame.shadow.0, &frame.shadow.1, shadow)
         .and_then(|()| set_opacity(&frame.ring.0, &frame.ring.1, ring))
+}
+
+/// The unit curve every zoom glide plays ([`motion::FASTER_MS`] on decelerate), made once.
+pub(crate) fn glide_curve() -> &'static CubicCurve {
+    static CURVE: std::sync::OnceLock<CubicCurve> = std::sync::OnceLock::new();
+    CURVE.get_or_init(|| decelerate_curve(motion::FASTER_MS as f64 / 1000.0))
+}
+
+/// `unit` (0 to 1) mapped onto `from` to `to` ([`CubicCurve::lerp`]) as a DirectComposition
+/// animation of `device` starting at the compositor's current time, without making the
+/// mapped curve: a glide makes a few dozen of these per wheel notch.
+pub(crate) fn lerp_animation(
+    device: &IDCompositionDevice,
+    unit: &CubicCurve,
+    from: f32,
+    to: f32,
+) -> windows::core::Result<IDCompositionAnimation> {
+    let delta = to - from;
+    // SAFETY: plain calls on a live device and the animation it makes.
+    unsafe {
+        let animation = device.CreateAnimation()?;
+        if let Ok(stats) = device.GetFrameStatistics() {
+            let rate = stats.currentCompositionRate;
+            let begin = begin_time(
+                stats.currentTime,
+                stats.timeFrequency,
+                (rate.Numerator, rate.Denominator),
+                0,
+            );
+            let _ = animation.SetAbsoluteBeginTime(begin);
+        }
+        for p in &unit.pieces {
+            animation.AddCubic(
+                p.begin,
+                from + delta * p.constant,
+                delta * p.linear,
+                delta * p.quadratic,
+                delta * p.cubic,
+            )?;
+        }
+        // A unit curve ends at `to` exactly, as [`CubicCurve::lerp`] has it.
+        let end = if unit.end == 1.0 {
+            to
+        } else {
+            from + delta * unit.end
+        };
+        animation.End(unit.duration, end)?;
+        Ok(animation)
+    }
 }
 
 /// `curve` as a DirectComposition animation of `device` starting at the compositor's
@@ -415,14 +579,18 @@ pub(crate) fn compositor_animation(
 mod tests {
     use super::*;
 
-    /// A see-through pin keeps its ring clearly shown; its edge and shadow follow the
-    /// picture.
+    /// A see-through pin keeps its ring clearly shown; its shadow fades out between 100 %
+    /// and 60 % (board: `(opacity - 60 %) / 40 %`) and stays gone below.
     #[test]
-    fn the_ring_of_a_see_through_pin_stays_at_its_floor() {
-        assert_eq!(frame_opacities(1.0), (1.0, 1.0));
-        assert_eq!(frame_opacities(0.8), (0.8, 0.8));
-        assert_eq!(frame_opacities(0.6), (0.6, 0.6));
-        assert_eq!(frame_opacities(0.2), (0.2, RING_FLOOR));
-        assert_eq!(frame_opacities(0.0), (0.0, RING_FLOOR));
+    fn a_see_through_pin_loses_its_shadow_and_keeps_its_ring() {
+        let near = |(a, b): (f32, f32), (x, y): (f32, f32)| {
+            assert!((a - x).abs() < 1e-5 && (b - y).abs() < 1e-5, "{a}, {b}");
+        };
+        near(frame_opacities(1.0), (1.0, 1.0));
+        near(frame_opacities(0.9), (0.75, 0.9));
+        near(frame_opacities(0.8), (0.5, 0.8));
+        near(frame_opacities(0.6), (0.0, 0.6));
+        near(frame_opacities(0.2), (0.0, RING_FLOOR));
+        near(frame_opacities(0.0), (0.0, RING_FLOOR));
     }
 }

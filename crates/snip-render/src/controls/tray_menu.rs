@@ -6,9 +6,11 @@
 //! keys as small flat keycaps, dimmed while paused; then Open Facet, Settings and Quit.
 //!
 //! The same menu, opened on a pinned picture (Pin to screen), is the pin menu
-//! ([`TrayMenuContent::pin_opacity`]): Copy, Save as, Open in editor; Zoom 100% and an
-//! Opacity slider row; Close and Close all pins, each with its keys as keycaps. While pins
-//! exist the tray menu also offers "Close all pins (N)".
+//! ([`TrayMenuContent::pin_opacity`]): Copy, Save as, Open in editor; Zoom 100%, an
+//! Opacity slider row and Click-through; Close, Close all pins and (while a closed pin can
+//! come back) Restore closed pin, each with its keys as keycaps. While pins exist the tray
+//! menu also offers "Close all pins (N)", while some let the mouse through "Turn off
+//! click-through (N)", and while a closed pin can come back "Restore closed pin".
 //!
 //! Layout and input handling are pure and in the window's own pixels (its top-left is
 //! 0, 0); [`place_tray_menu`] says where the window goes. Painting takes a [`Painter`] on
@@ -64,6 +66,13 @@ pub enum TrayItem {
     PinClose,
     /// The pin menu's "Close all pins".
     PinCloseAll,
+    /// The pin menu's "Click-through": the pin lets the mouse through.
+    PinClickThrough,
+    /// "Restore closed pin", in the pin menu and the tray menu, while a closed pin can come
+    /// back.
+    RestorePin,
+    /// "Turn off click-through (N)", while pins let the mouse through: they take it again.
+    EndClickThrough,
 }
 
 impl TrayItem {
@@ -84,6 +93,9 @@ impl TrayItem {
             TrayItem::PinZoom100 => "Zoom 100%",
             TrayItem::PinOpacity => "Opacity",
             TrayItem::PinClose => "Close",
+            TrayItem::PinClickThrough => "Click-through",
+            TrayItem::RestorePin => "Restore closed pin",
+            TrayItem::EndClickThrough => "Turn off click-through",
         }
     }
 
@@ -112,6 +124,10 @@ impl TrayItem {
             // A half-filled sun: how much shows.
             TrayItem::PinOpacity => '\u{E793}',
             TrayItem::PinClose => '\u{E711}',
+            // TouchPointer, as the badge of a click-through pin.
+            TrayItem::PinClickThrough | TrayItem::EndClickThrough => '\u{E7C9}',
+            // Undo: the close undone.
+            TrayItem::RestorePin => '\u{E7A7}',
         }
     }
 }
@@ -138,6 +154,11 @@ pub struct TrayMenuContent {
     /// `Some`: this is the pin menu, of a pin at this opacity (percent), not the tray
     /// menu.
     pub pin_opacity: Option<u8>,
+    /// How many pins let the mouse through: the tray menu offers "Turn off click-through
+    /// (N)" while there are any.
+    pub click_through: usize,
+    /// A closed pin can come back: both menus offer "Restore closed pin".
+    pub restore: bool,
 }
 
 /// A key the menu handles while it has the keyboard.
@@ -282,8 +303,18 @@ pub fn tray_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
     }
     let last = vec![TrayItem::OpenFacet, TrayItem::Settings, TrayItem::Quit];
     let mut groups = vec![first];
+    let mut pins = Vec::new();
     if content.pins > 0 {
-        groups.push(vec![TrayItem::ClosePins]);
+        pins.push(TrayItem::ClosePins);
+    }
+    if content.click_through > 0 {
+        pins.push(TrayItem::EndClickThrough);
+    }
+    if content.restore {
+        pins.push(TrayItem::RestorePin);
+    }
+    if !pins.is_empty() {
+        groups.push(pins);
     }
     groups.push(last);
     for (group, items) in groups.into_iter().enumerate() {
@@ -323,10 +354,14 @@ fn pin_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
     let mut rows = Vec::new();
     let mut dividers = Vec::new();
     let mut y = px(PAD);
+    let mut last = vec![PinClose, PinCloseAll];
+    if content.restore {
+        last.push(RestorePin);
+    }
     let groups = [
         vec![PinCopy, PinSaveAs, PinEdit],
-        vec![PinZoom100, PinOpacity],
-        vec![PinClose, PinCloseAll],
+        vec![PinZoom100, PinOpacity, PinClickThrough],
+        last,
     ];
     for (group, items) in groups.into_iter().enumerate() {
         if group > 0 {
@@ -391,6 +426,10 @@ impl TrayMenu {
     pub fn label(&self, item: TrayItem) -> Cow<'static, str> {
         match item {
             TrayItem::ClosePins => Cow::Owned(format!("Close all pins ({})", self.content.pins)),
+            TrayItem::EndClickThrough => Cow::Owned(format!(
+                "Turn off click-through ({})",
+                self.content.click_through
+            )),
             _ => Cow::Borrowed(item.label()),
         }
     }
@@ -912,6 +951,8 @@ mod tests {
             text_keys: vec!["Win".into(), "Shift".into(), "T".into()],
             pins: 0,
             pin_opacity: None,
+            click_through: 0,
+            restore: false,
         }
     }
 
@@ -924,6 +965,27 @@ mod tests {
         let m = tray_menu(c, 100);
         assert!(items(&m).contains(&TrayItem::ClosePins));
         assert_eq!(m.label(TrayItem::ClosePins), "Close all pins (3)");
+        assert_eq!(m.dividers.len(), 3);
+        // Click-through pins and a closed pin to bring back: in the same group.
+        let mut c = content(false);
+        c.pins = 2;
+        c.click_through = 1;
+        c.restore = true;
+        let m = tray_menu(c, 100);
+        let rows = items(&m);
+        let at = rows.iter().position(|&i| i == TrayItem::ClosePins).unwrap();
+        assert_eq!(
+            rows[at..at + 3],
+            [
+                TrayItem::ClosePins,
+                TrayItem::EndClickThrough,
+                TrayItem::RestorePin
+            ]
+        );
+        assert_eq!(
+            m.label(TrayItem::EndClickThrough),
+            "Turn off click-through (1)"
+        );
         assert_eq!(m.dividers.len(), 3);
     }
 
@@ -945,10 +1007,20 @@ mod tests {
                 PinEdit,
                 PinZoom100,
                 PinOpacity,
+                PinClickThrough,
                 PinClose,
                 PinCloseAll
             ]
         );
+        let with_restore = tray_menu(
+            TrayMenuContent {
+                pin_opacity: Some(100),
+                restore: true,
+                ..TrayMenuContent::default()
+            },
+            100,
+        );
+        assert_eq!(items(&with_restore).last(), Some(&RestorePin));
         assert_eq!(m.size.w, 240);
         assert_eq!(m.keys(PinCopy), ["Ctrl", "C"]);
         assert_eq!(m.keys(PinClose), ["Esc"]);
