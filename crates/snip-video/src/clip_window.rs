@@ -1702,12 +1702,18 @@ impl State {
                 if opens_playing(resume, self.play_queued) {
                     p.play();
                 } else if resume.is_none() {
-                    // Paused on the first frame: the play mark shows with it.
-                    self.mark = Fade {
-                        shown: true,
-                        from: 1.0,
-                        since: Instant::now(),
-                    };
+                    // Paused on the first frame: the play mark shows with it. In a window
+                    // already showing (a trimmed clip opened in its place) it fades in; on
+                    // a cold open it is there with the first frame, as the window is.
+                    if self.shown {
+                        self.set_mark(true, now);
+                    } else {
+                        self.mark = Fade {
+                            shown: true,
+                            from: 1.0,
+                            since: now,
+                        };
+                    }
                 }
                 p.set_wake(Arc::clone(&self.wake));
                 self.play_queued = false;
