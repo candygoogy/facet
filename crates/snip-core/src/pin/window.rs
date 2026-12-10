@@ -927,36 +927,42 @@ fn drag_to(hwnd: HWND, s: &PinState, drag: Drag, client: Point) {
 /// in the same frame. A move alone is one cheap call: the content is DirectComposition's
 /// and moves with the window.
 fn place(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
+    // No SWP_NOSENDCHANGING in the batch: although documented for it, DeferWindowPos
+    // refuses that flag (ERROR_INVALID_PARAMETER), and every drag move then left the
+    // follower behind. Single calls take it, and skip a message with it.
     let mut flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+    let mut single = flags;
     if !resize {
-        flags |= SWP_NOSIZE | SWP_NOSENDCHANGING;
+        flags |= SWP_NOSIZE;
+        single = flags | SWP_NOSENDCHANGING;
     }
     let (w, h) = (rect.width() as i32, rect.height() as i32);
-    if let Some((follower, margin)) = s.follower.get() {
-        // SAFETY: our windows; plain values. A failed batch is let go of by Windows.
-        let moved = unsafe {
-            BeginDeferWindowPos(2)
-                .and_then(|d| DeferWindowPos(d, hwnd, None, rect.left, rect.top, w, h, flags))
-                .and_then(|d| {
-                    DeferWindowPos(
-                        d,
-                        follower,
-                        None,
-                        rect.left - margin,
-                        rect.top - margin,
-                        w + 2 * margin,
-                        h + 2 * margin,
-                        flags,
-                    )
-                })
-                .and_then(|d| EndDeferWindowPos(d))
-        };
-        if moved.is_ok() {
-            return;
+    let Some((follower, margin)) = s.follower.get() else {
+        // SAFETY: our window; plain values.
+        let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, w, h, single) };
+        return;
+    };
+    let (fx, fy, fw, fh) = (
+        rect.left - margin,
+        rect.top - margin,
+        w + 2 * margin,
+        h + 2 * margin,
+    );
+    // SAFETY: our windows; plain values. A failed batch is let go of by Windows.
+    let moved = unsafe {
+        BeginDeferWindowPos(2)
+            .and_then(|d| DeferWindowPos(d, hwnd, None, rect.left, rect.top, w, h, flags))
+            .and_then(|d| DeferWindowPos(d, follower, None, fx, fy, fw, fh, flags))
+            .and_then(|d| EndDeferWindowPos(d))
+    };
+    if moved.is_err() {
+        // Both windows still move, one call each, so the chrome never stays behind.
+        // SAFETY: our windows; plain values.
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, rect.left, rect.top, w, h, single);
+            let _ = SetWindowPos(follower, None, fx, fy, fw, fh, single);
         }
     }
-    // SAFETY: our window; plain values.
-    let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, w, h, flags) };
 }
 
 /// The window's rect on the virtual desktop; empty when it cannot be read.
