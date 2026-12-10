@@ -5,7 +5,9 @@
 //! reads what is kept ([`is_on`], the theme the bars' [`crate::controls`] get from their
 //! `theme`), never the system. Call [`refresh`] once at start-up and again when a top-level
 //! window gets `WM_SETTINGCHANGE`, `WM_SYSCOLORCHANGE` or `WM_THEMECHANGED`; the next frame
-//! of every surface paints with the new colours.
+//! of every surface paints with the new colours. Each change counts a [`generation`]: a
+//! window keeps the one it painted with and, hearing those messages ([`heard`]), repaints
+//! when the kept one is newer, whichever window refreshed it first.
 //!
 //! With a contrast theme on, the surfaces follow Fluent's contrast rules: solid fills in
 //! Window, no acrylic and no shadows, borders and text in WindowText, hovered, checked and
@@ -13,7 +15,7 @@
 //! focus visual always in WindowText.
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 pub use snip_win::HighContrastColors;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -22,10 +24,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::controls::paint::{Theme, contrast_theme};
 
-/// The kept contrast theme, or null while none is on. Each theme made is leaked: they are
-/// few (one per change of the system's colours) and small, and painting holds `&'static`
-/// references to them.
-static THEME: AtomicPtr<Theme> = AtomicPtr::new(null_mut());
+/// The kept contrast theme and how many times it changed.
+static KEPT: Kept = Kept::new();
+
+/// A kept contrast theme: the process has one ([`KEPT`]); tests make their own.
+struct Kept {
+    /// The theme, or null while none is on. Each theme made is leaked: they are few (one
+    /// per change of the system's colours) and small, and painting holds `&'static`
+    /// references to them.
+    theme: AtomicPtr<Theme>,
+    /// Counts the changes of `theme` ([`generation`]).
+    generation: AtomicU32,
+}
+
+impl Kept {
+    const fn new() -> Kept {
+        Kept {
+            theme: AtomicPtr::new(null_mut()),
+            generation: AtomicU32::new(0),
+        }
+    }
+}
 
 /// A contrast theme's system colours, each `[b, g, r, a]` (opaque), as painting uses them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,10 +101,28 @@ pub fn refresh() -> bool {
 
 /// For a window procedure: on `WM_SETTINGCHANGE`, `WM_SYSCOLORCHANGE` or
 /// `WM_THEMECHANGED` (what Windows sends top-level windows when a contrast theme is turned
-/// on, off or changed), [`refresh`]es and returns whether the kept theme changed; false
-/// for any other message, without a system call.
-pub fn heard(msg: u32) -> bool {
-    matches!(msg, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) && refresh()
+/// on, off or changed), [`refresh`]es and returns whether the kept theme is another than
+/// the one the window last painted with: `seen`, its [`generation`] then, which this
+/// updates. So every window hears the change, not only the first to refresh. False for
+/// any other message, without a system call.
+pub fn heard(msg: u32, seen: &mut u32) -> bool {
+    heard_in(&KEPT, msg, seen, refresh)
+}
+
+fn heard_in(kept: &Kept, msg: u32, seen: &mut u32, refresh: impl FnOnce() -> bool) -> bool {
+    if !matches!(msg, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
+        return false;
+    }
+    refresh();
+    let now = kept.generation.load(Ordering::Acquire);
+    std::mem::replace(seen, now) != now
+}
+
+/// How many times the kept theme has changed: a window that paints with it keeps this
+/// and passes it to [`heard`]. One atomic load.
+#[inline]
+pub fn generation() -> u32 {
+    KEPT.generation.load(Ordering::Acquire)
 }
 
 /// Windows' accent shade for theme `dark` ([`snip_win::accent_color_for_theme`]), or
@@ -97,15 +134,16 @@ pub fn accent_for_theme(dark: bool) -> [u8; 4] {
 /// Keeps `contrast` (`None`: no contrast theme) for painting, as [`refresh`] does with
 /// the system's; for tests, with a fixed palette. Returns whether it changed.
 pub fn set(contrast: Option<Contrast>) -> bool {
-    set_in(&THEME, contrast)
+    set_in(&KEPT, contrast)
 }
 
-fn set_in(slot: &AtomicPtr<Theme>, contrast: Option<Contrast>) -> bool {
-    if theme_in(slot).and_then(|t| t.contrast) == contrast {
+fn set_in(kept: &Kept, contrast: Option<Contrast>) -> bool {
+    if theme_in(kept).and_then(|t| t.contrast) == contrast {
         return false;
     }
     let made = contrast.map_or(null_mut(), |c| Box::into_raw(Box::new(contrast_theme(c))));
-    slot.store(made, Ordering::Release);
+    kept.theme.store(made, Ordering::Release);
+    kept.generation.fetch_add(1, Ordering::AcqRel);
     true
 }
 
@@ -117,7 +155,7 @@ pub fn current() -> Option<Contrast> {
 /// Whether a contrast theme is on: one atomic load.
 #[inline]
 pub fn is_on() -> bool {
-    !THEME.load(Ordering::Relaxed).is_null()
+    !KEPT.theme.load(Ordering::Relaxed).is_null()
 }
 
 /// The accent to paint with: Highlight while a contrast theme is on, else `accent`.
@@ -129,12 +167,12 @@ pub fn accent(accent: [u8; 4]) -> [u8; 4] {
 /// The kept contrast theme, if one is on.
 #[inline]
 pub(crate) fn theme() -> Option<&'static Theme> {
-    theme_in(&THEME)
+    theme_in(&KEPT)
 }
 
 #[inline]
-fn theme_in(slot: &AtomicPtr<Theme>) -> Option<&'static Theme> {
-    let t = slot.load(Ordering::Acquire);
+fn theme_in(kept: &Kept) -> Option<&'static Theme> {
+    let t = kept.theme.load(Ordering::Acquire);
     // SAFETY: a non-null pointer here came from `Box::into_raw` in `set` and is never
     // freed, so it stays valid and unchanged for the rest of the process.
     (!t.is_null()).then(|| unsafe { &*t })
@@ -208,7 +246,7 @@ mod tests {
     #[test]
     fn kept_theme_changes_only_when_the_colours_do() {
         // A slot of its own: the process's is left alone for the other tests.
-        let slot = AtomicPtr::new(null_mut());
+        let slot = Kept::new();
         assert!(theme_in(&slot).is_none());
         assert!(set_in(&slot, Some(NIGHT_SKY)));
         assert!(
@@ -221,5 +259,23 @@ mod tests {
         assert!(set_in(&slot, None));
         assert!(theme_in(&slot).is_none());
         assert!(!set_in(&slot, None));
+    }
+
+    /// Windows sends the change to every top-level window; only the first to hear it finds
+    /// the system's colours new, yet each window repaints once, and only once.
+    #[test]
+    fn every_window_hears_a_contrast_change_not_only_the_first() {
+        let kept = Kept::new();
+        let (mut first, mut second) = (0, 0);
+        let refresh = || set_in(&kept, Some(NIGHT_SKY));
+        assert!(heard_in(&kept, WM_SETTINGCHANGE, &mut first, refresh));
+        // Its refresh finds nothing new: the first already kept the colours.
+        assert!(heard_in(&kept, WM_SYSCOLORCHANGE, &mut second, refresh));
+        assert!(!heard_in(&kept, WM_THEMECHANGED, &mut first, refresh));
+        assert!(!heard_in(&kept, WM_SETTINGCHANGE, &mut second, refresh));
+        // Another message does not refresh.
+        let mut third = 0;
+        assert!(!heard_in(&kept, 0x0200, &mut third, || unreachable!()));
+        assert_eq!(third, 0);
     }
 }

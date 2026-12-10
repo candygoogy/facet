@@ -5605,6 +5605,13 @@ impl App {
                     self.remember_pin_hint(times);
                 }
             }
+            PinEvent::ThroughTip { id, at } => {
+                if self.pin_menu.is_none()
+                    && let Some(r) = &renderer
+                {
+                    self.pins.show_through_tip(r, id, at);
+                }
+            }
             PinEvent::Zoomed { id, zoom, .. } => {
                 // Zooming is what the hint teaches: it shows no more.
                 if self.pins.hint_done() {

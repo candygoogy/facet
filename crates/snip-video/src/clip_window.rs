@@ -940,6 +940,9 @@ struct State {
     client: Size,
     dark: bool,
     accent: [u8; 4],
+    /// The contrast theme's generation this window last painted with
+    /// ([`snip_render::contrast::heard`]).
+    contrast_seen: u32,
     mica: bool,
     animate: bool,
     layout: ClipLayout,
@@ -1488,6 +1491,7 @@ impl State {
             client,
             dark,
             accent: snip_render::contrast::accent_for_theme(dark),
+            contrast_seen: snip_render::contrast::generation(),
             mica,
             animate,
             timeline: timeline_bar(layout.timeline, 1, 0, None),
@@ -2311,7 +2315,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-                let contrast = snip_render::contrast::heard(msg);
+                let contrast = snip_render::contrast::heard(msg, &mut self.contrast_seen);
                 if contrast || snip_win::is_theme_change(msg, lp.0) {
                     self.theme_changed();
                 }

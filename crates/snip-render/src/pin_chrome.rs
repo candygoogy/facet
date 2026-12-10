@@ -138,6 +138,9 @@ const BADGE_FROM: f32 = 1.35;
 
 /// The hint the first few times the pointer rests on a pin. Facet's own string.
 pub const PIN_HINT: &str = "Scroll to zoom";
+/// The tooltip on a click-through pin's badge, the one part of it that still takes the mouse.
+/// Facet's own string.
+pub const PIN_THROUGH_TIP: &str = "Click to turn off click-through";
 /// How far a hint's shadow reaches past its panel, in DIPs (the flyout shadow's).
 const HINT_SHADOW_DIP: f32 = 32.0;
 
@@ -483,6 +486,23 @@ pub fn pin_close_button(pin: Size, scale_percent: u32) -> Rect {
         top: inset,
         right,
         bottom: inset + side,
+    }
+}
+
+/// Where the badge's circle is on a pin `pin` pixels in size, in the pin window's pixels (its
+/// top-left corner at 0, 0; the circle reaches past it), at `scale_percent`: the square round
+/// it, smaller on a small pin. A click-through pin takes the mouse there only.
+pub fn pin_badge(pin: Size, scale_percent: u32) -> Rect {
+    let small = is_small(pin, scale_percent);
+    let (diameter, _) = if small { SMALL_BADGE_DIP } else { BADGE_DIP };
+    // The art's centre, as [`PinChrome::place`] puts it.
+    let centre = -dip_to_px(BADGE_OUT_DIP, scale_percent);
+    let r = (diameter / 2.0 * scale_percent as f32 / 100.0).ceil() as i32;
+    Rect {
+        left: centre - r,
+        top: centre - r,
+        right: centre + r,
+        bottom: centre + r,
     }
 }
 
@@ -941,10 +961,10 @@ pub struct PinChrome {
     /// The label's surface, painted again in place while a new text keeps its size (each
     /// zoom or opacity notch changes the text).
     label_surface: RefCell<Option<IDCompositionSurface>>,
-    /// The hint, painted on first use for a scale and theme, with its text's width and its
-    /// shadow's room in pixels.
+    /// The hint, painted on first use for a scale, theme and text, with its text's width and
+    /// its shadow's room in pixels.
     hint: Fade,
-    hint_painted: Cell<Option<(u32, bool)>>,
+    hint_painted: Cell<Option<(u32, bool, &'static str)>>,
     hint_metrics: Cell<(f32, i32)>,
     /// The pin's size, the margin and the scale the chrome is laid out for, and whether the
     /// button is the small one.
@@ -1362,17 +1382,24 @@ impl PinChrome {
         self.label.play(&self.device, curve)
     }
 
-    /// Shows the hint [`PIN_HINT`] beside the pointer at `pointer` (in the chrome window's
-    /// pixels), in the overlay's hint look ([`hint_beside`]), kept inside `bounds` (the same
-    /// pixels): it fades in over [`motion::FAST_MS`], evenly, as tooltips do.
-    pub fn hint(&self, renderer: &Renderer, pointer: Point, bounds: Rect) -> Result<(), WinError> {
-        let key = (self.scale.get(), self.look.get().dark);
+    /// Shows the hint `text` ([`PIN_HINT`], [`PIN_THROUGH_TIP`]) beside the pointer at
+    /// `pointer` (in the chrome window's pixels), in the overlay's hint look
+    /// ([`hint_beside`]), kept inside `bounds` (the same pixels): it fades in over
+    /// [`motion::FAST_MS`], evenly, as tooltips do.
+    pub fn hint(
+        &self,
+        renderer: &Renderer,
+        text: &'static str,
+        pointer: Point,
+        bounds: Rect,
+    ) -> Result<(), WinError> {
+        let key = (self.scale.get(), self.look.get().dark, text);
         if self.hint_painted.get() != Some(key) {
-            self.paint_hint(renderer)?;
+            self.paint_hint(renderer, text)?;
             self.hint_painted.set(Some(key));
         }
         let (text_px, pad) = self.hint_metrics.get();
-        let t = hint_beside(PIN_HINT, text_px, pointer, bounds, self.scale.get());
+        let t = hint_beside(text, text_px, pointer, bounds, self.scale.get());
         // SAFETY: plain values into a live visual.
         unsafe {
             self.hint
@@ -1648,12 +1675,12 @@ impl PinChrome {
         Ok(())
     }
 
-    /// The hint's panel at the scale and in the theme now, its text measured, in a surface
-    /// with room for its shadow.
-    fn paint_hint(&self, renderer: &Renderer) -> Result<(), WinError> {
+    /// The hint's panel with `text` at the scale and in the theme now, its text measured, in
+    /// a surface with room for its shadow.
+    fn paint_hint(&self, renderer: &Renderer, text: &'static str) -> Result<(), WinError> {
         let scale = self.scale.get();
         let dark = self.look.get().dark;
-        let text_px = hint_text_width(renderer, PIN_HINT, scale)?;
+        let text_px = hint_text_width(renderer, text, scale)?;
         let pad = dip_to_px(HINT_SHADOW_DIP, scale);
         let far = Rect {
             left: 0,
@@ -1661,10 +1688,10 @@ impl PinChrome {
             right: i32::MAX / 4,
             bottom: i32::MAX / 4,
         };
-        let panel = hint_beside(PIN_HINT, text_px, Point { x: 0, y: 0 }, far, scale).rect;
+        let panel = hint_beside(text, text_px, Point { x: 0, y: 0 }, far, scale).rect;
         let (w, h) = (panel.width() as i32, panel.height() as i32);
         let t = Tooltip {
-            text: PIN_HINT.into(),
+            text: text.into(),
             rect: Rect {
                 left: pad,
                 top: pad,
