@@ -56,6 +56,7 @@ start_tool = "highlighter"
 last_tool = "blur"
 unified_overlay = true
 magnetic_edges = true
+zones_hint_shown = 2
 
 [recording]
 enabled = true
@@ -117,6 +118,7 @@ extractor_remove_line_breaks = false
             unified_overlay: true,
             magnetic_edges: true,
             rectangle_zones: RectangleZones::Parts,
+            zones_hint_shown: 2,
         },
         recording: Recording {
             enabled: true,

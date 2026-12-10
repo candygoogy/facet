@@ -676,7 +676,7 @@ impl State {
     /// Sets [`LOUPE_TIMER`] for the lens's next moment ([`State::lens_due`]), unless it is
     /// set for that or earlier already (it then fires early and is set again,
     /// [`State::on_loupe_timer`]): so a drag's moves do not set it again and again.
-    fn arm_lens_timer(&mut self, now: Instant) {
+    pub(super) fn arm_lens_timer(&mut self, now: Instant) {
         let Some(due) = self.lens_due(now) else {
             return;
         };
@@ -700,7 +700,8 @@ impl State {
 
     /// When something about the lens is next due at `now`: *Auto*'s pace showing it after a
     /// rest, Ctrl's hold showing it, a nudge's linger ending, the hint about Ctrl showing,
-    /// or Ctrl read again over an overlay without the focus. `None` for nothing.
+    /// or Ctrl read again over an overlay without the focus; or the hint about the wheel
+    /// over zones showing ([`State::zones_hint_due`]). `None` for nothing.
     pub(super) fn lens_due(&self, now: Instant) -> Option<Instant> {
         let s = self.session.as_ref()?;
         let paced = match self.selection_magnifier {
@@ -711,10 +712,17 @@ impl State {
         let linger = s.nudged_until.filter(|until| *until > now);
         let poll = (s.ctrl.held() && s.activation == Activation::Unfocused)
             .then_some(now + UNFOCUSED_CTRL_POLL);
-        [paced, ctrl, linger, self.hint_due(), poll]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            paced,
+            ctrl,
+            linger,
+            self.hint_due(),
+            poll,
+            self.zones_hint_due(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// [`LOUPE_TIMER`] at `now`: the pace, Ctrl's hold, a nudge's linger and the hint
@@ -746,6 +754,9 @@ impl State {
         }
         if self.hint_due().is_some_and(|due| now >= due) {
             self.show_ctrl_hint();
+        }
+        if self.zones_hint_due().is_some_and(|due| now >= due) {
+            self.show_zones_hint();
         }
         self.redraw();
         self.arm_lens_timer(now);

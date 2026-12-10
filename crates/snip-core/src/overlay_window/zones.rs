@@ -3,8 +3,18 @@
 //! it, a drag past [`MIN_DRAG_PX`] draws a rectangle as without it, the wheel steps one
 //! level larger or smaller. The zones come from a [`ZoneProvider`] whose workers gather them
 //! off this thread; a hover only hit tests what it has.
+//!
+//! Each wheel step shows the chain under the pointer as a breadcrumb beside it ("Window ›
+//! Pane › List", the picked level semibold) for [`CRUMB_SHOWS`]; the first
+//! [`ZONES_HINT_TIMES`] times a zone with levels rests [`ZONES_HINT_REST`], "Scroll to pick
+//! a larger or smaller part" shows instead, never again once the wheel has stepped. Both are
+//! the overlay's hint ([`State::show_hint`]): WinUI's ToolTip look and fade, one at a time,
+//! gone on a press or a key, and they fade out where no zone is lit (over the bars, with
+//! Ctrl, on bare desktop).
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use snip_capture::{Wake, ZoneSource};
 use snip_geometry::{MIN_DRAG_PX, Mode, Point, Rect, WindowInfo, Zone, ZoneLevel, ZoneTree};
@@ -12,7 +22,7 @@ use snip_settings::{MagnifierMode, RectangleZones};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use super::{Press, Session, State, over_controls};
+use super::{HINT_SHOWS, Press, Session, State, over_controls};
 
 /// Posted to the first window by a zone worker: something new came in
 /// ([`State::take_zones`]).
@@ -20,6 +30,20 @@ pub(super) const WM_OVERLAY_ZONES: u32 = WM_APP + 0x47;
 
 /// One notch of a wheel (Windows' `WHEEL_DELTA`).
 const NOTCH: i32 = 120;
+
+/// How long the breadcrumb stays after the wheel's last step.
+pub(super) const CRUMB_SHOWS: Duration = Duration::from_millis(1200);
+/// The hint about the wheel, in the tooltip's look beside the pointer.
+pub(super) const ZONES_HINT: &str = "Scroll to pick a larger or smaller part";
+/// How long a zone with levels rests under the pointer before that hint shows.
+pub(super) const ZONES_HINT_REST: Duration = Duration::from_millis(500);
+/// How many times that hint shows in all (`[screenshots] zones_hint_shown`); never again
+/// once the wheel has stepped a level.
+pub(super) const ZONES_HINT_TIMES: u8 = 3;
+/// The breadcrumb's separator, spaces included.
+const CRUMB_SEP: &str = " \u{203a} ";
+/// Where a breadcrumb leaves levels out.
+const CRUMB_GAP: &str = "\u{2026}";
 
 /// Where the overlay gets its zones: [`ZoneSource`], or a stand-in in tests. Every call is
 /// made on the overlay's thread and never waits for another process.
@@ -83,6 +107,53 @@ pub(super) struct ZoneHover {
     /// The window whose zones are magnetic edges' targets, and how many zones of its tree
     /// they were taken from (a tree only grows within a session).
     snap_from: Option<(u64, usize)>,
+    /// Where the pointer rests with no button held, and since when.
+    rest: Option<(Point, Instant)>,
+    /// The hint about the wheel showed in this capture ([`ZONES_HINT`]).
+    hint_shown: bool,
+}
+
+/// The breadcrumb of `chain` (largest first) with `picked` its picked level: each zone's
+/// name ([`Zone::name`]) joined by "›", and the byte range of the picked one, for
+/// [`snip_render::Tooltip::bold`]. A chain longer than five levels keeps the window, the
+/// picked level and its neighbours and the smallest, and leaves out the others as "…".
+pub(super) fn breadcrumb(chain: &[Zone], picked: usize) -> (String, (u16, u16)) {
+    /// Up to this many levels all show.
+    const ALL: usize = 5;
+    let last = chain.len().saturating_sub(1);
+    let shows = |i: usize| chain.len() <= ALL || i == 0 || i == last || i.abs_diff(picked) <= 1;
+    let mut text = String::new();
+    let mut bold = (0, 0);
+    let mut gap = false;
+    for (i, zone) in chain.iter().enumerate() {
+        if !shows(i) {
+            gap = true;
+            continue;
+        }
+        if gap {
+            text.push_str(CRUMB_SEP);
+            text.push_str(CRUMB_GAP);
+            gap = false;
+        }
+        if i > 0 {
+            text.push_str(CRUMB_SEP);
+        }
+        let start = text.len();
+        text.push_str(zone.name());
+        if i == picked {
+            let at = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+            bold = (at(start), at(text.len()));
+        }
+    }
+    (text, bold)
+}
+
+/// Whether the hint shown is one of the zones' own: the breadcrumb or the hint about the
+/// wheel.
+fn zones_hint_shows(s: &Session) -> bool {
+    s.hint
+        .as_ref()
+        .is_some_and(|(t, _)| t.bold.is_some() || t.text.as_ref() == ZONES_HINT)
 }
 
 impl State {
@@ -187,7 +258,65 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
-        s.selection.set_zone(zone)
+        if s.zones.rest.is_none_or(|(at, _)| at != p) {
+            s.zones.rest = Some((p, Instant::now()));
+        }
+        let changed = s.selection.set_zone(zone);
+        if zone.is_none() && zones_hint_shows(s) {
+            self.end_hint(true);
+        }
+        if self.zones_hint_due().is_some() {
+            self.arm_lens_timer(Instant::now());
+        }
+        changed
+    }
+
+    /// When the hint about the wheel is due, if the pointer rests till then: while it has
+    /// shown fewer than [`ZONES_HINT_TIMES`] times and not yet in this capture, a zone of a
+    /// chain with more than one level is lit, no button is held and no other hint shows;
+    /// [`ZONES_HINT_REST`] after the pointer came to rest.
+    pub(super) fn zones_hint_due(&self) -> Option<Instant> {
+        let s = self.session.as_ref()?;
+        if self.zones_hint_shown >= ZONES_HINT_TIMES
+            || s.zones.hint_shown
+            || s.hint.is_some()
+            || s.press.is_some()
+            || s.zones.chain.len() < 2
+            || s.selection.zone().is_none()
+        {
+            return None;
+        }
+        s.zones.rest.map(|(_, since)| since + ZONES_HINT_REST)
+    }
+
+    /// The hint about the wheel shows beside the resting pointer, once in this capture; its
+    /// count goes up by one, for Core to write.
+    pub(super) fn show_zones_hint(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some((p, _)) = s.zones.rest else { return };
+        s.zones.hint_shown = true;
+        self.zones_hint_shown = self.zones_hint_shown.saturating_add(1);
+        self.zones_hint_changed = Some(self.zones_hint_shown);
+        self.show_hint(ZONES_HINT.into(), p, HINT_SHOWS);
+    }
+
+    /// The wheel stepped a level: the hint about it is done with for good (its count
+    /// becomes [`ZONES_HINT_TIMES`], for Core to write), and the breadcrumb of the chain
+    /// under the pointer shows beside it, in the hint's place, for [`CRUMB_SHOWS`].
+    fn show_crumbs(&mut self, picked: Option<Zone>) {
+        if self.zones_hint_shown < ZONES_HINT_TIMES {
+            self.zones_hint_shown = ZONES_HINT_TIMES;
+            self.zones_hint_changed = Some(ZONES_HINT_TIMES);
+        }
+        let Some(s) = &mut self.session else { return };
+        let (Some(picked), Some(p)) = (picked, s.last_pointer) else {
+            return;
+        };
+        let Some(at) = s.zones.chain.iter().position(|z| *z == picked) else {
+            return;
+        };
+        let (text, bold) = breadcrumb(&s.zones.chain, at);
+        self.show_hint_runs(Cow::Owned(text), Some(bold), p, CRUMB_SHOWS);
     }
 
     /// The zone the pointer at `p` lights, or none: the smallest of the chain under it, or
@@ -233,6 +362,7 @@ impl State {
                     rect: bounds,
                     kind: snip_geometry::ZoneKind::Window,
                     depth: 0,
+                    control: 0,
                 });
             }
         }
@@ -277,10 +407,11 @@ impl State {
             return true;
         }
         s.zones.wheel_part -= notches * NOTCH;
-        let zone = s.zones.level.wheel(&s.zones.chain, notches).map(|z| z.rect);
-        if s.selection.set_zone(zone) {
+        let picked = s.zones.level.wheel(&s.zones.chain, notches);
+        if s.selection.set_zone(picked.map(|z| z.rect)) {
             self.redraw();
         }
+        self.show_crumbs(picked);
         true
     }
 

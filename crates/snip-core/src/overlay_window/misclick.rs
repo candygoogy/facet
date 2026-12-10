@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Mode, Point};
-use snip_render::{START_OVER_HINT, hint_beside, hint_text_width};
+use snip_render::{START_OVER_HINT, hint_beside, hint_runs_width, hint_text_width};
 
 use tracing::info;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
@@ -38,15 +38,28 @@ impl State {
     /// Shows `text` beside the pointer at `p` in WinUI's ToolTip look for `shows`, or until
     /// any key or press. It fades in, unless it replaces a hint still shown.
     pub(super) fn show_hint(&mut self, text: Cow<'static, str>, p: Point, shows: Duration) {
+        self.show_hint_runs(text, None, p, shows);
+    }
+
+    /// [`State::show_hint`], the run `bold` of `text` (byte offsets) semibold and the rest
+    /// dimmer ([`snip_render::Tooltip::bold`]).
+    pub(super) fn show_hint_runs(
+        &mut self,
+        text: Cow<'static, str>,
+        bold: Option<(u16, u16)>,
+        p: Point,
+        shows: Duration,
+    ) {
         if self.session.is_none() {
             return;
         }
         let monitor = self.layout.nearest(p);
         let (bounds, scale) = (monitor.bounds, monitor.scale_percent);
-        let text_px = self.hint_width(&text, scale);
+        let text_px = self.hint_width(&text, bold, scale);
         let Some(s) = &mut self.session else { return };
         let now = Instant::now();
-        let hint = hint_beside(text, text_px, p, bounds, scale);
+        let mut hint = hint_beside(text, text_px, p, bounds, scale);
+        hint.bold = bold;
         // One tooltip at a time: the bar's goes, and its control's comes back only once the
         // pointer has moved to another.
         s.tip.shown = None;
@@ -68,22 +81,27 @@ impl State {
 
     /// The width of a hint's `text` at `scale` in pixels, measured once and kept; 0 when it
     /// cannot be measured ([`hint_beside`] then estimates it).
-    pub(super) fn hint_width(&mut self, text: &str, scale: u32) -> f32 {
-        /// Enough for the start-over hints at each scale and a few "Copied" notes.
+    pub(super) fn hint_width(&mut self, text: &str, bold: Option<(u16, u16)>, scale: u32) -> f32 {
+        /// Enough for the start-over hints at each scale, a few "Copied" notes and the
+        /// zones' breadcrumbs of a wheel's steps.
         const KEEP: usize = 16;
-        if let Some(&(_, _, w)) = self
+        if let Some(&(_, _, _, w)) = self
             .hint_widths
             .iter()
-            .find(|(t, s, _)| t == text && *s == scale)
+            .find(|(t, b, s, _)| t == text && *b == bold && *s == scale)
         {
             return w;
         }
-        match hint_text_width(&self.renderer, text, scale) {
+        let measured = match bold {
+            None => hint_text_width(&self.renderer, text, scale),
+            Some(_) => hint_runs_width(&self.renderer, text, bold, scale),
+        };
+        match measured {
             Ok(w) => {
                 if self.hint_widths.len() >= KEEP {
                     self.hint_widths.remove(0);
                 }
-                self.hint_widths.push((text.to_owned(), scale, w));
+                self.hint_widths.push((text.to_owned(), bold, scale, w));
                 w
             }
             Err(e) => {

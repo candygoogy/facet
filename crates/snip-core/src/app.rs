@@ -4066,6 +4066,7 @@ impl App {
         overlay.set_magnifier_hint_shown(s.magnifier_hint_shown);
         overlay.set_magnetic_edges(s.magnetic_edges);
         overlay.set_rectangle_zones(s.rectangle_zones);
+        overlay.set_zones_hint_shown(s.zones_hint_shown);
         overlay.set_text(t.enabled, self.mailbox.text_sink());
         overlay.set_extractor_options(ExtractorOptions {
             auto_copy: t.extractor_auto_copy,
@@ -4140,6 +4141,10 @@ impl App {
             .overlay
             .as_mut()
             .and_then(Overlay::take_magnifier_hint_change);
+        let zones_hint = self
+            .overlay
+            .as_mut()
+            .and_then(Overlay::take_zones_hint_change);
         let skip_hidden_scan = self
             .overlay
             .as_ref()
@@ -4179,6 +4184,7 @@ impl App {
                     extractor,
                     None,
                     magnifier_hint,
+                    zones_hint,
                 );
                 return;
             }
@@ -4202,6 +4208,7 @@ impl App {
             extractor,
             record_sound,
             magnifier_hint,
+            zones_hint,
         );
     }
 
@@ -4212,6 +4219,7 @@ impl App {
         extractor: Option<ExtractorOptions>,
         record_sound: Option<(bool, bool)>,
         magnifier_hint: Option<u8>,
+        zones_hint: Option<u8>,
     ) {
         if let Some(choices) = choices {
             self.remembered = Some(choices);
@@ -4228,6 +4236,9 @@ impl App {
         }
         if let Some(times) = magnifier_hint {
             self.remember_magnifier_hint(times);
+        }
+        if let Some(times) = zones_hint {
+            self.remember_zones_hint(times);
         }
     }
 
@@ -4324,6 +4335,19 @@ impl App {
             &times.to_string(),
             |s| s.screenshots.magnifier_hint_shown == times,
         );
+    }
+
+    /// The overlay's hint "Scroll to pick a larger or smaller part" showed, or the wheel
+    /// stepped a zone's level: its count is remembered in the settings file (`[screenshots]
+    /// zones_hint_shown`), as [`App::remember_magnifier_hint`] writes its own.
+    fn remember_zones_hint(&mut self, times: u8) {
+        if self.settings.screenshots.zones_hint_shown == times {
+            return;
+        }
+        self.remember(|s| s.screenshots.zones_hint_shown = times);
+        self.write_setting("screenshots", "zones_hint_shown", &times.to_string(), |s| {
+            s.screenshots.zones_hint_shown == times
+        });
     }
 
     /// Makes `set`, a choice Core remembers itself (the overlay's mode, the last tool...), in

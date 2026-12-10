@@ -510,6 +510,13 @@ const PULSE_STILL: Duration = Duration::from_millis(table::NORMAL_MS);
 /// `FadeInThemeAnimation` and `FadeOutThemeAnimation` play in its ToolTip template).
 pub const HINT_FADE: Duration = Duration::from_millis(table::FAST_MS);
 
+/// `now` moved back by `share` of [`HINT_FADE`]: when a linear fade that has `share` of
+/// its way behind it at `now` began.
+fn back_by(now: Instant, share: f32) -> Instant {
+    now.checked_sub(HINT_FADE.mul_f32(share.clamp(0.0, 1.0)))
+        .unwrap_or(now)
+}
+
 /// How far an animation of `length` is after `elapsed`, eased by `curve`: 0.0 at the
 /// start, 1.0 once over. Always 1.0 when animations are off.
 pub(crate) fn progress(
@@ -1078,18 +1085,22 @@ impl BarAnimations {
     }
 
     /// A hint appeared beside the pointer at `now`: it fades in ([`HINT_FADE`]). One that
-    /// replaces a hint still shown takes its place without a new fade.
+    /// replaces a hint still shown takes its place without a new fade; one that comes back
+    /// while the last fades out turns back from the opacity it had got to.
     pub fn show_hint(&mut self, now: Instant) {
         if self.hint_shown.is_none() {
-            self.hint_shown = Some(now);
+            let left = self.hint_fade(now).unwrap_or(0.0);
+            self.hint_shown = Some(back_by(now, left));
         }
         self.hint_hidden = None;
     }
 
-    /// The hint went at `now`: it fades out when `fade`, else it is gone at once.
+    /// The hint went at `now`: it fades out when `fade`, from the opacity it had got to,
+    /// else it is gone at once.
     pub fn hide_hint(&mut self, now: Instant, fade: bool) {
+        let opacity = self.hint_fade(now).unwrap_or(1.0);
         let shown = self.hint_shown.take().is_some();
-        self.hint_hidden = (shown && fade && self.enabled).then_some(now);
+        self.hint_hidden = (shown && fade && self.enabled).then(|| back_by(now, 1.0 - opacity));
     }
 
     /// The hint's opacity at `now` while it fades in or out; `None` otherwise.
@@ -2040,6 +2051,15 @@ mod tests {
         a.show_hint(now + Duration::from_millis(2000));
         a.hide_hint(now + Duration::from_millis(2100), false);
         assert_eq!(at(&a, 2100), None);
+        // Told to go half way in, or to come back half way out: it turns back from there.
+        let near = |o: Option<f32>, want: f32| o.is_some_and(|o| (o - want).abs() < 0.02);
+        a.show_hint(now + Duration::from_millis(3000));
+        a.hide_hint(now + Duration::from_millis(3083), true);
+        assert!(near(at(&a, 3083), 83.0 / 167.0));
+        assert!(near(at(&a, 3123), 43.0 / 167.0));
+        a.show_hint(now + Duration::from_millis(3123));
+        assert!(near(at(&a, 3123), 43.0 / 167.0));
+        assert!(near(at(&a, 3163), 83.0 / 167.0));
         let mut off = BarAnimations::new(false);
         off.show_hint(now);
         assert_eq!(off.motion(now).hint_fade, None);
@@ -2182,6 +2202,7 @@ mod tests {
                 right: 60,
                 bottom: 40,
             },
+            bold: None,
         };
         a.set_tooltip(Some(&tip), now);
         let fade = |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms));

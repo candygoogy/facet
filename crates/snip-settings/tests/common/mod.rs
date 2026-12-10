@@ -108,6 +108,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 Just(RectangleZones::Windows),
                 Just(RectangleZones::Off),
             ],
+            any::<u8>(),
         ),
     )
         .prop_map(
@@ -133,7 +134,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 format,
                 preview_seconds,
                 (start_tool, last_tool),
-                (notification, rectangle_zones),
+                (notification, rectangle_zones, zones_hint_shown),
             )| Screenshots {
                 quick_markup,
                 mode,
@@ -157,6 +158,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 unified_overlay,
                 magnetic_edges,
                 rectangle_zones,
+                zones_hint_shown,
             },
         )
 }

@@ -26,6 +26,10 @@ pub struct Tooltip {
     pub text: Cow<'static, str>,
     /// The panel.
     pub rect: Rect,
+    /// A run of `text` (byte offsets, start and end) drawn semibold in the primary text
+    /// colour, the rest in the secondary one: the picked level of the zones' breadcrumb.
+    /// `None` for plain text.
+    pub bold: Option<(u16, u16)>,
 }
 
 /// The hint shown beside the pointer when a press outside a selection with a drawing on it
@@ -96,6 +100,7 @@ pub fn hint_beside(
             right: x + w,
             bottom: y + h,
         },
+        bold: None,
     }
 }
 
@@ -129,6 +134,49 @@ fn hint_text_style(scale_percent: u32) -> TextStyle {
         weight: 400,
         align: TextAlign::Center,
     }
+}
+
+/// The runs of `text` with its semibold run `bold` ([`Tooltip::bold`]): before it, it, and
+/// after it, each with whether it is the bold one. A range that does not fit `text` (or
+/// does not fall on character boundaries) makes the whole text one plain run.
+fn runs(text: &str, bold: Option<(u16, u16)>) -> [(&str, bool); 3] {
+    let plain = [(text, false), ("", true), ("", false)];
+    let Some((a, b)) = bold else {
+        return plain;
+    };
+    let (a, b) = (usize::from(a), usize::from(b));
+    match (text.get(..a), text.get(a..b), text.get(b..)) {
+        (Some(before), Some(run), Some(after)) => [(before, false), (run, true), (after, false)],
+        _ => plain,
+    }
+}
+
+/// A run's text style: [`hint_text_style`] from its start, semibold when `bold`.
+fn run_style(scale_percent: u32, bold: bool) -> TextStyle {
+    TextStyle {
+        weight: if bold { 600 } else { 400 },
+        align: TextAlign::Start,
+        ..hint_text_style(scale_percent)
+    }
+}
+
+/// The width in pixels of a hint's `text` with its semibold run `bold`
+/// ([`Tooltip::bold`]) at `scale_percent`, measured with `renderer`'s fonts, for
+/// [`hint_beside`].
+pub fn hint_runs_width(
+    renderer: &Renderer,
+    text: &str,
+    bold: Option<(u16, u16)>,
+    scale_percent: u32,
+) -> Result<f32, WinError> {
+    let mut target = renderer.offscreen(Size { w: 1, h: 1 })?;
+    let mut p = target.begin()?;
+    let width = runs(text, bold)
+        .iter()
+        .map(|&(run, b)| p.text_advance(run, &run_style(scale_percent, b)))
+        .sum();
+    p.finish()?;
+    Ok(width)
 }
 
 /// The width in pixels of a hint's `text` at `scale_percent`, measured with `renderer`'s
@@ -194,7 +242,30 @@ pub(crate) fn paint_hint_with(
             right: r.right,
             bottom: r.bottom - px(HINT_PAD_BOTTOM_DIP),
         };
-        p.text(&t.text, text, &hint_text_style(scale_percent), theme.icon);
+        if t.bold.is_none() {
+            p.text(&t.text, text, &hint_text_style(scale_percent), theme.icon);
+            return;
+        }
+        // Run by run from the left, centred across as one line.
+        let parts = runs(&t.text, t.bold).map(|(run, b)| {
+            let style = run_style(scale_percent, b);
+            (run, b, p.text_advance(run, &style), style)
+        });
+        let total: f32 = parts.iter().map(|(_, _, w, _)| w).sum();
+        let mut x = ((text.left + text.right - total) / 2.0).round();
+        for (run, b, w, style) in &parts {
+            if run.is_empty() {
+                continue;
+            }
+            let colour = if *b { theme.icon } else { theme.icon_secondary };
+            let r = RectF {
+                left: x,
+                right: x + w + px(1.0),
+                ..text
+            };
+            p.text(run, r, style, colour);
+            x += w;
+        }
     };
     if opacity >= 1.0 {
         paint(p);
@@ -238,6 +309,7 @@ pub(crate) fn tooltip_below(c: &Control, scale: u32, bounds: Rect) -> Option<Too
             right: x + w,
             bottom: y + h,
         },
+        bold: None,
     })
 }
 
@@ -276,6 +348,7 @@ pub fn tooltip_above(
             right: x + w,
             bottom: y + h,
         },
+        bold: None,
     }
 }
 
