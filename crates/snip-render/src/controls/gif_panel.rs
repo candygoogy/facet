@@ -1,6 +1,6 @@
 //! The clip window's GIF panel and its too-long dialog: Snipping Tool's panel with its labels
-//! Quality High or Low as radio cards, Facet's Width (480, 640, 800 px), the size
-//! info, Copy and Export; while it works, "Exporting GIF" or "Copying GIF" with a progress
+//! Quality High or Low as radio cards, Facet's Width (480, 640, 800 px), the size line,
+//! Copy and Export; while it works, "Exporting GIF" or "Copying GIF" with a progress
 //! bar in their place. The panel is the flyouts' panel; its buttons are WinUI buttons as
 //! the corner card's; the width chooser is the blur flyout's track of looks.
 //!
@@ -67,12 +67,11 @@ const HEADER_DIP: f32 = 20.0;
 const SECTION_GAP_DIP: f32 = 14.0;
 const SECTION_LABEL_DIP: f32 = 16.0;
 const SECTION_LABEL_GAP_DIP: f32 = 6.0;
-const CARD_DIP: f32 = 64.0;
+const CARD_DIP: f32 = 56.0;
 const CARD_GAP_DIP: f32 = 4.0;
 const SEGMENT_DIP: f32 = 32.0;
 const SEGMENT_PAD_DIP: f32 = 2.0;
 const INFO_LINE_DIP: f32 = 18.0;
-const INFO_LINES: u8 = 2;
 const ACTIONS_GAP_DIP: f32 = 16.0;
 const BUTTON_DIP: (f32, f32) = (96.0, 32.0);
 const BUTTON_GAP_DIP: f32 = 8.0;
@@ -89,7 +88,8 @@ const RADIO_DOT_DIP: (f32, f32, f32) = (6.0, 7.0, 5.0);
 const PROGRESS_DIP: f32 = 3.0;
 const PROGRESS_TRACK_DIP: f32 = 1.0;
 const PROGRESS_GAP_DIP: f32 = 9.0;
-/// The info items' gap across, in DIPs.
+/// The least gap between the size line's two ends, and between a card's title and its
+/// frame rate, in DIPs.
 const INFO_GAP_DIP: f32 = 12.0;
 /// Corners of a control, in DIPs (ControlCornerRadius).
 const RADIUS_DIP: f32 = 4.0;
@@ -102,7 +102,6 @@ struct Rows {
     low: i32,
     width_label: i32,
     widths: i32,
-    info_label: i32,
     info: i32,
     actions: i32,
     height: i32,
@@ -118,9 +117,9 @@ fn rows(scale: u32) -> Rows {
     let low = high + px(CARD_DIP + CARD_GAP_DIP);
     let width_label = section(low + px(CARD_DIP));
     let widths = content(width_label);
-    let info_label = section(widths + px(SEGMENT_DIP));
-    let info = content(info_label);
-    let actions = info + px(INFO_LINE_DIP) * i32::from(INFO_LINES) + px(ACTIONS_GAP_DIP);
+    // The size line needs no heading: it says what it is.
+    let info = section(widths + px(SEGMENT_DIP));
+    let actions = info + px(INFO_LINE_DIP) + px(ACTIONS_GAP_DIP);
     let height = actions + px(BUTTON_DIP.1 + PAD_DIP);
     Rows {
         header,
@@ -129,7 +128,6 @@ fn rows(scale: u32) -> Rows {
         low,
         width_label,
         widths,
-        info_label,
         info,
         actions,
         height,
@@ -319,11 +317,7 @@ fn paint_gif_panel_now(
     );
 
     let label = text(12.0, 600, TextAlign::Start, scale);
-    for (top, name) in [
-        (r.quality_label, "Quality"),
-        (r.width_label, "Width"),
-        (r.info_label, "Size info"),
-    ] {
+    for (top, name) in [(r.quality_label, "Quality"), (r.width_label, "Width")] {
         p.text(name, row(top, SECTION_LABEL_DIP), &label, t.icon_secondary);
     }
 
@@ -337,13 +331,7 @@ fn paint_gif_panel_now(
         }
     }
     width_chips(p, bar, working, pill_pos, look);
-    size_info(
-        p,
-        row(r.info, INFO_LINE_DIP * f32::from(INFO_LINES)),
-        state,
-        look,
-        scale,
-    );
+    size_info(p, row(r.info, INFO_LINE_DIP), state, look, scale);
 
     // While work starts or stops, Copy and Export cross-fade with the progress row.
     let work = state.work_fade.clamp(0.0, 1.0);
@@ -433,9 +421,9 @@ fn progress_row(
     }
 }
 
-/// A quality row: a WinUI radio button, the quality's name and what it means, its frame
-/// rate at the right; filled and edged in the accent when chosen; dimmed while the panel
-/// `working`.
+/// A quality row: a WinUI radio button, then the quality's name with its frame rate at the
+/// right on one line and what it means on the next; filled and edged in the accent when
+/// chosen; dimmed while the panel `working`.
 fn radio_card(
     p: &mut Painter<'_>,
     c: &super::Control,
@@ -479,14 +467,10 @@ fn radio_card(
     let (title, message, rate) = match c.id {
         ControlId::GifLow => (
             "Low",
-            "Smaller file size that\u{2019}s faster to export and copy",
+            "Smaller file, faster to export and copy",
             "12 frames/second",
         ),
-        _ => (
-            "High",
-            "Larger file size with a clearer image",
-            "24 frames/second",
-        ),
+        _ => ("High", "Larger file, clearer image", "24 frames/second"),
     };
     let (primary, secondary) = if disabled {
         (t.icon_disabled, t.icon_disabled)
@@ -550,45 +534,39 @@ fn radio_card(
         }
     }
 
+    // Title and frame rate share the first line, the description takes the second.
+    let left = centre.x + rad + px(RADIO_GAP_DIP);
+    let right = r.right - px(CARD_PAD_DIP);
+    let block = px(CARD_TITLE_DIP + CARD_LINE_DIP);
+    let top = ((r.top + r.bottom) / 2.0 - block / 2.0).round();
+    let first = RectF {
+        left,
+        top,
+        right,
+        bottom: top + px(CARD_TITLE_DIP),
+    };
     let small = text(12.0, 400, TextAlign::End, scale);
     let rate_w = p.text_width(rate, &small).ceil();
-    let right = r.right - px(CARD_PAD_DIP);
-    p.text(
-        rate,
-        RectF {
-            left: right - rate_w,
-            right,
-            ..r
-        },
-        &small,
-        secondary,
-    );
-    let left = centre.x + rad + px(RADIO_GAP_DIP);
-    let text_right = right - rate_w - px(12.0);
-    let block = px(CARD_TITLE_DIP + 2.0 * CARD_LINE_DIP);
-    let top = ((r.top + r.bottom) / 2.0 - block / 2.0).round();
+    p.text(rate, first, &small, secondary);
     p.text(
         title,
         RectF {
-            left,
-            top,
-            right: text_right,
-            bottom: top + px(CARD_TITLE_DIP),
+            right: right - rate_w - px(INFO_GAP_DIP),
+            ..first
         },
         &text(14.0, 600, TextAlign::Start, scale),
         primary,
     );
-    p.text_lines(
+    p.text(
         message,
         RectF {
             left,
-            top: top + px(CARD_TITLE_DIP),
-            right: text_right,
+            top: first.bottom,
+            right,
             bottom: top + block,
         },
         &text(12.0, 400, TextAlign::Start, scale),
         secondary,
-        2,
     );
     if look.focus == Some(c.id) {
         focus_ring_around(p, r, radius, scale, look.dark);
@@ -691,9 +669,9 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, working: bool, pill_pos: f32, loo
     }
 }
 
-/// The size info: "{0} seconds", "{0} x {1} px", the frame rate and the file size (or
-/// "Size unknown", or
-/// "…"), the numbers strong, flowing onto a second line.
+/// The size line: how long and how large at the left, quiet ("30 seconds · 640 x 366
+/// px"), and the file size at the right, strong, "About" in front as it is an estimate
+/// (or "Size unknown", or "…" while it is estimated). The frame rate is the chosen card's.
 fn size_info(
     p: &mut Painter<'_>,
     area: RectF,
@@ -703,69 +681,46 @@ fn size_info(
 ) {
     let t = theme(look.dark);
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let strong = text(12.0, 600, TextAlign::Start, scale);
-    let plain = text(12.0, 400, TextAlign::Start, scale);
-    let rate = if state.quality == 12 { 12 } else { 24 };
-    // The size, or "…" while it is estimated, or "Size unknown" when that failed; "…"
-    // cross-fades into the others.
+    let strong = text(14.0, 600, TextAlign::End, scale);
+    let plain_end = text(12.0, 400, TextAlign::End, scale);
+    // "…" cross-fades into the size, or into "Size unknown" when that failed.
     let fade = state.size_fade.clamp(0.0, 1.0);
+    let unknown = state.bytes.is_none() && state.size_unknown;
     let size = state
         .bytes
-        .map(format_size)
+        .map(|bytes| format!("About {}", format_size(bytes)))
         .or_else(|| state.size_unknown.then(|| SIZE_UNKNOWN.to_owned()))
         .filter(|_| fade > 0.0);
-    let pending = (size.is_none() || fade < 1.0).then_some("…");
-    let items = [
-        (state.seconds.to_string(), " seconds"),
-        (format!("{} x {}", state.size.w, state.size.h), " px"),
-        (rate.to_string(), " frames/second"),
-        (size.clone().unwrap_or_else(|| "…".to_string()), ""),
-    ];
-    // "Size unknown" is words, not a number: plain, as the units.
-    let unknown = state.bytes.is_none() && state.size_unknown;
-    let (last_style, last_color) = if unknown {
-        (&plain, t.icon_secondary)
+    // "Size unknown" is words, not a number: plain, as the left end.
+    let (size_style, size_color) = if unknown {
+        (&plain_end, t.icon_secondary)
     } else {
         (&strong, t.icon)
     };
-    let line_h = px(INFO_LINE_DIP);
-    let gap = px(INFO_GAP_DIP);
-    let (mut x, mut line) = (area.left, 0u8);
-    for (number, unit) in &items {
-        let style = if unit.is_empty() { last_style } else { &strong };
-        let nw = p.text_width(number, style).ceil();
-        let uw = if unit.is_empty() {
-            0.0
-        } else {
-            p.text_width(unit, &plain).ceil()
-        };
-        if x > area.left && x + nw + uw > area.right && line + 1 < INFO_LINES {
-            x = area.left;
-            line += 1;
+    let dots_w = p.text_width("…", &strong).ceil();
+    let size_w = size
+        .as_deref()
+        .map_or(0.0, |s| p.text_width(s, size_style).ceil())
+        .max(dots_w);
+    match &size {
+        Some(size) if fade < 1.0 => {
+            p.opacity_within(area, 1.0 - fade, |p| p.text("…", area, &strong, t.icon));
+            p.opacity_within(area, fade, |p| p.text(size, area, size_style, size_color));
         }
-        let top = area.top + f32::from(line) * line_h;
-        let r = RectF {
-            left: x,
-            top,
-            right: area.right,
-            bottom: top + line_h,
-        };
-        if unit.is_empty() && size.is_some() {
-            // The last item, the size: over "…" while that fades out.
-            if let Some(dots) = pending {
-                p.opacity_within(r, 1.0 - fade, |p| p.text(dots, r, &strong, t.icon));
-                p.opacity_within(r, fade, |p| p.text(number, r, style, last_color));
-            } else {
-                p.text(number, r, style, last_color);
-            }
-        } else {
-            p.text(number, r, &strong, t.icon);
-        }
-        if !unit.is_empty() {
-            p.text(unit, RectF { left: x + nw, ..r }, &plain, t.icon_secondary);
-        }
-        x += nw + uw + gap;
+        Some(size) => p.text(size, area, size_style, size_color),
+        None => p.text("…", area, &strong, t.icon),
     }
+    let dims = format!("{} x {}", state.size.w, state.size.h);
+    let what = format!("{} seconds \u{b7} {dims} px", state.seconds);
+    p.text(
+        &what,
+        RectF {
+            right: area.right - size_w - px(INFO_GAP_DIP),
+            ..area
+        },
+        &text(12.0, 400, TextAlign::Start, scale),
+        t.icon_secondary,
+    );
 }
 
 /// The dialog's title, as Snipping Tool's.
