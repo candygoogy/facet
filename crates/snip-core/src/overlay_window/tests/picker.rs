@@ -95,9 +95,9 @@ fn the_picker_s_bar_is_the_shared_one() {
 }
 
 /// Win+Shift+C: the overlay opens straight in the picker, with no dim, its bar (no Back)
-/// at the top of the monitor under the pointer, and the magnifier at the pointer in the
-/// first frame, read ahead of the whole desktop. The bar stays on its monitor; Esc closes
-/// the overlay.
+/// at the top of the monitor under the pointer, and the magnifier at the pointer, read
+/// ahead of the whole desktop, from the frame its pixels are in by (it fades in: the first
+/// frame does not wait for them). The bar stays on its monitor; Esc closes the overlay.
 #[test]
 fn the_picker_s_key_opens_the_overlay_straight_in_the_picker() {
     let monitor = |id, left| Monitor {
@@ -126,15 +126,27 @@ fn the_picker_s_key_opens_the_overlay_straight_in_the_picker() {
     {
         let state = overlay.state.borrow();
         let picker = state.session.as_ref().unwrap().picker().unwrap();
-        let view = picker
-            .view(Instant::now())
-            .expect("the magnifier shows from the first frame");
-        // The pattern's pixel at 1500,300: 220,300 on the second monitor.
-        assert_eq!(centre_cell(&view), Some([220, 44, 7, 255]));
         assert!(
             !picker.desktop_in(),
             "the first frame waited for the whole desktop"
         );
+    }
+    let magnifier_shows = |o: &Overlay| {
+        let state = o.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        picker.view(Instant::now()).is_some()
+    };
+    assert!(run_until(
+        &mut overlay,
+        Duration::from_secs(5),
+        magnifier_shows
+    ));
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let view = picker.view(Instant::now()).unwrap();
+        // The pattern's pixel at 1500,300: 220,300 on the second monitor.
+        assert_eq!(centre_cell(&view), Some([220, 44, 7, 255]));
     }
     settle_frames(&mut overlay);
     assert!(!bands_shown(&overlay), "the dim shows");
@@ -772,7 +784,8 @@ fn the_key_opened_picker_stays_on_shift_click_or_with_copy_on_click_off() {
 }
 
 /// Opened by its key, the magnifier fades in over 83 ms where it first appears (linear,
-/// as a bar's fade); with "Animation effects" off it is there at once.
+/// as a bar's fade), from the frame its pixels are in by; with "Animation effects" off it
+/// is there at once.
 #[test]
 fn the_key_opened_picker_s_magnifier_fades_in() {
     let opacity = |overlay: &Overlay, ms: u64| {
@@ -785,6 +798,8 @@ fn the_key_opened_picker_s_magnifier_fades_in() {
         )
     };
     let mut overlay = picker_by_key(true, PickerCopyFormat::Hex, true);
+    let appeared = |o: &Overlay| opacity(o, 0).0.is_some();
+    assert!(run_until(&mut overlay, Duration::from_secs(5), appeared));
     let (start, moving) = opacity(&overlay, 0);
     assert!(start.is_some_and(|o| o < 0.5), "{start:?}");
     assert!(moving);
@@ -850,6 +865,29 @@ fn the_key_opened_picker_s_magnifier_stays_when_the_clean_picture_comes() {
             .expect("the magnifier still shows");
         assert_eq!(centre_cell(&view), Some([0xff, 0xff, 0xff, 0xff]));
         assert_eq!(view.opacity, 1.0);
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// Until the whole desktop's pixels are in (here they are not even asked for: the
+/// pointer-free picture is still on its way), a move to another point reads the pixels
+/// around it, never waiting for the whole desktop's.
+#[test]
+fn a_move_before_the_desktop_s_pixels_are_in_reads_around_its_point() {
+    let mut overlay = picker_by_key_before_the_clean_picture(Duration::from_secs(1));
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 500, y: 400 });
+    overlay.state.borrow_mut().on_move(at(500, 400), false);
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let view = picker.view(Instant::now()).expect("the magnifier shows");
+        // The pattern's pixel at 500,400.
+        assert_eq!(centre_cell(&view), Some([244, 144, 7, 255]));
+        assert!(
+            !picker.desktop_in(),
+            "the move waited for the whole desktop"
+        );
     }
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);

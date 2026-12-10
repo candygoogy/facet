@@ -1525,6 +1525,14 @@ impl Session {
         }
     }
 
+    /// [`Session::picker_mut`], with the frozen screen it reads.
+    fn picker_and_frozen(&mut self) -> Option<(&mut Picker, Option<&Frozen>)> {
+        match &mut self.mode {
+            SessionMode::Picker { picker, .. } => Some((picker, self.frozen.as_ref())),
+            _ => None,
+        }
+    }
+
     /// Whether Quick mark-up is currently enabled (only possible in Snip mode).
     #[cfg(test)]
     fn quick_markup(&self) -> bool {

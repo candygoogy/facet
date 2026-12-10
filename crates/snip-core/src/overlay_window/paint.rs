@@ -46,7 +46,7 @@ pub(super) fn frame_drawn(target: &mut Target) -> bool {
 use super::scan::{place_chips, qr_outline};
 use super::{
     Cancel, DIM_TIME, Deferral, EXIT_TIME, Go, PICKER_BAND_MARGIN, PICKER_DIM_TIME, Press, Session,
-    Stage, State, Taker, Window, deferred_name, region_bounds,
+    SessionMode, Stage, State, Taker, Window, deferred_name, region_bounds,
 };
 use crate::frame_pacing::FrameTimes;
 use crate::frame_trace::{self, TraceKind, TraceRow};
@@ -289,6 +289,15 @@ impl State {
             let magnetic_moving = !picking
                 && (s.magnetic.step_visuals(now, s.animations)
                     || s.magnetic.pulse_running(now, s.animations));
+            // The key-opened picker's first pixels, read without waiting: its magnifier shows
+            // from the frame they are in by, on every monitor it may be on.
+            if let SessionMode::Picker { picker, .. } = &mut s.mode
+                && picker.poll(&self.layout)
+            {
+                for w in &mut self.windows {
+                    w.stale = true;
+                }
+            }
             // The key-opened picker's magnifier fading in where it first appears.
             let magnifier_moving = s.mode.picker().is_some_and(|p| p.magnifier_moving(now));
             (
@@ -957,6 +966,14 @@ impl State {
             if let Some(h) = highlight_now {
                 s.highlight_shown = Some(h);
             }
+        }
+        // The key-opened picker asks for the whole desktop's pixels once a frame is out.
+        if !exiting
+            && self.windows.iter().any(|w| w.marks.presented.is_some())
+            && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
+                (&mut s.mode, s.frozen.as_ref())
+        {
+            picker.presented(frozen, &self.layout);
         }
         if let Some(started) = fades_started {
             if first_fade

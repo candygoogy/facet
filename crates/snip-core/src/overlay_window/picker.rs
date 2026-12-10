@@ -139,8 +139,8 @@ impl State {
         self.picker_bar();
         let Some(s) = &mut self.session else { return };
         let at = pointer.filter(|p| !over_capture_bar(s, *p));
-        if let Some(picker) = s.picker_mut() {
-            picker.follow(at, &self.layout);
+        if let Some((picker, frozen)) = s.picker_and_frozen() {
+            picker.follow(at, &self.layout, frozen);
         }
     }
 
@@ -243,8 +243,8 @@ impl State {
         let mut changed = s.bar.hover(Some(p));
         let pressed = s.press.is_some();
         let on_bar = over_capture_bar(s, p);
-        changed |= match s.picker_mut() {
-            Some(picker) => picker.follow((!on_bar).then_some(p), &self.layout),
+        changed |= match s.picker_and_frozen() {
+            Some((picker, frozen)) => picker.follow((!on_bar).then_some(p), &self.layout, frozen),
             None => return,
         };
         if !pressed {
@@ -277,8 +277,10 @@ impl State {
         let now = Instant::now();
         let Some(s) = &mut self.session else { return };
         let by_key = s.picker_by_key();
-        let Some(picker) = s.picker_mut() else { return };
-        let changed = picker.fix(p);
+        let Some((picker, frozen)) = s.picker_and_frozen() else {
+            return;
+        };
+        let changed = picker.fix(p, frozen, &self.layout);
         let colour = picker.color;
         let value = picker.format.value_id();
         let format = copy_format(self.picker_copy_format, self.picker_last_copied);
