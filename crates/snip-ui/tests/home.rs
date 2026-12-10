@@ -454,6 +454,65 @@ fn new_without_core_says_so_and_stays(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds(home::PROBLEM_SELECTOR).is_some());
 }
 
+/// Facet isn't running: the bar says so with Try again, which starts it; once it answers,
+/// the bar goes.
+#[gpui::test]
+fn try_again_starts_facet_and_the_bar_goes(cx: &mut TestAppContext) {
+    /// A Core that starts only once the test lets it.
+    #[derive(Default)]
+    struct LateCore {
+        startable: AtomicBool,
+        running: AtomicBool,
+        starts: AtomicU32,
+    }
+    impl CoreLink for LateCore {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if !self.running.load(Ordering::Relaxed) {
+                return Err(IpcError::NoServer);
+            }
+            Ok(match request {
+                Request::Status => Reply::Status {
+                    paused: false,
+                    recording: false,
+                    hook_alive: true,
+                    version: "test".into(),
+                    always: Always::Off,
+                    failed_shortcuts: vec![],
+                    first_run_done: true,
+                },
+                _ => Reply::Ok,
+            })
+        }
+        fn start_if_needed(&self) -> bool {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            if self.startable.load(Ordering::Relaxed) {
+                self.running.store(true, Ordering::Relaxed);
+            }
+            self.running.load(Ordering::Relaxed)
+        }
+    }
+
+    let core = Arc::new(LateCore::default());
+    let cx = open(cx, core.clone(), settings("try-again", false));
+    assert_eq!(core.starts.load(Ordering::Relaxed), 1, "opening tried once");
+    assert!(cx.debug_bounds(home::PROBLEM_SELECTOR).is_some());
+    let retry = cx
+        .debug_bounds(home::TRY_AGAIN_SELECTOR)
+        .expect("the bar offers Try again");
+
+    core.startable.store(true, Ordering::Relaxed);
+    click(cx, retry);
+    assert_eq!(
+        core.starts.load(Ordering::Relaxed),
+        2,
+        "Try again started it"
+    );
+    assert!(
+        cx.debug_bounds(home::PROBLEM_SELECTOR).is_none(),
+        "the bar goes once Facet answers"
+    );
+}
+
 /// A key changed and the shortcuts paused elsewhere (the settings window, the tray) while
 /// the home window was in the background: coming back to it shows both.
 #[gpui::test]

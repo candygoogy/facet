@@ -11,10 +11,15 @@ use snip_settings::Notification;
 
 use super::screenshots::select_control;
 use super::{Model, setting_selector, switch_card};
-use crate::home::{NOT_RUNNING, PAUSE};
+use crate::home::{NOT_RUNNING_TITLE, PAUSE, STARTING, TRY_AGAIN};
 use crate::widgets::card::{CardGroup, HeroState, SettingsCard, SummaryCard, section_header};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
+use crate::widgets::motion::InlineReveal;
+
+/// The summary card's line while Facet isn't running (the InfoBar's message, as a card's
+/// line: no full stop).
+pub(crate) const NOT_RUNNING_LINE: &str = "Its keys won\u{2019}t work until it starts";
 
 /// The start-at-sign-in switch's title.
 pub(crate) const START_AT_SIGN_IN: &str = "Start at sign-in";
@@ -80,8 +85,8 @@ fn summary_status(
 ) -> (&'static str, &'static str, GeneralState, &'static str) {
     if core_down {
         (
-            "Facet isn\u{2019}t running",
-            NOT_RUNNING,
+            NOT_RUNNING_TITLE,
+            NOT_RUNNING_LINE,
             GeneralState::Down,
             "down",
         )
@@ -137,10 +142,25 @@ fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
         .icon(glyph::PLAY)
         .label("Resume shortcuts")
         .swaps_to(glyph::PAUSE, PAUSE, !is_paused)
-        .disabled(m.paused.is_none())
+        .pending(m.paused.is_none())
         .setting_selector("general.summary.pause")
         .on_click(move |_, _, cx| {
             action_model.update(cx, |m, cx| m.set_paused(!is_paused, cx));
+        });
+    // While Facet isn't running, Try again takes Pause's place (each unfolds where the
+    // other folds away) and starts it; while it starts, its words swap to "Starting…" and
+    // it greys.
+    let down = state == GeneralState::Down;
+    // Until Core has answered once, what it says lands at once, as a first frame does.
+    let first_answer = !m.answered;
+    let start_model = model.clone();
+    let retry = PushButton::new("general.summary.start")
+        .label(TRY_AGAIN)
+        .swaps_to_label(STARTING, m.starting)
+        .disabled(m.starting)
+        .setting_selector("general.summary.start")
+        .on_click(move |_, _, cx| {
+            start_model.update(cx, |m, cx| m.start_core(cx));
         });
 
     SummaryCard::new("general.summary", title)
@@ -148,7 +168,19 @@ fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
         .state(hero_state(state))
         .setting_selector("general.summary")
         .description(status)
-        .child(action)
+        .line_text(subtitle)
+        .child(
+            InlineReveal::new("general.summary.start-slot", down, retry)
+                .natural_width(160.0)
+                .gap(8.0)
+                .snap(first_answer),
+        )
+        .child(
+            InlineReveal::new("general.summary.pause-slot", !down, action)
+                .natural_width(200.0)
+                .gap(8.0)
+                .snap(first_answer),
+        )
         .into_any_element()
 }
 
@@ -313,8 +345,9 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
+    use super::NOT_RUNNING_LINE;
     use super::{GeneralState, summary_status};
-    use crate::home::NOT_RUNNING;
+    use crate::home::NOT_RUNNING_TITLE;
 
     #[test]
     fn summary_status_covers_connecting_running_paused_and_down() {
@@ -348,8 +381,8 @@ mod tests {
         assert_eq!(
             summary_status(true, false, None),
             (
-                "Facet isn\u{2019}t running",
-                NOT_RUNNING,
+                NOT_RUNNING_TITLE,
+                NOT_RUNNING_LINE,
                 GeneralState::Down,
                 "down"
             )

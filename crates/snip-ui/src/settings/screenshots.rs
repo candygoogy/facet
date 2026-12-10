@@ -23,6 +23,7 @@ use crate::widgets::card::{CardGroup, HeroState, SettingsCard, SummaryCard, sect
 use crate::widgets::controls::PushButton;
 use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
 use crate::widgets::icon::glyph;
+use crate::widgets::info_bar::{Cause, DISK_FULL, Problem, SEE_THE_LOG};
 use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
 
 /// Distinct Segoe Fluent Icons glyph (`Crop`) for snapping selection edges to nearby borders.
@@ -458,10 +459,24 @@ fn folder_more(
 fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
     match std::fs::create_dir_all(path) {
         Ok(()) => cx.open_with_system(path),
-        Err(e) => model.update(cx, |m, cx| {
-            m.problem = Some(format!("Couldn\u{2019}t open the folder: {e}").into());
-            cx.notify();
-        }),
+        Err(e) => {
+            tracing::warn!("settings: cannot make {}: {e}", path.display());
+            let message = match Cause::of(&e) {
+                Cause::NoAccess => "Facet can\u{2019}t create it there. Choose another folder.",
+                Cause::DiskFull => DISK_FULL,
+                Cause::InUse | Cause::Unknown => SEE_THE_LOG,
+            };
+            model.update(cx, |m, cx| {
+                m.problem = Some((
+                    Problem {
+                        title: "Couldn\u{2019}t open the folder",
+                        message,
+                    },
+                    false,
+                ));
+                cx.notify();
+            });
+        }
     }
 }
 

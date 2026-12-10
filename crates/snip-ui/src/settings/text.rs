@@ -50,13 +50,14 @@ fn summary(m: &Model, enabled: bool) -> AnyElement {
     let status = div()
         .tnum()
         .debug_selector(move || setting_selector(&format!("text.summary.{tag}")))
-        .child(subtitle);
+        .child(subtitle.clone());
 
     SummaryCard::new("text.summary", title)
         .tile(glyph::FONT)
         .state(state)
         .setting_selector("text.summary")
         .description(status)
+        .line_text(subtitle)
         .child(
             // `SettingLink_PrintScreenSettings`'s wording.
             PushButton::new("language-settings")

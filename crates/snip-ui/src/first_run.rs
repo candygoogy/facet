@@ -42,7 +42,7 @@ use crate::widgets::card::{CARD_GAP, CardGroup, SettingsCard, section_header};
 use crate::widgets::controls::{ButtonKind, PushButton};
 use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::{AppIcon, glyph};
-use crate::widgets::info_bar::{InfoBar, Severity};
+use crate::widgets::info_bar::{Problem, settings_not_written};
 use crate::widgets::keycaps::{Keycaps, keys_of_shortcut};
 use crate::widgets::motion::{Fold, HOVER_FADE, Transition, decelerate, kept, transition};
 use crate::widgets::scrollbar::ScrollBar;
@@ -84,6 +84,8 @@ pub const HINT: &str = snip_win::screenclip::CHOOSE_SNIP;
 const HINT_STRONG: &str = "MS-SCREENCLIP";
 /// See [`DONE_SELECTOR`]: the line that says the choices could not be written.
 pub const PROBLEM_SELECTOR: &str = "first-run-problem";
+/// See [`PROBLEM_SELECTOR`]: its title. Done, under it, tries again.
+pub const NOT_SAVED: &str = "Couldn\u{2019}t save your choices";
 
 /// The window's height with three key rows: the header (124), the content (Keys 26, three
 /// rows 212, Everywhere 46, two rows and the hint 180, the gaps between them 12, 16 below),
@@ -153,7 +155,7 @@ pub struct FirstRunPage {
     /// Scroll state of the body, for smooth wheel scrolling when a small screen clips it.
     body_scroll: ScrollHandle,
     /// Why "Done" could not write the choices.
-    problem: Option<SharedString>,
+    problem: Option<Problem>,
     /// A "Done" write is currently running on the background executor.
     writing: bool,
     /// The choices were written: the window's closing writes nothing more.
@@ -248,7 +250,7 @@ impl FirstRunPage {
         let Some(path) = self.store.path() else {
             let e = unknown_folder();
             warn!("first run: choices not written: {e}");
-            self.problem = Some(format!("Couldn\u{2019}t save your choices: {e}").into());
+            self.problem = Some(settings_not_written(NOT_SAVED, &e));
             cx.notify();
             return;
         };
@@ -272,7 +274,7 @@ impl FirstRunPage {
                     }
                     Err(e) => {
                         warn!("first run: choices not written: {e}");
-                        p.problem = Some(format!("Couldn\u{2019}t save your choices: {e}").into());
+                        p.problem = Some(settings_not_written(NOT_SAVED, &e));
                         cx.notify();
                     }
                 }
@@ -451,7 +453,7 @@ impl Render for FirstRunPage {
         // The bar keeps its words while it folds away.
         let problem = kept(
             &ElementId::from("first-run-problem"),
-            self.problem.clone(),
+            self.problem,
             window,
             cx,
         );
@@ -595,7 +597,7 @@ impl Render for FirstRunPage {
                                             .when(showing, |this| {
                                                 this.debug_selector(|| PROBLEM_SELECTOR.into())
                                             })
-                                            .child(InfoBar::new(Severity::Critical, problem))
+                                            .child(problem.bar())
                                             .into_any_element()
                                     }),
                                 )

@@ -1409,11 +1409,11 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// When Core is unreachable, General's summary card shows the down state and disables the
-/// Pause shortcuts button.
+/// When Core is unreachable, General's summary card shows the down state, and Try again in
+/// Pause shortcuts' place, which starts Core.
 #[gpui::test]
 fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppContext) {
-    struct DeadCore(AtomicU32);
+    struct DeadCore(AtomicU32, AtomicU32);
     impl CoreLink for DeadCore {
         fn send(&self, request: Request) -> Result<Reply, IpcError> {
             if matches!(request, Request::Pause | Request::Resume) {
@@ -1422,6 +1422,7 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
             Err(IpcError::NoServer)
         }
         fn start_if_needed(&self) -> bool {
+            self.1.fetch_add(1, Ordering::Relaxed);
             false
         }
     }
@@ -1431,7 +1432,7 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
     }
 
     let (dir, path) = scratch("general-summary-down", None);
-    let dead = Arc::new(DeadCore(AtomicU32::new(0)));
+    let dead = Arc::new(DeadCore(AtomicU32::new(0), AtomicU32::new(0)));
     let link: Arc<dyn CoreLink> = Arc::clone(&dead) as Arc<dyn CoreLink>;
     let store = SettingsStore::open(Some(path), Box::new(Quiet));
     let (_, cx) = cx.add_window_view(|window, cx| {
@@ -1454,11 +1455,23 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
             .is_none(),
         "no redundant lower pause row"
     );
-    click(cx, &setting_selector("general.summary.pause"));
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.summary.pause")))
+            .is_none(),
+        "no Pause while Core is down"
+    );
+    let starts = dead.1.load(Ordering::Relaxed);
+    click(cx, &setting_selector("general.summary.start"));
     assert_eq!(
-        dead.0.load(Ordering::Relaxed),
-        0,
-        "Pause button stays disabled while Core is down"
+        dead.1.load(Ordering::Relaxed),
+        starts + 1,
+        "Try again starts Core"
+    );
+    assert_eq!(dead.0.load(Ordering::Relaxed), 0, "nothing paused");
+    assert!(
+        cx.debug_bounds(leak(setting_selector("general.summary.down")))
+            .is_some(),
+        "still down: Core didn't start"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

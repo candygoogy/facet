@@ -86,6 +86,16 @@ fn accent_lip(p: &Palette) -> Vec<BoxShadow> {
     }
 }
 
+/// `lines` (a control's bevel) at `strength` of their own alpha, as the control greys.
+pub(crate) fn faded_lines(mut lines: Vec<BoxShadow>, strength: f32) -> Vec<BoxShadow> {
+    if strength < 1.0 {
+        for line in &mut lines {
+            line.color = line.color.opacity(strength);
+        }
+    }
+    lines
+}
+
 /// The veil an accent surface's hover fades in over its gradient, at [`ACCENT_HOVER`] when
 /// fully lit (a split half's press shows it at [`ACCENT_PRESS`]).
 pub fn accent_veil(p: &Palette) -> Hsla {
@@ -635,6 +645,8 @@ pub struct PushButton {
     trailing: Option<&'static str>,
     kind: ButtonKind,
     disabled: bool,
+    /// See [`PushButton::pending`]; `None` for a button that never waits.
+    pending: Option<bool>,
     accessible: Option<SharedString>,
     selector: Option<DebugSelector>,
     focus: Option<FocusHandle>,
@@ -646,7 +658,7 @@ pub struct PushButton {
 
 /// The glyph and text a [`PushButton`] swaps to, and whether it shows them now.
 struct Swap {
-    icon: &'static str,
+    icon: Option<&'static str>,
     label: SharedString,
     on: bool,
 }
@@ -675,6 +687,7 @@ impl PushButton {
             trailing: None,
             kind: ButtonKind::Standard,
             disabled: false,
+            pending: None,
             accessible: None,
             selector: None,
             focus: None,
@@ -695,7 +708,18 @@ impl PushButton {
         on: bool,
     ) -> PushButton {
         self.swap = Some(Swap {
-            icon,
+            icon: Some(icon),
+            label: label.into(),
+            on,
+        });
+        self
+    }
+
+    /// As [`PushButton::swaps_to`], for a button of text alone ("Try again" to
+    /// "Starting…").
+    pub fn swaps_to_label(mut self, label: impl Into<SharedString>, on: bool) -> PushButton {
+        self.swap = Some(Swap {
+            icon: None,
             label: label.into(),
             on,
         });
@@ -740,9 +764,19 @@ impl PushButton {
         self
     }
 
-    /// Greyed, and deaf to clicks.
+    /// Greyed, and deaf to clicks. Its fill, edge and text go grey and come back over 167 ms
+    /// on decelerate, as the switch's do.
     pub fn disabled(mut self, disabled: bool) -> PushButton {
         self.disabled = disabled;
+        self
+    }
+
+    /// Waits for a state not known yet (Core's first answer): disabled meanwhile, and the
+    /// change into or out of the wait lands at once, as a first frame does, instead of
+    /// greying over a fade.
+    pub fn pending(mut self, pending: bool) -> PushButton {
+        self.pending = Some(pending);
+        self.disabled |= pending;
         self
     }
 
@@ -834,6 +868,33 @@ impl RenderOnce for PushButton {
             // The first content's and the swapped content's strengths.
             if swap.on { (old, new) } else { (new, old) }
         });
+        // How grey it is, 0 to 1: fill, edge and text go to their disabled values over
+        // 167 ms on decelerate, both ways, as the switch's greyed look (at once without
+        // animations, and on the first frame). An inert button only shows its state.
+        let at_once = self.pending.is_some_and(|pending| {
+            let was = window.use_keyed_state(
+                ElementId::from((self.id.clone(), "pending")),
+                cx,
+                |_, _| pending,
+            );
+            let before = *was.read(cx);
+            if before != pending {
+                was.update(cx, |w, _| *w = pending);
+            }
+            before || pending
+        });
+        let grey: f32 = if inert {
+            if disabled { 1.0 } else { 0.0 }
+        } else {
+            transition(
+                ElementId::from((self.id.clone(), "greyed")),
+                if disabled { 1.0_f32 } else { 0.0 },
+                Transition::new(if at_once { Duration::ZERO } else { FAST }).easing(decelerate()),
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0)
+        };
         let pressed_state = (!inert).then(|| {
             window.use_keyed_state(
                 ElementId::from((self.id.clone(), "btn-pressed")),
@@ -850,52 +911,58 @@ impl RenderOnce for PushButton {
         let pressed = live && pressed_state.as_ref().is_some_and(|s| *s.read(cx));
         let radius = RADIUS_CONTROL;
         // Every kind's hover fades in and out (83 ms); a press shows at once. Only run the
-        // transition this button kind actually renders.
-        let (hover, hovered, lit, fill) = if inert || disabled {
+        // transition this button kind actually renders. A disabled button takes no hover:
+        // the one it had is let go, so it comes back unlit.
+        let (hover, hovered, lit, fill) = if inert {
             let rest = match self.kind {
                 ButtonKind::Subtle | ButtonKind::Hyperlink => p.subtle_hover.opacity(0.0),
                 ButtonKind::Standard if disabled => p.ctrl_disabled,
                 _ => p.ctrl,
             };
             (None, false, 0.0_f32, rest)
-        } else if self.kind == ButtonKind::Accent {
-            let (hover, lit) = hover_fade(&self.id, window, cx);
-            let hovered = *hover.read(cx);
-            (Some(hover), hovered, lit, p.ctrl)
         } else {
             let hover = hover_state(&self.id, window, cx);
-            let hovered = *hover.read(cx);
-            let lit_fill = match self.kind {
-                ButtonKind::Subtle | ButtonKind::Hyperlink => p.subtle_hover,
-                _ => p.ctrl_hover,
-            };
-            let rest = match self.kind {
-                ButtonKind::Subtle | ButtonKind::Hyperlink => lit_fill.opacity(0.0),
-                _ => p.ctrl,
-            };
-            let fill = faded(
-                &self.id,
-                "button-fill",
-                if hovered { lit_fill } else { rest },
-                window,
-                cx,
-            );
-            (Some(hover), hovered, 0.0_f32, fill)
+            if !live && *hover.read(cx) {
+                hover.update(cx, |h, _| *h = false);
+            }
+            let hovered = live && *hover.read(cx);
+            if self.kind == ButtonKind::Accent {
+                let (hover, lit) = hover_fade(&self.id, window, cx);
+                (Some(hover), hovered, lit, p.ctrl)
+            } else {
+                let lit_fill = match self.kind {
+                    ButtonKind::Subtle | ButtonKind::Hyperlink => p.subtle_hover,
+                    _ => p.ctrl_hover,
+                };
+                let rest = match self.kind {
+                    ButtonKind::Subtle | ButtonKind::Hyperlink => lit_fill.opacity(0.0),
+                    _ => p.ctrl,
+                };
+                let fill = faded(
+                    &self.id,
+                    "button-fill",
+                    if hovered { lit_fill } else { rest },
+                    window,
+                    cx,
+                );
+                (Some(hover), hovered, 0.0_f32, fill)
+            }
         };
+        let hover = hover.filter(|_| live);
         // In Windows High Contrast, hovered/pressed fills are `COLOR_HIGHLIGHT`, so text/icon
         // must switch to `COLOR_HIGHLIGHTTEXT` (`p.on_accent`).
         let hc_lit = p.high_contrast && !disabled && (hovered || pressed);
-        let text = match (self.kind, disabled) {
-            (_, true) => p.text_disabled,
-            (_, false) if hc_lit => p.on_accent,
-            (ButtonKind::Accent, false) if pressed => p.on_accent_pressed,
-            (ButtonKind::Accent, false) => p.on_accent,
-            (ButtonKind::Hyperlink, false) if pressed => p.accent_text_pressed,
-            (ButtonKind::Hyperlink, false) if hovered => p.accent_text_hover,
-            (ButtonKind::Hyperlink, false) => p.accent_text,
-            (_, false) if pressed => p.text_secondary,
+        let live_text = match self.kind {
+            _ if hc_lit => p.on_accent,
+            ButtonKind::Accent if pressed => p.on_accent_pressed,
+            ButtonKind::Accent => p.on_accent,
+            ButtonKind::Hyperlink if pressed => p.accent_text_pressed,
+            ButtonKind::Hyperlink if hovered => p.accent_text_hover,
+            ButtonKind::Hyperlink => p.accent_text,
+            _ if pressed => p.text_secondary,
             _ => p.text,
         };
+        let text = mix(live_text, p.text_disabled, grey);
         let pressed_std_text = if p.high_contrast {
             p.on_accent
         } else {
@@ -908,8 +975,10 @@ impl RenderOnce for PushButton {
         };
         let veil = accent_veil(&p);
         let veiled = self.kind == ButtonKind::Accent && live && !pressed && lit > 0.0;
-        let show_std_bevel = self.kind == ButtonKind::Standard && !disabled && !pressed;
-        let show_accent_bevel = self.kind == ButtonKind::Accent && !disabled && !pressed;
+        // The raised look's lines fade with the grey.
+        let raised = 1.0 - grey;
+        let show_std_bevel = self.kind == ButtonKind::Standard && raised > 0.0 && !pressed;
+        let show_accent_bevel = self.kind == ButtonKind::Accent && raised > 0.0 && !pressed;
         div()
             .id(self.id.clone())
             .relative()
@@ -942,13 +1011,16 @@ impl RenderOnce for PushButton {
                 this.debug_selector(move || s.format())
             })
             .map(|this| match self.kind {
-                ButtonKind::Standard if disabled => {
-                    this.bg(p.ctrl_disabled).border_color(p.ctrl_stroke)
-                }
                 ButtonKind::Standard => this
-                    .bg(if pressed { p.ctrl_pressed } else { fill })
+                    .bg(mix(
+                        if pressed { p.ctrl_pressed } else { fill },
+                        p.ctrl_disabled,
+                        grey,
+                    ))
                     .border_color(p.ctrl_stroke)
-                    .when(show_std_bevel, |this| this.shadow(control_bevel(&p)))
+                    .when(show_std_bevel, |this| {
+                        this.shadow(faded_lines(control_bevel(&p), raised))
+                    })
                     .when(live, |this| {
                         this.active(move |s| {
                             s.bg(p.ctrl_pressed)
@@ -956,17 +1028,20 @@ impl RenderOnce for PushButton {
                                 .text_color(pressed_std_text)
                         })
                     }),
-                ButtonKind::Accent if disabled => this
-                    .bg(p.toggle_on_disabled)
-                    .border_color(gpui::transparent_black()),
                 ButtonKind::Accent => this
-                    .bg(if pressed { p.accent_pressed } else { p.accent })
+                    .bg(mix(
+                        if pressed { p.accent_pressed } else { p.accent },
+                        p.toggle_on_disabled,
+                        grey,
+                    ))
                     .border_color(if pressed {
                         gpui::transparent_black()
                     } else {
-                        p.on_accent_edge
+                        p.on_accent_edge.opacity(raised)
                     })
-                    .when(show_accent_bevel, |this| this.shadow(accent_lip(&p)))
+                    .when(show_accent_bevel, |this| {
+                        this.shadow(faded_lines(accent_lip(&p), raised))
+                    })
                     .when(live, |this| {
                         this.active(|s| {
                             s.bg(p.accent_pressed)
@@ -1062,7 +1137,7 @@ impl RenderOnce for PushButton {
                                 .justify_center()
                                 .gap(px(8.0))
                                 .opacity(second)
-                                .child(glyph(swap.icon, 14.0))
+                                .when_some(swap.icon, |this, code| this.child(glyph(code, 14.0)))
                                 .child(swap.label),
                         ),
                 ),
@@ -1349,6 +1424,75 @@ mod tests {
                 f32::from(b.size.height)
             );
         }
+    }
+
+    struct GreyingHost {
+        disabled: bool,
+        clicks: u32,
+    }
+
+    impl Render for GreyingHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let host = cx.entity();
+            div().p_4().child(
+                PushButton::new("reset")
+                    .label("Reset")
+                    .disabled(self.disabled)
+                    .test_selector("btn-reset")
+                    .on_click(move |_, _, cx| {
+                        host.update(cx, |h, _| h.clicks += 1);
+                    }),
+            )
+        }
+    }
+
+    /// A button that goes disabled greys over a fade (and comes back the same way), deaf
+    /// to clicks from the start of it; without animations it changes at once.
+    #[gpui::test]
+    fn a_button_greys_over_a_fade_and_is_deaf_at_once(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (host, cx) = cx.add_window_view(|_, _| GreyingHost {
+            disabled: false,
+            clicks: 0,
+        });
+        draw(cx);
+        let frames =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
+        let set = |cx: &mut VisualTestContext, disabled: bool| {
+            host.update(cx, |h, cx| {
+                h.disabled = disabled;
+                cx.notify();
+            });
+            draw(cx);
+        };
+        assert_eq!(frames(cx), 0, "at rest nothing runs");
+
+        set(cx, true);
+        assert!(frames(cx) > 0, "it greys over a fade");
+        let b = cx
+            .debug_bounds("btn-reset")
+            .unwrap_or_else(|| panic!("button rendered"));
+        cx.simulate_click(b.center(), Modifiers::default());
+        draw(cx);
+        assert_eq!(cx.read(|cx| host.read(cx).clicks), 0, "deaf at once");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        draw(cx);
+        let _ = frames(cx);
+        draw(cx);
+        assert_eq!(frames(cx), 0, "the fade settles");
+
+        set(cx, false);
+        assert!(frames(cx) > 0, "it comes back over a fade");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        draw(cx);
+        let _ = frames(cx);
+        draw(cx);
+
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        set(cx, true);
+        assert_eq!(frames(cx), 0, "without animations it greys at once");
     }
 
     #[test]

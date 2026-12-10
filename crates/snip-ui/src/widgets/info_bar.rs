@@ -13,6 +13,73 @@ use gpui::{
 use crate::theme::{Palette, TypeRamp as _, palette};
 use crate::widgets::icon::glyph;
 
+/// Something that went wrong, as an [`InfoBar`] says it: what happened (the title) and
+/// what it means or what to do (the message). Never the error's own text, which goes to the
+/// log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Problem {
+    /// What happened ("Couldn't save the change").
+    pub title: &'static str,
+    /// What it means or what to do, one sentence.
+    pub message: &'static str,
+}
+
+impl Problem {
+    /// The bar that says it, Critical.
+    pub fn bar(self) -> InfoBar {
+        InfoBar::new(Severity::Critical, self.message).title(self.title)
+    }
+}
+
+/// Why a file could not be written or a folder made, as far as the words go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// Windows refused access.
+    NoAccess,
+    /// The disk is full.
+    DiskFull,
+    /// Another program has the file open.
+    InUse,
+    /// Anything else.
+    Unknown,
+}
+
+impl Cause {
+    /// The cause of `e`, by its kind or its Windows error code (`ERROR_ACCESS_DENIED`,
+    /// `ERROR_HANDLE_DISK_FULL` and `ERROR_DISK_FULL`, `ERROR_SHARING_VIOLATION` and
+    /// `ERROR_LOCK_VIOLATION`).
+    pub fn of(e: &std::io::Error) -> Cause {
+        use std::io::ErrorKind;
+        match (e.kind(), e.raw_os_error()) {
+            (ErrorKind::PermissionDenied, _) | (_, Some(5)) => Cause::NoAccess,
+            (ErrorKind::StorageFull, _) | (_, Some(39 | 112)) => Cause::DiskFull,
+            (ErrorKind::ResourceBusy, _) | (_, Some(32 | 33)) => Cause::InUse,
+            _ => Cause::Unknown,
+        }
+    }
+}
+
+/// The message for a cause nobody can act on.
+pub const SEE_THE_LOG: &str = "Something went wrong. The details are in Facet\u{2019}s log.";
+/// See [`Cause::DiskFull`].
+pub const DISK_FULL: &str = "The disk is full.";
+
+/// What a settings write that failed says (Settings, Welcome): one sentence per cause.
+pub fn settings_not_written(title: &'static str, e: &snip_settings::WriteError) -> Problem {
+    use snip_settings::WriteError;
+    let cause = match e {
+        WriteError::Unreadable(e) | WriteError::Io(e) => Cause::of(e),
+        WriteError::WouldNotRead => Cause::Unknown,
+    };
+    let message = match cause {
+        Cause::NoAccess => "Facet can\u{2019}t write its settings file.",
+        Cause::DiskFull => DISK_FULL,
+        Cause::InUse => "Another program has the settings file open.",
+        Cause::Unknown => SEE_THE_LOG,
+    };
+    Problem { title, message }
+}
+
 /// What kind of news an [`InfoBar`] brings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -166,6 +233,38 @@ mod tests {
                     .child(InfoBar::new(Severity::Caution, "Shortcuts are paused")),
             )
         }
+    }
+
+    /// Each cause gets its own sentence, never the error's text.
+    #[test]
+    fn a_failed_write_says_its_cause_in_words() {
+        use std::io::{Error, ErrorKind};
+
+        use snip_settings::WriteError;
+
+        use super::{DISK_FULL, SEE_THE_LOG, settings_not_written};
+
+        let said = |e: WriteError| settings_not_written("T", &e).message;
+        assert_eq!(
+            said(WriteError::Io(Error::from_raw_os_error(5))),
+            "Facet can\u{2019}t write its settings file."
+        );
+        assert_eq!(
+            said(WriteError::Io(Error::from_raw_os_error(112))),
+            DISK_FULL
+        );
+        assert_eq!(
+            said(WriteError::Unreadable(Error::from_raw_os_error(32))),
+            "Another program has the settings file open."
+        );
+        assert_eq!(
+            said(WriteError::Io(Error::new(
+                ErrorKind::NotFound,
+                "no APPDATA"
+            ))),
+            SEE_THE_LOG
+        );
+        assert_eq!(said(WriteError::WouldNotRead), SEE_THE_LOG);
     }
 
     #[gpui::test]
