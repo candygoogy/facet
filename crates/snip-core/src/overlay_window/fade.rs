@@ -253,6 +253,7 @@ impl State {
     fn end_session(&mut self) -> Option<Session> {
         let mut session = self.session.take()?;
         self.last_hidden_scan_clear = session.hidden_scan_clear;
+        self.end_zones(&mut session);
         // Restore client-area animations at once instead of holding them across the exit fade.
         session.shell_anim = None;
         self.end_slow_pointer();

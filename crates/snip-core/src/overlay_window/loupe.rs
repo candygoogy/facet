@@ -586,6 +586,8 @@ impl State {
         }
         self.set_ctrl(down, Instant::now());
         self.refresh_magnetic_drag();
+        // Ctrl places by hand: the lit zone goes while it is held, and comes back after.
+        self.refresh_zone();
     }
 
     /// Reads Ctrl again ([`State::ctrl_now`]): a release while the overlay had no key

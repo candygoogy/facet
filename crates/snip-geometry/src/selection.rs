@@ -149,6 +149,10 @@ pub struct Selection {
     picked: Option<usize>,
     /// The last pointer position seen.
     pointer: Option<Point>,
+    /// Rectangle mode: the zone lit under the pointer ([`Selection::set_zone`]), with
+    /// nothing selected; a press holds it until it is taken or let go. `None` in other
+    /// modes and phases.
+    zone: Option<Rect>,
     /// The bounds of the freeform shape selected or being drawn, kept as it grows.
     freeform_bounds: Option<Rect>,
     /// Counts the changes to what the selection draws ([`Selection::revision`]).
@@ -169,6 +173,7 @@ impl Selection {
             hover: None,
             picked: None,
             pointer: None,
+            zone: None,
             freeform_bounds: None,
             revision: 0,
         }
@@ -246,7 +251,9 @@ impl Selection {
         let min = MIN_DRAG_PX.unsigned_abs();
         match &self.phase {
             Phase::Dragging { anchor, current } => {
-                anchor.x.abs_diff(current.x) >= min && anchor.y.abs_diff(current.y) >= min
+                self.zone.is_none()
+                    && anchor.x.abs_diff(current.x) >= min
+                    && anchor.y.abs_diff(current.y) >= min
             }
             Phase::Drawing(_) => self
                 .freeform_bounds
@@ -281,6 +288,7 @@ impl Selection {
         self.phase = Phase::Idle;
         self.region = None;
         self.hover = None;
+        self.zone = None;
         match (mode, self.pointer) {
             (Mode::FullScreen, Some(p)) => self.select_monitor(p),
             (Mode::Window, Some(p)) => {
@@ -319,12 +327,18 @@ impl Selection {
                 match ev {
                     Pointer::Move(_) | Pointer::Down(_) => {
                         self.phase = Phase::Dragging { anchor, current };
-                        if current == before {
+                        // A press on a lit zone draws nothing until it is let go.
+                        if current == before || self.zone.is_some() {
                             Outcome::None
                         } else {
                             Outcome::Redraw
                         }
                     }
+                    // A click on a lit zone takes it, as if it had been dragged out.
+                    Pointer::Up(_) if self.zone.is_some() => match self.zone.take() {
+                        Some(zone) => self.select(Region::Rect(zone)),
+                        None => Outcome::None,
+                    },
                     Pointer::Up(_) => {
                         let dragged_far_enough = anchor.x.abs_diff(current.x)
                             >= MIN_DRAG_PX.unsigned_abs()
@@ -438,6 +452,7 @@ impl Selection {
         self.revision += 1;
         self.phase = Phase::Idle;
         self.region = None;
+        self.zone = None;
         self.freeform_bounds = None;
         Outcome::Redraw
     }
@@ -446,13 +461,18 @@ impl Selection {
     /// without re-selecting the monitor: used when leaving Video mode back to Photo mode with
     /// Quick markup off so no orphan selection stays on screen.
     pub fn clear_any(&mut self) -> Outcome {
-        if matches!(self.phase, Phase::Idle) && self.region.is_none() && self.picked.is_none() {
+        if matches!(self.phase, Phase::Idle)
+            && self.region.is_none()
+            && self.picked.is_none()
+            && self.zone.is_none()
+        {
             return Outcome::None;
         }
         self.revision += 1;
         self.phase = Phase::Idle;
         self.region = None;
         self.picked = None;
+        self.zone = None;
         self.freeform_bounds = None;
         self.hover = if self.mode == Mode::Window {
             self.pointer.and_then(|p| self.window_at(p))
@@ -504,6 +524,7 @@ impl Selection {
                 self.phase = Phase::Idle;
                 self.region = None;
                 self.hover = None;
+                self.zone = None;
                 Outcome::Cancelled
             }
             SelKey::Confirm => Outcome::None,
@@ -517,8 +538,10 @@ impl Selection {
 
     /// The rectangle being dragged out right now, or moved and resized by the keyboard,
     /// for painting it and its size label.
+    /// `None` while a press holds a lit zone: it shows the zone, not a rectangle.
     pub fn dragging_rect(&self) -> Option<Rect> {
         match self.phase {
+            Phase::Dragging { .. } if self.zone.is_some() => None,
             Phase::Dragging { anchor, current } => Some(Rect::from_points(anchor, current)),
             Phase::Keyboard(rect) => Some(rect),
             _ => None,
@@ -537,6 +560,7 @@ impl Selection {
         {
             return Outcome::None;
         }
+        self.zone = None;
         let vb = self.layout.virtual_bounds();
         let monitor = match self.pointer {
             Some(at) => Some(self.layout.nearest(at)),
@@ -639,6 +663,53 @@ impl Selection {
     /// The window under the pointer in Window mode, to highlight it.
     pub fn hover_window(&self) -> Option<&WindowInfo> {
         self.hover.and_then(|i| self.windows.get(i))
+    }
+
+    /// Rectangle mode, nothing selected and no button held: lights `zone` (clipped to the
+    /// virtual bounds), or nothing. A press then holds it: released before
+    /// [`Selection::release_zone`], it selects the zone as a drag of that rectangle would,
+    /// the way Window mode's click selects its window. True when what the selection shows
+    /// changed; other modes and phases ignore it.
+    pub fn set_zone(&mut self, zone: Option<Rect>) -> bool {
+        if self.mode != Mode::Rectangle
+            || !matches!(self.phase, Phase::Idle)
+            || self.region.is_some()
+        {
+            return false;
+        }
+        let zone = zone.and_then(|r| r.intersect(&self.layout.virtual_bounds()));
+        if zone == self.zone {
+            return false;
+        }
+        self.zone = zone;
+        self.revision += 1;
+        true
+    }
+
+    /// A press that holds a lit zone moved too far for a click: the zone goes, and the drag
+    /// draws its rectangle from the press point as it would have without one. True when a
+    /// zone went.
+    pub fn release_zone(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Dragging { .. }) || self.zone.take().is_none() {
+            return false;
+        }
+        self.revision += 1;
+        true
+    }
+
+    /// The zone lit in Rectangle mode, held by a press or not.
+    pub fn zone(&self) -> Option<Rect> {
+        self.zone
+    }
+
+    /// What the highlight shows, in the look of Window mode's: the window under the pointer
+    /// in Window mode, the lit zone in Rectangle mode.
+    pub fn hover_rect(&self) -> Option<Rect> {
+        match self.mode {
+            Mode::Window => self.hover_window().map(|w| w.bounds),
+            Mode::Rectangle => self.zone,
+            Mode::FullScreen | Mode::Freeform => None,
+        }
     }
 
     /// The window picked in Window mode, while the selection is still its rectangle (not
@@ -823,6 +894,7 @@ impl Selection {
         self.phase = Phase::Selected;
         self.hover = None;
         self.picked = None;
+        self.zone = None;
         Outcome::Selected(region)
     }
 

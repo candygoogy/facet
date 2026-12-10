@@ -342,7 +342,7 @@ enum Shape<'a> {
     Path(&'a [Point], Rect),
     /// A freeform shape being drawn, and its bounds.
     Drawing(&'a [Point], Rect),
-    /// The window under the pointer in Window mode.
+    /// The window under the pointer in Window mode, or the zone lit in Rectangle mode.
     Window(Rect),
 }
 
@@ -371,8 +371,8 @@ impl<'a> Shape<'a> {
                 None => Shape::None,
             };
         }
-        match s.hover_window() {
-            Some(w) => Shape::Window(w.bounds),
+        match s.hover_rect() {
+            Some(r) => Shape::Window(r),
             None => Shape::None,
         }
     }

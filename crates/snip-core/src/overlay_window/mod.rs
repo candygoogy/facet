@@ -29,7 +29,7 @@ use snip_render::{
     SnapGuides, TIP, Target, Tooltip, capture_bar, dim_for_theme, extractor_bar, prepare_flyout,
     prepare_overlay_with, warm_up,
 };
-use snip_settings::{MagnifierMode, PickerCopyFormat};
+use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones};
 use snip_text::QR_TEXT_COPIED;
 use snip_win::{MovePoint, OverlayKey, PriorityBoost, WinError};
 
@@ -102,7 +102,10 @@ use shell::{
 mod access_keys;
 mod toolbar_keys;
 mod tooltips;
+mod zones;
 use access_keys::{AccessKeys, is_alt};
+pub(crate) use zones::ZoneProvider;
+use zones::{WM_OVERLAY_ZONES, ZoneHover};
 
 use logging::log_drag;
 use misclick::{
@@ -899,8 +902,11 @@ struct MagneticState {
     /// re-faulting 8.3 MB at 4K; dropped when the session ends (zero idle memory).
     spare_luma: Vec<u8>,
     origin: Point,
-    /// Desktop window rectangles cached once for this session so mouse moves do not allocate.
+    /// Desktop window rectangles cached once for this session so mouse moves do not allocate;
+    /// from `zone_start` on, the zones of the window under the pointer ([`zones`]).
     window_rects: Vec<Rect>,
+    /// Where the zones' rectangles begin in `window_rects`, once there are any.
+    zone_start: Option<usize>,
     /// True when window rects were deferred past Frame 1 and must be populated lazily.
     rects_deferred: bool,
     guides: Option<SnapGuides>,
@@ -938,8 +944,23 @@ impl MagneticState {
 
     fn set_window_rects(&mut self, mut rects: Vec<Rect>, layout: &Layout) {
         rects.extend(layout.monitors().iter().map(|m| m.bounds));
+        if let Some(start) = self.zone_start.take() {
+            let zones = self
+                .window_rects
+                .split_off(start.min(self.window_rects.len()));
+            self.zone_start = Some(rects.len());
+            rects.extend(zones);
+        }
         self.window_rects = rects;
         self.rects_deferred = false;
+    }
+
+    /// The zones of the window under the pointer become snap targets in place of the last
+    /// window's; the room they took is kept, so this allocates only to grow it.
+    fn set_zone_rects(&mut self, zones: impl Iterator<Item = Rect>) {
+        let start = *self.zone_start.get_or_insert(self.window_rects.len());
+        self.window_rects.truncate(start);
+        self.window_rects.extend(zones);
     }
 
     fn start_pixels(&mut self, frozen: &Frozen, bounds: Rect) {
@@ -1219,6 +1240,8 @@ struct Session {
     lens: LensMotion,
     /// Opt-in magnetic edge snapping state (lazy pixels, speed/nudge gate, guides).
     magnetic: MagneticState,
+    /// Rectangle mode's zone hover ([`zones`]).
+    zones: ZoneHover,
     /// Whether the pointer is slow enough for it ([`loupe::Pace`]), and when it rests.
     loupe_pace: loupe::Pace,
     /// Ctrl, as the lens reads it.
@@ -1294,16 +1317,18 @@ struct Session {
     drag: Option<DragFrames>,
     /// The frame trace of this session's presses, while it is on ([`frame_trace`]).
     trace: Option<FrameTrace>,
-    /// Window mode: the frames that showed a new highlight (the window under the pointer
-    /// changed, no button held), with what each cost; logged when the overlay closes.
+    /// Window mode, and Rectangle mode's zones: the frames that showed a new highlight (the
+    /// window or zone under the pointer changed, no button held), with what each cost;
+    /// logged when the overlay closes.
     highlight: DragFrames,
     /// The same frames: whether each presented while its move was handled, and how long
     /// after the move.
     highlight_timing: HighlightTiming,
     /// How many of those were painted whole (the change covered most of the monitor).
     highlight_whole: u32,
-    /// The window whose highlight the last frame showed; `None` before the first frame.
-    highlight_shown: Option<Option<u64>>,
+    /// What the highlight the last frame showed lit ([`Selection::hover_rect`]); `None`
+    /// before the first frame.
+    highlight_shown: Option<Option<Rect>>,
     stage: Stage,
     /// Windows' "Animation effects" when the overlay opened.
     animations: bool,
@@ -1830,6 +1855,12 @@ struct State {
     /// Whether selection edges snap magnetically to window and image borders
     /// (`[screenshots] magnetic_edges`). Off by default.
     magnetic_edges: bool,
+    /// What a hover in Rectangle mode lights (`[screenshots] rectangle_zones`), for the next
+    /// capture.
+    rectangle_zones: RectangleZones,
+    /// Where the zones come from ([`zones`]); `None` until Core gives one, and in tests
+    /// that bring none.
+    zone_source: Option<Box<dyn ZoneProvider>>,
     /// The lens's zoom as last chosen with Ctrl+wheel: kept while Facet runs, not written.
     lens_zoom: LensZoom,
     /// How many times the hint about Ctrl has shown (`[screenshots]
@@ -2048,6 +2079,8 @@ impl Overlay {
             selection_magnifier: MagnifierMode::Ctrl,
             unified_overlay: false,
             magnetic_edges: false,
+            rectangle_zones: RectangleZones::Parts,
+            zone_source: None,
             lens_zoom: LensZoom::X6,
             magnifier_hint_shown: 0,
             magnifier_hint_changed: None,
@@ -2581,6 +2614,23 @@ impl Overlay {
     /// borders (`[screenshots] magnetic_edges`), for the next capture. Off by default.
     pub fn set_magnetic_edges(&mut self, enabled: bool) {
         self.state.borrow_mut().magnetic_edges = enabled;
+    }
+
+    /// What a hover in Rectangle mode lights and a click takes (`[screenshots]
+    /// rectangle_zones`), for the next capture.
+    pub fn set_rectangle_zones(&mut self, zones: RectangleZones) {
+        self.state.borrow_mut().rectangle_zones = zones;
+    }
+
+    /// Where Rectangle mode's zones come from: Core starts one [`snip_capture::ZoneSource`]
+    /// and keeps it for the overlay's life.
+    pub(crate) fn set_zone_source(&mut self, source: Box<dyn ZoneProvider>) {
+        self.state.borrow_mut().zone_source = Some(source);
+    }
+
+    /// Whether a zone source was given ([`Overlay::set_zone_source`]).
+    pub(crate) fn has_zone_source(&self) -> bool {
+        self.state.borrow().zone_source.is_some()
     }
 
     /// Whether Ctrl's lens slows the pointer to a quarter, from the settings
@@ -3541,6 +3591,7 @@ impl State {
             access: AccessKeys::default(),
             lens: LensMotion::new(self.lens_zoom, animating),
             magnetic,
+            zones: ZoneHover::default(),
             loupe_pace: loupe::Pace::default(),
             ctrl: loupe::CtrlHold::opened(ctrl_at_open, Instant::now()),
             nudged_until: None,
@@ -4917,6 +4968,7 @@ impl State {
                 info!("overlay: preparing the bars failed: {e}");
             }
             self.ensure_magnetic_rects();
+            self.begin_zones();
         } else if let Some(first) = self.windows.first() {
             // SAFETY: posting to our own live window on this thread.
             let _ = unsafe {
@@ -4973,9 +5025,9 @@ impl State {
         self.hover_watch.is_some()
             && self.session.as_ref().is_some_and(|s| {
                 s.press.is_none()
-                    && s.selection.mode() == Mode::Window
+                    && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
                     && !s.is_picker()
-                    && s.highlight_shown == Some(s.selection.hover_window().map(|w| w.id))
+                    && s.highlight_shown == Some(s.selection.hover_rect())
             })
     }
 
@@ -5030,11 +5082,9 @@ impl State {
     /// the pointer is looked up again where the pointer is now, so the frame shows the
     /// highlight for there (not over the bars, which take the pointer from the selection).
     fn catch_up_pointer(&mut self) {
-        let hover_waits = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.press.is_none() && s.selection.mode() == Mode::Window)
-            && self.windows.iter().any(|w| w.deferred.is_some());
+        let hover_waits = self.session.as_ref().is_some_and(|s| {
+            s.press.is_none() && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
+        }) && self.windows.iter().any(|w| w.deferred.is_some());
         if !self.catches_up() && !hover_waits {
             return;
         }
@@ -5060,6 +5110,11 @@ impl State {
         } else {
             s.selection.pointer() == Some(p)
         };
+        // Rectangle mode's zone is looked up as a move would.
+        if hover_waits && !still && s.selection.mode() == Mode::Rectangle {
+            self.handle_move(p, false);
+            return;
+        }
         if still || (hover_waits && over_controls(s, p)) {
             // Still: for the drag's log, to tell a pointer held still from a stall.
             if let Some(drag) = &mut s.drag
@@ -5245,7 +5300,12 @@ impl State {
                         info!("overlay: preparing the bars failed: {e}");
                     }
                     self.ensure_magnetic_rects();
+                    self.begin_zones();
                 }
+                return Some(LRESULT(0));
+            }
+            WM_OVERLAY_ZONES => {
+                self.take_zones();
                 return Some(LRESULT(0));
             }
             _ => {}
@@ -5346,11 +5406,17 @@ impl State {
             // Alt+letter's character: the overlay has no menu to look it up in, so Windows
             // would only beep.
             WM_SYSCHAR => Some(LRESULT(0)),
-            // Ctrl+wheel zooms the lens while it shows; the overlay has no other wheel use.
+            // Ctrl+wheel zooms the lens while it shows; the wheel alone steps a lit zone one
+            // level larger or smaller.
             WM_MOUSEWHEEL => {
                 let ctrl = wp.0 & MK_CONTROL.0 as usize != 0;
                 let delta = i32::from((wp.0 >> 16) as u16 as i16);
-                (ctrl && self.lens_wheel(delta)).then_some(LRESULT(0))
+                let taken = if ctrl {
+                    self.lens_wheel(delta)
+                } else {
+                    self.zone_wheel(delta)
+                };
+                taken.then_some(LRESULT(0))
             }
             _ => None,
         }
@@ -5521,7 +5587,8 @@ impl State {
     /// itself, [`State::lens_at`].)
     fn hovering(&self) -> bool {
         self.session.as_ref().is_some_and(|s| {
-            s.press.is_none() && (s.selection.mode() == Mode::Window || s.is_picker())
+            s.press.is_none()
+                && (s.selection.mode() == Mode::Window || s.is_picker() || self.zones_on(s))
         })
     }
 
@@ -5641,6 +5708,11 @@ impl State {
             Some(Press::Controls | Press::Swallowed | Press::Markup | Press::Chip(_)) => false,
             None => !over_controls(s, p),
         };
+        // Rectangle mode's zone under the pointer, before the selection takes the move: a
+        // press that holds one lets it go once it is a drag.
+        hover_changed |= self.hover_zone(p);
+        self.zones_to_snap();
+        let Some(s) = &mut self.session else { return };
         let (effective, guides_changed) = if to_selection && s.press == Some(Press::Selection) {
             self.magnetic_snap_point(p, SnapTrigger::Move)
         } else if s.press.is_none() {
@@ -5648,6 +5720,7 @@ impl State {
                 && !s.is_picker()
                 && !holds_back(s, p)
                 && s.selection.mode() == Mode::Rectangle
+                && s.selection.zone().is_none()
                 && (s.selection.region().is_none() || s.selection.press_restarts(p));
             (p, self.magnetic_snap_hover(p, allow))
         } else {
@@ -5791,7 +5864,9 @@ impl State {
             }
             return;
         }
+        // A press on a lit zone is a click until it moves: its start is not snapped.
         let fresh_drag = s.selection.mode() == Mode::Rectangle
+            && s.selection.zone().is_none()
             && (s.selection.region().is_none() || s.selection.press_restarts(p));
         s.press = Some(Press::Selection);
         s.drag = Some(DragFrames::starting());
@@ -5813,6 +5888,7 @@ impl State {
         } else {
             p
         };
+        self.press_zone(p);
         let Some(s) = &mut self.session else { return };
         let outcome = s.selection.on_pointer(Pointer::Down(start_pt));
         self.start_loupe_pace(p);

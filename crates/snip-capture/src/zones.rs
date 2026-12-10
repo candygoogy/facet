@@ -1,0 +1,723 @@
+//! Zones for Rectangle mode: the child windows and the UI Automation parts of a top-level
+//! window, gathered off the overlay's thread.
+//!
+//! [`ZoneSource`] is what the overlay calls on every hover frame: [`ZoneSource::request`]
+//! only queues work, [`ZoneSource::poll`] takes in what the workers finished and
+//! [`ZoneSource::get`] returns the best tree so far. Two worker threads do the work: one
+//! lists child windows (well under a millisecond), the other owns COM and one UI Automation
+//! client and takes one snapshot of the window at a time, so a slow application never holds
+//! up child windows of the next one.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use snip_geometry::{Rect, WindowInfo, Zone, ZoneKind, ZoneTree};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GetParent, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+};
+use windows::core::BOOL;
+
+use crate::windows::{frame_bounds, is_cloaked};
+
+/// The smallest child window offered, in pixels on each side.
+pub const MIN_CHILD_PX: u32 = 8;
+
+/// The child windows of top-level window `hwnd`: visible, at least [`MIN_CHILD_PX`] on each
+/// side, each clipped to its parent's visible bounds (the top-level window's visible
+/// frame, as [`crate::window_snapshot`] gives it). Physical pixels on the virtual screen
+/// when the process is per-monitor DPI aware.
+///
+/// In [`ZoneTree`] order: a child window later in the list is on top of an earlier one it
+/// overlaps. Empty for a cloaked window or one that is gone.
+pub fn child_zones(hwnd: HWND) -> Vec<Zone> {
+    let Some(window) = top_level_bounds(hwnd) else {
+        return Vec::new();
+    };
+    child_zones_in(hwnd, window)
+}
+
+/// [`child_zones`] with the top-level window's visible frame already known.
+fn child_zones_in(hwnd: HWND, window: Rect) -> Vec<Zone> {
+    let mut state = ChildState {
+        top: hwnd,
+        window,
+        clips: HashMap::new(),
+        zones: Vec::new(),
+    };
+    // SAFETY: the callback only accesses `state`, which outlives the call. A failed
+    // enumeration leaves what was collected so far.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(hwnd),
+            Some(collect_child),
+            LPARAM((&raw mut state) as isize),
+        )
+    };
+    // `EnumChildWindows` lists siblings in z-order, topmost first; the tree wants it last.
+    state.zones.reverse();
+    state.zones
+}
+
+/// The visible frame of top-level window `hwnd`, or `None` when it is gone or cloaked.
+fn top_level_bounds(hwnd: HWND) -> Option<Rect> {
+    let raw = window_rect(hwnd)?;
+    if is_cloaked(hwnd) {
+        return None;
+    }
+    let bounds = frame_bounds(hwnd, raw);
+    (!bounds.is_empty()).then_some(bounds)
+}
+
+fn window_rect(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    // SAFETY: `r` is a valid out pointer.
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some(Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
+}
+
+struct ChildState {
+    top: HWND,
+    window: Rect,
+    /// Each listed child's clipped bounds, for its own children; `None` for a child that
+    /// is hidden or wholly clipped away.
+    clips: HashMap<isize, Option<Rect>>,
+    zones: Vec<Zone>,
+}
+
+unsafe extern "system" fn collect_child(h: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: `data` is the `&mut ChildState` that `child_zones_in` passed, alive during the
+    // enumeration and used by nothing else meanwhile.
+    let state = unsafe { &mut *(data.0 as *mut ChildState) };
+    // SAFETY: plain read-only query; false when an ancestor is hidden too.
+    let visible = unsafe { IsWindowVisible(h) }.as_bool();
+    // SAFETY: plain read-only query. Children come after their parent in the enumeration.
+    let parent = unsafe { GetParent(h) }.unwrap_or(state.top);
+    let parent_clip = if parent == state.top {
+        Some(state.window)
+    } else {
+        state.clips.get(&(parent.0 as isize)).copied().flatten()
+    };
+    let clip = if visible {
+        parent_clip.and_then(|p| window_rect(h).and_then(|r| r.intersect(&p)))
+    } else {
+        None
+    };
+    state.clips.insert(h.0 as isize, clip);
+    if let Some(rect) = clip
+        && rect.width() >= MIN_CHILD_PX
+        && rect.height() >= MIN_CHILD_PX
+    {
+        state.zones.push(Zone {
+            rect,
+            kind: ZoneKind::Child,
+            depth: 1,
+        });
+    }
+    BOOL(1)
+}
+
+/// True when window `hwnd` belongs to this process: Facet's own windows get no UI
+/// Automation snapshot.
+fn is_own_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out pointer.
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    thread != 0 && pid == std::process::id()
+}
+
+/// Wakes the overlay when a worker has something new: the overlay posts itself a message
+/// and calls [`ZoneSource::poll`] from it. Called on a worker thread; keep it short.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// What a request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The top-level windows ([`crate::window_snapshot`]); the job's `id` and `window` are
+    /// unused.
+    Windows,
+    Children,
+    Parts,
+}
+
+struct Job {
+    stage: Stage,
+    session: u64,
+    id: u64,
+    window: Rect,
+    wake: Option<Wake>,
+}
+
+enum Outcome {
+    /// The top-level windows, front to back.
+    Windows(Vec<WindowInfo>),
+    /// The tree with this stage's zones.
+    Tree(ZoneTree),
+    /// Nothing, for good: the window is gone, is Facet's own, or its application was too
+    /// slow.
+    Nothing,
+    /// Not done because a newer request came first; ask again when the pointer is back.
+    Later,
+}
+
+struct Done {
+    session: u64,
+    id: u64,
+    window: Rect,
+    stage: Stage,
+    outcome: Outcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    NotAsked,
+    Waiting,
+    Done,
+}
+
+struct Entry {
+    window: Rect,
+    tree: ZoneTree,
+    children: State,
+    parts: State,
+}
+
+/// The zones of the windows the pointer has been over during one overlay session, filled
+/// in by two worker threads. Start it once at launch, so the first snapshot does not pay for
+/// starting COM and the UI Automation client; call it from one thread (the overlay's).
+pub struct ZoneSource {
+    children: Sender<Job>,
+    parts: Sender<Job>,
+    done: Receiver<Done>,
+    /// The current session; the workers skip jobs of an older one.
+    session: Arc<AtomicU64>,
+    wake: Option<Wake>,
+    cache: HashMap<u64, Entry>,
+    /// The top-level windows of this session, once listed.
+    windows: Option<Vec<WindowInfo>>,
+    windows_asked: bool,
+}
+
+impl ZoneSource {
+    /// Starts the two worker threads. The UI Automation worker joins COM's multithreaded
+    /// apartment and makes its client right away.
+    pub fn start() -> std::io::Result<ZoneSource> {
+        let session = Arc::new(AtomicU64::new(0));
+        let (done_tx, done) = channel();
+        let (children_tx, children_rx) = channel::<Job>();
+        let (parts_tx, parts_rx) = channel::<Job>();
+        {
+            let (done_tx, session) = (done_tx.clone(), Arc::clone(&session));
+            std::thread::Builder::new()
+                .name("zones-children".into())
+                .spawn(move || children_worker(&children_rx, &done_tx, &session))?;
+        }
+        {
+            let session = Arc::clone(&session);
+            std::thread::Builder::new()
+                .name("zones-uia".into())
+                .spawn(move || {
+                    snip_win::with_mta(|| {
+                        let client = crate::uia::Client::new().ok();
+                        parts_worker(client.as_ref(), &parts_rx, &done_tx, &session);
+                    });
+                })?;
+        }
+        Ok(ZoneSource {
+            children: children_tx,
+            parts: parts_tx,
+            done,
+            session,
+            wake: None,
+            cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
+        })
+    }
+
+    /// Starts an overlay session: forgets every window's zones and whatever the workers
+    /// still had queued, and wakes the overlay with `wake` when new zones are ready.
+    pub fn begin_session(&mut self, wake: Wake) {
+        self.end_session();
+        self.wake = Some(wake);
+    }
+
+    /// Ends the session: drops the cache, and the workers skip what is still queued.
+    pub fn end_session(&mut self) {
+        self.session.fetch_add(1, Ordering::Relaxed);
+        self.cache.clear();
+        self.windows = None;
+        self.windows_asked = false;
+        self.wake = None;
+        while self.done.try_recv().is_ok() {}
+    }
+
+    /// Asks for the zones of top-level window `id` (its `HWND`, as
+    /// [`snip_geometry::WindowInfo::id`]) whose visible frame is `window`, with its UI
+    /// Automation parts when `parts` is set. Never waits: it only queues what is not cached
+    /// or queued yet, so call it on every hover frame. A different `window` for the same
+    /// `id` starts over.
+    pub fn request(&mut self, id: u64, window: Rect, parts: bool) {
+        let entry = self.cache.entry(id).or_insert_with(|| Entry::new(window));
+        if entry.window != window {
+            *entry = Entry::new(window);
+        }
+        let session = self.session.load(Ordering::Relaxed);
+        let job = |stage: Stage, wake: &Option<Wake>| Job {
+            stage,
+            session,
+            id,
+            window,
+            wake: wake.clone(),
+        };
+        if entry.children == State::NotAsked {
+            entry.children = State::Waiting;
+            let _ = self.children.send(job(Stage::Children, &self.wake));
+        }
+        if parts && entry.parts == State::NotAsked {
+            entry.parts = State::Waiting;
+            let _ = self.parts.send(job(Stage::Parts, &self.wake));
+        }
+    }
+
+    /// Asks once per session for the top-level windows, listed on a worker thread as
+    /// [`crate::window_snapshot`] does (Rectangle mode opens without them, so its first
+    /// frame never waits for `EnumWindows`). [`ZoneSource::windows`] has them after a
+    /// [`ZoneSource::poll`] that returned true.
+    pub fn request_windows(&mut self) {
+        if self.windows_asked {
+            return;
+        }
+        self.windows_asked = true;
+        let _ = self.children.send(Job {
+            stage: Stage::Windows,
+            session: self.session.load(Ordering::Relaxed),
+            id: 0,
+            window: Rect::default(),
+            wake: self.wake.clone(),
+        });
+    }
+
+    /// The top-level windows of this session, front to back, once listed.
+    pub fn windows(&self) -> Option<&[WindowInfo]> {
+        self.windows.as_deref()
+    }
+
+    /// Takes in what the workers finished. True when a tree or the window list changed, so
+    /// the overlay hit tests again.
+    pub fn poll(&mut self) -> bool {
+        let session = self.session.load(Ordering::Relaxed);
+        let mut changed = false;
+        while let Ok(done) = self.done.try_recv() {
+            if done.session != session {
+                continue;
+            }
+            if let Outcome::Windows(list) = done.outcome {
+                self.windows = Some(list);
+                changed = true;
+                continue;
+            }
+            let Some(entry) = self.cache.get_mut(&done.id) else {
+                continue;
+            };
+            if entry.window != done.window {
+                continue;
+            }
+            match (done.stage, done.outcome) {
+                (Stage::Children, Outcome::Tree(tree)) => {
+                    entry.children = State::Done;
+                    // A tree with parts holds the child windows already.
+                    if entry.parts != State::Done || entry.tree.len() == 1 {
+                        entry.tree = tree;
+                        changed = true;
+                    }
+                }
+                (Stage::Children | Stage::Windows, _) => entry.children = State::Done,
+                (Stage::Parts, Outcome::Tree(tree)) => {
+                    entry.parts = State::Done;
+                    entry.tree = tree;
+                    changed = true;
+                }
+                (Stage::Parts, Outcome::Nothing | Outcome::Windows(_)) => {
+                    entry.parts = State::Done;
+                }
+                (Stage::Parts, Outcome::Later) => entry.parts = State::NotAsked,
+            }
+        }
+        changed
+    }
+
+    /// The best tree of window `id` so far: the window alone at once, then with its child
+    /// windows, then with its parts. `None` for a window never requested this session.
+    pub fn get(&self, id: u64) -> Option<&ZoneTree> {
+        self.cache.get(&id).map(|e| &e.tree)
+    }
+
+    /// True while a worker still owes window `id` something.
+    pub fn pending(&self, id: u64) -> bool {
+        self.cache
+            .get(&id)
+            .is_some_and(|e| e.children == State::Waiting || e.parts == State::Waiting)
+    }
+}
+
+impl Entry {
+    fn new(window: Rect) -> Entry {
+        Entry {
+            window,
+            tree: ZoneTree::new(window, []),
+            children: State::NotAsked,
+            parts: State::NotAsked,
+        }
+    }
+}
+
+fn hwnd_of(id: u64) -> HWND {
+    HWND(id as usize as *mut core::ffi::c_void)
+}
+
+fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> bool {
+    let wake = matches!(outcome, Outcome::Tree(_) | Outcome::Windows(_));
+    let sent = done
+        .send(Done {
+            session: job.session,
+            id: job.id,
+            window: job.window,
+            stage,
+            outcome,
+        })
+        .is_ok();
+    if sent
+        && wake
+        && let Some(w) = &job.wake
+    {
+        w();
+    }
+    sent
+}
+
+fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU64) {
+    while let Ok(job) = jobs.recv() {
+        if job.session != session.load(Ordering::Relaxed) {
+            continue;
+        }
+        if job.stage == Stage::Windows {
+            let list = crate::window_snapshot();
+            if !finish(done, &job, Stage::Windows, Outcome::Windows(list)) {
+                return;
+            }
+            continue;
+        }
+        let zones = child_zones_in(hwnd_of(job.id), job.window);
+        let tree = ZoneTree::new(job.window, zones);
+        if !finish(done, &job, Stage::Children, Outcome::Tree(tree)) {
+            return;
+        }
+    }
+}
+
+fn parts_worker(
+    client: Option<&crate::uia::Client>,
+    jobs: &Receiver<Job>,
+    done: &Sender<Done>,
+    session: &AtomicU64,
+) {
+    while let Ok(mut job) = jobs.recv() {
+        // Only the newest request counts: the pointer has moved on from the others, which
+        // are asked again when it comes back.
+        while let Ok(newer) = jobs.try_recv() {
+            if !finish(done, &job, Stage::Parts, Outcome::Later) {
+                return;
+            }
+            job = newer;
+        }
+        if job.session != session.load(Ordering::Relaxed) {
+            continue;
+        }
+        let hwnd = hwnd_of(job.id);
+        let parts = match client {
+            Some(client) if !is_own_window(hwnd) => client.snapshot(hwnd, job.window),
+            _ => None,
+        };
+        let outcome = match parts {
+            Some(parts) => {
+                let mut zones = child_zones_in(hwnd, job.window);
+                zones.extend(parts);
+                Outcome::Tree(ZoneTree::new(job.window, zones))
+            }
+            None => Outcome::Nothing,
+        };
+        if job.session != session.load(Ordering::Relaxed) {
+            continue;
+        }
+        if !finish(done, &job, Stage::Parts, outcome) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    use snip_geometry::Point;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, LWA_ALPHA, MSG,
+        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+        SetLayeredWindowAttributes, TranslateMessage, WINDOW_STYLE, WS_CHILD, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::{PCWSTR, w};
+
+    use super::*;
+
+    const X: i32 = 120;
+    const Y: i32 = 140;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// `(x, y, w, h)` relative to the test window, as screen pixels.
+    fn at(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        rect(X + x, Y + y, X + x + w, Y + y + h)
+    }
+
+    /// An invisible (alpha 0), click-through, never-activated 400 × 300 window with a few
+    /// standard controls, destroyed on drop.
+    struct TestWindow {
+        hwnd: HWND,
+    }
+
+    impl TestWindow {
+        fn new() -> TestWindow {
+            // SAFETY: plain window creation on this thread with system classes; the parent
+            // handles are the windows made just before.
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("snip-zones-test"),
+                    WS_POPUP | WS_VISIBLE,
+                    X,
+                    Y,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).unwrap();
+                let child = |class: PCWSTR, parent: HWND, style: WINDOW_STYLE, r: [i32; 4]| {
+                    CreateWindowExW(
+                        Default::default(),
+                        class,
+                        w!("z"),
+                        WS_CHILD | style,
+                        r[0],
+                        r[1],
+                        r[2],
+                        r[3],
+                        Some(parent),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                };
+                child(w!("BUTTON"), hwnd, WS_VISIBLE, [10, 10, 100, 30]);
+                child(w!("EDIT"), hwnd, WS_VISIBLE, [10, 50, 200, 24]);
+                // Too small, and hidden: left out.
+                child(w!("BUTTON"), hwnd, WS_VISIBLE, [300, 10, 5, 5]);
+                child(w!("BUTTON"), hwnd, WINDOW_STYLE(0), [300, 40, 50, 20]);
+                // Half outside the window: clipped.
+                child(w!("BUTTON"), hwnd, WS_VISIBLE, [380, 280, 60, 60]);
+                let panel = child(w!("STATIC"), hwnd, WS_VISIBLE, [220, 100, 150, 100]);
+                child(w!("BUTTON"), panel, WS_VISIBLE, [10, 10, 60, 20]);
+                // Half outside its panel: clipped to the panel.
+                child(w!("BUTTON"), panel, WS_VISIBLE, [120, 80, 60, 40]);
+                TestWindow { hwnd }
+            }
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: the window this thread made; destroying it destroys its children.
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+
+    fn expected_children() -> Vec<Rect> {
+        let mut want = vec![
+            at(10, 10, 100, 30),
+            at(10, 50, 200, 24),
+            at(380, 280, 20, 20),
+            at(220, 100, 150, 100),
+            at(230, 110, 60, 20),
+            at(340, 180, 30, 20),
+        ];
+        want.sort_by_key(|r| (r.left, r.top));
+        want
+    }
+
+    /// Answers this thread's window messages until `f` has a value.
+    fn pump_until<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut msg = MSG::default();
+            // SAFETY: this thread's own message queue.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if let Some(v) = f() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "no answer");
+            // SAFETY: waits for this thread's next message, at most 5 ms (a sleep would hold
+            // every message a UI Automation proxy sends for a timer tick).
+            unsafe { MsgWaitForMultipleObjects(None, false, 5, QS_ALLINPUT) };
+        }
+    }
+
+    #[test]
+    fn zones_child_windows_and_ui_automation_parts_of_a_test_window() {
+        snip_win::set_dpi_awareness().unwrap();
+        let window = TestWindow::new();
+        let bounds = at(0, 0, 400, 300);
+        assert_eq!(top_level_bounds(window.hwnd), Some(bounds));
+
+        let start = Instant::now();
+        let children = child_zones(window.hwnd);
+        let first = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..10 {
+            child_zones(window.hwnd);
+        }
+        let warm = start.elapsed() / 10;
+        let mut got: Vec<Rect> = children.iter().map(|z| z.rect).collect();
+        got.sort_by_key(|r| (r.left, r.top));
+        assert_eq!(got, expected_children());
+        assert!(children.iter().all(|z| z.kind == ZoneKind::Child));
+
+        // One UI Automation snapshot from a thread of its own, while this thread answers the
+        // controls' messages. The first one loads Windows' proxies and may miss the deadline.
+        let id = window.hwnd.0 as usize;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            snip_win::with_mta(|| {
+                let client = crate::uia::Client::new().unwrap();
+                let hwnd = HWND(id as *mut core::ffi::c_void);
+                let mut runs = Vec::new();
+                for _ in 0..3 {
+                    let start = Instant::now();
+                    let parts = client.snapshot(hwnd, bounds);
+                    runs.push((start.elapsed(), parts));
+                }
+                let _ = tx.send(runs);
+            });
+        });
+        let runs = pump_until(|| rx.try_recv().ok());
+        let times: Vec<Duration> = runs.iter().map(|r| r.0).collect();
+        let parts = runs
+            .into_iter()
+            .rev()
+            .find_map(|r| r.1)
+            .expect("a snapshot within the deadline");
+        let rects: Vec<Rect> = parts.iter().map(|z| z.rect).collect();
+        for want in [
+            at(10, 10, 100, 30),
+            at(10, 50, 200, 24),
+            at(230, 110, 60, 20),
+        ] {
+            assert!(rects.contains(&want), "{want:?} not in {rects:?}");
+        }
+        assert!(rects.iter().all(|r| r.intersect(&bounds) == Some(*r)));
+
+        let many: Vec<Zone> = (0..4000)
+            .map(|i| Zone {
+                rect: at((i % 80) * 5, (i / 80) * 6, 4 + i % 3, 5),
+                kind: ZoneKind::Part,
+                depth: 2,
+            })
+            .collect();
+        let start = Instant::now();
+        let tree = ZoneTree::new(bounds, many);
+        let build = start.elapsed();
+        println!(
+            "child_zones: first {first:?}, warm {warm:?} ({} zones); UIA snapshots {times:?} \
+             ({} parts); ZoneTree of 4000 parts {build:?} ({} nodes)",
+            children.len(),
+            parts.len(),
+            tree.len()
+        );
+    }
+
+    #[test]
+    fn zone_source_gives_the_window_at_once_then_its_child_windows_and_no_parts_of_its_own() {
+        snip_win::set_dpi_awareness().unwrap();
+        let window = TestWindow::new();
+        let bounds = at(0, 0, 400, 300);
+        let id = window.hwnd.0 as usize as u64;
+        let mut source = ZoneSource::start().unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        source.begin_session(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert!(source.get(id).is_none());
+        source.request(id, bounds, true);
+        assert_eq!(
+            source.get(id).map(ZoneTree::len),
+            Some(1),
+            "the window at once"
+        );
+        pump_until(|| {
+            source.poll();
+            (!source.pending(id)).then_some(())
+        });
+        let tree = source.get(id).unwrap();
+        let chain = tree.chain(Point {
+            x: X + 240,
+            y: Y + 115,
+        });
+        let rects: Vec<Rect> = chain.iter().map(|z| z.rect).collect();
+        assert_eq!(
+            rects,
+            vec![bounds, at(220, 100, 150, 100), at(230, 110, 60, 20)]
+        );
+        // Facet's own windows get no UI Automation parts.
+        assert!(chain.iter().all(|z| z.kind != ZoneKind::Part));
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+        // The top-level windows, listed on the worker, once a session.
+        source.request_windows();
+        pump_until(|| {
+            source.poll();
+            source.windows().map(<[WindowInfo]>::len)
+        });
+
+        source.end_session();
+        assert!(source.get(id).is_none());
+        assert!(source.windows().is_none());
+    }
+}

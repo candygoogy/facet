@@ -263,10 +263,10 @@ impl State {
             // duplicate of the previous window; on a mid-refresh highlight switch where
             // `now < last_marks_at`, guarantee a full `marks_lead` step (capped at 2 refreshes
             // ahead of `now`) so the first frame moves past the transition tolerance.
-            let highlight_changing = s.selection.mode() == Mode::Window
+            let highlight_changing = matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
                 && s.press.is_none()
                 && s.highlight_shown
-                    .is_some_and(|shown| s.selection.hover_window().map(|w| w.id) != shown);
+                    .is_some_and(|shown| s.selection.hover_rect() != shown);
             let marks_update_at = s.last_marks_at.map_or(now, |t| t.max(now));
             let target_at = if highlight_changing {
                 (marks_update_at + s.marks_lead).min(now + s.marks_lead * 2)
@@ -431,10 +431,12 @@ impl State {
         };
         let mut fades_started: Option<Instant> = None;
         let first_fade = self.windows.iter().all(|w| w.fade.is_none());
-        // Window mode with no button held: the window highlighted now, to tell the frames
-        // that change the highlight.
-        let highlight_now = (selection.mode() == Mode::Window && s.press.is_none() && !exiting)
-            .then(|| selection.hover_window().map(|w| w.id));
+        // Window mode (and Rectangle mode's zones) with no button held: what the highlight
+        // lights now, to tell the frames that change it.
+        let highlight_now = (matches!(selection.mode(), Mode::Window | Mode::Rectangle)
+            && s.press.is_none()
+            && !exiting)
+            .then(|| selection.hover_rect());
         let mut highlight_painted = false;
         let mut latch_cleared = false;
         // This frame would show a highlight other than the one shown.

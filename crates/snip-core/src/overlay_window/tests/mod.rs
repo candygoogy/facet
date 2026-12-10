@@ -42,6 +42,7 @@ mod session_mode;
 mod show;
 mod strip_cursor;
 mod toolbar_keys;
+mod zones;
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     Rect {

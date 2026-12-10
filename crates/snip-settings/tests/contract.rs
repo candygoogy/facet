@@ -8,8 +8,8 @@
 
 use snip_settings::{
     AfterStop, FirstRun, GameHudMode, General, ImageFormat, MagnifierMode, ModeName, Notification,
-    PickerCopyFormat, Recording, Screenshots, Settings, Shortcut, Shortcuts, StartTool,
-    TextRecognition, ToolName, first_run, parse, to_toml,
+    PickerCopyFormat, Recording, RectangleZones, Screenshots, Settings, Shortcut, Shortcuts,
+    StartTool, TextRecognition, ToolName, first_run, parse, to_toml,
 };
 
 #[test]
@@ -120,6 +120,7 @@ extractor_remove_line_breaks = false
             last_tool: ToolName::Blur,
             unified_overlay: true,
             magnetic_edges: true,
+            rectangle_zones: RectangleZones::Parts,
         },
         recording: Recording {
             enabled: true,
