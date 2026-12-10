@@ -186,6 +186,13 @@ pub(crate) struct FrameArt {
     pub(crate) reach: i32,
     /// Half the square, less its middle pixel.
     pub(crate) inner: i32,
+    /// How far down the art is moved (a shadow's offset), in pixels: where a pin is shorter
+    /// than the square, its top and bottom halves meet this much below its middle, where
+    /// the art's two halves have the same value, so the shadow beside it has no seam...
+    pub(crate) down: i32,
+    /// ...but at least this far above its bottom edge, where the art's nearest layer (a
+    /// shadow's contact layer) still reaches: none of it is lost.
+    pub(crate) keep: i32,
 }
 
 impl FrameArt {
@@ -193,7 +200,16 @@ impl FrameArt {
     pub(crate) fn shadow(layers: &[ShadowDip], scale_percent: u32) -> FrameArt {
         let sigma = layers.iter().map(|l| l.1).fold(0.0, f32::max);
         let dy = layers.iter().map(|l| l.0).fold(0.0, f32::max);
-        FrameArt::of(0, sigma, dy, 1, scale_percent)
+        let s = scale_percent as f32 / 100.0;
+        let keep = layers
+            .iter()
+            .map(|&(dy, sigma, _)| ((dy + 3.0 * sigma) * s).ceil() as i32)
+            .min()
+            .unwrap_or(0);
+        FrameArt {
+            keep,
+            ..FrameArt::of(0, sigma, dy, 1, scale_percent)
+        }
     }
 
     /// `ring`'s at `scale_percent`: its border, its round outer corners within the square's
@@ -219,6 +235,8 @@ impl FrameArt {
         FrameArt {
             reach: out + inner + (dy * s).ceil() as i32 + 1,
             inner,
+            down: (dy * s).round() as i32,
+            keep: 0,
         }
     }
 
@@ -257,13 +275,24 @@ pub(crate) struct Slice {
 }
 
 /// Along one axis of a pin `len` pixels long: the frame picture's three spans
-/// (`[from, to)`, scale, offset). The first ends and the last starts at the pin's middle when
-/// the pin is shorter than the square, so they never overlap; the middle one is empty then.
-fn frame_axis(art: FrameArt, len: i32) -> [(f32, f32, f32, f32); 3] {
+/// (`[from, to)`, scale, offset). When the pin is shorter than the square the first ends
+/// and the last starts at one place, so they never overlap, and the middle one is empty:
+/// at the pin's middle, `down` pixels further (the art's offset along this axis, where its
+/// two halves agree) but `keep` pixels clear of its far end, kept within the square's
+/// unstretched parts.
+fn frame_axis(art: FrameArt, len: i32, (down, keep): (i32, i32)) -> [(f32, f32, f32, f32); 3] {
     let (reach, inner) = (art.reach, art.inner);
     let square_end = reach + art.side();
     let mid = reach + inner;
-    let half = len / 2;
+    let half = if len > 2 * inner {
+        len / 2
+    } else {
+        (len / 2 + down)
+            .min(len - keep)
+            .max(len / 2)
+            .min(inner)
+            .max(len - inner)
+    };
     let first = (0, mid.min(reach + half), 1, -reach);
     let middle = if len > 2 * inner {
         let scale = len - 2 * inner;
@@ -285,8 +314,8 @@ fn frame_axis(art: FrameArt, len: i32) -> [(f32, f32, f32, f32); 3] {
 /// The frame's eight parts round a pin of `pin` pixels (the middle one would be under the
 /// picture).
 pub(crate) fn frame_slices(art: FrameArt, pin: Size) -> [Slice; 8] {
-    let xs = frame_axis(art, pin.w as i32);
-    let ys = frame_axis(art, pin.h as i32);
+    let xs = frame_axis(art, pin.w as i32, (0, 0));
+    let ys = frame_axis(art, pin.h as i32, (art.down, art.keep));
     let mut out = [Slice {
         clip: RectF::default(),
         scale: (1.0, 1.0),
@@ -1796,7 +1825,7 @@ mod tests {
                 "the art fits its window"
             );
             for len in [1, 7, art.inner * 2, art.side(), art.side() + 1, 400] {
-                let spans: Vec<(f32, f32)> = frame_axis(art, len)
+                let spans: Vec<(f32, f32)> = frame_axis(art, len, (art.down, art.keep))
                     .iter()
                     .map(|&(a, b, scale, offset)| (a * scale + offset, b * scale + offset))
                     .filter(|(a, b)| b > a)
@@ -1806,7 +1835,7 @@ mod tests {
                 for pair in spans.windows(2) {
                     assert_eq!(pair[0].1, pair[1].0, "{scale}% {len}: {spans:?}");
                 }
-                let [first, middle, last] = frame_axis(art, len);
+                let [first, middle, last] = frame_axis(art, len, (art.down, art.keep));
                 assert_eq!((first.2, last.2), (1.0, 1.0));
                 assert_eq!(middle.1 > middle.0, len > 2 * art.inner);
             }
@@ -1814,6 +1843,52 @@ mod tests {
         let parts = frame_slices(FrameArt::shadow(&REST_SHADOW, 100), Size { w: 400, h: 300 });
         assert_eq!(parts.iter().filter(|p| p.stretched).count(), 4);
         assert_eq!(parts[0].scale, (1.0, 1.0));
+    }
+
+    /// Beside a pin shorter than the shadow's square, its top and bottom halves meet where
+    /// the art's offset shadow agrees: the shadow runs on down the pin's side without a step
+    /// (before, a lighter band above the middle met a darker one below it).
+    #[test]
+    fn a_short_pins_shadow_has_no_seam_at_its_middle() {
+        for scale in [100, 150] {
+            for layers in [REST_SHADOW, UP_SHADOW] {
+                let art = FrameArt::shadow(&layers, scale);
+                let px = painted(art.size(), |p| paint_shadow_art(p, art, layers, scale));
+                // Down to where the contact layer leaves room (shorter pins keep a smaller
+                // step: their halves cannot agree for both layers).
+                let short = if layers == REST_SHADOW { 60.0 } else { 100.0 };
+                for h in [dip_to_px(short, scale), 2 * art.inner - 1] {
+                    let pin = Size {
+                        w: 400,
+                        h: h as u32,
+                    };
+                    // Down the shadow just left of the pin.
+                    let x = -dip_to_px(2.0, scale);
+                    let alpha = |y: i32| -> i32 {
+                        frame_slices(art, pin)
+                            .iter()
+                            .find_map(|s| {
+                                let (ax, ay) = (
+                                    (x as f32 - s.offset.0) / s.scale.0,
+                                    (y as f32 - s.offset.1) / s.scale.1,
+                                );
+                                let inside = ax >= s.clip.left
+                                    && ax < s.clip.right
+                                    && ay >= s.clip.top
+                                    && ay < s.clip.bottom;
+                                inside.then(|| i32::from(px(ax as i32, ay as i32)[3]))
+                            })
+                            .unwrap_or(0)
+                    };
+                    let worst = (-art.reach..h + art.reach - 1)
+                        .map(|y| (alpha(y + 1) - alpha(y)).abs())
+                        .max()
+                        .unwrap_or(0);
+                    // The contact layer's own fall at the pin's corner is up to about 5.
+                    assert!(worst <= 6, "{scale}% h {h}: a step of {worst}");
+                }
+            }
+        }
     }
 
     #[test]
