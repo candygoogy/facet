@@ -120,15 +120,16 @@ pub const LIFT_MS: u64 = motion::NORMAL_MS;
 /// The badge's diameter and glyph size in DIPs, and on a small pin ([`SMALL_DIP`]).
 const BADGE_DIP: (f32, f32) = (22.0, 12.0);
 const SMALL_BADGE_DIP: (f32, f32) = (16.0, 9.0);
-/// How far the badge's centre lies outside the picture's top-left corner, each way, in DIPs.
-const BADGE_OUT_DIP: f32 = 2.0;
 /// The badge's dark hairline (1 DIP, black 30 %) and its shadow (`0 2px 5px`, black 35 %).
 const BADGE_EDGE: [u8; 4] = [0x00, 0x00, 0x00, 0x4d];
 const BADGE_SHADOW: ShadowDip = (2.0, 2.5, [0x00, 0x00, 0x00, 0x59]);
 /// Room round the badge's circle in its art, in DIPs: the hairline, then the shadow.
 const BADGE_PAD_DIP: f32 = 11.0;
-/// Segoe Fluent Icons' Pin.
+/// Segoe Fluent Icons' Pin (its outline and needle) over PinFill (its head filled), as
+/// Fluent layers a filled icon: a solid mark, where the outline alone, about a pixel thin,
+/// breaks up at 125 %, 150 % and 175 %.
 const PIN_GLYPH: char = '\u{E718}';
+const PIN_FILL_GLYPH: char = '\u{E842}';
 /// The badge's glyph on a click-through pin: TouchPointer, the clicks go through it.
 const THROUGH_GLYPH: char = '\u{E7C9}';
 /// The badge's opacity on a click-through pin: dimmed, as the pin no longer takes the mouse.
@@ -149,7 +150,7 @@ const HINT_SHADOW_DIP: f32 = 32.0;
 /// label under the pin.
 pub fn pin_chrome_margin(scale_percent: u32) -> i32 {
     let label = dip_to_px(LABEL_GAP_DIP + LABEL_HEIGHT_DIP + 2.0, scale_percent) + LABEL_SHADOW_PX;
-    let badge = dip_to_px(BADGE_OUT_DIP, scale_percent) + badge_side(false, scale_percent) / 2;
+    let badge = -badge_at(false, scale_percent);
     [
         label,
         badge,
@@ -419,18 +420,37 @@ fn paint_shadow_art(
     }
 }
 
-/// The side of the badge's art in pixels at `scale_percent` (even: the circle's centre on a
-/// pixel corner), on a small pin with `small`.
+/// The side of the badge's art in pixels at `scale_percent` (even), on a small pin with
+/// `small`.
 fn badge_side(small: bool, scale_percent: u32) -> i32 {
     let (diameter, _) = if small { SMALL_BADGE_DIP } else { BADGE_DIP };
     let s = scale_percent as f32 / 100.0;
     2 * ((diameter / 2.0 + BADGE_PAD_DIP) * s).ceil() as i32
 }
 
+/// The badge's centre in the pin's pixels (its top-left pixel at 0, 0), each way: on the
+/// pinned ring's middle line, so the ring's two arms run into the badge's centre. Half a
+/// pixel in where the ring's border is an odd number of pixels.
+fn badge_centre(scale_percent: u32) -> f32 {
+    -(border_px(PINNED_RING, scale_percent) as f32) / 2.0
+}
+
+/// Where the badge's art's top-left pixel is in the pin's pixels, each way: a whole pixel,
+/// so the art is never resampled.
+fn badge_at(small: bool, scale_percent: u32) -> i32 {
+    (badge_centre(scale_percent) - (badge_side(small, scale_percent) / 2) as f32).floor() as i32
+}
+
+/// The badge's centre in its art's pixels ([`badge_centre`] less [`badge_at`]).
+fn badge_centre_in_art(small: bool, scale_percent: u32) -> f32 {
+    badge_centre(scale_percent) - badge_at(small, scale_percent) as f32
+}
+
 /// Paints the pin badge's art, `side` pixels a side ([`badge_side`]), at `scale_percent`:
-/// a circle of `fill` in its middle with the Pin glyph (with `through`, the click-through
-/// one) in `ink`, the small one with `small`; with `depth`, a dark hairline round it and a
-/// soft shadow under it.
+/// a circle of `fill` round [`badge_centre_in_art`] with the Pin glyph (with `through`, the
+/// click-through one) in `ink`, the small one with `small`; with `depth`, a dark hairline
+/// round it and a soft shadow under it, both kept off the ring's two arms (right of and
+/// below the centre, the pinned ring's border wide), so the ring runs clean into the circle.
 pub(crate) fn paint_badge_art(
     p: &mut Painter<'_>,
     side: i32,
@@ -441,7 +461,7 @@ pub(crate) fn paint_badge_art(
 ) {
     let (diameter, glyph_dip) = if small { SMALL_BADGE_DIP } else { BADGE_DIP };
     let s = scale_percent as f32 / 100.0;
-    let c = side as f32 / 2.0;
+    let c = badge_centre_in_art(small, scale_percent);
     let r = diameter / 2.0 * s;
     let centre = PointF { x: c, y: c };
     let circle = RectF {
@@ -453,9 +473,13 @@ pub(crate) fn paint_badge_art(
     if depth {
         let backdrop = Backdrop::new(0.0);
         let layers = shadow_layers([BADGE_SHADOW], scale_percent);
-        p.soft_shadow(&backdrop, circle, r, &layers, 1.0);
         let edge = (s.round()).max(1.0);
-        p.fill_ellipse(centre, r + edge, r + edge, BADGE_EDGE);
+        for part in off_the_arms(c, border_px(PINNED_RING, scale_percent) as f32, side as f32) {
+            p.clip(part, |p| {
+                p.soft_shadow(&backdrop, circle, r, &layers, 1.0);
+                p.fill_ellipse(centre, r + edge, r + edge, BADGE_EDGE);
+            });
+        }
     }
     p.fill_ellipse(centre, r, r, fill);
     let style = TextStyle {
@@ -464,8 +488,41 @@ pub(crate) fn paint_badge_art(
         weight: 400,
         align: TextAlign::Center,
     };
-    let mark = if through { THROUGH_GLYPH } else { PIN_GLYPH };
-    glyph(p, mark, circle, &style, ink);
+    if through {
+        glyph(p, THROUGH_GLYPH, circle, &style, ink);
+    } else {
+        glyph(p, PIN_FILL_GLYPH, circle, &style, ink);
+        glyph(p, PIN_GLYPH, circle, &style, ink);
+    }
+}
+
+/// The parts of the badge's art, `all` pixels a side, clear of the ring's two arms: the
+/// bands `border` pixels wide about the centre `c` that run right and down from it.
+fn off_the_arms(c: f32, border: f32, all: f32) -> [RectF; 3] {
+    let (lo, hi) = (c - border / 2.0, c + border / 2.0);
+    [
+        // Above the right arm.
+        RectF {
+            left: 0.0,
+            top: 0.0,
+            right: all,
+            bottom: lo,
+        },
+        // Left of the lower arm.
+        RectF {
+            left: 0.0,
+            top: lo,
+            right: lo,
+            bottom: all,
+        },
+        // Between the arms.
+        RectF {
+            left: hi,
+            top: hi,
+            right: all,
+            bottom: all,
+        },
+    ]
 }
 
 /// The colour of the glyph on the pin's badge over `accent` (premultiplied BGRA): black or
@@ -495,14 +552,15 @@ pub fn pin_close_button(pin: Size, scale_percent: u32) -> Rect {
 pub fn pin_badge(pin: Size, scale_percent: u32) -> Rect {
     let small = is_small(pin, scale_percent);
     let (diameter, _) = if small { SMALL_BADGE_DIP } else { BADGE_DIP };
-    // The art's centre, as [`PinChrome::place`] puts it.
-    let centre = -dip_to_px(BADGE_OUT_DIP, scale_percent);
-    let r = (diameter / 2.0 * scale_percent as f32 / 100.0).ceil() as i32;
+    // The circle's centre, as [`PinChrome::place`] puts it.
+    let centre = badge_centre(scale_percent);
+    let r = diameter / 2.0 * scale_percent as f32 / 100.0;
+    let (lo, hi) = ((centre - r).floor() as i32, (centre + r).ceil() as i32);
     Rect {
-        left: centre - r,
-        top: centre - r,
-        right: centre + r,
-        bottom: centre + r,
+        left: lo,
+        top: lo,
+        right: hi,
+        bottom: hi,
     }
 }
 
@@ -1432,15 +1490,16 @@ impl PinChrome {
         let m = self.margin.get() as f32;
         let button = pin_close_button(pin, scale);
         let small = is_small(pin, scale);
-        let half = badge_side(small, scale) as f32 / 2.0;
-        let badge_at = -(dip_to_px(BADGE_OUT_DIP, scale) as f32) - half;
+        // The badge scales about its circle's centre as it lands.
+        let half = badge_centre_in_art(small, scale);
+        let art_at = badge_at(small, scale) as f32;
         let run = || -> windows::core::Result<()> {
             // SAFETY: plain values into a live visual of one device.
             unsafe {
                 self.frame_origin.SetOffsetX2(m)?;
                 self.frame_origin.SetOffsetY2(m)?;
-                self.badge_place.SetOffsetX2(badge_at)?;
-                self.badge_place.SetOffsetY2(badge_at)?;
+                self.badge_place.SetOffsetX2(art_at)?;
+                self.badge_place.SetOffsetY2(art_at)?;
                 self.badge_scale.SetCenterX2(half)?;
                 self.badge_scale.SetCenterY2(half)?;
             }
@@ -1960,8 +2019,7 @@ mod tests {
         // The window has room for the ring's lift and the badge.
         for scale in [100, 150, 200] {
             assert!(FrameArt::ring(LIFT_RING, scale).reach <= pin_chrome_margin(scale));
-            let badge = dip_to_px(BADGE_OUT_DIP, scale) + badge_side(false, scale) / 2;
-            assert!(badge <= pin_chrome_margin(scale));
+            assert!(-badge_at(false, scale) <= pin_chrome_margin(scale));
         }
     }
 
@@ -1987,7 +2045,7 @@ mod tests {
             });
             let diameter = if small { 16.0 } else { 22.0 };
             let r = (diameter / 2.0 * scale as f32 / 100.0) as i32;
-            let c = side / 2;
+            let c = badge_centre_in_art(small, scale) as i32;
             let what = format!("{scale}% small {small} depth {depth}");
             // Inside the circle, clear of the glyph: the accent.
             assert_eq!(px(c, c - r + 2), accent, "{what}");
@@ -1999,10 +2057,10 @@ mod tests {
                 .filter(|&(x, y)| px(x, y)[1] > 0xc0)
                 .count();
             assert!(inked > 4, "{what}: glyph {inked}");
-            // Just outside the circle: the hairline and shadow, or nothing in High Contrast.
-            // The first pixel wholly outside the circle.
+            // Just outside the circle (to its left, clear of the ring's arms): the hairline
+            // and shadow, or nothing in High Contrast. The first pixel wholly outside it.
             let rim = (diameter / 2.0 * scale as f32 / 100.0).ceil() as i32;
-            let out = px(c + rim, c);
+            let out = px(c - rim - 1, c);
             if depth {
                 assert!(out[3] >= 0x4d, "{what}: edge {out:?}");
             } else {
@@ -2010,5 +2068,60 @@ mod tests {
             }
             assert_eq!(px(0, 0)[3], 0, "{what}: the art's corner");
         }
+    }
+
+    /// At 150 % (the user's 4K monitor), the badge is a solid pin centred in its circle,
+    /// and the ring runs clean into it: its arms meet the circle's centre, and neither the
+    /// badge's hairline nor its shadow is painted over them.
+    #[test]
+    fn the_badge_at_150_is_a_solid_centred_pin_and_the_ring_runs_clean_into_it() {
+        let scale = 150;
+        let accent = [0x9e, 0x5a, 0x00, 0xff];
+        let ink = text_on_accent(accent);
+        let side = badge_side(false, scale);
+        let px = painted(side, |p| {
+            paint_badge_art(p, side, (false, false), (accent, ink), true, scale);
+        });
+        let c = badge_centre_in_art(false, scale);
+        // The ink's middle within a pixel of the circle's centre.
+        let (mut sx, mut sy, mut n) = (0.0, 0.0, 0.0);
+        let mut solid = false;
+        for y in 1..side - 1 {
+            for x in 1..side - 1 {
+                let w =
+                    f32::from(px(x, y)[1].saturating_sub(accent[1])) / f32::from(0xff - accent[1]);
+                sx += w * (x as f32 + 0.5);
+                sy += w * (y as f32 + 0.5);
+                n += w;
+                // A 3 x 3 block of full ink: a filled head, not a pixel-thin outline.
+                solid |= (-1..=1).all(|dy| (-1..=1).all(|dx| px(x + dx, y + dy) == ink));
+            }
+        }
+        assert!(solid, "the pin's head is solid");
+        assert!(
+            (sx / n - c).abs() < 1.0 && (sy / n - c).abs() < 1.0,
+            "glyph centred: ({}, {}) about {c}",
+            sx / n,
+            sy / n
+        );
+        // The circle's centre on the ring's middle line, a whole art placed on whole pixels.
+        let border = border_px(PINNED_RING, scale);
+        assert_eq!(badge_centre(scale), -(border as f32) / 2.0);
+        assert_eq!(badge_at(false, scale) as f32 + c, badge_centre(scale));
+        // Along the ring's right arm and down its lower arm, past the circle: nothing of the
+        // badge over the ring; just beside the arm, its hairline and shadow.
+        let r = 11.0 * 1.5;
+        let (lo, hi) = (
+            (c - border as f32 / 2.0) as i32,
+            (c + border as f32 / 2.0) as i32,
+        );
+        for along in (c + r).ceil() as i32..side {
+            for across in lo..hi {
+                assert_eq!(px(along, across)[3], 0, "right arm at {along}, {across}");
+                assert_eq!(px(across, along)[3], 0, "lower arm at {across}, {along}");
+            }
+        }
+        let rim = (c + r).ceil() as i32;
+        assert!(px(rim, lo - 1)[3] > 0x20, "hairline above the arm");
     }
 }
