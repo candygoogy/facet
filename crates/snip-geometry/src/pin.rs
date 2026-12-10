@@ -1,5 +1,6 @@
-//! The maths of a pinned picture (pin to screen): its zoom and opacity steps, zooming
-//! around the pointer, and keeping a part of it on screen. Pure: no Windows calls.
+//! The maths of a pinned picture (pin to screen): its zoom steps, the wheel's continuous
+//! zoom and opacity, zooming around the pointer, and keeping a part of it on screen. Pure:
+//! no Windows calls.
 //!
 //! A pin shows one picture pixel per screen pixel at 100 %: its window is the picture's
 //! size times its zoom, in physical pixels.
@@ -12,8 +13,13 @@ pub const PIN_ZOOM_STEP: f32 = 1.1;
 pub const PIN_MIN_ZOOM: f32 = 0.1;
 /// The largest zoom, 800 %.
 pub const PIN_MAX_ZOOM: f32 = 8.0;
-/// Opacity changes by this many percent a notch (Ctrl+wheel).
+/// Opacity changes by this many percent a wheel notch (Shift+wheel, the thumb wheel).
 pub const PIN_OPACITY_STEP: u8 = 10;
+/// One notch of a mouse wheel, in wheel units (Windows' `WHEEL_DELTA`).
+pub const PIN_WHEEL_NOTCH: i32 = 120;
+/// How many wheel units gather at 100 % before the zoom leaves it (half a notch): the stop
+/// at the picture's own size, felt as a small detent.
+pub const PIN_DETENT_UNITS: i32 = 60;
 /// The faintest a pin gets, in percent: never invisible, so never lost.
 pub const PIN_MIN_OPACITY: u8 = 20;
 /// How much of a pin a drag keeps on the desktop, in DIPs, so it can be grabbed back.
@@ -67,13 +73,58 @@ pub fn pin_zoom_around(rect: Rect, picture: Size, zoom: f32, anchor: Point) -> R
     }
 }
 
-/// The opacity, in percent, `notches` Ctrl+wheel notches from `percent` (positive: more
-/// opaque), on the [`PIN_OPACITY_STEP`] grid within [`PIN_MIN_OPACITY`]..=100.
-pub fn pin_opacity_step(percent: u8, notches: i32) -> u8 {
-    let step = i32::from(PIN_OPACITY_STEP);
-    let snapped = (i32::from(percent) + step / 2) / step * step;
-    let next = snapped + notches * step;
-    next.clamp(i32::from(PIN_MIN_OPACITY), 100) as u8
+/// The zoom after the wheel moved `units` wheel units (positive: in) from `zoom`, with
+/// `held` units gathered at 100 % so far: the new zoom and the units held now. Every unit
+/// counts ([`PIN_ZOOM_STEP`] per [`PIN_WHEEL_NOTCH`], so a smooth wheel or a touchpad zooms
+/// continuously and a notch is exactly one step), within [`PIN_MIN_ZOOM`]..=[`PIN_MAX_ZOOM`].
+/// Passing 100 % stops there; leaving it takes [`PIN_DETENT_UNITS`] the same way.
+pub fn pin_zoom_wheel(zoom: f32, units: i32, held: i32) -> (f32, i32) {
+    if units == 0 {
+        return (zoom, held);
+    }
+    let mut units = units;
+    if zoom == 1.0 {
+        // A turn the other way starts the detent again.
+        let held = if held.signum() == units.signum() {
+            held + units
+        } else {
+            units
+        };
+        if held.abs() < PIN_DETENT_UNITS {
+            return (1.0, held);
+        }
+        units = held;
+    }
+    let factor = if units % PIN_WHEEL_NOTCH == 0 {
+        PIN_ZOOM_STEP.powi(units / PIN_WHEEL_NOTCH)
+    } else {
+        PIN_ZOOM_STEP.powf(units as f32 / PIN_WHEEL_NOTCH as f32)
+    };
+    let next = (zoom * factor).clamp(PIN_MIN_ZOOM, PIN_MAX_ZOOM);
+    let crosses = (zoom < 1.0 && next > 1.0) || (zoom > 1.0 && next < 1.0);
+    if crosses || (next - 1.0).abs() < 0.004 {
+        (1.0, 0)
+    } else {
+        (next, 0)
+    }
+}
+
+/// The opacity, in percent, after the wheel moved `units` wheel units (positive: more
+/// opaque) from `percent`, with `rest` units short of a percent kept from before: the new
+/// opacity and the units kept now. Every unit counts, [`PIN_OPACITY_STEP`] percent a
+/// [`PIN_WHEEL_NOTCH`], within [`PIN_MIN_OPACITY`]..=100; what a limit stops is dropped.
+pub fn pin_opacity_wheel(percent: u8, units: i32, rest: i32) -> (u8, i32) {
+    let per_percent = PIN_WHEEL_NOTCH / i32::from(PIN_OPACITY_STEP);
+    let total = rest + units;
+    let change = total / per_percent;
+    let wanted = i32::from(percent) + change;
+    let next = wanted.clamp(i32::from(PIN_MIN_OPACITY), 100);
+    let rest = if next == wanted {
+        total - change * per_percent
+    } else {
+        0
+    };
+    (next as u8, rest)
 }
 
 /// Where a pin dragged to `rect` goes: moved, never resized, so at least `grab` pixels of
@@ -187,13 +238,44 @@ mod tests {
         assert_eq!(pin_size(Size { w: 3, h: 3 }, 0.1), Size { w: 1, h: 1 });
     }
 
+    /// A smooth wheel or touchpad zooms in proportion to its movement, no notch needed; a
+    /// notch is one step; 100 % holds half a notch.
     #[test]
-    fn pin_opacity_steps_on_the_grid_within_its_floor() {
-        assert_eq!(pin_opacity_step(100, -1), 90);
-        assert_eq!(pin_opacity_step(100, 1), 100);
-        assert_eq!(pin_opacity_step(30, -3), PIN_MIN_OPACITY);
-        assert_eq!(pin_opacity_step(20, 2), 40);
-        assert_eq!(pin_opacity_step(47, 0), 50);
+    fn pin_wheel_zoom_counts_every_unit_and_holds_at_100() {
+        // A notch from 100 %: one step.
+        assert_eq!(pin_zoom_wheel(1.0, 120, 0), (1.1, 0));
+        // Fine movement away from 100 %: a share of a step at once.
+        let (z, held) = pin_zoom_wheel(1.5, 30, 0);
+        assert!((z - 1.5 * 1.1f32.powf(0.25)).abs() < 1e-5, "{z}");
+        assert_eq!(held, 0);
+        // Four quarter notches make one notch.
+        let mut z = 2.0;
+        for _ in 0..4 {
+            z = pin_zoom_wheel(z, 30, 0).0;
+        }
+        assert!((z - 2.2).abs() < 1e-4, "{z}");
+        // At 100 % fine movement gathers until half a notch, then leaves with all of it.
+        assert_eq!(pin_zoom_wheel(1.0, 40, 0), (1.0, 40));
+        let (z, held) = pin_zoom_wheel(1.0, 40, 40);
+        assert!((z - 1.1f32.powf(80.0 / 120.0)).abs() < 1e-5, "{z}");
+        assert_eq!(held, 0);
+        // A turn the other way starts the detent again.
+        assert_eq!(pin_zoom_wheel(1.0, -40, 40), (1.0, -40));
+        // Passing 100 % stops there; the range holds.
+        assert_eq!(pin_zoom_wheel(0.99, 30, 0), (1.0, 0));
+        assert_eq!(pin_zoom_wheel(7.9, 360, 0).0, PIN_MAX_ZOOM);
+        assert_eq!(pin_zoom_wheel(0.11, -360, 0).0, PIN_MIN_ZOOM);
+    }
+
+    #[test]
+    fn pin_wheel_opacity_counts_every_unit_within_its_floor() {
+        assert_eq!(pin_opacity_wheel(100, -120, 0), (90, 0));
+        // 12 units a percent; the rest is kept for the next message.
+        assert_eq!(pin_opacity_wheel(80, -30, 0), (78, -6));
+        assert_eq!(pin_opacity_wheel(78, -6, -6), (77, 0));
+        // The limits hold and drop what they stop.
+        assert_eq!(pin_opacity_wheel(100, 50, 0), (100, 0));
+        assert_eq!(pin_opacity_wheel(25, -120, 0), (PIN_MIN_OPACITY, 0));
     }
 
     #[test]

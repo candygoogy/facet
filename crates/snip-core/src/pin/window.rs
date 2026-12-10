@@ -1,5 +1,7 @@
-//! One pin's window and its input: drag moves it, the wheel zooms around the pointer,
-//! Ctrl+wheel changes its opacity, a double-click or Esc closes it.
+//! One pin's window and its input: drag moves it, the wheel (and Ctrl+wheel, so a touchpad
+//! pinch) zooms around the pointer, Shift+wheel and the thumb wheel change its opacity, a
+//! middle click resets both, the arrow keys nudge it, a double-click or Esc closes it. It
+//! can let the mouse through ([`click_through`]).
 //!
 //! A borderless, topmost tool window (no taskbar button, not in Alt+Tab) whose only content
 //! is the picture's DirectComposition visual ([`PinLayer`]). It is captured like any window.
@@ -14,13 +16,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Instant;
 
 use snip_geometry::design::motion;
 use snip_geometry::{
-    PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen,
-    pin_opacity_step, pin_zoom_around, pin_zoom_step,
+    PIN_GRAB_DIP, PIN_WHEEL_NOTCH, Point, Rect, Size, dip_to_px, pin_clamp_drag,
+    pin_keep_on_screen, pin_opacity_wheel, pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
 };
-use snip_render::{ChromeLook, PinChrome, PinLayer, Renderer, pin_close_button, text_on_accent};
+use snip_render::{
+    ChromeLook, PinChrome, PinLayer, Renderer, decelerate, pin_close_button, text_on_accent,
+};
 use snip_win::WinError;
 use tracing::warn;
 use windows::Win32::Foundation::{
@@ -31,7 +36,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
@@ -43,10 +48,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SETFOCUS, WM_SETTINGCHANGE,
+    WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -66,10 +71,10 @@ const TIMER_HINT: usize = 2;
 const HINT_REST_MS: u32 = 350;
 /// How far the pointer moves with the button down before the pin is picked up, in DIPs.
 const DRAG_SLOP_DIP: f32 = 3.0;
-/// One notch of a mouse wheel.
-const WHEEL_DELTA: i32 = 120;
-/// `MK_CONTROL` in a wheel message's key state.
-const MK_CONTROL: usize = 0x0008;
+/// `MK_SHIFT` in a wheel message's key state.
+const MK_SHIFT: usize = 0x0004;
+/// How far an arrow key nudges a focused pin, in pixels; with Shift, the larger.
+const NUDGE_PX: (i32, i32) = (1, 10);
 
 /// What a pin's window tells its manager.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,8 +103,14 @@ pub(super) struct PinState {
     /// While the main button drags it.
     grab: Cell<Option<Drag>>,
     hovered: Cell<bool>,
-    /// Wheel movement short of a notch (high-resolution wheels), kept for the next.
-    wheel_rest: Cell<i32>,
+    /// Wheel units gathered at 100 % (the zoom's detent, [`pin_zoom_wheel`]).
+    zoom_held: Cell<i32>,
+    /// Wheel units short of an opacity percent, kept for the next ([`pin_opacity_wheel`]).
+    opacity_rest: Cell<i32>,
+    /// The zoom's glide under way, if any: where the picture showed as it began.
+    glide: Cell<Option<Glide>>,
+    /// It lets the mouse through to the windows under it ([`click_through`]).
+    pub(super) through: Cell<bool>,
     /// A window of the pin's chrome that moves and sizes with it, in the same window call,
     /// `margin` pixels larger each side ([`super::PinManager::set_follower`]).
     pub(super) follower: Cell<Option<(HWND, i32)>>,
@@ -199,7 +210,10 @@ impl PinWindow {
             opacity: Cell::new(100),
             grab: Cell::new(None),
             hovered: Cell::new(false),
-            wheel_rest: Cell::new(0),
+            zoom_held: Cell::new(0),
+            opacity_rest: Cell::new(0),
+            glide: Cell::new(None),
+            through: Cell::new(false),
             follower: Cell::new(None),
             closing: Cell::new(false),
             animate: Cell::new(animate),
@@ -230,7 +244,10 @@ impl PinWindow {
         s.opacity.set(100);
         s.grab.set(None);
         s.hovered.set(false);
-        s.wheel_rest.set(0);
+        s.zoom_held.set(0);
+        s.opacity_rest.set(0);
+        s.glide.set(None);
+        s.through.set(false);
         s.follower.set(None);
         s.closing.set(false);
         s.animate.set(animate);
@@ -590,29 +607,94 @@ pub(super) fn show_chrome_at(chrome: HWND, pin: Rect, margin: i32, show: bool) {
     };
 }
 
-/// Zooms the pin `notches` wheel notches around `anchor` (on the virtual desktop): the
-/// window resizes about the pointer and the picture scales with it in the same turn.
-pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
-    let zoom = pin_zoom_step(s.zoom.get(), notches);
-    set_zoom(hwnd, s, zoom, anchor);
+/// A zoom's glide under way: where the picture showed as it began, and when.
+#[derive(Debug, Clone, Copy)]
+struct Glide {
+    start: Instant,
+    from_zoom: f32,
+    to_zoom: f32,
+    /// The picture's top-left pixel, from the window's top-left corner, as it began.
+    from_offset: (f32, f32),
 }
 
-/// Sets the pin's zoom to `zoom` around `anchor`.
-pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
+/// How the picture shows now, in the window at `rect`: its zoom and its top-left pixel on
+/// the virtual desktop, part way through a glide or at rest.
+fn shown(s: &PinState, rect: Rect) -> (f32, (f32, f32)) {
+    let at = (rect.left as f32, rect.top as f32);
+    let Some(g) = s.glide.get() else {
+        return (s.zoom.get(), at);
+    };
+    let t = g.start.elapsed().as_secs_f32() / (motion::FASTER_MS as f32 / 1000.0);
+    if t >= 1.0 {
+        s.glide.set(None);
+        return (s.zoom.get(), at);
+    }
+    let p = decelerate(t);
+    let left = 1.0 - p;
+    (
+        g.from_zoom + (g.to_zoom - g.from_zoom) * p,
+        (at.0 + g.from_offset.0 * left, at.1 + g.from_offset.1 * left),
+    )
+}
+
+/// Zooms the pin `notches` steps around `anchor` (on the virtual desktop), gliding (the
+/// zoom keys).
+pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
+    let zoom = pin_zoom_step(s.zoom.get(), notches);
+    set_zoom(hwnd, s, zoom, anchor, true);
+}
+
+/// The wheel moved `delta` units over the pin, with the pointer at `anchor`: it zooms by
+/// every unit ([`pin_zoom_wheel`]); a whole notch glides, finer movement follows the wheel
+/// exactly.
+fn wheel_zoom(hwnd: HWND, s: &PinState, delta: i32, anchor: Point) {
+    let (zoom, held) = pin_zoom_wheel(s.zoom.get(), delta, s.zoom_held.get());
+    s.zoom_held.set(held);
+    set_zoom(hwnd, s, zoom, anchor, delta % PIN_WHEEL_NOTCH == 0);
+}
+
+/// Sets the pin's zoom to `zoom` around `anchor`: the window takes its new size and place
+/// at once, with its chrome, in one batch; with `glide` (and animations on) the picture and
+/// its frame glide there from where they show now over [`motion::FASTER_MS`] on the
+/// compositor, else they are there in the same frame.
+pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point, glide: bool) {
     if zoom == s.zoom.get() {
         return;
     }
-    let rect = pin_zoom_around(window_rect(hwnd), s.picture.get(), zoom, anchor);
+    let before = window_rect(hwnd);
+    let rect = pin_zoom_around(before, s.picture.get(), zoom, anchor);
+    let (from_zoom, from_at) = shown(s, before);
     s.zoom.set(zoom);
     if let Err(e) = s.layer.set_zoom(zoom) {
         warn!("pin: cannot zoom: {e}");
     }
-    if let Some(c) = s.chrome.borrow().as_ref() {
+    let chrome = s.chrome.borrow();
+    if let Some(c) = chrome.as_ref() {
         // Laid out for the new size before the commit, so the ring moves with it.
         let _ = c
             .layer
             .layout(None, rect.size(), scale_of(hwnd), chrome_look(s));
     }
+    s.glide.set(None);
+    if glide && s.animate.get() {
+        let from_offset = (from_at.0 - rect.left as f32, from_at.1 - rect.top as f32);
+        let glided = s.layer.glide(
+            chrome.as_ref().map(|c| &c.layer),
+            from_zoom,
+            zoom,
+            from_offset,
+        );
+        match glided {
+            Ok(()) => s.glide.set(Some(Glide {
+                start: Instant::now(),
+                from_zoom,
+                to_zoom: zoom,
+                from_offset,
+            })),
+            Err(e) => warn!("pin: cannot glide its zoom: {e}"),
+        }
+    }
+    drop(chrome);
     place(hwnd, s, rect, true);
     s.commit("the zoom");
     s.note(PinEvent::Zoomed {
@@ -622,28 +704,91 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
     });
 }
 
-/// Changes the pin's opacity `notches` steps.
-pub(super) fn opacity_by(s: &PinState, notches: i32) {
-    set_opacity(s, pin_opacity_step(s.opacity.get(), notches));
-}
-
-/// Sets the pin's opacity, in percent.
-pub(super) fn set_opacity(s: &PinState, percent: u8) {
-    if percent == s.opacity.get() {
+/// Sets the pin's opacity, in percent: with `fade` (and animations on) over
+/// [`motion::FASTER_MS`], else at once.
+pub(super) fn set_opacity(s: &PinState, percent: u8, fade: bool) {
+    let before = s.opacity.get();
+    if percent == before {
         return;
     }
     s.opacity.set(percent);
-    let shown = s
-        .layer
-        .set_opacity(f32::from(percent) / 100.0)
-        .and_then(|()| s.layer.commit());
-    if let Err(e) = shown {
+    let to = f32::from(percent) / 100.0;
+    let shown = if fade && s.animate.get() {
+        s.layer.fade_to(f32::from(before) / 100.0, to)
+    } else {
+        s.layer.set_opacity(to)
+    };
+    if let Err(e) = shown.and_then(|()| s.layer.commit()) {
         s.failed("its opacity", &e);
     }
     s.note(PinEvent::Opacity {
         id: s.id.get(),
         percent,
     });
+}
+
+/// Back to 100 % size (about its centre) and full opacity, gliding (a middle click).
+pub(super) fn reset_view(hwnd: HWND, s: &PinState) {
+    s.zoom_held.set(0);
+    s.opacity_rest.set(0);
+    set_zoom(hwnd, s, 1.0, centre(window_rect(hwnd)), true);
+    set_opacity(s, 100, true);
+}
+
+/// The middle of `r`.
+pub(super) fn centre(r: Rect) -> Point {
+    Point {
+        x: (r.left + r.right) / 2,
+        y: (r.top + r.bottom) / 2,
+    }
+}
+
+/// Moves the pin `dx`, `dy` pixels (the arrow keys), keeping a part to grab on the desktop,
+/// its chrome with it.
+fn nudge(hwnd: HWND, s: &PinState, dx: i32, dy: i32) {
+    let r = window_rect(hwnd);
+    let desktop = snip_win::monitors()
+        .map(|l| l.virtual_bounds())
+        .unwrap_or(r);
+    let keep = dip_to_px(PIN_GRAB_DIP as f32, scale_of(hwnd));
+    let to = pin_clamp_drag(r.translate(dx, dy), desktop, keep);
+    if to == r {
+        return;
+    }
+    place(hwnd, s, to, false);
+    s.note(PinEvent::Moved {
+        id: s.id.get(),
+        rect: to,
+    });
+}
+
+/// The pin lets the mouse through to the windows under it (`on`), or takes it again: its
+/// window's style changes (layered and transparent: Windows skips it for every mouse
+/// message), its hover chrome goes, and its badge shows the state.
+pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
+    if s.closing.get() || s.through.replace(on) == on {
+        return;
+    }
+    set_click_through(hwnd, on);
+    if on {
+        cancel_hint(hwnd, s, true);
+        s.grab.set(None);
+        // SAFETY: releasing the mouse is harmless when this window does not hold it.
+        let _ = unsafe { ReleaseCapture() };
+        s.button_hot.set(false);
+        s.button_down.set(false);
+        if s.hovered.replace(false) {
+            s.note(PinEvent::HoverLeave(s.id.get()));
+        }
+    }
+    if let Some(c) = s.chrome.borrow().as_ref()
+        && let Err(e) = c.layer.click_through(on)
+    {
+        warn!("pin: cannot show its click-through: {e}");
+    }
+    sync_chrome(s);
+    s.commit("its click-through");
+    s.note(PinEvent::ClickThrough { id: s.id.get(), on });
 }
 
 /// After a display change: moves the pin onto the nearest monitor, at once, if too little
@@ -836,18 +981,24 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             start_close(hwnd, s);
             Some(LRESULT(0))
         }
-        WM_MOUSEWHEEL if !s.closing.get() => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if !s.closing.get() => {
+            // Every unit counts: a smooth wheel or a touchpad moves less than a notch. The
+            // thumb wheel's right and Shift+wheel's up make the pin more opaque; the wheel and
+            // Ctrl+wheel (a touchpad pinch comes as that) zoom.
             let delta = i32::from((wp.0 >> 16) as u16 as i16);
-            let rest = s.wheel_rest.get() + delta;
-            let notches = rest / WHEEL_DELTA;
-            s.wheel_rest.set(rest % WHEEL_DELTA);
-            if notches != 0 {
-                if wp.0 & MK_CONTROL != 0 {
-                    opacity_by(s, notches);
-                } else {
-                    zoom_by(hwnd, s, notches, screen_point(lp));
-                }
+            if msg == WM_MOUSEHWHEEL || wp.0 & MK_SHIFT != 0 {
+                let (percent, rest) =
+                    pin_opacity_wheel(s.opacity.get(), delta, s.opacity_rest.get());
+                s.opacity_rest.set(rest);
+                set_opacity(s, percent, false);
+            } else {
+                wheel_zoom(hwnd, s, delta, screen_point(lp));
             }
+            Some(LRESULT(0))
+        }
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK if !s.closing.get() => {
+            cancel_hint(hwnd, s, true);
+            reset_view(hwnd, s);
             Some(LRESULT(0))
         }
         WM_CONTEXTMENU if !s.closing.get() => {
@@ -867,8 +1018,23 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_KEYDOWN if !s.closing.get() => {
+            let vk = wp.0 as u16;
+            let step = if key_down(VK_SHIFT.0) {
+                NUDGE_PX.1
+            } else {
+                NUDGE_PX.0
+            };
+            let arrow = match vk {
+                v if v == VK_LEFT.0 => Some((-step, 0)),
+                v if v == VK_RIGHT.0 => Some((step, 0)),
+                v if v == VK_UP.0 => Some((0, -step)),
+                v if v == VK_DOWN.0 => Some((0, step)),
+                _ => None,
+            };
             if wp.0 == usize::from(VK_ESCAPE.0) {
                 start_close(hwnd, s);
+            } else if let Some((dx, dy)) = arrow.filter(|_| !key_down(VK_CONTROL.0)) {
+                nudge(hwnd, s, dx, dy);
             } else {
                 s.note(PinEvent::Key {
                     id,

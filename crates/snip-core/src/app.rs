@@ -5382,6 +5382,24 @@ impl App {
         self.pins.close_all();
     }
 
+    /// Brings back the last pin closed (the pin menu's and the tray menu's "Restore closed
+    /// pin", Ctrl+Shift+T on a pin): its PNG decoded off this thread, then shown where it
+    /// was, at its zoom and opacity, with a new pin's motion. Once: it is taken now.
+    pub fn restore_pin(&mut self) {
+        let Some(closed) = self.pins.take_closed() else {
+            return;
+        };
+        let png = Arc::clone(&closed.png);
+        self.decode_pin(png, move |app, bitmap| {
+            let Some(renderer) = app.renderer.clone() else {
+                return;
+            };
+            if let Err(e) = app.pins.restore(&renderer, &bitmap, closed) {
+                warn!("pin: cannot bring it back: {e}");
+            }
+        });
+    }
+
     /// Pins the capture of `region`, Quick markup's `drawing` painted in: the pin shows at
     /// once in the selection's place, its picture copied on the graphics card from the
     /// frozen monitors, under the overlay's closing windows. The picture is then read back
@@ -5582,8 +5600,13 @@ impl App {
                 }
             }
             PinEvent::ContextMenu { id, at } => self.open_pin_menu(id, at),
-            PinEvent::Key { id, vk, ctrl, .. } => {
-                if let Some(action) = pin_key(vk, ctrl) {
+            PinEvent::Key {
+                id,
+                vk,
+                ctrl,
+                shift,
+            } => {
+                if let Some(action) = pin_key(vk, ctrl, shift) {
                     self.on_pin_action(id, action);
                 }
             }
@@ -5595,6 +5618,7 @@ impl App {
             PinEvent::HoverLeave(_)
             | PinEvent::Focus { .. }
             | PinEvent::Moved { .. }
+            | PinEvent::ClickThrough { .. }
             | PinEvent::Closed(_) => {}
         }
     }
@@ -5607,6 +5631,7 @@ impl App {
         };
         let content = snip_render::TrayMenuContent {
             pin_opacity: Some(self.pins.opacity(id).unwrap_or(100)),
+            restore: self.pins.can_restore(),
             ..Default::default()
         };
         let mb = self.mailbox.clone();
@@ -5641,6 +5666,8 @@ impl App {
             PinAction::Opacity(percent) => self.pins.set_opacity(id, percent),
             PinAction::Close => self.pins.close(id),
             PinAction::CloseAll => self.close_all_pins(),
+            PinAction::ClickThrough => self.pins.set_click_through(id, true),
+            PinAction::Restore => self.restore_pin(),
             PinAction::Menu => {
                 if let Some(r) = self.pins.rect(id) {
                     self.open_pin_menu(
@@ -6131,6 +6158,8 @@ impl App {
         let mb = self.mailbox.clone();
         let mut content = crate::tray_menu::menu_content(&self.settings, self.paused);
         content.pins = self.pins.count();
+        content.click_through = self.pins.click_through_count();
+        content.restore = self.pins.can_restore();
         let opened = TrayMenuWindow::open(
             &overlay.renderer(),
             &self.tray_menu_slot,
@@ -6148,6 +6177,16 @@ impl App {
                     TrayItem::Quit => TrayCommand::Quit,
                     TrayItem::ClosePins => {
                         mb.send(Event::Call(Box::new(|app: &mut App| app.close_all_pins())));
+                        return;
+                    }
+                    TrayItem::EndClickThrough => {
+                        mb.send(Event::Call(Box::new(|app: &mut App| {
+                            app.pins.end_click_through();
+                        })));
+                        return;
+                    }
+                    TrayItem::RestorePin => {
+                        mb.send(Event::Call(Box::new(|app: &mut App| app.restore_pin())));
                         return;
                     }
                     // The pin menu's rows: never in the tray menu.
@@ -6897,6 +6936,10 @@ enum PinAction {
     CloseAll,
     /// Open the pin's menu (the menu key).
     Menu,
+    /// Let the mouse through the pin (its menu's "Click-through").
+    ClickThrough,
+    /// Bring back the last pin closed ("Restore closed pin", Ctrl+Shift+T).
+    Restore,
 }
 
 /// What the pin menu's row `item` does, with the menu's opacity `opacity` then.
@@ -6909,12 +6952,19 @@ fn pin_menu_action(item: TrayItem, opacity: Option<u8>) -> Option<PinAction> {
         TrayItem::PinOpacity => PinAction::Opacity(opacity?),
         TrayItem::PinClose => PinAction::Close,
         TrayItem::PinCloseAll | TrayItem::ClosePins => PinAction::CloseAll,
+        TrayItem::PinClickThrough => PinAction::ClickThrough,
+        TrayItem::RestorePin => PinAction::Restore,
         _ => return None,
     })
 }
 
-/// What key `vk` (with Ctrl or not) does on a focused pin; Esc it handles itself.
-fn pin_key(vk: u16, ctrl: bool) -> Option<PinAction> {
+/// What key `vk` (with Ctrl, Shift or not) does on a focused pin; Esc and the arrows it
+/// handles itself.
+fn pin_key(vk: u16, ctrl: bool, shift: bool) -> Option<PinAction> {
+    // T: Ctrl+Shift+T brings the last closed pin back, as a browser's closed tab.
+    if (vk, ctrl, shift) == (0x54, true, true) {
+        return Some(PinAction::Restore);
+    }
     Some(match (vk, ctrl) {
         // C, S; 0 and VK_NUMPAD0; VK_OEM_PLUS and VK_ADD; VK_OEM_MINUS and VK_SUBTRACT.
         (0x43, true) => PinAction::Copy,
@@ -8938,11 +8988,30 @@ enabled = false
             pin_menu_action(TrayItem::PinZoom100, None),
             Some(PinAction::Zoom100)
         );
+        assert_eq!(
+            pin_menu_action(TrayItem::PinClickThrough, None),
+            Some(PinAction::ClickThrough)
+        );
+        assert_eq!(
+            pin_menu_action(TrayItem::RestorePin, None),
+            Some(PinAction::Restore)
+        );
         assert_eq!(pin_menu_action(TrayItem::Settings, None), None);
-        assert_eq!(pin_key(u16::from(b'C'), true), Some(PinAction::Copy));
-        assert_eq!(pin_key(u16::from(b'S'), true), Some(PinAction::SaveAs));
-        assert_eq!(pin_key(u16::from(b'0'), true), Some(PinAction::Zoom100));
-        assert_eq!(pin_key(0xBB, true), Some(PinAction::ZoomBy(1)));
-        assert_eq!(pin_key(u16::from(b'C'), false), None);
+        assert_eq!(pin_key(u16::from(b'C'), true, false), Some(PinAction::Copy));
+        assert_eq!(
+            pin_key(u16::from(b'S'), true, false),
+            Some(PinAction::SaveAs)
+        );
+        assert_eq!(
+            pin_key(u16::from(b'0'), true, false),
+            Some(PinAction::Zoom100)
+        );
+        assert_eq!(pin_key(0xBB, true, false), Some(PinAction::ZoomBy(1)));
+        assert_eq!(
+            pin_key(u16::from(b'T'), true, true),
+            Some(PinAction::Restore)
+        );
+        assert_eq!(pin_key(u16::from(b'T'), true, false), None);
+        assert_eq!(pin_key(u16::from(b'C'), false, false), None);
     }
 }

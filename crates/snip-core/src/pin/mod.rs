@@ -6,12 +6,14 @@
 //! so pinning makes no trip to the processor. One hidden window waits ready
 //! ([`PinManager::prepare_spare`]), so a pin shows within a frame of the request.
 //!
-//! The pin's own input is handled by its window: a drag moves it, the wheel zooms around
-//! the pointer, Ctrl+wheel changes the opacity, a double-click or Esc closes it. What the
-//! rest of Facet may want to answer (the chrome, the menu) comes out of
-//! [`PinManager::take_events`] as [`PinEvent`]s; call it after each message, as Core's loop
-//! does. Pins do not survive a restart, are captured like any window and never touch the
-//! clipboard.
+//! The pin's own input is handled by its window: a drag moves it, the wheel (and Ctrl+wheel)
+//! zooms around the pointer, Shift+wheel and the thumb wheel change the opacity, a middle
+//! click resets both, the arrow keys nudge it, a double-click or Esc closes it. A pin can
+//! let the mouse through ([`PinManager::set_click_through`]); the last one closed can be
+//! brought back ([`PinManager::take_closed`], [`PinManager::restore`]). What the rest of
+//! Facet may want to answer (the chrome, the menu) comes out of [`PinManager::take_events`]
+//! as [`PinEvent`]s; call it after each message, as Core's loop does. Pins do not survive a
+//! restart, are captured like any window and never touch the clipboard.
 
 mod window;
 
@@ -90,7 +92,8 @@ pub enum PinEvent {
         /// Its window now.
         rect: Rect,
     },
-    /// Ctrl+wheel (or [`PinManager::set_opacity`]) set the pin's opacity, in percent.
+    /// Shift+wheel, the thumb wheel, a middle click (or [`PinManager::set_opacity`]) set
+    /// the pin's opacity, in percent.
     Opacity {
         /// The pin.
         id: PinId,
@@ -112,6 +115,14 @@ pub enum PinEvent {
         id: PinId,
         /// The pointer, in the pin's window.
         at: Point,
+    },
+    /// The pin lets the mouse through (`on`) or takes it again
+    /// ([`PinManager::set_click_through`]).
+    ClickThrough {
+        /// The pin.
+        id: PinId,
+        /// Whether it lets the mouse through now.
+        on: bool,
     },
     /// The pin started closing (double-click, Esc, [`PinManager::close`]): its chrome goes
     /// now. Its window fades out by itself.
@@ -150,6 +161,20 @@ impl Default for PinOptions {
     }
 }
 
+/// The last pin closed, kept so it can be brought back ([`PinManager::restore`]): its
+/// picture as a PNG (not on the graphics card), its window's place, its zoom and opacity.
+#[derive(Debug, Clone)]
+pub struct ClosedPin {
+    /// The picture.
+    pub png: Arc<Vec<u8>>,
+    /// Its window on the virtual desktop as it closed.
+    pub rect: Rect,
+    /// Its zoom (1.0 is 100 %).
+    pub zoom: f32,
+    /// Its opacity, in percent.
+    pub opacity: u8,
+}
+
 /// One pin.
 struct Pin {
     id: PinId,
@@ -177,6 +202,9 @@ pub struct PinManager {
     /// How many more times the hint may show, shared with the windows, which wait for the
     /// pointer to rest only while some are left.
     hints_left: Rc<Cell<u8>>,
+    /// The last pin closed, while it can come back: only the latest, never one whose PNG had
+    /// not come.
+    closed: Option<ClosedPin>,
     next_id: u64,
 }
 
@@ -197,6 +225,7 @@ impl PinManager {
             refill: false,
             failed: false,
             hints_left: Rc::new(Cell::new(0)),
+            closed: None,
             next_id: 1,
         }
     }
@@ -549,6 +578,7 @@ impl PinManager {
                     s.zoom.get(),
                     s.opacity.get(),
                     p.png.clone(),
+                    s.through.get(),
                 )
             })
             .collect();
@@ -558,7 +588,7 @@ impl PinManager {
         self.spare = None;
         let mut made = 0;
         let mut closed = Vec::new();
-        for (id, rect, zoom, opacity, png) in old {
+        for (id, rect, zoom, opacity, png, through) in old {
             let bitmap = png
                 .as_deref()
                 .and_then(|b| snip_output::encode::decode_png(b));
@@ -591,6 +621,9 @@ impl PinManager {
                 Ok(()) => {
                     if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
                         p.png = png;
+                        if through {
+                            window::click_through(p.window.hwnd, &p.window.state, true);
+                        }
                     }
                     made += 1;
                 }
@@ -701,7 +734,7 @@ impl PinManager {
                 y: (r.top + r.bottom) / 2,
             };
             let zoom = zoom.clamp(snip_geometry::PIN_MIN_ZOOM, snip_geometry::PIN_MAX_ZOOM);
-            window::set_zoom(p.window.hwnd, &p.window.state, zoom, centre);
+            window::set_zoom(p.window.hwnd, &p.window.state, zoom, centre, true);
         }
     }
 
@@ -721,8 +754,96 @@ impl PinManager {
     pub fn set_opacity(&self, id: PinId, percent: u8) {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
             let percent = percent.clamp(snip_geometry::PIN_MIN_OPACITY, 100);
-            window::set_opacity(&p.window.state, percent);
+            window::set_opacity(&p.window.state, percent, false);
         }
+    }
+
+    /// Back to 100 % size about its centre and full opacity, gliding (as a middle click).
+    pub fn reset_view(&self, id: PinId) {
+        if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
+            window::reset_view(p.window.hwnd, &p.window.state);
+        }
+    }
+
+    /// Has the pin let the mouse through to the windows under it (`on`), or take it again:
+    /// no hover, drag, wheel or click reaches it meanwhile, and its badge shows it.
+    /// [`PinEvent::ClickThrough`] follows when it changed.
+    pub fn set_click_through(&self, id: PinId, on: bool) {
+        if let Some(p) = self.find(id) {
+            window::click_through(p.window.hwnd, &p.window.state, on);
+        }
+    }
+
+    /// Whether the pin lets the mouse through.
+    pub fn is_click_through(&self, id: PinId) -> bool {
+        self.find(id).is_some_and(|p| p.window.state.through.get())
+    }
+
+    /// How many pins let the mouse through (the tray menu's "Turn off click-through (N)").
+    pub fn click_through_count(&self) -> usize {
+        self.pins
+            .iter()
+            .filter(|p| p.window.state.through.get() && !p.window.state.closing.get())
+            .count()
+    }
+
+    /// Every pin takes the mouse again.
+    pub fn end_click_through(&self) {
+        for p in &self.pins {
+            window::click_through(p.window.hwnd, &p.window.state, false);
+        }
+    }
+
+    /// Whether a closed pin can be brought back ([`PinManager::take_closed`]).
+    pub fn can_restore(&self) -> bool {
+        self.closed.is_some()
+    }
+
+    /// The last pin closed, taken (it can come back once): decode its PNG off the UI thread,
+    /// then [`PinManager::restore`] it.
+    pub fn take_closed(&mut self) -> Option<ClosedPin> {
+        self.closed.take()
+    }
+
+    /// Brings back the closed pin `closed` whose picture is `bitmap` (its PNG decoded): at its
+    /// place (moved onto a monitor if its own is gone), zoom and opacity, as a new pin with
+    /// the creation motion, its PNG kept.
+    pub fn restore(
+        &mut self,
+        renderer: &Renderer,
+        bitmap: &Bitmap,
+        closed: ClosedPin,
+    ) -> Result<PinId, WinError> {
+        let image = renderer.image(bitmap)?;
+        let size = image.size();
+        let region = Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: size.w as i32,
+            bottom: size.h as i32,
+        });
+        let id = PinId(self.next_id);
+        let look = Look {
+            at: Point {
+                x: closed.rect.left,
+                y: closed.rect.top,
+            },
+            zoom: closed
+                .zoom
+                .clamp(snip_geometry::PIN_MIN_ZOOM, snip_geometry::PIN_MAX_ZOOM),
+            opacity: closed.opacity.clamp(snip_geometry::PIN_MIN_OPACITY, 100),
+            grow_from: None,
+            lift: true,
+        };
+        let parts = [(&image, Point { x: 0, y: 0 })];
+        self.make(renderer, id, &parts, None, &region, &[], look)?;
+        self.next_id += 1;
+        if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+            p.png = Some(closed.png);
+            window::keep_on_screen(p.window.hwnd, &p.window.state);
+        }
+        info!(id = id.0, "pin: brought back");
+        Ok(id)
     }
 
     /// Has `follower` (a window of the pin's chrome, such as its ring and close
@@ -814,6 +935,15 @@ impl PinManager {
                 Note::Gone(id) => {
                     if let Some(at) = self.pins.iter().position(|p| p.id == id) {
                         let pin = self.pins.remove(at);
+                        // The latest closed, to bring back; one without its picture yet
+                        // cannot be, and an older one is not the latest.
+                        let s = &pin.window.state;
+                        self.closed = pin.png.clone().map(|png| ClosedPin {
+                            png,
+                            rect: pin.window.rect(),
+                            zoom: s.zoom.get(),
+                            opacity: s.opacity.get(),
+                        });
                         // A destroyed window is never reused.
                         if self.spare.is_none() && !pin.window.state.destroyed.get() {
                             pin.window.park();
@@ -829,8 +959,9 @@ impl PinManager {
     }
 }
 
-/// What a pin is made again from after a device loss: its id, window, zoom, opacity, PNG.
-type Rebuilt = (PinId, Rect, f32, u8, Option<Arc<Vec<u8>>>);
+/// What a pin is made again from after a device loss: its id, window, zoom, opacity, PNG,
+/// and whether it lets the mouse through.
+type Rebuilt = (PinId, Rect, f32, u8, Option<Arc<Vec<u8>>>, bool);
 
 /// The scale of the monitor under the middle of `rect`, where a window there takes its
 /// scale from.

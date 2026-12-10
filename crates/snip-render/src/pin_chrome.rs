@@ -37,9 +37,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionDevice,
-    IDCompositionEffectGroup, IDCompositionScaleTransform, IDCompositionSurface,
-    IDCompositionTarget, IDCompositionVisual,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionAnimation,
+    IDCompositionDevice, IDCompositionEffectGroup, IDCompositionMatrixTransform,
+    IDCompositionScaleTransform, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -51,7 +51,7 @@ use crate::controls::paint::{
 use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
 use crate::easing::{CubicCurve, CubicPiece, accelerate_curve, decelerate, open_curve};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
-use crate::pin_layer::{PinLayer, compositor_animation};
+use crate::pin_layer::{PinLayer, compositor_animation, lerp_animation};
 use crate::renderer::{Renderer, SurfaceLayer, win};
 
 /// The close button's side and its inset from the picture's top-right corner, in DIPs; on a
@@ -129,6 +129,10 @@ const BADGE_SHADOW: ShadowDip = (2.0, 2.5, [0x00, 0x00, 0x00, 0x59]);
 const BADGE_PAD_DIP: f32 = 11.0;
 /// Segoe Fluent Icons' Pin.
 const PIN_GLYPH: char = '\u{E718}';
+/// The badge's glyph on a click-through pin: TouchPointer, the clicks go through it.
+const THROUGH_GLYPH: char = '\u{E7C9}';
+/// The badge's opacity on a click-through pin: dimmed, as the pin no longer takes the mouse.
+const THROUGH_BADGE: f32 = 0.6;
 /// The badge lands from this scale, [`motion::FASTER_MS`] after the pin shows.
 const BADGE_FROM: f32 = 1.35;
 
@@ -421,12 +425,13 @@ fn badge_side(small: bool, scale_percent: u32) -> i32 {
 }
 
 /// Paints the pin badge's art, `side` pixels a side ([`badge_side`]), at `scale_percent`:
-/// a circle of `fill` in its middle with the Pin glyph in `ink`, the small one with
-/// `small`; with `depth`, a dark hairline round it and a soft shadow under it.
+/// a circle of `fill` in its middle with the Pin glyph (with `through`, the click-through
+/// one) in `ink`, the small one with `small`; with `depth`, a dark hairline round it and a
+/// soft shadow under it.
 pub(crate) fn paint_badge_art(
     p: &mut Painter<'_>,
     side: i32,
-    small: bool,
+    (small, through): (bool, bool),
     (fill, ink): ([u8; 4], [u8; 4]),
     depth: bool,
     scale_percent: u32,
@@ -456,7 +461,8 @@ pub(crate) fn paint_badge_art(
         weight: 400,
         align: TextAlign::Center,
     };
-    glyph(p, PIN_GLYPH, circle, &style, ink);
+    let mark = if through { THROUGH_GLYPH } else { PIN_GLYPH };
+    glyph(p, mark, circle, &style, ink);
 }
 
 /// The colour of the glyph on the pin's badge over `accent` (premultiplied BGRA): black or
@@ -728,29 +734,44 @@ impl ChromeLook {
 type RingKey = ([u8; 4], [u8; 4], bool);
 
 /// A nine-slice: eight visuals that show one small picture round the pin, clipped and
-/// stretched ([`frame_slices`]), and the art the picture was painted for.
+/// stretched ([`frame_slices`]), each through its own transform (set in place, or played
+/// as the pin's zoom glides, [`PinChrome::glide`]), and the art the picture was painted for.
 struct Nine {
     parts: [IDCompositionVisual; 8],
+    transforms: [IDCompositionMatrixTransform; 8],
     art: Cell<Option<FrameArt>>,
 }
 
 impl Nine {
-    /// Eight new visuals, children of `parent`.
+    /// Eight new visuals, children of `parent`, each with its transform.
     fn new(
         device: &IDCompositionDevice,
         parent: &IDCompositionVisual,
     ) -> windows::core::Result<Nine> {
+        let part =
+            || -> windows::core::Result<(IDCompositionVisual, IDCompositionMatrixTransform)> {
+                let v = child(device, parent)?;
+                // SAFETY: plain calls on live objects of one device, on this thread.
+                let t = unsafe {
+                    let t = device.CreateMatrixTransform()?;
+                    v.SetTransform(&t)?;
+                    t
+                };
+                Ok((v, t))
+            };
+        let made = [
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+            part()?,
+        ];
         Ok(Nine {
-            parts: [
-                child(device, parent)?,
-                child(device, parent)?,
-                child(device, parent)?,
-                child(device, parent)?,
-                child(device, parent)?,
-                child(device, parent)?,
-                child(device, parent)?,
-                child(device, parent)?,
-            ],
+            parts: made.clone().map(|(v, _)| v),
+            transforms: made.map(|(_, t)| t),
             art: Cell::new(None),
         })
     }
@@ -897,9 +918,11 @@ pub struct PinChrome {
     badge_place: IDCompositionVisual,
     badge: Fade,
     badge_scale: IDCompositionScaleTransform,
-    badge_looks: RefCell<Option<[IDCompositionSurface; 2]>>,
-    /// Which look the badge shows (small), once it shows one.
-    badge_small: Cell<Option<bool>>,
+    badge_looks: RefCell<Option<[IDCompositionSurface; 4]>>,
+    /// Which look the badge shows ([`PinChrome::badge_look`]), once it shows one.
+    badge_shown: Cell<Option<usize>>,
+    /// The pin lets the mouse through: its badge shows the click-through glyph, dimmed.
+    through: Cell<bool>,
     /// The button: its rest look under a fade, its hover and pressed looks over it, each
     /// under its own.
     button: Fade,
@@ -969,7 +992,8 @@ impl Renderer {
             badge_place: b.badge_place,
             badge_scale: b.badge_scale,
             badge_looks: RefCell::new(None),
-            badge_small: Cell::new(None),
+            badge_shown: Cell::new(None),
+            through: Cell::new(false),
             looks: b.looks,
             label_text: RefCell::new(String::new()),
             label_size: Cell::new(Size::default()),
@@ -1105,6 +1129,10 @@ impl PinChrome {
     /// or without `lift` (a pin made again after a device loss), all at rest at once.
     pub fn pinned(&self, lift: bool) -> Result<(), WinError> {
         let look = self.look.get();
+        // A new pin takes the mouse.
+        if self.through.replace(false) {
+            self.place()?;
+        }
         self.glow_fade.set_now(0.0)?;
         self.up_fade.set_now(0.0)?;
         self.hint.set_now(0.0)?;
@@ -1141,6 +1169,124 @@ impl PinChrome {
         let late = motion::FASTER_MS as f64 / 1000.0;
         self.badge.play(&self.device, delayed(open.clone(), late))?;
         scale_to(Some(&delayed(open.lerp(BADGE_FROM, 1.0), late)))
+    }
+
+    /// The pin lets the mouse through (`on`) or takes it again: its badge lands again, as
+    /// on a new pin, with the click-through glyph and dimmed to [`THROUGH_BADGE`], or with
+    /// the Pin glyph at full strength, over [`LIFT_MS`] on the open curve, played by the
+    /// compositor from the next commit (at once with animations off).
+    pub fn click_through(&self, on: bool) -> Result<(), WinError> {
+        if self.through.replace(on) == on {
+            return Ok(());
+        }
+        self.place()?;
+        let target = if on { THROUGH_BADGE } else { 1.0 };
+        let run = |scale: Option<IDCompositionAnimation>| -> windows::core::Result<()> {
+            // SAFETY: plain calls on live objects of one device; the animation is copied.
+            unsafe {
+                match scale {
+                    Some(a) => {
+                        self.badge_scale.SetScaleX(&a)?;
+                        self.badge_scale.SetScaleY(&a)
+                    }
+                    None => {
+                        self.badge_scale.SetScaleX2(1.0)?;
+                        self.badge_scale.SetScaleY2(1.0)
+                    }
+                }
+            }
+        };
+        if !self.look.get().animate {
+            self.badge.set_now(target)?;
+            return run(None).map_err(win("render: pin badge"));
+        }
+        let open = open_curve(LIFT_MS as f64 / 1000.0);
+        self.badge.play(&self.device, open.lerp(0.0, target))?;
+        let scale = compositor_animation(&self.device, &open.lerp(BADGE_FROM, 1.0))
+            .map_err(win("render: pin badge"))?;
+        run(Some(scale)).map_err(win("render: pin badge"))
+    }
+
+    /// Which of the badge's four looks shows ([`PinChrome::paint_rings`]): the large or
+    /// the small (`small`), each with the Pin glyph or, on a click-through pin, its own.
+    fn badge_look(&self, small: bool) -> usize {
+        usize::from(small) + 2 * usize::from(self.through.get())
+    }
+
+    /// The pin's zoom glides from a pin of `from` pixels (as it shows now) to the size the
+    /// chrome is laid out for ([`PinChrome::layout`], called first), on `unit` (0 to 1, the
+    /// picture's own curve): the frame's slices and the close button follow the picture's
+    /// edges all the way, played by the compositor from the next commit. Along an axis too
+    /// short at either end for a slice's stretch, the frame is at its end at once.
+    pub(crate) fn glide(&self, from: Size, unit: &CubicCurve) -> Result<(), WinError> {
+        let to = self.pin.get();
+        let animation = |a: f32, b: f32| lerp_animation(&self.device, unit, a, b);
+        let run = || -> windows::core::Result<()> {
+            for nine in [&self.rest, &self.up, &self.glow, &self.ring, &self.lift] {
+                let Some(art) = nine.art.get() else { continue };
+                // Along one axis: the middle span's stretch and offset and the last span's
+                // offset, which alone change with the pin's length.
+                let axis = |a: u32, b: u32| -> windows::core::Result<Option<[IDCompositionAnimation; 3]>> {
+                    let (a, b) = (a as i32, b as i32);
+                    if a == b || a <= 2 * art.inner || b <= 2 * art.inner {
+                        return Ok(None);
+                    }
+                    let (fa, fb) = (frame_axis(art, a), frame_axis(art, b));
+                    Ok(Some([
+                        animation(fa[1].2, fb[1].2)?,
+                        animation(fa[1].3, fb[1].3)?,
+                        animation(fa[2].3, fb[2].3)?,
+                    ]))
+                };
+                let (xs, ys) = (axis(from.w, to.w)?, axis(from.h, to.h)?);
+                let cells = (0..3)
+                    .flat_map(|row| (0..3).map(move |col| (row, col)))
+                    .filter(|&cell| cell != (1, 1));
+                for (t, (row, col)) in nine.transforms.iter().zip(cells) {
+                    // SAFETY: plain calls on live objects of one device; the animations
+                    // are copied. Elements by row and column: (0, 0) the x stretch, (1, 1)
+                    // the y stretch, (2, 0) and (2, 1) the offset.
+                    unsafe {
+                        if let Some(x) = &xs {
+                            match col {
+                                1 => {
+                                    t.SetMatrixElement(0, 0, &x[0])?;
+                                    t.SetMatrixElement(2, 0, &x[1])?;
+                                }
+                                2 => t.SetMatrixElement(2, 0, &x[2])?,
+                                _ => {}
+                            }
+                        }
+                        if let Some(y) = &ys {
+                            match row {
+                                1 => {
+                                    t.SetMatrixElement(1, 1, &y[0])?;
+                                    t.SetMatrixElement(2, 1, &y[1])?;
+                                }
+                                2 => t.SetMatrixElement(2, 1, &y[2])?,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            // The close button's looks, by their left edge (the same size at both ends).
+            let scale = self.scale.get();
+            let (a, b) = (
+                pin_close_button(from, scale).left,
+                pin_close_button(to, scale).left,
+            );
+            if a != b && is_small(from, scale) == is_small(to, scale) {
+                let m = self.margin.get() as f32;
+                let x = animation(m + a as f32, m + b as f32)?;
+                for v in &self.looks {
+                    // SAFETY: a plain call on a live visual; the animation is copied.
+                    unsafe { v.SetOffsetX(&x)? };
+                }
+            }
+            Ok(())
+        };
+        run().map_err(win("render: pin chrome glide"))
     }
 
     /// The close button is under the pointer (`hot`) and held (`pressed`): its looks blend
@@ -1246,16 +1392,20 @@ impl PinChrome {
                 self.badge_scale.SetCenterX2(half)?;
                 self.badge_scale.SetCenterY2(half)?;
             }
-            if self.badge_small.get() != Some(small)
+            let shown = self.badge_look(small);
+            if self.badge_shown.get() != Some(shown)
                 && let Some(looks) = self.badge_looks.borrow().as_ref()
             {
                 // SAFETY: a surface of this device into a live visual of it.
-                unsafe { self.badge.visual.SetContent(&looks[usize::from(small)])? };
-                self.badge_small.set(Some(small));
+                unsafe { self.badge.visual.SetContent(&looks[shown])? };
+                self.badge_shown.set(Some(shown));
             }
             for nine in [&self.rest, &self.up, &self.glow, &self.ring, &self.lift] {
                 let Some(art) = nine.art.get() else { continue };
-                for (visual, part) in nine.parts.iter().zip(frame_slices(art, pin)) {
+                let slices = frame_slices(art, pin);
+                for ((visual, transform), part) in
+                    nine.parts.iter().zip(&nine.transforms).zip(slices)
+                {
                     let mut matrix = D2D1_BRUSH_PROPERTIES::default().transform;
                     matrix.M11 = part.scale.0;
                     matrix.M22 = part.scale.1;
@@ -1267,11 +1417,12 @@ impl PinChrome {
                         right: part.clip.right,
                         bottom: part.clip.bottom,
                     };
-                    // SAFETY: plain values into a live visual of one device. The clip is in
-                    // the visual's own pixels: its transform moves it with the content.
+                    // SAFETY: plain values into a live visual and its transform, of one
+                    // device. The clip is in the visual's own pixels: its transform moves it
+                    // with the content. A static matrix ends a glide's animation.
                     unsafe {
                         visual.SetClip2(&clip)?;
-                        visual.SetTransform2(&matrix)?;
+                        transform.SetMatrix(&matrix)?;
                     }
                 }
             }
@@ -1441,20 +1592,33 @@ impl PinChrome {
             }
         })?;
         let colours = (look.accent, look.on_accent);
-        let badge = |small: bool| -> Result<IDCompositionSurface, WinError> {
+        let badge = |small: bool, through: bool| -> Result<IDCompositionSurface, WinError> {
             let side = badge_side(small, scale);
             let size = Size {
                 w: side as u32,
                 h: side as u32,
             };
             self.paint_surface(renderer, &self.badge.visual, size, |p| {
-                paint_badge_art(p, side, small, colours, !look.high_contrast, scale);
+                paint_badge_art(
+                    p,
+                    side,
+                    (small, through),
+                    colours,
+                    !look.high_contrast,
+                    scale,
+                );
             })
         };
-        let looks = [badge(false)?, badge(true)?];
+        // In the order of [`PinChrome::badge_look`].
+        let looks = [
+            badge(false, false)?,
+            badge(true, false)?,
+            badge(false, true)?,
+            badge(true, true)?,
+        ];
         self.badge_looks.replace(Some(looks));
         // The look to show is set again by the next placing.
-        self.badge_small.set(None);
+        self.badge_shown.set(None);
         self.ring_painted.set(Some((scale, look.ring_key())));
         Ok(())
     }
@@ -1767,7 +1931,7 @@ mod tests {
         ] {
             let side = badge_side(small, scale);
             let px = painted(side, |p| {
-                paint_badge_art(p, side, small, (accent, ink), depth, scale);
+                paint_badge_art(p, side, (small, false), (accent, ink), depth, scale);
             });
             let diameter = if small { 16.0 } else { 22.0 };
             let r = (diameter / 2.0 * scale as f32 / 100.0) as i32;

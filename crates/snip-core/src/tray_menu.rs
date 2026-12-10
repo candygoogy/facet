@@ -99,6 +99,8 @@ pub(crate) fn menu_content(settings: &Settings, paused: bool) -> TrayMenuContent
         text_keys: keys.text,
         pins: 0,
         pin_opacity: None,
+        click_through: 0,
+        restore: false,
     }
 }
 
@@ -1047,7 +1049,10 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
                 | TrayItem::PinEdit
                 | TrayItem::PinZoom100
                 | TrayItem::PinClose
-                | TrayItem::PinCloseAll => inner.leave(),
+                | TrayItem::PinCloseAll
+                | TrayItem::PinClickThrough
+                | TrayItem::RestorePin
+                | TrayItem::EndClickThrough => inner.leave(),
             }
             out.picked = Some((item, inner.menu.pin_opacity()));
         }
