@@ -26,12 +26,13 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-    IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteFontCollection,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{BOOL, HSTRING, w};
@@ -137,6 +138,8 @@ struct LayoutKey {
     fit: Option<Fit>,
     /// The box's width and height (as `f32` bits).
     max: [u32; 2],
+    /// Digits in tabular figures ([`Painter::text_tabular`]).
+    tabular: bool,
 }
 
 /// A geometry kept by [`Painter::geometry`]: what made it, as numbers (`f32` bits).
@@ -250,8 +253,22 @@ impl SharedFormats {
         s: &str,
         style: &TextStyle,
         fit: Option<Fit>,
+        max: (f32, f32),
+        passing: bool,
+    ) -> Result<IDWriteTextLayout, WinError> {
+        self.layout_in(s, style, fit, max, passing, false)
+    }
+
+    /// [`SharedFormats::layout`], its digits in tabular figures (OpenType `tnum`, all as
+    /// wide as "0") when `tabular`.
+    pub(crate) fn layout_in(
+        &mut self,
+        s: &str,
+        style: &TextStyle,
+        fit: Option<Fit>,
         (max_w, max_h): (f32, f32),
         passing: bool,
+        tabular: bool,
     ) -> Result<IDWriteTextLayout, WinError> {
         let max = [max_w.to_bits(), max_h.to_bits()];
         self.tick = self.tick.wrapping_add(1);
@@ -261,9 +278,9 @@ impl SharedFormats {
         } else {
             (&mut self.layouts, LAYOUTS)
         };
-        let found = list
-            .iter()
-            .position(|(k, _, _)| k.text == s && k.style == *style && k.fit == fit && k.max == max);
+        let found = list.iter().position(|(k, _, _)| {
+            k.text == s && k.style == *style && k.fit == fit && k.max == max && k.tabular == tabular
+        });
         if let Some(i) = found {
             list[i].2 = now_tick;
             return Ok(list[i].1.clone());
@@ -288,6 +305,24 @@ impl SharedFormats {
         // SAFETY: `wide` and `format` outlive the call that reads them.
         let layout = unsafe { self.dwrite.CreateTextLayout(wide, &format, max_w, max_h) }
             .map_err(win("render: CreateTextLayout"))?;
+        if tabular {
+            let feature = DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            };
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: wide.len() as u32,
+            };
+            // SAFETY: the typography lives until the layout has taken it.
+            unsafe {
+                self.dwrite.CreateTypography().and_then(|typography| {
+                    typography.AddFontFeature(feature)?;
+                    layout.SetTypography(&typography, range)
+                })
+            }
+            .map_err(win("render: tabular figures"))?;
+        }
         let list = if passing {
             &mut self.passing
         } else {
@@ -298,6 +333,7 @@ impl SharedFormats {
             style: *style,
             fit,
             max,
+            tabular,
         };
         let entry = (key, layout.clone(), now_tick);
         if list.len() >= keep {
@@ -594,8 +630,11 @@ impl FormatCache {
         fit: Option<Fit>,
         max: (f32, f32),
         passing: bool,
+        tabular: bool,
     ) -> Result<IDWriteTextLayout, WinError> {
-        self.shared.borrow_mut().layout(s, style, fit, max, passing)
+        self.shared
+            .borrow_mut()
+            .layout_in(s, style, fit, max, passing, tabular)
     }
 
     /// Cached two-stop linear gradient brush for `(top, bottom)`.
@@ -1945,18 +1984,25 @@ impl<'a> Painter<'a> {
     /// same text in the same style and box costs only its drawing the next time. Text
     /// wholly outside the clip is skipped.
     pub fn text(&mut self, s: &str, r: RectF, style: &TextStyle, bgra: [u8; 4]) {
-        self.draw_text(s, r, style, None, bgra, false);
+        self.draw_text(s, r, style, None, bgra, (false, false));
+    }
+
+    /// [`Painter::text`] with its digits in tabular figures (OpenType `tnum`), all as wide
+    /// as "0", so a number that changes (a zoom percentage) does not shift sideways.
+    pub fn text_tabular(&mut self, s: &str, r: RectF, style: &TextStyle, bgra: [u8; 4]) {
+        self.draw_text(s, r, style, None, bgra, (false, true));
     }
 
     /// [`Painter::text`] for a text that changes from frame to frame, such as the size
     /// label's or the lens's "x, y": its layout is kept apart, among a few, so the values a
     /// drag passes through never push out the layouts of the labels around it.
     pub(crate) fn text_passing(&mut self, s: &str, r: RectF, style: &TextStyle, bgra: [u8; 4]) {
-        self.draw_text(s, r, style, None, bgra, true);
+        self.draw_text(s, r, style, None, bgra, (true, false));
     }
 
     /// Draws `s` laid out in `r`: on one line (`fit` `None`) or as [`Painter::text_lines`];
-    /// its layout kept as [`Painter::text_passing`]'s when `passing`.
+    /// its layout kept as [`Painter::text_passing`]'s when `passing`, its digits tabular
+    /// when `tabular`.
     fn draw_text(
         &mut self,
         s: &str,
@@ -1964,14 +2010,14 @@ impl<'a> Painter<'a> {
         style: &TextStyle,
         fit: Option<Fit>,
         bgra: [u8; 4],
-        passing: bool,
+        (passing, tabular): (bool, bool),
     ) {
         // Glyphs may reach a little past their box (overhangs, accents).
         if !self.visible(r.grow(style.size)) {
             return;
         }
         let size = (r.right - r.left, r.bottom - r.top);
-        let Some(layout) = self.layout_of(s, style, fit, size, passing) else {
+        let Some(layout) = self.layout_of(s, style, fit, size, (passing, tabular)) else {
             return;
         };
         self.set_color(bgra);
@@ -1999,7 +2045,7 @@ impl<'a> Painter<'a> {
         max_w: f32,
         max_h: f32,
     ) -> Option<IDWriteTextLayout> {
-        self.layout_of(s, style, None, (max_w, max_h), false)
+        self.layout_of(s, style, None, (max_w, max_h), (false, false))
     }
 
     fn layout_of(
@@ -2008,10 +2054,14 @@ impl<'a> Painter<'a> {
         style: &TextStyle,
         fit: Option<Fit>,
         (max_w, max_h): (f32, f32),
-        passing: bool,
+        (passing, tabular): (bool, bool),
     ) -> Option<IDWriteTextLayout> {
         let size = (max_w.max(0.0), max_h.max(0.0));
-        let made = self.target.res.formats.layout(s, style, fit, size, passing);
+        let made = self
+            .target
+            .res
+            .formats
+            .layout(s, style, fit, size, passing, tabular);
         match made {
             Ok(layout) => Some(layout),
             Err(e) => {
@@ -2041,7 +2091,7 @@ impl<'a> Painter<'a> {
             style,
             Some((lines, line_height.to_bits())),
             bgra,
-            false,
+            (false, false),
         );
     }
 
@@ -2393,7 +2443,7 @@ impl<'a> Painter<'a> {
         let line = style.size * 1.5;
         let fit = Some((lines, line.to_bits()));
         let box_size = (max_w, line * f32::from(lines));
-        let Some(layout) = self.layout_of(s, style, fit, box_size, false) else {
+        let Some(layout) = self.layout_of(s, style, fit, box_size, (false, false)) else {
             return 1;
         };
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
@@ -2488,6 +2538,27 @@ mod tests {
             p.text_layout("Copy", &STYLE, 40.0, 20.0).unwrap().as_raw(),
             copy
         );
+        p.finish().unwrap();
+    }
+
+    /// Tabular figures make every digit as wide as "0" (Segoe UI Variable's "1" is
+    /// narrower by default), so "111%" and "100%" lay out equally wide.
+    #[test]
+    fn tabular_digits_are_all_as_wide_as_zero() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut t = r.offscreen(Size { w: 8, h: 8 }).unwrap();
+        let mut p = t.begin().unwrap();
+        let mut width = |s: &str, tabular: bool| {
+            let layout = p
+                .layout_of(s, &STYLE, None, (400.0, 40.0), (false, tabular))
+                .unwrap();
+            let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            // SAFETY: `m` is a live local the call fills in.
+            unsafe { layout.GetMetrics(&mut m) }.unwrap();
+            m.widthIncludingTrailingWhitespace
+        };
+        assert!(width("111%", false) < width("100%", false));
+        assert_eq!(width("111%", true), width("100%", true));
         p.finish().unwrap();
     }
 

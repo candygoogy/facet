@@ -75,8 +75,9 @@ pub use controls::{
     hint_text_width, lens, magnifier, markup_toolbar, menu_keys, paint_bar, paint_bar_with,
     paint_canvas, paint_chip, paint_chip_with, paint_command_row, paint_crop, paint_flyout,
     paint_flyout_with, paint_key_tips, paint_magnifier, paint_picture_edge, paint_text_layer,
-    paint_text_layer_faded, paint_tooltip, paint_tooltip_with, place_qr_row, place_toolbar,
-    position_text, qr_chip, quick_leave, selection_strip, text_menu, tooltip_above, tooltip_for,
+    paint_text_layer_faded, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, place_qr_row,
+    place_toolbar, position_text, qr_chip, quick_leave, selection_strip, text_menu, tooltip_above,
+    tooltip_for,
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
