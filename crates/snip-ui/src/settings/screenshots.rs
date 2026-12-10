@@ -288,6 +288,19 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .description("Play Windows\u{2019} notification sound on copy")
         .into_any_element(),
     );
+    out.push(
+        switch_card(
+            model,
+            "screenshots.pins",
+            "Pin to screen",
+            |s| s.screenshots.pins,
+            |s, v| s.screenshots.pins = v,
+            cx,
+        )
+        .icon(glyph::PIN)
+        .description("Keep screenshots on top of other windows. Off closes open pins")
+        .into_any_element(),
+    );
     out.push(section_header("Editor", false, cx));
     out.push(
         switch_card(

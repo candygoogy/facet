@@ -145,9 +145,21 @@ fn open_hiding(
     store: SettingsStore,
     hide: Option<Arc<dyn Hide>>,
 ) -> &mut VisualTestContext {
+    open_with(cx, core, store, hide, false)
+}
+
+/// [`open_hiding`], the clipboard holding a picture (`picture`) or not: the user's own
+/// clipboard is never looked at.
+fn open_with(
+    cx: &mut TestAppContext,
+    core: Arc<dyn CoreLink>,
+    store: SettingsStore,
+    hide: Option<Arc<dyn Hide>>,
+    picture: bool,
+) -> &mut VisualTestContext {
     cx.update(snip_ui::init_keyboard);
     let (_, cx) = cx.add_window_view(move |window, cx| {
-        let home = Home::new(core, store, |_, _| {}, window, cx);
+        let home = Home::new(core, store, |_, _| {}, window, cx).clipboard_with(move || picture);
         match hide {
             Some(hide) => home.hide_with(hide),
             None => home,
@@ -387,6 +399,39 @@ fn new_options_offer_only_the_actions_that_are_on(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds(home::NEW_SCREENSHOT_SELECTOR).is_some());
     assert!(cx.debug_bounds(home::NEW_RECORDING_SELECTOR).is_none());
     assert!(cx.debug_bounds(home::TEXT_EXTRACTOR_SELECTOR).is_none());
+}
+
+/// Pin from clipboard, in New's options while Pin to screen is on: greyed while the
+/// clipboard holds no picture (a click sends nothing); with one, a click sends
+/// `PinClipboard` and the window stays. With Pin to screen off the row is gone.
+#[gpui::test]
+fn pin_from_clipboard_is_offered_with_pins_on_and_a_picture(cx: &mut TestAppContext) {
+    for (picture, pins) in [(false, true), (true, true), (true, false)] {
+        let core = FakeCore::start();
+        let store = settings_with(
+            &format!("pin-clipboard-{picture}-{pins}"),
+            &format!("[screenshots]\npins = {pins}\n"),
+        );
+        let cx = open_with(cx, core.link(), store, None, picture);
+        let chevron = cx
+            .debug_bounds(home::NEW_OPTIONS_SELECTOR)
+            .expect("New's chevron");
+        click(cx, chevron);
+        let row = cx.debug_bounds(home::PIN_CLIPBOARD_SELECTOR);
+        if !pins {
+            assert!(row.is_none(), "no row while Pin to screen is off");
+            continue;
+        }
+        let windows = cx.windows().len();
+        cx.simulate_click(
+            row.expect("a Pin from clipboard row").center(),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let pinned = core.seen().contains(&Request::PinClipboard);
+        assert_eq!(pinned, picture, "sent only with a picture");
+        assert_eq!(cx.windows().len(), windows, "the window stays");
+    }
 }
 
 /// New recording, from New's options while recording is on: the window goes, then

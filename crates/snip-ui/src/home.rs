@@ -9,14 +9,16 @@
 //! Labels are Snipping Tool's.
 //!
 //! New's chevron opens "New screenshot options" (Snipping Tool's "New snip options"): the actions,
-//! New screenshot, New recording (while recording is on) and Text extractor (while text
-//! recognition is on), each with its keys, as the tray menu lists them. "…" holds the tray's
-//! Shortcuts switch and Quit; the gear opens Settings. While snip's shortcuts are paused an
+//! New screenshot, New recording (while recording is on), Text extractor (while text
+//! recognition is on) and Pin from clipboard (while Pin to screen is on; greyed unless the
+//! clipboard holds a picture as the menu opens), each with its keys, as the tray menu lists
+//! them. "…" holds the tray's Shortcuts switch and Quit; the gear opens Settings. While snip's shortcuts are paused an
 //! InfoBar says so, with Resume. Each time the window becomes the active one it reads the
 //! settings file again and asks Core's state, so keys or a pause changed in the settings
 //! window meanwhile show here too.
 //!
-//! New (and each action of its options) takes the window out of the picture first (cloaked,
+//! New (and each capture of its options; Pin from clipboard leaves the window open, the pin
+//! showing over it) takes the window out of the picture first (cloaked,
 //! one compositor pass later, or closed and [`HIDE_WAIT`] later when it can't be cloaked),
 //! sends the request to Core, closes the window and ends the program unless another of its
 //! windows is open (New closes the home window). The window starts
@@ -100,6 +102,9 @@ pub const NEW_SCREENSHOT: &str = "New screenshot";
 pub const NEW_RECORDING: &str = "New recording";
 /// New's options: the Text extractor; offered while text recognition is on.
 pub const TEXT_EXTRACTOR: &str = "Text extractor";
+/// New's options: pins the clipboard's picture; offered while Pin to screen is on, and
+/// enabled while the clipboard holds a picture.
+pub const PIN_CLIPBOARD: &str = "Pin from clipboard";
 /// "…": the switch that pauses snip's shortcuts or resumes them, as the tray's.
 pub const SHORTCUTS: &str = "Shortcuts";
 /// The gear that opens the settings window (`SettingsButton`): its tooltip and name.
@@ -213,6 +218,8 @@ pub const NEW_SCREENSHOT_SELECTOR: &str = "home-new-screenshot";
 pub const NEW_RECORDING_SELECTOR: &str = "home-new-recording";
 /// See [`NEW_OPTIONS_SELECTOR`].
 pub const TEXT_EXTRACTOR_SELECTOR: &str = "home-text-extractor";
+/// See [`NEW_OPTIONS_SELECTOR`].
+pub const PIN_CLIPBOARD_SELECTOR: &str = "home-pin-clipboard";
 /// See [`NEW_SELECTOR`]: the Shortcuts switch in "…".
 pub const SHORTCUTS_SELECTOR: &str = "home-shortcuts";
 /// See [`NEW_SELECTOR`]: the modes' segmented control.
@@ -300,6 +307,10 @@ pub struct Home {
     recording: bool,
     /// Text recognition is on: New's options offer the Text extractor.
     text: bool,
+    /// Pin to screen is on: New's options offer Pin from clipboard.
+    pins: bool,
+    /// Whether the clipboard holds a picture, asked as New's options open.
+    clipboard: Rc<dyn Fn() -> bool>,
     /// The keys New's options show beside each action.
     menu_keys: MenuKeys,
     new_focus: FocusHandle,
@@ -387,6 +398,8 @@ impl Home {
             open_settings: Rc::new(open_settings),
             recording: false,
             text: false,
+            pins: true,
+            clipboard: Rc::new(snip_win::clipboard_has_picture),
             menu_keys: MenuKeys::default(),
             new_focus,
             more_focus: cx.focus_handle().tab_stop(true),
@@ -421,11 +434,19 @@ impl Home {
         self
     }
 
+    /// Asks `has_picture` instead of the clipboard whether it holds a picture (tests, which
+    /// never look at the user's clipboard).
+    pub fn clipboard_with(mut self, has_picture: impl Fn() -> bool + 'static) -> Home {
+        self.clipboard = Rc::new(has_picture);
+        self
+    }
+
     /// Takes what the window shows from the settings.
     fn show_settings(&mut self, cx: &mut Context<Self>) {
         let s = self.store.get();
         self.recording = s.recording_offered();
         self.text = s.text.enabled;
+        self.pins = s.screenshots.pins;
         self.menu_keys = s.shortcuts.menu_keys();
         self.remembered = s.screenshots.mode;
         let shown = self.shown_mode();
@@ -584,6 +605,32 @@ impl Home {
     /// Text extractor.
     fn extract_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave(Request::TextExtractor, window, cx);
+    }
+
+    /// Pin from clipboard: sent to Core (started if need be); the window stays, and the pin
+    /// shows over it. Without Core the window says so.
+    fn pin_clipboard(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        cx.spawn(async move |home, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn(async move {
+                    core.start_if_needed()
+                        .then(|| core.send(Request::PinClipboard))
+                })
+                .await;
+            match sent {
+                None => {
+                    let _ = home.update(cx, |home, cx| home.change(|home| home.down = true, cx));
+                }
+                Some(Ok(Reply::Refused { reason })) => {
+                    warn!("home: Core refused PinClipboard: {reason}");
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => warn!("home: PinClipboard not sent: {e:?}"),
+            }
+        })
+        .detach();
     }
 
     /// Makes sure Core runs, then closes the window and sends `request` once it is gone.
@@ -770,6 +817,8 @@ impl Home {
         let offer = Offer {
             recording: self.recording,
             text: self.text,
+            pins: self.pins,
+            clipboard: Rc::clone(&self.clipboard),
             keys: self.menu_keys.clone(),
             paused: self.paused == Some(true),
         };
@@ -1302,6 +1351,10 @@ fn countdown_line(secs: u8, step: CountdownStep) -> AnyElement {
 struct Offer {
     recording: bool,
     text: bool,
+    /// Pin to screen is on: Pin from clipboard is offered.
+    pins: bool,
+    /// Whether the clipboard holds a picture: Pin from clipboard is enabled.
+    clipboard: Rc<dyn Fn() -> bool>,
     keys: MenuKeys,
     paused: bool,
 }
@@ -1318,8 +1371,9 @@ type ActionRow<'a> = (
     Act,
 );
 
-/// New's options: New screenshot, New recording (while recording is on) and Text extractor
-/// (while text recognition is on), each with its keys, as the tray menu has them.
+/// New's options: New screenshot, New recording (while recording is on), Text extractor
+/// (while text recognition is on) and Pin from clipboard (while Pin to screen is on, greyed
+/// while the clipboard holds no picture), each with its keys, as the tray menu has them.
 fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry> {
     let rows: [ActionRow<'_>; 3] = [
         (
@@ -1347,15 +1401,16 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
             Home::extract_text,
         ),
     ];
-    rows.into_iter()
+    let caps_of = |keys: &[String]| keys.iter().map(|k| SharedString::from(k.clone())).collect();
+    let mut entries: Vec<MenuEntry> = rows
+        .into_iter()
         .filter(|row| row.0)
         .map(|(_, label, code, selector, keys, act)| {
             let home = home.clone();
-            let caps = keys.iter().map(|k| SharedString::from(k.clone())).collect();
             MenuEntry::Item(
                 MenuItem::new(SharedString::from(label))
                     .glyph(code)
-                    .keys(caps, offer.paused)
+                    .keys(caps_of(keys), offer.paused)
                     // Each starts a capture: the menu goes at once, as the tray's do.
                     .closes_at_once()
                     .test_selector(selector)
@@ -1364,7 +1419,21 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
                     }),
             )
         })
-        .collect()
+        .collect();
+    if offer.pins {
+        let home = home.clone();
+        entries.push(MenuEntry::Item(
+            MenuItem::new(PIN_CLIPBOARD)
+                .glyph(glyph::PIN)
+                .keys(caps_of(&offer.keys.pin_clipboard), offer.paused)
+                .disabled(!(offer.clipboard)())
+                .test_selector(PIN_CLIPBOARD_SELECTOR)
+                .on_select(move |window, cx| {
+                    let _ = home.update(cx, |h, cx| h.pin_clipboard(window, cx));
+                }),
+        ));
+    }
+    entries
 }
 
 impl Render for Home {

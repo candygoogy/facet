@@ -105,6 +105,8 @@ pub mod glyph {
     pub const CHROME_CLOSE: &str = "\u{E8BB}";
     /// A game controller (`Game`): full-screen game mode.
     pub const GAME: &str = "\u{E7FC}";
+    /// A pin (`Pin`): Pin to screen, as Quick markup's Pin button.
+    pub const PIN: &str = "\u{E718}";
 }
 
 /// A glyph of Segoe Fluent Icons, `size` px square, in the text colour around it.
