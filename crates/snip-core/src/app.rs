@@ -1828,6 +1828,9 @@ impl App {
         data_dir: PathBuf,
         options: Options,
     ) -> Result<App, WinError> {
+        // Where the start's time goes, for the `Core started` line.
+        let begun = Instant::now();
+        let (mut renderer_ms, mut overlay_ms) = (None, None);
         let Options {
             keys,
             windows,
@@ -1907,8 +1910,12 @@ impl App {
         // One renderer, one graphics device, for the overlay and every editor window (a second device cost ~25 MB and ~30 ms of the start).
         let (overlay, renderer) = if windows {
             let made = snip_win::monitors().and_then(|layout| {
+                let t = Instant::now();
                 let renderer = Rc::new(Renderer::new(snip_render::Backend::Hardware)?);
+                renderer_ms = Some(ms_since(t));
+                let t = Instant::now();
                 let mut overlay = Overlay::prepare_on(&layout, Rc::clone(&renderer))?;
+                overlay_ms = Some(ms_since(t));
                 let mb = mailbox.clone();
                 overlay.set_on_activation_change(move |_| {
                     mb.send(Event::OverlayActivationChanged);
@@ -2029,14 +2036,21 @@ impl App {
             full_screen_check,
             quit: false,
         };
+        let made_ms = ms_since(begun);
+        let t = Instant::now();
         app.install_keys();
+        let keys_ms = ms_since(t);
         app.apply_system();
         app.sync_tray();
         app.reread_after_watch_start();
+        let t = Instant::now();
         app.prepare_transients();
+        let transients_ms = ms_since(t);
+        let t = Instant::now();
         if app.overlay.is_some() {
             app.warm_overlay("start");
         }
+        let warm_ms = ms_since(t);
         app.start_zones();
         app.schedule_idle_trim();
         SYSTEM.set(Some(Rc::clone(&app.system)));
@@ -2068,10 +2082,26 @@ impl App {
         if !app.first_run_done && first_run_page {
             app.open_ui(UiWindow::FirstRun);
         }
+        // From the process's creation: the loader, `main`'s checks and logging come before.
+        let since_process_ms = snip_win::process_created_unix_us().and_then(|created| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_micros();
+            Some(now.checked_sub(created)? as f64 / 1000.0)
+        });
         info!(
             keys = app.use_keys,
             windows = app.overlay.is_some(),
             first_run_done = app.first_run_done,
+            renderer_ms,
+            overlay_ms,
+            made_ms,
+            keys_ms,
+            transients_ms,
+            warm_ms,
+            start_ms = ms_since(begun),
+            since_process_ms,
             "Core started"
         );
         Ok(app)

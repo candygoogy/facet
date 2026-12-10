@@ -63,7 +63,8 @@ pub fn remux_unless(
             })
             .map_err(|e| MediaError::Encoder(format!("remux thread: {e}")))?
     };
-    let deadline = Instant::now() + timeout;
+    let copying = Instant::now();
+    let deadline = copying + timeout;
     let result = loop {
         if cancelled() {
             cancel.store(true, Ordering::Relaxed);
@@ -87,12 +88,18 @@ pub fn remux_unless(
     };
     // After a timeout or a cancel the copy stops at its next sample.
     let _ = job.join();
+    let copy_ms = copying.elapsed().as_secs_f64() * 1000.0;
     let result = result.and_then(|()| {
         // On the disk before it replaces the original (as `snip-output` saves).
-        std::fs::OpenOptions::new()
+        let flushing = Instant::now();
+        let flushed = std::fs::OpenOptions::new()
             .write(true)
             .open(&temp)
-            .and_then(|f| f.sync_all())
+            .and_then(|f| f.sync_all());
+        let sync_ms = flushing.elapsed().as_secs_f64() * 1000.0;
+        // Where a long remux goes: the copy of every sample, or the flush to the disk.
+        tracing::info!(copy_ms, sync_ms, "remux: copied and flushed");
+        flushed
             .and_then(|()| std::fs::rename(&temp, fragmented))
             .map_err(|e| MediaError::Disk(format!("cannot replace {}: {e}", fragmented.display())))
     });

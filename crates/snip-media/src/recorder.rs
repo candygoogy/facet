@@ -1419,11 +1419,25 @@ unsafe impl Send for MadeWriter {}
 
 /// The frame thread: prepares the source and the writer, reports ready, runs the recording,
 /// then remuxes and writes the thumbnail (at the same time).
+/// Where the frame thread's part of [`Armed::prepare`] went, in ms, for the line
+/// `recording prepared`: the capture opened, the encoder made (on its own thread meanwhile),
+/// the capture primed until the encoder was there.
+#[derive(Debug, Clone, Copy, Default)]
+struct FramePhases {
+    source_ms: f64,
+    encoder_ms: f64,
+    prime_ms: f64,
+}
+
+fn ms_of(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
 fn frame_thread(
     device: ID3D11Device,
     job: RecordJob,
     ctx: Ctx,
-    ready: Sender<Result<EncoderKind, MediaError>>,
+    ready: Sender<Result<(EncoderKind, FramePhases), MediaError>>,
 ) -> Result<Summary, MediaError> {
     let mmcss = audio::MmcssGuard::enter(w!("Capture"));
     // This thread uses the writer the encoder thread makes: in the same (multithreaded) COM
@@ -1438,7 +1452,10 @@ fn frame_thread(
     let prepared = GraphicsDevice::on(&device).and_then(|g| {
         // Capture starts first; the encoder is made on a thread of its own meanwhile, while
         // this one keeps the capture pool drained (see `prime`).
+        let mut phases = FramePhases::default();
+        let t = Instant::now();
         let mut source = Source::open_paced(&job.target, job.pointer, Some(job.fps), &g)?;
+        phases.source_ms = ms_of(t);
         let size = source.video_size();
         let done = AtomicBool::new(false);
         let (made, primed) = std::thread::scope(|s| {
@@ -1454,7 +1471,9 @@ fn frame_thread(
                     // Says so when dropped: done, failed or unwinding.
                     let _signal = signal;
                     let g = shared;
-                    VideoWriter::create(path, size, fps, g.0).map(MadeWriter)
+                    let t = Instant::now();
+                    let made = VideoWriter::create(path, size, fps, g.0).map(MadeWriter);
+                    (made, ms_of(t))
                 });
             let Ok(maker) = maker else {
                 return (Err(MediaError::Encoder("no encoder thread".into())), None);
@@ -1462,12 +1481,18 @@ fn frame_thread(
             if let Err(e) = source.prepare_converter() {
                 tracing::warn!("the HDR conversion is made on the first frame instead: {e}");
             }
+            let t = Instant::now();
             let primed = prime(&mut source, || {
                 done.load(Ordering::SeqCst) || maker.is_finished()
             });
-            let made = maker
-                .join()
-                .unwrap_or_else(|_| Err(MediaError::Encoder("the encoder thread failed".into())));
+            phases.prime_ms = ms_of(t);
+            let made = maker.join().map_or_else(
+                |_| Err(MediaError::Encoder("the encoder thread failed".into())),
+                |(made, ms)| {
+                    phases.encoder_ms = ms;
+                    made
+                },
+            );
             (made, Some(primed))
         });
         let writer = made?.0;
@@ -1480,16 +1505,16 @@ fn frame_thread(
                 return Err(e);
             }
         };
-        Ok((source, out, kind, primed.unwrap_or_default()))
+        Ok((source, out, (kind, phases), primed.unwrap_or_default()))
     });
-    let (mut source, mut out, kind, primed) = match prepared {
+    let (mut source, mut out, (kind, phases), primed) = match prepared {
         Ok(p) => p,
         Err(e) => {
             let _ = ready.send(Err(e));
             return Err(MediaError::Cancelled);
         }
     };
-    let _ = ready.send(Ok(kind));
+    let _ = ready.send(Ok((kind, phases)));
     let ended = run(&mut source, &mut out, &ctx, primed);
     source.close();
     let done = match ended {
@@ -1689,7 +1714,7 @@ impl Recorder {
         let t0 = Instant::now();
         let (frames_tx, frames_rx) = mpsc::channel();
         let (sound_tx, sound_rx) = mpsc::channel();
-        let (sound_ready_tx, sound_ready) = mpsc::channel();
+        let (sound_ready_tx, sound_ready) = mpsc::channel::<f64>();
         let mic = Arc::new(Mutex::new(AudioSourceState::Silent(Silent::Off)));
         let mic_level = MicLevel::default();
         let (system, microphone) = (job.system_sound, job.microphone);
@@ -1707,7 +1732,7 @@ impl Recorder {
                     }
                     .with_mic_level(level);
                     publish(&mic, capture.microphone_state());
-                    let _ = sound_ready_tx.send(());
+                    let _ = sound_ready_tx.send(ms_of(t0));
                     sound_thread(capture, sound_rx, out, recycle_rx, mic);
                 })
                 .map_err(|e| MediaError::Audio(format!("sound thread: {e}")))?
@@ -1750,8 +1775,8 @@ impl Recorder {
             ending,
             first,
         };
-        let kind = match ready.recv() {
-            Ok(Ok(kind)) => kind,
+        let (kind, phases) = match ready.recv() {
+            Ok(Ok(made)) => made,
             Ok(Err(e)) => {
                 let _ = link.sound.send(ToSound::Discard);
                 let _ = link.join();
@@ -1762,10 +1787,17 @@ impl Recorder {
                 return Err(MediaError::Encoder("the frame thread ended".into()));
             }
         };
-        let _ = sound_ready.recv();
+        // Frames ready at this point; the sound's own time from `t0`.
+        let frames_ready_ms = ms_of(t0);
+        let sound_ready_ms = sound_ready.recv().ok();
         tracing::info!(
             prepare_ms = t0.elapsed().as_millis() as u64,
             encoder = ?kind,
+            frames_ready_ms,
+            source_ms = phases.source_ms,
+            encoder_ms = phases.encoder_ms,
+            prime_ms = phases.prime_ms,
+            sound_ready_ms,
             "recording prepared"
         );
         Ok(Armed { link: Some(link) })
