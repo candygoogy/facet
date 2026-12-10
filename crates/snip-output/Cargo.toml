@@ -11,6 +11,10 @@ snip-geometry = { path = "../snip-geometry" }
 snip-settings = { path = "../snip-settings" }
 snip-win = { path = "../snip-win" }
 png.workspace = true
+# Not used directly: switches the deflate backend the png crate's default compression goes
+# through (saved PNGs, `encode_png`) from miniz_oxide to zlib-rs, which flate2 prefers when
+# both are on. Same pixels, a different (valid) zlib stream. Zlib licence, pure Rust.
+flate2 = { version = "1.1", features = ["zlib-rs"] }
 thiserror.workspace = true
 
 [dependencies.windows]
