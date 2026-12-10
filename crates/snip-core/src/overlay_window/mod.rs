@@ -5182,6 +5182,9 @@ impl State {
             }
             return;
         }
+        // A press that holds a lit zone lets it go here too, once it is a drag.
+        let released = self.let_go_zone(p);
+        let Some(s) = &mut self.session else { return };
         let (effective, guides_changed) = if s.press == Some(Press::Selection) {
             self.magnetic_snap_point(p, SnapTrigger::Move)
         } else {
@@ -5190,7 +5193,7 @@ impl State {
         let Some(s) = &mut self.session else { return };
         let outcome = s.selection.on_pointer(Pointer::Move(effective));
         match outcome {
-            Outcome::None if guides_changed => self.redraw(),
+            Outcome::None if guides_changed || released => self.redraw(),
             other => self.apply(other),
         }
     }
@@ -5922,7 +5925,8 @@ impl State {
             }
             return;
         }
-        // A press on a lit zone is a click until it moves: its start is not snapped.
+        // A press on a lit zone is a click until it moves: its start snaps only once it is a
+        // drag ([`State::let_go_zone`]).
         let fresh_drag = s.selection.mode() == Mode::Rectangle
             && s.selection.zone().is_none()
             && (s.selection.region().is_none() || s.selection.press_restarts(p));
@@ -5967,6 +5971,8 @@ impl State {
             let time = (self.message_time)();
             self.add_ink(MovePoint { at: p, time }, false);
         }
+        // A release past the drag threshold from a press on a lit zone is a drag.
+        self.let_go_zone(p);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
         let press = s.press.take();
@@ -6537,6 +6543,18 @@ impl State {
     /// Snaps the initial mouse-down anchor of a fresh rectangle selection when magnetic edges
     /// are enabled and Ctrl is not held, initializing drag gate state for the ensuing drag.
     fn magnetic_snap_start(&mut self, raw: Point) -> Point {
+        let snapped_pt = self.snap_start_corner(raw);
+        if let Some(s) = &mut self.session {
+            s.magnetic.gate.begin_drag(snapped_pt, Instant::now());
+            s.magnetic.last_raw = Some(raw);
+        }
+        snapped_pt
+    }
+
+    /// Where a fresh rectangle's start corner at `raw` snaps to (`raw` itself with Ctrl
+    /// held), its point guides set; the drag gate is left as it is. A press that held a lit
+    /// zone takes it too once it turns into a drag ([`State::let_go_zone`]).
+    pub(super) fn snap_start_corner(&mut self, raw: Point) -> Point {
         let scale = self.layout.nearest(raw).scale_percent;
         let bounds = self.layout.virtual_bounds();
         let ctrl_now = (self.ctrl_now)();
@@ -6564,7 +6582,7 @@ impl State {
             s.magnetic.start_pixels(frozen, bounds);
         }
         let ctrl_held = ctrl_now || s.ctrl.held();
-        let snapped_pt = if ctrl_held {
+        if ctrl_held {
             s.magnetic.guides = None;
             s.magnetic.pulse_since = None;
             s.magnetic.last_snapped = (None, None);
@@ -6629,10 +6647,7 @@ impl State {
             });
             s.magnetic.last_snapped = (sx, sy);
             pt
-        };
-        s.magnetic.gate.begin_drag(snapped_pt, Instant::now());
-        s.magnetic.last_raw = Some(raw);
-        snapped_pt
+        }
     }
 
     /// Re-evaluates magnetic snapping at the last raw drag point (e.g. when Ctrl is pressed
@@ -6805,6 +6820,7 @@ impl State {
     /// ends there, as if released, and so does a stroke; a press on a control clicks nothing.
     fn on_lost_release(&mut self, p: Point) {
         self.cursor_fresh.set(false);
+        self.let_go_zone(p);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
         let press = s.press.take();
