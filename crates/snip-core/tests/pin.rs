@@ -159,7 +159,7 @@ fn close_all_closes_every_pin() {
         .into_iter()
         .filter(|e| matches!(e, PinEvent::Closed(_)))
         .count();
-    assert_eq!((closed, pins.count()), (3, 0));
+    assert_eq!((closed, pins.count()), (4, 0));
 }
 
 /// After a device loss each pin is made again from its PNG at the same place, zoom and
@@ -830,6 +830,13 @@ fn pins_hide_and_show_again_as_they_were() {
         .unwrap();
     assert_eq!(pins.hidden_count(), 0);
     assert!(!pins.is_hidden(c));
+    // So does a pin from the clipboard.
+    pins.hide_all();
+    let d = pins
+        .pin_bitmap_zoomed(&renderer, &pattern(40, 30), Point { x: 300, y: 0 }, 1.0)
+        .unwrap();
+    assert_eq!(pins.hidden_count(), 0);
+    assert!(!pins.is_hidden(d));
 
     // Close all closes hidden ones too.
     pins.hide_all();
@@ -839,8 +846,26 @@ fn pins_hide_and_show_again_as_they_were() {
         .into_iter()
         .filter(|e| matches!(e, PinEvent::Closed(_)))
         .count();
-    assert_eq!((closed, pins.count()), (3, 0));
+    assert_eq!((closed, pins.count()), (4, 0));
     assert!(!pins.take_failed());
+}
+
+/// A clipboard pin never starts below its picture's own least zoom: a picture too thin to
+/// zoom out shows at 100 %, as the wheel would take it there at once.
+#[test]
+fn a_clipboard_pin_starts_no_smaller_than_its_least_zoom() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    let thin = pins
+        .pin_bitmap_zoomed(&renderer, &pattern(4000, 40), Point { x: 0, y: 0 }, 0.5)
+        .unwrap();
+    assert_eq!(pins.zoom(thin), Some(1.0));
+    let wide = pins
+        .pin_bitmap_zoomed(&renderer, &pattern(4000, 1000), Point { x: 0, y: 0 }, 0.5)
+        .unwrap();
+    assert_eq!(pins.zoom(wide), Some(0.5));
+    pins.drop_all();
 }
 
 /// Ctrl+drag past the threshold asks for the picture to be dragged out, the pin staying

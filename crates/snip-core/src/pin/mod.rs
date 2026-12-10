@@ -729,8 +729,8 @@ impl PinManager {
 
     /// Pins `bitmap` (a picture in memory: the clipboard's) as a new pin, with its window's
     /// top-left corner at `at` on the virtual desktop and its zoom `zoom` (1.0 is 100 %,
-    /// kept within the pins' range), with a new pin's motion; it is copied to the graphics
-    /// card once.
+    /// kept within the picture's range, as [`PinManager::restore`] keeps it), with a new
+    /// pin's motion; it is copied to the graphics card once. Hidden pins show again.
     pub fn pin_bitmap_zoomed(
         &mut self,
         renderer: &Renderer,
@@ -747,9 +747,17 @@ impl PinManager {
             bottom: size.h as i32,
         });
         let id = PinId(self.next_id);
+        let shown = snip_geometry::pin_size(size, zoom);
+        let place = Rect {
+            left: at.x,
+            top: at.y,
+            right: at.x + shown.w as i32,
+            bottom: at.y + shown.h as i32,
+        };
+        let least = snip_geometry::pin_min_zoom(size, scale_at(place).unwrap_or(100));
         let look = Look {
             at,
-            zoom: zoom.clamp(snip_geometry::PIN_MIN_ZOOM, snip_geometry::PIN_MAX_ZOOM),
+            zoom: zoom.clamp(least, snip_geometry::PIN_MAX_ZOOM),
             opacity: 100,
             grow_from: None,
             lift: true,
@@ -757,6 +765,7 @@ impl PinManager {
         let parts = [(&image, Point { x: 0, y: 0 })];
         self.make(renderer, id, &parts, None, &region, &[], look)?;
         self.next_id += 1;
+        self.show_all();
         Ok(id)
     }
 

@@ -5466,6 +5466,7 @@ impl App {
                         "pin: clipboard picture read"
                     );
                 }
+                let picture = picture.map(fit_bitmap_side);
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
                     app.on_clipboard_picture(picture);
                 })));
@@ -5487,15 +5488,21 @@ impl App {
         let pointer = snip_win::cursor_state()
             .map(|c| Point { x: c.x, y: c.y })
             .unwrap_or(Point { x: 0, y: 0 });
-        let monitor = snip_win::monitors()
+        let (monitor, scale_percent) = snip_win::monitors()
             .ok()
-            .map(|l| l.nearest(pointer).bounds)
-            .unwrap_or(Rect {
-                left: pointer.x,
-                top: pointer.y,
-                right: pointer.x + 1,
-                bottom: pointer.y + 1,
-            });
+            .map(|l| {
+                let m = l.nearest(pointer);
+                (m.bounds, m.scale_percent)
+            })
+            .unwrap_or((
+                Rect {
+                    left: pointer.x,
+                    top: pointer.y,
+                    right: pointer.x + 1,
+                    bottom: pointer.y + 1,
+                },
+                100,
+            ));
         let Some(bitmap) = picture else {
             info!("pin: no picture on the clipboard");
             self.show_toast(
@@ -5514,7 +5521,7 @@ impl App {
             .ok()
             .and_then(|(work, _)| work.intersect(&monitor))
             .unwrap_or(monitor);
-        let (at, zoom) = clipboard_pin_place(bitmap.size, work);
+        let (at, zoom) = clipboard_pin_place(bitmap.size, work, scale_percent);
         let id = match self.pins.pin_bitmap_zoomed(&renderer, &bitmap, at, zoom) {
             Ok(id) => id,
             Err(e) => {
@@ -5843,9 +5850,9 @@ impl App {
     /// staying where it is. Only while the main button is still down: a drag that waited for
     /// the PNG past the release does nothing. A file not dropped anywhere is removed.
     fn drag_pin_out(&mut self, id: PinId, png: Arc<Vec<u8>>, at: Point) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON};
-        // SAFETY: a plain read of this thread's (logical) mouse button state.
-        if unsafe { GetKeyState(i32::from(VK_LBUTTON.0)) } >= 0 {
+        // The button now, not as this thread's messages last saw it: the release may still
+        // be queued behind the PNG's arrival.
+        if !crate::win_input::main_button_held() {
             info!(
                 pin = id.0,
                 "pin: the drag out ended before its picture came"
@@ -6637,17 +6644,42 @@ fn offer_video(overlay: &mut Overlay, settings: &Settings, start: Start) {
     overlay.set_record_sound(r.system_sound, r.microphone);
 }
 
+/// Direct2D's largest bitmap side on feature level 10 and up.
+const MAX_BITMAP_SIDE: u32 = 16_384;
+
+/// `b`, scaled down to fit [`MAX_BITMAP_SIDE`] each way (keeping its shape) when it is
+/// larger, so the graphics card can hold it: a clipboard picture may be any size. Slow on
+/// such a picture: call it off the UI thread.
+fn fit_bitmap_side(b: Bitmap) -> Bitmap {
+    if b.size.w <= MAX_BITMAP_SIDE && b.size.h <= MAX_BITMAP_SIDE {
+        return b;
+    }
+    let max = snip_geometry::Size {
+        w: MAX_BITMAP_SIDE,
+        h: MAX_BITMAP_SIDE,
+    };
+    let fitted = snip_render::thumbnail(&b, max);
+    info!(
+        w = fitted.size.w,
+        h = fitted.size.h,
+        "pin: clipboard picture scaled down to fit the graphics card"
+    );
+    fitted
+}
+
 /// How much of a monitor's work area a picture pinned from the clipboard may take, each way.
 const CLIPBOARD_PIN_FIT: f64 = 0.8;
 
 /// Where a picture of `size` pixels pinned from the clipboard goes on a monitor with work
-/// area `work`: its window's top-left corner, centred, and its zoom, 1.0 (100 %) or less so
-/// it fits [`CLIPBOARD_PIN_FIT`] of the work area each way (never under the pins' least).
-fn clipboard_pin_place(size: snip_geometry::Size, work: Rect) -> (Point, f32) {
+/// area `work` at `scale_percent`: its window's top-left corner, centred, and its zoom, 1.0
+/// (100 %) or less so it fits [`CLIPBOARD_PIN_FIT`] of the work area each way, never under
+/// the picture's least ([`snip_geometry::pin_min_zoom`]), which the wheel keeps too.
+fn clipboard_pin_place(size: snip_geometry::Size, work: Rect, scale_percent: u32) -> (Point, f32) {
     let room =
         |work: u32, picture: u32| CLIPBOARD_PIN_FIT * f64::from(work) / f64::from(picture.max(1));
     let fit = room(work.width(), size.w).min(room(work.height(), size.h));
-    let zoom = (fit.min(1.0) as f32).max(snip_geometry::PIN_MIN_ZOOM);
+    let least = snip_geometry::pin_min_zoom(size, scale_percent);
+    let zoom = (fit.min(1.0) as f32).max(least);
     let shown = snip_geometry::pin_size(size, zoom);
     let at = Point {
         x: work.left + (work.width() as i32 - shown.w as i32) / 2,
@@ -7834,6 +7866,17 @@ mod tests {
         assert_eq!(bound(&no_key, true), []);
     }
 
+    /// A clipboard picture larger than the graphics card's largest bitmap is scaled down to
+    /// fit it, keeping its shape; one that fits stays as it is.
+    #[test]
+    fn a_clipboard_picture_too_large_for_a_bitmap_is_scaled_down() {
+        let size = |w, h| snip_geometry::Size { w, h };
+        let long = fit_bitmap_side(Bitmap::new(size(32_768, 4)));
+        assert_eq!(long.size, size(16_384, 2));
+        let fits = fit_bitmap_side(Bitmap::new(size(16_384, 3)));
+        assert_eq!(fits.size, size(16_384, 3));
+    }
+
     /// A clipboard picture is pinned centred on the work area at 100 %, or zoomed out to
     /// fit 80 % of it.
     #[test]
@@ -7846,7 +7889,7 @@ mod tests {
         };
         let size = |w, h| snip_geometry::Size { w, h };
         assert_eq!(
-            clipboard_pin_place(size(400, 200), work),
+            clipboard_pin_place(size(400, 200), work, 100),
             (
                 Point {
                     x: 1920 + 800,
@@ -7856,7 +7899,7 @@ mod tests {
             )
         );
         // 2400 x 400 must fit 1600 wide: two thirds, 1600 x 267, centred.
-        let (at, zoom) = clipboard_pin_place(size(2400, 400), work);
+        let (at, zoom) = clipboard_pin_place(size(2400, 400), work, 100);
         assert!((zoom - 2.0 / 3.0).abs() < 1e-6, "{zoom}");
         assert_eq!(
             at,
@@ -7866,8 +7909,20 @@ mod tests {
             }
         );
         // 1000 x 1000 must fit 800 high.
-        let (_, zoom) = clipboard_pin_place(size(1000, 1000), work);
+        let (_, zoom) = clipboard_pin_place(size(1000, 1000), work, 100);
         assert!((zoom - 0.8).abs() < 1e-6, "{zoom}");
+        // 4000 x 40 is too thin to zoom out at all: 100 %, wider than the work area.
+        let (at, zoom) = clipboard_pin_place(size(4000, 40), work, 100);
+        assert_eq!(
+            (at, zoom),
+            (
+                Point {
+                    x: 1920 - 1000,
+                    y: 480
+                },
+                1.0
+            )
+        );
     }
 
     /// Pin from clipboard: nothing while Pin to screen is off; no picture on the

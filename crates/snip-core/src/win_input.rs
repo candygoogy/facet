@@ -6,7 +6,10 @@ use tracing::warn;
 use windows::Win32::Foundation::LPARAM;
 #[cfg(not(test))]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_RBUTTON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
 
 /// The mouse messages' flag for the main button held (Windows' `MK_LBUTTON`, in a feature
 /// this crate does not otherwise need).
@@ -60,6 +63,21 @@ pub(crate) fn hold_keys_for_tests(keys: &[u16]) {
 pub(crate) fn ctrl_held() -> bool {
     // SAFETY: a plain query.
     unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 }
+}
+
+/// Whether the main mouse button is held now, whatever the messages handled so far say.
+/// `GetAsyncKeyState` reads the physical buttons, so with the buttons swapped (Windows'
+/// left-handed setting) the main one is the right one.
+pub(crate) fn main_button_held() -> bool {
+    // SAFETY: plain queries.
+    unsafe {
+        let main = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        GetAsyncKeyState(i32::from(main.0)) < 0
+    }
 }
 
 /// Puts `text` on the clipboard, `false` when it could not (logged as `who`'s).
