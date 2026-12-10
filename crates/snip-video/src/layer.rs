@@ -28,6 +28,8 @@ use windows::core::{Interface, PCWSTR, w};
 thread_local! {
     /// Windows' theme or accent changed since [`take_theme_change`] last asked.
     static THEME_CHANGED: Cell<bool> = const { Cell::new(false) };
+    /// The contrast theme's generation the layers last heard ([`snip_render::contrast::heard`]).
+    static CONTRAST_SEEN: Cell<u32> = Cell::new(snip_render::contrast::generation());
 }
 
 /// Notes a theme change a window procedure of this thread heard (`WM_SETTINGCHANGE` naming
@@ -35,7 +37,13 @@ thread_local! {
 /// windows. The loop then repaints them in the new theme ([`take_theme_change`]).
 pub fn note_theme_change(msg: u32, lparam: isize) {
     // A contrast theme turned on, off or changed counts as a theme change too.
-    if snip_render::contrast::heard(msg) || snip_win::is_theme_change(msg, lparam) {
+    let contrast = CONTRAST_SEEN.with(|seen| {
+        let mut g = seen.get();
+        let heard = snip_render::contrast::heard(msg, &mut g);
+        seen.set(g);
+        heard
+    });
+    if contrast || snip_win::is_theme_change(msg, lparam) {
         THEME_CHANGED.with(|c| c.set(true));
     }
 }

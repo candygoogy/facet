@@ -1977,6 +1977,9 @@ struct State {
     /// or `WM_POWERBROADCAST`, keeping WinRT `UISettings::new()` and registry reads off the
     /// hotkey → overlay show critical path.
     system_look: Option<SystemLook>,
+    /// The contrast theme's generation this window last painted with
+    /// ([`snip_render::contrast::heard`]).
+    contrast_seen: u32,
     /// Snapshot of visible desktop windows for lazy Window-mode switches; tests replace it.
     snapshot_windows: fn() -> Vec<WindowInfo>,
     /// Whether the most recently closed session's background hidden-window scan finished clean.
@@ -2142,6 +2145,7 @@ impl Overlay {
             text_sink: None,
             marks_px: 0,
             system_look: None,
+            contrast_seen: snip_render::contrast::generation(),
             snapshot_windows: snip_capture::window_snapshot,
             last_hidden_scan_clear: false,
         }));
@@ -5296,7 +5300,7 @@ impl State {
                 self.system_look = None;
                 // A contrast theme turned on, off or changed: the colours this process
                 // paints with are read again here, never on the way to a frame.
-                let contrast = snip_render::contrast::heard(msg);
+                let contrast = snip_render::contrast::heard(msg, &mut self.contrast_seen);
                 if contrast || matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) {
                     self.refresh_theme(snip_win::is_dark_mode(), contrast);
                 }

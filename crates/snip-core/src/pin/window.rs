@@ -1,7 +1,8 @@
 //! One pin's window and its input: drag moves it, the wheel (and Ctrl+wheel, so a touchpad
 //! pinch) zooms around the pointer, Shift+wheel and the thumb wheel change its opacity, a
 //! middle click resets both, the arrow keys nudge it, a double-click or Esc closes it. It
-//! can let the mouse through ([`click_through`]).
+//! can let the mouse through ([`click_through`]), all but its badge: a click there takes the
+//! mouse back ([`sync_badge`]).
 //!
 //! A borderless, topmost tool window (no taskbar button, not in Alt+Tab) whose only content
 //! is the picture's DirectComposition visual ([`PinLayer`]). It is captured like any window.
@@ -24,7 +25,8 @@ use snip_geometry::{
     pin_keep_on_screen, pin_opacity_wheel, pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
 };
 use snip_render::{
-    ChromeLook, PinChrome, PinLayer, Renderer, decelerate, pin_close_button, text_on_accent,
+    ChromeLook, PinChrome, PinLayer, Renderer, decelerate, pin_badge, pin_close_button,
+    text_on_accent,
 };
 use snip_win::WinError;
 use tracing::warn;
@@ -40,12 +42,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
-    DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_SIZEALL, IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST,
+    IDC_ARROW, IDC_SIZEALL, IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
     RegisterClassExW, SC_CLOSE, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
     WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
@@ -69,6 +71,14 @@ const TIMER_CLOSED: usize = 1;
 const TIMER_HINT: usize = 2;
 /// Timer id: a zoom's glide has played; a window held larger for it takes the pin's size.
 const TIMER_SETTLE: usize = 3;
+/// Timer id: the pointer has rested on a click-through pin's badge: its tooltip may show.
+const TIMER_TIP: usize = 4;
+/// Every timer a pin window sets.
+const TIMERS: [usize; 4] = [TIMER_CLOSED, TIMER_HINT, TIMER_SETTLE, TIMER_TIP];
+/// The window class of a click-through pin's badge ([`sync_badge`]).
+const BADGE_CLASS: PCWSTR = w!("snip.pinbadge");
+/// The badge's window hands its mouse message (`wParam`, with its `lParam`) to the pin's.
+const WM_BADGE: u32 = WM_APP + 0x50;
 /// How long the pointer rests before the hint shows (board: 350 ms).
 const HINT_REST_MS: u32 = 350;
 /// How far the pointer moves with the button down before the pin is picked up, in DIPs.
@@ -134,6 +144,10 @@ pub(super) struct PinState {
     /// The pointer is over the close button, and the main button went down on it.
     button_hot: Cell<bool>,
     button_down: Cell<bool>,
+    /// While it lets the mouse through: the pointer is over its badge, and the main button
+    /// went down on it.
+    badge_hot: Cell<bool>,
+    badge_down: Cell<bool>,
     /// The chrome, made with the window (none only when it could not be made).
     pub(super) chrome: RefCell<Option<ChromeWindow>>,
     /// Its [`PinWindow`] is being dropped: the window goes on purpose.
@@ -147,13 +161,21 @@ pub(super) struct PinState {
 pub(super) struct ChromeWindow {
     pub(super) hwnd: HWND,
     pub(super) layer: PinChrome,
+    /// The window over the badge that takes the mouse while the pin lets it through, made
+    /// the first time it does ([`sync_badge`]).
+    badge: Cell<Option<HWND>>,
 }
 
 impl Drop for ChromeWindow {
     fn drop(&mut self) {
-        // SAFETY: our window, on this thread; a window already gone with its owner only
+        // SAFETY: our windows, on this thread; a window already gone with its owner only
         // makes the call fail.
-        let _ = unsafe { DestroyWindow(self.hwnd) };
+        unsafe {
+            if let Some(b) = self.badge.get() {
+                let _ = DestroyWindow(b);
+            }
+            let _ = DestroyWindow(self.hwnd);
+        }
     }
 }
 
@@ -229,6 +251,8 @@ impl PinWindow {
             pointer: Cell::new(Point::default()),
             button_hot: Cell::new(false),
             button_down: Cell::new(false),
+            badge_hot: Cell::new(false),
+            badge_down: Cell::new(false),
             chrome: RefCell::new(chrome),
             dropping: Cell::new(false),
             destroyed: Cell::new(false),
@@ -244,6 +268,7 @@ impl PinWindow {
     /// Readies a window for a new pin `id` of `picture` pixels: 100 %, opaque, input on.
     pub(super) fn reset(&self, id: PinId, picture: Size, animate: bool) {
         let s = &self.state;
+        kill_timers(self.hwnd);
         s.id.set(id);
         s.picture.set(picture);
         s.zoom.set(1.0);
@@ -262,7 +287,10 @@ impl PinWindow {
         s.hint_up.set(false);
         s.button_hot.set(false);
         s.button_down.set(false);
+        s.badge_hot.set(false);
+        s.badge_down.set(false);
         set_click_through(self.hwnd, false);
+        sync_badge(self.hwnd, s);
     }
 
     /// Puts the window at `rect` on the virtual desktop and shows it without taking the
@@ -284,12 +312,19 @@ impl PinWindow {
         };
     }
 
-    /// Hides the window and lets go of its picture, for reuse.
+    /// Hides the window and lets go of its picture, for reuse; no timer of the pin it was
+    /// is left to fire.
     pub(super) fn park(&self) {
+        kill_timers(self.hwnd);
         if let Some(c) = self.state.chrome.borrow().as_ref() {
             let _ = c.layer.hide_now();
-            // SAFETY: our window, on this thread.
-            let _ = unsafe { ShowWindow(c.hwnd, SW_HIDE) };
+            // SAFETY: our windows, on this thread.
+            unsafe {
+                let _ = ShowWindow(c.hwnd, SW_HIDE);
+                if let Some(b) = c.badge.get() {
+                    let _ = ShowWindow(b, SW_HIDE);
+                }
+            }
         }
         self.state.follower.set(None);
         // SAFETY: our window, on this thread.
@@ -340,6 +375,9 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     s.note(PinEvent::Closing(id));
     s.button_hot.set(false);
     s.button_down.set(false);
+    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+    sync_badge(hwnd, s);
     if let Some(c) = s.chrome.borrow().as_ref() {
         let _ = c.layer.hide_now();
     }
@@ -417,6 +455,8 @@ thread_local! {
     /// pin window hears the broadcasts that change them and forgets it ([`forget_look`]); a
     /// window made afresh reads it again, as no window may have been there to hear them.
     static LOOK: Cell<Option<ChromeLook>> = const { Cell::new(None) };
+    /// The contrast theme's generation [`LOOK`] was read with ([`snip_render::contrast::heard`]).
+    static CONTRAST_SEEN: Cell<u32> = Cell::new(snip_render::contrast::generation());
 }
 
 /// Windows' theme and accent now, animated: as last read, unless a broadcast said they may
@@ -456,7 +496,12 @@ fn read_look() -> ChromeLook {
 /// A window of ours heard `msg`: after one that may change Windows' theme or accent the look
 /// is read again when next needed. (The overlay drops its own cache on the same messages.)
 fn forget_look(msg: u32) {
-    let contrast = snip_render::contrast::heard(msg);
+    let contrast = CONTRAST_SEEN.with(|seen| {
+        let mut g = seen.get();
+        let heard = snip_render::contrast::heard(msg, &mut g);
+        seen.set(g);
+        heard
+    });
     if contrast
         || matches!(
             msg,
@@ -479,7 +524,11 @@ pub(super) fn make_chrome(
     let hwnd = create_chrome_window()?;
     set_owner(hwnd, pin);
     match renderer.pin_chrome(layer, hwnd.0 as isize, scale, look) {
-        Ok(layer) => Ok(ChromeWindow { hwnd, layer }),
+        Ok(layer) => Ok(ChromeWindow {
+            hwnd,
+            layer,
+            badge: Cell::new(None),
+        }),
         Err(e) => {
             // SAFETY: the window made above, on this thread.
             let _ = unsafe { DestroyWindow(hwnd) };
@@ -694,12 +743,14 @@ fn union(a: Rect, b: Rect) -> Rect {
 /// now over [`motion::FASTER_MS`] on the compositor: a growing pin's window takes its new
 /// size at once; a shrinking one's stays as large as what shows (the two rects' union) until
 /// the glide ends ([`TIMER_SETTLE`], [`settle`]), so the picture is never cut. Without, the
-/// pin is there in the same frame.
+/// pin is there in the same frame. While the pin is dragged it never glides: the drag moves
+/// the window, which must be the pin's own, and keeps holding the same point of the picture.
 pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point, glide: bool) {
-    if zoom == s.zoom.get() {
+    let old = s.zoom.get();
+    if zoom == old {
         return;
     }
-    let glide = glide && s.animate.get();
+    let glide = glide && s.animate.get() && s.grab.get().is_none();
     if !glide {
         settle(hwnd, s);
     }
@@ -707,6 +758,10 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point, glide
     let rect = pin_zoom_around(before, s.picture.get(), zoom, anchor);
     let (from_zoom, from_at) = shown(s, before);
     s.zoom.set(zoom);
+    if let Some(mut drag) = s.grab.get() {
+        drag.at = zoomed_point(drag.at, before, rect, anchor, zoom / old);
+        s.grab.set(Some(drag));
+    }
     if let Err(e) = s.layer.set_zoom(zoom) {
         warn!("pin: cannot zoom: {e}");
     }
@@ -750,13 +805,13 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point, glide
                     // posted to it.
                     unsafe { SetTimer(Some(hwnd), TIMER_SETTLE, ms, None) };
                 } else {
-                    s.held.set(None);
+                    take_held(hwnd, s);
                 }
             }
             Err(e) => warn!("pin: cannot glide its zoom: {e}"),
         }
     }
-    if s.glide.get().is_none() && s.held.take().is_some() {
+    if s.glide.get().is_none() && take_held(hwnd, s).is_some() {
         // The glide could not start: the pin at its place at once.
         let _ = s.layer.unshift(chrome.as_ref().map(|c| &c.layer));
     }
@@ -774,9 +829,9 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point, glide
 /// one batch, the picture and frame at its corner in the same commit: the glide's end (or
 /// anything that needs the window as the pin, a drag, a nudge, a close, cutting it short).
 pub(super) fn settle(hwnd: HWND, s: &PinState) {
-    let Some(rect) = s.held.take() else { return };
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_SETTLE) };
+    let Some(rect) = take_held(hwnd, s) else {
+        return;
+    };
     s.glide.set(None);
     {
         let chrome = s.chrome.borrow();
@@ -786,6 +841,53 @@ pub(super) fn settle(hwnd: HWND, s: &PinState) {
     }
     place(hwnd, s, rect, true);
     s.commit("its glide's end");
+}
+
+/// The window is no longer held larger for a glide: the rect it was held for, if it was.
+/// The timer that would settle it goes too, whatever ended the hold, so it never fires on
+/// with nothing to settle.
+fn take_held(hwnd: HWND, s: &PinState) -> Option<Rect> {
+    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_SETTLE) };
+    s.held.take()
+}
+
+/// Stops every timer of the window ([`TIMERS`]): a window put away or reused for another
+/// pin keeps none of the last one's.
+fn kill_timers(hwnd: HWND) {
+    for id in TIMERS {
+        // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+        let _ = unsafe { KillTimer(Some(hwnd), id) };
+    }
+}
+
+/// Where `at` (a point in the pin at `before`) is in the pin at `after`, zoomed `ratio` times
+/// around `anchor` (on the virtual desktop): the same point of the picture.
+fn zoomed_point(at: Point, before: Rect, after: Rect, anchor: Point, ratio: f32) -> Point {
+    let map = |p: i32, a: i32| a as f32 + (p - a) as f32 * ratio;
+    Point {
+        x: map(before.left + at.x, anchor.x).round() as i32 - after.left,
+        y: map(before.top + at.y, anchor.y).round() as i32 - after.top,
+    }
+}
+
+/// The pin moved `dx`, `dy` pixels without a zoom (a drag, a nudge, a display change):
+/// a glide under way, and the rect a window is held for, move with it, so neither starts
+/// the next zoom from, or settles back to, where the pin was.
+fn moved_by(s: &PinState, dx: i32, dy: i32) {
+    if let Some(mut g) = s.glide.get() {
+        if g.start.elapsed().as_millis() >= u128::from(motion::FASTER_MS) {
+            s.glide.set(None);
+        } else {
+            let (dx, dy) = (dx as f32, dy as f32);
+            g.from_at = (g.from_at.0 + dx, g.from_at.1 + dy);
+            g.to_at = (g.to_at.0 + dx, g.to_at.1 + dy);
+            s.glide.set(Some(g));
+        }
+    }
+    if let Some(held) = s.held.get() {
+        s.held.set(Some(held.translate(dx, dy)));
+    }
 }
 
 /// Sets the pin's opacity, in percent: with `fade` (and animations on) over
@@ -850,12 +952,19 @@ fn nudge(hwnd: HWND, s: &PinState, dx: i32, dy: i32) {
 
 /// The pin lets the mouse through to the windows under it (`on`), or takes it again: its
 /// window's style changes (layered and transparent: Windows skips it for every mouse
-/// message), its hover chrome goes, and its badge shows the state.
+/// message), its hover chrome goes, and its badge shows the state. While it lets the mouse
+/// through, its badge still takes it: a click there takes it again ([`sync_badge`]).
 pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
     if s.closing.get() || s.through.replace(on) == on {
         return;
     }
     set_click_through(hwnd, on);
+    s.badge_hot.set(false);
+    s.badge_down.set(false);
+    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+    hide_hint(s);
+    sync_badge(hwnd, s);
     if on {
         cancel_hint(hwnd, s, true);
         s.grab.set(None);
@@ -875,6 +984,219 @@ pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
     sync_chrome(s);
     s.commit("its click-through");
     s.note(PinEvent::ClickThrough { id: s.id.get(), on });
+}
+
+/// Puts the window over a click-through pin's badge (made the first time) where the badge
+/// is, directly above the chrome, shown while the pin shows; hides it otherwise. It is the
+/// one part of such a pin that takes the mouse: a plain window, not layered or transparent
+/// and with nothing to show, so Windows hit-tests it by its rect, over any program's
+/// windows. (The chrome's own window cannot be that part: it spans the pin and its
+/// shadow, and `HTTRANSPARENT` passes the mouse on only to windows of its own thread.)
+pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
+    let chrome = s.chrome.borrow();
+    let Some(c) = chrome.as_ref() else { return };
+    let want = s.through.get() && !s.closing.get();
+    let badge = match c.badge.get() {
+        Some(b) => b,
+        None if want => match create_badge_window(c.hwnd, hwnd) {
+            Ok(b) => {
+                c.badge.set(Some(b));
+                b
+            }
+            Err(e) => {
+                warn!("pin: cannot make its badge's window: {e}");
+                return;
+            }
+        },
+        None => return,
+    };
+    // SAFETY: plain queries of our windows.
+    let (shown, pin_shown) = unsafe {
+        (
+            IsWindowVisible(badge).as_bool(),
+            IsWindowVisible(hwnd).as_bool(),
+        )
+    };
+    if !want {
+        if shown {
+            // SAFETY: our window, on this thread.
+            let _ = unsafe { ShowWindow(badge, SW_HIDE) };
+        }
+        return;
+    }
+    let pin = pin_rect(hwnd, s);
+    let r = pin_badge(pin.size(), scale_of(hwnd)).translate(pin.left, pin.top);
+    // Directly above the chrome (the window above it goes first), unless it is already.
+    // SAFETY: a plain query; none above gives an error.
+    let above = unsafe { GetWindow(c.hwnd, GW_HWNDPREV) }
+        .ok()
+        .filter(|h| !h.is_invalid());
+    let (after, z) = match above {
+        Some(h) if h == badge => (None, SWP_NOZORDER),
+        Some(h) => (Some(h), SWP_NOOWNERZORDER),
+        None => (Some(HWND_TOP), SWP_NOOWNERZORDER),
+    };
+    let visibility = if pin_shown {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_HIDEWINDOW
+    };
+    // SAFETY: our window; plain values.
+    let _ = unsafe {
+        SetWindowPos(
+            badge,
+            after,
+            r.left,
+            r.top,
+            r.width() as i32,
+            r.height() as i32,
+            SWP_NOACTIVATE | z | visibility,
+        )
+    };
+}
+
+/// The window over the badge of the pin whose chrome is `c`, once made ([`sync_badge`]).
+pub(super) fn badge_of(c: &ChromeWindow) -> Option<HWND> {
+    c.badge.get()
+}
+
+/// The window over a click-through pin's badge ([`sync_badge`]), owned by its chrome
+/// `chrome` (so above it), handing its mouse to the pin's window `pin`; hidden.
+fn create_badge_window(chrome: HWND, pin: HWND) -> Result<HWND, WinError> {
+    // SAFETY: no module name: the handle of this program, which is never freed.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| WinError::new("pin: GetModuleHandleW", e.code().0))?;
+    let instance = HINSTANCE::from(module);
+    // SAFETY: a system cursor; no module.
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(badge_wndproc),
+        hInstance: instance,
+        hCursor: cursor,
+        lpszClassName: BADGE_CLASS,
+        ..Default::default()
+    };
+    // SAFETY: `wc` is complete and its strings are static.
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        let e = windows::core::Error::from_thread();
+        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(WinError::new("pin: RegisterClassExW (badge)", e.code().0));
+        }
+    }
+    // SAFETY: the class is registered; its strings are static; a popup's parent is its
+    // owner.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
+            BADGE_CLASS,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            Some(chrome),
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .map_err(|e| WinError::new("pin: CreateWindowExW (badge)", e.code().0))?;
+    // SAFETY: our window, on this thread; the pin's window outlives it (its chrome, which
+    // owns this one, goes with the pin's state).
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, pin.0 as isize) };
+    Ok(hwnd)
+}
+
+/// The badge window's procedure: it takes the mouse over its whole rect, is never
+/// activated, and hands its mouse messages to the pin's window ([`badge_input`]).
+extern "system" fn badge_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCCALCSIZE => LRESULT(0),
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
+        | WM_CAPTURECHANGED => {
+            // SAFETY: a plain read of our window's slot: the pin's window, or none.
+            let pin = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+            if pin != 0 {
+                // SAFETY: the pin's window, on this thread: a direct call.
+                unsafe {
+                    SendMessageW(
+                        HWND(pin as *mut core::ffi::c_void),
+                        WM_BADGE,
+                        Some(WPARAM(msg as usize)),
+                        Some(lp),
+                    )
+                };
+            }
+            LRESULT(0)
+        }
+        // SAFETY: the default handling of our own window's message.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// The badge's window of the click-through pin of `hwnd` had the mouse message `msg` (with
+/// `lp`, in its own client area): resting there shows the tooltip
+/// [`snip_render::PIN_THROUGH_TIP`] ([`TIMER_TIP`], [`PinEvent::ThroughTip`]); a click
+/// there takes the mouse again, the badge landing as it changes back.
+fn badge_input(hwnd: HWND, s: &PinState, msg: u32, lp: LPARAM) {
+    let badge = s.chrome.borrow().as_ref().and_then(|c| c.badge.get());
+    let Some(badge) = badge.filter(|_| s.through.get() && !s.closing.get()) else {
+        return;
+    };
+    match msg {
+        WM_MOUSEMOVE => {
+            // Where the tooltip goes, in the pin's window.
+            let (b, w, p) = (window_rect(badge), window_rect(hwnd), client_point(lp));
+            s.pointer.set(Point {
+                x: b.left - w.left + p.x,
+                y: b.top - w.top + p.y,
+            });
+            if !s.badge_hot.replace(true) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: badge,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: `tme` is a live local, filled in; our window, on this thread; no
+                // callback, so WM_TIMER is posted to it.
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                    SetTimer(Some(hwnd), TIMER_TIP, HINT_REST_MS, None);
+                }
+            }
+        }
+        WM_MOUSELEAVE => {
+            s.badge_hot.set(false);
+            // SAFETY: our window's timer, on this thread.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+            hide_hint(s);
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            s.badge_down.set(true);
+            // SAFETY: our windows, on this thread.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_TIP);
+                SetCapture(badge);
+            }
+            hide_hint(s);
+        }
+        WM_LBUTTONUP if s.badge_down.replace(false) => {
+            // SAFETY: releasing the mouse is harmless when this window does not hold it.
+            let _ = unsafe { ReleaseCapture() };
+            let r = window_rect(badge);
+            let p = client_point(lp);
+            if p.x >= 0 && p.y >= 0 && p.x < r.width() as i32 && p.y < r.height() as i32 {
+                click_through(hwnd, s, false);
+            }
+        }
+        WM_CAPTURECHANGED => s.badge_down.set(false),
+        _ => {}
+    }
 }
 
 /// After a display change: moves the pin onto the nearest monitor, at once, if too little
@@ -1192,6 +1514,21 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             settle(hwnd, s);
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == TIMER_TIP => {
+            // SAFETY: our window's timer, on this thread.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+            if s.badge_hot.get() && !s.badge_down.get() && s.through.get() && !s.closing.get() {
+                s.note(PinEvent::ThroughTip {
+                    id,
+                    at: s.pointer.get(),
+                });
+            }
+            Some(LRESULT(0))
+        }
+        WM_BADGE => {
+            badge_input(hwnd, s, wp.0 as u32, lp);
+            Some(LRESULT(0))
+        }
         WM_TIMER if wp.0 == TIMER_CLOSED => {
             // SAFETY: our window's timer, on this thread.
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLOSED) };
@@ -1323,6 +1660,18 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
 /// in the same frame. A move alone is one cheap call: the content is DirectComposition's
 /// and moves with the window.
 fn place(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
+    if !resize && (s.glide.get().is_some() || s.held.get().is_some()) {
+        let from = window_rect(hwnd);
+        moved_by(s, rect.left - from.left, rect.top - from.top);
+    }
+    place_windows(hwnd, s, rect, resize);
+    if s.through.get() {
+        sync_badge(hwnd, s);
+    }
+}
+
+/// [`place`]'s window calls.
+fn place_windows(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
     // No SWP_NOSENDCHANGING in the batch: although documented for it, DeferWindowPos
     // refuses that flag (ERROR_INVALID_PARAMETER), and every drag move then left the
     // follower behind. Single calls take it, and skip a message with it.

@@ -616,3 +616,163 @@ fn pin_click_through_toggles_the_window_style_and_back() {
     );
     assert!(!pins.take_failed());
 }
+
+/// A click-through pin still takes the mouse over its badge, in a window of its own: resting
+/// there asks for the badge's tooltip, and a click there takes the mouse back.
+#[test]
+fn a_click_on_a_click_through_pins_badge_turns_it_back() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HTCLIENT, WM_NCHITTEST, WM_TIMER,
+        WS_EX_TRANSPARENT,
+    };
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    pins.prepare_spare(&renderer);
+    let id = pins
+        .pin_bitmap(&renderer, &pattern(200, 100), Point { x: 300, y: 200 })
+        .unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    pins.set_click_through(id, true);
+    pins.take_events();
+    let badge = HWND(pins.badge_hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let mut r = RECT::default();
+    // SAFETY: plain queries and messages to our own hidden windows, on their thread.
+    unsafe {
+        GetWindowRect(badge, &mut r).unwrap();
+        // Over the pin's top-left corner, where the badge is.
+        assert!(
+            r.left < 300 && r.top < 200 && r.right > 300 && r.bottom > 200,
+            "{r:?}"
+        );
+        let ex = GetWindowLongPtrW(badge, GWL_EXSTYLE) as u32;
+        assert_eq!(ex & WS_EX_TRANSPARENT.0, 0, "it takes the mouse");
+        let hit = SendMessageW(
+            badge,
+            WM_NCHITTEST,
+            None,
+            Some(lparam(Point { x: 300, y: 200 })),
+        );
+        assert_eq!(hit.0, HTCLIENT as isize);
+
+        let mid = Point {
+            x: (r.right - r.left) / 2,
+            y: (r.bottom - r.top) / 2,
+        };
+        SendMessageW(badge, WM_MOUSEMOVE, None, Some(lparam(mid)));
+        // The rest's timer, sent.
+        SendMessageW(hwnd, WM_TIMER, Some(WPARAM(4)), Some(LPARAM(0)));
+    }
+    assert!(
+        pins.take_events()
+            .iter()
+            .any(|e| matches!(e, PinEvent::ThroughTip { id: i, .. } if *i == id))
+    );
+    // SAFETY: messages to our own hidden window, on its thread.
+    unsafe {
+        SendMessageW(
+            badge,
+            WM_LBUTTONDOWN,
+            Some(WPARAM(1)),
+            Some(lparam(Point { x: 3, y: 3 })),
+        );
+        SendMessageW(
+            badge,
+            WM_LBUTTONUP,
+            Some(WPARAM(0)),
+            Some(lparam(Point { x: 3, y: 3 })),
+        );
+    }
+    assert!(!pins.is_click_through(id));
+    assert_eq!(
+        pins.take_events(),
+        vec![PinEvent::ClickThrough { id, on: false }]
+    );
+    assert!(!pins.take_failed());
+}
+
+/// The timer that settles a window held larger for a zoom's glide goes whenever the hold
+/// does, here a zoom back in before the glide's end: it never keeps firing with nothing
+/// to settle.
+#[test]
+fn a_glide_hold_cut_short_leaves_no_timer() {
+    use windows::Win32::UI::WindowsAndMessaging::KillTimer;
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = PinManager::new(PinOptions {
+        show: false,
+        animate: Some(true),
+    });
+    pins.prepare_spare(&renderer);
+    let id = pins
+        .pin_bitmap(&renderer, &pattern(200, 100), Point { x: 300, y: 200 })
+        .unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let centre = Point { x: 400, y: 250 };
+    // Out (held, its timer set), then in past the start: the window grows, nothing held.
+    wheel(hwnd, -1, false, centre);
+    wheel(hwnd, 1, false, centre);
+    wheel(hwnd, 1, false, centre);
+    // SAFETY: our own window's timer, on its thread.
+    let settle_timer = unsafe { KillTimer(Some(hwnd), 3) };
+    assert!(settle_timer.is_err(), "the settle timer was left running");
+    pins.take_events();
+    assert!(!pins.take_failed());
+}
+
+/// A zoom while the pin is dragged comes at once, the window the pin's own, and the drag
+/// keeps holding the same point of the picture: no jump at the next move, no snap back.
+#[test]
+fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_TIMER};
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = PinManager::new(PinOptions {
+        show: false,
+        animate: Some(true),
+    });
+    pins.prepare_spare(&renderer);
+    let id = pins
+        .pin_bitmap(&renderer, &pattern(200, 100), Point { x: 300, y: 200 })
+        .unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let window = || {
+        let mut r = RECT::default();
+        // SAFETY: a plain query of our own window.
+        unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
+        rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    };
+    let grab = Point { x: 50, y: 50 };
+    // SAFETY: messages to our own hidden window, on its thread.
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lparam(grab)));
+        let moved = Point { x: 60, y: 50 };
+        SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(lparam(moved)));
+    }
+    assert_eq!(window(), rect(310, 200, 200, 100));
+    // The pointer is at (360, 250) on the desktop; a notch out there.
+    let pointer = Point { x: 360, y: 250 };
+    wheel(hwnd, -1, false, pointer);
+    let zoomed = pins.rect(id).unwrap();
+    assert!(zoomed.width() < 200);
+    assert_eq!(window(), zoomed, "no window held larger while dragged");
+    // SAFETY: messages to our own hidden window, on its thread.
+    unsafe {
+        let still = Point {
+            x: pointer.x - zoomed.left,
+            y: pointer.y - zoomed.top,
+        };
+        SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(lparam(still)));
+        assert_eq!(
+            window(),
+            zoomed,
+            "the pointer did not move: neither did the pin"
+        );
+        SendMessageW(hwnd, WM_TIMER, Some(WPARAM(3)), Some(LPARAM(0)));
+        assert_eq!(window(), zoomed, "no settle back");
+        SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam(still)));
+    }
+    assert!(!pins.take_failed());
+}

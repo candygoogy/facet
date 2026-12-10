@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Point, Rect, Region, Size, dip_to_px, pin_size};
-use snip_render::{Image, Renderer, paint_capture};
+use snip_render::{Image, PIN_HINT, PIN_THROUGH_TIP, Renderer, paint_capture};
 use snip_win::WinError;
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
@@ -116,8 +116,17 @@ pub enum PinEvent {
         /// The pointer, in the pin's window.
         at: Point,
     },
+    /// The pointer has rested on a click-through pin's badge: its tooltip
+    /// ([`snip_render::PIN_THROUGH_TIP`]) may show at `at` (in the pin's window), with
+    /// [`PinManager::show_through_tip`].
+    ThroughTip {
+        /// The pin.
+        id: PinId,
+        /// The pointer, in the pin's window.
+        at: Point,
+    },
     /// The pin lets the mouse through (`on`) or takes it again
-    /// ([`PinManager::set_click_through`]).
+    /// ([`PinManager::set_click_through`], or a click on its badge).
     ClickThrough {
         /// The pin.
         id: PinId,
@@ -453,6 +462,10 @@ impl PinManager {
             window::show_chrome_at(c.hwnd, window, margin, self.options.show);
         }
         window::sync_chrome(s);
+        // A new scale may size the badge anew.
+        if s.through.get() {
+            window::sync_badge(pin_hwnd, s);
+        }
         true
     }
 
@@ -500,12 +513,34 @@ impl PinManager {
     pub fn show_hint(&self, renderer: &Renderer, id: PinId, at: Point) -> Option<u8> {
         let left = self.hints_left.get();
         let p = self.find(id)?;
-        let s = &p.window.state;
-        if left == 0 || s.closing.get() || s.hint_up.get() {
+        if left == 0 || !Self::show_tip(renderer, p, at, PIN_HINT) {
             return None;
         }
+        self.hints_left.set(left - 1);
+        Some(PIN_HINT_TIMES - (left - 1))
+    }
+
+    /// Shows the tooltip [`PIN_THROUGH_TIP`] on click-through pin `id`'s badge, beside the
+    /// pointer at `at` (in the pin's window, [`PinEvent::ThroughTip`]).
+    pub fn show_through_tip(&self, renderer: &Renderer, id: PinId, at: Point) {
+        if let Some(p) = self.find(id)
+            && p.window.state.through.get()
+        {
+            Self::show_tip(renderer, p, at, PIN_THROUGH_TIP);
+        }
+    }
+
+    /// Shows `text` in the hint's look on pin `p` beside the pointer at `at` (in the pin's
+    /// window), kept on the pointer's monitor. False when it does not show.
+    fn show_tip(renderer: &Renderer, p: &Pin, at: Point, text: &'static str) -> bool {
+        let s = &p.window.state;
+        if s.closing.get() || s.hint_up.get() {
+            return false;
+        }
         let chrome = s.chrome.borrow();
-        let c = chrome.as_ref()?;
+        let Some(c) = chrome.as_ref() else {
+            return false;
+        };
         let pin = window::window_rect(p.window.hwnd);
         let area = window::window_rect(c.hwnd);
         let pointer = Point {
@@ -522,6 +557,7 @@ impl PinManager {
             .layer
             .hint(
                 renderer,
+                text,
                 Point {
                     x: pointer.x - area.left,
                     y: pointer.y - area.top,
@@ -531,11 +567,10 @@ impl PinManager {
             .and_then(|()| s.layer.commit());
         if let Err(e) = shown {
             s.failed("its hint", &e);
-            return None;
+            return false;
         }
         s.hint_up.set(true);
-        self.hints_left.set(left - 1);
-        Some(PIN_HINT_TIMES - (left - 1))
+        true
     }
 
     /// A pin was zoomed: the hint shows no more, on any pin. True when it still could
@@ -774,6 +809,14 @@ impl PinManager {
         if let Some(p) = self.find(id) {
             window::click_through(p.window.hwnd, &p.window.state, on);
         }
+    }
+
+    /// The window over a click-through pin's badge, the one part of it that takes the
+    /// mouse; none before the pin first let the mouse through.
+    pub fn badge_hwnd(&self, id: PinId) -> Option<isize> {
+        let p = self.find(id)?;
+        let chrome = p.window.state.chrome.borrow();
+        window::badge_of(chrome.as_ref()?).map(|h| h.0 as isize)
     }
 
     /// Whether the pin lets the mouse through.

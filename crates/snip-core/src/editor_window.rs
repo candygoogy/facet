@@ -497,6 +497,10 @@ struct State {
     /// How far the picture is zoomed, in the tooltip's look over the canvas's bottom
     /// ([`State::show_zoom_chip`]), while the zoom changes and [`ZOOM_CHIP_HOLD`] after.
     zoom_chip: Option<Tooltip>,
+    /// What [`State::zoom_chip`] was made for: the percentage, the canvas and the scale. A
+    /// zoom step that changes none of them (a slider drag between two percentages) leaves
+    /// the chip and its hold alone.
+    zoom_chip_key: Option<(u32, Rect, u32)>,
     /// The button the pointer rests on, waiting for the tooltip's time.
     resting: Option<ControlId>,
     /// The toolbar (or chip) a tooltip showed on, while the pointer stays over it: another
@@ -505,6 +509,9 @@ struct State {
     /// Cached Windows mouse hover delay (`SPI_GETMOUSEHOVERTIME`), refreshed on
     /// `WM_SETTINGCHANGE` so hovering buttons does not invoke `SystemParametersInfoW`.
     hover_time_ms: u32,
+    /// The contrast theme's generation this window last painted with
+    /// ([`snip_render::contrast::heard`]).
+    contrast_seen: u32,
     tracking_leave: bool,
     last: Option<Shown>,
     /// Window pixels to paint at the next frame; `whole` paints everything.
@@ -855,8 +862,10 @@ impl Editor {
             painted: None,
             tooltip: None,
             zoom_chip: None,
+            zoom_chip_key: None,
             tip_warm: None,
             hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
+            contrast_seen: snip_render::contrast::generation(),
             resting: None,
             tracking_leave: false,
             last: None,
@@ -1579,15 +1588,28 @@ impl State {
     }
 
     /// The zoom changed: the chip says the new percentage at once, fading in if it was not
-    /// showing, and stays [`ZOOM_CHIP_HOLD`] after this last step.
+    /// showing, and stays [`ZOOM_CHIP_HOLD`] after the last step that changed what it says.
+    /// A step within the same percentage (the slider's every move) costs a comparison.
     fn show_zoom_chip(&mut self) {
         let c = self.canvas();
         let percent = (self.zoom.factor * 100.0).round() as u32;
+        let key = (percent, c, self.scale);
+        if self.zoom_chip.is_some() && self.zoom_chip_key == Some(key) {
+            return;
+        }
+        self.zoom_chip_key = Some(key);
         // Its bottom sits ZOOM_CHIP_ABOVE_DIP over the canvas's bottom edge: the tooltip's
         // own gap below `top` is taken off.
         let bottom = c.bottom - self.px(ZOOM_CHIP_ABOVE_DIP) + self.px(6.0);
+        // The old text's buffer, written again.
+        let mut text = match self.zoom_chip.take().map(|t| t.text) {
+            Some(Cow::Owned(s)) => s,
+            _ => String::new(),
+        };
+        text.clear();
+        let _ = std::fmt::Write::write_fmt(&mut text, format_args!("{percent}%"));
         self.zoom_chip = Some(tooltip_above(
-            format!("{percent}%"),
+            text,
             (c.left + c.right) / 2,
             (bottom, bottom),
             self.scale,
@@ -1674,7 +1696,7 @@ impl State {
                 if msg == WM_SETTINGCHANGE {
                     self.hover_time_ms = snip_win::mouse_hover_time().as_millis() as u32;
                 }
-                let contrast = snip_render::contrast::heard(msg);
+                let contrast = snip_render::contrast::heard(msg, &mut self.contrast_seen);
                 if contrast || snip_win::is_theme_change(msg, lp.0) {
                     self.theme_changed();
                 }

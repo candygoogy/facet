@@ -136,7 +136,8 @@ pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI
 #[cfg(feature = "test-support")]
 pub use picture_test::{assert_picture, write_picture};
 pub use pin_chrome::{
-    ChromeLook, PIN_HINT, PinChrome, pin_chrome_margin, pin_close_button, text_on_accent,
+    ChromeLook, PIN_HINT, PIN_THROUGH_TIP, PinChrome, pin_badge, pin_chrome_margin,
+    pin_close_button, text_on_accent,
 };
 pub use pin_layer::PinLayer;
 pub use renderer::{
