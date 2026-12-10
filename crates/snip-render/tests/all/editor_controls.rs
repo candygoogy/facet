@@ -916,3 +916,28 @@ fn a_flyout_wider_or_taller_than_its_room_still_starts_inside() {
     );
     assert_eq!((f.rect.left, f.rect.bottom), (300, 592));
 }
+
+/// A newer toast beside its bar cross-fades its content over the old one's in one panel,
+/// the toast window's way: over, it is the newer toast alone; at its start, the old words.
+#[test]
+fn a_bar_toast_replacing_another_cross_fades_its_content() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let old = editor_toast_at(&r, 1000, "Copied to clipboard").unwrap();
+    let new = editor_toast_at(&r, 1000, "File saved").unwrap();
+    let backdrop = snip_render::Backdrop::new(0.0);
+    let paint = |f: &dyn Fn(&mut snip_render::Painter<'_>)| {
+        let mut t = r.offscreen(EDITOR_150).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear([0x20, 0x20, 0x20, 0xff]);
+        f(&mut p);
+        p.finish().unwrap();
+        t.read_back().unwrap()
+    };
+    let alone = paint(&|p| snip_render::paint_bar_toast(p, &new, true, &backdrop, None));
+    let at = |k: f32| {
+        paint(&|p| snip_render::paint_bar_toast_replacing(p, &old, &new, k, true, &backdrop))
+    };
+    assert!(at(1.0) == alone, "over, only the newer toast shows");
+    assert!(at(0.0) != alone, "at the start, the old words show");
+    assert!(at(0.5) != at(0.0) && at(0.5) != alone, "midway, both fade");
+}

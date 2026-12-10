@@ -42,9 +42,10 @@ use snip_render::{
     Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, Category,
     ClipBarState, ClipLook, ControlId, ControlState, FLYOUT, ICON_FONT, Image, Motion, Painter,
     Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor,
-    ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, VolumeFlyout, bar_toast, clip_bar,
-    decelerate, decelerate_inverse, format_elapsed, format_exact, measure_toast_text,
-    paint_bar_toast, paint_tooltip_with, timeline_bar, toast_gone, toast_leaves, toast_moving,
+    ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, VolumeFlyout, bar_toast,
+    bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed,
+    format_exact, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
+    paint_tooltip_with, replace_progress, timeline_bar, toast_gone, toast_leaves, toast_moving,
     tooltip_above, tooltip_for, volume_flyout,
 };
 use snip_win::{RecycleError, WinError};
@@ -778,6 +779,17 @@ struct ShownToast {
     kind: ToastKind,
     text: String,
     measured: (ToastText, u32),
+    /// The one it took the place of, while its content cross-fades into this one's.
+    replacing: Option<ReplacedToast>,
+}
+
+/// What a toast that another took the place of said, and when that was
+/// ([`bar_toast_replaced`]).
+struct ReplacedToast {
+    kind: ToastKind,
+    text: String,
+    measured: (ToastText, u32),
+    at: Instant,
 }
 
 /// The play mark's fade.
@@ -2278,6 +2290,7 @@ impl State {
         self.resized();
         if let Some(t) = &mut self.toast {
             t.measured = measured(&self.renderer, &t.text, self.scale);
+            t.replacing = None;
         }
         self.tip = None;
     }
@@ -3161,7 +3174,7 @@ impl State {
                 t.kind.hold(),
                 None,
                 self.animate,
-            )
+            ) || t.replacing.is_some()
         });
         self.whole
             || !self.parts.is_empty()
@@ -3310,25 +3323,50 @@ impl State {
 
     // ---------- The toast ----------
 
+    /// Shows `text` as the toast. One still showing gives its place to it as the toast
+    /// window's does: no second entrance, the content cross-fades ([`bar_toast_replaced`]).
     fn show_toast(&mut self, kind: ToastKind, text: &str) {
-        if let Some(t) = self.toast_shown(Instant::now()) {
+        let now = Instant::now();
+        if let Some(t) = self.toast_shown(now) {
             self.parts.push(t.area());
         }
+        let old = self.toast.take();
+        let kept = old.as_ref().and_then(|t| {
+            bar_toast_replaced(
+                now.saturating_duration_since(t.since),
+                t.kind.hold(),
+                None,
+                self.animate,
+            )
+        });
+        let (since, replacing) = match (kept, old) {
+            (Some(d), Some(o)) => (
+                now.checked_sub(d).unwrap_or(now),
+                Some(ReplacedToast {
+                    kind: o.kind,
+                    text: o.text,
+                    measured: o.measured,
+                    at: now,
+                }),
+            ),
+            _ => (now, None),
+        };
         self.toast = Some(ShownToast {
-            since: Instant::now(),
+            since,
             kind,
             text: text.to_owned(),
             measured: measured(&self.renderer, text, self.scale),
+            replacing,
         });
-        if let Some(t) = self.toast_shown(Instant::now()) {
+        if let Some(t) = self.toast_shown(now) {
             self.parts.push(t.area());
         }
     }
 
-    fn toast_shown(&self, now: Instant) -> Option<BarToast<'_>> {
-        let t = self.toast.as_ref()?;
+    /// Where the toast stands: under the plate's top edge.
+    fn toast_anchor(&self) -> ToastAnchor {
         let plate = self.layout.plate;
-        let anchor = ToastAnchor {
+        ToastAnchor {
             bar: Rect {
                 left: plate.left,
                 top: 0,
@@ -3336,7 +3374,49 @@ impl State {
                 bottom: plate.top + self.px(TOAST_INSET_DIP),
             },
             side: ToastSide::Below,
+        }
+    }
+
+    /// The toast the one showing took the place of, at rest where it stood, and how far its
+    /// content has cross-faded into the new one's (1.0 once over).
+    fn toast_replacing(&self, now: Instant) -> Option<(BarToast<'_>, f32)> {
+        let r = self.toast.as_ref()?.replacing.as_ref()?;
+        let k = replace_progress(r.at, now);
+        let anchor = self.toast_anchor();
+        let (text, at) = r.measured;
+        let toast = BarToast {
+            message: ToastMessage {
+                kind: r.kind,
+                text: &r.text,
+            },
+            anchor,
+            rest: bar_toast_rect(
+                anchor,
+                self.layout.plate,
+                self.scale,
+                text.rescaled(at, self.scale),
+            ),
+            offset: 0,
+            opacity: 255,
+            scale: self.scale,
         };
+        Some((toast, k))
+    }
+
+    /// Paints the toast showing at `now` (`t`), cross-fading from the one it replaced.
+    fn paint_toast(&self, p: &mut Painter<'_>, t: &BarToast<'_>, now: Instant) {
+        match self.toast_replacing(now).filter(|(_, k)| *k < 1.0) {
+            Some((from, k)) => {
+                paint_bar_toast_replacing(p, &from, t, k, self.dark, &self.toast_backdrop);
+            }
+            None => paint_bar_toast(p, t, self.dark, &self.toast_backdrop, None),
+        }
+    }
+
+    fn toast_shown(&self, now: Instant) -> Option<BarToast<'_>> {
+        let t = self.toast.as_ref()?;
+        let plate = self.layout.plate;
+        let anchor = self.toast_anchor();
         let (text, at) = t.measured;
         bar_toast(
             anchor,
@@ -3369,8 +3449,22 @@ impl State {
                     self.parts.push(r);
                 }
             }
-            Some(r) if toast_moving(since, hold, None, self.animate) => self.parts.push(r),
-            Some(_) => {}
+            Some(r) => {
+                // While the content cross-fades, the old one's place too (it may be wider);
+                // once over, a last time without it.
+                let replacing = self.toast_replacing(now).map(|(from, k)| (from.area(), k));
+                if let Some((old, k)) = replacing {
+                    self.parts.push(r);
+                    self.parts.push(old);
+                    if k >= 1.0
+                        && let Some(t) = &mut self.toast
+                    {
+                        t.replacing = None;
+                    }
+                } else if toast_moving(since, hold, None, self.animate) {
+                    self.parts.push(r);
+                }
+            }
         }
     }
 
@@ -3380,15 +3474,7 @@ impl State {
         let plate = self.layout.plate;
         let (text, at) = t.measured;
         let toast = bar_toast(
-            ToastAnchor {
-                bar: Rect {
-                    left: plate.left,
-                    top: 0,
-                    right: plate.right,
-                    bottom: plate.top + self.px(TOAST_INSET_DIP),
-                },
-                side: ToastSide::Below,
-            },
+            self.toast_anchor(),
             ToastMessage {
                 kind: t.kind,
                 text: &t.text,
@@ -3894,7 +3980,7 @@ impl State {
             if let Some(t) = self.toast_shown(now)
                 && t.area().intersect(&area).is_some()
             {
-                paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, None);
+                self.paint_toast(p, &t, now);
             }
             if need_gif {
                 self.paint_gif_dialog(p, &look, now);
@@ -3905,7 +3991,7 @@ impl State {
         } else if let Some(t) = self.toast_shown(now)
             && t.area().intersect(&area).is_some()
         {
-            paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, None);
+            self.paint_toast(p, &t, now);
         }
     }
 }
