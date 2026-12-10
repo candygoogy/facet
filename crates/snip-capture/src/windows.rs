@@ -136,7 +136,7 @@ fn describe_bounds(h: HWND, virtual_screen: Option<Rect>) -> Option<Rect> {
     Some(bounds)
 }
 
-fn is_cloaked(h: HWND) -> bool {
+pub(crate) fn is_cloaked(h: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
     let read = unsafe {
@@ -150,7 +150,7 @@ fn is_cloaked(h: HWND) -> bool {
     read.is_ok() && cloaked != 0
 }
 
-fn frame_bounds(h: HWND, fallback: Rect) -> Rect {
+pub(crate) fn frame_bounds(h: HWND, fallback: Rect) -> Rect {
     let mut r = RECT::default();
     // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is given.
     let dwm = unsafe {

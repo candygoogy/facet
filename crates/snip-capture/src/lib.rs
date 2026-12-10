@@ -15,8 +15,10 @@ mod freeze;
 mod hdr;
 mod hdr_gpu;
 mod read;
+mod uia;
 mod warm;
 mod windows;
+mod zones;
 
 pub use clean::forget_monitors;
 pub use freeze::{
@@ -28,8 +30,10 @@ pub use read::{
     LumaGrid, LumaReadback, Picture, Readback, is_all_black, read_region, start_luma_read,
     start_read,
 };
+pub use uia::{DEADLINE as PARTS_DEADLINE, MAX_ELEMENTS as MAX_PARTS, MIN_PART_PX};
 pub use warm::WarmDuplication;
 pub use windows::{window_rects_snapshot, window_snapshot};
+pub use zones::{MIN_CHILD_PX, Wake, ZoneSource, child_zones};
 
 /// Why a capture failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
