@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::windows::{frame_bounds, is_cloaked, is_shell_desktop};
+use crate::windows::{frame_bounds, is_cloaked, is_shell_desktop, virtual_screen_bounds};
 
 /// The smallest child window offered, in pixels on each side.
 pub const MIN_CHILD_PX: u32 = 8;
@@ -467,8 +467,11 @@ fn parts_worker(
             continue;
         }
         let hwnd = hwnd_of(job.id);
+        let clip = virtual_screen_bounds()
+            .and_then(|vs| job.window.intersect(&vs))
+            .unwrap_or(job.window);
         let parts = match client {
-            Some(client) if !is_own_window(hwnd) => client.snapshot(hwnd, job.window),
+            Some(client) if !is_own_window(hwnd) => client.snapshot(hwnd, clip),
             _ => None,
         };
         let outcome = match parts {
@@ -673,9 +676,14 @@ mod tests {
             at(10, 10, 100, 30),
             at(10, 50, 200, 24),
             at(230, 110, 60, 20),
+            at(340, 180, 30, 20),
         ] {
             assert!(rects.contains(&want), "{want:?} not in {rects:?}");
         }
+        assert!(
+            !rects.contains(&at(340, 180, 60, 40)),
+            "button overflowing its parent panel must be clipped to the panel"
+        );
         assert!(rects.iter().all(|r| r.intersect(&bounds) == Some(*r)));
 
         let many: Vec<Zone> = (0..4000)

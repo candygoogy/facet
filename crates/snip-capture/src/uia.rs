@@ -1,16 +1,18 @@
 //! One UI Automation snapshot of a window: the bounds of its parts, for zones.
 //!
 //! Only `BoundingRectangle`, `ControlType` and `IsOffscreen` are read, in one cross-process
-//! call (`FindAllBuildCache`); never names or values.
+//! call (`ElementFromHandleBuildCache` with `TreeScope_Subtree`); never names or values.
+//! Walking the cached tree preserves exact parent-child links so every part is clipped to
+//! every ancestor's bounding rectangle.
 
 use std::time::{Duration, Instant};
 
-use snip_geometry::{Rect, Zone, ZoneKind};
+use snip_geometry::{RawPart, Rect, Zone, clip_parts_to_ancestors};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
-    IUIAutomationCacheRequest, IUIAutomationCondition, TreeScope_Descendants,
+    IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId,
     UIA_ToolTipControlTypeId,
 };
@@ -24,14 +26,13 @@ pub const DEADLINE: Duration = Duration::from_millis(150);
 pub const MAX_ELEMENTS: i32 = 4000;
 
 /// The smallest part offered, in pixels on each side.
-pub const MIN_PART_PX: u32 = 6;
+pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
 
 /// A UI Automation client, made once on a thread in COM's multithreaded apartment and used
 /// only there.
 pub(crate) struct Client {
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
-    view: IUIAutomationCondition,
 }
 
 impl Client {
@@ -46,78 +47,102 @@ impl Client {
                 let _ = uia2.SetConnectionTimeout(ms);
                 let _ = uia2.SetTransactionTimeout(ms);
             }
+            let view = uia.ControlViewCondition()?;
             let cache = uia.CreateCacheRequest()?;
             cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
             cache.AddProperty(UIA_ControlTypePropertyId)?;
             cache.AddProperty(UIA_IsOffscreenPropertyId)?;
+            // Fetch the whole control-view subtree in one cross-process call so
+            // `GetCachedChildren` walks parent-child edges locally.
+            cache.SetTreeScope(TreeScope_Subtree)?;
+            cache.SetTreeFilter(&view)?;
             // Cached values only: no live references back into the application.
             cache.SetAutomationElementMode(AutomationElementMode_None)?;
-            let view = uia.ControlViewCondition()?;
-            Ok(Client { uia, cache, view })
+            Ok(Client { uia, cache })
         }
     }
 
-    /// The parts of top-level window `hwnd` whose visible frame is `window`: on screen, at
-    /// least [`MIN_PART_PX`] on each side, clipped to the window, in tree order (a later
-    /// part is on top of an earlier one it overlaps). `None` when the application does not
-    /// answer, or not within [`DEADLINE`].
-    pub(crate) fn snapshot(&self, hwnd: HWND, window: Rect) -> Option<Vec<Zone>> {
+    /// The parts of top-level window `hwnd` clipped to every UIA ancestor's rect and to
+    /// `clip` (the window's visible frame clipped to the screen), on screen and passing
+    /// [`snip_geometry::zone_large_enough`], in pre-order (a later sibling is on top of an
+    /// earlier one it overlaps). `None` when the application does not answer, or not within
+    /// [`DEADLINE`].
+    pub(crate) fn snapshot(&self, hwnd: HWND, clip: Rect) -> Option<Vec<Zone>> {
         let start = Instant::now();
-        // SAFETY: plain COM calls on the thread that made the client; the handle is only
-        // passed on, and a closed window makes the calls fail.
-        let all = unsafe {
-            let root = self.uia.ElementFromHandle(hwnd).ok()?;
-            root.FindAllBuildCache(TreeScope_Descendants, &self.view, &self.cache)
-                .ok()?
-        };
+        // SAFETY: plain COM call on the thread that made the client; the handle is only
+        // passed on, and a closed window makes the call fail.
+        let root = unsafe { self.uia.ElementFromHandleBuildCache(hwnd, &self.cache) }.ok()?;
         if start.elapsed() > DEADLINE {
             return None;
         }
-        // SAFETY: reads of the array the call above returned, on the same thread.
-        let len = unsafe { all.Length() }.ok()?.min(MAX_ELEMENTS);
-        let mut parts = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-        for i in 0..len {
-            // SAFETY: `i` is below the array's length; cached reads stay in this process.
+        let max_elements = usize::try_from(MAX_ELEMENTS).unwrap_or(0);
+        let mut raw: Vec<RawPart> = Vec::new();
+        let mut stack: Vec<(IUIAutomationElement, Option<usize>)> = Vec::new();
+        push_cached_children(&root, None, &mut stack);
+        while let Some((elem, parent)) = stack.pop() {
+            if raw.len() >= max_elements {
+                break;
+            }
+            // SAFETY: cached reads stay in this process on the same MTA thread.
             let (rect, offscreen, control) = unsafe {
-                let Ok(e) = all.GetElement(i) else {
-                    continue;
-                };
                 (
-                    e.CachedBoundingRectangle(),
-                    e.CachedIsOffscreen(),
-                    e.CachedControlType(),
+                    elem.CachedBoundingRectangle(),
+                    elem.CachedIsOffscreen(),
+                    elem.CachedControlType(),
                 )
             };
-            if offscreen.is_ok_and(|b| b.as_bool())
-                || control
-                    .as_ref()
-                    .is_ok_and(|c| *c == UIA_ToolTipControlTypeId)
-            {
+            let is_offscreen = offscreen.is_ok_and(|b| b.as_bool());
+            let is_tooltip = control
+                .as_ref()
+                .is_ok_and(|c| *c == UIA_ToolTipControlTypeId);
+            if is_offscreen || is_tooltip {
                 continue;
             }
             // Only the type, for the breadcrumb's word: 0 (a plain "Part") when unread.
             let control = control.map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
-            let Ok(r) = rect else {
-                continue;
+            let rect = match rect {
+                Ok(r) => Rect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                },
+                Err(_) => Rect::default(),
             };
-            let Some(rect) = (Rect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            })
-            .intersect(&window) else {
-                continue;
-            };
-            if rect.width() >= MIN_PART_PX && rect.height() >= MIN_PART_PX {
-                parts.push(Zone {
-                    rect,
-                    kind: ZoneKind::Part,
-                    depth: 2,
-                    control,
-                });
+            let idx = raw.len();
+            raw.push(RawPart {
+                rect,
+                parent,
+                control,
+                skip: false,
+            });
+            if raw.len() < max_elements {
+                push_cached_children(&elem, Some(idx), &mut stack);
             }
         }
-        Some(parts)
+        Some(clip_parts_to_ancestors(clip, &raw))
+    }
+}
+
+/// Pushes `elem`'s cached children onto `stack` in reverse order so popping visits them in
+/// UIA tree order (pre-order DFS, later siblings last).
+fn push_cached_children(
+    elem: &IUIAutomationElement,
+    parent: Option<usize>,
+    stack: &mut Vec<(IUIAutomationElement, Option<usize>)>,
+) {
+    // SAFETY: reads cached children from the in-process snapshot on the same MTA thread.
+    let Ok(children) = (unsafe { elem.GetCachedChildren() }) else {
+        return;
+    };
+    // SAFETY: a cached read of the array the call above returned, on the same thread.
+    let Ok(len) = (unsafe { children.Length() }) else {
+        return;
+    };
+    for i in (0..len).rev() {
+        // SAFETY: `i` is in `0..len`.
+        if let Ok(child) = unsafe { children.GetElement(i) } {
+            stack.push((child, parent));
+        }
     }
 }

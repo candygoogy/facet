@@ -350,3 +350,130 @@ fn zone_scroll_hint_shows_on_a_rest_three_times_and_never_after_a_wheel_step() {
     assert!(fresh.state.borrow_mut().zone_wheel(120));
     assert_eq!(fresh.take_zones_hint_change(), Some(ZONES_HINT_TIMES));
 }
+
+#[test]
+fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let back = rect(100, 100, 900, 600);
+    let front = rect(500, 50, 1100, 650);
+    let row = rect(150, 200, 850, 260);
+    let back_tree = ZoneTree::new(
+        back,
+        [Zone {
+            rect: row,
+            kind: ZoneKind::Part,
+            depth: 1,
+            control: 50_007,
+        }],
+    );
+    let front_tree = ZoneTree::new(front, []);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(FakeZones {
+            windows: vec![
+                WindowInfo {
+                    id: 99,
+                    bounds: front,
+                    title: "Front".into(),
+                },
+                WindowInfo {
+                    id: 77,
+                    bounds: back,
+                    title: "Chat".into(),
+                },
+                WindowInfo {
+                    id: DESKTOP,
+                    bounds: rect(0, 0, 1280, 720),
+                    title: "Program Manager".into(),
+                },
+            ],
+            trees: HashMap::from([(99, front_tree), (77, back_tree)]),
+            desktop: vec![DESKTOP],
+        }));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with_lazy_windows(frozen, Mode::Rectangle, false, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+
+    // Over the uncovered left side of the message row: trimmed cleanly at the front window's edge.
+    overlay.state.borrow_mut().on_move(at(250, 230), false);
+    assert_eq!(lit(&overlay), Some(rect(150, 200, 500, 260)));
+    // Wheel up steps to the trimmed back window (half visible, never crossing the front window).
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(rect(100, 100, 500, 600)));
+    // Moving onto the front window lights the front window itself.
+    overlay.state.borrow_mut().on_move(at(600, 230), false);
+    assert_eq!(lit(&overlay), Some(front));
+}
+
+#[test]
+fn zone_mostly_covered_by_window_above_is_dropped() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let back = rect(100, 100, 900, 600);
+    // Covers x = 300..900 of `back`, leaving only 200/800 (25% < 1/3) uncovered on the left.
+    let front = rect(300, 50, 1100, 650);
+    // Wide row: only 150/700 (21% < 1/3) uncovered -> dropped.
+    let wide_row = rect(150, 200, 850, 260);
+    // Small button entirely in the uncovered left strip -> kept.
+    let small_btn = rect(120, 300, 220, 360);
+    let back_tree = ZoneTree::new(
+        back,
+        [
+            Zone {
+                rect: wide_row,
+                kind: ZoneKind::Part,
+                depth: 1,
+                control: 50_007,
+            },
+            Zone {
+                rect: small_btn,
+                kind: ZoneKind::Part,
+                depth: 1,
+                control: 50_000,
+            },
+        ],
+    );
+    let front_tree = ZoneTree::new(front, []);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(FakeZones {
+            windows: vec![
+                WindowInfo {
+                    id: 99,
+                    bounds: front,
+                    title: "Front".into(),
+                },
+                WindowInfo {
+                    id: 77,
+                    bounds: back,
+                    title: "Chat".into(),
+                },
+                WindowInfo {
+                    id: DESKTOP,
+                    bounds: rect(0, 0, 1280, 720),
+                    title: "Program Manager".into(),
+                },
+            ],
+            trees: HashMap::from([(99, front_tree), (77, back_tree)]),
+            desktop: vec![DESKTOP],
+        }));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with_lazy_windows(frozen, Mode::Rectangle, false, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+
+    // Over the mostly-covered row and mostly-covered window: both dropped -> nothing lit.
+    overlay.state.borrow_mut().on_move(at(200, 230), false);
+    assert_eq!(lit(&overlay), None);
+    // Over the fully-uncovered button: kept, and wheel up does not bring back the dropped window.
+    overlay.state.borrow_mut().on_move(at(170, 330), false);
+    assert_eq!(lit(&overlay), Some(small_btn));
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(small_btn));
+}

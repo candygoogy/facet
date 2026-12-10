@@ -29,4 +29,8 @@ pub use rect::{Point, PointF, Rect, RectF, Size, add_part, dip_to_px};
 pub use selection::{
     Handle, MIN_DRAG_PX, Mode, Outcome, Pointer, Region, SelKey, Selection, WindowInfo,
 };
-pub use zones::{Zone, ZoneKind, ZoneLevel, ZoneTree};
+pub use zones::{
+    MIN_ZONE_AREA_PX, MIN_ZONE_SIDE_PX, NEAR_RECT_PX, OccludeScratch, RawPart, Zone, ZoneKind,
+    ZoneLevel, ZoneTree, clip_parts_to_ancestors, collapse_chain, occlude_rect_at, occlude_rects,
+    rects_near, zone_large_enough,
+};
