@@ -1280,6 +1280,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 keep: dip_to_px(PIN_GRAB_DIP as f32, scale),
                 slop: dip_to_px(DRAG_SLOP_DIP, scale).max(1),
                 lifted: false,
+                out: wp.0 & MK_CONTROL != 0,
             }));
             // SAFETY: our window, on this thread.
             unsafe { SetCapture(hwnd) };
@@ -1579,15 +1580,31 @@ struct Drag {
     /// The pin is picked up: it moves with the pointer, under the move pointer, its shadow
     /// deeper.
     lifted: bool,
+    /// Ctrl was down at the press: past the slop the picture is dragged out as a file
+    /// ([`PinEvent::DragOut`]) and the pin stays.
+    out: bool,
 }
 
 /// The pointer is at `client` in the window, which `drag` holds: once it has moved
 /// [`Drag::slop`] from the press the pin is picked up, and the window moves so the point held
-/// is under the pointer again, keeping a part to grab on the desktop.
+/// is under the pointer again, keeping a part to grab on the desktop. A drag begun with Ctrl
+/// down lets go of the pin there instead and asks for its picture to be dragged out
+/// ([`PinEvent::DragOut`]).
 fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
     if !drag.lifted {
         let (dx, dy) = (client.x - drag.at.x, client.y - drag.at.y);
         if dx * dx + dy * dy < drag.slop * drag.slop {
+            return;
+        }
+        if drag.out {
+            s.grab.set(None);
+            // The drag-out takes the mouse itself.
+            // SAFETY: releasing the mouse is harmless when this window does not hold it.
+            let _ = unsafe { ReleaseCapture() };
+            s.note(PinEvent::DragOut {
+                id: s.id.get(),
+                at: drag.at,
+            });
             return;
         }
         drag.lifted = true;

@@ -152,7 +152,7 @@ pub fn read_files() -> Option<(Vec<PathBuf>, Option<u32>)> {
 
 /// The DROPFILES block for `paths`: a 20-byte header (offset to the list, point, non-client
 /// flag, wide flag) and the paths as UTF-16, each ended by a zero, the list by one more.
-fn drop_files_block(paths: &[PathBuf]) -> Vec<u8> {
+pub(crate) fn drop_files_block(paths: &[PathBuf]) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
     let mut block = Vec::new();
     block.extend_from_slice(&20u32.to_le_bytes()); // pFiles
@@ -168,7 +168,7 @@ fn drop_files_block(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// The paths in a DROPFILES block of wide characters.
-fn parse_drop_files(block: &[u8]) -> Option<Vec<PathBuf>> {
+pub(crate) fn parse_drop_files(block: &[u8]) -> Option<Vec<PathBuf>> {
     use std::os::windows::ffi::OsStringExt;
     let offset = usize::try_from(u32::from_le_bytes(block.get(..4)?.try_into().ok()?)).ok()?;
     let wide = u32::from_le_bytes(block.get(16..20)?.try_into().ok()?);
@@ -191,7 +191,7 @@ fn parse_drop_files(block: &[u8]) -> Option<Vec<PathBuf>> {
 }
 
 /// The clipboard format id of "Preferred DropEffect" (cached once registered).
-fn drop_effect_format() -> u32 {
+pub(crate) fn drop_effect_format() -> u32 {
     static ID: AtomicU32 = AtomicU32::new(0);
     let cached = ID.load(Ordering::Relaxed);
     if cached != 0 {
@@ -520,7 +520,7 @@ fn create_owner_window() -> Result<HWND, WinError> {
 }
 
 /// The clipboard format id of "PNG" (cached once registered).
-fn png_format() -> u32 {
+pub(crate) fn png_format() -> u32 {
     static ID: AtomicU32 = AtomicU32::new(0);
     let cached = ID.load(Ordering::Relaxed);
     if cached != 0 {
@@ -687,7 +687,7 @@ fn open_clipboard(owner: Option<HWND>) -> Result<Opened, ClipError> {
 }
 
 /// A movable global memory block freed on drop unless handed to the clipboard via [`put`].
-struct OwnedGlobal(HGLOBAL);
+pub(crate) struct OwnedGlobal(HGLOBAL);
 
 impl Drop for OwnedGlobal {
     fn drop(&mut self) {
@@ -697,7 +697,12 @@ impl Drop for OwnedGlobal {
 }
 
 impl OwnedGlobal {
-    fn into_raw(self) -> HGLOBAL {
+    /// The block, still owned.
+    pub(crate) fn raw(&self) -> HGLOBAL {
+        self.0
+    }
+
+    pub(crate) fn into_raw(self) -> HGLOBAL {
         let raw = self.0;
         std::mem::forget(self);
         raw
@@ -705,7 +710,10 @@ impl OwnedGlobal {
 }
 
 /// Movable global memory of `len` bytes, filled by `fill`, as SetClipboardData wants it.
-fn global_with(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<OwnedGlobal, WinError> {
+pub(crate) fn global_with(
+    len: usize,
+    fill: impl FnOnce(&mut [u8]),
+) -> Result<OwnedGlobal, WinError> {
     // SAFETY: plain allocation; freed on drop unless `put` hands it to the clipboard.
     let memory = OwnedGlobal(
         unsafe { GlobalAlloc(GMEM_MOVEABLE, len.max(1)) }.map_err(|e| win("GlobalAlloc", &e))?,

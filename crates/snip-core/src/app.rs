@@ -5641,6 +5641,7 @@ impl App {
                 }
             }
             PinEvent::ContextMenu { id, at } => self.open_pin_menu(id, at),
+            PinEvent::DragOut { id, at } => self.pin_request(id, PinRequest::DragOut(at)),
             PinEvent::Key {
                 id,
                 vk,
@@ -5737,6 +5738,53 @@ impl App {
             PinRequest::Copy => self.copy_pin(png, area),
             PinRequest::SaveAs => self.save_pin_as(id, png, area),
             PinRequest::Edit => self.edit_pin(png, area),
+            PinRequest::DragOut(at) => self.drag_pin_out(id, png, at),
+        }
+    }
+
+    /// Ctrl+drag on pin `id` passed its threshold, pressed `at` in its window: its PNG is
+    /// written to the temporary folder (auto-save off's, whose files go after a day) and
+    /// dragged out as that file and as a picture ([`snip_output::drag_out`]), the pin
+    /// staying where it is. Only while the main button is still down: a drag that waited for
+    /// the PNG past the release does nothing. A file not dropped anywhere is removed.
+    fn drag_pin_out(&mut self, id: PinId, png: Arc<Vec<u8>>, at: Point) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON};
+        // SAFETY: a plain read of this thread's (logical) mouse button state.
+        if unsafe { GetKeyState(i32::from(VK_LBUTTON.0)) } >= 0 {
+            info!(
+                pin = id.0,
+                "pin: the drag out ended before its picture came"
+            );
+            return;
+        }
+        let started = Instant::now();
+        let folder = snip_ipc::temporary_recordings_folder(&self.data_dir);
+        let name = snip_output::file_name(snip_output::Kind::Screenshot, local_now(), "png");
+        let path = snip_output::unique_path(&folder, &name, Path::exists);
+        let written =
+            std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, png.as_slice()));
+        if let Err(e) = written {
+            warn!("pin: cannot write its picture to drag it out: {e}");
+            return;
+        }
+        let thumb = self.pins.thumb(id);
+        let offset = match (thumb.as_deref(), self.pins.rect(id)) {
+            (Some(t), Some(r)) => (
+                at.x * t.size.w as i32 / (r.width() as i32).max(1),
+                at.y * t.size.h as i32 / (r.height() as i32).max(1),
+            ),
+            _ => (0, 0),
+        };
+        info!(pin = id.0, ms = ms_since(started), "pin: dragged out");
+        match snip_output::drag_out(&path, &png, thumb.as_deref(), offset) {
+            Ok(true) => info!(pin = id.0, "pin: dropped"),
+            Ok(false) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(e) => {
+                warn!("pin: cannot drag it out: {e}");
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 
@@ -5974,14 +6022,17 @@ impl App {
         }
     }
 
-    /// Encodes the pin's PNG on a worker thread, for its menu's actions.
+    /// Encodes the pin's PNG on a worker thread, for its menu's actions, and its drag image.
     fn encode_pin_png(&mut self, pin: PinId, bitmap: Arc<Bitmap>) {
         let mb = self.mailbox.clone();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-png".into())
             .spawn(move || {
                 let png = snip_output::encode_png(&bitmap);
+                // Its drag image, here too: a drag out only writes the file.
+                let thumb = snip_output::drag_thumbnail(&bitmap);
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    app.pins.set_thumb(pin, thumb);
                     // What was asked of the pin while it waited is done now.
                     if let Some(request) = app.pins.set_png(pin, png) {
                         app.pin_request(pin, request);

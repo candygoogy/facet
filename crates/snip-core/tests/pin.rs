@@ -842,3 +842,58 @@ fn pins_hide_and_show_again_as_they_were() {
     assert_eq!((closed, pins.count()), (3, 0));
     assert!(!pins.take_failed());
 }
+
+/// Ctrl+drag past the threshold asks for the picture to be dragged out, the pin staying
+/// where it is; a plain drag still moves it.
+#[test]
+fn ctrl_drag_drags_the_picture_out_and_a_plain_drag_moves_the_pin() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    let id = pins
+        .pin_bitmap(&renderer, &pattern(80, 60), Point { x: 200, y: 180 })
+        .unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let place = pins.rect(id).unwrap();
+    let grab = Point { x: 20, y: 15 };
+    let far = Point { x: 60, y: 40 };
+    pins.take_events();
+    // `MK_LBUTTON`, with `MK_CONTROL`.
+    let (left, ctrl) = (0x0001, CTRL);
+    // SAFETY: messages to our own hidden window, on its thread.
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_LBUTTONDOWN,
+            Some(WPARAM(left | ctrl)),
+            Some(lparam(grab)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_MOUSEMOVE,
+            Some(WPARAM(left | ctrl)),
+            Some(lparam(far)),
+        );
+        SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(ctrl)), Some(lparam(far)));
+    }
+    assert_eq!(pins.rect(id).unwrap(), place, "the pin stays");
+    let events = pins.take_events();
+    assert!(
+        events.contains(&PinEvent::DragOut { id, at: grab }),
+        "{events:?}"
+    );
+
+    // SAFETY: as above.
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(left)), Some(lparam(grab)));
+        SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(left)), Some(lparam(far)));
+        SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam(far)));
+    }
+    assert_eq!(pins.rect(id).unwrap(), place.translate(40, 25), "moved");
+    assert!(
+        !pins
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, PinEvent::DragOut { .. }))
+    );
+}

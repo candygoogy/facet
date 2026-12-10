@@ -133,6 +133,14 @@ pub enum PinEvent {
         /// Whether it lets the mouse through now.
         on: bool,
     },
+    /// Ctrl+drag on the pin passed the drag's threshold: its picture is to be dragged out
+    /// as a file (the main button is still down; the pin stays where it is).
+    DragOut {
+        /// The pin.
+        id: PinId,
+        /// Where the press was, in the pin's window.
+        at: Point,
+    },
     /// The pin started closing (double-click, Esc, [`PinManager::close`]): its chrome goes
     /// now. Its window fades out by itself.
     Closing(PinId),
@@ -150,6 +158,9 @@ pub enum PinRequest {
     SaveAs,
     /// Open in editor.
     Edit,
+    /// Drag out as a file, the press `at` this point of the pin's window (Ctrl+drag): done
+    /// only while the main button is still down.
+    DragOut(Point),
 }
 
 /// How the pins behave; the defaults are the product's.
@@ -182,6 +193,8 @@ pub struct ClosedPin {
     pub zoom: f32,
     /// Its opacity, in percent.
     pub opacity: u8,
+    /// Its drag image, when it had one.
+    pub thumb: Option<Arc<Bitmap>>,
 }
 
 /// One pin.
@@ -193,6 +206,9 @@ struct Pin {
     png: Option<Arc<Vec<u8>>>,
     /// What was asked of the pin before its PNG came: done when it comes (the last asked).
     waiting: Option<PinRequest>,
+    /// The picture scaled down for a drag's image ([`snip_output::drag_thumbnail`]), made
+    /// with the PNG.
+    thumb: Option<Arc<Bitmap>>,
 }
 
 /// Owns the pins, on the thread that made it (Core's UI thread), which must run a message
@@ -415,6 +431,7 @@ impl PinManager {
             window,
             png: None,
             waiting: None,
+            thumb: None,
         });
         Ok(())
     }
@@ -624,7 +641,7 @@ impl PinManager {
                     p.window.rect(),
                     s.zoom.get(),
                     s.opacity.get(),
-                    p.png.clone(),
+                    (p.png.clone(), p.thumb.clone()),
                     (s.through.get(), s.hidden.get()),
                 )
             })
@@ -635,7 +652,7 @@ impl PinManager {
         self.spare = None;
         let mut made = 0;
         let mut closed = Vec::new();
-        for (id, rect, zoom, opacity, png, (through, hidden)) in old {
+        for (id, rect, zoom, opacity, (png, thumb), (through, hidden)) in old {
             let bitmap = png
                 .as_deref()
                 .and_then(|b| snip_output::encode::decode_png(b));
@@ -668,6 +685,7 @@ impl PinManager {
                 Ok(()) => {
                     if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
                         p.png = png;
+                        p.thumb = thumb;
                         if through {
                             window::click_through(p.window.hwnd, &p.window.state, true);
                         }
@@ -945,6 +963,7 @@ impl PinManager {
         self.next_id += 1;
         if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
             p.png = Some(closed.png);
+            p.thumb = closed.thumb;
             window::keep_on_screen(p.window.hwnd, &p.window.state);
         }
         self.show_all();
@@ -975,6 +994,18 @@ impl PinManager {
         let p = self.pins.iter_mut().find(|p| p.id == id)?;
         p.png = Some(Arc::new(png));
         p.waiting.take()
+    }
+
+    /// Keeps `thumb`, the pin's picture scaled down on a worker thread, as its drag image.
+    pub fn set_thumb(&mut self, id: PinId, thumb: Bitmap) {
+        if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+            p.thumb = Some(Arc::new(thumb));
+        }
+    }
+
+    /// The pin's drag image, once made ([`PinManager::set_thumb`]).
+    pub fn thumb(&self, id: PinId) -> Option<Arc<Bitmap>> {
+        self.find(id).and_then(|p| p.thumb.clone())
     }
 
     /// Keeps `request`, asked of the pin before its PNG came, for [`PinManager::set_png`]
@@ -1049,6 +1080,7 @@ impl PinManager {
                             rect: pin.window.rect(),
                             zoom: s.zoom.get(),
                             opacity: s.opacity.get(),
+                            thumb: pin.thumb.clone(),
                         });
                         // A destroyed window is never reused.
                         if self.spare.is_none() && !pin.window.state.destroyed.get() {
@@ -1067,7 +1099,14 @@ impl PinManager {
 
 /// What a pin is made again from after a device loss: its id, window, zoom, opacity, PNG,
 /// and whether it lets the mouse through and is hidden.
-type Rebuilt = (PinId, Rect, f32, u8, Option<Arc<Vec<u8>>>, (bool, bool));
+type Rebuilt = (
+    PinId,
+    Rect,
+    f32,
+    u8,
+    (Option<Arc<Vec<u8>>>, Option<Arc<Bitmap>>),
+    (bool, bool),
+);
 
 /// The scale of the monitor under the middle of `rect`, where a window there takes its
 /// scale from.
