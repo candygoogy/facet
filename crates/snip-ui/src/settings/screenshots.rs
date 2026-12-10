@@ -17,9 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use super::{Model, SELECT_WIDTH, setting_selector, switch_card, switch_card_disabled};
 use crate::home::{MODES, mode_icon};
 use crate::theme::TypeRamp as _;
-use crate::widgets::card::{
-    CardGroup, SettingsCard, SummaryCard, section_header, summary_tile_muted,
-};
+use crate::widgets::card::{CardGroup, HeroState, SettingsCard, SummaryCard, section_header};
 use crate::widgets::controls::PushButton;
 use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
 use crate::widgets::icon::glyph;
@@ -230,7 +228,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             sh.picker_copy_on_click,
         );
 
-    let mut out = vec![folder_summary(model, m, cx)];
+    let mut out = vec![folder_summary(model, m)];
     out.push(section_header("Capture", false, cx));
     out.extend(capture);
     out.push(section_header("Saving", false, cx));
@@ -302,11 +300,24 @@ pub(super) fn folder_title(path: &str) -> String {
     }
 }
 
+/// What the status line says first while auto-save is off.
+pub(super) const AUTO_SAVE_OFF: &str = "Auto-save is off";
+
+/// How the Screenshots summary card looks, and the words at the start of its line.
+pub(super) fn screenshots_hero(s: &Settings) -> (HeroState, Option<&'static str>) {
+    if s.screenshots.auto_save {
+        (HeroState::Active, None)
+    } else {
+        (HeroState::Off, Some(AUTO_SAVE_OFF))
+    }
+}
+
 /// The summary card for where screenshots go.
-fn folder_summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
+fn folder_summary(model: &Entity<Model>, m: &Model) -> AnyElement {
     let sh = &m.settings().screenshots;
     let custom = !sh.folder.is_empty();
     let (title, path) = m.screenshots_folder_display();
+    let (state, reason) = screenshots_hero(m.settings());
     folder_card(
         model,
         FolderCard {
@@ -314,11 +325,11 @@ fn folder_summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
             title,
             path,
             custom,
-            muted: !sh.auto_save,
+            state,
+            reason,
             set: |s, folder| s.screenshots.folder = folder,
             clear: |s| s.screenshots.folder.clear(),
         },
-        cx,
     )
 }
 
@@ -333,8 +344,10 @@ pub(super) struct FolderCard {
     pub path: SharedString,
     /// The setting names a folder of the user's own.
     pub custom: bool,
-    /// Auto-save is off for this folder: render the lead icon tile in its quiet neutral tint.
-    pub muted: bool,
+    /// How the card looks: Off while nothing is saved there.
+    pub state: HeroState,
+    /// Why, at the start of the line ("Auto-save is off").
+    pub reason: Option<&'static str>,
     /// Makes a chosen folder the setting.
     pub set: fn(&mut Settings, String),
     /// Empties the setting: the Windows folder again.
@@ -343,20 +356,23 @@ pub(super) struct FolderCard {
 
 /// The summary card: where captures go (the folder as a title, the full path on one line),
 /// Change, and "…" with the Windows folder and Open folder.
-pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard, cx: &App) -> AnyElement {
+pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard) -> AnyElement {
     let FolderCard {
         key,
         title,
         path,
         custom,
-        muted,
+        state,
+        reason,
         set,
         clear,
     } = card;
     let browse = model.clone();
     let more_path = path.clone();
     SummaryCard::new(ElementId::from((ElementId::from(key), "summary")), title)
-        .lead(summary_tile_muted(glyph::FOLDER, muted, cx))
+        .tile(glyph::FOLDER)
+        .state(state)
+        .status(reason)
         .setting_selector_suffix(key, ".summary")
         .description(div().truncate().type_caption().child(path))
         .child(

@@ -215,6 +215,8 @@ pub const DELAY_SELECTOR: &str = "home-delay";
 pub const PROBLEM_SELECTOR: &str = "home-problem";
 /// See [`NEW_SELECTOR`]: the More menu button.
 pub const MORE_SELECTOR: &str = "home-more";
+/// The Settings gear at the command bar's right end.
+pub const SETTINGS_SELECTOR: &str = "home-settings";
 /// See [`NEW_SELECTOR`]: the stage's scene.
 pub const SCENE_SELECTOR: &str = "home-scene";
 /// See [`NEW_SELECTOR`]: the paused InfoBar.
@@ -660,8 +662,8 @@ impl Home {
 
     /// Home's balanced 44-DIP command bar inside the top of the unified `LayerOnMicaBaseAlt`
     /// sheet: `[+ New v]` + `[Rect | Win | Full | Freeform]` on the left, open breathing space
-    /// in the middle, and lifted `[No delay v]` right-aligned on the right (separated from the
-    /// stage below by a whisper-light 1 px divider).
+    /// in the middle, and lifted `[No delay v]` plus the Settings gear right-aligned on the right
+    /// (separated from the stage below by a whisper-light 1 px divider).
     fn command_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.shown_mode();
         let selected = MODES.iter().position(|(m, _)| *m == shown).unwrap_or(0);
@@ -683,6 +685,7 @@ impl Home {
         });
         let new = self.new_button(window, cx);
         let delay = self.delay_combo(cx);
+        let gear = self.settings_button(cx);
         let fallback_more = (!NATIVE_CAPTION).then(|| self.more_button(false, cx));
         div()
             .flex()
@@ -705,7 +708,28 @@ impl Home {
             .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes))
             .child(div().flex_1())
             .child(delay)
+            .child(gear)
             .when_some(fallback_more, |this, more| this.child(more))
+            .into_any_element()
+    }
+
+    /// Settings, where a new user looks first: a subtle 32x32 gear at the command bar's right
+    /// end, after the delay. "…" keeps its Settings item too.
+    fn settings_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = Rc::clone(&self.open_settings);
+        div()
+            .id("home-settings-tip")
+            .flex_none()
+            .tooltip(tip(SETTINGS))
+            .tooltip_show_delay(tip_delay_in(cx))
+            .child(
+                PushButton::new(SETTINGS_SELECTOR)
+                    .kind(ButtonKind::Subtle)
+                    .icon(glyph::SETTINGS)
+                    .accessible_label(SETTINGS)
+                    .test_selector(SETTINGS_SELECTOR)
+                    .on_click(move |_, window, cx| open(window, cx)),
+            )
             .into_any_element()
     }
 

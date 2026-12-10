@@ -36,7 +36,7 @@ use super::{Model, open_off_thread, setting_selector, switch, switch_card, switc
 use crate::home::NOT_RUNNING;
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
-    CARD_GAP, CardGroup, SettingsCard, SummaryCard, section_header, summary_tile,
+    CARD_GAP, CardGroup, HeroState, SettingsCard, SummaryCard, section_header,
 };
 use crate::widgets::controls::{ButtonKind, PushButton, focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
@@ -549,6 +549,34 @@ fn key_status(m: &Model) -> (bool, &'static str) {
     }
 }
 
+/// Where the screenshot key stands, for its summary card (the same order as [`key_status`]):
+/// Attention while Core is down, the key failed or the hook is reconnecting; Off while the
+/// switch leaves it to Windows or setup is unfinished; Paused; `None` while Core has not
+/// answered yet (the card keeps what it showed).
+pub(super) fn key_hero(
+    core_down: bool,
+    take_on: bool,
+    setup_done: Option<bool>,
+    key_failed: bool,
+    paused: Option<bool>,
+    hook_alive: Option<bool>,
+) -> Option<HeroState> {
+    if core_down {
+        return Some(HeroState::Attention);
+    }
+    if !take_on || setup_done == Some(false) {
+        return Some(HeroState::Off);
+    }
+    if key_failed || (paused == Some(false) && hook_alive == Some(false)) {
+        return Some(HeroState::Attention);
+    }
+    match paused {
+        None => None,
+        Some(true) => Some(HeroState::Paused),
+        Some(false) => Some(HeroState::Active),
+    }
+}
+
 /// The summary card: "Screenshot shortcut", where it stands, its clickable big keycaps
 /// (rebind inline, cancel, reset to default), and the switch that takes it over from Windows.
 fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
@@ -642,8 +670,17 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
         );
     let take_model = model.clone();
     let take_on = s.shortcuts.take_screenshot_key;
+    let hero = key_hero(
+        m.core_down,
+        s.shortcuts.take_screenshot_key,
+        m.setup_done,
+        m.failed.contains(&s.shortcuts.screenshot.to_string()),
+        m.paused,
+        m.hook_alive,
+    );
     SummaryCard::new("shortcuts.summary", "Screenshot shortcut")
-        .lead(summary_tile(glyph::KEYBOARD, cx))
+        .tile(glyph::KEYBOARD)
+        .state(hero)
         .description(status)
         .child(KeysButton {
             which,

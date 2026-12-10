@@ -622,6 +622,8 @@ pub struct InlineReveal {
     natural: bool,
     height: f32,
     gap: f32,
+    /// Lands at once this frame (a first known state, as a first frame).
+    snap: bool,
     child: AnyElement,
 }
 
@@ -635,8 +637,15 @@ impl InlineReveal {
             natural: false,
             height: 32.0,
             gap: 10.0,
+            snap: false,
             child: child.into_any_element(),
         }
+    }
+
+    /// While `snap`, a change lands at once instead of unfolding.
+    pub fn snap(mut self, snap: bool) -> InlineReveal {
+        self.snap = snap;
+        self
     }
 
     /// The child's size when shown.
@@ -665,7 +674,11 @@ impl RenderOnce for InlineReveal {
         let v: f32 = transition(
             ElementId::from((self.id.clone(), "reveal")),
             if self.shown { 1.0_f32 } else { 0.0 },
-            glide(REVEAL),
+            if self.snap {
+                Transition::new(Duration::ZERO)
+            } else {
+                glide(REVEAL)
+            },
             window,
             cx,
         );

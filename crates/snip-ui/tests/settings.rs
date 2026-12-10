@@ -1347,10 +1347,9 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
     let paused_sub = cx
         .debug_bounds(leak(setting_selector("general.summary.paused")))
         .expect("paused state after clicking Pause shortcuts");
-    assert_eq!(
-        paused_sub.left(),
-        title.left(),
-        "paused subtitle aligns cleanly with title (no inline status dot)"
+    assert!(
+        paused_sub.left() > title.left(),
+        "paused subtitle follows the Pause glyph at the start of the line"
     );
     assert!(
         cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some(),
@@ -1468,11 +1467,14 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
     let on_sub = cx
         .debug_bounds(leak(setting_selector("text.summary.on")))
         .expect("on state by default");
-    assert_eq!(
-        on_sub.left(),
-        title.left(),
-        "Text summary subtitle aligns cleanly with title (no inline status dot)"
-    );
+    // With no OCR language installed (Attention) a warning glyph leads the line.
+    if cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some() {
+        assert_eq!(
+            on_sub.left(),
+            title.left(),
+            "Text summary subtitle aligns cleanly with title"
+        );
+    }
     assert!(
         cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some()
             || cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some(),

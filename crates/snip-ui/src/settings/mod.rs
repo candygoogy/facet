@@ -1305,3 +1305,85 @@ fn switch_opt(
         None => toggle,
     }
 }
+
+#[cfg(test)]
+mod hero_tests {
+    use snip_settings::Settings;
+
+    use super::general::{GeneralState, hero_state};
+    use super::recording::recording_hero;
+    use super::screenshots::{AUTO_SAVE_OFF, screenshots_hero};
+    use super::shortcuts::key_hero;
+    use super::text::text_hero;
+    use crate::widgets::card::HeroState;
+
+    /// Every page maps its own state onto the one `HeroState`, and says Off in words only
+    /// where the title and the line don't already.
+    #[test]
+    fn each_page_maps_its_state_to_a_hero_state() {
+        // General: connecting keeps the last known state.
+        assert_eq!(hero_state(GeneralState::Running), Some(HeroState::Active));
+        assert_eq!(hero_state(GeneralState::Paused), Some(HeroState::Paused));
+        assert_eq!(hero_state(GeneralState::Down), Some(HeroState::Attention));
+        assert_eq!(hero_state(GeneralState::Connecting), None);
+
+        // Screenshots and Recording: auto-save off is said at the start of the line.
+        let mut s = Settings::default();
+        s.screenshots.auto_save = true;
+        assert_eq!(screenshots_hero(&s), (HeroState::Active, None));
+        s.screenshots.auto_save = false;
+        assert_eq!(screenshots_hero(&s), (HeroState::Off, Some(AUTO_SAVE_OFF)));
+
+        s.recording.enabled = true;
+        s.recording.auto_save = true;
+        assert_eq!(recording_hero(&s), (HeroState::Active, None));
+        s.recording.auto_save = false;
+        s.recording.game_mode = true;
+        s.recording.game_always_save = true;
+        assert_eq!(recording_hero(&s), (HeroState::Active, None));
+        s.recording.game_always_save = false;
+        assert_eq!(recording_hero(&s), (HeroState::Off, Some(AUTO_SAVE_OFF)));
+        s.recording.enabled = false;
+        assert_eq!(
+            recording_hero(&s),
+            (HeroState::Off, Some("Screen recording is off"))
+        );
+
+        // Text recognition: the title says on or off.
+        let langs = ["en-GB".to_owned()];
+        assert_eq!(text_hero(true, None), HeroState::Active);
+        assert_eq!(text_hero(true, Some(&langs)), HeroState::Active);
+        assert_eq!(text_hero(true, Some(&[])), HeroState::Attention);
+        assert_eq!(text_hero(false, Some(&[])), HeroState::Off);
+
+        // Shortcuts: (core down, take on, setup done, key failed, paused, hook alive).
+        let on = Some(true);
+        assert_eq!(
+            key_hero(false, true, on, false, Some(false), on),
+            Some(HeroState::Active)
+        );
+        assert_eq!(
+            key_hero(false, true, on, false, Some(true), on),
+            Some(HeroState::Paused)
+        );
+        assert_eq!(
+            key_hero(false, false, on, false, Some(false), on),
+            Some(HeroState::Off)
+        );
+        assert_eq!(
+            key_hero(false, true, Some(false), false, Some(false), on),
+            Some(HeroState::Off)
+        );
+        for (down, failed, hook) in [
+            (true, false, on),
+            (false, true, on),
+            (false, false, Some(false)),
+        ] {
+            assert_eq!(
+                key_hero(down, true, on, failed, Some(false), hook),
+                Some(HeroState::Attention)
+            );
+        }
+        assert_eq!(key_hero(false, true, on, false, None, None), None);
+    }
+}

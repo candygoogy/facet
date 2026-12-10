@@ -337,7 +337,7 @@ fn ctrl_n_runs_new_with_the_chosen_mode_and_delay(cx: &mut TestAppContext) {
 }
 
 /// A row picked in a menu gives the focus back to what opened it, as Escape does (WinUI's
-/// combo boxes and menus): the next Tab moves on from the delay list to More.
+/// combo boxes and menus): Tab moves on from the delay list to the Settings gear, then More.
 #[gpui::test]
 fn a_picked_row_gives_the_focus_back_to_its_trigger(cx: &mut TestAppContext) {
     let core = FakeCore::start();
@@ -352,8 +352,8 @@ fn a_picked_row_gives_the_focus_back_to_its_trigger(cx: &mut TestAppContext) {
         "the More menu is shut"
     );
 
-    // From the delay list, Tab goes to More, and Enter opens it.
-    cx.simulate_keystrokes("tab");
+    // From the delay list, Tab goes to the gear, then to More, and Enter opens it.
+    cx.simulate_keystrokes("tab tab");
     draw(cx);
     press(cx, "enter");
     draw(cx);
@@ -590,12 +590,57 @@ fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppCo
         delay.left() >= modes.right() + px(8.0),
         "breathing room between Modes and right-aligned Delay: {modes:?} vs {delay:?}"
     );
-    let needed = f32::from(modes.right() - new.left()) + 8.0 + f32::from(delay.size.width) + 32.0;
+    let gear = cx
+        .debug_bounds(home::SETTINGS_SELECTOR)
+        .expect("a Settings gear");
+    // New to Modes, 8, Delay, 8, the 32-DIP gear, and 16 DIP of padding on each side.
+    let needed = f32::from(modes.right() - new.left())
+        + 8.0
+        + f32::from(delay.size.width)
+        + 8.0
+        + f32::from(gear.size.width)
+        + 32.0;
     assert!(needed <= 660.0, "the bar needs {needed} DIPs");
+    assert_eq!(f32::from(gear.size.width), 32.0);
+    assert_eq!(f32::from(gear.size.height), 32.0);
     assert!(
-        (f32::from(delay.right()) - (660.0 - 16.0)).abs() < 1.0,
-        "delay stays neatly right-aligned at 16 DIP margin: {delay:?}"
+        (f32::from(gear.left() - delay.right()) - 8.0).abs() < 1.0,
+        "the gear follows the delay 8 DIP on: {delay:?} vs {gear:?}"
     );
+    assert!(
+        (f32::from(gear.right()) - (660.0 - 16.0)).abs() < 1.0,
+        "the gear stays neatly right-aligned at 16 DIP margin: {gear:?}"
+    );
+}
+
+/// The gear at the command bar's right end opens the settings, as "…" > Settings does.
+#[gpui::test]
+fn the_gear_opens_the_settings(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let opened = Arc::new(AtomicU32::new(0));
+    let cx = {
+        let opened = Arc::clone(&opened);
+        let settings = settings("gear", false);
+        let link = core.link();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            Home::new(
+                link,
+                settings,
+                move |_, _| {
+                    opened.fetch_add(1, Ordering::Relaxed);
+                },
+                window,
+                cx,
+            )
+        });
+        draw(cx);
+        cx
+    };
+    let gear = cx
+        .debug_bounds(home::SETTINGS_SELECTOR)
+        .expect("a Settings gear");
+    click(cx, gear);
+    assert_eq!(opened.load(Ordering::Relaxed), 1);
 }
 
 /// New's options: New screenshot captures as New does.
@@ -813,9 +858,17 @@ fn unified_sheet_and_balanced_44px_command_bar_layout(cx: &mut TestAppContext) {
         delay.left() > modes.right() + px(20.0),
         "spacer separates left cluster from right-aligned Delay: {modes:?} vs {delay:?}"
     );
+    let gear = cx
+        .debug_bounds(home::SETTINGS_SELECTOR)
+        .expect("Settings gear");
+    assert_eq!(f32::from(gear.top()), TITLE_BAR_HEIGHT + 6.0);
     assert!(
-        (f32::from(delay.right()) - (660.0 - 16.0)).abs() < 1.0,
-        "Delay sits flush to the 16-DIP right padding: {delay:?}"
+        (f32::from(gear.left() - delay.right()) - 8.0).abs() < 1.0,
+        "the gear follows Delay 8 DIP on: {delay:?} vs {gear:?}"
+    );
+    assert!(
+        (f32::from(gear.right()) - (660.0 - 16.0)).abs() < 1.0,
+        "the gear sits flush to the 16-DIP right padding: {gear:?}"
     );
 }
 
