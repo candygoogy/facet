@@ -65,7 +65,10 @@ opt-level = "s"
 opt-level = "s"
 # Linked into facet-ui.exe only (GPUI's image loading, action schemas, URLs) and never run
 # there: snip-ui shows no raster image and asks for no schema. Smallest code; never list a
-# crate facet.exe or facet-video.exe runs (png, gif, flate2, miniz_oxide, zlib-rs ...).
+# crate facet.exe or facet-video.exe runs (png, gif, flate2, miniz_oxide, zlib-rs ...), nor
+# one GPUI runs as it draws. rayon-core comes in through exr and through rayon, which
+# gpui-pre-sum-tree and image link for their `par_*` calls; GPUI 0.3.15 makes none of them,
+# so no rayon pool ever starts. Check that again before a GPUI update.
 [profile.release.package.zune-jpeg]
 opt-level = "z"
 [profile.release.package.zune-inflate]
