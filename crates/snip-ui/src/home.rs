@@ -104,8 +104,15 @@ pub const TEXT_EXTRACTOR: &str = "Text extractor";
 pub const SHORTCUTS: &str = "Shortcuts";
 /// The gear that opens the settings window (`SettingsButton`): its tooltip and name.
 pub const SETTINGS: &str = "Settings";
-/// Shown when Core neither answers nor can be started.
-pub const NOT_RUNNING: &str = "Facet isn\u{2019}t running and couldn\u{2019}t be started";
+/// Shown when Core neither answers nor can be started: the InfoBar's title (Home) and the
+/// summary card's (Settings > General).
+pub const NOT_RUNNING_TITLE: &str = "Facet isn\u{2019}t running";
+/// See [`NOT_RUNNING_TITLE`]: the InfoBar's message, what it means.
+pub const NOT_RUNNING: &str = "Its keys won\u{2019}t work until it starts.";
+/// See [`NOT_RUNNING_TITLE`]: the action, which starts Core again.
+pub const TRY_AGAIN: &str = "Try again";
+/// See [`TRY_AGAIN`]: what the button says while Core starts.
+pub const STARTING: &str = "Starting\u{2026}";
 /// The paused InfoBar's title, message and action.
 pub const PAUSED_TITLE: &str = "Shortcuts paused";
 /// See [`PAUSED_TITLE`].
@@ -213,6 +220,8 @@ pub const MODE_SELECTOR: &str = "home-mode";
 pub const DELAY_SELECTOR: &str = "home-delay";
 /// See [`NEW_SELECTOR`].
 pub const PROBLEM_SELECTOR: &str = "home-problem";
+/// See [`NEW_SELECTOR`]: the "not running" bar's Try again.
+pub const TRY_AGAIN_SELECTOR: &str = "home-try-again";
 /// See [`NEW_SELECTOR`]: the More menu button.
 pub const MORE_SELECTOR: &str = "home-more";
 /// The Settings gear at the command bar's right end.
@@ -272,8 +281,8 @@ type OpenSettings = Rc<dyn Fn(&mut Window, &mut App)>;
 /// The InfoBar over the stage.
 #[derive(Debug, Clone, PartialEq)]
 enum Bar {
-    /// Something went wrong (Core can't be reached).
-    Problem(SharedString),
+    /// Core can't be reached, nor started.
+    NotRunning,
     /// First run isn't done: Core takes no key.
     Setup,
     /// The shortcuts are paused.
@@ -315,8 +324,8 @@ pub struct Home {
     bar_last: Option<Bar>,
     /// Counts the bars replacing one another, so each cross-fade starts afresh.
     bar_turns: u32,
-    /// What went wrong, shown on the stage.
-    problem: Option<SharedString>,
+    /// Core neither answers nor can be started: the stage says so, with Try again.
+    down: bool,
     /// New or Record was pressed: the window is on its way out.
     leaving: bool,
     /// The screenshot key as the settings hold it, when snip takes it ("Win+Shift+S").
@@ -390,7 +399,7 @@ impl Home {
             bar_leaving: None,
             bar_last: None,
             bar_turns: 0,
-            problem: None,
+            down: false,
             leaving: false,
             key: None,
             print_screen: false,
@@ -471,15 +480,24 @@ impl Home {
             let _ = home.update(cx, |home, cx| {
                 home.asking = false;
                 home.show_status(status, cx);
+                // Try again comes back even when nothing else changed.
+                cx.notify();
             });
         })
         .detach();
     }
 
+    /// "Not running"'s Try again: starts Core and asks its state again; the bar goes once
+    /// it answers.
+    fn try_again(&mut self, cx: &mut Context<Self>) {
+        self.ask_status(cx);
+        cx.notify();
+    }
+
     /// The bar shown now, if any.
     fn current_bar(&self) -> Option<Bar> {
-        if let Some(problem) = &self.problem {
-            return Some(Bar::Problem(problem.clone()));
+        if self.down {
+            return Some(Bar::NotRunning);
         }
         if self.setup_done == Some(false) {
             return Some(Bar::Setup);
@@ -589,7 +607,7 @@ impl Home {
                     home.change(
                         |home| {
                             home.leaving = false;
-                            home.problem = Some(NOT_RUNNING.into());
+                            home.down = true;
                         },
                         cx,
                     );
@@ -621,23 +639,23 @@ impl Home {
 
     /// Shows Core's state, or that Core can't be reached.
     fn show_status(&mut self, status: Option<Reply>, cx: &mut Context<Self>) {
-        let (problem, paused, setup_done) = match status {
+        let (down, paused, setup_done) = match status {
             Some(Reply::Status {
                 paused,
                 first_run_done,
                 ..
-            }) => (None, Some(paused), Some(first_run_done)),
-            _ => (Some(SharedString::from(NOT_RUNNING)), None, None),
+            }) => (false, Some(paused), Some(first_run_done)),
+            _ => (true, None, None),
         };
         if let Some(done) = setup_done {
             crate::app::note_setup_status(done, cx);
         }
-        if self.problem == problem && self.paused == paused && self.setup_done == setup_done {
+        if self.down == down && self.paused == paused && self.setup_done == setup_done {
             return;
         }
         self.change(
             |home| {
-                home.problem = problem;
+                home.down = down;
                 home.paused = paused;
                 home.setup_done = setup_done;
             },
@@ -1144,11 +1162,31 @@ impl Home {
     /// fades away).
     fn bar_view(&self, bar: Bar, showing: bool, cx: &mut Context<Self>) -> gpui::Div {
         match bar {
-            Bar::Problem(problem) => div()
-                .when(showing, |this| {
-                    this.debug_selector(|| PROBLEM_SELECTOR.into())
-                })
-                .child(InfoBar::new(Severity::Critical, problem)),
+            Bar::NotRunning => {
+                // Starts Core again; while it starts the words swap to "Starting…" and the
+                // button greys (the ask that runs as the window comes forward too).
+                let starting = self.asking;
+                let retry = PushButton::new("try-again")
+                    .label(TRY_AGAIN)
+                    .kind(ButtonKind::Standard)
+                    .swaps_to_label(STARTING, starting)
+                    .disabled(starting)
+                    .on_click(cx.listener(|home, _, _, cx| home.try_again(cx)));
+                let retry = if showing {
+                    retry.test_selector(TRY_AGAIN_SELECTOR)
+                } else {
+                    retry.inert()
+                };
+                div()
+                    .when(showing, |this| {
+                        this.debug_selector(|| PROBLEM_SELECTOR.into())
+                    })
+                    .child(
+                        InfoBar::new(Severity::Critical, NOT_RUNNING)
+                            .title(NOT_RUNNING_TITLE)
+                            .action(retry),
+                    )
+            }
             Bar::Setup => div()
                 .when(showing, |this| {
                     this.debug_selector(|| SETUP_SELECTOR.into())

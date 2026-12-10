@@ -33,14 +33,14 @@ use snip_win::screenclip::DEFAULT_APPS_PAGE;
 use tracing::warn;
 
 use super::{Model, open_off_thread, setting_selector, switch, switch_card, switch_card_disabled};
-use crate::home::NOT_RUNNING;
+use crate::home::NOT_RUNNING_TITLE;
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
     CARD_GAP, CardGroup, HeroState, SettingsCard, SummaryCard, section_header,
 };
 use crate::widgets::controls::{ButtonKind, PushButton, focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
-use crate::widgets::info_bar::{InfoBar, Severity};
+use crate::widgets::info_bar::{InfoBar, Problem, Severity};
 use crate::widgets::keycaps::{Keycaps, ListeningField, keys_of, keys_of_shortcut};
 use crate::widgets::motion::{
     Fold, InlineReveal, REVEAL, faded, glide, hover_state, kept, set_hover, transition,
@@ -336,7 +336,13 @@ impl Model {
             Ok(l) => l,
             Err(e) => {
                 warn!("settings: cannot listen to the keyboard: {e}");
-                self.problem = Some(format!("Couldn\u{2019}t listen to the keyboard: {e}").into());
+                self.problem = Some((
+                    Problem {
+                        title: "Couldn\u{2019}t listen to the keyboard",
+                        message: "Select the shortcut again to try once more.",
+                    },
+                    false,
+                ));
                 cx.notify();
                 return;
             }
@@ -467,7 +473,11 @@ pub fn always_line(always: &Always) -> String {
         Always::On => "On".to_owned(),
         Always::Off => "Off".to_owned(),
         Always::NeedsUserStep { step } => format!("Needs one step: {step}"),
-        Always::Failed { why } => format!("Couldn\u{2019}t change it: {why}"),
+        // Why stays in Core's log.
+        Always::Failed { .. } => {
+            "Windows didn\u{2019}t take the change. Turn the switch off and on to try again"
+                .to_owned()
+        }
     }
 }
 
@@ -534,7 +544,7 @@ fn key_status(m: &Model) -> (bool, &'static str) {
     let s = m.settings();
     let shortcut = s.shortcuts.screenshot;
     if m.core_down {
-        return (false, NOT_RUNNING);
+        return (false, NOT_RUNNING_TITLE);
     }
     if !s.shortcuts.take_screenshot_key {
         // Windows then opens the key's link, which "Always use this tool" sends to Facet.

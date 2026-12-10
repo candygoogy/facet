@@ -40,10 +40,10 @@ use crate::client::{Change, CoreLink, SettingsStore, unknown_folder, write_chang
 use crate::home::{pause_shortcuts, reach};
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CARD_GAP, SettingsCard};
-use crate::widgets::controls::Toggle;
+use crate::widgets::controls::{PushButton, Toggle};
 use crate::widgets::drill::{self, staggered};
 use crate::widgets::icon::Tile;
-use crate::widgets::info_bar::{InfoBar, Severity};
+use crate::widgets::info_bar::{Problem, settings_not_written};
 use crate::widgets::motion::{Fold, Transition, kept, transition};
 use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill, NavSelection};
 use crate::widgets::scrollbar::ScrollBar;
@@ -78,6 +78,10 @@ const PAGE_PAD_X: f32 = 36.0;
 /// Test lookup (`VisualTestContext::debug_bounds`) of the line that says a change could not
 /// be written; recorded only in test builds.
 pub const PROBLEM_SELECTOR: &str = "settings-problem";
+/// See [`PROBLEM_SELECTOR`]: its Try again, which writes the change again.
+pub const RETRY_SELECTOR: &str = "settings-retry";
+/// See [`PROBLEM_SELECTOR`]: the title of a change that could not be written.
+pub const NOT_SAVED: &str = "Couldn\u{2019}t save the change";
 
 /// Test lookup of the bar shown while first run isn't done, and of its "Finish setup".
 pub const SETUP_SELECTOR: &str = "settings-setup";
@@ -252,6 +256,8 @@ pub(crate) struct Model {
     answered: bool,
     /// Core did not answer the last time it was asked.
     core_down: bool,
+    /// General's Try again is starting Core.
+    starting: bool,
     /// First run is done, as Core last said; `None` until it answers.
     setup_done: Option<bool>,
     /// Windows has had a notification from Facet, so lists it in its notification
@@ -262,8 +268,11 @@ pub(crate) struct Model {
     /// PowerToys' Color Picker's key while PowerToys has it on, read off the UI thread with
     /// `notified`.
     powertoys_picker: Option<crate::powertoys::PowerToysKey>,
-    /// Why the last change could not be written.
-    problem: Option<SharedString>,
+    /// What went wrong last (a change not written, the keyboard not listened to), and
+    /// whether its bar offers Try again.
+    problem: Option<(Problem, bool)>,
+    /// The changes the last failed write held, which Try again writes again.
+    retry: Option<Vec<Change>>,
     /// Changes shown but not yet handed to a write.
     queued: Vec<Change>,
     /// Changes being written now, off the UI thread; `None` while no write runs.
@@ -314,11 +323,13 @@ impl Model {
             paused: None,
             answered: false,
             core_down: false,
+            starting: false,
             setup_done: None,
             notified: None,
             startup_off: None,
             powertoys_picker: None,
             problem: None,
+            retry: None,
             queued: Vec::new(),
             writing: None,
             languages: None,
@@ -372,7 +383,7 @@ impl Model {
         let Some(path) = self.store.path() else {
             self.queued.clear();
             self.store.settle(None, &[]);
-            self.not_written(&unknown_folder());
+            self.not_written(&unknown_folder(), None);
             return;
         };
         let batch = std::mem::take(&mut self.queued);
@@ -395,25 +406,48 @@ impl Model {
         result: Result<(Settings, bool), snip_settings::WriteError>,
         cx: &mut Context<Self>,
     ) {
-        self.writing = None;
+        let batch = self.writing.take();
         match result {
             Ok((settings, wrote)) => {
                 self.store.settle(Some(settings), &self.queued);
                 self.problem = None;
+                self.retry = None;
                 self.status_after_change(wrote, cx);
             }
             Err(e) => {
                 self.store.settle(None, &self.queued);
-                self.not_written(&e);
+                self.not_written(&e, batch);
             }
         }
         self.write_queued(cx);
         cx.notify();
     }
 
-    fn not_written(&mut self, e: &snip_settings::WriteError) {
+    /// Says the change was not written, in words of its cause (the error goes to the log);
+    /// `batch`, the changes it held, is what Try again writes again.
+    fn not_written(&mut self, e: &snip_settings::WriteError, batch: Option<Vec<Change>>) {
         warn!("settings: not written: {e}");
-        self.problem = Some(format!("Couldn\u{2019}t save the change: {e}").into());
+        let retry = batch.is_some();
+        self.retry = batch;
+        self.problem = Some((settings_not_written(NOT_SAVED, e), retry));
+    }
+
+    /// Try again: the changes the failed write held are shown and written again, before any
+    /// made since. The bar stays until a write succeeds.
+    fn retry_write(&mut self, cx: &mut Context<Self>) {
+        let Some(mut batch) = self.retry.take() else {
+            return;
+        };
+        for change in &batch {
+            self.store.show(&**change);
+        }
+        for change in &self.queued {
+            self.store.show(&**change);
+        }
+        batch.append(&mut self.queued);
+        self.queued = batch;
+        self.write_queued(cx);
+        cx.notify();
     }
 
     /// Tells Core the settings changed (once, only when the write actually modified the file)
@@ -457,6 +491,29 @@ impl Model {
                 .spawn(async move { if start { reach(&*core) } else { core.status() } })
                 .await;
             let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+        })
+        .detach();
+    }
+
+    /// General's Try again: starts Core (its button says "Starting…" meanwhile), then shows
+    /// its state.
+    pub(super) fn start_core(&mut self, cx: &mut Context<Self>) {
+        if self.starting {
+            return;
+        }
+        self.starting = true;
+        cx.notify();
+        let core = Arc::clone(&self.core);
+        cx.spawn(async move |model, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { reach(&*core) })
+                .await;
+            let _ = model.update(cx, |m, cx| {
+                m.starting = false;
+                m.show_status(status, cx);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1061,7 +1118,7 @@ impl Render for SettingsWindow {
             .map(|(ix, card)| staggered(card, ix + 1, rows_since))
             .collect();
         let setup_due = self.model.read(cx).setup_done == Some(false);
-        let problem = self.model.read(cx).problem.clone();
+        let problem = self.model.read(cx).problem;
         let showing = problem.is_some();
         // The bar keeps its words while it folds away.
         let problem = kept(&ElementId::from("settings-problem"), problem, window, cx);
@@ -1198,7 +1255,23 @@ impl Render for SettingsWindow {
             .child(Fold::new(
                 "settings-problem",
                 showing,
-                problem.map(|problem| {
+                problem.map(|(problem, retry)| {
+                    let bar = problem.bar();
+                    let bar = if retry {
+                        let model = self.model.clone();
+                        let again = PushButton::new("settings-retry")
+                            .label(crate::home::TRY_AGAIN)
+                            .on_click(move |_, _, cx| {
+                                model.update(cx, |m, cx| m.retry_write(cx));
+                            });
+                        bar.action(if showing {
+                            again.test_selector(RETRY_SELECTOR)
+                        } else {
+                            again.inert()
+                        })
+                    } else {
+                        bar
+                    };
                     div()
                         .when(showing, |this| {
                             this.debug_selector(|| PROBLEM_SELECTOR.into())
@@ -1206,7 +1279,7 @@ impl Render for SettingsWindow {
                         .px(px(PAGE_PAD_X))
                         .pt(px(8.0))
                         .pb(px(12.0))
-                        .child(InfoBar::new(Severity::Critical, problem))
+                        .child(bar)
                         .into_any_element()
                 }),
             ));

@@ -658,7 +658,7 @@ pub struct PushButton {
 
 /// The glyph and text a [`PushButton`] swaps to, and whether it shows them now.
 struct Swap {
-    icon: &'static str,
+    icon: Option<&'static str>,
     label: SharedString,
     on: bool,
 }
@@ -708,7 +708,18 @@ impl PushButton {
         on: bool,
     ) -> PushButton {
         self.swap = Some(Swap {
-            icon,
+            icon: Some(icon),
+            label: label.into(),
+            on,
+        });
+        self
+    }
+
+    /// As [`PushButton::swaps_to`], for a button of text alone ("Try again" to
+    /// "Starting…").
+    pub fn swaps_to_label(mut self, label: impl Into<SharedString>, on: bool) -> PushButton {
+        self.swap = Some(Swap {
+            icon: None,
             label: label.into(),
             on,
         });
@@ -1126,7 +1137,7 @@ impl RenderOnce for PushButton {
                                 .justify_center()
                                 .gap(px(8.0))
                                 .opacity(second)
-                                .child(glyph(swap.icon, 14.0))
+                                .when_some(swap.icon, |this, code| this.child(glyph(code, 14.0)))
                                 .child(swap.label),
                         ),
                 ),
