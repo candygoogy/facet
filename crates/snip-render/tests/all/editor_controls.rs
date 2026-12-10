@@ -217,7 +217,10 @@ fn menus_show_their_keys() {
     );
     // Ctrl+S is Save as, so "Save" has no key; Pin to screen is Ctrl+T.
     assert_eq!(
-        keys(FlyoutKind::More { save: true }),
+        keys(FlyoutKind::More {
+            save: true,
+            pin: true
+        }),
         (
             240,
             vec![
@@ -744,7 +747,13 @@ fn row_flyouts(row: &Bar) -> Vec<(FlyoutKind, Rect)> {
         (FlyoutKind::FillColors, at(ControlId::Shapes)),
         (FlyoutKind::Blur, at(ControlId::Blur)),
         (FlyoutKind::Zoom, at(ControlId::Zoom)),
-        (FlyoutKind::More { save: true }, at(ControlId::More)),
+        (
+            FlyoutKind::More {
+                save: true,
+                pin: true,
+            },
+            at(ControlId::More),
+        ),
         (
             FlyoutKind::Redact {
                 emails: true,
@@ -810,7 +819,10 @@ fn every_flyout_of_the_command_row_fits_small_windows_under_its_button() {
             // The last button's menu ends at the window's right margin, under it.
             let more = control(&row, ControlId::More);
             let f = flyout(
-                FlyoutKind::More { save: true },
+                FlyoutKind::More {
+                    save: true,
+                    pin: true,
+                },
                 more,
                 window,
                 scale,

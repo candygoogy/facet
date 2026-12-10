@@ -18,6 +18,9 @@ pub enum Request {
     },
     /// Open the text extractor overlay (Win+Shift+T).
     TextExtractor,
+    /// Pin the picture on the clipboard to the screen ("Pin from clipboard"); refused while
+    /// Pin to screen is off.
+    PinClipboard,
     /// Start a recording.
     Record {
         /// The selection mode, or the remembered one.

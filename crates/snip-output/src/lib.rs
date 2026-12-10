@@ -7,8 +7,8 @@ pub mod names;
 pub mod save;
 
 pub use clipboard::{
-    ClipError, copy_files, copy_image, copy_image_then, copy_text, flush_clipboard, read_files,
-    read_image, read_text,
+    ClipError, copy_files, copy_image, copy_image_then, copy_text, flush_clipboard, paste_image,
+    read_files, read_image, read_text,
 };
 pub use encode::{encode_jpg, encode_png};
 pub use names::{Kind, LocalTime, file_name, unique_path};

@@ -11,7 +11,13 @@ use super::*;
 /// A hidden overlay over a 1280 x 720 screen, Rectangle mode, Quick markup on, a selection
 /// from 200,200 to 800,600 with its toolbar; no tool chosen.
 fn toolbar_overlay() -> Overlay {
+    toolbar_overlay_pins(true)
+}
+
+/// [`toolbar_overlay`] with Pin to screen on or off (`[screenshots] pins`).
+fn toolbar_overlay_pins(pins: bool) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_pins(pins);
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
@@ -188,4 +194,33 @@ fn an_alt_tap_shows_the_toolbar_s_key_tips_and_a_letter_picks_its_tool() {
     assert!(key(&overlay, u16::from(b'R'), NO_MODS));
     assert_eq!(tool_of(&overlay), Tool::Eraser);
     assert_eq!(tips(&overlay), None);
+}
+
+/// With Pin to screen off the toolbar has no Pin button, so no I among its key tips, and
+/// Ctrl+T does nothing; Copy and the rest keep their keys.
+#[test]
+fn with_pins_off_there_is_no_pin_button_nor_ctrl_t() {
+    let mut overlay = toolbar_overlay_pins(false);
+    {
+        let state = overlay.state.borrow();
+        let bar = &state
+            .session
+            .as_ref()
+            .unwrap()
+            .markup
+            .toolbar
+            .as_ref()
+            .unwrap()
+            .bar;
+        assert!(bar.controls.iter().all(|c| c.id != ControlId::Pin));
+        assert!(bar.controls.iter().any(|c| c.id == ControlId::Copy));
+    }
+    alt_tap(&overlay);
+    assert_eq!(
+        tips(&overlay),
+        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "C"])
+    );
+    key(&overlay, VK_ESCAPE.0, NO_MODS);
+    key(&overlay, u16::from(b'T'), CTRL);
+    assert!(overlay.is_open() && overlay.take_result().is_none());
 }

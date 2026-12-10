@@ -436,6 +436,7 @@ impl State {
             Selection::new(Mode::Rectangle, self.layout.clone(), Vec::new(), reach);
         let mut fresh_markup = Markup::new(self.layout.virtual_bounds(), self.markup_style);
         fresh_markup.set_text_tools(text_tools_for(self.text.enabled()));
+        fresh_markup.set_pins(self.pins);
         let saved_selection = std::mem::replace(&mut s.selection, fresh_selection);
         let saved_markup = std::mem::replace(&mut s.markup, fresh_markup);
         let saved_start_over = s.start_over.take();

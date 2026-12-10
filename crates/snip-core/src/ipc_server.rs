@@ -188,6 +188,11 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
             Some(false) => refused("Text recognition is off in the settings"),
             None => refused(CLOSING),
         },
+        Request::PinClipboard => match app.call(App::pin_clipboard) {
+            Some(true) => Reply::Ok,
+            Some(false) => refused("Pin to screen is off in the settings"),
+            None => refused(CLOSING),
+        },
         // The overlay on its Record side; Freeform becomes Rectangle there.
         Request::Record { mode } => match app.call(move |a| a.record_request(mode)) {
             Some(Ok(())) => Reply::Ok,

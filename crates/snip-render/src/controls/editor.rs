@@ -139,7 +139,10 @@ pub fn command_row_min_height(bar: &Bar) -> i32 {
         FlyoutKind::OutlineColors,
         FlyoutKind::FillColors,
         FlyoutKind::Zoom,
-        FlyoutKind::More { save: true },
+        FlyoutKind::More {
+            save: true,
+            pin: true,
+        },
         FlyoutKind::Redact {
             emails: true,
             phones: true,

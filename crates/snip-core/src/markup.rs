@@ -21,7 +21,7 @@ use snip_geometry::{
 use snip_render::{
     Bar, ControlId, ControlState, FRAME_REACH_PX, Flyout, FlyoutKind, RecMic, RecordAction, Slider,
     StartBarState, TOOLBAR_GAP_DIP, TextTools, ToolbarKind, command_row, crop_toolbar, flyout,
-    glide_slot_px, markup_toolbar, place_toolbar, slot_glide_share, start_bar_with_slot,
+    glide_slot_px, markup_toolbar_with_pin, place_toolbar, slot_glide_share, start_bar_with_slot,
     start_size, text_menu,
 };
 use snip_win::{MovePoint, MoveTrail};
@@ -214,6 +214,8 @@ pub struct Markup {
     text_tools: TextTools,
     /// Whether the overlay toolbar includes "Start recording" (combined capture mode).
     record_action: RecordAction,
+    /// Pin to screen is on (`[screenshots] pins`): the overlay toolbar has its Pin button.
+    pins: bool,
     /// A scan is under way: the Scan text button looks pressed.
     scanning: bool,
     /// The overlay's Record side: the toolbar is the Start bar, and a
@@ -341,6 +343,7 @@ impl Markup {
             memory: ToolMemory::default(),
             text_tools: TextTools::Hidden,
             record_action: RecordAction::Hidden,
+            pins: true,
             video: false,
             scanning: false,
             record_sound: (true, false),
@@ -361,6 +364,15 @@ impl Markup {
     pub(crate) fn set_record_action(&mut self, action: RecordAction) {
         if self.record_action != action {
             self.record_action = action;
+            self.refresh_toolbar();
+        }
+    }
+
+    /// Whether the overlay toolbar has its Pin button (`[screenshots] pins`): the toolbar is
+    /// redrawn with it, or without it and no gap, where it is.
+    pub(crate) fn set_pins(&mut self, on: bool) {
+        if self.pins != on {
+            self.pins = on;
             self.refresh_toolbar();
         }
     }
@@ -906,6 +918,7 @@ impl Markup {
             t => t,
         };
         fresh.record_action = self.record_action;
+        fresh.pins = self.pins;
         fresh.video = self.video;
         fresh.record_sound = self.record_sound;
         fresh.revision = self.revision + 1;
@@ -1204,7 +1217,7 @@ impl Markup {
         let bar = if kind == ToolbarKind::Editor && self.tools.tool() == Tool::Crop {
             crop_toolbar(scale)
         } else {
-            let mut bar = markup_toolbar(
+            let mut bar = markup_toolbar_with_pin(
                 kind,
                 scale,
                 self.tools.tool(),
@@ -1213,6 +1226,7 @@ impl Markup {
                 self.doc.can_redo(),
                 self.text_tools,
                 self.record_action,
+                self.pins,
             );
             // In Scan text mode it is the chosen one, no drawing tool; while it scans, it
             // looks pressed.

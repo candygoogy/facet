@@ -189,7 +189,13 @@ fn a_file_saved_after_opening_names_an_untitled_editor() {
     assert!(!e.is_modified());
     // More now offers Save, over that file.
     click(&e, ControlId::More);
-    assert_eq!(e.flyout(), Some(FlyoutKind::More { save: true }));
+    assert_eq!(
+        e.flyout(),
+        Some(FlyoutKind::More {
+            save: true,
+            pin: true
+        })
+    );
     // An editor that already has a file (the user saved it elsewhere first) keeps it.
     e.file_saved(PathBuf::from(r"D:\other\later.png"));
     assert_eq!(e.title(), "Screenshot 2026-11-26 101500.png - Facet");
@@ -225,6 +231,27 @@ fn more_menu_pins_the_picture() {
         }
     );
     assert!(src.shown.width() > 0 && src.shown.height() > 0);
+}
+
+/// With Pin to screen off (`[screenshots] pins`), More has no "Pin to screen", and an open
+/// More closes when it is turned off.
+#[test]
+fn more_menu_has_no_pin_with_pins_off() {
+    let e = hidden(pattern(400, 300));
+    click(&e, ControlId::More);
+    assert!(e.control_rect(ControlId::MorePin).is_some());
+    e.set_pins(false);
+    assert_eq!(e.flyout(), None, "an open More closes");
+    click(&e, ControlId::More);
+    assert_eq!(
+        e.flyout(),
+        Some(FlyoutKind::More {
+            save: false,
+            pin: false
+        })
+    );
+    assert_eq!(e.control_rect(ControlId::MorePin), None);
+    assert!(e.control_rect(ControlId::MoreSettings).is_some());
 }
 
 /// A folder of this test program's own under cargo's temporary folder (never C:'s temp).

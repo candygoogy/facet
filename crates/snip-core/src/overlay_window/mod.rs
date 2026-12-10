@@ -1874,6 +1874,9 @@ struct State {
     /// What a hover in Rectangle mode lights (`[screenshots] rectangle_zones`), for the next
     /// capture.
     rectangle_zones: RectangleZones,
+    /// Pin to screen (`[screenshots] pins`), for the next capture: Quick markup's Pin
+    /// button and Ctrl+T.
+    pins: bool,
     /// Where the zones come from ([`zones`]); `None` until Core gives one, and in tests
     /// that bring none.
     zone_source: Option<Box<dyn ZoneProvider>>,
@@ -2104,6 +2107,7 @@ impl Overlay {
             unified_overlay: false,
             magnetic_edges: false,
             rectangle_zones: RectangleZones::Parts,
+            pins: true,
             zone_source: None,
             zones_hint_shown: 0,
             zones_hint_changed: None,
@@ -2647,6 +2651,12 @@ impl Overlay {
     /// rectangle_zones`), for the next capture.
     pub fn set_rectangle_zones(&mut self, zones: RectangleZones) {
         self.state.borrow_mut().rectangle_zones = zones;
+    }
+
+    /// Pin to screen (`[screenshots] pins`), for the next capture: off, Quick markup has no
+    /// Pin button and Ctrl+T does nothing.
+    pub fn set_pins(&mut self, on: bool) {
+        self.state.borrow_mut().pins = on;
     }
 
     /// Where Rectangle mode's zones come from: Core starts one [`snip_capture::ZoneSource`]
@@ -3579,6 +3589,7 @@ impl State {
             markup.start_from(&self.tools);
         }
         markup.set_text_tools(text_tools_for(self.text.enabled()));
+        markup.set_pins(self.pins);
         markup.set_record_action(session_mode.record_action(self.video_available, mode));
         markup.set_video(video);
         markup.set_record_sound(self.record_sound.0, self.record_sound.1);
@@ -7070,8 +7081,9 @@ impl State {
                     self.finish(OverlayResult::SaveAs(region, drawing));
                 }
             }
-            // Ctrl+T pins the standing selection ("Pin to screen (Ctrl + T)").
-            v if ctrl && v == u16::from(b'T') => {
+            // Ctrl+T pins the standing selection ("Pin to screen (Ctrl + T)"), while Pin to
+            // screen is on.
+            v if ctrl && v == u16::from(b'T') && self.pins => {
                 if let Some(region) = region {
                     let drawing = capture_drawing(s);
                     self.finish(OverlayResult::Pin(region, drawing));

@@ -26,7 +26,7 @@ fn frame(body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn v013_core_requests_decode_to_expected_values() {
-    let cases: [(&str, Request); 16] = [
+    let cases: [(&str, Request); 17] = [
         (
             r#"{"type":"Capture","mode":null,"delay_seconds":0}"#,
             Request::Capture {
@@ -63,6 +63,7 @@ fn v013_core_requests_decode_to_expected_values() {
             },
         ),
         (r#"{"type":"TextExtractor"}"#, Request::TextExtractor),
+        (r#"{"type":"PinClipboard"}"#, Request::PinClipboard),
         (
             r#"{"type":"Record","mode":null}"#,
             Request::Record { mode: None },
@@ -459,7 +460,7 @@ fn v013_video_replies_decode_to_expected_values() {
 #[test]
 fn encoded_messages_preserve_type_tags_and_fields() {
     // Core Requests: check every variant's `"type"` tag and required fields.
-    let requests: [(Request, &str, &[&str]); 11] = [
+    let requests: [(Request, &str, &[&str]); 12] = [
         (
             Request::Capture {
                 mode: Some(ModeName::FullScreen),
@@ -469,6 +470,7 @@ fn encoded_messages_preserve_type_tags_and_fields() {
             &["mode", "delay_seconds"],
         ),
         (Request::TextExtractor, "TextExtractor", &[]),
+        (Request::PinClipboard, "PinClipboard", &[]),
         (Request::Record { mode: None }, "Record", &["mode"]),
         (Request::Pause, "Pause", &[]),
         (Request::Resume, "Resume", &[]),
