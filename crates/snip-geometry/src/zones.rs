@@ -128,6 +128,11 @@ impl ZoneTree {
         self.nodes.len()
     }
 
+    /// Every zone of the tree, the window first, in no particular order after it.
+    pub fn zones(&self) -> impl Iterator<Item = Zone> + '_ {
+        self.nodes.iter().map(|n| n.zone)
+    }
+
     /// Always false: the window is always there.
     pub fn is_empty(&self) -> bool {
         false

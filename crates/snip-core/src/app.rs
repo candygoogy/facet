@@ -47,7 +47,8 @@ use snip_render::{
     start_flatten_parts,
 };
 use snip_settings::{
-    FirstRun, ImageFormat, ModeName, Notification, Screenshots, Settings, Shortcut, ToolName,
+    FirstRun, ImageFormat, ModeName, Notification, RectangleZones, Screenshots, Settings, Shortcut,
+    ToolName,
 };
 use snip_win::screenclip::{self, AlwaysStatus, ClipKind, ClipRequest};
 use snip_win::{
@@ -1979,6 +1980,7 @@ impl App {
         if app.overlay.is_some() {
             app.warm_overlay("start");
         }
+        app.start_zones();
         app.schedule_idle_trim();
         SYSTEM.set(Some(Rc::clone(&app.system)));
         MAILBOX.set(Some(app.mailbox.clone()));
@@ -4063,6 +4065,7 @@ impl App {
         overlay.set_magnifier_slow_pointer(s.magnifier_slow_pointer);
         overlay.set_magnifier_hint_shown(s.magnifier_hint_shown);
         overlay.set_magnetic_edges(s.magnetic_edges);
+        overlay.set_rectangle_zones(s.rectangle_zones);
         overlay.set_text(t.enabled, self.mailbox.text_sink());
         overlay.set_extractor_options(ExtractorOptions {
             auto_copy: t.extractor_auto_copy,
@@ -5357,6 +5360,7 @@ impl App {
                 e.set_picker_options(picker.0, picker.1);
             }
         }
+        self.start_zones();
         let (a, b) = (&old.shortcuts, &self.settings.shortcuts);
         let always_changed = a.always_win_shift_s != b.always_win_shift_s;
         let system_changed = always_changed
@@ -5369,6 +5373,24 @@ impl App {
             if always_changed || (done_now && self.settings.shortcuts.always_win_shift_s) {
                 self.show_user_step(always);
             }
+        }
+    }
+
+    /// Starts the workers of Rectangle mode's zones once, at launch or when the setting is
+    /// turned on, so no capture pays for their threads, COM or the UI Automation client.
+    fn start_zones(&mut self) {
+        if self.settings.screenshots.rectangle_zones == RectangleZones::Off {
+            return;
+        }
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if overlay.has_zone_source() {
+            return;
+        }
+        match snip_capture::ZoneSource::start() {
+            Ok(source) => overlay.set_zone_source(Box::new(source)),
+            Err(e) => warn!("zones: cannot start the workers: {e}"),
         }
     }
 

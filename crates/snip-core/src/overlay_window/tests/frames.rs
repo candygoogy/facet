@@ -770,7 +770,7 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_eq!(s.highlight_shown, Some(Some(1)));
+        assert_eq!(s.highlight_shown, Some(Some(rect(0, 0, 480, 720))));
         assert!(state.hover_latches());
         assert!(state.latch_active());
         assert_eq!(state.latch_margin(), Some(HOVER_LATCH_MARGIN));
@@ -782,7 +782,7 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
         let s = state.session.as_mut().unwrap();
         let _ = s.selection.on_pointer(Pointer::Move(at(600, 100)));
         assert_eq!(s.selection.hover_window().map(|w| w.id), Some(2));
-        assert_eq!(s.highlight_shown, Some(Some(1)));
+        assert_eq!(s.highlight_shown, Some(Some(rect(0, 0, 480, 720))));
         assert!(!state.hover_latches());
         assert!(!state.latch_active());
         assert!(state.latch_margin().is_none());
@@ -805,7 +805,7 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_eq!(s.highlight_shown, Some(Some(2)));
+        assert_eq!(s.highlight_shown, Some(Some(rect(480, 0, 960, 720))));
         assert!(state.hover_latches());
         assert!(state.latch_active());
     }
@@ -875,7 +875,7 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     assert!(w.latch.is_none());
     assert!(!w.signal_taken);
     let s = state.session.as_ref().unwrap();
-    assert_eq!(s.highlight_shown, Some(Some(2)));
+    assert_eq!(s.highlight_shown, Some(Some(rect(640, 0, 1280, 720))));
     let timing_after = s.highlight_timing.summary();
     assert_eq!(timing_after.at_once, timing_before.at_once + 1);
     assert_eq!(timing_after.deferred, timing_before.deferred);

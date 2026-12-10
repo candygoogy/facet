@@ -153,7 +153,7 @@ fn rect(e: [f32; 4]) -> RectF {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Truth {
     None,
-    /// The window under the pointer in Window mode, and its bounds.
+    /// The window under the pointer in Window mode, or the zone lit in Rectangle mode.
     Hover(Rect),
     /// A rectangle being dragged.
     Drag(Rect),
@@ -176,8 +176,8 @@ impl Truth {
                     Truth::Drag(r)
                 } else if s.drawing_points().is_some() {
                     Truth::Drawing
-                } else if let Some(w) = s.hover_window() {
-                    Truth::Hover(w.bounds)
+                } else if let Some(r) = s.hover_rect() {
+                    Truth::Hover(r)
                 } else {
                     Truth::None
                 }
