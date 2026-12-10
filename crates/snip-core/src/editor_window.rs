@@ -83,12 +83,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
     IDC_SIZEWE, IsIconic, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, SW_RESTORE,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
-    WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
+    WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -133,6 +133,13 @@ const WHEEL_TIMER: usize = 0x534E_5748;
 /// The automatic copy's timer: looks again whether the graphics card has copied the
 /// flattened picture back ([`State::poll_copy`]), while no other message comes.
 const COPY_TIMER: usize = 0x534E_4350;
+/// The automatic copy held after an edit ([`AUTO_COPY_HOLD`]) goes when it fires.
+const AUTO_COPY_TIMER: usize = 0x534E_4148;
+/// How long the automatic copy waits after the last finished edit: a run of pen strokes
+/// flattens, reads back and encodes once, not once per stroke (a 4K picture costs several
+/// ms of this thread and a 33 MB copy each time). A new step restarts the wait; losing the
+/// activation (before any paste elsewhere) and closing copy at once.
+const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
 /// How long after the last wheel message a burst of them is over.
 const WHEEL_SETTLE: Duration = Duration::from_millis(120);
 /// How long a zoom from the buttons, their keys or Fit takes to glide to where it lands,
@@ -541,6 +548,10 @@ struct State {
     /// The automatic copy's picture on its way back from the graphics card, taken without
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
     copy_back: Option<Flattening>,
+    /// An automatic copy is held until [`AUTO_COPY_TIMER`] fires ([`State::auto_copy_soon`]).
+    copy_due: bool,
+    /// How long it is held: [`AUTO_COPY_HOLD`]; zero copies at once (tests).
+    copy_hold: Duration,
     answers: Arc<Answers>,
     /// Text recognition; its results come back through `answers`.
     text: TextActions,
@@ -886,6 +897,8 @@ impl Editor {
             auto: AutoCopy::default(),
             auto_copy: options.auto_copy,
             copy_back: None,
+            copy_due: false,
+            copy_hold: AUTO_COPY_HOLD,
             answers: Arc::new(Answers::default()),
             text: TextActions::new(options.text),
             scan: Scan::default(),
@@ -1243,6 +1256,9 @@ impl Editor {
     pub fn set_auto_copy(&self, on: bool) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.auto_copy = on;
+            if !on && s.cancel_held_copy() {
+                s.auto.not_copied();
+            }
         }
     }
 
@@ -1694,6 +1710,15 @@ impl State {
         self.sync_handle_scale();
         self.read_answers(msg == WM_EDITOR_WAKE);
         self.poll_copy();
+        // Losing the activation comes before any paste in another window: a held copy goes
+        // now. Before the unsaved question, which takes most messages while it asks.
+        if msg == WM_ACTIVATE && (wp.0 & 0xffff) as u32 == WA_INACTIVE {
+            self.fire_held_copy(true);
+        }
+        if msg == WM_TIMER && wp.0 == AUTO_COPY_TIMER {
+            self.fire_held_copy(false);
+            return Some(LRESULT(0));
+        }
         if let Some(result) = self.question_message(msg, wp, lp) {
             if !self.closed {
                 self.after_message();
@@ -1901,8 +1926,10 @@ impl State {
             // one goes instead.
             go = self.auto.answered();
         }
+        // A newer step while a copy is held: the wait starts again, for the newest picture.
+        go |= self.copy_due && self.auto != before;
         if go {
-            self.copy(false);
+            self.auto_copy_soon();
         }
         self.schedule();
         self.wheeled = false;
@@ -3560,8 +3587,9 @@ impl State {
             // an edit leaves them.
             self.drop_scan();
             // This copy has the newest picture: an automatic one still on the graphics
-            // card never follows it.
-            if self.drop_copy_back() {
+            // card, or held, never follows it.
+            let held = self.cancel_held_copy();
+            if self.drop_copy_back() || held {
                 self.auto.not_copied();
             }
         }
@@ -3578,6 +3606,58 @@ impl State {
         };
         self.auto.copied_by_hand();
         self.send_copy(b, true);
+    }
+
+    /// An automatic copy is due: held for [`State::copy_hold`] after this step (a newer step
+    /// restarts the wait), or at once when the hold is zero. A copy still on the graphics
+    /// card is dropped meanwhile: the held one has a newer picture.
+    fn auto_copy_soon(&mut self) {
+        if self.copy_hold.is_zero() {
+            self.copy(false);
+            return;
+        }
+        self.drop_copy_back();
+        self.copy_due = true;
+        let ms = u32::try_from(self.copy_hold.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: our window, on its thread; a new SetTimer of the same id restarts it.
+        if unsafe { SetTimer(Some(self.hwnd), AUTO_COPY_TIMER, ms, None) } == 0 {
+            // No timer: the copy goes now rather than never.
+            self.fire_held_copy(true);
+        }
+    }
+
+    /// The held automatic copy goes, if one is held: at its timer, or at once (`now`) as
+    /// the editor loses the activation. While a press is under way (a stroke, a slider) it
+    /// waits on: its timer looks again, and the press's own step restarts the wait.
+    fn fire_held_copy(&mut self, now: bool) {
+        if !self.copy_due {
+            return;
+        }
+        if self.markup.pressed() || self.crop_drag.is_some() {
+            if !now {
+                let ms = u32::try_from(self.copy_hold.as_millis()).unwrap_or(u32::MAX);
+                // SAFETY: our window, on its thread.
+                unsafe { SetTimer(Some(self.hwnd), AUTO_COPY_TIMER, ms, None) };
+            }
+            return;
+        }
+        self.cancel_held_copy();
+        if !self.auto_copy {
+            self.auto.not_copied();
+            return;
+        }
+        self.auto.held_copy_starts();
+        self.copy(false);
+    }
+
+    /// Drops the held automatic copy and its timer; whether one was held.
+    fn cancel_held_copy(&mut self) -> bool {
+        if !std::mem::take(&mut self.copy_due) {
+            return false;
+        }
+        // SAFETY: our window and timer; a timer already gone only makes the call fail.
+        let _ = unsafe { KillTimer(Some(self.hwnd), AUTO_COPY_TIMER) };
+        true
     }
 
     /// The automatic copy: the picture is flattened now and read back from the graphics
@@ -3765,7 +3845,7 @@ impl State {
                 }
             } else if self.auto.answered() {
                 if self.auto_copy {
-                    self.copy(false);
+                    self.auto_copy_soon();
                 } else {
                     // Turned off meanwhile: the wanted copy never goes.
                     self.auto.not_copied();
@@ -3879,6 +3959,16 @@ impl State {
         self.cancel_scan();
         // So is an automatic copy still on the graphics card.
         self.drop_copy_back();
+        // A held one goes now, flattened and read back at once: the last edits reach the
+        // clipboard as they did when each step copied at once.
+        if self.cancel_held_copy() && self.auto_copy {
+            match self.flattened() {
+                Some(b) => self.send_copy(b, false),
+                None => {
+                    warn!("editor: the last edits not copied: the picture could not be flattened")
+                }
+            }
+        }
         self.closed = true;
         // The blurs' scratch bitmaps and the ink tessellations go back to the video memory
         // now, not when Core next drops closed editors.
@@ -5791,9 +5881,80 @@ mod tests {
             },
         )
         .unwrap();
-        e.state.borrow_mut().copy_image = keep_image;
+        {
+            let mut s = e.state.borrow_mut();
+            s.copy_image = keep_image;
+            // Each step copies at once here; `held_auto_copying` keeps the hold.
+            s.copy_hold = Duration::ZERO;
+        }
         pictures();
         e
+    }
+
+    /// [`auto_copying`] with the window's own hold after each step.
+    fn held_auto_copying() -> Editor {
+        let e = auto_copying();
+        e.state.borrow_mut().copy_hold = AUTO_COPY_HOLD;
+        e
+    }
+
+    #[test]
+    fn steps_in_a_row_copy_once_when_the_hold_ends_with_the_newest_picture() {
+        let e = held_auto_copying();
+        let mut s = e.state.borrow_mut();
+        redact_step(&mut s, redaction(20.0));
+        redact_step(&mut s, redaction(120.0));
+        assert!(
+            s.copy_due && s.copy_back.is_none(),
+            "held, nothing flattened yet"
+        );
+        // The hold's timer fires (sent as Windows would, without waiting for it).
+        drop(s);
+        send(&e, WM_TIMER, AUTO_COPY_TIMER, Point { x: 0, y: 0 });
+        let mut s = e.state.borrow_mut();
+        assert!(!s.copy_due);
+        poll_until_sent(&mut s);
+        let sent = pictures();
+        assert_eq!(sent.len(), 1, "one copy for both steps");
+        assert_eq!(*sent[0], *s.flattened().unwrap());
+        assert_eq!(
+            sent[0].pixel(130, 40),
+            Some([0, 0, 0, 0xff]),
+            "the newest step"
+        );
+        for _ in 0..3 {
+            s.poll_copy();
+        }
+        assert!(pictures().is_empty(), "nothing more follows");
+    }
+
+    #[test]
+    fn a_held_copy_goes_at_once_on_deactivation_and_on_close() {
+        let e = held_auto_copying();
+        redact_step(&mut e.state.borrow_mut(), redaction(20.0));
+        send(&e, WM_ACTIVATE, WA_INACTIVE as usize, Point { x: 0, y: 0 });
+        {
+            let mut s = e.state.borrow_mut();
+            assert!(
+                !s.copy_due && s.copy_back.is_some(),
+                "started on deactivation"
+            );
+            poll_until_sent(&mut s);
+        }
+        assert_eq!(pictures().len(), 1);
+        // Closed while a step's copy is held: it reaches the clipboard anyway.
+        let e = held_auto_copying();
+        {
+            let mut s = e.state.borrow_mut();
+            redact_step(&mut s, redaction(120.0));
+            assert!(s.copy_due);
+            s.markup.doc.mark_saved();
+            s.close_asked();
+        }
+        assert!(!e.is_open());
+        let sent = pictures();
+        assert_eq!(sent.len(), 1, "the held copy went as the window closed");
+        assert_eq!(sent[0].pixel(130, 40), Some([0, 0, 0, 0xff]));
     }
 
     /// A finished step: a redaction over `rect`, then the end of its message.
