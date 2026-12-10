@@ -58,6 +58,8 @@ use crate::renderer::{Renderer, SurfaceLayer, win};
 /// small pin ([`SMALL_DIP`]) the smaller pair.
 const BUTTON_DIP: (f32, f32) = (28.0, 6.0);
 const SMALL_BUTTON_DIP: (f32, f32) = (22.0, 3.0);
+/// The least room between the badge and the close button, in DIPs.
+const BUTTON_GAP_DIP: f32 = 2.0;
 /// A pin narrower or lower than this (DIPs) takes the small button and badge.
 const SMALL_DIP: (f32, f32) = (90.0, 60.0);
 /// The button's glyph (Cancel) size, and on a small pin.
@@ -661,18 +663,23 @@ pub fn text_on_accent(accent: [u8; 4]) -> [u8; 4] {
 }
 
 /// Where the close button of a pin `pin` pixels in size is, in the pin window's pixels, at
-/// `scale_percent`: its top-right corner, smaller on a small pin.
-pub fn pin_close_button(pin: Size, scale_percent: u32) -> Rect {
+/// `scale_percent`: its top-right corner, smaller on a small pin. `None` on a pin too
+/// small to hold it clear of the badge (as ShareX hides its bar): such a pin closes with a
+/// double-click, Esc or its menu.
+pub fn pin_close_button(pin: Size, scale_percent: u32) -> Option<Rect> {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
     let (side, inset) = button_dip(pin, scale_percent);
     let (side, inset) = (px(side), px(inset));
     let right = pin.w as i32 - inset;
-    Rect {
+    let button = Rect {
         left: right - side,
         top: inset,
         right,
         bottom: inset + side,
-    }
+    };
+    let badge = badge_clear(is_small(pin, scale_percent), scale_percent);
+    let fits = button.left >= badge + px(BUTTON_GAP_DIP) && button.bottom + inset <= pin.h as i32;
+    fits.then_some(button)
 }
 
 /// Where the badge's circle is on a pin `pin` pixels in size, in the pin window's pixels (its
@@ -1335,7 +1342,8 @@ impl PinChrome {
             }
         };
         fade(&self.glow_fade, lit && !look.high_contrast)?;
-        fade(&self.button, button)?;
+        let room = pin_close_button(self.pin.get(), self.scale.get()).is_some();
+        fade(&self.button, button && room)?;
         if !button {
             self.hot.set_now(0.0)?;
             self.pressed.set_now(0.0)?;
@@ -1543,7 +1551,7 @@ impl PinChrome {
         let pin = self.pin.get();
         let scale = self.scale.get();
         let m = self.margin.get() as f32;
-        let button = pin_close_button(pin, scale);
+        let button = pin_close_button(pin, scale).unwrap_or_default();
         let small = is_small(pin, scale);
         // The badge scales about its circle's centre as it lands.
         let half = badge_centre_in_art(small, scale);
@@ -1921,7 +1929,7 @@ mod tests {
 
     #[test]
     fn the_close_button_sits_in_the_top_right_corner_smaller_on_a_small_pin() {
-        let big = pin_close_button(Size { w: 400, h: 300 }, 100);
+        let big = pin_close_button(Size { w: 400, h: 300 }, 100).unwrap();
         assert_eq!(
             big,
             Rect {
@@ -1931,7 +1939,7 @@ mod tests {
                 bottom: 34
             }
         );
-        let small = pin_close_button(Size { w: 80, h: 300 }, 100);
+        let small = pin_close_button(Size { w: 80, h: 300 }, 100).unwrap();
         assert_eq!(
             small,
             Rect {
@@ -1941,8 +1949,14 @@ mod tests {
                 bottom: 25
             }
         );
-        let scaled = pin_close_button(Size { w: 400, h: 300 }, 150);
+        let scaled = pin_close_button(Size { w: 400, h: 300 }, 150).unwrap();
         assert_eq!((scaled.right, scaled.top, scaled.width()), (391, 9, 42));
+        // A pin too small to hold it clear of the badge has none: 20 px, or too low.
+        for (w, h, scale) in [(20, 20, 100), (30, 30, 100), (40, 26, 100), (50, 40, 150)] {
+            assert_eq!(pin_close_button(Size { w, h }, scale), None, "{w} x {h}");
+        }
+        let least = pin_close_button(Size { w: 40, h: 30 }, 100).unwrap();
+        assert!(least.left >= badge_clear(true, 100) + 2 && least.bottom + 3 <= 30);
         // The chrome's window has room for the label under the pin.
         assert!(pin_chrome_margin(100) >= 8 + 24);
     }

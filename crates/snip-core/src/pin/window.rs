@@ -530,12 +530,13 @@ pub(super) fn scale_of(hwnd: HWND) -> u32 {
     (dpi * 100 + 48) / 96
 }
 
-/// The close button's place in the pin window, while the chrome shows it.
+/// The close button's place in the pin window, while the chrome shows it (none on a pin
+/// too small for one).
 fn close_button(hwnd: HWND, s: &PinState) -> Option<Rect> {
     if s.chrome.borrow().is_none() || s.closing.get() {
         return None;
     }
-    Some(pin_close_button(window_rect(hwnd).size(), scale_of(hwnd)))
+    pin_close_button(window_rect(hwnd).size(), scale_of(hwnd))
 }
 
 /// The pointer is at `client` in the pin: the close button lights or goes dark.
