@@ -26,6 +26,23 @@ pub const MICA_BASE_DARK: [u8; 4] = [0x20, 0x20, 0x20, 0xff];
 /// See [`MICA_BASE_DARK`].
 pub const MICA_BASE_LIGHT: [u8; 4] = [0xf3, 0xf3, 0xf3, 0xff];
 
+/// The colour a frame's client area paints itself where the Mica would be, in theme
+/// `dark`: Mica's base colour; while a contrast theme is on, its Window colour, and then
+/// always ([`frame_paints_base`]).
+pub fn mica_base(dark: bool) -> [u8; 4] {
+    match crate::contrast::current() {
+        Some(c) => c.window,
+        None if dark => MICA_BASE_DARK,
+        None => MICA_BASE_LIGHT,
+    }
+}
+
+/// Whether a frame whose Mica is on (`mica`) paints [`mica_base`] itself: without Mica,
+/// and in a contrast theme, which has no material.
+pub fn frame_paints_base(mica: bool) -> bool {
+    !mica || crate::contrast::is_on()
+}
+
 /// Registers the window class `class` with the window procedure `proc`, snip's app icon
 /// (the program's icon resource 1) and the arrow cursor. Registering again fails
 /// harmlessly. `class` must live as long as the program (a `w!` literal): Windows keeps

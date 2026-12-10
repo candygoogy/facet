@@ -706,6 +706,26 @@ struct Theme {
     swatch_edge: [u8; 4],
 }
 
+/// The colours of theme `dark`, or of the contrast theme while one is on: Window with a
+/// WindowText edge and text, the status circles in WindowText with a Window glyph.
+fn toast_theme(dark: bool) -> Theme {
+    match crate::contrast::current() {
+        Some(c) => Theme {
+            solid: c.window,
+            surface_stroke: c.text,
+            text: c.text,
+            success: c.text,
+            note: c.text,
+            caution: c.text,
+            on_status: c.window,
+            value: c.text,
+            swatch_edge: c.text,
+        },
+        None if dark => DARK,
+        None => LIGHT,
+    }
+}
+
 /// The card's values (`controls::preview`), so both read alike.
 const DARK: Theme = Theme {
     solid: [0x2c, 0x2c, 0x2c, 0xff],
@@ -741,10 +761,13 @@ pub fn paint_toast(p: &mut Painter<'_>, view: &ToastView<'_>) {
 /// Paints only the surface of [`paint_toast`]'s toast (its acrylic layers or its opaque
 /// fill and edge), without its icon and text: under a newer toast's cross-fade.
 pub fn paint_toast_surface(p: &mut Painter<'_>, view: &ToastView<'_>) {
-    let t = if view.dark { &DARK } else { &LIGHT };
+    let t = &toast_theme(view.dark);
     let l = view.layout;
     let r = RectF::from(l.toast);
     let radius = dip_to_px(RADIUS_DIP, l.scale_percent) as f32;
+    if super::paint::contrast_surface(p, r, radius, l.scale_percent) {
+        return;
+    }
     match view.surface {
         Surface::System => acrylic_layers(p, r, radius, view.dark),
         Surface::SystemFlat => {}
@@ -764,7 +787,7 @@ pub fn paint_toast_surface(p: &mut Painter<'_>, view: &ToastView<'_>) {
 /// The icon and the text of `message` laid out by `l`: for a colour, its swatch in the
 /// icon's place and its value after the text.
 fn paint_insides(p: &mut Painter<'_>, l: &ToastLayout, message: &ToastMessage<'_>, dark: bool) {
-    let t = if dark { &DARK } else { &LIGHT };
+    let t = &toast_theme(dark);
     let px = |dip: f32| dip_to_px(dip, l.scale_percent) as f32;
     let icon = RectF::from(l.icon);
     let status = match message.kind {

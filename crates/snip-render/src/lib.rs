@@ -13,6 +13,7 @@
 //! With the `test-support` feature: [`assert_picture`] and [`Renderer::simulate_device_lost`].
 
 mod backdrop;
+pub mod contrast;
 mod controls;
 mod draw;
 mod easing;

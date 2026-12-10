@@ -1144,6 +1144,9 @@ fn surface(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
     let px = |dip: f32| dip_to_px(dip, view.bar.scale_percent) as f32;
     let r = RectF::from(view.bar.rect);
     let radius = px(BAR_RADIUS_DIP);
+    if super::paint::contrast_surface(p, r, radius, view.bar.scale_percent) {
+        return;
+    }
     match view.surface {
         Surface::System => acrylic_layers(p, r, radius, view.dark),
         Surface::SystemFlat => {}
@@ -1218,7 +1221,9 @@ fn paint_time(p: &mut Painter<'_>, view: &RecordBarView<'_>, slot: RectF, change
     // Recording: the primary text colour; paused: the tertiary, greyed, both words. The
     // change blends them.
     let colour = {
-        let dimmed = if view.dark {
+        let dimmed = if t.contrast.is_some() {
+            t.icon_disabled
+        } else if view.dark {
             PAUSED_TEXT_DARK
         } else {
             PAUSED_TEXT_LIGHT

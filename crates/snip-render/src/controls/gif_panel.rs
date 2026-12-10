@@ -440,6 +440,8 @@ fn radio_card(
     let blend = look.motion.blend(c.id);
     let disabled = working || c.state == ControlState::Disabled;
     let card_fill = |state: ControlState| match state {
+        // A contrast theme marks the chosen card by its Highlight edge alone.
+        ControlState::Checked if t.contrast.is_some() => [0, 0, 0, 0],
         ControlState::Checked | ControlState::Hovered => t.hover,
         ControlState::Pressed => t.pressed,
         _ => [0, 0, 0, 0],
@@ -453,7 +455,7 @@ fn radio_card(
     }
     let card_edge = |state: ControlState| {
         if state == ControlState::Checked && !disabled {
-            fade(look.accent, 0.45)
+            t.contrast.map_or(fade(look.accent, 0.45), |c| c.highlight)
         } else {
             t.divider
         }
@@ -472,8 +474,12 @@ fn radio_card(
         ),
         _ => ("High", "Larger file, clearer image", "24 frames/second"),
     };
+    // On a contrast theme's Highlight fill, everything in HighlightText.
+    let lit = t.contrast.filter(|_| fill[3] > 0x7f && !disabled);
     let (primary, secondary) = if disabled {
         (t.icon_disabled, t.icon_disabled)
+    } else if let Some(c) = lit {
+        (c.highlight_text, c.highlight_text)
     } else {
         (t.icon, t.icon_secondary)
     };
@@ -520,11 +526,23 @@ fn radio_card(
     if checked > 0.0 {
         // Disabled: AccentFillColorDisabled with TextOnAccentFillColorDisabled, as WinUI.
         let (disabled_fill, disabled_dot) = accent_disabled(look.dark);
-        let ring = if disabled { disabled_fill } else { look.accent };
+        let ring = match lit {
+            _ if disabled => disabled_fill,
+            Some(c) => c.highlight_text,
+            None => look.accent,
+        };
         p.fill_ellipse(centre, rad, rad, fade(ring, checked));
+        // A contrast theme's dot: HighlightText in the Highlight radio, Highlight in the
+        // HighlightText one of a lit card.
+        let contrast_dot = match (lit, t.contrast) {
+            (Some(c), _) => c.highlight,
+            (None, Some(c)) => c.highlight_text,
+            (None, None) => ring,
+        };
         // TextOnAccentFillColorPrimary.
         let on_accent = match (disabled, look.dark) {
             (true, _) => disabled_dot,
+            _ if t.contrast.is_some() => contrast_dot,
             (false, true) => [0x00, 0x00, 0x00, 0xff],
             (false, false) => [0xff, 0xff, 0xff, 0xff],
         };
@@ -646,6 +664,7 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, working: bool, pill_pos: f32, loo
     let chip_color = |state: ControlState| match state {
         _ if working => t.icon_disabled,
         ControlState::Disabled => t.icon_disabled,
+        ControlState::Hovered | ControlState::Pressed if t.contrast.is_some() => t.on_fill(t.icon),
         ControlState::Checked => t.icon,
         _ => t.icon_secondary,
     };

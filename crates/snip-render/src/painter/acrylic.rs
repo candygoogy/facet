@@ -320,6 +320,10 @@ impl Painter<'_> {
         recipe: &Recipe,
         sigma: f32,
     ) -> bool {
+        // A contrast theme has no acrylic: the caller fills the panel solid.
+        if crate::contrast::is_on() {
+            return false;
+        }
         let size = under.image.size();
         let picture = Rect {
             left: under.origin.x,
@@ -510,7 +514,9 @@ impl Painter<'_> {
         layers: &[ShadowLayer],
         opacity: f32,
     ) {
-        if cache_size.0 < 1
+        // A contrast theme has no shadows.
+        if crate::contrast::is_on()
+            || cache_size.0 < 1
             || cache_size.1 < 1
             || r.right <= r.left
             || r.bottom <= r.top

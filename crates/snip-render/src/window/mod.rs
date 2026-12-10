@@ -9,7 +9,7 @@ mod toast_host;
 pub mod transient;
 
 pub use mica_frame::{
-    MICA_BASE_DARK, MICA_BASE_LIGHT, frame_client_size, frame_outer_for, frame_scale,
-    mica_or_solid, register_frame_class,
+    MICA_BASE_DARK, MICA_BASE_LIGHT, frame_client_size, frame_outer_for, frame_paints_base,
+    frame_scale, mica_base, mica_or_solid, register_frame_class,
 };
 pub use toast_host::{HOLD, TIMER_GRACE, Toast, hold_wait_ms};

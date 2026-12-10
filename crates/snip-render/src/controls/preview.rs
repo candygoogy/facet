@@ -1048,6 +1048,39 @@ struct Theme {
     on_accent_disabled: [u8; 4],
 }
 
+/// The colours of theme `dark`, or of the contrast theme while one is on: Window with a
+/// WindowText edge and text, standard buttons in ButtonFace with a ButtonText edge, hover
+/// and press in Highlight, disabled in GrayText.
+fn card_theme(dark: bool) -> Theme {
+    let Some(c) = crate::contrast::current() else {
+        return if dark { DARK } else { LIGHT };
+    };
+    Theme {
+        solid: c.window,
+        surface_stroke: c.text,
+        text: c.text,
+        text_secondary: c.text,
+        success: c.text,
+        caution: c.text,
+        on_status: c.window,
+        on_accent: c.highlight_text,
+        subtle_hover: c.highlight,
+        subtle_pressed: c.highlight,
+        control: c.button,
+        control_hover: c.highlight,
+        control_pressed: c.highlight,
+        control_stroke: c.button_text,
+        control_stroke_bottom: c.button_text,
+        accent_stroke: c.highlight,
+        accent_stroke_bottom: c.highlight,
+        media_stroke: c.text,
+        control_disabled: c.button,
+        accent_disabled: c.button,
+        text_disabled: c.gray,
+        on_accent_disabled: c.gray,
+    }
+}
+
 const DARK: Theme = Theme {
     solid: [0x2c, 0x2c, 0x2c, 0xff],
     surface_stroke: [0x75, 0x75, 0x75, 0x66],
@@ -1148,9 +1181,11 @@ fn blend_of(view: &PreviewView<'_>, action: PreviewAction) -> Option<(ControlSta
 
 /// The close button's fill and glyph colour in `state` (a subtle button).
 fn close_colors(t: &Theme, state: ControlState) -> ([u8; 4], [u8; 4]) {
+    // On a contrast theme's Highlight fill, its HighlightText.
+    let on_fill = |ink| crate::contrast::current().map_or(ink, |c| c.highlight_text);
     match state {
-        ControlState::Hovered => (t.subtle_hover, t.text),
-        ControlState::Pressed => (t.subtle_pressed, t.text_secondary),
+        ControlState::Hovered => (t.subtle_hover, on_fill(t.text)),
+        ControlState::Pressed => (t.subtle_pressed, on_fill(t.text_secondary)),
         _ => ([0, 0, 0, 0], t.text_secondary),
     }
 }
@@ -1201,10 +1236,13 @@ pub fn paint_preview_replacing(
 
 /// The card's surface under its content.
 fn paint_surface(p: &mut Painter<'_>, view: &PreviewView<'_>) {
-    let t = if view.dark { &DARK } else { &LIGHT };
+    let t = &card_theme(view.dark);
     let l = view.layout;
     let card = RectF::from(l.card);
     let radius = dip_to_px(CARD_RADIUS_DIP, l.scale_percent) as f32;
+    if super::paint::contrast_surface(p, card, radius, l.scale_percent) {
+        return;
+    }
     match view.surface {
         Surface::System => acrylic_layers(p, card, radius, view.dark),
         Surface::SystemFlat => {}
@@ -1217,7 +1255,7 @@ fn paint_surface(p: &mut Painter<'_>, view: &PreviewView<'_>) {
 
 /// The card's content: picture, status, texts, close button and buttons.
 fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
-    let t = if view.dark { &DARK } else { &LIGHT };
+    let t = &card_theme(view.dark);
     let l = view.layout;
     let px = |dip: f32| dip_to_px(dip, l.scale_percent) as f32;
     let control_radius = px(CONTROL_RADIUS_DIP);
@@ -1305,7 +1343,7 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
 /// AccentFillColorDisabled and TextOnAccentFillColorDisabled in theme `dark`: a
 /// disabled accent control and what is on it.
 pub(crate) fn accent_disabled(dark: bool) -> ([u8; 4], [u8; 4]) {
-    let t = if dark { &DARK } else { &LIGHT };
+    let t = &card_theme(dark);
     (t.accent_disabled, t.on_accent_disabled)
 }
 
@@ -1360,7 +1398,10 @@ fn push_button_colors(
     accent: Option<[u8; 4]>,
     dark: bool,
 ) -> PushButtonColors {
-    let t = if dark { &DARK } else { &LIGHT };
+    let t = &card_theme(dark);
+    if let Some(c) = crate::contrast::current() {
+        return contrast_push_button(&c, state, accent.is_some());
+    }
     if let Some(accent) = accent {
         // AccentFillColorDefault, Secondary (90 %) and Tertiary (80 %).
         let fill = match state {
@@ -1402,6 +1443,34 @@ fn push_button_colors(
             bottom: t.control_stroke_bottom,
             fg,
         }
+    }
+}
+
+/// A push button in contrast theme `c`: a standard one in ButtonFace with ButtonText and a
+/// ButtonText edge, an accent one in Highlight with HighlightText; under the pointer or
+/// pressed, Highlight with HighlightText (the accent one swapped, as WinUI's); disabled,
+/// GrayText on ButtonFace with a GrayText edge.
+fn contrast_push_button(
+    c: &crate::contrast::Contrast,
+    state: ControlState,
+    accent: bool,
+) -> PushButtonColors {
+    let both = |fill, edge, fg| PushButtonColors {
+        fill,
+        ring: edge,
+        bottom: edge,
+        fg,
+    };
+    match (state, accent) {
+        (ControlState::Disabled, _) => both(c.button, c.gray, c.gray),
+        (ControlState::Hovered | ControlState::Pressed, true) => {
+            both(c.highlight_text, c.highlight, c.highlight)
+        }
+        (ControlState::Hovered | ControlState::Pressed, false) => {
+            both(c.highlight, c.highlight, c.highlight_text)
+        }
+        (_, true) => both(c.highlight, c.highlight, c.highlight_text),
+        (_, false) => both(c.button, c.button_text, c.button_text),
     }
 }
 
