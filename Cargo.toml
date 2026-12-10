@@ -53,18 +53,39 @@ codegen-units = 1
 # Smaller programs to download and load: no symbol tables in the shipped exes.
 strip = true
 
-# Size-tune heavy UI framework / SVG / layout / text-segmentation dependencies in release
-# builds while keeping full `opt-level = 3` on all `snip-*` crates, `png`, `rqrr`, etc.
-[profile.release.package.gpui-pre]
-opt-level = "s"
+# Size-tune the SVG and text-segmentation dependencies in release builds while keeping full
+# `opt-level = 3` on all `snip-*` crates, `png`, `rqrr`, etc. GPUI (`gpui-pre`) and its
+# layout engine (`taffy`) stay at 3: they run every frame facet-ui draws (perf analysis
+# 2026-12-10, U2).
 [profile.release.package.resvg]
 opt-level = "s"
 [profile.release.package.usvg]
 opt-level = "s"
-[profile.release.package.taffy]
-opt-level = "s"
 [profile.release.package.icu_segmenter]
 opt-level = "s"
+# Linked into facet-ui.exe only (GPUI's image loading, action schemas, URLs) and never run
+# there: snip-ui shows no raster image and asks for no schema. Smallest code; never list a
+# crate facet.exe or facet-video.exe runs (png, gif, flate2, miniz_oxide, zlib-rs ...).
+[profile.release.package.zune-jpeg]
+opt-level = "z"
+[profile.release.package.zune-inflate]
+opt-level = "z"
+[profile.release.package.image-webp]
+opt-level = "z"
+[profile.release.package.exr]
+opt-level = "z"
+[profile.release.package.tiff]
+opt-level = "z"
+[profile.release.package.qoi]
+opt-level = "z"
+[profile.release.package.url]
+opt-level = "z"
+[profile.release.package.idna]
+opt-level = "z"
+[profile.release.package.schemars]
+opt-level = "z"
+[profile.release.package.rayon-core]
+opt-level = "z"
 
 # The PNG encoder optimised in debug builds too: a debug snip's PNG of a whole 4K screen
 # otherwise takes 2.7 s instead of 0.4 s (0.05 s in a release build), the clipboard held

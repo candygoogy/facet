@@ -423,9 +423,10 @@ pub fn window_title(file: Option<&Path>) -> String {
 }
 
 /// When an edit goes to the clipboard by itself ("Edits copy
-/// themselves"): each change that ends an undo step, once the press that made it is over,
-/// at once and without a debounce; while one copy is still on its way, only the newest
-/// picture follows it.
+/// themselves"): each change that ends an undo step, once the press that made it is over;
+/// while one copy is still on its way, only the newest picture follows it. The window holds
+/// the copy a moment after the last step (its `AUTO_COPY_HOLD`), so a run of pen strokes
+/// copies once, and copies at once when the editor loses the activation or closes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AutoCopy {
     /// The document changed since the last copy.
@@ -476,6 +477,13 @@ impl AutoCopy {
     pub fn not_copied(&mut self) {
         self.in_flight = false;
         self.wanted = false;
+    }
+
+    /// The copy held back after a step starts now, with the newest picture: none is wanted
+    /// after it for the steps made while it was held.
+    pub fn held_copy_starts(&mut self) {
+        self.wanted = false;
+        self.in_flight = true;
     }
 
     /// The user copied by hand (Ctrl+C, Copy): that copy has the newest picture, so none

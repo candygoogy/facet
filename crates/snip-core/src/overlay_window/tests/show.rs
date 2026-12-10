@@ -137,6 +137,78 @@ fn a_show_records_its_steps() {
     settle_frames(&mut overlay);
 }
 
+thread_local! {
+    /// A frame's drawing was waited for (painted) since the last show began.
+    static DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a frame had been painted when the foreground was taken.
+    static DRAWN_AT_SWITCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn drawn_noted(t: &mut Target) -> bool {
+    DRAWN.with(|d| d.set(true));
+    let limit = Duration::from_secs(10);
+    t.wait_for_drawn(limit)
+        .unwrap_or_else(|| t.wait_for_gpu(limit))
+}
+
+fn switch_noted(_: isize) -> bool {
+    DRAWN_AT_SWITCH.with(|s| s.set(Some(DRAWN.with(std::cell::Cell::get))));
+    true
+}
+
+/// A focused open with no shell surface in front paints its first visible frame before it
+/// takes the foreground, unless `SNIP_FIRST_FRAME=after` asks for the old order.
+#[test]
+fn the_first_frame_goes_before_the_foreground_switch_unless_asked_otherwise() {
+    assert_eq!(FirstFrame::parse(None), FirstFrame::BeforeForeground);
+    assert_eq!(
+        FirstFrame::parse(Some(" After ")),
+        FirstFrame::AfterForeground
+    );
+    assert_eq!(
+        FirstFrame::parse(Some("before")),
+        FirstFrame::BeforeForeground
+    );
+    for (order, early) in [
+        (FirstFrame::BeforeForeground, true),
+        (FirstFrame::AfterForeground, false),
+    ] {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.first_frame = order;
+            state.frame_drawn = drawn_noted;
+            state.take_foreground = switch_noted;
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        DRAWN.with(|d| d.set(false));
+        DRAWN_AT_SWITCH.with(|s| s.set(None));
+        overlay
+            .show(frozen, Vec::new(), Mode::Rectangle, true)
+            .unwrap();
+        assert_eq!(
+            DRAWN_AT_SWITCH.with(std::cell::Cell::get),
+            Some(early),
+            "{order:?}"
+        );
+        let s = overlay.show_steps().unwrap();
+        assert_eq!(s.first_frame_early, early);
+        assert!(
+            s.present_ms > 0.0 && s.first_frame_ms <= s.total_ms + 1e-6,
+            "{s:?}"
+        );
+        let parts = s.setup_ms
+            + s.show_windows_ms
+            + s.take_foreground_ms
+            + s.paint_ms
+            + s.present_ms
+            + s.bars_ms;
+        assert!(parts <= s.total_ms + 1e-6, "{s:?}");
+        overlay.state.borrow_mut().close();
+        settle_frames(&mut overlay);
+    }
+}
+
 /// The real foreground window as it may be under load: another one at every look.
 fn foreground_switching() -> isize {
     use std::sync::atomic::{AtomicIsize, Ordering};

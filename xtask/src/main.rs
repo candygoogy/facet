@@ -37,7 +37,7 @@ use std::time::Instant;
 
 use xtask::{bench_diff, boundaries, licences, paths, regsnap};
 
-const USAGE: &str = "usage: cargo xtask check | licences | boundaries | paths | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N] [--out <file>] [--dir <folder>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
+const USAGE: &str = "usage: cargo xtask check | licences | boundaries | paths | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N] [--region full] [--out <file>] [--dir <folder>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
                      | demo [--only <take,...>] [--out <folder>] [--dir <folder>] [--help]";

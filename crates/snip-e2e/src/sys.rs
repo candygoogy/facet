@@ -43,8 +43,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_RETURN,
-    VK_SNAPSHOT,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LSHIFT,
+    VK_LWIN, VK_RETURN, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumWindows, GA_ROOT, GUITHREADINFO, GetAncestor,
@@ -136,6 +136,35 @@ pub fn press_win_shift_s(clock: &Qpc) -> Option<i64> {
 /// Presses Win+Shift+T, the Text extractor's key; as [`press_win_shift_s`].
 pub fn press_win_shift_t(clock: &Qpc) -> Option<i64> {
     press_win_shift(clock, b'T')
+}
+
+/// Presses Win+Shift+C, the colour picker's key; as [`press_win_shift_s`].
+pub fn press_win_shift_c(clock: &Qpc) -> Option<i64> {
+    press_win_shift(clock, b'C')
+}
+
+/// Turns the mouse wheel by `notches` (positive away from the user) with Ctrl held, one
+/// notch per input, as a notched wheel sends them. Returns when every input was taken.
+pub fn ctrl_wheel(notches: i32) -> bool {
+    let wheel = |delta: i32| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                // A signed amount carried in the unsigned field, as Windows defines it.
+                mouseData: delta as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let step = if notches < 0 { -120 } else { 120 };
+    let mut inputs = vec![key(VK_LCONTROL.0, false)];
+    inputs.extend((0..notches.unsigned_abs()).map(|_| wheel(step)));
+    inputs.push(key(VK_LCONTROL.0, true));
+    send(&inputs)
 }
 
 /// Presses Win+Shift+R, the recording key. Only while the test copy takes it (a recording
@@ -532,6 +561,25 @@ pub fn process_figures(pid: u32) -> Option<(u64, u64)> {
     // SAFETY: `h` came from OpenProcess and is not used afterwards.
     let _ = unsafe { CloseHandle(h) };
     figures
+}
+
+/// The private bytes of process `pid` now and at their peak over its life
+/// (`PagefileUsage` and `PeakPagefileUsage`: the commit charge, private bytes' measure).
+pub fn peak_private(pid: u32) -> Option<(u64, u64)> {
+    let h = open_for_figures(pid)?;
+    let mut mem = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mem` is a live PROCESS_MEMORY_COUNTERS_EX whose size is passed; `h` is a
+    // valid process handle, closed right after and not used again.
+    let ok = unsafe {
+        let ok = GetProcessMemoryInfo(h, (&raw mut mem).cast::<PROCESS_MEMORY_COUNTERS>(), mem.cb)
+            .is_ok();
+        let _ = CloseHandle(h);
+        ok
+    };
+    ok.then_some((mem.PagefileUsage as u64, mem.PeakPagefileUsage as u64))
 }
 
 /// A handle to process `pid` that [`figures_of`], `GetProcessHandleCount` and

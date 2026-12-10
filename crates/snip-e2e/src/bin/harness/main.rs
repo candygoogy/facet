@@ -8,7 +8,7 @@
 //!                [--unfocused]
 //! harness bench  --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder> --out <file>
 //!                [--runs 100] [--idle-minutes 60] [--tool snip|snipping-tool] [--unfocused]
-//!                [--gap-seconds N]
+//!                [--gap-seconds N] [--region full]
 //! harness smooth --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                [--out <file>] [--only <name,...>] [--no-recorder] [--unfocused]
 //! harness rec-test --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
@@ -26,6 +26,13 @@
 //! `bench --gap-seconds N` waits N seconds before each key press, with no input, once
 //! snip's overlay, toast and card are gone: past Core's idle trim (10 s after the last
 //! drawing), each press measures the overlay after the renderer gave its memory back.
+//!
+//! `bench --region full` measures a whole-screen capture instead of the 400 x 300
+//! selection: plain PrtScn with "PrtScn takes the whole screen at once" and auto-save on,
+//! from the key to the picture on the clipboard (`confirm_to_clipboard_ms`, so
+//! `bench-diff` compares it), to the PNG file saved (`confirm_to_saved_ms`), Core's own
+//! `read_ms` and `copy_ms` (its `capture: after confirm` line), and Core's peak private
+//! bytes over the run.
 //!
 //! All four take over the screen, the keyboard and the clipboard: run them only when nobody
 //! uses the PC. The pattern covers every monitor before any key is pressed, so only the pattern
@@ -70,7 +77,7 @@ use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
 const USAGE: &str = "usage: harness e2e|bench|smooth|rec-test|soak|demo --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
-                     [--tool snip|snipping-tool] [--gap-seconds N] [--only <name,...>] [--no-recorder] \
+                     [--tool snip|snipping-tool] [--gap-seconds N] [--region full] [--only <name,...>] [--no-recorder] \
                      [--unfocused] [--seconds N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
@@ -119,6 +126,8 @@ struct Args {
     /// `bench`: seconds of idle, with no input, before each key press (0: the short pause
     /// the benchmark always had).
     gap_seconds: u32,
+    /// `bench --region full`: whole-screen captures (PrtScn) instead of a 400 x 300 one.
+    full_screen: bool,
     snipping_tool: bool,
     /// `smooth`: only the scenarios whose names contain one of these.
     only: Vec<String>,
@@ -149,6 +158,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         runs: 100,
         idle_minutes: 60,
         gap_seconds: 0,
+        full_screen: false,
         snipping_tool: false,
         only: Vec::new(),
         no_recorder: false,
@@ -216,6 +226,11 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                     .parse()
                     .map_err(|_| "--gap-seconds takes a whole number of seconds")?;
             }
+            "--region" => match value.as_str() {
+                "full" => args.full_screen = true,
+                "selection" => args.full_screen = false,
+                _ => return Err("--region takes full or selection".to_owned()),
+            },
             "--tool" => match value.as_str() {
                 "snip" => args.snipping_tool = false,
                 "snipping-tool" => args.snipping_tool = true,
@@ -2108,12 +2123,29 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         ));
     }
     let ctx = Ctx::new(args)?;
-    ctx.write_settings("rectangle", false)?;
+    if args.full_screen {
+        if args.snipping_tool {
+            return Err("--region full measures Facet only".to_owned());
+        }
+        // PrtScn takes the whole screen at once and the file is saved, as by default.
+        ctx.write_settings_with("rectangle", false, true, true)?;
+    } else {
+        ctx.write_settings("rectangle", false)?;
+    }
     let pattern = ctx.start_pattern(&[])?;
     let snip = if args.snipping_tool {
         None
     } else {
         Some(ctx.start_snip()?)
+    };
+    let snip = match snip {
+        Some(s) if args.full_screen => {
+            let result = full_screen_runs(args, &ctx, s.pid());
+            drop(pattern);
+            ctx.stop_snip(s);
+            return result;
+        }
+        other => other,
     };
 
     let primary = ctx.primary().clone();
@@ -2260,6 +2292,131 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
     Ok((text, missed == 0))
 }
 
+/// The line Core logs once a capture's toast and card have shown, with `read_ms` and
+/// `copy_ms`.
+const AFTER_CONFIRM: &[&str] = &["capture: after confirm"];
+
+/// The number after `key=` in a log line (tracing writes `key=1.25`), if any.
+fn log_number(line: &str, key: &str) -> Option<f64> {
+    let at = line.find(&format!(" {key}="))? + key.len() + 2;
+    let rest = &line[at..];
+    let end = rest.find([' ', ',']).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// `bench --region full`: `args.runs` plain PrtScn presses over the pattern, each taking
+/// the whole screen at once and saving it. The result text and whether every press made
+/// a picture on the clipboard.
+fn full_screen_runs(args: &Args, ctx: &Ctx, pid: u32) -> Result<(String, bool), String> {
+    let header = sys::header();
+    let (mut clip_ms, mut saved_ms, mut read_ms, mut copy_ms) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut missed = 0u32;
+    let p = ctx.primary().bounds;
+    for run in 1..=args.runs {
+        sys::wait_for(Duration::from_secs(15), || {
+            ["snip-overlay", "snip.toast", "snip.preview"]
+                .iter()
+                .all(|class| !sys::any_visible(pid, class))
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_secs(u64::from(args.gap_seconds)));
+        clean_screenshots(&ctx.shots);
+        sys::empty_clipboard();
+        let seq0 = sys::clipboard_sequence();
+        let delivered = ctx.log.count(AFTER_CONFIRM);
+        sys::move_to(p.left + 100, p.top + 100);
+        std::thread::sleep(Duration::from_millis(50));
+        ctx.ready_to_trigger()?;
+        let t0 = ctx.clock.now();
+        if !sys::press_print_screen() {
+            return Err("the key press was refused".to_owned());
+        }
+        let (mut clip, mut saved) = (None, None);
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut looked = Instant::now();
+        while Instant::now() < end && (clip.is_none() || saved.is_none()) {
+            if clip.is_none() && sys::clipboard_sequence() != seq0 && sys::clipboard_has_bitmap() {
+                clip = Some(ctx.clock.now());
+            }
+            // The folder at most once a millisecond: the file appears under its name only
+            // once written (a temporary file renamed).
+            if saved.is_none() && looked.elapsed() >= Duration::from_millis(1) {
+                looked = Instant::now();
+                let done = list_files(&ctx.shots).iter().any(|f| {
+                    f.file_name()
+                        .is_some_and(|n| is_screenshot_name(&n.to_string_lossy(), "png"))
+                });
+                if done {
+                    saved = Some(ctx.clock.now());
+                }
+            }
+            std::thread::yield_now();
+        }
+        let c = clip.map(|t| ctx.clock.ms(t0, t));
+        let s = saved.map(|t| ctx.clock.ms(t0, t));
+        let line = ctx
+            .log
+            .wait_for_more(AFTER_CONFIRM, delivered, Duration::from_secs(3))
+            .ok();
+        let r = line.as_deref().and_then(|l| log_number(l, "read_ms"));
+        let k = line.as_deref().and_then(|l| log_number(l, "copy_ms"));
+        let show = |v: Option<f64>| v.map_or("none".to_owned(), |v| format!("{v:.2}"));
+        println!(
+            "run={run} clipboard_ms={} saved_ms={} read_ms={} copy_ms={}",
+            show(c),
+            show(s),
+            show(r),
+            show(k)
+        );
+        match c {
+            Some(c) => clip_ms.push(c),
+            None => missed += 1,
+        }
+        saved_ms.extend(s);
+        read_ms.extend(r);
+        copy_ms.extend(k);
+    }
+    clean_screenshots(&ctx.shots);
+    let stat = |name: &str, v: &[f64]| match median_p95(v) {
+        Some((m, p95)) => format!("{name} median={m:.2} p95={p95:.2} n={}", v.len()),
+        None => format!("{name} no values"),
+    };
+    let vb = ctx.virtual_bounds();
+    let mut lines = vec![
+        header,
+        format!(
+            "tool=snip runs={} monitors={} gap_s={} region=full width={} height={}",
+            args.runs,
+            ctx.layout.monitors().len(),
+            args.gap_seconds,
+            vb.width(),
+            vb.height()
+        ),
+        format!(
+            "{} missed={missed}",
+            stat("confirm_to_clipboard_ms", &clip_ms)
+        ),
+        stat("confirm_to_saved_ms", &saved_ms),
+        stat("read_ms", &read_ms),
+        stat("copy_ms", &copy_ms),
+    ];
+    match sys::peak_private(pid) {
+        Some((now, peak)) => {
+            let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+            lines.push(format!(
+                "private_mb now={:.1} peak={:.1}",
+                mb(now),
+                mb(peak)
+            ));
+        }
+        None => lines.push("private_mb the process cannot be read".to_owned()),
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    Ok((text, missed == 0))
+}
+
 /// Private bytes and CPU time of `pid` once a minute for `minutes`.
 fn idle(pid: u32, minutes: u32) -> Vec<String> {
     let mut lines = Vec::new();
@@ -2328,6 +2485,23 @@ fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_region_full_or_selection_and_log_numbers() {
+        let parse = |extra: &[&str]| {
+            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
+            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
+        };
+        assert!(!parse(&[]).unwrap().full_screen);
+        assert!(parse(&["--region", "full"]).unwrap().full_screen);
+        assert!(!parse(&["--region", "selection"]).unwrap().full_screen);
+        assert!(parse(&["--region", "half"]).is_err());
+        let line = "2026-12-10T10:00:00.000Z  INFO snip_core::app: read_ms=7.25 copy_ms=3.5 \
+                    toast_at_ms=12.0 over_fade=false capture: after confirm";
+        assert_eq!(log_number(line, "read_ms"), Some(7.25));
+        assert_eq!(log_number(line, "copy_ms"), Some(3.5));
+        assert_eq!(log_number(line, "card_ms"), None);
+    }
 
     #[test]
     fn bench_takes_a_gap_in_whole_seconds_and_has_none_by_default() {

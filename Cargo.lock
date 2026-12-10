@@ -4982,6 +4982,7 @@ dependencies = [
 name = "snip-output"
 version = "0.3.0"
 dependencies = [
+ "flate2",
  "png",
  "proptest",
  "snip-geometry",

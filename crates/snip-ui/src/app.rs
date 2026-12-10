@@ -183,8 +183,12 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
     let linger = linger_from_env();
     measure::stamp("app_start");
     let app = gpui_platform::application();
-    // Warming up opens no window, so the GPU waits for the first one.
-    let app = if ask == Ask::Warm {
+    // A warm start (the tray menu opened) makes the GPU's device now, so the click that
+    // follows within WARM_LINGER opens its window without making one; it is let go once a
+    // window has opened and closed, or the program ends with the count.
+    // `SNIP_UI_WARM_HEADLESS=1` starts headless as before, for an A/B of the open.
+    let warm_headless = ask == Ask::Warm && warm_starts_headless();
+    let app = if warm_headless {
         app.with_windowing(WindowingRequest::Headless)
     } else {
         app
@@ -196,7 +200,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         let reads = ahead.join();
         theme::apply(reads.theme, cx);
         measure::stamp("theme_applied");
-        install(reads.theme, reads.core, linger, ask != Ask::Warm, cx);
+        install(reads.theme, reads.core, linger, !warm_headless, cx);
         // The colour watch starts off this thread, so the first window does not wait for
         // it (its first start takes a few milliseconds). As before, a change between the
         // theme's read and the watch's start is seen only at the next one (dark and light
@@ -204,7 +208,8 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         let watch = cx.background_spawn(async move { watch_colours(tx) });
         match ask {
             Ask::Open(open) => show(open, measure, reads.settings, cx),
-            Ask::Warm => go_idle(WARM_LINGER, cx),
+            // The GPU stays for the count: the window it is warm for may come any moment.
+            Ask::Warm => count_down(WARM_LINGER, cx),
         }
         cx.spawn(async move |cx| {
             // Kept, and so watching, for as long as the program runs.
@@ -246,6 +251,12 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         })
         .detach();
     });
+}
+
+/// `SNIP_UI_WARM_HEADLESS=1`: a warm start waits headless for its first window, which then
+/// makes the GPU's device after the click (the behaviour before 2026-12-10).
+fn warm_starts_headless() -> bool {
+    std::env::var("SNIP_UI_WARM_HEADLESS").is_ok_and(|v| v.trim() == "1")
 }
 
 /// `SNIP_UI_LINGER_MS`, else [`LINGER`].
@@ -300,6 +311,15 @@ fn go_idle(after: Duration, cx: &mut App) {
                 }
             })
             .detach();
+    }
+    count_down(after, cx);
+}
+
+/// Ends the program `after` this unless a window is asked for meanwhile ([`wake`]); the GPU
+/// is left as it is.
+fn count_down(after: Duration, cx: &mut App) {
+    if !cx.windows().is_empty() || cx.global::<State>().ending {
+        return;
     }
     let count = cx.spawn(async move |cx| {
         cx.background_executor().timer(after).await;
@@ -805,6 +825,26 @@ mod tests {
             ..Theme::standard(true, [0x00, 0x78, 0xd4])
         };
         assert_eq!(window_backdrop(hc), WindowBackgroundAppearance::Opaque);
+    }
+
+    #[gpui::test]
+    fn a_warm_start_keeps_the_gpu_for_its_count(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(theme_from_system(), test_core(), STAY, true, cx);
+            count_down(WARM_LINGER, cx);
+        });
+        assert_eq!(
+            state(cx),
+            (true, true, false),
+            "the device is kept, waiting"
+        );
+        // A window asked for now finds the GPU there: nothing to wait for.
+        assert!(cx.update(wake).is_none());
+        assert_eq!(state(cx), (true, false, false));
+        cx.update(|cx| count_down(WARM_LINGER, cx));
+        cx.executor().advance_clock(WARM_LINGER);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (true, true, true), "no window came: it leaves");
     }
 
     #[gpui::test]
