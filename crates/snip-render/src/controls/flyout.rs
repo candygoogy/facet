@@ -6,14 +6,15 @@
 //! Layout is pure and final from the first frame; opening only changes painting.
 
 use snip_draw::{BLUR_STRENGTHS, BlurToolLook, Color, PALETTE, ShapeKind, Style, TRANSPARENT};
+use snip_geometry::design::{keycap, menu};
 use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
-use super::capture_bar::{CHEVRON, new_control};
+use super::capture_bar::{CHEVRON, menu_keys, new_control};
 use super::looks::thumb_centre_dip;
 use super::motion::{FLYOUT_SLIDE_DIP, Motion};
 use super::paint::{
-    SWITCH_TRACK_DIP, SliderParts, SwitchLook, fade, focus_ring_around, glyph, mix, paint_slider,
-    paint_switch, panel, theme,
+    SWITCH_TRACK_DIP, SliderParts, SwitchLook, fade, focus_ring_around, glyph, mix, paint_keycaps,
+    paint_slider, paint_switch, panel, theme,
 };
 use super::slider::Slider;
 use super::{Control, ControlId, ControlState, TextMenuItem};
@@ -446,7 +447,12 @@ pub fn flyout(
                     (ControlId::MoreSettings, true),
                 ],
             };
-            let w = px(MENU_WIDTH);
+            // The menus with keys are wider, so each label keeps its room before them.
+            let w = px(match kind {
+                FlyoutKind::More { .. } => menu::MORE_WIDTH,
+                FlyoutKind::Context { .. } | FlyoutKind::TextMenu { .. } => menu::CONTEXT_WIDTH,
+                _ => MENU_WIDTH,
+            });
             let mut y = px(MENU_PAD);
             if kind == FlyoutKind::Zoom {
                 y = f.zoom_slider(w, px);
@@ -1439,6 +1445,17 @@ impl FlyoutPainting<'_> {
             &self.text(14.0, 400, TextAlign::Start),
             ink,
         );
+        let keys = menu_keys(c.id);
+        if !keys.is_empty() {
+            let (dark, scale) = (self.dark, self.f.scale_percent);
+            let paint = |p: &mut Painter<'_>| paint_keycaps(p, keys, r, dark, scale);
+            // A disabled row's keys dim as the tray's do while the shortcuts are paused.
+            if c.state == ControlState::Disabled {
+                p.opacity_within(r, keycap::PAUSED, paint);
+            } else {
+                paint(p);
+            }
+        }
         self.focus_ring(p, c, radius);
     }
 }

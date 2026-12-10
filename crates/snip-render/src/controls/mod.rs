@@ -35,7 +35,7 @@ mod tooltip;
 mod tray_menu;
 
 pub use capture_bar::{
-    capture_bar, color_picker_bar, color_picker_bar_for, extractor_bar, selection_strip,
+    capture_bar, color_picker_bar, color_picker_bar_for, extractor_bar, menu_keys, selection_strip,
 };
 pub(crate) use chip::paint_chip_in;
 pub use chip::{Chip, chip_tooltip, paint_chip, paint_chip_with, place_qr_row, qr_chip};

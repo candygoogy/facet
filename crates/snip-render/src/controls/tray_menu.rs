@@ -23,8 +23,8 @@ use super::ControlState;
 use super::flyout::{slider_parts, thumb_centre_px};
 use super::looks::thumb_centre_dip;
 use super::paint::{
-    SWITCH_TRACK_DIP, SwitchLook, acrylic_layers, fade, glyph, keycap_width,
-    mix as mix_premultiplied, paint_keycap, paint_slider, paint_switch, theme,
+    SWITCH_TRACK_DIP, SwitchLook, acrylic_layers, fade, glyph, mix as mix_premultiplied,
+    paint_keycaps, paint_slider, paint_switch, theme,
 };
 use super::slider::Slider;
 use crate::controls::preview::Surface;
@@ -217,7 +217,7 @@ const ROW_RADIUS: f32 = menu::ROW_RADIUS;
 const RADIUS: f32 = menu::RADIUS;
 const ITEM_ICON: (f32, f32) = menu::ICON;
 const ITEM_LABEL: f32 = menu::LABEL;
-/// The keycaps' right inset.
+/// The right inset of the keycaps and the opacity row's value.
 const CAPS_INSET: f32 = menu::RIGHT;
 /// The switch, as the overlay's switch rows have it ([`paint_switch`]).
 const SWITCH: (f32, f32) = SWITCH_TRACK_DIP;
@@ -888,30 +888,6 @@ fn paint_opacity(p: &mut Painter<'_>, view: &TrayMenuView<'_>, r: RectF, ink: [u
     };
     let percent = m.content.pin_opacity.unwrap_or(100);
     p.text(&format!("{percent}%"), value, &style, ink);
-}
-
-/// The keycaps of `keys`, right-aligned in the row `r`: flat keys with a lip, never buttons.
-fn paint_keycaps(p: &mut Painter<'_>, keys: &[String], r: RectF, dark: bool, scale: u32) {
-    let k = keycap::SMALL;
-    let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let widths: Vec<f32> = keys
-        .iter()
-        .map(|key| keycap_width(p, key, &k, scale))
-        .collect();
-    let total: f32 = widths.iter().sum::<f32>() + px(keycap::GAP) * (keys.len() as f32 - 1.0);
-    let h = px(k.height);
-    let top = ((r.top + r.bottom - h) / 2.0).round();
-    let mut left = r.right - px(CAPS_INSET) - total;
-    for (key, w) in keys.iter().zip(widths) {
-        let cap = RectF {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        };
-        paint_keycap(p, key, cap, &k, dark, scale);
-        left += w + px(keycap::GAP);
-    }
 }
 
 /// `a` to `b` by `t`, each channel.

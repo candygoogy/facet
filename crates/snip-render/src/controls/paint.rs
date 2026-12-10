@@ -5,7 +5,7 @@
 //! "Transparency effects" off, or with nothing under them, they are the acrylic's tint,
 //! opaque.
 
-use snip_geometry::design::keycap;
+use snip_geometry::design::{keycap, menu};
 use snip_geometry::{PointF, Rect, RectF, dip_to_px};
 
 use super::capture_bar::{CHEVRON, RECORD_LABEL, START_LABEL};
@@ -1980,6 +1980,37 @@ pub(crate) fn keycap_style(k: &keycap::Cap, scale: u32) -> TextStyle {
 pub(crate) fn keycap_width(p: &mut Painter<'_>, key: &str, k: &keycap::Cap, scale: u32) -> f32 {
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     (p.text_width(key, &keycap_style(k, scale)).ceil() + 2.0 * px(k.pad)).max(px(k.min_width))
+}
+
+/// The small keycaps of `keys` ([`keycap::SMALL`]), right-aligned in the menu row `r` at
+/// the row's right inset ([`menu::RIGHT`]): every menu's keys, the tray's as the editor's.
+pub(crate) fn paint_keycaps<S: AsRef<str>>(
+    p: &mut Painter<'_>,
+    keys: &[S],
+    r: RectF,
+    dark: bool,
+    scale: u32,
+) {
+    let k = keycap::SMALL;
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let widths: Vec<f32> = keys
+        .iter()
+        .map(|key| keycap_width(p, key.as_ref(), &k, scale))
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + px(keycap::GAP) * (keys.len() as f32 - 1.0);
+    let h = px(k.height);
+    let top = ((r.top + r.bottom - h) / 2.0).round();
+    let mut left = r.right - px(menu::RIGHT) - total;
+    for (key, w) in keys.iter().zip(widths) {
+        let cap = RectF {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        paint_keycap(p, key.as_ref(), cap, &k, dark, scale);
+        left += w + px(keycap::GAP);
+    }
 }
 
 /// One keycap of size `k` holding `key` in `cap` ([`keycap_width`] wide, `k.height` high),

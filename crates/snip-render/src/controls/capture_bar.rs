@@ -207,6 +207,21 @@ fn face(id: ControlId) -> (&'static str, char) {
     }
 }
 
+/// The keys of menu item `id`, one keycap each, shown at the right of its row: the editor's
+/// "..." and right-click menus and the text menu, as the tray menu shows its own. Empty
+/// for an item without a key. Only keys that do the item's work where its menu opens.
+pub fn menu_keys(id: ControlId) -> &'static [&'static str] {
+    match id {
+        ControlId::MenuCopy | ControlId::TextMenu(TextMenuItem::CopyText) => &["Ctrl", "C"],
+        ControlId::MenuSaveAs => &["Ctrl", "S"],
+        ControlId::MenuUndo => &["Ctrl", "Z"],
+        ControlId::MenuRedo => &["Ctrl", "Y"],
+        ControlId::MorePin => &["Ctrl", "T"],
+        ControlId::TextMenu(TextMenuItem::SelectAll) => &["Ctrl", "A"],
+        _ => &[],
+    }
+}
+
 /// Pause, on the record bar while recording.
 pub(crate) const PAUSE_GLYPH: char = '\u{E769}';
 /// The label on the Start button (`StartLabel`); its tooltip is the control's.

@@ -10,8 +10,8 @@ use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
     Backend, Bar, ColorFormat, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
     TextTools, ToolbarKind, assert_picture, command_row, command_row_dividers,
-    command_row_min_width, crop_toolbar, flyout, markup_toolbar, paint_canvas, paint_command_row,
-    paint_crop, paint_flyout, paint_picture_edge,
+    command_row_min_width, crop_toolbar, flyout, markup_toolbar, menu_keys, paint_canvas,
+    paint_command_row, paint_crop, paint_flyout, paint_picture_edge,
 };
 
 fn editor_bar(scale: u32) -> Bar {
@@ -183,6 +183,57 @@ fn right_click_menu_items_follow_what_can_be_done() {
             .tooltip,
         "Copy"
     );
+}
+
+/// The menus show the keys that do their items' work, as the tray menu does, and are wide
+/// enough for them: the right-click menus 216 DIP, the "..." menu 240.
+#[test]
+fn menus_show_their_keys() {
+    let style = default_style();
+    let (anchor, bounds) = (rect(300, 200, 301, 201), rect(0, 0, 1000, 800));
+    let keys = |kind| {
+        let f = flyout(kind, anchor, bounds, 100, &style);
+        let keys: Vec<_> = f.controls.iter().map(|c| (c.id, menu_keys(c.id))).collect();
+        (f.rect.right - f.rect.left, keys)
+    };
+    let context = FlyoutKind::Context {
+        delete: true,
+        undo: true,
+        redo: true,
+    };
+    let none: &[&str] = &[];
+    assert_eq!(
+        keys(context),
+        (
+            216,
+            vec![
+                (ControlId::MenuCopy, &["Ctrl", "C"][..]),
+                (ControlId::MenuSaveAs, &["Ctrl", "S"][..]),
+                (ControlId::MenuDelete, none),
+                (ControlId::MenuUndo, &["Ctrl", "Z"][..]),
+                (ControlId::MenuRedo, &["Ctrl", "Y"][..]),
+            ]
+        )
+    );
+    // Ctrl+S is Save as, so "Save" has no key; Pin to screen is Ctrl+T.
+    assert_eq!(
+        keys(FlyoutKind::More { save: true }),
+        (
+            240,
+            vec![
+                (ControlId::MoreSave, none),
+                (ControlId::MorePin, &["Ctrl", "T"][..]),
+                (ControlId::MoreFolder, none),
+                (ControlId::MoreSettings, none),
+            ]
+        )
+    );
+    let (width, text) = keys(FlyoutKind::TextMenu {
+        on_redaction: false,
+    });
+    assert_eq!(width, 216);
+    assert_eq!(text[0].1, ["Ctrl", "C"]);
+    assert_eq!(text[1].1, ["Ctrl", "A"]);
 }
 
 /// The editor's client area at 100 %: Mica stands in as a flat colour; the command row,
