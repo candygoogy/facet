@@ -174,6 +174,9 @@ pub struct Screenshots {
     /// Land selection edges on nearby window or image borders while dragging slowly or on
     /// release; hold Ctrl to place by hand. Default off.
     pub magnetic_edges: bool,
+    /// What a hover in Rectangle mode lights and a click takes: windows, their child windows
+    /// and UI Automation parts (the default), windows and child windows only, or nothing.
+    pub rectangle_zones: RectangleZones,
 }
 
 impl Default for Screenshots {
@@ -200,6 +203,7 @@ impl Default for Screenshots {
             last_tool: ToolName::Select,
             unified_overlay: false,
             magnetic_edges: false,
+            rectangle_zones: RectangleZones::Parts,
         }
     }
 }
@@ -406,6 +410,51 @@ impl PickerCopyFormat {
             PickerCopyFormat::Hex => "hex",
             PickerCopyFormat::Rgb => "rgb",
         }
+    }
+}
+
+/// What Rectangle mode offers under the pointer, written `parts`, `windows` or `off`.
+///
+/// An unknown word reads as the default, so a file from a later version still opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RectangleZones {
+    /// Windows, child windows and the UI Automation parts of the window under the pointer.
+    #[default]
+    Parts,
+    /// Windows and child windows only.
+    Windows,
+    /// No zones: Rectangle mode only draws.
+    Off,
+}
+
+impl RectangleZones {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RectangleZones::Parts => "parts",
+            RectangleZones::Windows => "windows",
+            RectangleZones::Off => "off",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RectangleZones {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = RectangleZones;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("`parts`, `windows` or `off`")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<RectangleZones, E> {
+                Ok(match v {
+                    "windows" => RectangleZones::Windows,
+                    "off" => RectangleZones::Off,
+                    _ => RectangleZones::Parts,
+                })
+            }
+        }
+        d.deserialize_str(Visitor)
     }
 }
 
@@ -1123,6 +1172,34 @@ mod tests {
         let other = parse("[screenshots]\nmagnetic_edges = true\n").unwrap();
         assert!(!other.screenshots.unified_overlay);
         assert!(other.screenshots.magnetic_edges);
+    }
+
+    #[test]
+    fn rectangle_zones_defaults_to_parts_round_trips_and_reads_unknown_words_as_default() {
+        assert_eq!(
+            Settings::default().screenshots.rectangle_zones,
+            RectangleZones::Parts
+        );
+        assert_eq!(
+            parse("").unwrap().screenshots.rectangle_zones,
+            RectangleZones::Parts
+        );
+        for zones in [
+            RectangleZones::Parts,
+            RectangleZones::Windows,
+            RectangleZones::Off,
+        ] {
+            let mut s = Settings::default();
+            s.screenshots.rectangle_zones = zones;
+            let text = to_toml(&s);
+            assert!(
+                text.contains(&format!("rectangle_zones = \"{}\"", zones.as_str())),
+                "{text}"
+            );
+            assert_eq!(parse(&text), Ok(s));
+        }
+        let unknown = parse("[screenshots]\nrectangle_zones = \"elements\"\n").unwrap();
+        assert_eq!(unknown.screenshots.rectangle_zones, RectangleZones::Parts);
     }
 }
 
