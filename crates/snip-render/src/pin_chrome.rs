@@ -409,6 +409,9 @@ pub struct PinChrome {
     label: Fade,
     label_text: RefCell<String>,
     label_size: Cell<Size>,
+    /// The label's surface, painted again in place while a new text keeps its size (each
+    /// zoom or opacity notch changes the text).
+    label_surface: RefCell<Option<IDCompositionSurface>>,
     /// The pin's size, the margin and the scale the chrome is laid out for, and whether the
     /// button is the small one.
     pin: Cell<Size>,
@@ -543,6 +546,7 @@ impl Renderer {
             looks,
             label_text: RefCell::new(String::new()),
             label_size: Cell::new(Size::default()),
+            label_surface: RefCell::new(None),
             pin: Cell::new(Size::default()),
             margin: Cell::new(pin_chrome_margin(scale_percent)),
             scale: Cell::new(scale_percent),
@@ -1000,10 +1004,16 @@ impl PinChrome {
             w: (r.right + shadow).ceil() as u32,
             h: (r.bottom + shadow).ceil() as u32,
         };
+        let paint = |p: &mut Painter<'_>| paint_label(p, text, r, dark, scale);
+        let reuse = self.label_size.get() == size;
+        let surface = self.label_surface.borrow().clone();
+        if let Some(surface) = surface.filter(|_| reuse) {
+            return self.paint_into(renderer, &self.label.visual, &surface, size, paint);
+        }
         self.label_size.set(size);
-        self.paint_surface(renderer, &self.label.visual, size, |p| {
-            paint_label(p, text, r, dark, scale);
-        })?;
+        self.label_surface.replace(None);
+        let surface = self.paint_surface(renderer, &self.label.visual, size, paint)?;
+        self.label_surface.replace(Some(surface));
         Ok(())
     }
 }

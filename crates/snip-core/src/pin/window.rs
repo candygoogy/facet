@@ -37,15 +37,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetWindow,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_SIZEALL, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SC_CLOSE,
-    SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    IDC_SIZEALL, IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassExW, SC_CLOSE, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_NCHITTEST, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -166,10 +167,10 @@ impl PinWindow {
                 return Err(e);
             }
         };
-        let look = ChromeLook {
-            animate,
-            ..current_look()
-        };
+        // No window may have been there to hear a theme change: read the look afresh.
+        let fresh = read_look();
+        LOOK.set(Some(fresh));
+        let look = ChromeLook { animate, ..fresh };
         let chrome = make_chrome(renderer, &layer, hwnd, scale_of(hwnd), look)
             .inspect_err(|e| warn!("pin: cannot make its chrome ahead: {e}"))
             .ok();
@@ -363,13 +364,43 @@ pub(super) fn chrome_look(s: &PinState) -> ChromeLook {
     }
 }
 
-/// Windows' theme and accent now, animated.
+thread_local! {
+    /// Windows' theme and accent as last read ([`current_look`]): reading them makes a WinRT
+    /// `UISettings` and reads the registry, too slow for every pin and every zoom notch. Every
+    /// pin window hears the broadcasts that change them and forgets it ([`forget_look`]); a
+    /// window made afresh reads it again, as no window may have been there to hear them.
+    static LOOK: Cell<Option<ChromeLook>> = const { Cell::new(None) };
+}
+
+/// Windows' theme and accent now, animated: as last read, unless a broadcast said they may
+/// have changed since.
 fn current_look() -> ChromeLook {
+    if let Some(look) = LOOK.get() {
+        return look;
+    }
+    let look = read_look();
+    LOOK.set(Some(look));
+    look
+}
+
+/// Windows' theme and accent, read now, animated.
+fn read_look() -> ChromeLook {
     let dark = snip_win::is_dark_mode();
     ChromeLook {
         dark,
         accent: snip_win::accent_color_for_theme(dark),
         animate: true,
+    }
+}
+
+/// A window of ours heard `msg`: after one that may change Windows' theme or accent the look
+/// is read again when next needed. (The overlay drops its own cache on the same messages.)
+fn forget_look(msg: u32) {
+    if matches!(
+        msg,
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED
+    ) {
+        LOOK.set(None);
     }
 }
 
@@ -499,16 +530,28 @@ extern "system" fn chrome_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Shows the chrome window round the pin at `pin` (its window rect), `margin` larger each
 /// side, without taking the focus: just above the pin, as its owner keeps it.
 pub(super) fn show_chrome_at(chrome: HWND, pin: Rect, margin: i32, show: bool) {
+    let rect = Rect {
+        left: pin.left - margin,
+        top: pin.top - margin,
+        right: pin.right + margin,
+        bottom: pin.bottom + margin,
+    };
+    // Already there and shown (or hidden) as asked, as at each hover and zoom notch once the
+    // pin has moved it along: no window call.
+    // SAFETY: a plain query of our window.
+    if window_rect(chrome) == rect && unsafe { IsWindowVisible(chrome) }.as_bool() == show {
+        return;
+    }
     let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
     // SAFETY: our window; plain values.
     let _ = unsafe {
         SetWindowPos(
             chrome,
             None,
-            pin.left - margin,
-            pin.top - margin,
-            pin.width() as i32 + 2 * margin,
-            pin.height() as i32 + 2 * margin,
+            rect.left,
+            rect.top,
+            rect.width() as i32,
+            rect.height() as i32,
             SWP_NOACTIVATE | SWP_NOZORDER | visibility,
         )
     };
@@ -598,6 +641,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     // SAFETY: GWLP_USERDATA holds the pointer `PinWindow::new` stored, alive until
     // WM_NCDESTROY takes it back; zero before.
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PinState;
+    forget_look(msg);
     if msg == WM_NCDESTROY {
         if !raw.is_null() {
             // SAFETY: the pointer from `Rc::into_raw`, alive until taken back just below.
@@ -969,13 +1013,19 @@ pub(super) fn lowest_of(hwnds: &[HWND]) -> Option<HWND> {
         // Is any other one below `h`? Walk down from `h`.
         let mut next = h;
         let mut other_below = false;
-        // The topmost band is short; the walk stops there in practice.
+        // Pins are topmost, and every topmost window is above every other: the walk stops at
+        // the first window that is not topmost, so it covers the short topmost band only.
         for _ in 0..4096 {
             // SAFETY: a plain query; a gone window ends the walk.
             match unsafe { GetWindow(next, GW_HWNDNEXT) } {
                 Ok(n) if !n.is_invalid() => {
                     if hwnds.contains(&n) {
                         other_below = true;
+                        break;
+                    }
+                    // SAFETY: a plain query of a window's style.
+                    let ex = unsafe { GetWindowLongPtrW(n, GWL_EXSTYLE) } as u32;
+                    if ex & WS_EX_TOPMOST.0 == 0 {
                         break;
                     }
                     next = n;

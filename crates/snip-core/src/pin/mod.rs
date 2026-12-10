@@ -363,9 +363,18 @@ impl PinManager {
     /// and close button fade in while it is hovered.
     pub fn show_chrome(&self, renderer: &Renderer, id: PinId) {
         let Some(p) = self.find(id) else { return };
+        if self.lay_out_chrome(renderer, p) {
+            p.window.state.commit("its chrome");
+        }
+    }
+
+    /// [`PinManager::show_chrome`] up to its commit, which the caller makes (with what it
+    /// changes next). False when there is no chrome to show: the pin is closing, or its
+    /// chrome could not be made.
+    fn lay_out_chrome(&self, renderer: &Renderer, p: &Pin) -> bool {
         let s = &p.window.state;
         if s.closing.get() {
-            return;
+            return false;
         }
         let pin_hwnd = p.window.hwnd;
         let scale = window::scale_of(pin_hwnd);
@@ -376,13 +385,15 @@ impl PinManager {
                 Ok(c) => *s.chrome.borrow_mut() = Some(c),
                 Err(e) => {
                     warn!("pin: cannot make its chrome: {e}");
-                    return;
+                    return false;
                 }
             }
         }
         {
             let chrome = s.chrome.borrow();
-            let Some(c) = chrome.as_ref() else { return };
+            let Some(c) = chrome.as_ref() else {
+                return false;
+            };
             if let Err(e) = c.layer.layout(Some(renderer), rect.size(), scale, look) {
                 warn!("pin: cannot lay out its chrome: {e}");
             }
@@ -391,17 +402,17 @@ impl PinManager {
             window::show_chrome_at(c.hwnd, rect, margin, self.options.show);
         }
         window::sync_chrome(s);
-        s.commit("its chrome");
+        true
     }
 
     /// Shows `text` in the pin's label (its zoom, its opacity), under it or, near the
     /// bottom of its monitor, inside its bottom edge; it holds a moment and fades.
     pub fn show_label(&self, renderer: &Renderer, id: PinId, text: &str) {
         let Some(p) = self.find(id) else { return };
-        if p.window.state.closing.get() {
+        // The chrome and the label in one commit (the label's).
+        if !self.lay_out_chrome(renderer, p) {
             return;
         }
-        self.show_chrome(renderer, id);
         let s = &p.window.state;
         let chrome = s.chrome.borrow();
         let Some(c) = chrome.as_ref() else { return };
