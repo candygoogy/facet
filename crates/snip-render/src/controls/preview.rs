@@ -196,7 +196,7 @@ pub const SAVE_ELSEWHERE: &str = "Save elsewhere";
 pub const CLIP_SAVED_TITLE: &str = "Screen recording saved";
 /// Its line.
 pub const CLIP_SAVED_LINE: &str =
-    "Screen recordings are automatically saved to your Screen Recordings folder";
+    "Screen recordings are automatically saved to your Screen Recordings folder.";
 /// A recording's title when auto-save is off and the clip was copied to the clipboard
 /// instead: Snipping Tool's screenshot wording (`ToastFirstLine`) for a recording.
 pub const CLIP_COPIED_TITLE: &str = "Screen recording copied to clipboard";
@@ -225,7 +225,7 @@ const MAX_MESSAGE_LINES: u8 = 4;
 /// DIPs holds 40 to 42, as the pictures of all of Core's messages showed).
 const MESSAGE_LINE_CHARS: usize = 40;
 /// Snipping Tool's `ToastImageDescription`: what the notification's picture is.
-pub const PICTURE_DESCRIPTION: &str = "Snipped screen area";
+pub const PICTURE_DESCRIPTION: &str = "Captured screen area";
 /// The close button's name for Narrator: Snipping Tool's close button
 /// (`CloseScreenshotOverlayToolbarAutomationName`).
 pub const CLOSE_NAME: &str = "Close";
@@ -310,7 +310,7 @@ fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
         // Snipping Tool's `ErrorCopyToClipboard`.
         PreviewNote::CopyFailed => Content {
             status: Status::Caution,
-            title: "Couldn\u{2019}t copy that image.",
+            title: "Couldn\u{2019}t copy that image",
             message: saved_line(auto_save),
             message_lines: 1,
         },
@@ -1817,7 +1817,7 @@ mod tests {
                 true
             ),
             "Screen recording saved. Screen recordings are automatically saved to your Screen \
-             Recordings folder"
+             Recordings folder."
         );
         // Auto-save off: the clip was copied, not saved.
         assert_eq!(

@@ -561,7 +561,7 @@ fn key_status(m: &Model) -> (bool, &'static str) {
     }
     match m.paused {
         None => (true, "Checking\u{2026}"),
-        Some(true) => (false, "Paused until resumed in General"),
+        Some(true) => (false, "Paused"),
         Some(false)
             if Some(shortcut) == Which::Screenshot.default_shortcut()
                 && s.shortcuts.always_win_shift_s
@@ -1031,8 +1031,8 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
 /// "Always use this tool for Win+Shift+S", with where it stands and, when Windows needs
 /// the user, a button to Default apps.
 fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
-    let title = "Always use this tool for Win+Shift+S";
-    let explain = "Open Facet with Win+Shift+S over administrator windows";
+    let title = "Always use this tool for Win + Shift + S";
+    let explain = "Open Facet with Win + Shift + S over administrator windows";
     let on = m.settings().shortcuts.always_win_shift_s;
     // Until first run is done Core changes no Windows setting: the switch waits for the
     // setup, and no step in Windows is asked for meanwhile.

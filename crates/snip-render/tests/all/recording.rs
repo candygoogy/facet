@@ -180,7 +180,7 @@ fn capture_bar_video_side_and_start() {
     assert_eq!(tip(&bar, ModeMenu), "Recording area");
     assert_eq!(tip(&bar, Close), "Cancel recording (Esc)");
     let photo = capture_bar(&m, Mode::Rectangle, true, true, false, false);
-    assert_eq!(tip(&photo, ModeMenu), "Snipping area");
+    assert_eq!(tip(&photo, ModeMenu), "Screenshot area");
     assert_eq!(tip(&photo, Close), "Close (Esc)");
 
     // Start sits where the Quick markup toolbar would, 8 DIPs under the selection.

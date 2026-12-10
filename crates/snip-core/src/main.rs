@@ -615,7 +615,7 @@ fn wait_for_switch(on: bool) {
 /// that ran this launch.
 fn print_switch() {
     let status = screenclip::status(system_store().as_ref());
-    print_to_console(&format!("Always use Facet for Win+Shift+S: {status}\n"));
+    print_to_console(&format!("Always use Facet for Win + Shift + S: {status}\n"));
 }
 
 fn message(text: &str) {

@@ -1,7 +1,7 @@
 //! snip's own menu for the notification-area icon: the overlay's menu look in a window of its
 //! own, its numbers shared with the windows' menus ([`snip_geometry::design::menu`]). A
 //! header with the app's icon, its name over the switch's state ("Shortcuts on" or
-//! "Shortcuts paused") and the shortcuts' switch, then New screenshot, New recording (only
+//! "Shortcuts are paused") and the shortcuts' switch, then New screenshot, New recording (only
 //! once recording exists) and Text extractor (only with text recognition on), each with its
 //! keys as small flat keycaps, dimmed while paused; then Open Facet, Settings and Quit.
 //!
@@ -236,9 +236,9 @@ pub const TRAY_MENU_TITLE: &str = "Facet";
 /// The header's second line: what the switch says now.
 pub fn tray_status_line(paused: bool) -> &'static str {
     if paused {
-        "Shortcuts paused"
+        "Shortcuts are paused"
     } else {
-        "Shortcuts on"
+        "Shortcuts are on"
     }
 }
 
@@ -645,7 +645,7 @@ pub struct TrayMenuView<'a> {
     /// Where the switch's knob is, 0.0 off to 1.0 on: it slides when the switch turns (and
     /// the keycaps brighten or dim with it).
     pub switch: f32,
-    /// The header's second line, 0.0 "Shortcuts paused" to 1.0 "Shortcuts on": they
+    /// The header's second line, 0.0 "Shortcuts are paused" to 1.0 "Shortcuts are on": they
     /// cross-fade when the switch turns.
     pub line: f32,
     /// The rows still blending out of an old look ([`TrayMenu::row_state`],
@@ -1025,8 +1025,8 @@ mod tests {
     /// T1: the header names what the switch does, in both states.
     #[test]
     fn the_header_says_whether_the_shortcuts_are_on() {
-        assert_eq!(tray_status_line(false), "Shortcuts on");
-        assert_eq!(tray_status_line(true), "Shortcuts paused");
+        assert_eq!(tray_status_line(false), "Shortcuts are on");
+        assert_eq!(tray_status_line(true), "Shortcuts are paused");
     }
 
     #[test]

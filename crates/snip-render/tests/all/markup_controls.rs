@@ -419,7 +419,7 @@ fn tooltip_texts_match_the_reference() {
     let cap = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let big = rect(-5000, -5000, 5000, 5000);
     let text = |bar: &Bar, id| tooltip_for(bar, id, big).unwrap().text;
-    assert_eq!(text(&cap, ControlId::ModeMenu), "Snipping area");
+    assert_eq!(text(&cap, ControlId::ModeMenu), "Screenshot area");
     assert_eq!(
         text(&cap, ControlId::QuickMarkup),
         "Quick mark-up (Ctrl + E)"
@@ -430,7 +430,7 @@ fn tooltip_texts_match_the_reference() {
     assert_eq!(text(&bar, ControlId::Redo), "Redo (Ctrl + Y)");
     assert_eq!(text(&bar, ControlId::Copy), "Copy (Ctrl + C)");
     assert_eq!(text(&bar, ControlId::Shapes), "Shapes");
-    assert_eq!(text(&bar, ControlId::Blur), "Blur (Ctrl+U)");
+    assert_eq!(text(&bar, ControlId::Blur), "Blur (Ctrl + U)");
     assert_eq!(text(&bar, ControlId::Select), "Select (Ctrl + W)");
 }
 

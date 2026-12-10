@@ -70,8 +70,8 @@ const TIMER_STAY: usize = 2;
 const TIMER_TIP: usize = 3;
 /// The window class.
 const CLASS: PCWSTR = w!("snip.preview");
-/// The window's name, read by Narrator: Snipping Tool's `ToastImageDescription`.
-const NAME: PCWSTR = w!("Snipped screen area");
+/// The window's name, read by Narrator: the notification picture's description.
+const NAME: PCWSTR = w!("Captured screen area");
 /// The name of a recording's card.
 const CLIP_NAME: PCWSTR = w!("Screen recording");
 

@@ -25,8 +25,9 @@ pub(crate) const CHEVRON: char = '\u{E70D}';
 /// The tooltip (for a menu item, the label) and icon of a control.
 fn face(id: ControlId) -> (&'static str, char) {
     match id {
-        // `snippingModeDropdown/ToolTipService/ToolTip`; the icon is the current mode's.
-        ControlId::ModeMenu => ("Snipping area", '\u{F407}'),
+        // `snippingModeDropdown/ToolTipService/ToolTip` says "Snipping area"; Facet says
+        // screenshot everywhere. The icon is the current mode's.
+        ControlId::ModeMenu => ("Screenshot area", '\u{F407}'),
         // `snippingModeRectangleDropDownOption/Text`; RectangularClipping.
         ControlId::ModeRectangle => ("Rectangle", '\u{F407}'),
         // `snippingModeWindowDropDownOption/Text`; WindowSnipping.
@@ -35,8 +36,8 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::ModeFullScreen => ("Full screen", '\u{E740}'),
         // `snippingModeFreeformDropDownOption/Text`; FreeFormClipping.
         ControlId::ModeFreeform => ("Freeform", '\u{F408}'),
-        // `SnipLabel`; Camera.
-        ControlId::Photo => ("Snip", '\u{E722}'),
+        // `SnipLabel` says "Snip"; Facet says screenshot everywhere. Camera.
+        ControlId::Photo => ("Screenshot", '\u{E722}'),
         // `RecordLabel`; Video.
         ControlId::Video => ("Record", '\u{E714}'),
         // `LiveAnnotationModeToolTip`; Edit.
@@ -91,7 +92,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::Swatch(i) => (super::toolbar::swatch_name(i), '\u{0}'),
         ControlId::Thickness => ("Thickness", '\u{0}'),
         // `BlurButtonTooltip`; PortraitBlur.
-        ControlId::Blur => ("Blur (Ctrl+U)", '\u{EABE}'),
+        ControlId::Blur => ("Blur (Ctrl + U)", '\u{EABE}'),
         // TODO(F7 observe): the two looks have no strings in the sheet. PortraitBlur and
         // GridViewSmall (small squares: blocks).
         ControlId::BlurLookBlur => ("Blur", '\u{EABE}'),

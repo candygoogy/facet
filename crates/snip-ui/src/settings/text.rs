@@ -58,9 +58,9 @@ fn summary(m: &Model, enabled: bool) -> AnyElement {
         .setting_selector("text.summary")
         .description(status)
         .child(
-            // `SettingLink_PrintScreenSettings`'s wording.
+            // The same verb as every link to Windows' settings.
             PushButton::new("language-settings")
-                .label("Change in Windows settings")
+                .label("Open Windows settings")
                 .trailing(glyph::OPEN_OUT)
                 .setting_selector("text.languages")
                 .on_click(|_, _, cx| {

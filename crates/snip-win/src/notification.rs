@@ -549,7 +549,7 @@ mod tests {
             launch: "open:abc:7",
             title: "Screenshot copied to clipboard",
             message: "Automatic save is turned off.",
-            image: Some((path, "Snipped screen area")),
+            image: Some((path, "Captured screen area")),
             buttons: &[("Mark up", "open:abc:7")],
         });
         assert_eq!(
@@ -557,7 +557,7 @@ mod tests {
             "<toast activationType=\"foreground\" launch=\"open:abc:7\"><visual>\
              <binding template=\"ToastGeneric\"><image placement=\"hero\" \
              src=\"file:///C:/Users/A%20B/AppData/Local/snip/notifications/1-7.png\" \
-             alt=\"Snipped screen area\"/><text>Screenshot copied to clipboard</text>\
+             alt=\"Captured screen area\"/><text>Screenshot copied to clipboard</text>\
              <text>Automatic save is turned off.</text></binding></visual><actions><action activationType=\"foreground\" \
              content=\"Mark up\" arguments=\"open:abc:7\"/></actions>\
              <audio silent=\"true\"/></toast>"

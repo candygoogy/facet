@@ -91,13 +91,13 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .description(m.combined_capture_description())
         .wrap_description()
         .into_any_element(),
-        SettingsCard::new("screenshots.mode.card", "Snipping area")
+        SettingsCard::new("screenshots.mode.card", "Screenshot area")
             .icon(glyph::SELECT_AREA)
             .description("Follows the mode you used last")
             .child(select_control(
                 model,
                 "screenshots.mode",
-                "Snipping area",
+                "Screenshot area",
                 &MODES,
                 sh.mode,
                 |s, v: ModeName| s.screenshots.mode = v,
