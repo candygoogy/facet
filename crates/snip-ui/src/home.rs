@@ -340,7 +340,8 @@ pub struct Home {
     down: bool,
     /// New or Record was pressed: the window is on its way out.
     leaving: bool,
-    /// Leaving has waited on Core longer than [`BUSY_AFTER`]: New says "Starting…".
+    /// Leaving, begun from New's own part, has waited on Core longer than [`BUSY_AFTER`]:
+    /// New says "Starting…" ([`Via::says_starting`]).
     busy: bool,
     /// The screenshot key as the settings hold it, when snip takes it ("Win+Shift+S").
     key: Option<SharedString>,
@@ -590,24 +591,33 @@ impl Home {
         DELAYS.get(self.delay_ix).map_or(0, |(s, _)| *s)
     }
 
-    /// New: a screenshot with the chosen mode and delay.
+    /// New (its own part, or Ctrl+N): a screenshot with the chosen mode and delay.
     fn capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_via(Via::New, window, cx);
+    }
+
+    /// New's options: New screenshot, as New does.
+    fn capture_from_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_via(Via::Options, window, cx);
+    }
+
+    fn capture_via(&mut self, via: Via, window: &mut Window, cx: &mut Context<Self>) {
         let request = Request::Capture {
             mode: self.mode,
             delay_seconds: self.delay_seconds(),
         };
-        self.leave(request, window, cx);
+        self.leave(request, via, window, cx);
     }
 
     /// New recording: a recording in the chosen mode.
     fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let request = Request::Record { mode: self.mode };
-        self.leave(request, window, cx);
+        self.leave(request, Via::Options, window, cx);
     }
 
     /// Text extractor.
     fn extract_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave(Request::TextExtractor, window, cx);
+        self.leave(Request::TextExtractor, Via::Options, window, cx);
     }
 
     /// Pin from clipboard: sent to Core (started if need be); the window stays, and the pin
@@ -637,23 +647,25 @@ impl Home {
     }
 
     /// Makes sure Core runs, then closes the window and sends `request` once it is gone.
-    /// Without Core the window stays and says so.
-    fn leave(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+    /// Without Core the window stays and says so. `via`: the control used.
+    fn leave(&mut self, request: Request, via: Via, window: &mut Window, cx: &mut Context<Self>) {
         if self.leaving {
             return;
         }
         self.leaving = true;
-        // A slow start says so on New; a quick one shows nothing.
-        cx.spawn(async move |home, cx| {
-            cx.background_executor().timer(BUSY_AFTER).await;
-            let _ = home.update(cx, |home, cx| {
-                if home.leaving {
-                    home.busy = true;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        // A slow start says so on New, when New was used; a quick one shows nothing.
+        if via.says_starting() {
+            cx.spawn(async move |home, cx| {
+                cx.background_executor().timer(BUSY_AFTER).await;
+                let _ = home.update(cx, |home, cx| {
+                    if home.leaving {
+                        home.busy = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         let core = Arc::clone(&self.core);
         let hide = Arc::clone(&self.hide);
         cx.spawn_in(window, async move |home, cx| {
@@ -1411,6 +1423,23 @@ type ActionRow<'a> = (
     Act,
 );
 
+/// The control a capture began from: New's own part (or Ctrl+N), or a row of New's
+/// options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    New,
+    Options,
+}
+
+impl Via {
+    /// Whether a slow start swaps New's "+ New" to "Starting…": only when New itself was
+    /// used. A row of New's options (New recording, Text extractor, New screenshot) has
+    /// closed with its menu; New never claims a start it did not begin.
+    fn says_starting(self) -> bool {
+        self == Via::New
+    }
+}
+
 /// New's options: New screenshot, New recording (while recording is on), Text extractor
 /// (while text recognition is on) and Pin from clipboard (while Pin to screen is on, greyed
 /// while the clipboard holds no picture), each with its keys, as the tray menu has them.
@@ -1422,7 +1451,7 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
             glyph::CAMERA,
             NEW_SCREENSHOT_SELECTOR,
             &offer.keys.screenshot,
-            Home::capture,
+            Home::capture_from_options,
         ),
         (
             offer.recording,
@@ -1589,7 +1618,15 @@ pub(crate) fn reach(core: &dyn CoreLink) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK_H, BLOCK_TOP_UNDER_BAR, HOME_HEIGHT, STAGE_H};
+    use super::{BLOCK_H, BLOCK_TOP_UNDER_BAR, HOME_HEIGHT, STAGE_H, Via};
+
+    /// "Starting…" belongs to New: a capture begun from a row of New's options leaves
+    /// "+ New" as it is however slowly Core starts.
+    #[test]
+    fn only_new_itself_says_starting() {
+        assert!(Via::New.says_starting());
+        assert!(!Via::Options.says_starting());
+    }
 
     #[test]
     fn stage_fits_hero_block_under_info_bar_at_default_height() {
