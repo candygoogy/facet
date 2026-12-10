@@ -665,10 +665,21 @@ pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
 
 /// Ctrl+wheel (or a touchpad pinch) moved `delta` units over the pin, with the pointer at
 /// `anchor`: it zooms by every unit ([`pin_zoom_wheel`]), so a smooth wheel or a pinch
-/// follows the hand and a notch is one step.
+/// follows the hand and a notch is one step. Where the zoom holds (at 10 % or 800 %, or in
+/// the stop at 100 %) the news comes all the same, so the label shows where it stands.
 fn wheel_zoom(hwnd: HWND, s: &PinState, delta: i32, anchor: Point) {
     let (zoom, held) = pin_zoom_wheel(s.zoom.get(), delta, s.zoom_held.get());
     s.zoom_held.set(held);
+    if zoom == s.zoom.get() {
+        if delta != 0 {
+            s.note(PinEvent::Zoomed {
+                id: s.id.get(),
+                zoom,
+                rect: window_rect(hwnd),
+            });
+        }
+        return;
+    }
     set_zoom(hwnd, s, zoom, anchor);
 }
 
@@ -1238,7 +1249,15 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 let (percent, rest) =
                     pin_opacity_wheel(s.opacity.get(), delta, s.opacity_rest.get());
                 s.opacity_rest.set(rest);
-                set_opacity(s, percent, false);
+                if percent == s.opacity.get() {
+                    // Held at 20 % or 100 % (or short of a percent): the label shows it.
+                    s.note(PinEvent::Opacity {
+                        id: s.id.get(),
+                        percent,
+                    });
+                } else {
+                    set_opacity(s, percent, false);
+                }
             } else if wp.0 & MK_CONTROL != 0 {
                 wheel_zoom(hwnd, s, delta, screen_point(lp));
             }

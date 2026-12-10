@@ -507,6 +507,35 @@ fn a_pin_fades_on_shift_wheel_and_thumb_wheel_and_resets_on_middle_click() {
     assert!(events.contains(&PinEvent::Opacity { id, percent: 100 }));
 }
 
+/// At a limit (800 %, 100 % opacity) the wheel changes nothing but still tells, so the
+/// label shows where the pin stands; the window stays as it is.
+#[test]
+fn the_wheel_at_a_limit_still_shows_the_label() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    let at = Point { x: 300, y: 200 };
+    let id = pins.pin_bitmap(&renderer, &pattern(40, 30), at).unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    pins.set_zoom(id, 8.0);
+    let before = pins.rect(id).unwrap();
+    pins.take_events();
+    wheel(hwnd, 1, true, Point { x: 400, y: 300 });
+    assert_eq!(pins.zoom(id), Some(8.0));
+    assert_eq!(pins.rect(id), Some(before));
+    let events = pins.take_events();
+    assert!(
+        matches!(events.as_slice(), [PinEvent::Zoomed { zoom, rect, .. }] if *zoom == 8.0 && *rect == before),
+        "{events:?}"
+    );
+    wheel_units(hwnd, WM_MOUSEWHEEL, 120, SHIFT, at);
+    assert_eq!(pins.opacity(id), Some(100));
+    assert_eq!(
+        pins.take_events(),
+        vec![PinEvent::Opacity { id, percent: 100 }]
+    );
+}
+
 /// The arrow keys nudge a focused pin a pixel, ten with Shift (read from the keyboard's
 /// state, so only the plain step is sent here); the chrome moves with it.
 #[test]
