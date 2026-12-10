@@ -150,7 +150,25 @@ pub(super) struct ZoneHover {
     hint_shown: bool,
 }
 
+/// Room made at the session's start in [`ZoneHover`]'s buffers: levels of a chain, windows
+/// above the hit one, cached occlusion results and their rectangles. Past it they grow, once.
+const CHAIN_ROOM: usize = 32;
+const OCCLUDERS_ROOM: usize = 64;
+const OCCLUDE_CACHE_ROOM: usize = 128;
+
 impl ZoneHover {
+    /// Makes room in the hover's buffers once, as the session begins (after the first
+    /// frame), so the first hover frames allocate nothing either.
+    fn reserve(&mut self) {
+        self.chain.reserve(CHAIN_ROOM);
+        self.raw_chain.reserve(CHAIN_ROOM);
+        self.occluders.reserve(OCCLUDERS_ROOM);
+        self.occlude_tmp.reserve(CHAIN_ROOM);
+        self.occlude_cache.reserve(OCCLUDE_CACHE_ROOM);
+        self.occlude_rects.reserve(OCCLUDE_CACHE_ROOM);
+        self.occlude_scratch.reserve();
+    }
+
     /// Clears cached occlusion results while keeping allocated capacity for the session.
     fn invalidate_occlude_cache(&mut self) {
         self.occluders_for = None;
@@ -317,6 +335,7 @@ impl State {
         });
         src.begin_session(wake);
         s.zones.began = true;
+        s.zones.reserve();
         s.zones.invalidate_occlude_cache();
         if s.selection.windows().is_empty() {
             src.request_windows();

@@ -387,6 +387,16 @@ pub struct OccludeScratch {
     b: Vec<Rect>,
 }
 
+impl OccludeScratch {
+    /// Makes room for the most rectangles a subtraction step can hold (four strips of each
+    /// of [`MAX_OCCLUDE_CANDIDATES`] candidates), so no later hover frame grows them.
+    pub fn reserve(&mut self) {
+        let most = 4 * MAX_OCCLUDE_CANDIDATES;
+        self.a.reserve(most.saturating_sub(self.a.len()));
+        self.b.reserve(most.saturating_sub(self.b.len()));
+    }
+}
+
 /// Cap on intermediate candidate rectangles when computing all uncovered pieces of a zone.
 /// Realistic desktops have 1–4; exceeding this falls back to pointer-guided [`occlude_rect_at`].
 const MAX_OCCLUDE_CANDIDATES: usize = 32;
