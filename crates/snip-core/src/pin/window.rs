@@ -365,7 +365,8 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
     sync_badge(hwnd, s);
     if let Some(c) = s.chrome.borrow().as_ref() {
-        let _ = c.layer.hide_now();
+        // The button, label and hint leave with the pin, not before it.
+        let _ = c.layer.close();
     }
     if s.animate.get() {
         let size = window_rect(hwnd).size();

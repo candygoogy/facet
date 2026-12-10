@@ -1499,6 +1499,17 @@ impl PinChrome {
         Ok(())
     }
 
+    /// The pin closes: the button, label and hint fade out with it, over
+    /// [`motion::FAST_MS`] on accelerate, as the frame does ([`PinLayer::fade_out`]); at
+    /// once with animations off.
+    pub fn close(&self) -> Result<(), WinError> {
+        let animate = self.look.get().animate;
+        for f in [&self.button, &self.label, &self.hint] {
+            f.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)?;
+        }
+        Ok(())
+    }
+
     /// Shows `text` in the label under the pin (inside its bottom edge with `inside`, where
     /// there is no room under it), held a moment after the last call and then faded.
     pub fn label(&self, renderer: &Renderer, text: &str, inside: bool) -> Result<(), WinError> {
