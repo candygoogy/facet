@@ -710,7 +710,7 @@ fn size_info(
         Some(size) => p.text(size, area, size_style, size_color),
         None => p.text("…", area, &strong, t.icon),
     }
-    let dims = format!("{} x {}", state.size.w, state.size.h);
+    let dims = super::record_bar::size_text(state.size);
     let what = format!("{} seconds \u{b7} {dims} px", state.seconds);
     p.text(
         &what,
