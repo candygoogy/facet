@@ -21,10 +21,10 @@ pub use magnetic::{
     StartSnapResult, luma_bgra, snap_corner, snap_edges, snap_start_point,
 };
 pub use pin::{
-    PIN_DETENT_UNITS, PIN_GRAB_DIP, PIN_MAX_ZOOM, PIN_MIN_OPACITY, PIN_MIN_VISIBLE_DIP,
-    PIN_MIN_ZOOM, PIN_OPACITY_STEP, PIN_WHEEL_NOTCH, PIN_ZOOM_STEP, pin_clamp_drag,
-    pin_keep_on_screen, pin_opacity_wheel, pin_size, pin_zoom_around, pin_zoom_step,
-    pin_zoom_wheel,
+    PIN_DETENT_UNITS, PIN_GRAB_DIP, PIN_MAX_ZOOM, PIN_MIN_OPACITY, PIN_MIN_SIDE_DIP,
+    PIN_MIN_VISIBLE_DIP, PIN_MIN_ZOOM, PIN_OPACITY_STEP, PIN_WHEEL_NOTCH, PIN_ZOOM_STEP,
+    pin_clamp_drag, pin_keep_on_screen, pin_min_zoom, pin_opacity_wheel, pin_size, pin_zoom_around,
+    pin_zoom_step, pin_zoom_wheel,
 };
 pub use rect::{Point, PointF, Rect, RectF, Size, add_part, dip_to_px};
 pub use selection::{

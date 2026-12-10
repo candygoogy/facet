@@ -3,7 +3,9 @@
 //! corners, the picture left square) and on its top-left corner the pin badge (Fluent's
 //! InfoBadge: an accent circle with the Pin glyph); in High Contrast, the highlight colours,
 //! without glow or badge shadow. A soft accent glow comes round the ring while the pin is
-//! hovered, focused or dragged, and the shadow deepens while it is dragged. On hover, a small
+//! hovered, focused or dragged, and the shadow deepens while it is dragged (half as much while
+//! it is hovered). The badge and button change size at the small-pin threshold with a short
+//! motion and some hysteresis ([`pin_small`]). On hover, a small
 //! close button in its top-right corner; while the wheel zooms or fades it, a label under it
 //! ("150%", "Opacity 60%"); the first few times the pointer rests on a pin, the hint
 //! [`PIN_HINT`]. A new pin's shadow rises, its ring settles from a wider one and its badge
@@ -39,11 +41,13 @@ use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionAnimation,
     IDCompositionDevice, IDCompositionEffectGroup, IDCompositionMatrixTransform,
-    IDCompositionScaleTransform, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionScaleTransform, IDCompositionSurface, IDCompositionTarget, IDCompositionTransform,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
+use windows::core::Interface;
 
 use crate::controls::paint::{
     ShadowDip, glyph, label_rect, paint_label, paint_label_panel, shadow_layers,
@@ -62,6 +66,13 @@ const SMALL_BUTTON_DIP: (f32, f32) = (22.0, 3.0);
 const BUTTON_GAP_DIP: f32 = 2.0;
 /// A pin narrower or lower than this (DIPs) takes the small button and badge.
 const SMALL_DIP: (f32, f32) = (90.0, 60.0);
+/// A small pin takes the large button and badge again only once it is this much past
+/// [`SMALL_DIP`] each way (DIPs): a zoom hovering at the threshold does not flip them back
+/// and forth ([`pin_small`]).
+const SMALL_HYSTERESIS_DIP: f32 = 8.0;
+/// How long the badge and button take to change size at the threshold, eased on
+/// decelerate: Fluent's "fast", so the change keeps up with the wheel.
+const MORPH_MS: u64 = motion::FAST_MS;
 /// The button's glyph (Cancel) size, and on a small pin.
 const GLYPH_DIP: (f32, f32) = (12.0, 10.0);
 /// The label's gap under the pin (or above its bottom edge, inside it).
@@ -137,8 +148,14 @@ const THROUGH_GLYPH: char = '\u{E7C9}';
 /// How far TouchPointer is raised in the badge, in DIPs (at least a pixel): its box sits
 /// about this much low in its em square, so centred as text it looked a pixel low.
 const THROUGH_RAISE_DIP: f32 = 0.6;
-/// The badge's opacity on a click-through pin: dimmed, as the pin no longer takes the mouse.
-const THROUGH_BADGE: f32 = 0.6;
+/// How much of the accent's colour a click-through pin's badge keeps (the rest is its grey),
+/// and how much of its light: solid and dimmed, as the pin no longer takes the mouse, its
+/// glyph at full strength.
+const THROUGH_SATURATION: f32 = 0.35;
+const THROUGH_LIGHT: f32 = 0.62;
+/// How far the deeper shadow comes in while the pointer is over the pin (1 while dragged):
+/// the pin rises a little under the hand, with its glow.
+const HOVER_LIFT: f32 = 0.5;
 /// The badge lands from this scale, [`motion::FASTER_MS`] after the pin shows.
 const BADGE_FROM: f32 = 1.35;
 
@@ -663,12 +680,12 @@ pub fn text_on_accent(accent: [u8; 4]) -> [u8; 4] {
 }
 
 /// Where the close button of a pin `pin` pixels in size is, in the pin window's pixels, at
-/// `scale_percent`: its top-right corner, smaller on a small pin. `None` on a pin too
+/// `scale_percent`: its top-right corner, smaller on a small pin (`small`, [`pin_small`]). `None` on a pin too
 /// small to hold it clear of the badge (as ShareX hides its bar): such a pin closes with a
 /// double-click, Esc or its menu.
-pub fn pin_close_button(pin: Size, scale_percent: u32) -> Option<Rect> {
+pub fn pin_close_button(pin: Size, scale_percent: u32, small: bool) -> Option<Rect> {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
-    let (side, inset) = button_dip(pin, scale_percent);
+    let (side, inset) = button_dip(small);
     let (side, inset) = (px(side), px(inset));
     let right = pin.w as i32 - inset;
     let button = Rect {
@@ -677,16 +694,16 @@ pub fn pin_close_button(pin: Size, scale_percent: u32) -> Option<Rect> {
         right,
         bottom: inset + side,
     };
-    let badge = badge_clear(is_small(pin, scale_percent), scale_percent);
+    let badge = badge_clear(small, scale_percent);
     let fits = button.left >= badge + px(BUTTON_GAP_DIP) && button.bottom + inset <= pin.h as i32;
     fits.then_some(button)
 }
 
 /// Where the badge's circle is on a pin `pin` pixels in size, in the pin window's pixels (its
 /// top-left corner at 0, 0; the circle reaches past it), at `scale_percent`: the square round
-/// it, smaller on a small pin. A click-through pin takes the mouse there only.
-pub fn pin_badge(pin: Size, scale_percent: u32) -> Rect {
-    let small = is_small(pin, scale_percent);
+/// it, smaller on a small pin (`small`, [`pin_small`]). A click-through pin takes the mouse
+/// there only.
+pub fn pin_badge(scale_percent: u32, small: bool) -> Rect {
     let (diameter, _) = if small { SMALL_BADGE_DIP } else { BADGE_DIP };
     // The circle's centre, as [`PinChrome::place`] puts it.
     let centre = badge_centre(scale_percent);
@@ -700,17 +717,53 @@ pub fn pin_badge(pin: Size, scale_percent: u32) -> Rect {
     }
 }
 
-fn is_small(pin: Size, scale_percent: u32) -> bool {
+/// Whether a pin of `pin` pixels at `scale_percent` takes the small badge and button, `was`
+/// what it took until now: it becomes small under [`SMALL_DIP`], and large again only
+/// [`SMALL_HYSTERESIS_DIP`] past it each way, so a zoom at the threshold does not flip them.
+pub fn pin_small(pin: Size, scale_percent: u32, was: bool) -> bool {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
-    (pin.w as i32) < px(SMALL_DIP.0) || (pin.h as i32) < px(SMALL_DIP.1)
+    let past = if was { SMALL_HYSTERESIS_DIP } else { 0.0 };
+    (pin.w as i32) < px(SMALL_DIP.0 + past) || (pin.h as i32) < px(SMALL_DIP.1 + past)
 }
 
-fn button_dip(pin: Size, scale_percent: u32) -> (f32, f32) {
-    if is_small(pin, scale_percent) {
-        SMALL_BUTTON_DIP
-    } else {
-        BUTTON_DIP
-    }
+/// The colours of a click-through pin's badge on `accent` (premultiplied BGRA, opaque):
+/// the accent dimmed (most of its colour and some of its light gone), solid, and the glyph
+/// on it at full strength, black or white as contrasts more.
+pub(crate) fn through_colours(accent: [u8; 4]) -> ([u8; 4], [u8; 4]) {
+    let [b, g, r, a] = accent;
+    let unpremultiply = |c: u8| {
+        if a == 0 {
+            0.0
+        } else {
+            (f32::from(c) / f32::from(a)).min(1.0)
+        }
+    };
+    let (b, g, r) = (unpremultiply(b), unpremultiply(g), unpremultiply(r));
+    let grey = 0.0722 * b + 0.7152 * g + 0.2126 * r;
+    let dim = |c: f32| {
+        let c = grey + (c - grey) * THROUGH_SATURATION;
+        (c * THROUGH_LIGHT * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    let fill = [dim(b), dim(g), dim(r), 0xff];
+    (fill, text_on_accent(fill))
+}
+
+/// The badge's own opacity: whole, on a click-through pin too (dimmed by its colour,
+/// [`through_colours`], never made see-through), so with the ring's floor it never shows
+/// under [`crate::pin_layer::RING_FLOOR`] ([`badge_opacity`]).
+const fn badge_fade(_through: bool) -> f32 {
+    1.0
+}
+
+/// How strongly the badge shows at rest on a pin at `opacity` (0 to 1), click-through or
+/// not: the ring's opacity ([`crate::pin_layer::frame_opacities`]) times its own.
+#[cfg(test)]
+pub(crate) fn badge_opacity(opacity: f32, through: bool) -> f32 {
+    crate::pin_layer::frame_opacities(opacity).1 * badge_fade(through)
+}
+
+fn button_dip(small: bool) -> (f32, f32) {
+    if small { SMALL_BUTTON_DIP } else { BUTTON_DIP }
 }
 
 /// Where a hint's panel may go in the chrome's window of `window` pixels, within `bounds`
@@ -738,7 +791,7 @@ pub(crate) fn label_at(
     margin: i32,
     label: Size,
     monitor: Rect,
-    scale_percent: u32,
+    (scale_percent, small): (u32, bool),
 ) -> Point {
     let gap = dip_to_px(LABEL_GAP_DIP, scale_percent);
     let shadow = LABEL_SHADOW_PX;
@@ -760,7 +813,7 @@ pub(crate) fn label_at(
     } else if pin.h as i32 >= panel + 2 * gap {
         margin + pin.h as i32 - gap - panel
     } else {
-        let badge = pin_badge(pin, scale_percent).top.min(0);
+        let badge = pin_badge(scale_percent, small).top.min(0);
         margin + badge - gap - panel
     };
     Point { x, y: y - shadow }
@@ -1073,7 +1126,9 @@ struct Built {
     badge_place: IDCompositionVisual,
     badge: IDCompositionVisual,
     badge_scale: IDCompositionScaleTransform,
+    size_scale: IDCompositionScaleTransform,
     button_root: IDCompositionVisual,
+    button_scale: IDCompositionScaleTransform,
     hot_root: IDCompositionVisual,
     pressed_root: IDCompositionVisual,
     looks: [IDCompositionVisual; 3],
@@ -1112,9 +1167,19 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
         let badge_place = child(device, &ring_group)?;
         let badge = child(device, &badge_place)?;
         let badge_scale = device.CreateScaleTransform()?;
-        badge.SetTransform(&badge_scale)?;
-        depth.SetTransform(&badge_scale)?;
+        // Its size change at the small-pin threshold, about the same centre: the two scales
+        // in one group, shared with the depth.
+        let size_scale = device.CreateScaleTransform()?;
+        let group = device.CreateTransformGroup(&[
+            Some(badge_scale.cast::<IDCompositionTransform>()?),
+            Some(size_scale.cast::<IDCompositionTransform>()?),
+        ])?;
+        badge.SetTransform(&group)?;
+        depth.SetTransform(&group)?;
         let button_root = child(device, &root)?;
+        // The button's size change at the threshold.
+        let button_scale = device.CreateScaleTransform()?;
+        button_root.SetTransform(&button_scale)?;
         let looks = [
             child(device, &button_root)?,
             device.CreateVisual()?,
@@ -1148,7 +1213,9 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
             badge_place,
             badge,
             badge_scale,
+            size_scale,
             button_root,
+            button_scale,
             hot_root,
             pressed_root,
             looks,
@@ -1192,6 +1259,10 @@ pub struct PinChrome {
     badge_place: IDCompositionVisual,
     badge: Fade,
     badge_scale: IDCompositionScaleTransform,
+    /// The badge's (and its depth's) size change at the small-pin threshold, and the
+    /// button's ([`PinChrome::morph`]).
+    size_scale: IDCompositionScaleTransform,
+    button_scale: IDCompositionScaleTransform,
     badge_looks: RefCell<Option<[IDCompositionSurface; 4]>>,
     /// Which look the badge shows ([`PinChrome::badge_look`]), once it shows one.
     badge_shown: Cell<Option<usize>>,
@@ -1203,6 +1274,13 @@ pub struct PinChrome {
     depth_shown: Cell<Option<usize>>,
     /// The pin lets the mouse through: its badge shows the click-through glyph, dimmed.
     through: Cell<bool>,
+    /// The pointer is over the pin, and the pin is dragged: how far its deeper shadow comes
+    /// in ([`HOVER_LIFT`], whole).
+    hovered: Cell<bool>,
+    lifted: Cell<bool>,
+    /// The next layout is a new pin's: its badge and button size are its own, not the last
+    /// pin's, and do not change with a motion.
+    fresh: Cell<bool>,
     /// The button: its rest look under a fade, its hover and pressed looks over it, each
     /// under its own.
     button: Fade,
@@ -1221,8 +1299,8 @@ pub struct PinChrome {
     hint: Fade,
     hint_painted: Cell<Option<(u32, bool, &'static str)>>,
     hint_metrics: Cell<(f32, i32)>,
-    /// The pin's size, the margin and the scale the chrome is laid out for, and whether the
-    /// button is the small one.
+    /// The pin's size, the margin and the scale the chrome is laid out for, and whether its
+    /// badge and button are the small ones ([`pin_small`]).
     pin: Cell<Size>,
     margin: Cell<i32>,
     scale: Cell<u32>,
@@ -1272,6 +1350,8 @@ impl Renderer {
             ring_painted: Cell::new(None),
             badge_place: b.badge_place,
             badge_scale: b.badge_scale,
+            size_scale: b.size_scale,
+            button_scale: b.button_scale,
             badge_looks: RefCell::new(None),
             badge_shown: Cell::new(None),
             depth_place: b.depth_place,
@@ -1279,6 +1359,9 @@ impl Renderer {
             depth_looks: RefCell::new(None),
             depth_shown: Cell::new(None),
             through: Cell::new(false),
+            hovered: Cell::new(false),
+            lifted: Cell::new(false),
+            fresh: Cell::new(true),
             looks: b.looks,
             label_text: RefCell::new(String::new()),
             label_size: Cell::new(Size::default()),
@@ -1316,6 +1399,11 @@ impl PinChrome {
         self.margin.get()
     }
 
+    /// Whether the pin shows the small badge and button now ([`pin_small`]).
+    pub fn small(&self) -> bool {
+        self.small.get()
+    }
+
     /// Lays the chrome out for a pin of `pin` pixels; for its window at `scale_percent`
     /// and in `look`, painting again what they change. Call it as the pin is zoomed, before
     /// the pin layer's commit, so both show together.
@@ -1330,7 +1418,8 @@ impl PinChrome {
     }
 
     /// As [`PinChrome::layout`], but paints only the frame, ring and badge again: for a pin
-    /// being made, whose button waits for its first hover.
+    /// being made, whose button waits for its first hover. Its badge and button size are
+    /// its own from the start.
     pub fn layout_frame(
         &self,
         renderer: &Renderer,
@@ -1338,6 +1427,7 @@ impl PinChrome {
         scale_percent: u32,
         look: ChromeLook,
     ) -> Result<(), WinError> {
+        self.fresh.set(true);
         self.lay_out(Some(renderer), pin, scale_percent, look, false)
     }
 
@@ -1353,6 +1443,10 @@ impl PinChrome {
         self.look.set(look);
         self.margin.set(pin_chrome_margin(scale_percent));
         self.pin.set(pin);
+        let fresh = self.fresh.replace(false);
+        let was = self.small.get();
+        let small = pin_small(pin, scale_percent, was && !fresh);
+        self.small.set(small);
         if let Some(r) = renderer {
             if self.shadow_painted.get() != Some(scale_percent) {
                 self.paint_shadows(r)?;
@@ -1361,7 +1455,7 @@ impl PinChrome {
                 self.paint_rings(r)?;
             }
         }
-        let key = (scale_percent, look, is_small(pin, scale_percent));
+        let key = (scale_percent, look, small);
         if hover
             && self.painted.get() != Some(key)
             && let Some(r) = renderer
@@ -1373,12 +1467,78 @@ impl PinChrome {
             }
             self.painted.set(Some(key));
         }
-        self.place()
+        self.place()?;
+        if fresh {
+            self.morph(small, small)
+        } else if small != was {
+            self.morph(was, small)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The badge and the button change size at the small-pin threshold (`was` to `small`):
+    /// each shows its new look at once, scaled from the old one's size to its own over
+    /// [`MORPH_MS`] on decelerate, so neither jumps; at once with animations off, or for the
+    /// same size (a new pin).
+    fn morph(&self, was: bool, small: bool) -> Result<(), WinError> {
+        let animate = self.look.get().animate && was != small;
+        let diameter = |s: bool| if s { SMALL_BADGE_DIP.0 } else { BADGE_DIP.0 };
+        let curve = decelerate_curve(MORPH_MS as f64 / 1000.0);
+        let (pin, scale) = (self.pin.get(), self.scale.get());
+        let m = self.margin.get() as f32;
+        let button = match (
+            pin_close_button(pin, scale, was),
+            pin_close_button(pin, scale, small),
+        ) {
+            (Some(old), Some(new)) if animate && old.width() != new.width() => {
+                // The point the scale keeps still, so the new rect at `ratio` is the old.
+                let ratio = old.width() as f32 / new.width().max(1) as f32;
+                let still = |o: i32, n: i32| (o as f32 - ratio * n as f32) / (1.0 - ratio);
+                Some((
+                    ratio,
+                    still(old.left, new.left) + m,
+                    still(old.top, new.top) + m,
+                ))
+            }
+            _ => None,
+        };
+        let run = || -> windows::core::Result<()> {
+            // SAFETY: plain calls on live objects of one device; the animations are copied.
+            unsafe {
+                if animate {
+                    let a = compositor_animation(
+                        &self.device,
+                        &curve.lerp(diameter(was) / diameter(small), 1.0),
+                    )?;
+                    self.size_scale.SetScaleX(&a)?;
+                    self.size_scale.SetScaleY(&a)?;
+                } else {
+                    self.size_scale.SetScaleX2(1.0)?;
+                    self.size_scale.SetScaleY2(1.0)?;
+                }
+                match button {
+                    Some((ratio, x, y)) => {
+                        let a = compositor_animation(&self.device, &curve.lerp(ratio, 1.0))?;
+                        self.button_scale.SetCenterX2(x)?;
+                        self.button_scale.SetCenterY2(y)?;
+                        self.button_scale.SetScaleX(&a)?;
+                        self.button_scale.SetScaleY(&a)
+                    }
+                    None => {
+                        self.button_scale.SetScaleX2(1.0)?;
+                        self.button_scale.SetScaleY2(1.0)
+                    }
+                }
+            }
+        };
+        run().map_err(win("render: pin chrome size"))
     }
 
     /// Shows the ring's glow (`lit`: while the pin is hovered, has the focus or is dragged;
     /// never in High Contrast) or not, and the close button (`button`: while the pin is
-    /// hovered) or not, fading between.
+    /// hovered) or not, fading between; while it is hovered its deeper shadow comes
+    /// [`HOVER_LIFT`] of the way in, so the pin rises a little under the pointer.
     pub fn show(&self, lit: bool, button: bool) -> Result<(), WinError> {
         let look = self.look.get();
         let fade = |f: &Fade, on: bool| {
@@ -1389,7 +1549,10 @@ impl PinChrome {
             }
         };
         fade(&self.glow_fade, lit && !look.high_contrast)?;
-        let room = pin_close_button(self.pin.get(), self.scale.get()).is_some();
+        if self.hovered.replace(button) != button {
+            self.lift_shadow()?;
+        }
+        let room = pin_close_button(self.pin.get(), self.scale.get(), self.small.get()).is_some();
         fade(&self.button, button && room)?;
         if !button {
             self.hot.set_now(0.0)?;
@@ -1399,16 +1562,32 @@ impl PinChrome {
     }
 
     /// The pin is picked up (`up`: a drag has begun) or put down: the deeper shadow fades in
-    /// over [`motion::FAST_MS`] on decelerate, or out on accelerate.
+    /// over [`motion::FAST_MS`] on decelerate, or back (to the hover's lift, or out) on
+    /// accelerate.
     pub fn lifted(&self, up: bool) -> Result<(), WinError> {
+        self.lifted.set(up);
+        self.lift_shadow()
+    }
+
+    /// The deeper shadow to where the pin's state puts it: whole while dragged,
+    /// [`HOVER_LIFT`] while hovered, else none; rising over [`motion::FAST_MS`] on
+    /// decelerate, settling on accelerate.
+    fn lift_shadow(&self) -> Result<(), WinError> {
         let animate = self.look.get().animate;
-        if up {
-            self.up_fade
-                .to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)
+        let to = if self.lifted.get() {
+            1.0
+        } else if self.hovered.get() {
+            HOVER_LIFT
         } else {
-            self.up_fade
-                .to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)
-        }
+            0.0
+        };
+        let ease = if to > self.up_fade.now() {
+            Ease::In
+        } else {
+            Ease::Out
+        };
+        self.up_fade
+            .to(&self.device, to, motion::FAST_MS, ease, animate)
     }
 
     /// The pin has just appeared: its shadow rises (on the open curve), the lift over its
@@ -1424,6 +1603,8 @@ impl PinChrome {
         }
         self.glow_fade.set_now(0.0)?;
         self.up_fade.set_now(0.0)?;
+        self.hovered.set(false);
+        self.lifted.set(false);
         self.hint.set_now(0.0)?;
         let scale_to = |curve: Option<&CubicCurve>| -> Result<(), WinError> {
             let run = || -> windows::core::Result<()> {
@@ -1461,15 +1642,15 @@ impl PinChrome {
     }
 
     /// The pin lets the mouse through (`on`) or takes it again: its badge lands again, as
-    /// on a new pin, with the click-through glyph and dimmed to [`THROUGH_BADGE`], or with
-    /// the Pin glyph at full strength, over [`LIFT_MS`] on the open curve, played by the
+    /// on a new pin, with the click-through glyph on its dimmed, still solid colour
+    /// ([`through_colours`]), or with the Pin glyph on the accent, over [`LIFT_MS`] on the open curve, played by the
     /// compositor from the next commit (at once with animations off).
     pub fn click_through(&self, on: bool) -> Result<(), WinError> {
         if self.through.replace(on) == on {
             return Ok(());
         }
         self.place()?;
-        let target = if on { THROUGH_BADGE } else { 1.0 };
+        let target = badge_fade(on);
         let run = |scale: Option<IDCompositionAnimation>| -> windows::core::Result<()> {
             // SAFETY: plain calls on live objects of one device; the animation is copied.
             unsafe {
@@ -1613,8 +1794,8 @@ impl PinChrome {
         let pin = self.pin.get();
         let scale = self.scale.get();
         let m = self.margin.get() as f32;
-        let button = pin_close_button(pin, scale).unwrap_or_default();
-        let small = is_small(pin, scale);
+        let small = self.small.get();
+        let button = pin_close_button(pin, scale, small).unwrap_or_default();
         // The badge scales about its circle's centre as it lands.
         let half = badge_centre_in_art(small, scale);
         let art_at = badge_at(small, scale) as f32;
@@ -1629,6 +1810,8 @@ impl PinChrome {
                 self.depth_place.SetOffsetY2(art_at)?;
                 self.badge_scale.SetCenterX2(half)?;
                 self.badge_scale.SetCenterY2(half)?;
+                self.size_scale.SetCenterX2(half)?;
+                self.size_scale.SetCenterY2(half)?;
             }
             let shown = self.badge_look(small);
             if self.badge_shown.get() != Some(shown)
@@ -1696,7 +1879,7 @@ impl PinChrome {
             self.margin.get(),
             self.label_size.get(),
             monitor,
-            self.scale.get(),
+            (self.scale.get(), self.small.get()),
         );
         // SAFETY: plain values into a live visual.
         unsafe {
@@ -1838,6 +2021,12 @@ impl PinChrome {
             }
         })?;
         let colours = (look.accent, look.on_accent);
+        // A click-through pin's badge: dimmed but solid; in High Contrast, its colours.
+        let through = if look.high_contrast {
+            colours
+        } else {
+            through_colours(look.accent)
+        };
         let square = |small: bool| {
             let side = badge_side(small, scale);
             Size {
@@ -1845,9 +2034,10 @@ impl PinChrome {
                 h: side as u32,
             }
         };
-        let badge = |small: bool, through: bool| -> Result<IDCompositionSurface, WinError> {
+        let badge = |small: bool, through_look: bool| -> Result<IDCompositionSurface, WinError> {
             self.paint_surface(renderer, &self.badge.visual, square(small), |p| {
-                paint_badge_face(p, (small, through), colours, scale);
+                let colours = if through_look { through } else { colours };
+                paint_badge_face(p, (small, through_look), colours, scale);
             })
         };
         // No depth in High Contrast.
@@ -1916,10 +2106,8 @@ impl PinChrome {
     /// The button's three looks at the scale and size now.
     fn paint_button(&self, renderer: &Renderer) -> Result<(), WinError> {
         let scale = self.scale.get();
-        let pin = self.pin.get();
-        let small = is_small(pin, scale);
-        self.small.set(small);
-        let (side, _) = button_dip(pin, scale);
+        let small = self.small.get();
+        let (side, _) = button_dip(small);
         let side_px = dip_to_px(side, scale);
         let glyph_dip = if small { GLYPH_DIP.1 } else { GLYPH_DIP.0 };
         let dark = self.look.get().dark;
@@ -1988,9 +2176,55 @@ impl PinChrome {
 mod tests {
     use super::*;
 
+    /// The close button of a pin of `pin` at `scale_percent`, small as it would be from the
+    /// start.
+    fn button_at(pin: Size, scale_percent: u32) -> Option<Rect> {
+        pin_close_button(pin, scale_percent, pin_small(pin, scale_percent, false))
+    }
+
+    /// The badge and button become small under 90 x 60 DIP and large again only 8 DIP past
+    /// it, so a zoom at the threshold does not flip them.
+    #[test]
+    fn the_small_badge_and_button_hold_across_the_threshold() {
+        let at = |w: u32, h: u32, was: bool| pin_small(Size { w, h }, 100, was);
+        assert!(!at(90, 60, false));
+        assert!(at(89, 300, false));
+        assert!(at(300, 59, false));
+        // Small: stays small until 98 x 68.
+        assert!(at(90, 60, true));
+        assert!(at(97, 300, true));
+        assert!(at(300, 67, true));
+        assert!(!at(98, 68, true));
+        // At 150 %, in pixels.
+        assert!(pin_small(Size { w: 140, h: 300 }, 150, true));
+        assert!(!pin_small(Size { w: 147, h: 102 }, 150, true));
+    }
+
+    /// The badge is never under 60 %, see-through or click-through; a click-through pin's
+    /// badge is dimmed by its colour, solid, its glyph at full strength.
+    #[test]
+    fn the_badge_never_shows_under_60_percent() {
+        for opacity in [0.2, 0.4, 0.6, 0.8, 1.0] {
+            for through in [false, true] {
+                let o = badge_opacity(opacity, through);
+                assert!(o >= 0.6 - 1e-6, "{opacity} {through}: {o}");
+            }
+        }
+        assert_eq!(badge_opacity(1.0, true), 1.0);
+        let accent = [0xd4, 0x78, 0x00, 0xff];
+        let (fill, ink) = through_colours(accent);
+        assert_eq!(fill[3], 0xff, "solid");
+        let spread = |c: [u8; 4]| c[..3].iter().max().unwrap() - c[..3].iter().min().unwrap();
+        let light = |c: [u8; 4]| c[..3].iter().map(|&v| u32::from(v)).sum::<u32>();
+        assert!(spread(fill) < spread(accent), "less colour: {fill:?}");
+        assert!(light(fill) < light(accent), "darker: {fill:?}");
+        assert_eq!(ink[3], 0xff, "glyph at full strength");
+        assert_eq!(ink, text_on_accent(fill));
+    }
+
     #[test]
     fn the_close_button_sits_in_the_top_right_corner_smaller_on_a_small_pin() {
-        let big = pin_close_button(Size { w: 400, h: 300 }, 100).unwrap();
+        let big = button_at(Size { w: 400, h: 300 }, 100).unwrap();
         assert_eq!(
             big,
             Rect {
@@ -2000,7 +2234,7 @@ mod tests {
                 bottom: 34
             }
         );
-        let small = pin_close_button(Size { w: 80, h: 300 }, 100).unwrap();
+        let small = button_at(Size { w: 80, h: 300 }, 100).unwrap();
         assert_eq!(
             small,
             Rect {
@@ -2010,13 +2244,13 @@ mod tests {
                 bottom: 25
             }
         );
-        let scaled = pin_close_button(Size { w: 400, h: 300 }, 150).unwrap();
+        let scaled = button_at(Size { w: 400, h: 300 }, 150).unwrap();
         assert_eq!((scaled.right, scaled.top, scaled.width()), (391, 9, 42));
         // A pin too small to hold it clear of the badge has none: 20 px, or too low.
         for (w, h, scale) in [(20, 20, 100), (30, 30, 100), (40, 26, 100), (50, 40, 150)] {
-            assert_eq!(pin_close_button(Size { w, h }, scale), None, "{w} x {h}");
+            assert_eq!(button_at(Size { w, h }, scale), None, "{w} x {h}");
         }
-        let least = pin_close_button(Size { w: 40, h: 30 }, 100).unwrap();
+        let least = button_at(Size { w: 40, h: 30 }, 100).unwrap();
         assert!(least.left >= badge_clear(true, 100) + 2 && least.bottom + 3 <= 30);
         // The chrome's window has room for the label under the pin.
         assert!(pin_chrome_margin(100) >= 8 + 24);
@@ -2098,7 +2332,7 @@ mod tests {
             bottom: 10_000,
         };
         // Under the pin, centred: 8 px down, less the shadow's 3.
-        let at = label_at(pin, m, label, far, 100);
+        let at = label_at(pin, m, label, far, (100, false));
         assert_eq!(
             at,
             Point {
@@ -2111,7 +2345,7 @@ mod tests {
             bottom: m + 310,
             ..far
         };
-        let at = label_at(pin, m, label, low, 100);
+        let at = label_at(pin, m, label, low, (100, false));
         assert_eq!(at.y, m + 300 - 8 - 24 - 3);
         // A 20 px pin there: above it and its badge.
         let tiny = Size { w: 20, h: 20 };
@@ -2119,20 +2353,20 @@ mod tests {
             bottom: m + 30,
             ..far
         };
-        let at = label_at(tiny, m, label, low, 100);
-        let badge = pin_badge(tiny, 100);
+        let at = label_at(tiny, m, label, low, (100, true));
+        let badge = pin_badge(100, true);
         assert!(
             at.y + 3 + 24 <= m + badge.top - 8,
             "{at:?} over the badge {badge:?}"
         );
         // At the monitor's left edge (the pin's left edge on it): not past it.
         let edge = Rect { left: m, ..far };
-        assert_eq!(label_at(tiny, m, label, edge, 100).x, m);
+        assert_eq!(label_at(tiny, m, label, edge, (100, true)).x, m);
         let edge = Rect {
             right: m + 20,
             ..far
         };
-        assert_eq!(label_at(tiny, m, label, edge, 100).x, m + 20 - 108);
+        assert_eq!(label_at(tiny, m, label, edge, (100, true)).x, m + 20 - 108);
     }
 
     /// The frame's parts cover the frame round any pin once each: along each axis they
