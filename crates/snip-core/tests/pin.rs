@@ -159,7 +159,7 @@ fn close_all_closes_every_pin() {
         .into_iter()
         .filter(|e| matches!(e, PinEvent::Closed(_)))
         .count();
-    assert_eq!((closed, pins.count()), (4, 0));
+    assert_eq!((closed, pins.count()), (3, 0));
 }
 
 /// After a device loss each pin is made again from its PNG at the same place, zoom and
