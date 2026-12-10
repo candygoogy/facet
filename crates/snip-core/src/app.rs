@@ -102,7 +102,7 @@ use crate::overlay_window::{
     Activation, CloseReason, ExtractorOptions, FrameTurn, Overlay, OverlayResult, WarmShow,
     paints_first,
 };
-use crate::pin::{PinEvent, PinId, PinManager, PinOptions};
+use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::preview_window::Preview;
 use crate::record_flow::{
     ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
@@ -1752,6 +1752,14 @@ pub struct App {
     /// The pin the next [`App::deliver`] reads the picture back for (auto-save and the pin's
     /// PNG; no clipboard), set just before it.
     pin_delivery: Option<PinId>,
+    /// Pictures pinned from an editor, on their way back from the graphics card for the
+    /// pin's PNG ([`App::poll_pin_flattens`]), with when each started.
+    pin_flattens: Vec<(PinId, Flattening, Instant)>,
+    /// Pins' "Save as" on the saving thread: each job's number ([`PIN_SAVE`] and a count)
+    /// and where its pin was, for the toast should it fail.
+    pin_saves: Vec<(u64, Rect)>,
+    /// The count of the next pin's "Save as" job.
+    next_pin_save: u64,
     /// Core asking the editors with unsaved edits, one after the other, before it quits or
     /// the session ends ([`App::advance_unsaved`]).
     unsaved_round: Option<UnsavedRound>,
@@ -1970,6 +1978,9 @@ impl App {
             editors: Vec::new(),
             pins: PinManager::new(PinOptions::default()),
             pin_delivery: None,
+            pin_flattens: Vec::new(),
+            pin_saves: Vec::new(),
+            next_pin_save: 0,
             unsaved_round: None,
             device_generation: renderer.as_ref().map_or(0, |r| r.generation()),
             renderer,
@@ -2535,6 +2546,7 @@ impl App {
         let mut waits = Vec::new();
         while !self.quit {
             self.poll_reading(false);
+            self.poll_pin_flattens();
             // Scan text's pixels, read back the same way, go to the recogniser.
             if let Some(overlay) = self.overlay.as_mut() {
                 overlay.poll_text();
@@ -2547,7 +2559,7 @@ impl App {
                 continue;
             }
             let text_reading = self.overlay.as_ref().is_some_and(Overlay::text_reading);
-            if self.reading.is_some() || text_reading {
+            if self.reading.is_some() || text_reading || !self.pin_flattens.is_empty() {
                 // Nothing animates to turn the loop: answer what waits, then look again.
                 if !self.pump() {
                     break;
@@ -2651,7 +2663,7 @@ impl App {
     /// for while input waits.
     /// `false` on WM_QUIT.
     fn animation_turn(&mut self, waits: &[HANDLE]) -> bool {
-        let limit_ms = if self.reading.is_some() {
+        let limit_ms = if self.reading.is_some() || !self.pin_flattens.is_empty() {
             1
         } else {
             FRAME_WAIT_LIMIT_MS
@@ -2856,6 +2868,7 @@ impl App {
         }
         self.drain();
         self.poll_reading(false);
+        self.poll_pin_flattens();
     }
 
     /// Hands the keys back, finishes the saves under way and renders the clipboard's delayed
@@ -2872,6 +2885,7 @@ impl App {
         }
         self.editors.clear();
         // Pins do not survive Core.
+        self.pin_flattens.clear();
         self.pins.drop_all();
         // A tool chosen in the last moments is not lost.
         if self.tool_due.take().is_some() {
@@ -2969,6 +2983,7 @@ impl App {
         // read back from the renderer's device and its copy, before the toast and card show.
         self.delay_pending
             || self.reading.is_some()
+            || !self.pin_flattens.is_empty()
             || self.stage.holds_windows()
             || self.waiting.toast.is_some()
             || self.waiting.card
@@ -4920,6 +4935,10 @@ impl App {
     }
 
     fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
+        if capture & PIN_SAVE != 0 {
+            self.on_pin_saved(capture, outcome);
+            return;
+        }
         if let (SaveOutcome::Saved(path), Some(kept)) = (&outcome, self.kept.get_mut(capture)) {
             kept.saved = Some(path.clone());
         }
@@ -5468,6 +5487,18 @@ impl App {
         for event in self.pins.take_events() {
             self.on_pin_event(event);
         }
+        // A pin could not show a change: if the device is lost, a new one is made here, and
+        // `follow_device` (next in `drain`) makes every pin again, even when no other window
+        // would have noticed.
+        if self.pins.take_failed()
+            && let Some(renderer) = self.renderer.clone()
+        {
+            match renderer.recover_if_lost() {
+                Ok(true) => info!("pin: the graphics device was lost and is made again"),
+                Ok(false) => {}
+                Err(e) => warn!("pin: cannot make the graphics device again: {e}"),
+            }
+        }
         if self.pins.wants_spare()
             && let Some(o) = self
                 .overlay
@@ -5554,9 +5585,9 @@ impl App {
     /// Does `action` to pin `id`, from its menu or its keys.
     fn on_pin_action(&mut self, id: PinId, action: PinAction) {
         match action {
-            PinAction::Copy => self.copy_pin(id),
-            PinAction::SaveAs => self.save_pin_as(id),
-            PinAction::Edit => self.edit_pin(id),
+            PinAction::Copy => self.pin_request(id, PinRequest::Copy),
+            PinAction::SaveAs => self.pin_request(id, PinRequest::SaveAs),
+            PinAction::Edit => self.pin_request(id, PinRequest::Edit),
             PinAction::Zoom100 => self.pins.set_zoom(id, 1.0),
             PinAction::ZoomBy(n) => self.pins.zoom_by(id, n),
             PinAction::Opacity(percent) => self.pins.set_opacity(id, percent),
@@ -5576,22 +5607,26 @@ impl App {
         }
     }
 
-    /// The pin's picture, decoded from its PNG; `None` (and a note in the log) while the
-    /// PNG has not come yet.
-    fn pin_picture(&self, id: PinId) -> Option<(Arc<Vec<u8>>, Rect)> {
-        let png = self.pins.png(id);
-        if png.is_none() {
-            warn!(pin = id.0, "pin: its picture is not ready yet");
-        }
-        Some((png?, self.pins.rect(id)?))
-    }
-
-    /// "Copy": the pin's picture to the clipboard, decoded off this thread; the top toast
-    /// says "Copied to clipboard" (a pin has no bar to say it under).
-    fn copy_pin(&mut self, id: PinId) {
-        let Some((png, area)) = self.pin_picture(id) else {
+    /// Copy, Save as or Open in editor for pin `id`: done now when its PNG is there, else
+    /// kept until it comes ([`PinManager::wait_for_png`], [`App::encode_pin_png`]).
+    fn pin_request(&mut self, id: PinId, request: PinRequest) {
+        let (Some(png), Some(area)) = (self.pins.png(id), self.pins.rect(id)) else {
+            if self.pins.wait_for_png(id, request) {
+                info!(pin = id.0, ?request, "pin: waits for its picture");
+            }
             return;
         };
+        match request {
+            PinRequest::Copy => self.copy_pin(png, area),
+            PinRequest::SaveAs => self.save_pin_as(id, png, area),
+            PinRequest::Edit => self.edit_pin(png, area),
+        }
+    }
+
+    /// "Copy": the pin's picture (its PNG, the pin at `area`) to the clipboard, decoded off
+    /// this thread; the top toast says "Copied to clipboard" (a pin has no bar to say it
+    /// under).
+    fn copy_pin(&mut self, png: Arc<Vec<u8>>, area: Rect) {
         let mb = self.mailbox.clone();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-copy".into())
@@ -5615,34 +5650,65 @@ impl App {
         }
     }
 
-    /// "Save as": asks where, then saves the pin's picture there.
-    fn save_pin_as(&mut self, id: PinId) {
-        let Some((png, _)) = self.pin_picture(id) else {
-            return;
-        };
+    /// Decodes the pin's PNG on a worker thread, then hands the picture to `then` on this
+    /// one.
+    fn decode_pin(
+        &self,
+        png: Arc<Vec<u8>>,
+        then: impl FnOnce(&mut App, Arc<Bitmap>) + Send + 'static,
+    ) {
+        let mb = self.mailbox.clone();
+        let spawned = std::thread::Builder::new()
+            .name("snip-pin-decode".into())
+            .spawn(move || match snip_output::encode::decode_png(&png) {
+                Some(bitmap) => {
+                    let bitmap = Arc::new(bitmap);
+                    mb.send(Event::Call(Box::new(move |app: &mut App| {
+                        then(app, bitmap);
+                    })));
+                }
+                None => warn!("pin: cannot read its picture back"),
+            });
+        if let Err(e) = spawned {
+            warn!("pin: cannot read its picture back: {e}");
+        }
+    }
+
+    /// "Save as": asks where, over the pin (the dialog's owner, so it shows above it), then
+    /// saves the pin's picture there, decoded off this thread. A failure says so in the
+    /// toast, as the editor's does.
+    fn save_pin_as(&mut self, id: PinId, png: Arc<Vec<u8>>, area: Rect) {
         let suggested = file_name(
             Kind::Screenshot,
             local_now(),
             extension(self.settings.screenshots.format),
         );
-        let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) else {
+        let owner = self.pins.hwnd(id).unwrap_or(0);
+        let Some((path, format)) = snip_output::save_as_dialog(owner, &suggested) else {
             return;
         };
-        let Some(bitmap) = snip_output::encode::decode_png(&png) else {
-            warn!("pin: cannot read its picture back");
-            return;
-        };
-        self.save_pin_job(Arc::new(bitmap), SaveTarget::Exact(path), format);
+        self.decode_pin(png, move |app, bitmap| {
+            app.save_pin_job(bitmap, SaveTarget::Exact(path), format, area);
+        });
     }
 
-    /// Hands `bitmap` to the saving thread for `target`, as no capture: its answer only
-    /// goes to the log.
-    fn save_pin_job(&mut self, bitmap: Arc<Bitmap>, target: SaveTarget, format: ImageFormat) {
+    /// Hands `bitmap` to the saving thread for `target`, as no capture: a failure shows
+    /// the toast at `area` ([`App::on_pin_saved`]).
+    fn save_pin_job(
+        &mut self,
+        bitmap: Arc<Bitmap>,
+        target: SaveTarget,
+        format: ImageFormat,
+        area: Rect,
+    ) {
         if self.saver.is_none() {
             self.saver = SaveWorker::start(self.mailbox.clone());
         }
+        let capture = PIN_SAVE | self.next_pin_save;
+        self.next_pin_save += 1;
+        self.pin_saves.push((capture, area));
         let job = SaveJob {
-            capture: PIN_SAVE,
+            capture,
             bitmap,
             target,
             format,
@@ -5653,23 +5719,49 @@ impl App {
             .and_then(|s| s.jobs.as_ref())
             .is_some_and(|jobs| jobs.send(job).is_ok());
         if !sent {
-            warn!("pin: not saved: the saving thread cannot start");
+            self.on_pin_saved(
+                capture,
+                SaveOutcome::NeedsOtherFolder {
+                    reason: "the saving thread cannot start".to_owned(),
+                    kind: SaveFailure::Other,
+                },
+            );
+        }
+    }
+
+    /// Pin "Save as" job `capture` ended: a failure says so in the toast, over where its pin
+    /// was ("Couldn't save that image.", the editor's words).
+    fn on_pin_saved(&mut self, capture: u64, outcome: SaveOutcome) {
+        let area = self
+            .pin_saves
+            .iter()
+            .position(|(c, _)| *c == capture)
+            .map(|i| self.pin_saves.swap_remove(i).1);
+        match outcome {
+            SaveOutcome::Saved(_) => info!("pin: saved"),
+            SaveOutcome::NeedsOtherFolder { reason, .. } => {
+                warn!("pin: not saved: {reason}");
+                if let Some(area) = area {
+                    self.show_toast(
+                        area,
+                        ToastSays::Say(
+                            snip_render::ToastKind::Problem,
+                            crate::editor_window::SAVE_FAILED,
+                        ),
+                    );
+                }
+            }
         }
     }
 
     /// "Open in editor": the pin's picture in a new editor window, near the pin; the pin
-    /// stays.
-    fn edit_pin(&mut self, id: PinId) {
-        let Some((png, area)) = self.pin_picture(id) else {
-            return;
-        };
-        let Some(bitmap) = snip_output::encode::decode_png(&png) else {
-            warn!("pin: cannot read its picture back");
-            return;
-        };
-        if let Err(e) = self.open_editor(Arc::new(bitmap), None, Some(area)) {
-            warn!("pin: cannot open the editor: {e}");
-        }
+    /// stays. The picture is decoded off this thread.
+    fn edit_pin(&mut self, png: Arc<Vec<u8>>, area: Rect) {
+        self.decode_pin(png, move |app, bitmap| {
+            if let Err(e) = app.open_editor(bitmap, None, Some(area)) {
+                warn!("pin: cannot open the editor: {e}");
+            }
+        });
     }
 
     /// "Pin to screen" in editor `i` (its More menu, Ctrl+T): its picture as it is now,
@@ -5705,16 +5797,47 @@ impl App {
             }
         };
         info!(pin = id.0, "editor: pinned");
-        match snip_render::flatten_image(
+        // The PNG's pixels come back from the graphics card on a later turn, never waited
+        // for here ([`App::poll_pin_flattens`]).
+        match snip_render::start_flatten_image(
             &renderer,
             &src.picture,
             &src.image,
             &src.drawing,
             Point { x: 0, y: 0 },
             &region,
+            None,
         ) {
-            Ok(bitmap) => self.encode_pin_png(id, Arc::new(bitmap)),
+            Ok(work) => {
+                self.pin_flattens.push((id, work, Instant::now()));
+                self.poll_pin_flattens();
+            }
             Err(e) => warn!("pin: no PNG for its menu: {e}"),
+        }
+    }
+
+    /// Takes the editors' pinned pictures that are back from the graphics card, without
+    /// waiting (past [`READ_LIMIT`], waiting), and encodes each as its pin's PNG.
+    fn poll_pin_flattens(&mut self) {
+        let mut i = 0;
+        while let Some((id, work, started)) = self.pin_flattens.get_mut(i) {
+            let id = *id;
+            let taken = if started.elapsed() >= READ_LIMIT {
+                work.wait()
+            } else {
+                work.poll()
+            };
+            match taken {
+                Ok(None) => i += 1,
+                Ok(Some(bitmap)) => {
+                    self.pin_flattens.swap_remove(i);
+                    self.encode_pin_png(id, Arc::new(bitmap));
+                }
+                Err(e) => {
+                    self.pin_flattens.swap_remove(i);
+                    warn!(pin = id.0, "pin: no PNG for its menu: {e}");
+                }
+            }
         }
     }
 
@@ -5726,7 +5849,10 @@ impl App {
             .spawn(move || {
                 let png = snip_output::encode_png(&bitmap);
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
-                    app.pins.set_png(pin, png);
+                    // What was asked of the pin while it waited is done now.
+                    if let Some(request) = app.pins.set_png(pin, png) {
+                        app.pin_request(pin, request);
+                    }
                 })));
             });
         if let Err(e) = spawned {
@@ -6692,8 +6818,9 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-/// The capture number a pin's "Save as" goes to the saving thread with: no capture's.
-const PIN_SAVE: u64 = u64::MAX;
+/// The bit that marks a pin's "Save as" job on the saving thread: no capture's number
+/// has it ([`App::save_pin_job`]).
+const PIN_SAVE: u64 = 1 << 63;
 
 /// What a pin's menu or keys ask of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

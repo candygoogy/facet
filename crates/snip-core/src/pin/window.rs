@@ -37,13 +37,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetWindow,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_SIZEALL, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    IDC_SIZEALL, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SC_CLOSE,
+    SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_CONTEXTMENU,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_SETCURSOR, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_NCHITTEST, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -71,6 +71,9 @@ pub(super) enum Note {
     Event(PinEvent),
     /// The close (and its fade) is over: the window can go or wait for reuse.
     Gone(PinId),
+    /// Showing a change failed (the graphics device may be lost): the manager's owner
+    /// checks the device and, if it was, every pin is made again.
+    Failed,
 }
 
 /// The queue the windows write into and the manager reads.
@@ -104,6 +107,10 @@ pub(super) struct PinState {
     button_down: Cell<bool>,
     /// The chrome, made with the window (none only when it could not be made).
     pub(super) chrome: RefCell<Option<ChromeWindow>>,
+    /// Its [`PinWindow`] is being dropped: the window goes on purpose.
+    dropping: Cell<bool>,
+    /// The window is destroyed (WM_NCDESTROY came): it can never be shown or reused.
+    pub(super) destroyed: Cell<bool>,
     notes: Notes,
 }
 
@@ -124,6 +131,20 @@ impl Drop for ChromeWindow {
 impl PinState {
     fn note(&self, event: PinEvent) {
         self.notes.borrow_mut().push_back(Note::Event(event));
+    }
+
+    /// Commits the layer's changes; a failure (the graphics device may be lost) is logged
+    /// and noted, so the manager's owner can make every pin again.
+    pub(super) fn commit(&self, what: &str) {
+        if let Err(e) = self.layer.commit() {
+            self.failed(what, &e);
+        }
+    }
+
+    /// Showing `what` failed with `e`: logged and noted ([`Note::Failed`]).
+    pub(super) fn failed(&self, what: &str, e: &WinError) {
+        warn!("pin: cannot show {what}: {e}");
+        self.notes.borrow_mut().push_back(Note::Failed);
     }
 }
 
@@ -168,6 +189,8 @@ impl PinWindow {
             button_hot: Cell::new(false),
             button_down: Cell::new(false),
             chrome: RefCell::new(chrome),
+            dropping: Cell::new(false),
+            destroyed: Cell::new(false),
             notes: Rc::clone(notes),
         });
         // The window procedure holds one count of the state until WM_NCDESTROY.
@@ -243,6 +266,11 @@ impl PinWindow {
 
 impl Drop for PinWindow {
     fn drop(&mut self) {
+        self.state.dropping.set(true);
+        if self.state.destroyed.get() {
+            // Its handle may name another window by now.
+            return;
+        }
         // SAFETY: our window, on this thread; WM_NCDESTROY lets go of the state's count.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
@@ -272,7 +300,8 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
         let faded = s
             .layer
             .fade_out(size, opacity)
-            .and_then(|()| s.layer.commit());
+            .and_then(|()| s.layer.commit())
+            .inspect_err(|e| s.failed("its close", e));
         // A grace frame or two after the curve, so its last frame has shown.
         let ms = motion::FAST_MS as u32 + 17;
         // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it.
@@ -283,6 +312,13 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     let _ = s.layer.commit();
     hide_windows(hwnd, s);
     s.notes.borrow_mut().push_back(Note::Gone(id));
+}
+
+/// Whether `msg` asks the window to close the way Windows closes windows: Alt+F4 (which
+/// Windows turns into `SC_CLOSE`), the system command, `WM_CLOSE` from anyone. The pin
+/// takes it as its own close, with its fade; the window is never destroyed by it.
+fn is_close_request(msg: u32, wp: WPARAM) -> bool {
+    msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (wp.0 & 0xfff0) == SC_CLOSE as usize)
 }
 
 /// Hides the pin's window and its chrome's (whose frame would stay without it).
@@ -381,7 +417,7 @@ fn track_button(hwnd: HWND, s: &PinState, client: Option<Point>) {
     };
     if s.button_hot.replace(hot) != hot {
         sync_chrome(s);
-        let _ = s.layer.commit();
+        s.commit("its close button");
     }
 }
 
@@ -502,9 +538,7 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
             .layout(None, rect.size(), scale_of(hwnd), chrome_look(s));
     }
     place(hwnd, s, rect, true);
-    if let Err(e) = s.layer.commit() {
-        warn!("pin: cannot show the zoom: {e}");
-    }
+    s.commit("the zoom");
     s.note(PinEvent::Zoomed {
         id: s.id.get(),
         zoom,
@@ -528,7 +562,7 @@ pub(super) fn set_opacity(s: &PinState, percent: u8) {
         .set_opacity(f32::from(percent) / 100.0)
         .and_then(|()| s.layer.commit());
     if let Err(e) = shown {
-        warn!("pin: cannot change its opacity: {e}");
+        s.failed("its opacity", &e);
     }
     s.note(PinEvent::Opacity {
         id: s.id.get(),
@@ -566,6 +600,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PinState;
     if msg == WM_NCDESTROY {
         if !raw.is_null() {
+            // SAFETY: the pointer from `Rc::into_raw`, alive until taken back just below.
+            let s = unsafe { &*raw };
+            destroyed(s);
             // SAFETY: the pointer from `Rc::into_raw`, taken back once.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -592,9 +629,34 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+/// The window is destroyed. Only its [`PinWindow`]'s drop destroys it; should anything
+/// else, the pin is gone at once (the manager hears it, and never reuses the window).
+fn destroyed(s: &PinState) {
+    s.destroyed.set(true);
+    if s.dropping.get() {
+        return;
+    }
+    let id = s.id.get();
+    warn!(id = id.0, "pin: its window was destroyed");
+    if id.0 != 0 {
+        if !s.closing.replace(true) {
+            s.note(PinEvent::Closing(id));
+        }
+        // Even mid-fade: its timer died with it. A pin already settled ignores it.
+        s.notes.borrow_mut().push_back(Note::Gone(id));
+    }
+}
+
 /// A message's own handling; `None` for the default.
 fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let id = s.id.get();
+    if is_close_request(msg, wp) {
+        // The spare (no pin yet) and a closing pin have nothing to close.
+        if id.0 != 0 {
+            start_close(hwnd, s);
+        }
+        return Some(LRESULT(0));
+    }
     match msg {
         // The client area is the whole window.
         WM_NCCALCSIZE => Some(LRESULT(0)),
@@ -618,7 +680,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             // SAFETY: our window, on this thread.
             unsafe { SetCapture(hwnd) };
             sync_chrome(s);
-            let _ = s.layer.commit();
+            s.commit("its chrome");
             Some(LRESULT(0))
         }
         WM_LBUTTONUP if s.button_down.get() => {
@@ -630,7 +692,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 start_close(hwnd, s);
             } else {
                 sync_chrome(s);
-                let _ = s.layer.commit();
+                s.commit("its chrome");
             }
             Some(LRESULT(0))
         }
@@ -663,7 +725,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
                 s.note(PinEvent::HoverEnter(id));
                 sync_chrome(s);
-                let _ = s.layer.commit();
+                s.commit("its chrome");
             }
             if let Some(drag) = s.grab.get() {
                 drag_to(hwnd, s, drag, client_point(lp));
@@ -682,7 +744,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             end_drag(hwnd, s);
             if s.button_down.replace(false) {
                 sync_chrome(s);
-                let _ = s.layer.commit();
+                s.commit("its chrome");
             }
             Some(LRESULT(0))
         }
@@ -691,7 +753,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             if s.hovered.replace(false) {
                 s.note(PinEvent::HoverLeave(id));
                 sync_chrome(s);
-                let _ = s.layer.commit();
+                s.commit("its chrome");
             }
             Some(LRESULT(0))
         }
@@ -745,14 +807,14 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         WM_SETFOCUS => {
             s.focused.set(true);
             sync_chrome(s);
-            let _ = s.layer.commit();
+            s.commit("its chrome");
             s.note(PinEvent::Focus { id, focused: true });
             Some(LRESULT(0))
         }
         WM_KILLFOCUS => {
             s.focused.set(false);
             sync_chrome(s);
-            let _ = s.layer.commit();
+            s.commit("its chrome");
             s.note(PinEvent::Focus { id, focused: false });
             Some(LRESULT(0))
         }

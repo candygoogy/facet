@@ -190,7 +190,7 @@ const SCROLL_DIP: f32 = 48.0;
 const MK_MBUTTON: usize = 0x0010;
 /// The editor's failures, each a [`ToastKind::Problem`] in its toast, in
 /// Snipping Tool's words: "Couldn't save that image." (`ErrorSaving`).
-const SAVE_FAILED: &str = "Couldn\u{2019}t save that image.";
+pub(crate) const SAVE_FAILED: &str = "Couldn\u{2019}t save that image.";
 /// See [`SAVE_FAILED`]: `ErrorCopyToClipboard`.
 const COPY_FAILED: &str = "Couldn\u{2019}t copy that image.";
 /// See [`SAVE_FAILED`]: `ErrorSomethingWentWrong` (the automatic copy of an

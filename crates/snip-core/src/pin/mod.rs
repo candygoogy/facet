@@ -108,6 +108,18 @@ pub enum PinEvent {
     Closed(PinId),
 }
 
+/// What a pin's menu or keys asked for that needs its PNG ([`PinManager::png`]), kept
+/// until the PNG comes when it had not yet ([`PinManager::wait_for_png`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinRequest {
+    /// Copy.
+    Copy,
+    /// Save as.
+    SaveAs,
+    /// Open in editor.
+    Edit,
+}
+
 /// How the pins behave; the defaults are the product's.
 #[derive(Debug, Clone, Copy)]
 pub struct PinOptions {
@@ -133,6 +145,8 @@ struct Pin {
     /// The picture as a PNG, for copying, saving or opening it in the editor; it comes a
     /// little after the pin, from a worker thread ([`PinManager::set_png`]).
     png: Option<Arc<Vec<u8>>>,
+    /// What was asked of the pin before its PNG came: done when it comes (the last asked).
+    waiting: Option<PinRequest>,
 }
 
 /// Owns the pins, on the thread that made it (Core's UI thread), which must run a message
@@ -146,6 +160,8 @@ pub struct PinManager {
     notes: Notes,
     /// A pin took the spare window: a new one is wanted ([`PinManager::wants_spare`]).
     refill: bool,
+    /// Showing a pin's change failed since the last [`PinManager::take_failed`].
+    failed: bool,
     next_id: u64,
 }
 
@@ -164,6 +180,7 @@ impl PinManager {
             spare: None,
             notes: Rc::new(RefCell::new(VecDeque::new())),
             refill: false,
+            failed: false,
             next_id: 1,
         }
     }
@@ -177,6 +194,9 @@ impl PinManager {
     /// Makes the hidden spare window when there is none, so the next pin only needs its
     /// picture. Call it when the UI thread has a moment (not during an overlay's fade).
     pub fn prepare_spare(&mut self, renderer: &Renderer) {
+        if self.spare.as_ref().is_some_and(|w| w.state.destroyed.get()) {
+            self.spare = None;
+        }
         if self.spare.is_some() {
             return;
         }
@@ -277,7 +297,7 @@ impl PinManager {
                 windows::Win32::Foundation::E_INVALIDARG.0,
             ));
         }
-        let window = match self.spare.take() {
+        let window = match self.spare.take().filter(|w| !w.state.destroyed.get()) {
             Some(w) => w,
             None => PinWindow::new(renderer, &self.notes, self.animate())?,
         };
@@ -311,7 +331,11 @@ impl PinManager {
             // Commits the picture, zoom and opacity together, before the window shows.
             target.present()
         })();
-        // A window that failed may be broken with the device: it is not kept.
+        // A window that failed may be broken with the device: it is not kept, and the
+        // owner checks the device ([`PinManager::take_failed`]).
+        if shown.is_err() {
+            self.failed = true;
+        }
         shown?;
         let hwnds: Vec<HWND> = below
             .iter()
@@ -329,6 +353,7 @@ impl PinManager {
             id,
             window,
             png: None,
+            waiting: None,
         });
         Ok(())
     }
@@ -366,9 +391,7 @@ impl PinManager {
             window::show_chrome_at(c.hwnd, rect, margin, self.options.show);
         }
         window::sync_chrome(s);
-        if let Err(e) = s.layer.commit() {
-            warn!("pin: cannot show its chrome: {e}");
-        }
+        s.commit("its chrome");
     }
 
     /// Shows `text` in the pin's label (its zoom, its opacity), under it or, near the
@@ -399,18 +422,32 @@ impl PinManager {
             .label(renderer, text, inside)
             .and_then(|()| s.layer.commit());
         if let Err(e) = shown {
-            warn!("pin: cannot show its label: {e}");
+            s.failed("its label", &e);
         }
     }
 
     /// After the graphics device was lost: every pin is made again on `renderer`'s new
     /// device from its PNG, at the same place, zoom and opacity, keeping its id. A pin
-    /// whose PNG has not come yet cannot be: it closes. Returns the pins made again and the
-    /// ones closed ([`PinEvent::Closed`] follows for those).
+    /// whose PNG has not come yet cannot be: it closes. A pin already closing is not made
+    /// again: it is gone at once. Returns the pins made again and the ones closed
+    /// ([`PinEvent::Closed`] follows for those, and for the closing ones).
     pub fn rebuild(&mut self, renderer: &Renderer) -> (usize, Vec<PinId>) {
+        // Closing pins end here; their window (and its fade) goes with the old device.
+        let ending: Vec<PinId> = self
+            .pins
+            .iter()
+            .filter(|p| p.window.state.closing.get())
+            .map(|p| p.id)
+            .collect();
+        {
+            let mut notes = self.notes.borrow_mut();
+            notes.retain(|n| !matches!(n, Note::Gone(id) if ending.contains(id)));
+            notes.extend(ending.iter().map(|&id| Note::Event(PinEvent::Closed(id))));
+        }
         let old: Vec<Rebuilt> = self
             .pins
             .iter()
+            .filter(|p| !p.window.state.closing.get())
             .map(|p| {
                 let s = &p.window.state;
                 (
@@ -422,10 +459,10 @@ impl PinManager {
                 )
             })
             .collect();
-        // The windows and the spare held layers of the old device.
+        // The windows and the spare held layers of the old device. Notes already queued stay
+        // (their pins keep their ids); the old windows' drops add none.
         self.pins.clear();
         self.spare = None;
-        self.notes.borrow_mut().clear();
         let mut made = 0;
         let mut closed = Vec::new();
         for (id, rect, zoom, opacity, png) in old {
@@ -611,10 +648,36 @@ impl PinManager {
 
     /// Keeps `png`, the pin's picture encoded on a worker thread, for its menu's actions.
     /// The picture's pixels on the graphics card stay the only full copy.
-    pub fn set_png(&mut self, id: PinId, png: Vec<u8>) {
-        if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
-            p.png = Some(Arc::new(png));
+    /// Returns what was asked of the pin while it waited for it
+    /// ([`PinManager::wait_for_png`]), to be done now.
+    pub fn set_png(&mut self, id: PinId, png: Vec<u8>) -> Option<PinRequest> {
+        let p = self.pins.iter_mut().find(|p| p.id == id)?;
+        p.png = Some(Arc::new(png));
+        p.waiting.take()
+    }
+
+    /// Keeps `request`, asked of the pin before its PNG came, for [`PinManager::set_png`]
+    /// to hand back; it replaces one kept before (one request waits per pin). False when
+    /// there is no such pin, or it is closing.
+    pub fn wait_for_png(&mut self, id: PinId, request: PinRequest) -> bool {
+        match self
+            .pins
+            .iter_mut()
+            .find(|p| p.id == id && !p.window.state.closing.get())
+        {
+            Some(p) => {
+                p.waiting = Some(request);
+                true
+            }
+            None => false,
         }
+    }
+
+    /// Whether showing a pin's change failed since the last call (the graphics device may
+    /// be lost): the owner checks the device and, if it was lost, calls
+    /// [`PinManager::rebuild`]. Read after [`PinManager::take_events`].
+    pub fn take_failed(&mut self) -> bool {
+        std::mem::take(&mut self.failed)
     }
 
     /// Starts closing the pin: it takes no input from now and fades out (at once with
@@ -653,10 +716,12 @@ impl PinManager {
         for note in notes {
             match note {
                 Note::Event(e) => events.push(e),
+                Note::Failed => self.failed = true,
                 Note::Gone(id) => {
                     if let Some(at) = self.pins.iter().position(|p| p.id == id) {
                         let pin = self.pins.remove(at);
-                        if self.spare.is_none() {
+                        // A destroyed window is never reused.
+                        if self.spare.is_none() && !pin.window.state.destroyed.get() {
                             pin.window.park();
                             self.spare = Some(pin.window);
                         }
