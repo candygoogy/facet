@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use snip_draw::Document;
-use snip_geometry::{Bitmap, Point, Rect, Region, Size, dip_to_px, pin_size};
+use snip_geometry::{Bitmap, Point, Rect, Region, Size, pin_size};
 use snip_render::{Image, PIN_HINT, PIN_THROUGH_TIP, Renderer, paint_capture};
 use snip_win::WinError;
 use tracing::{info, warn};
@@ -469,7 +469,8 @@ impl PinManager {
     }
 
     /// Shows `text` in the pin's label (its zoom, its opacity), under it or, near the
-    /// bottom of its monitor, inside its bottom edge; it holds a moment and fades.
+    /// bottom of its monitor, inside its bottom edge (above a pin too low for that), kept
+    /// on its monitor; it holds a moment and fades.
     pub fn show_label(&self, renderer: &Renderer, id: PinId, text: &str) {
         let Some(p) = self.find(id) else { return };
         // The chrome and the label in one commit (the label's).
@@ -480,20 +481,27 @@ impl PinManager {
         let chrome = s.chrome.borrow();
         let Some(c) = chrome.as_ref() else { return };
         let rect = p.window.rect();
-        let scale = window::scale_of(p.window.hwnd);
-        let bottom = snip_win::monitors().ok().and_then(|l| {
-            l.monitors()
-                .iter()
-                .filter(|m| m.bounds.intersect(&rect).is_some())
-                .map(|m| m.bounds.bottom)
-                .max()
-        });
-        // The label and its gap need this much under the pin.
-        let room = dip_to_px(40.0, scale);
-        let inside = bottom.is_some_and(|b| rect.bottom + room > b);
+        let m = c.layer.margin();
+        // The pin's monitor (the one most of it is on), in the chrome window's pixels.
+        let monitor = snip_win::monitors()
+            .ok()
+            .and_then(|l| {
+                l.monitors()
+                    .iter()
+                    .filter_map(|m| m.bounds.intersect(&rect).map(|part| (part, m.bounds)))
+                    .max_by_key(|(part, _)| u64::from(part.width()) * u64::from(part.height()))
+                    .map(|(_, bounds)| bounds)
+            })
+            .unwrap_or(Rect {
+                left: i32::MIN / 4,
+                top: i32::MIN / 4,
+                right: i32::MAX / 4,
+                bottom: i32::MAX / 4,
+            })
+            .translate(m - rect.left, m - rect.top);
         let shown = c
             .layer
-            .label(renderer, text, inside)
+            .label(renderer, text, monitor)
             .and_then(|()| s.layer.commit());
         if let Err(e) = shown {
             s.failed("its label", &e);
