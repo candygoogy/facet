@@ -8,20 +8,22 @@
 //! `SubtitleTextBlock` title.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
-    FAST, MeasuredHeight, Transition, decelerate, decelerate_at, faded, fold_glide, fold_opacity,
-    folded_height, hover_state, measure_height, mix, set_hover, transition,
+    FAST, HOVER_FADE, InlineReveal, MeasuredHeight, Transition, decelerate, decelerate_at, faded,
+    fold_glide, fold_opacity, folded_height, hover_state, kept, measure_height, mix, set_hover,
+    transition,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, ElementId, InteractiveElement as _,
-    IntoElement, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, ElementId, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 /// The space between cards.
@@ -36,10 +38,57 @@ const CARD_ICON_SIZE: f32 = 20.0;
 /// Action chevron for link cards (Segoe Fluent Icons `ChevronRightMed`, `SettingsCard` `ActionIcon`).
 const CHEVRON_RIGHT_ACTION: &str = "\u{E974}";
 
-/// Test lookup of an active (accent-tinted) [`summary_tile_muted`].
+/// Test lookup of a summary card's tile in [`HeroState::Active`] (accent-tinted).
 pub const SUMMARY_TILE_ACTIVE_SELECTOR: &str = "summary-tile-active";
-/// Test lookup of a muted (neutral-tinted) [`summary_tile_muted`].
+/// Test lookup of a summary card's tile in any other [`HeroState`] (quiet, neutral).
 pub const SUMMARY_TILE_MUTED_SELECTOR: &str = "summary-tile-muted";
+/// Test lookup of the segment at the start of a summary card's status line (a state's
+/// glyph and its words), present while it shows.
+pub const SUMMARY_SEGMENT_SELECTOR: &str = "summary-segment";
+
+/// Where what a settings page opens with stands, one look on every page: `Active` keeps the
+/// accent tile; the others use the quiet tile, and the state is said once in words (in the
+/// title or the line, or in a short segment at the start of the line), with a glyph for
+/// `Paused` and `Attention`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeroState {
+    /// Working as set.
+    #[default]
+    Active,
+    /// Turned off by a setting.
+    Off,
+    /// Paused for now.
+    Paused,
+    /// Not working although it should: something needs a look.
+    Attention,
+}
+
+impl HeroState {
+    /// The 12-DIP glyph at the start of the status line, and whether it is in `p.warn`.
+    fn glyph(self) -> Option<(&'static str, bool)> {
+        match self {
+            HeroState::Active | HeroState::Off => None,
+            HeroState::Paused => Some((glyph::PAUSE, false)),
+            HeroState::Attention => Some((glyph::WARNING, true)),
+        }
+    }
+}
+
+/// What a summary card showed last, kept across frames.
+struct HeroMemory {
+    /// The state last known; `None` before any.
+    state: Option<HeroState>,
+    title: SharedString,
+    /// How often the title changed, which keys its fade.
+    title_changes: usize,
+}
+
+/// The segment at the start of a status line: a state's glyph and the words of a reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Segment {
+    glyph: Option<(&'static str, bool)>,
+    reason: Option<&'static str>,
+}
 
 /// Where a row sits in a joined group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -597,31 +646,29 @@ pub fn section_header(text: impl Into<SharedString>, first: bool, cx: &App) -> A
 }
 
 /// The card that opens a page with what matters most on it: a native plain Segoe Fluent
-/// glyph (or app icon), a `SubtitleTextBlock` title, a status/description line, and actions.
+/// glyph tile (or app icon), a `SubtitleTextBlock` title, a status/description line, and actions.
 #[derive(IntoElement)]
 pub struct SummaryCard {
     id: ElementId,
     lead: Option<AnyElement>,
+    tile: Option<&'static str>,
+    /// `None`: not known yet, the card keeps the last state it showed.
+    state: Option<HeroState>,
+    reason: Option<&'static str>,
     title: SharedString,
     description: Option<AnyElement>,
     actions: Vec<AnyElement>,
     selector: Option<DebugSelector>,
 }
 
-/// A summary card's accent-tinted lead icon tile: a 40×40 rounded square with `p.accent_soft`
-/// fill, a 1 px `p.card_stroke` border, and a crisp 20-DIP Segoe Fluent glyph in `p.accent_text`.
-pub fn summary_tile(code: &'static str, cx: &App) -> gpui::Div {
-    summary_tile_muted(code, false, cx)
-}
-
-/// Like [`summary_tile`], switching to a quiet neutral fill (`p.quiet` / `p.text_secondary`)
-/// when `muted` is true (paused, off, or inactive) with no extra corner badge geometry.
-pub fn summary_tile_muted(code: &'static str, muted: bool, cx: &App) -> gpui::Div {
+/// A summary card's 40×40 lead tile with a 20-DIP glyph: `p.accent_soft` / `p.accent_text`
+/// while `active`, `p.quiet` / `p.text_secondary` otherwise, the two mixed by `v` as it fades.
+fn hero_tile(code: &'static str, active: bool, v: f32, cx: &App) -> gpui::Div {
     let p = palette(cx);
-    let (bg, fg, selector) = if muted {
-        (p.quiet, p.text_secondary, SUMMARY_TILE_MUTED_SELECTOR)
+    let selector = if active {
+        SUMMARY_TILE_ACTIVE_SELECTOR
     } else {
-        (p.accent_soft, p.accent_text, SUMMARY_TILE_ACTIVE_SELECTOR)
+        SUMMARY_TILE_MUTED_SELECTOR
     };
     div()
         .flex()
@@ -630,11 +677,11 @@ pub fn summary_tile_muted(code: &'static str, muted: bool, cx: &App) -> gpui::Di
         .justify_center()
         .size(px(40.0))
         .rounded(px(CARD_RADIUS))
-        .bg(bg)
+        .bg(mix(p.quiet, p.accent_soft, v))
         .border_1()
         .border_color(p.card_stroke)
         .debug_selector(move || selector.into())
-        .child(glyph(code, 20.0).text_color(fg))
+        .child(glyph(code, 20.0).text_color(mix(p.text_secondary, p.accent_text, v)))
 }
 
 impl SummaryCard {
@@ -643,6 +690,9 @@ impl SummaryCard {
         SummaryCard {
             id: id.into(),
             lead: None,
+            tile: None,
+            state: Some(HeroState::Active),
+            reason: None,
             title: title.into(),
             description: None,
             actions: Vec::new(),
@@ -672,9 +722,29 @@ impl SummaryCard {
         self
     }
 
-    /// The picture at the left (an icon, a folder, keycaps).
+    /// A picture of its own at the left instead of a tile (About's app icon).
     pub fn lead(mut self, lead: impl IntoElement) -> SummaryCard {
         self.lead = Some(lead.into_any_element());
+        self
+    }
+
+    /// The tile at the left, with the glyph `code`, tinted by [`SummaryCard::state`].
+    pub fn tile(mut self, code: &'static str) -> SummaryCard {
+        self.tile = Some(code);
+        self
+    }
+
+    /// Where the page stands (`Active` by default); `None` while it is not known yet, which
+    /// keeps the state last shown.
+    pub fn state(mut self, state: impl Into<Option<HeroState>>) -> SummaryCard {
+        self.state = state.into();
+        self
+    }
+
+    /// The words that say why, where neither the title nor the line already says it
+    /// ("Auto-save is off"): they unfold at the start of the line.
+    pub fn status(mut self, reason: Option<&'static str>) -> SummaryCard {
+        self.reason = reason;
         self
     }
 
@@ -697,12 +767,134 @@ impl ParentElement for SummaryCard {
     }
 }
 
+/// The segment's words and glyph, as they stand at the start of the status line.
+fn segment(seg: Segment, cx: &App) -> gpui::Div {
+    let p = palette(cx);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .whitespace_nowrap()
+        .debug_selector(|| SUMMARY_SEGMENT_SELECTOR.into())
+        .when_some(seg.glyph, |this, (code, warn)| {
+            this.child(glyph(code, 12.0).mr(px(4.0)).text_color(if warn {
+                p.warn
+            } else {
+                p.text_secondary
+            }))
+        })
+        .when_some(seg.reason, |this, reason| {
+            this.child(div().font_weight(FontWeight::SEMIBOLD).child(reason))
+                .child(
+                    div()
+                        .mx(px(4.0))
+                        .text_color(p.text_tertiary)
+                        .child("\u{b7}"),
+                )
+        })
+}
+
 impl RenderOnce for SummaryCard {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let r = CARD_RADIUS;
         let title_selector = self.selector.clone();
         let actions_selector = self.selector.clone();
+        // Not known yet: the card holds what it showed last (Active before anything).
+        // What the card showed last: the state last known (not known yet keeps it), and the
+        // title with how often it changed. The first state known after an unknown one lands
+        // at once, as a first frame does (Core's first answer).
+        let memory =
+            window.use_keyed_state(ElementId::from((self.id.clone(), "hero")), cx, |_, _| {
+                HeroMemory {
+                    state: self.state,
+                    title: self.title.clone(),
+                    title_changes: 0,
+                }
+            });
+        let (last_state, title_changed) = {
+            let last = memory.read(cx);
+            (last.state, last.title != self.title)
+        };
+        let first_known = last_state.is_none() && self.state.is_some();
+        let known = self.state.or(last_state);
+        if known != last_state || title_changed {
+            let title = self.title.clone();
+            memory.update(cx, |m, _| {
+                m.state = known;
+                if title_changed && !first_known {
+                    m.title_changes += 1;
+                }
+                m.title = title;
+            });
+        }
+        let title_changes = memory.read(cx).title_changes;
+        let state = known.unwrap_or_default();
+        let lead = match (self.lead, self.tile) {
+            (Some(lead), _) => Some(lead),
+            (None, Some(code)) => {
+                let active = state == HeroState::Active;
+                // The tile's fill and glyph fade between accent and quiet (167 ms, decelerate).
+                let v: f32 = transition(
+                    ElementId::from((self.id.clone(), "hero-tile")),
+                    if active { 1.0_f32 } else { 0.0 },
+                    Transition::new(if first_known { Duration::ZERO } else { FAST })
+                        .easing(decelerate()),
+                    window,
+                    cx,
+                );
+                Some(hero_tile(code, active, v.clamp(0.0, 1.0), cx).into_any_element())
+            }
+            (None, None) => None,
+        };
+        // The segment: the state's glyph and the reason, kept while it folds away.
+        let seg = Segment {
+            glyph: state.glyph(),
+            reason: self.reason,
+        };
+        let seg_now = (seg.glyph.is_some() || seg.reason.is_some()).then_some(seg);
+        let shown = seg_now.is_some();
+        let seg_id = ElementId::from((self.id.clone(), "status"));
+        let seg_kept = kept(&seg_id, seg_now, window, cx);
+        // A changed title fades in (83 ms, decelerate); the first one is there at once.
+        let title = div()
+            .when_some(title_selector, |this, s| {
+                this.debug_selector(move || s.format_with("-title"))
+            })
+            .type_subtitle()
+            .text_color(p.text)
+            .child(self.title);
+        let title = if title_changes > 0 {
+            title
+                .with_animation(
+                    ("hero-title-in", title_changes),
+                    Animation::new(HOVER_FADE).with_easing(decelerate_at),
+                    |this, t| this.opacity(t),
+                )
+                .into_any_element()
+        } else {
+            title.into_any_element()
+        };
+        let line = (self.description.is_some() || seg_kept.is_some()).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .type_caption()
+                .text_color(p.text_secondary)
+                .when_some(seg_kept, |this, seg| {
+                    this.child(
+                        InlineReveal::new(seg_id, shown, segment(seg, cx))
+                            .size(200.0, 16.0)
+                            .natural_width(200.0)
+                            .gap(0.0)
+                            .snap(first_known),
+                    )
+                })
+                .when_some(self.description, |this, d| {
+                    this.child(div().flex_1().min_w_0().child(d))
+                })
+        });
         div()
             .id(self.id)
             .when_some(self.selector, |this, s| {
@@ -734,30 +926,15 @@ impl RenderOnce for SummaryCard {
                             .gap(px(16.0))
                             .flex_1()
                             .min_w(px(260.0))
-                            .when_some(self.lead, |this, lead| this.child(lead))
+                            .when_some(lead, |this, lead| this.child(lead))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .when_some(title_selector, |this, s| {
-                                                this.debug_selector(move || s.format_with("-title"))
-                                            })
-                                            .type_subtitle()
-                                            .text_color(p.text)
-                                            .child(self.title),
-                                    )
-                                    .when_some(self.description, |this, d| {
-                                        this.child(
-                                            div()
-                                                .type_caption()
-                                                .text_color(p.text_secondary)
-                                                .child(d),
-                                        )
-                                    }),
+                                    .child(title)
+                                    .when_some(line, |this, line| this.child(line)),
                             ),
                     )
                     .when(!self.actions.is_empty(), |this| {
@@ -788,9 +965,9 @@ mod tests {
     };
 
     use super::{
-        CARD_GAP, CARD_RADIUS, CardGroup, SUMMARY_TILE_ACTIVE_SELECTOR,
-        SUMMARY_TILE_MUTED_SELECTOR, SettingsCard, SummaryCard, foot_row, runs, section_header,
-        summary_tile, summary_tile_muted,
+        CARD_GAP, CARD_RADIUS, CardGroup, HeroState, SUMMARY_SEGMENT_SELECTOR,
+        SUMMARY_TILE_ACTIVE_SELECTOR, SUMMARY_TILE_MUTED_SELECTOR, SettingsCard, SummaryCard,
+        foot_row, runs, section_header,
     };
     use crate::widgets::controls::{ButtonKind, PushButton};
     use crate::widgets::icon::glyph;
@@ -911,7 +1088,7 @@ mod tests {
                 .p_4()
                 .child(
                     SummaryCard::new("sum", "Screenshot shortcut")
-                        .lead(summary_tile(glyph::KEYBOARD, cx))
+                        .tile(glyph::KEYBOARD)
                         .test_selector("sum")
                         .child(div().w(gpui::px(220.0)).h(gpui::px(32.0))),
                 )
@@ -1198,42 +1375,98 @@ mod tests {
         }
     }
 
-    struct TileMuteHost {
-        muted: bool,
+    struct HeroHost {
+        state: Option<HeroState>,
+        reason: Option<&'static str>,
     }
 
-    impl Render for TileMuteHost {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .p_4()
-                .child(summary_tile_muted(glyph::SETTINGS, self.muted, cx))
+    impl Render for HeroHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(gpui::px(600.0)).p_4().child(
+                SummaryCard::new("hero", "Pictures")
+                    .tile(glyph::FOLDER)
+                    .state(self.state)
+                    .status(self.reason)
+                    .test_selector("hero")
+                    .description(
+                        div()
+                            .truncate()
+                            .debug_selector(|| "hero-line".into())
+                            .child("C:/Pictures"),
+                    ),
+            )
         }
     }
 
-    /// `summary_tile_muted` keeps exact 40×40 tile geometry and toggles cleanly between
-    /// accent-tinted active and neutral muted states with no corner badge overhang.
+    /// Every `HeroState` draws the 40x40 tile, accent only while `Active`; Paused and
+    /// Attention put their glyph at the start of the line, a reason unfolds there too, and an
+    /// unknown state (`None`) keeps the one shown last.
     #[gpui::test]
-    fn summary_tile_muted_switches_between_active_and_muted_states(cx: &mut TestAppContext) {
-        let (host, cx) = cx.add_window_view(|_, _| TileMuteHost { muted: false });
-        draw(cx);
-        let active = cx
-            .debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR)
-            .unwrap_or_else(|| panic!("active tile rendered"));
-        assert_eq!(f32::from(active.size.width), 40.0);
-        assert_eq!(f32::from(active.size.height), 40.0);
-        assert!(cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_none());
-
-        cx.update(|_, cx| {
-            host.update(cx, |h, cx| {
-                h.muted = true;
-                cx.notify();
-            });
+    fn hero_state_tints_tile_and_unfolds_segment(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, cx) = cx.add_window_view(|_, _| HeroHost {
+            state: Some(HeroState::Active),
+            reason: None,
         });
         draw(cx);
-        let muted = cx
-            .debug_bounds(SUMMARY_TILE_MUTED_SELECTOR)
-            .unwrap_or_else(|| panic!("muted tile rendered"));
-        assert_eq!(muted.size, active.size);
-        assert!(cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_none());
+        let tile = cx
+            .debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR)
+            .unwrap_or_else(|| panic!("active tile"));
+        assert_eq!(f32::from(tile.size.width), 40.0);
+        assert_eq!(f32::from(tile.size.height), 40.0);
+        assert!(cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_none());
+        assert!(cx.debug_bounds(SUMMARY_SEGMENT_SELECTOR).is_none());
+        let title = cx.debug_bounds("hero-title").expect("title");
+        let line = cx.debug_bounds("hero-line").expect("line");
+        assert_eq!(
+            line.left(),
+            title.left(),
+            "no segment: the line starts under the title"
+        );
+
+        let set =
+            |cx: &mut VisualTestContext, state: Option<HeroState>, reason: Option<&'static str>| {
+                cx.update(|_, cx| {
+                    host.update(cx, |h, cx| {
+                        h.state = state;
+                        h.reason = reason;
+                        cx.notify();
+                    });
+                });
+                draw(cx);
+                draw(cx);
+            };
+        for (state, reason, segment) in [
+            (HeroState::Off, None, false),
+            (HeroState::Off, Some("Auto-save is off"), true),
+            (HeroState::Paused, None, true),
+            (HeroState::Attention, None, true),
+        ] {
+            set(cx, Some(state), reason);
+            let muted = cx
+                .debug_bounds(SUMMARY_TILE_MUTED_SELECTOR)
+                .unwrap_or_else(|| panic!("{state:?}: quiet tile"));
+            assert_eq!(muted.size, tile.size, "{state:?}: same tile geometry");
+            assert!(cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_none());
+            assert_eq!(
+                cx.debug_bounds(SUMMARY_SEGMENT_SELECTOR).is_some(),
+                segment,
+                "{state:?} {reason:?}: segment"
+            );
+            let line = cx.debug_bounds("hero-line").expect("line");
+            assert_eq!(
+                line.left() > title.left(),
+                segment,
+                "{state:?}: line moves right"
+            );
+        }
+        // Not known yet: the card keeps Attention, the state it showed last.
+        set(cx, None, None);
+        assert!(cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some());
+        assert!(cx.debug_bounds(SUMMARY_SEGMENT_SELECTOR).is_some());
+        set(cx, Some(HeroState::Active), None);
+        assert!(cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some());
+        let line = cx.debug_bounds("hero-line").expect("line");
+        assert_eq!(line.left(), title.left(), "segment folded away");
     }
 }

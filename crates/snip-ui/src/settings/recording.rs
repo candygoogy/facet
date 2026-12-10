@@ -7,11 +7,11 @@
 //! Facet's.
 
 use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString};
-use snip_settings::{AfterStop, GameHudMode, Shortcuts};
+use snip_settings::{AfterStop, GameHudMode, Settings, Shortcuts};
 
-use super::screenshots::{FolderCard, folder_card, select_control};
+use super::screenshots::{AUTO_SAVE_OFF, FolderCard, folder_card, select_control};
 use super::{Model, switch_card, switch_card_disabled};
-use crate::widgets::card::{CardGroup, SettingsCard, section_header};
+use crate::widgets::card::{CardGroup, HeroState, SettingsCard, section_header};
 use crate::widgets::icon::glyph;
 
 /// Distinct Segoe Fluent Icons glyph (`View`) for choosing what opens after a recording stops.
@@ -53,6 +53,19 @@ fn game_hud_description(mode: GameHudMode) -> &'static str {
     }
 }
 
+/// How the Recording summary card looks, and the words at the start of its line: Off while
+/// screen recording is off, or while nothing is saved (auto-save off and no game clips kept).
+pub(super) fn recording_hero(s: &Settings) -> (HeroState, Option<&'static str>) {
+    let r = &s.recording;
+    if !r.enabled {
+        (HeroState::Off, Some("Screen recording is off"))
+    } else if !r.auto_save && !(r.game_mode && r.game_always_save) {
+        (HeroState::Off, Some(AUTO_SAVE_OFF))
+    } else {
+        (HeroState::Active, None)
+    }
+}
+
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let r = &m.settings().recording;
@@ -64,6 +77,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
     let custom = !r.folder.is_empty();
     let (title, path) = m.recordings_folder_display();
+    let (state, reason) = recording_hero(m.settings());
     let folder = folder_card(
         model,
         FolderCard {
@@ -71,11 +85,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             title,
             path,
             custom,
-            muted: !r.auto_save && !(r.game_mode && r.game_always_save),
+            state,
+            reason,
             set: |s, folder| s.recording.folder = folder,
             clear: |s| s.recording.folder.clear(),
         },
-        cx,
     );
 
     // `AutoSaveRecordingsToggle`. Beside the folder, as Snipping Tool has it; when

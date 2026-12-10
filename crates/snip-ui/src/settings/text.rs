@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{Model, open_off_thread, setting_selector, switch_card, switch_card_disabled};
 use crate::theme::TypeRamp as _;
-use crate::widgets::card::{CardGroup, SummaryCard, summary_tile_muted};
+use crate::widgets::card::{CardGroup, HeroState, SummaryCard};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
 
@@ -26,9 +26,19 @@ fn languages_summary(languages: Option<&[String]>) -> SharedString {
     }
 }
 
+/// How Text recognition's summary card looks: Off while it is off (the title says so), and
+/// Attention while it is on with no recognition language installed.
+pub(super) fn text_hero(enabled: bool, languages: Option<&[String]>) -> HeroState {
+    match (enabled, languages) {
+        (false, _) => HeroState::Off,
+        (true, Some([])) => HeroState::Attention,
+        (true, _) => HeroState::Active,
+    }
+}
+
 /// The summary card opening Text recognition: on/off status, installed languages and
 /// Windows' language settings button.
-fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
+fn summary(m: &Model, enabled: bool) -> AnyElement {
     let title = if enabled {
         "Text recognition is on"
     } else {
@@ -36,14 +46,15 @@ fn summary(m: &Model, enabled: bool, cx: &App) -> AnyElement {
     };
     let tag = if enabled { "on" } else { "off" };
     let subtitle = languages_summary(m.languages.as_deref());
-    let muted = !enabled || matches!(m.languages.as_deref(), Some([]));
+    let state = text_hero(enabled, m.languages.as_deref());
     let status = div()
         .tnum()
         .debug_selector(move || setting_selector(&format!("text.summary.{tag}")))
         .child(subtitle);
 
     SummaryCard::new("text.summary", title)
-        .lead(summary_tile_muted(glyph::FONT, muted, cx))
+        .tile(glyph::FONT)
+        .state(state)
         .setting_selector("text.summary")
         .description(status)
         .child(
@@ -104,7 +115,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .description("Text extractor: join copied lines into one"),
             enabled,
         );
-    vec![summary(m, enabled, cx), recognition.into_any_element()]
+    vec![summary(m, enabled), recognition.into_any_element()]
 }
 
 #[cfg(test)]

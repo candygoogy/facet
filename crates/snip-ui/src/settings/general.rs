@@ -12,9 +12,7 @@ use snip_settings::Notification;
 use super::screenshots::select_control;
 use super::{Model, setting_selector, switch_card};
 use crate::home::{NOT_RUNNING, PAUSE};
-use crate::widgets::card::{
-    CardGroup, SettingsCard, SummaryCard, section_header, summary_tile_muted,
-};
+use crate::widgets::card::{CardGroup, HeroState, SettingsCard, SummaryCard, section_header};
 use crate::widgets::controls::PushButton;
 use crate::widgets::icon::glyph;
 
@@ -63,7 +61,7 @@ const NOTIFICATIONS: [(Notification, &str); 2] = [
 
 /// Facet's status for the General summary card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GeneralState {
+pub(super) enum GeneralState {
     /// Core answered and shortcuts are active.
     Running,
     /// Core answered and shortcuts are paused.
@@ -111,10 +109,20 @@ fn summary_status(
     }
 }
 
+/// How General's summary card looks in `state`; `None` while connecting, which keeps the
+/// state last known.
+pub(super) fn hero_state(state: GeneralState) -> Option<HeroState> {
+    match state {
+        GeneralState::Running => Some(HeroState::Active),
+        GeneralState::Paused => Some(HeroState::Paused),
+        GeneralState::Down => Some(HeroState::Attention),
+        GeneralState::Connecting => None,
+    }
+}
+
 /// The summary card opening General: Facet's live status and a Pause / Resume action.
-fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
+fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
     let (title, subtitle, state, tag) = summary_status(m.core_down, m.answered, m.paused);
-    let muted = matches!(state, GeneralState::Paused | GeneralState::Down);
     let status = div()
         .truncate()
         .debug_selector(move || setting_selector(&format!("general.summary.{tag}")))
@@ -136,7 +144,8 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
         });
 
     SummaryCard::new("general.summary", title)
-        .lead(summary_tile_muted(glyph::SETTINGS, muted, cx))
+        .tile(glyph::SETTINGS)
+        .state(hero_state(state))
         .setting_selector("general.summary")
         .description(status)
         .child(action)
@@ -146,7 +155,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     vec![
-        summary(model, m, cx),
+        summary(model, m),
         switch_card(
             model,
             "general.start_at_sign_in",
