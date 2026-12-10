@@ -5,10 +5,10 @@
 //! nothing and allocates nothing: the window grows or shrinks around the same pixels. A
 //! static pin costs nothing per frame (no swap chain, no presents, no timers).
 //!
-//! The pin's frame (its edge and shadow, and its accent ring, [`crate::PinChrome`]) lives in
+//! The pin's frame (its shadow, and its accent ring and badge, [`crate::PinChrome`]) lives in
 //! the chrome's window, left out of captures, but on this device: the layer gives it the
-//! same close and entrance as the picture, in the same commit, and its opacity: the edge
-//! and shadow the picture's, the ring never under [`RING_FLOOR`] ([`frame_opacities`]).
+//! same close and entrance as the picture, in the same commit, and its opacity: the shadow
+//! gone on a see-through pin, the ring never under [`RING_FLOOR`] ([`frame_opacities`]).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -36,19 +36,25 @@ use crate::renderer::{Renderer, SurfaceLayer, Target, begin_time, is_loss, set_o
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
 const CLOSE_SCALE: f32 = 0.96;
 
-/// The least opacity of a pin's accent ring: a pin made see-through (Ctrl+wheel) still
+/// The least opacity of a pin's accent ring (and its badge): a pin made see-through still
 /// shows clearly that it is pinned.
 pub(crate) const RING_FLOOR: f32 = 0.6;
 
-/// The opacities of a pin's frame at the pin's `opacity`: its edge and shadow follow the
-/// picture; its ring follows it down to [`RING_FLOOR`] and no further.
+/// The opacity at which a see-through pin's shadow is gone (board: it fades out between
+/// 100 % and 60 %, as it would darken what the pin is compared against).
+pub(crate) const SHADOW_GONE: f32 = 0.6;
+
+/// The opacities of a pin's frame at the pin's `opacity`: its shadow at
+/// `(opacity - 60 %) / 40 %` (whole on an opaque pin, gone at [`SHADOW_GONE`]); its ring
+/// and badge follow the picture down to [`RING_FLOOR`] and no further.
 pub(crate) fn frame_opacities(opacity: f32) -> (f32, f32) {
     let opacity = opacity.clamp(0.0, 1.0);
-    (opacity, opacity.max(RING_FLOOR))
+    let shadow = ((opacity - SHADOW_GONE) / (1.0 - SHADOW_GONE)).clamp(0.0, 1.0);
+    (shadow, opacity.max(RING_FLOOR))
 }
 
 /// The frame's visuals in the chrome's window ([`PinLayer::set_frame`]), each with its own
-/// opacity effect: the whole (the close and the entrance), the edge and shadow, the ring.
+/// opacity effect: the whole (the close and the entrance), the shadow, the ring and badge.
 struct Frame {
     root: (IDCompositionVisual, IDCompositionEffectGroup),
     shadow: (IDCompositionVisual, IDCompositionEffectGroup),
@@ -192,8 +198,8 @@ impl PinLayer {
         .map_err(win("render: PinLayer::set_zoom"))
     }
 
-    /// The whole pin shows at `opacity` (0.0 to 1.0), its frame with it: its edge and
-    /// shadow at the same, its ring at no less than [`RING_FLOOR`].
+    /// The whole pin shows at `opacity` (0.0 to 1.0), its frame with it: its shadow fading
+    /// out on a see-through pin, its ring at no less than [`RING_FLOOR`] ([`frame_opacities`]).
     pub fn set_opacity(&self, opacity: f32) -> Result<(), WinError> {
         self.opacity.set(opacity);
         set_opacity(&self.root, &self.effect, opacity)
@@ -205,7 +211,7 @@ impl PinLayer {
     }
 
     /// Has the frame (`root`, on this device, its origin on the picture's top-left pixel,
-    /// over `shadow`, its edge and shadow, and `ring`, its accent ring) show and leave with
+    /// over `shadow`, its shadow, and `ring`, its accent ring and badge) show and leave with
     /// the picture: its close and entrance, and its opacity ([`frame_opacities`]), from now
     /// on.
     pub(crate) fn set_frame(
@@ -377,7 +383,7 @@ impl PinLayer {
     }
 }
 
-/// The frame's edge and shadow and its ring at the pin's `opacity` ([`frame_opacities`]).
+/// The frame's shadow and its ring at the pin's `opacity` ([`frame_opacities`]).
 fn frame_set_opacity(frame: &Frame, opacity: f32) -> windows::core::Result<()> {
     let (shadow, ring) = frame_opacities(opacity);
     set_opacity(&frame.shadow.0, &frame.shadow.1, shadow)
@@ -415,14 +421,18 @@ pub(crate) fn compositor_animation(
 mod tests {
     use super::*;
 
-    /// A see-through pin keeps its ring clearly shown; its edge and shadow follow the
-    /// picture.
+    /// A see-through pin keeps its ring clearly shown; its shadow fades out between 100 %
+    /// and 60 % (board: `(opacity - 60 %) / 40 %`) and stays gone below.
     #[test]
-    fn the_ring_of_a_see_through_pin_stays_at_its_floor() {
-        assert_eq!(frame_opacities(1.0), (1.0, 1.0));
-        assert_eq!(frame_opacities(0.8), (0.8, 0.8));
-        assert_eq!(frame_opacities(0.6), (0.6, 0.6));
-        assert_eq!(frame_opacities(0.2), (0.2, RING_FLOOR));
-        assert_eq!(frame_opacities(0.0), (0.0, RING_FLOOR));
+    fn a_see_through_pin_loses_its_shadow_and_keeps_its_ring() {
+        let near = |(a, b): (f32, f32), (x, y): (f32, f32)| {
+            assert!((a - x).abs() < 1e-5 && (b - y).abs() < 1e-5, "{a}, {b}");
+        };
+        near(frame_opacities(1.0), (1.0, 1.0));
+        near(frame_opacities(0.9), (0.75, 0.9));
+        near(frame_opacities(0.8), (0.5, 0.8));
+        near(frame_opacities(0.6), (0.0, 0.6));
+        near(frame_opacities(0.2), (0.0, RING_FLOOR));
+        near(frame_opacities(0.0), (0.0, RING_FLOOR));
     }
 }

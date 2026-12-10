@@ -191,6 +191,9 @@ pub struct Screenshots {
     /// hint over a zone with levels; it stops at 3, and sets 3 once the wheel has stepped a
     /// level. Default 0. Not in the Settings window.
     pub zones_hint_shown: u8,
+    /// How many times a pin has shown its "Scroll to zoom" hint; it stops at 3, and sets 3
+    /// once a pin has been zoomed. Default 0. Not in the Settings window.
+    pub pin_hint_shown: u8,
 }
 
 impl Default for Screenshots {
@@ -219,6 +222,7 @@ impl Default for Screenshots {
             magnetic_edges: false,
             rectangle_zones: RectangleZones::Parts,
             zones_hint_shown: 0,
+            pin_hint_shown: 0,
         }
     }
 }

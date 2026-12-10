@@ -1917,6 +1917,8 @@ impl App {
 
         // Pause outlasts a restart: Core starts paused when it was paused as it ended.
         let paused = settings.general.paused;
+        let mut pins = PinManager::new(PinOptions::default());
+        pins.set_hint_shown(settings.screenshots.pin_hint_shown);
         let mut app = App {
             tools: ToolMemory::new(
                 settings.screenshots.start_tool,
@@ -1976,7 +1978,7 @@ impl App {
             warm_fs_check: None,
             idle_trim: IdleTrim::default(),
             editors: Vec::new(),
-            pins: PinManager::new(PinOptions::default()),
+            pins,
             pin_delivery: None,
             pin_flattens: Vec::new(),
             pin_saves: Vec::new(),
@@ -4433,6 +4435,19 @@ impl App {
         });
     }
 
+    /// A pin showed its hint "Scroll to zoom", or a pin was zoomed: the count is remembered
+    /// in the settings file (`[screenshots] pin_hint_shown`), as
+    /// [`App::remember_magnifier_hint`] writes its own.
+    fn remember_pin_hint(&mut self, times: u8) {
+        if self.settings.screenshots.pin_hint_shown == times {
+            return;
+        }
+        self.remember(|s| s.screenshots.pin_hint_shown = times);
+        self.write_setting("screenshots", "pin_hint_shown", &times.to_string(), |s| {
+            s.screenshots.pin_hint_shown == times
+        });
+    }
+
     /// Makes `set`, a choice Core remembers itself (the overlay's mode, the last tool...), in
     /// the settings in use, and in the settings that wait for the capture's end, which were
     /// read before the choice: the file gets it too ([`App::write_setting`]).
@@ -5536,11 +5551,26 @@ impl App {
         let renderer = self.renderer.clone();
         match event {
             PinEvent::HoverEnter(id) | PinEvent::DpiChanged { id, .. } => {
+                // The count as the settings have it (the file may have been edited).
+                self.pins
+                    .set_hint_shown(self.settings.screenshots.pin_hint_shown);
                 if let Some(r) = &renderer {
                     self.pins.show_chrome(r, id);
                 }
             }
+            PinEvent::Hint { id, at } => {
+                if self.pin_menu.is_none()
+                    && let Some(r) = &renderer
+                    && let Some(times) = self.pins.show_hint(r, id, at)
+                {
+                    self.remember_pin_hint(times);
+                }
+            }
             PinEvent::Zoomed { id, zoom, .. } => {
+                // Zooming is what the hint teaches: it shows no more.
+                if self.pins.hint_done() {
+                    self.remember_pin_hint(crate::pin::PIN_HINT_TIMES);
+                }
                 if let Some(r) = &renderer {
                     let percent = (zoom * 100.0).round() as u32;
                     self.pins.show_label(r, id, &format!("{percent}%"));

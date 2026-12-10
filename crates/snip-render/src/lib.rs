@@ -134,7 +134,9 @@ pub use overlay::{
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 #[cfg(feature = "test-support")]
 pub use picture_test::{assert_picture, write_picture};
-pub use pin_chrome::{ChromeLook, PinChrome, pin_chrome_margin, pin_close_button};
+pub use pin_chrome::{
+    ChromeLook, PIN_HINT, PinChrome, pin_chrome_margin, pin_close_button, text_on_accent,
+};
 pub use pin_layer::PinLayer;
 pub use renderer::{
     Backend, CompositorClock, Image, Layers, MarksSet, PictureLayer, ReadBack, Renderer,

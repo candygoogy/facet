@@ -102,7 +102,7 @@ fn manager() -> PinManager {
     })
 }
 
-/// A pin's frame (its edge and shadow, in its chrome's window) comes with the pin, before
+/// A pin's frame (its shadow, ring and badge, in its chrome's window) comes with the pin, before
 /// any hover, round it the same each side, and follows its zoom.
 #[test]
 fn a_pin_frame_shows_at_rest_and_follows_the_zoom() {
@@ -294,6 +294,13 @@ fn a_pin_chrome_follows_every_drag_move() {
     // SAFETY: messages to our own hidden window, on its thread.
     unsafe {
         SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lparam(grab)));
+        // A move under 3 DIP is not a drag yet: the pin stays (and keeps its arrow).
+        let nudge = Point {
+            x: grab.x + 2,
+            y: grab.y + 1,
+        };
+        SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(lparam(nudge)));
+        assert_eq!(pins.rect(id).unwrap(), initial_pin);
         for delta in [
             Point { x: 10, y: 5 },
             Point { x: 37, y: -12 },
@@ -320,4 +327,47 @@ fn a_pin_chrome_follows_every_drag_move() {
         }
         SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam(grab)));
     }
+}
+
+/// The pointer resting on a pin asks for its hint while some are left; each one shown
+/// counts, once; after a pin has been zoomed, never again.
+#[test]
+fn the_pin_hint_shows_until_a_pin_is_zoomed() {
+    use windows::Win32::UI::WindowsAndMessaging::WM_TIMER;
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    pins.prepare_spare(&renderer);
+    pins.set_hint_shown(1);
+    let id = pins
+        .pin_bitmap(&renderer, &pattern(120, 90), Point { x: 200, y: 180 })
+        .unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    pins.take_events();
+    // The pointer moves to `at` and rests there (the window's rest timer, sent).
+    let rest = |pins: &mut PinManager, at: Point| -> Option<Point> {
+        // SAFETY: messages to our own hidden window, on its thread.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(lparam(at)));
+            SendMessageW(hwnd, WM_TIMER, Some(WPARAM(2)), Some(LPARAM(0)));
+        }
+        pins.take_events().into_iter().find_map(|e| match e {
+            PinEvent::Hint { id: of, at } if of == id => Some(at),
+            _ => None,
+        })
+    };
+    let at = Point { x: 30, y: 20 };
+    assert_eq!(rest(&mut pins, at), Some(at));
+    assert_eq!(
+        pins.show_hint(&renderer, id, at),
+        Some(2),
+        "the second time"
+    );
+    assert_eq!(pins.show_hint(&renderer, id, at), None, "already showing");
+    let at = rest(&mut pins, Point { x: 40, y: 25 }).unwrap();
+    // A pin is zoomed: the hint is done, for every pin, once.
+    assert!(pins.hint_done());
+    assert!(!pins.hint_done());
+    assert_eq!(pins.show_hint(&renderer, id, at), None);
+    assert_eq!(rest(&mut pins, Point { x: 50, y: 30 }), None);
 }

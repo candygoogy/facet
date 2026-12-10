@@ -15,7 +15,7 @@
 
 mod window;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,6 +28,10 @@ use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
 
 use window::{Note, Notes, PinWindow};
+
+/// How many times in all the pins' hint ([`snip_render::PIN_HINT`]) shows; never again once a
+/// pin has been zoomed (`[screenshots] pin_hint_shown` counts them).
+pub const PIN_HINT_TIMES: u8 = 3;
 
 /// Names one pin for as long as Core runs; never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -101,6 +105,14 @@ pub enum PinEvent {
         /// The new scale, in percent.
         scale_percent: u32,
     },
+    /// The pointer has rested on the pin while hints are left: its hint may show at `at`
+    /// (in the pin's window), with [`PinManager::show_hint`].
+    Hint {
+        /// The pin.
+        id: PinId,
+        /// The pointer, in the pin's window.
+        at: Point,
+    },
     /// The pin started closing (double-click, Esc, [`PinManager::close`]): its chrome goes
     /// now. Its window fades out by itself.
     Closing(PinId),
@@ -162,6 +174,9 @@ pub struct PinManager {
     refill: bool,
     /// Showing a pin's change failed since the last [`PinManager::take_failed`].
     failed: bool,
+    /// How many more times the hint may show, shared with the windows, which wait for the
+    /// pointer to rest only while some are left.
+    hints_left: Rc<Cell<u8>>,
     next_id: u64,
 }
 
@@ -181,6 +196,7 @@ impl PinManager {
             notes: Rc::new(RefCell::new(VecDeque::new())),
             refill: false,
             failed: false,
+            hints_left: Rc::new(Cell::new(0)),
             next_id: 1,
         }
     }
@@ -200,7 +216,7 @@ impl PinManager {
         if self.spare.is_some() {
             return;
         }
-        match PinWindow::new(renderer, &self.notes, self.animate()) {
+        match PinWindow::new(renderer, &self.notes, &self.hints_left, self.animate()) {
             Ok(w) => {
                 self.spare = Some(w);
                 self.refill = false;
@@ -301,7 +317,7 @@ impl PinManager {
         }
         let window = match self.spare.take().filter(|w| !w.state.destroyed.get()) {
             Some(w) => w,
-            None => PinWindow::new(renderer, &self.notes, self.animate())?,
+            None => PinWindow::new(renderer, &self.notes, &self.hints_left, self.animate())?,
         };
         self.refill = true;
         let animate = self.animate();
@@ -439,6 +455,68 @@ impl PinManager {
         if let Err(e) = shown {
             s.failed("its label", &e);
         }
+    }
+
+    /// The hint has shown `times` times so far (`[screenshots] pin_hint_shown`): it may
+    /// show until [`PIN_HINT_TIMES`].
+    pub fn set_hint_shown(&mut self, times: u8) {
+        self.hints_left.set(PIN_HINT_TIMES.saturating_sub(times));
+    }
+
+    /// Shows the hint on pin `id` beside the pointer at `at` (in the pin's window,
+    /// [`PinEvent::Hint`]), kept on the pointer's monitor, when hints are left: the number
+    /// of times it has shown now, to remember. `None` when it does not show.
+    pub fn show_hint(&self, renderer: &Renderer, id: PinId, at: Point) -> Option<u8> {
+        let left = self.hints_left.get();
+        let p = self.find(id)?;
+        let s = &p.window.state;
+        if left == 0 || s.closing.get() || s.hint_up.get() {
+            return None;
+        }
+        let chrome = s.chrome.borrow();
+        let c = chrome.as_ref()?;
+        let pin = p.window.rect();
+        let area = window::window_rect(c.hwnd);
+        let pointer = Point {
+            x: pin.left + at.x,
+            y: pin.top + at.y,
+        };
+        let monitor = snip_win::monitors()
+            .ok()
+            .map(|l| l.nearest(pointer).bounds)
+            .and_then(|m| m.intersect(&area))
+            .unwrap_or(area);
+        let local = |r: Rect| r.translate(-area.left, -area.top);
+        let shown = c
+            .layer
+            .hint(
+                renderer,
+                Point {
+                    x: pointer.x - area.left,
+                    y: pointer.y - area.top,
+                },
+                local(monitor),
+            )
+            .and_then(|()| s.layer.commit());
+        if let Err(e) = shown {
+            s.failed("its hint", &e);
+            return None;
+        }
+        s.hint_up.set(true);
+        self.hints_left.set(left - 1);
+        Some(PIN_HINT_TIMES - (left - 1))
+    }
+
+    /// A pin was zoomed: the hint shows no more, on any pin. True when it still could
+    /// until now (the count to remember is then [`PIN_HINT_TIMES`]).
+    pub fn hint_done(&self) -> bool {
+        if self.hints_left.replace(0) == 0 {
+            return false;
+        }
+        for p in &self.pins {
+            window::hide_hint(&p.window.state);
+        }
+        true
     }
 
     /// After the graphics device was lost: every pin is made again on `renderer`'s new

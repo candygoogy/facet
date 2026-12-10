@@ -382,7 +382,7 @@ pub(crate) fn paint_accent_button_from(
 /// more (WCAG). With Windows' accent shades (AccentLight2 dark, AccentDark1 light) that is
 /// WinUI's TextOnAccentFillColorPrimary: black in the dark theme, white in the light one.
 /// The second colour is TextOnAccentFillColorSecondary, for a pressed button.
-fn on_accent(accent: [u8; 4]) -> ([u8; 4], [u8; 4]) {
+pub(crate) fn on_accent(accent: [u8; 4]) -> ([u8; 4], [u8; 4]) {
     let lin = |c: u8| {
         let c = f32::from(c) / 255.0;
         if c <= 0.040_45 {

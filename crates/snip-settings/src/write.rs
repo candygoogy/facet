@@ -246,6 +246,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         magnetic_edges => toml_bool,
         rectangle_zones => |v: &crate::RectangleZones| toml_quoted(v.as_str()),
         zones_hint_shown => toml_u8,
+        pin_hint_shown => toml_u8,
     );
     diff_fields!(edits, "recording", old.recording, new.recording;
         enabled => toml_bool,
@@ -500,6 +501,7 @@ mod tests {
         new.screenshots.magnetic_edges = !old.screenshots.magnetic_edges;
         new.screenshots.rectangle_zones = crate::RectangleZones::Off;
         new.screenshots.zones_hint_shown = 3;
+        new.screenshots.pin_hint_shown = 3;
         new.recording.enabled = !old.recording.enabled;
         new.recording.fps = 30;
         new.recording.system_sound = !old.recording.system_sound;
