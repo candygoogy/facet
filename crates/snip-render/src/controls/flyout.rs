@@ -6,14 +6,15 @@
 //! Layout is pure and final from the first frame; opening only changes painting.
 
 use snip_draw::{BLUR_STRENGTHS, BlurToolLook, Color, PALETTE, ShapeKind, Style, TRANSPARENT};
+use snip_geometry::design::{keycap, menu};
 use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
-use super::capture_bar::{CHEVRON, new_control};
+use super::capture_bar::{CHEVRON, menu_keys, new_control};
 use super::looks::thumb_centre_dip;
 use super::motion::{FLYOUT_SLIDE_DIP, Motion};
 use super::paint::{
-    SWITCH_TRACK_DIP, SliderParts, SwitchLook, fade, focus_ring_around, glyph, mix, paint_slider,
-    paint_switch, panel, theme,
+    SWITCH_TRACK_DIP, SliderParts, SwitchLook, fade, focus_ring_around, glyph, mix, paint_keycaps,
+    paint_slider, paint_switch, panel, theme,
 };
 use super::slider::Slider;
 use super::{Control, ControlId, ControlState, TextMenuItem};
@@ -37,7 +38,7 @@ pub enum FlyoutKind {
     Blur,
     /// The colours for a shape's outline (from the shapes flyout).
     OutlineColors,
-    /// The colours for a shape's fill, with Transparent.
+    /// The colours for a shape's fill, with No fill.
     FillColors,
     /// The editor's zoom commands.
     Zoom,
@@ -231,7 +232,7 @@ const SWITCH_TRACK: (f32, f32) = SWITCH_TRACK_DIP;
 // TODO(F8 observe): where Snipping Tool shows `OcrExtractionDisclaimerLabel`.
 const WARNING_GAP: f32 = 12.0;
 const WARNING_LINE: f32 = 16.0;
-/// The index of Transparent among the swatches.
+/// The index of No fill among the swatches.
 pub(crate) const TRANSPARENT_INDEX: u8 = 30;
 
 /// The flyout of `kind` below `anchor` (a toolbar button), centred on it and kept inside
@@ -446,7 +447,12 @@ pub fn flyout(
                     (ControlId::MoreSettings, true),
                 ],
             };
-            let w = px(MENU_WIDTH);
+            // The menus with keys are wider, so each label keeps its room before them.
+            let w = px(match kind {
+                FlyoutKind::More { .. } => menu::MORE_WIDTH,
+                FlyoutKind::Context { .. } | FlyoutKind::TextMenu { .. } => menu::CONTEXT_WIDTH,
+                _ => MENU_WIDTH,
+            });
             let mut y = px(MENU_PAD);
             if kind == FlyoutKind::Zoom {
                 y = f.zoom_slider(w, px);
@@ -580,7 +586,7 @@ fn sized(w: i32, h: i32) -> Rect {
 
 impl Flyout {
     /// Lays out the swatch grid from `y`; returns its bottom. `with_transparent` adds
-    /// Transparent last. The swatch of `current` (alpha aside; `None` is Transparent) is
+    /// No fill last. The swatch of `current` (alpha aside; `None` is No fill) is
     /// checked.
     fn grid(
         &mut self,
@@ -1008,20 +1014,7 @@ impl FlyoutPainting<'_> {
             let rad = (r.right - r.left) / 2.0;
             let edge = self.px(1.0).max(1.0);
             if i == TRANSPARENT_INDEX {
-                p.fill_ellipse(centre, rad, rad, [0xff, 0xff, 0xff, 0xff]);
-                let d = rad * std::f32::consts::FRAC_1_SQRT_2;
-                p.line(
-                    PointF {
-                        x: centre.x - d,
-                        y: centre.y + d,
-                    },
-                    PointF {
-                        x: centre.x + d,
-                        y: centre.y - d,
-                    },
-                    self.px(2.0),
-                    [0x24, 0x12, 0xe8, 0xff],
-                );
+                self.no_fill_sign(p, centre, rad);
             } else {
                 p.fill_ellipse(centre, rad, rad, [color.b, color.g, color.r, 0xff]);
             }
@@ -1046,12 +1039,13 @@ impl FlyoutPainting<'_> {
             }
             let checked = self.weight(c, |s| s == ControlState::Checked);
             if checked > 0.0 {
-                let light = i == TRANSPARENT_INDEX
-                    || u32::from(color.r) * 299
-                        + u32::from(color.g) * 587
-                        + u32::from(color.b) * 114
+                let light =
+                    u32::from(color.r) * 299 + u32::from(color.g) * 587 + u32::from(color.b) * 114
                         > 150_000;
-                let check = if light {
+                // No fill shows the flyout under it: the check takes the flyout's ink.
+                let check = if i == TRANSPARENT_INDEX {
+                    t.icon
+                } else if light {
                     [0, 0, 0, 0xe4]
                 } else {
                     [0xff, 0xff, 0xff, 0xff]
@@ -1283,7 +1277,7 @@ impl FlyoutPainting<'_> {
         };
         match current {
             Some(col) => p.fill_ellipse(centre, rad, rad, [col.b, col.g, col.r, 0xff]),
-            None => p.fill_ellipse(centre, rad, rad, [0xff, 0xff, 0xff, 0xff]),
+            None => self.no_fill_sign(p, centre, rad),
         }
         p.stroke_ellipse(centre, rad - w / 2.0, rad - w / 2.0, w, t.divider_strong);
         let name = current
@@ -1299,7 +1293,14 @@ impl FlyoutPainting<'_> {
             right: r.right - self.px(24.0),
             ..r
         };
-        p.text(name, label, &self.text(12.0, 400, TextAlign::Start), t.icon);
+        // Body text, as a ComboBox's; a long name ends with "…".
+        p.text_lines(
+            name,
+            label,
+            &self.text(14.0, 400, TextAlign::Start),
+            t.icon,
+            1,
+        );
         let chevron = RectF {
             left: r.right - self.px(24.0),
             right: r.right - self.px(6.0),
@@ -1315,7 +1316,26 @@ impl FlyoutPainting<'_> {
         self.focus_ring(p, c, radius);
     }
 
-    /// The colour a colour button shows; `None` is Transparent.
+    /// No fill's swatch, the disc of radius `rad` at `centre` left empty: a diagonal from
+    /// its bottom left to its top right, 1.5 DIP in the critical colour. Its ring is the
+    /// caller's, as every swatch's.
+    fn no_fill_sign(&self, p: &mut Painter<'_>, centre: PointF, rad: f32) {
+        let d = rad * std::f32::consts::FRAC_1_SQRT_2;
+        p.line(
+            PointF {
+                x: centre.x - d,
+                y: centre.y + d,
+            },
+            PointF {
+                x: centre.x + d,
+                y: centre.y - d,
+            },
+            self.px(1.5),
+            theme(self.dark).critical,
+        );
+    }
+
+    /// The colour a colour button shows; `None` is No fill.
     fn current_color(&self, id: ControlId) -> Option<Color> {
         match id {
             ControlId::OutlineColor => Some(self.f.style.shape_outline.0),
@@ -1425,6 +1445,17 @@ impl FlyoutPainting<'_> {
             &self.text(14.0, 400, TextAlign::Start),
             ink,
         );
+        let keys = menu_keys(c.id);
+        if !keys.is_empty() {
+            let (dark, scale) = (self.dark, self.f.scale_percent);
+            let paint = |p: &mut Painter<'_>| paint_keycaps(p, keys, r, dark, scale);
+            // A disabled row's keys dim as the tray's do while the shortcuts are paused.
+            if c.state == ControlState::Disabled {
+                p.opacity_within(r, keycap::PAUSED, paint);
+            } else {
+                paint(p);
+            }
+        }
         self.focus_ring(p, c, radius);
     }
 }

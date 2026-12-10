@@ -236,7 +236,7 @@ impl ElapsedText {
 /// "1280 × 720" with every digit measured as "0", then as much room on the right as the
 /// mark has on its left. So it changes only when a side gains or loses a digit.
 pub fn start_slot_px(size: Size, scale_percent: u32) -> i32 {
-    let text = zeroed(&zone_size_text(size));
+    let text = zeroed(&size_text(size));
     fitted_slot_px(&[&text], scale_percent)
 }
 
@@ -276,9 +276,9 @@ fn zeroed(s: &str) -> String {
         .collect()
 }
 
-/// The Start bar's text for a zone recorded at `size`: "1280 × 720", thin spaces around
-/// the multiplication sign.
-fn zone_size_text(size: Size) -> String {
+/// A size as every label in Facet writes it: "1280 × 720", the multiplication sign with
+/// thin spaces around it. The Start bar's zone size, the overlay's size label.
+pub fn size_text(size: Size) -> String {
     format!("{}\u{2009}\u{D7}\u{2009}{}", size.w, size.h)
 }
 
@@ -1261,7 +1261,7 @@ pub(crate) fn paint_zone_size(
     };
     let mark = slot_mark_rect(slot, scale_percent);
     glyph(p, ZONE_GLYPH, mark, &style, t.icon_secondary);
-    let text = zone_size_text(size);
+    let text = size_text(size);
     let (style, rect) = (
         slot_text_style(scale_percent),
         slot_text_rect(slot, scale_percent),

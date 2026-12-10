@@ -8,7 +8,7 @@
 //! window"), which also works while the shortcuts are paused, so it never dims.
 //! Labels are Snipping Tool's.
 //!
-//! New's chevron opens "New snip options" (Snipping Tool's name for its flyout): the actions,
+//! New's chevron opens "New screenshot options" (Snipping Tool's "New snip options"): the actions,
 //! New screenshot, New recording (while recording is on) and Text extractor (while text
 //! recognition is on), each with its keys, as the tray menu lists them. "…" holds the tray's
 //! Shortcuts switch and Quit; the gear opens Settings. While snip's shortcuts are paused an
@@ -114,7 +114,7 @@ pub const TRY_AGAIN: &str = "Try again";
 /// See [`TRY_AGAIN`]: what the button says while Core starts.
 pub const STARTING: &str = "Starting\u{2026}";
 /// The paused InfoBar's title, message and action.
-pub const PAUSED_TITLE: &str = "Shortcuts paused";
+pub const PAUSED_TITLE: &str = "Shortcuts are paused";
 /// See [`PAUSED_TITLE`].
 pub const PAUSED_MESSAGE: &str = "Facet\u{2019}s shortcuts are off until you resume them.";
 /// "…": ends Core, as the tray menu's Quit Facet (the tray icon is off by default).
@@ -148,10 +148,11 @@ const DELAYS: [(u8, &str); 4] = [
     (10, "10-second delay"),
 ];
 
-/// The modes' name for assistive technology (`snippingModeDropdown` tooltip).
-const MODE_NAME: &str = "Snipping area";
-/// The delay list's name for assistive technology (`SnipDelayButton` tooltip).
-const DELAY_NAME: &str = "Delay snip";
+/// The modes' name for assistive technology (`snippingModeDropdown` tooltip, "Snipping
+/// area": Facet says screenshot everywhere, as the capture bar's tooltip).
+const MODE_NAME: &str = "Screenshot area";
+/// The delay list's name for assistive technology (`SnipDelayButton` tooltip, "Delay snip").
+const DELAY_NAME: &str = "Screenshot delay";
 /// New's name for assistive technology (`NewCaptureButton/AutomationProperties/Name/Snip`).
 const NEW_NAME: &str = "New screenshot";
 /// New's tooltip, with its key (`NewCaptureButton/ToolTipService/ToolTip/Snip`).
@@ -162,8 +163,8 @@ const NEW_KEY: &str = "Ctrl+N";
 const KEYS_ANYWHERE: &str = "anywhere";
 /// See [`KEYS_ANYWHERE`].
 const KEYS_HERE: &str = "in this window";
-/// The chevron's menu (`SnipDelayButtonFlyout/AutomationProperties/Name`).
-const NEW_OPTIONS: &str = "New snip options";
+/// The chevron's menu (`SnipDelayButtonFlyout/AutomationProperties/Name`, "New snip options").
+const NEW_OPTIONS: &str = "New screenshot options";
 /// The "…" menu's name.
 const MORE_NAME: &str = "More options";
 

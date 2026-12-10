@@ -1,7 +1,7 @@
 //! snip's own menu for the notification-area icon: the overlay's menu look in a window of its
 //! own, its numbers shared with the windows' menus ([`snip_geometry::design::menu`]). A
 //! header with the app's icon, its name over the switch's state ("Shortcuts on" or
-//! "Shortcuts paused") and the shortcuts' switch, then New screenshot, New recording (only
+//! "Shortcuts are paused") and the shortcuts' switch, then New screenshot, New recording (only
 //! once recording exists) and Text extractor (only with text recognition on), each with its
 //! keys as small flat keycaps, dimmed while paused; then Open Facet, Settings and Quit.
 //!
@@ -23,8 +23,8 @@ use super::ControlState;
 use super::flyout::{slider_parts, thumb_centre_px};
 use super::looks::thumb_centre_dip;
 use super::paint::{
-    SWITCH_TRACK_DIP, SwitchLook, acrylic_layers, fade, glyph, keycap_width,
-    mix as mix_premultiplied, paint_keycap, paint_slider, paint_switch, theme,
+    SWITCH_TRACK_DIP, SwitchLook, acrylic_layers, fade, glyph, mix as mix_premultiplied,
+    paint_keycaps, paint_slider, paint_switch, theme,
 };
 use super::slider::Slider;
 use crate::controls::preview::Surface;
@@ -217,7 +217,7 @@ const ROW_RADIUS: f32 = menu::ROW_RADIUS;
 const RADIUS: f32 = menu::RADIUS;
 const ITEM_ICON: (f32, f32) = menu::ICON;
 const ITEM_LABEL: f32 = menu::LABEL;
-/// The keycaps' right inset.
+/// The right inset of the keycaps and the opacity row's value.
 const CAPS_INSET: f32 = menu::RIGHT;
 /// The switch, as the overlay's switch rows have it ([`paint_switch`]).
 const SWITCH: (f32, f32) = SWITCH_TRACK_DIP;
@@ -236,9 +236,9 @@ pub const TRAY_MENU_TITLE: &str = "Facet";
 /// The header's second line: what the switch says now.
 pub fn tray_status_line(paused: bool) -> &'static str {
     if paused {
-        "Shortcuts paused"
+        "Shortcuts are paused"
     } else {
-        "Shortcuts on"
+        "Shortcuts are on"
     }
 }
 
@@ -645,7 +645,7 @@ pub struct TrayMenuView<'a> {
     /// Where the switch's knob is, 0.0 off to 1.0 on: it slides when the switch turns (and
     /// the keycaps brighten or dim with it).
     pub switch: f32,
-    /// The header's second line, 0.0 "Shortcuts paused" to 1.0 "Shortcuts on": they
+    /// The header's second line, 0.0 "Shortcuts are paused" to 1.0 "Shortcuts are on": they
     /// cross-fade when the switch turns.
     pub line: f32,
     /// The rows still blending out of an old look ([`TrayMenu::row_state`],
@@ -890,30 +890,6 @@ fn paint_opacity(p: &mut Painter<'_>, view: &TrayMenuView<'_>, r: RectF, ink: [u
     p.text(&format!("{percent}%"), value, &style, ink);
 }
 
-/// The keycaps of `keys`, right-aligned in the row `r`: flat keys with a lip, never buttons.
-fn paint_keycaps(p: &mut Painter<'_>, keys: &[String], r: RectF, dark: bool, scale: u32) {
-    let k = keycap::SMALL;
-    let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let widths: Vec<f32> = keys
-        .iter()
-        .map(|key| keycap_width(p, key, &k, scale))
-        .collect();
-    let total: f32 = widths.iter().sum::<f32>() + px(keycap::GAP) * (keys.len() as f32 - 1.0);
-    let h = px(k.height);
-    let top = ((r.top + r.bottom - h) / 2.0).round();
-    let mut left = r.right - px(CAPS_INSET) - total;
-    for (key, w) in keys.iter().zip(widths) {
-        let cap = RectF {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        };
-        paint_keycap(p, key, cap, &k, dark, scale);
-        left += w + px(keycap::GAP);
-    }
-}
-
 /// `a` to `b` by `t`, each channel.
 fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     let t = t.clamp(0.0, 1.0);
@@ -1049,8 +1025,8 @@ mod tests {
     /// T1: the header names what the switch does, in both states.
     #[test]
     fn the_header_says_whether_the_shortcuts_are_on() {
-        assert_eq!(tray_status_line(false), "Shortcuts on");
-        assert_eq!(tray_status_line(true), "Shortcuts paused");
+        assert_eq!(tray_status_line(false), "Shortcuts are on");
+        assert_eq!(tray_status_line(true), "Shortcuts are paused");
     }
 
     #[test]

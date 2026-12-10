@@ -1525,7 +1525,7 @@ impl Markup {
                             style.shape_outline.0 = c;
                         }
                     }
-                    // Past the palette: Transparent.
+                    // Past the palette: No fill.
                     FlyoutKind::FillColors => style.shape_fill = color,
                     _ => {}
                 }

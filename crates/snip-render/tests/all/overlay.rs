@@ -133,7 +133,10 @@ fn with_selected<T>(
         focus: None,
         monitor: MONITOR,
         dim,
-        size_label: Some("301 x 201".to_string()),
+        size_label: Some(snip_render::size_text(snip_geometry::Size {
+            w: 301,
+            h: 201,
+        })),
         dark,
         accent: [0xd4, 0x78, 0x00, 0xff],
         motion: Motion::settled(),
@@ -902,7 +905,7 @@ fn the_layers_compose_into_the_overlay() {
     selection.on_pointer(Pointer::Move(at(500, 300)));
     let label = selection
         .dragging_rect()
-        .map(|r| format!("{} x {}", r.width(), r.height()));
+        .map(|r| snip_render::size_text(r.size()));
     let v = view(&selection, &bar, &monitor, &backdrop, label);
     let d = layered_difference(&r, &image, &v);
     assert!(d <= 2, "past the edges: off by {d}");

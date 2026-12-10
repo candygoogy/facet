@@ -1216,9 +1216,10 @@ fn shown_rect(selection: &Selection) -> Option<Rect> {
     }
 }
 
-/// Formats the selection's size label ("W x H") when a rectangle is shown or dragged.
+/// Formats the selection's size label ("W × H", [`snip_render::size_text`]) when a
+/// rectangle is shown or dragged.
 fn format_size_label(selection: &Selection) -> Option<String> {
-    shown_rect(selection).map(|r| format!("{} x {}", r.width(), r.height()))
+    shown_rect(selection).map(|r| snip_render::size_text(r.size()))
 }
 
 /// Whether the lens `l` would cover the size label `text` of `selection` (at the bar's

@@ -61,7 +61,7 @@ pub const EVERYWHERE: &str = "Everywhere";
 /// The Print screen key's row.
 pub const PRINT_SCREEN: &str = PRINT_SCREEN_TITLE;
 /// The one-time offer (`[shortcuts] always_win_shift_s`), a switch.
-pub const OFFER: &str = "Always use this tool for Win+Shift+S";
+pub const OFFER: &str = "Always use this tool for Win + Shift + S";
 /// The line under it.
 pub const OFFER_DESCRIPTION: &str =
     "Also over administrator windows. Windows asks you to confirm Facet once, in Default apps";

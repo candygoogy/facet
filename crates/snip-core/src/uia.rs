@@ -270,10 +270,10 @@ pub(crate) fn spoken(c: &Control, video: bool) -> (Cow<'static, str>, Option<&'s
         return (Cow::Borrowed(name), None);
     }
     match c.id {
-        // `snippingModeDropdown/AutomationProperties/Name`,
-        // `RecordingModeDropdown/AutomationProperties/Name`.
+        // `RecordingModeDropdown/AutomationProperties/Name`, and
+        // `snippingModeDropdown/AutomationProperties/Name` with screenshot for snipping.
         ControlId::ModeMenu if video => return ("Recording Area Drop-down Menu".into(), None),
-        ControlId::ModeMenu => return ("Snipping Area Drop-down Menu".into(), None),
+        ControlId::ModeMenu => return ("Screenshot Area Drop-down Menu".into(), None),
         // `CloseScreenshotOverlayToolbarAutomationName`.
         ControlId::Close if !video => return ("Close".into(), Some("Esc")),
         _ => {}
@@ -1424,8 +1424,8 @@ mod tests {
             names(&t),
             [
                 OVERLAY_TOOLBAR,
-                "Snipping Area Drop-down Menu",
-                "Snip",
+                "Screenshot Area Drop-down Menu",
+                "Screenshot",
                 "Record",
                 "Quick mark-up",
                 "More tools",
@@ -1438,14 +1438,14 @@ mod tests {
             (Role::ToolBar, None, bar.rect)
         );
         assert!(t.elements[1..].iter().all(|e| e.parent == Some(0)));
-        let mode = get(&t, "Snipping Area Drop-down Menu");
+        let mode = get(&t, "Screenshot Area Drop-down Menu");
         assert_eq!((mode.role, mode.expanded), (Role::ComboBox, Some(false)));
         assert_eq!(mode.access_key, Some("Alt, A"));
         let quick = get(&t, "Quick mark-up");
         assert_eq!((quick.role, quick.checked), (Role::Toggle, Some(true)));
         assert_eq!(quick.accelerator, Some("Ctrl + E"));
         assert_eq!(quick.help, Some("Use shortcut"));
-        assert_eq!(get(&t, "Snip").checked, Some(true));
+        assert_eq!(get(&t, "Screenshot").checked, Some(true));
         assert_eq!(get(&t, "Record").checked, Some(false));
         assert_eq!(get(&t, "More tools").role, Role::MenuButton);
         let close = get(&t, "Close");
@@ -1469,7 +1469,7 @@ mod tests {
             [
                 OVERLAY_TOOLBAR,
                 "Recording Area Drop-down Menu",
-                "Snip",
+                "Screenshot",
                 "Record",
                 "Cancel recording",
             ]

@@ -41,9 +41,10 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Point, Rect, Size};
 use snip_render::{
-    Image, PREVIEW_BLEND, PreviewAction, PreviewLayout, PreviewLooks, PreviewNote, PreviewView,
-    Renderer, Surface, cover, fit_clip_lines, paint_preview, paint_preview_replacing,
-    preview_announcement, preview_layout, preview_rect, replace_progress, tallest_preview_rect,
+    Appearing, Image, PREVIEW_BLEND, PreviewAction, PreviewLayout, PreviewLooks, PreviewNote,
+    PreviewView, Renderer, Surface, TIP, Tooltip, cover, fit_clip_lines, paint_preview,
+    paint_preview_replacing, paint_tooltip, preview_announcement, preview_layout, preview_rect,
+    replace_progress, tallest_preview_rect, tooltip_above,
 };
 use snip_win::announce::{self, Description, Urgency};
 use snip_win::{WinError, accent_color_for_theme, animations_enabled, is_dark_mode};
@@ -65,10 +66,12 @@ use snip_render::window::transient::{self, CARD_MOTION, Frame, Host, HostSlot, P
 
 /// Timer id: the end of the stay.
 const TIMER_STAY: usize = 2;
+/// Timer id: Windows' hover time over an icon button, then its tooltip shows.
+const TIMER_TIP: usize = 3;
 /// The window class.
 const CLASS: PCWSTR = w!("snip.preview");
-/// The window's name, read by Narrator: Snipping Tool's `ToastImageDescription`.
-const NAME: PCWSTR = w!("Snipped screen area");
+/// The window's name, read by Narrator: the notification picture's description.
+const NAME: PCWSTR = w!("Captured screen area");
 /// The name of a recording's card.
 const CLIP_NAME: PCWSTR = w!("Screen recording");
 
@@ -122,6 +125,32 @@ struct Inner {
     pacing: Option<FramePacing>,
     /// What Narrator has been told about this card.
     voice: CardVoice,
+    /// The icon button's tooltip.
+    tip: CardTip,
+}
+
+/// The tooltip of the icon button the pointer rests on (the recording card's folder): it
+/// shows after Windows' hover time, fades in and out ([`TIP`]), and goes on leaving the
+/// button or on a press.
+struct CardTip {
+    /// The button the pointer rests on, waiting for the hover time or showing its tip.
+    on: Option<PreviewAction>,
+    /// The tooltip shown.
+    shown: Option<Tooltip>,
+    motion: Appearing<Tooltip>,
+    /// Its fade runs (or has just ended and needs its last paint).
+    moving: bool,
+}
+
+impl CardTip {
+    fn new(animate: bool) -> CardTip {
+        CardTip {
+            on: None,
+            shown: None,
+            motion: Appearing::new(TIP, animate, |_, _| true),
+            moving: false,
+        }
+    }
 }
 
 /// What Narrator has been told about one card: its lines when it appeared (once), and
@@ -390,6 +419,7 @@ impl Preview {
                 replacing: None,
                 pacing: animate.then(FramePacing::default),
                 voice: CardVoice::default(),
+                tip: CardTip::new(animate),
             }),
             on_action,
             slot: Rc::clone(slot),
@@ -512,6 +542,7 @@ impl Preview {
                 replacing: animate.then_some(old),
                 pacing: None,
                 voice: CardVoice::default(),
+                tip: CardTip::new(animate),
             }),
             on_action,
             slot: Rc::clone(slot),
@@ -640,6 +671,7 @@ fn needs_frame(inner: &Inner) -> bool {
         || inner.arrived.is_some()
         || inner.replacing.is_some()
         || inner.looks_moving
+        || inner.tip.moving
 }
 
 /// A new card's own state, for [`Preview::take_place`].
@@ -773,6 +805,7 @@ fn release(shared: &Shared) -> Option<(Host, bool)> {
     // thread because `Preview` is neither Send nor Sync.
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_STAY);
+        let _ = KillTimer(Some(hwnd), TIMER_TIP);
     }
     let taken = shared
         .inner
@@ -837,6 +870,7 @@ fn paint_card(inner: &mut Inner) -> Result<(), WinError> {
         looks,
         replacing,
         animate,
+        tip,
         ..
     } = inner;
     let Some(target) = host.as_mut().and_then(Host::target_mut) else {
@@ -877,6 +911,14 @@ fn paint_card(inner: &mut Inner) -> Result<(), WinError> {
             paint_preview_replacing(&mut p, &from, r.dy, &view, t);
         }
         None => paint_preview(&mut p, &view),
+    }
+    let scale = layout.scale_percent;
+    if let Some((t, a)) = tip.motion.ghost(now) {
+        paint_tooltip(&mut p, &t, *dark, scale, a.opacity);
+    }
+    if let Some(t) = &tip.shown {
+        let opacity = tip.motion.live(now).map_or(1.0, |a| a.opacity);
+        paint_tooltip(&mut p, t, *dark, scale, opacity);
     }
     p.finish()?;
     target.present()
@@ -1000,6 +1042,23 @@ fn handle(
             let p = client_point(lp);
             let name = inner.layout.name_at(p);
             speak_hover(&mut inner, hwnd, name);
+            let resting = inner.layout.tip_at(p).map(|b| b.action);
+            if resting != inner.tip.on {
+                hide_tip(&mut inner, hwnd);
+                if resting.is_some() {
+                    inner.tip.on = resting;
+                    let ms = snip_win::mouse_hover_time().as_millis();
+                    // SAFETY: our window and timer.
+                    unsafe {
+                        SetTimer(
+                            Some(hwnd),
+                            TIMER_TIP,
+                            u32::try_from(ms).unwrap_or(400),
+                            None,
+                        )
+                    };
+                }
+            }
             let hover = inner.layout.hit(p);
             if hover != inner.hover {
                 inner.hover = hover;
@@ -1008,9 +1067,16 @@ fn handle(
             }
             (handled, None)
         }
+        WM_TIMER if wp.0 == TIMER_TIP => {
+            // SAFETY: our window and timer.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+            show_tip(&mut inner);
+            (handled, None)
+        }
         WM_MOUSELEAVE => {
             inner.hovered = false;
             speak_hover(&mut inner, hwnd, None);
+            hide_tip(&mut inner, hwnd);
             let had_hover = inner.hover.take().is_some();
             let had_press = inner.pressed.take().is_some();
             if had_hover || had_press {
@@ -1024,6 +1090,7 @@ fn handle(
             (handled, None)
         }
         WM_LBUTTONDOWN => {
+            hide_tip(&mut inner, hwnd);
             inner.pressed = inner.layout.hit(client_point(lp));
             inner.stale = true;
             sync_looks(&mut inner);
@@ -1092,6 +1159,44 @@ fn speak_hover(inner: &mut Inner, hwnd: HWND, name: Option<&'static str>) {
     }
 }
 
+/// The tooltip of the icon button the pointer rests on ([`CardTip::on`]) shows, centred
+/// above it and kept on the card.
+fn show_tip(inner: &mut Inner) {
+    let Some(b) = inner
+        .tip
+        .on
+        .and_then(|on| inner.layout.buttons.iter().find(|b| b.action == on))
+    else {
+        return;
+    };
+    let r = b.rect;
+    let tooltip = tooltip_above(
+        b.label,
+        (r.left + r.right) / 2,
+        (r.top, r.bottom),
+        inner.layout.scale_percent,
+        inner.layout.card,
+    );
+    let tip = &mut inner.tip;
+    tip.shown = Some(tooltip);
+    tip.motion.update(tip.shown.as_ref(), Instant::now());
+    tip.moving = inner.animate;
+    inner.stale = true;
+}
+
+/// The tooltip goes (fading out), and so does its wait for the hover time.
+fn hide_tip(inner: &mut Inner, hwnd: HWND) {
+    if inner.tip.on.take().is_some() {
+        // SAFETY: our window and timer.
+        let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+    }
+    if inner.tip.shown.take().is_some() {
+        inner.tip.motion.update(None, Instant::now());
+        inner.tip.moving = inner.animate;
+        inner.stale = true;
+    }
+}
+
 /// The buttons' looks follow the pointer's hover and press: a change starts their blend.
 fn sync_looks(inner: &mut Inner) {
     let now = Instant::now();
@@ -1155,6 +1260,10 @@ fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<Pr
     if inner.looks_moving {
         inner.stale = true;
         inner.looks_moving = inner.looks.running(now, inner.animate);
+    }
+    if inner.tip.moving {
+        inner.stale = true;
+        inner.tip.moving = inner.tip.motion.running(now);
     }
     let mut ended = None;
     if inner.phase.moving() {

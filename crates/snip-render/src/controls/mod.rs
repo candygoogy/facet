@@ -35,7 +35,7 @@ mod tooltip;
 mod tray_menu;
 
 pub use capture_bar::{
-    capture_bar, color_picker_bar, color_picker_bar_for, extractor_bar, selection_strip,
+    capture_bar, color_picker_bar, color_picker_bar_for, extractor_bar, menu_keys, selection_strip,
 };
 pub(crate) use chip::paint_chip_in;
 pub use chip::{Chip, chip_tooltip, paint_chip, paint_chip_with, place_qr_row, qr_chip};
@@ -111,7 +111,8 @@ pub use record_bar::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, Handover, MicMeter, PULSE_FRAME_MS,
     RECORD_BAR_NAME, RecMic, RecordBarState, RecordBarView, StartBarState, border_opacity,
     border_rect, format_elapsed, meter_follow, mic_cell, mic_share, paint_border, paint_mic_cell,
-    paint_record_bar, paint_time_slot, record_bar, start_bar, start_size, time_slot_repaint_ms,
+    paint_record_bar, paint_time_slot, record_bar, size_text, start_bar, start_size,
+    time_slot_repaint_ms,
 };
 pub use record_bar::{
     SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
@@ -225,11 +226,11 @@ pub enum ControlId {
     MoreFolder,
     /// "Settings", in the More menu: Facet's Settings window.
     MoreSettings,
-    /// A colour of the palette (its index; 30 is Transparent).
+    /// A colour of the palette (its index; 30 is No fill).
     Swatch(u8),
     /// The thickness slider.
     Thickness,
-    /// The blur tool ("Blur (Ctrl+U)"); again while active, its flyout.
+    /// The blur tool ("Blur (Ctrl + U)"); again while active, its flyout.
     Blur,
     /// "Blur", the blur flyout's first look.
     BlurLookBlur,

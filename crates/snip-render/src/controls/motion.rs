@@ -565,6 +565,126 @@ pub struct Blend {
     pub t: f32,
 }
 
+/// How far a drop-down's chevron dips while its button is pressed, in DIPs (WinUI's
+/// DropDownButton and ComboBox chevron).
+pub const DIP_DIP: f32 = 2.0;
+/// The dip's way down, on a press, and back up, on the release (decelerate both ways).
+const DIP_DOWN: Duration = Duration::from_millis(table::FASTER_MS);
+const DIP_UP: Duration = Duration::from_millis(table::FAST_MS);
+
+/// One chevron's dip: from where it was to down (1.0) or up (0.0), since then.
+#[derive(Debug, Clone, Copy)]
+struct Dip {
+    id: ControlId,
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+/// The drop-down chevrons' dips ([`DIP_DIP`]): a chevron goes down over [`DIP_DOWN`] while
+/// its button is pressed and back over [`DIP_UP`] when released, from wherever it got to.
+/// Paint only; hit-testing is untouched. At once with "Animation effects" off.
+#[derive(Debug, Clone)]
+pub(crate) struct Dips {
+    dips: Vec<Dip>,
+    enabled: bool,
+}
+
+impl Dips {
+    pub(crate) fn new(enabled: bool) -> Dips {
+        Dips {
+            dips: Vec::new(),
+            enabled,
+        }
+    }
+
+    fn at(&self, d: &Dip, now: Instant) -> f32 {
+        let length = if d.to > d.from { DIP_DOWN } else { DIP_UP };
+        let t = progress(
+            now.saturating_duration_since(d.since),
+            length,
+            self.enabled,
+            decelerate,
+        );
+        d.from + (d.to - d.from) * t
+    }
+
+    /// The buttons' looks now: a chevron's button pressed dips, released comes back.
+    pub(crate) fn update(
+        &mut self,
+        looks: impl Iterator<Item = (ControlId, ControlState)>,
+        now: Instant,
+    ) {
+        for (id, state) in looks {
+            if !super::paint::has_chevron(id) {
+                continue;
+            }
+            let to = if state == ControlState::Pressed {
+                1.0
+            } else {
+                0.0
+            };
+            match self.dips.iter().position(|d| d.id == id) {
+                Some(i) if self.dips[i].to != to => {
+                    let from = self.at(&self.dips[i], now);
+                    self.dips[i] = Dip {
+                        id,
+                        from,
+                        to,
+                        since: now,
+                    };
+                }
+                Some(_) => {}
+                None if to > 0.0 => self.dips.push(Dip {
+                    id,
+                    from: 0.0,
+                    to,
+                    since: now,
+                }),
+                None => {}
+            }
+        }
+        let enabled = self.enabled;
+        self.dips.retain(|d| {
+            d.to > 0.0 || {
+                let t = progress(
+                    now.saturating_duration_since(d.since),
+                    DIP_UP,
+                    enabled,
+                    decelerate,
+                );
+                t < 1.0
+            }
+        });
+    }
+
+    /// Whether `d` still moves at `now`.
+    fn moving(&self, d: &Dip, now: Instant) -> bool {
+        let length = if d.to > d.from { DIP_DOWN } else { DIP_UP };
+        d.from != d.to
+            && progress(
+                now.saturating_duration_since(d.since),
+                length,
+                self.enabled,
+                decelerate,
+            ) < 1.0
+    }
+
+    /// Each chevron still moving at `now`, and how far down it is.
+    pub(crate) fn shown(&self, now: Instant) -> Vec<(ControlId, f32)> {
+        self.dips
+            .iter()
+            .filter(|d| self.moving(d, now))
+            .map(|d| (d.id, self.at(d, now)))
+            .collect()
+    }
+
+    /// Whether a chevron still moves at `now`.
+    pub(crate) fn running(&self, now: Instant) -> bool {
+        self.dips.iter().any(|d| self.moving(d, now))
+    }
+}
+
 /// How long the standing mark-up toolbar takes to morph into the counting record bar during
 /// combined capture mode's recording hand-off (Fluent ease-out).
 pub const RECORD_MORPH_MS: u64 = 220;
@@ -704,6 +824,10 @@ pub struct Motion {
     /// Opacity (`0.0..=1.0`) of the selection's frame/brackets fading out into the arriving
     /// accent recording border during a recording hand-off (`view.exiting`).
     pub exiting_marks_fade: Option<f32>,
+    /// The chevrons still dipping or coming back, and how far down each is, 0.0 to 1.0 of
+    /// [`DIP_DIP`] ([`Dips`]); one not listed is down while its button is pressed and up
+    /// otherwise.
+    pub dips: Vec<(ControlId, f32)>,
 }
 
 impl Motion {
@@ -742,6 +866,7 @@ impl Motion {
         record_morph: None,
         toolbar_morph: None,
         exiting_marks_fade: None,
+        dips: Vec::new(),
     };
 
     /// A `'static` reference to [`Motion::SETTLED`], for borrowed [`crate::OverlayView::motion`].
@@ -753,6 +878,13 @@ impl Motion {
     /// The glyph `id` had and how far its change is, while its glyph cross-fades.
     pub(crate) fn glyph_fade(&self, id: ControlId) -> Option<(ControlId, char, f32)> {
         self.glyph_fades.iter().find(|g| g.0 == id).copied()
+    }
+
+    /// How far `id`'s chevron has dipped, 0.0 (up) to 1.0 ([`Motion::dips`]); at rest,
+    /// down while its button is `pressed`.
+    pub(crate) fn dip(&self, id: ControlId, pressed: bool) -> f32 {
+        let rest = if pressed { 1.0 } else { 0.0 };
+        self.dips.iter().find(|d| d.0 == id).map_or(rest, |d| d.1)
     }
 
     /// The blend of `id`, if it is still blending.
@@ -971,6 +1103,8 @@ pub struct BarAnimations {
     /// When the hint began to fade out, until it has.
     hint_hidden: Option<Instant>,
     looks: Vec<Look>,
+    /// The drop-down chevrons' dip while their buttons are pressed.
+    dips: Dips,
     /// The bar's copy buttons' glyphs, and the QR chips' ([`BarAnimations::update_chips`]).
     copies: CopyFades,
     chip_copies: CopyFades,
@@ -1011,6 +1145,7 @@ impl BarAnimations {
             hint_shown: None,
             hint_hidden: None,
             looks: Vec::new(),
+            dips: Dips::new(enabled),
             copies: CopyFades::new(enabled),
             chip_copies: CopyFades::new(enabled),
             morph: None,
@@ -1286,6 +1421,13 @@ impl BarAnimations {
                 .chain(strip)
         };
         self.looks.retain(|l| current().any(|(id, _)| id == l.id));
+        // The chevrons follow the press itself, not an open menu's pressed look.
+        let pressed = bar
+            .controls
+            .iter()
+            .chain(strip.into_iter().flat_map(|s| s.controls.iter()))
+            .map(|c| (c.id, c.state));
+        self.dips.update(pressed, now);
         for (id, state) in current() {
             match self.looks.iter_mut().find(|l| l.id == id) {
                 None => self.looks.push(Look {
@@ -1347,6 +1489,7 @@ impl BarAnimations {
         };
         let menu = self.menu.live(now);
         let flyout = self.flyout.live(now);
+        let dips = self.dips.shown(now);
         let blends = self
             .looks
             .iter()
@@ -1402,6 +1545,7 @@ impl BarAnimations {
             record_morph: None,
             toolbar_morph: self.strip_morph(now),
             exiting_marks_fade: None,
+            dips,
         }
     }
 
@@ -1432,6 +1576,7 @@ impl BarAnimations {
             || self.words.running(now)
             || self.chips.running(now)
             || self.inks.running(now)
+            || self.dips.running(now)
             || self.looks.iter().any(|l| {
                 l.from != l.to
                     && progress(
@@ -1985,6 +2130,54 @@ mod tests {
             ),
             "{reached} {back:?}"
         );
+    }
+
+    /// A drop-down's chevron dips while its button is pressed, down over 83 ms and back
+    /// over 167 ms from where it got to; buttons without a chevron never dip, and with
+    /// "Animation effects" off it is at once.
+    #[test]
+    fn a_pressed_drop_down_s_chevron_dips_and_comes_back() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let at = |d: &Dips, now| d.shown(now).first().map_or(0.0, |x| x.1);
+        let mut d = Dips::new(true);
+        let press = [
+            (ControlId::ModeMenu, ControlState::Pressed),
+            (ControlId::Close, ControlState::Pressed),
+        ];
+        d.update(press.into_iter(), t0);
+        assert_eq!(d.shown(t0), [(ControlId::ModeMenu, 0.0)]);
+        assert!(d.running(ms(40)));
+        assert!(
+            at(&d, ms(40)) > 0.5,
+            "decelerate: most of the way at half time"
+        );
+        // Down: no motion; the pressed look says where it is.
+        assert_eq!(d.shown(ms(83)), []);
+        assert!(!d.running(ms(83)));
+        let settled = Motion {
+            dips: d.shown(ms(83)),
+            ..Motion::SETTLED
+        };
+        assert_eq!(settled.dip(ControlId::ModeMenu, true), 1.0);
+        // Released halfway back up from the bottom: it starts from there.
+        d.update(
+            [(ControlId::ModeMenu, ControlState::Hovered)].into_iter(),
+            ms(100),
+        );
+        assert_eq!(at(&d, ms(100)), 1.0);
+        assert!(at(&d, ms(150)) < 1.0);
+        assert!(d.running(ms(200)));
+        assert_eq!(d.shown(ms(267)), []);
+        assert!(!d.running(ms(267)));
+
+        let mut off = Dips::new(false);
+        off.update(
+            [(ControlId::MoreTools, ControlState::Pressed)].into_iter(),
+            t0,
+        );
+        assert_eq!(off.shown(t0), []);
+        assert!(!off.running(t0));
     }
 
     #[test]

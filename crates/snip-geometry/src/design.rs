@@ -30,6 +30,8 @@ pub mod menu {
     pub const COMMAND_WIDTH: f32 = 292.0;
     /// The "…" menu's width.
     pub const MORE_WIDTH: f32 = 240.0;
+    /// A right-click menu's width: room for its keys after the longest label.
+    pub const CONTEXT_WIDTH: f32 = 216.0;
     /// The narrowest a drop-down list gets (it takes its field's width otherwise).
     pub const LIST_MIN_WIDTH: f32 = 168.0;
     /// How far a command menu slides in from its button.

@@ -5,7 +5,7 @@
 //! "Transparency effects" off, or with nothing under them, they are the acrylic's tint,
 //! opaque.
 
-use snip_geometry::design::keycap;
+use snip_geometry::design::{keycap, menu};
 use snip_geometry::{PointF, Rect, RectF, dip_to_px};
 
 use super::capture_bar::{CHEVRON, RECORD_LABEL, START_LABEL};
@@ -14,7 +14,7 @@ use super::flyout::Behind;
 use super::layout::Metrics;
 use super::magnifier::ColorFormat;
 use super::motion::{
-    Entrance, Morph, Motion, RecordMorph, StripMorph, TOOLBAR_SLIDE_DIP, menu_item_state,
+    DIP_DIP, Entrance, Morph, Motion, RecordMorph, StripMorph, TOOLBAR_SLIDE_DIP, menu_item_state,
     shown_state,
 };
 use super::record_bar::{
@@ -386,6 +386,19 @@ impl Look {
 
 /// Whether the toolbar button `id` opens a flyout (a second click on the chosen tool):
 /// it shows a small chevron at its bottom right, on both bars.
+/// Whether `id`'s button carries a drop-down chevron, which dips while it is pressed
+/// ([`super::motion::DIP_DIP`]).
+pub(crate) fn has_chevron(id: ControlId) -> bool {
+    has_flyout(id)
+        || matches!(
+            id,
+            ControlId::ModeMenu
+                | ControlId::MoreTools
+                | ControlId::RedactOptions
+                | ControlId::ColorFormat
+        )
+}
+
 pub(crate) fn has_flyout(id: ControlId) -> bool {
     matches!(
         id,
@@ -1434,6 +1447,14 @@ impl Painting<'_> {
             let h = mark.bottom - mark.top;
             p.fill_round_rect(mark, h / 2.0, shown.mark);
         }
+        // The chevron dips while its button is pressed.
+        let pressed = c.state == ControlState::Pressed;
+        let dip = self.motion.dip(c.id, pressed) * self.px(DIP_DIP);
+        let dipped = |r: RectF| RectF {
+            top: r.top + dip,
+            bottom: r.bottom + dip,
+            ..r
+        };
         if matches!(c.id, ControlId::ModeMenu | ControlId::MoreTools) {
             let column = |(from, to): (f32, f32)| RectF {
                 left: r.left + self.px(from),
@@ -1448,7 +1469,7 @@ impl Painting<'_> {
             glyph(
                 p,
                 CHEVRON,
-                column(DROPDOWN_CHEVRON_DIP),
+                dipped(column(DROPDOWN_CHEVRON_DIP)),
                 &chevron_style,
                 t.icon_secondary,
             );
@@ -1458,7 +1479,7 @@ impl Painting<'_> {
                 size: self.px(CHEVRON_DIP),
                 ..*icon_style
             };
-            glyph(p, c.icon, r, &chevron_style, t.icon_secondary);
+            glyph(p, c.icon, dipped(r), &chevron_style, t.icon_secondary);
         } else if c.id == ControlId::Shapes {
             // The font has no Shapes icon: a square overlapped by a circle, 16 DIPs.
             let (cx, cy, u) = (
@@ -1504,7 +1525,7 @@ impl Painting<'_> {
                 ..*icon_style
             };
             let color = fade(shown.icon, FLYOUT_CHEVRON_ALPHA);
-            glyph(p, CHEVRON, corner, &chevron_style, color);
+            glyph(p, CHEVRON, dipped(corner), &chevron_style, color);
         }
         self.focus_ring(p, c);
     }
@@ -1587,10 +1608,13 @@ impl Painting<'_> {
                 bottom: r.bottom - raise,
             };
             p.text(name, label, &label_style, color);
+            let pressed = c.state == ControlState::Pressed;
+            let dip = self.motion.dip(c.id, pressed) * self.px(DIP_DIP);
             let chevron = RectF {
                 left: r.right - self.px(26.0),
                 right: r.right - self.px(8.0),
-                ..r
+                top: r.top + dip,
+                bottom: r.bottom + dip,
             };
             let chevron_style = TextStyle {
                 size: self.px(CHEVRON_DIP),
@@ -1980,6 +2004,37 @@ pub(crate) fn keycap_style(k: &keycap::Cap, scale: u32) -> TextStyle {
 pub(crate) fn keycap_width(p: &mut Painter<'_>, key: &str, k: &keycap::Cap, scale: u32) -> f32 {
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     (p.text_width(key, &keycap_style(k, scale)).ceil() + 2.0 * px(k.pad)).max(px(k.min_width))
+}
+
+/// The small keycaps of `keys` ([`keycap::SMALL`]), right-aligned in the menu row `r` at
+/// the row's right inset ([`menu::RIGHT`]): every menu's keys, the tray's as the editor's.
+pub(crate) fn paint_keycaps<S: AsRef<str>>(
+    p: &mut Painter<'_>,
+    keys: &[S],
+    r: RectF,
+    dark: bool,
+    scale: u32,
+) {
+    let k = keycap::SMALL;
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let widths: Vec<f32> = keys
+        .iter()
+        .map(|key| keycap_width(p, key.as_ref(), &k, scale))
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + px(keycap::GAP) * (keys.len() as f32 - 1.0);
+    let h = px(k.height);
+    let top = ((r.top + r.bottom - h) / 2.0).round();
+    let mut left = r.right - px(menu::RIGHT) - total;
+    for (key, w) in keys.iter().zip(widths) {
+        let cap = RectF {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        paint_keycap(p, key.as_ref(), cap, &k, dark, scale);
+        left += w + px(keycap::GAP);
+    }
 }
 
 /// One keycap of size `k` holding `key` in `cap` ([`keycap_width`] wide, `k.height` high),

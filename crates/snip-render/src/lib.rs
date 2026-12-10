@@ -71,11 +71,11 @@ pub use controls::{
     command_row_min_height, command_row_min_width, confirms_copy, conic_colour, crop_marks_reach,
     crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow, flyout, flyout_offset,
     flyout_opening, format_hex, format_rgb, glow_colour, hint_beside, hint_runs_width,
-    hint_text_width, lens, magnifier, markup_toolbar, paint_bar, paint_bar_with, paint_canvas,
-    paint_chip, paint_chip_with, paint_command_row, paint_crop, paint_flyout, paint_flyout_with,
-    paint_key_tips, paint_magnifier, paint_picture_edge, paint_text_layer, paint_text_layer_faded,
-    paint_tooltip, paint_tooltip_with, place_qr_row, place_toolbar, position_text, qr_chip,
-    quick_leave, selection_strip, text_menu, tooltip_above, tooltip_for,
+    hint_text_width, lens, magnifier, markup_toolbar, menu_keys, paint_bar, paint_bar_with,
+    paint_canvas, paint_chip, paint_chip_with, paint_command_row, paint_crop, paint_flyout,
+    paint_flyout_with, paint_key_tips, paint_magnifier, paint_picture_edge, paint_text_layer,
+    paint_text_layer_faded, paint_tooltip, paint_tooltip_with, place_qr_row, place_toolbar,
+    position_text, qr_chip, quick_leave, selection_strip, text_menu, tooltip_above, tooltip_for,
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
@@ -83,7 +83,7 @@ pub use controls::{
     RecordBarView, StartBarState, border_opacity, border_rect, countdown_frame, countdown_leave,
     countdown_rect, countdown_zero, format_elapsed, meter_follow, mic_cell, mic_share,
     paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot, record_bar,
-    start_bar, start_size, time_slot_repaint_ms,
+    size_text, start_bar, start_size, time_slot_repaint_ms,
 };
 pub use controls::{
     BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE, ScalarBlend,

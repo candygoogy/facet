@@ -7070,7 +7070,7 @@ impl State {
                 }
             }
             v if ctrl && v == u16::from(b'E') => self.toggle_quick_markup(),
-            // Ctrl+U chooses Blur ("Blur (Ctrl+U)"), with the toolbar shown.
+            // Ctrl+U chooses Blur ("Blur (Ctrl + U)"), with the toolbar shown.
             v if ctrl && v == u16::from(b'U') => match s.markup.choose_blur(&self.layout) {
                 Some(effect) => self.drawn(effect, true),
                 None => return false,

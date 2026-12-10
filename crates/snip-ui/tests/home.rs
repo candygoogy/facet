@@ -1032,7 +1032,7 @@ fn an_info_bar_called_back_halfway_turns_without_a_jump(cx: &mut TestAppContext)
     assert!((bar_top(cx) - at_rest).abs() < 0.01);
 }
 
-/// While the two-line "Shortcuts paused" InfoBar is visible at Home's default height, the
+/// While the two-line "Shortcuts are paused" InfoBar is visible at Home's default height, the
 /// hero scene sits cleanly below the InfoBar with breathing room and the keys stay inside
 /// the stage sheet.
 #[gpui::test]

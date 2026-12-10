@@ -3,11 +3,12 @@
 //!
 //! The look is a picture card:
 //! the capture on top, below it a status icon (built like a WinUI InfoBar's), two lines of
-//! text and a close button, then "Mark up" (and "Save elsewhere" first when the
-//! save failed). Sizes are DIPs.
+//! text and a close button, then "Mark up", a standard button (and "Save elsewhere" first,
+//! the one accent button, when the save failed). Sizes are DIPs.
 //!
 //! A saved screen recording has the same card in a recording layout: its
-//! thumbnail, "Screen recording saved", and Open, Copy and "Open screen recordings folder".
+//! thumbnail, "Screen recording saved", and Open, Copy and the folder ("Open screen
+//! recordings folder", an icon button with that tooltip) in one row.
 //! A recording that ended with a message shows only the status, its title and its line. Colours are WinUI 3 (Fluent)
 //! theme resources, named beside each, as `[b, g, r, a]` with straight alpha.
 //!
@@ -182,6 +183,8 @@ const STATUS_CHECK: &str = "\u{F13E}";
 const STATUS_EXCLAMATION: &str = "\u{F13C}";
 const CLOSE_GLYPH: &str = "\u{E711}";
 const PEN_GLYPH: &str = "\u{E70F}";
+/// The recording card's folder button: OpenFolderHorizontal, as the clip window's.
+const FOLDER_GLYPH: &str = "\u{E838}";
 
 /// Snipping Tool's `MarkupAndShareToast` says "Mark-up and share"; Facet shares nothing,
 /// so the button says what it does.
@@ -193,7 +196,7 @@ pub const SAVE_ELSEWHERE: &str = "Save elsewhere";
 pub const CLIP_SAVED_TITLE: &str = "Screen recording saved";
 /// Its line.
 pub const CLIP_SAVED_LINE: &str =
-    "Screen recordings are automatically saved to your Screen Recordings folder";
+    "Screen recordings are automatically saved to your Screen Recordings folder.";
 /// A recording's title when auto-save is off and the clip was copied to the clipboard
 /// instead: Snipping Tool's screenshot wording (`ToastFirstLine`) for a recording.
 pub const CLIP_COPIED_TITLE: &str = "Screen recording copied to clipboard";
@@ -222,7 +225,7 @@ const MAX_MESSAGE_LINES: u8 = 4;
 /// DIPs holds 40 to 42, as the pictures of all of Core's messages showed).
 const MESSAGE_LINE_CHARS: usize = 40;
 /// Snipping Tool's `ToastImageDescription`: what the notification's picture is.
-pub const PICTURE_DESCRIPTION: &str = "Snipped screen area";
+pub const PICTURE_DESCRIPTION: &str = "Captured screen area";
 /// The close button's name for Narrator: Snipping Tool's close button
 /// (`CloseScreenshotOverlayToolbarAutomationName`).
 pub const CLOSE_NAME: &str = "Close";
@@ -307,7 +310,7 @@ fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
         // Snipping Tool's `ErrorCopyToClipboard`.
         PreviewNote::CopyFailed => Content {
             status: Status::Caution,
-            title: "Couldn\u{2019}t copy that image.",
+            title: "Couldn\u{2019}t copy that image",
             message: saved_line(auto_save),
             message_lines: 1,
         },
@@ -376,12 +379,7 @@ fn has_media(note: &PreviewNote) -> bool {
 fn button_rows(note: &PreviewNote) -> u8 {
     match note {
         PreviewNote::ClipMessage { .. } => 0,
-        // A temporary clip has no folder to open: Open and Copy share one row.
-        PreviewNote::ClipSaved {
-            temporary: true, ..
-        } => 1,
-        // "Open screen recordings folder" does not fit a third of the card: it has its own row.
-        PreviewNote::ClipSaved { .. } => 2,
+        // Open, Copy and the folder as an icon button share one row.
         _ => 1,
     }
 }
@@ -431,7 +429,7 @@ pub fn tallest_preview_rect(work_area: Rect, scale_percent: u32) -> Rect {
     card_rect(
         work_area,
         scale_percent,
-        height_dip(true, MAX_MESSAGE_LINES, 2),
+        height_dip(true, MAX_MESSAGE_LINES, 1),
     )
 }
 
@@ -652,10 +650,13 @@ pub struct PreviewButton {
     pub rect: Rect,
     /// An accent button (AccentButtonStyle); otherwise a standard one.
     pub accent: bool,
-    /// Its label.
+    /// Its label: what it shows, or with `icon_only` its tooltip. Its name for Narrator
+    /// either way.
     pub label: &'static str,
     /// The icon font glyph before the label, if any.
     pub glyph: Option<&'static str>,
+    /// It shows only its glyph, square, and `label` as a tooltip.
+    pub icon_only: bool,
 }
 
 /// Where everything on the card is, in physical pixels.
@@ -707,6 +708,13 @@ impl PreviewLayout {
             .find(|b| b.rect.contains(p))
             .map(|b| b.label)
     }
+
+    /// The icon button at `p`, whose tooltip shows after the hover time; `None` elsewhere.
+    pub fn tip_at(&self, p: Point) -> Option<&PreviewButton> {
+        self.buttons
+            .iter()
+            .find(|b| b.icon_only && b.rect.contains(p))
+    }
 }
 
 /// Lays out the card `card` (from [`preview_rect`], or moved) for `note`.
@@ -731,47 +739,55 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
     let (left, right) = (ACTIONS_PAD_DIP, width - ACTIONS_PAD_DIP);
     let middle = (left + right) / 2.0;
     let row_top = |row: f32| actions_top + (BUTTON_HEIGHT_DIP + BUTTON_GAP_DIP) * row;
-    let button_in = |row, action, left, right, accent, label, glyph| PreviewButton {
+    let button = |action, left, right, accent, label, glyph| PreviewButton {
         action,
-        rect: at(left, row_top(row), right, row_top(row) + BUTTON_HEIGHT_DIP),
+        rect: at(left, row_top(0.0), right, row_top(0.0) + BUTTON_HEIGHT_DIP),
         accent,
         label,
         glyph,
-    };
-    let button = |action, left, right, accent, label, glyph| {
-        button_in(0.0, action, left, right, accent, label, glyph)
+        icon_only: false,
     };
     let buttons = if matches!(note, PreviewNote::ClipMessage { .. }) {
         Vec::new()
     } else if let PreviewNote::ClipSaved { temporary, .. } = note {
+        // Open and Copy share the row equally; the folder, when there is one, is a square
+        // icon button at its end. Nothing is accent: the clip is already saved.
+        let end = if *temporary {
+            right
+        } else {
+            right - BUTTON_HEIGHT_DIP - BUTTON_GAP_DIP
+        };
+        let middle = (left + end) / 2.0;
         let mut buttons = vec![
             button(
                 PreviewAction::Open,
                 left,
                 middle - BUTTON_GAP_DIP / 2.0,
-                true,
+                false,
                 CLIP_OPEN,
                 None,
             ),
             button(
                 PreviewAction::Copy,
                 middle + BUTTON_GAP_DIP / 2.0,
-                right,
+                end,
                 false,
                 CLIP_COPY,
                 None,
             ),
         ];
         if !temporary {
-            buttons.push(button_in(
-                1.0,
-                PreviewAction::Folder,
-                left,
-                right,
-                false,
-                CLIP_FOLDER,
-                None,
-            ));
+            buttons.push(PreviewButton {
+                icon_only: true,
+                ..button(
+                    PreviewAction::Folder,
+                    right - BUTTON_HEIGHT_DIP,
+                    right,
+                    false,
+                    CLIP_FOLDER,
+                    Some(FOLDER_GLYPH),
+                )
+            });
         }
         buttons
     } else if matches!(note, PreviewNote::SaveFailed { .. }) {
@@ -794,11 +810,13 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
             ),
         ]
     } else {
+        // A standard button: nothing on the card needs the user, the capture is already
+        // copied (and saved).
         vec![button(
             PreviewAction::Open,
             left,
             right,
-            true,
+            false,
             MARKUP_AND_SHARE,
             Some(PEN_GLYPH),
         )]
@@ -1273,7 +1291,7 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
         paint_push_button_mixed(
             p,
             RectF::from(b.rect),
-            b.label,
+            if b.icon_only { "" } else { b.label },
             b.glyph,
             accent,
             state,
@@ -1446,10 +1464,10 @@ fn paint_push_button_mixed(
     };
     // The glyph and label, centred together.
     let label_width = p.text_width(label, &label_style);
-    let glyph_width = if glyph.is_some() {
-        px(GLYPH_DIP) + px(GLYPH_GAP_DIP)
-    } else {
-        0.0
+    let glyph_width = match glyph {
+        Some(_) if label.is_empty() => px(GLYPH_DIP),
+        Some(_) => px(GLYPH_DIP) + px(GLYPH_GAP_DIP),
+        None => 0.0,
     };
     let left = (r.left + (r.right - r.left - glyph_width - label_width) / 2.0).round();
     if let Some(g) = glyph {
@@ -1577,6 +1595,8 @@ mod tests {
         assert_eq!(l.buttons.len(), 1);
         assert_eq!(l.buttons[0].rect, rect(16, 268, 344, 300));
         assert_eq!(l.buttons[0].action, PreviewAction::Open);
+        // A standard button: accent is kept for a failed save's "Save elsewhere".
+        assert!(!l.buttons[0].accent);
     }
 
     #[test]
@@ -1600,16 +1620,17 @@ mod tests {
         );
     }
 
-    /// A saved recording's card has its picture, Open (accent) and Copy side by
-    /// side, and "Open screen recordings folder" under them; a click elsewhere opens the clip.
+    /// A saved recording's card has its picture, and Open, Copy and the folder ("Open screen
+    /// recordings folder", an icon button) in one row, none of them accent; a click
+    /// elsewhere opens the clip.
     #[test]
     fn a_saved_recording_has_three_buttons() {
         let saved = PreviewNote::ClipSaved {
             warning: None,
             temporary: false,
         };
-        assert_eq!(card_height_dip(&saved), 376.0);
-        let l = preview_layout(rect(0, 0, 360, 376), 100, &saved);
+        assert_eq!(card_height_dip(&saved), 336.0);
+        let l = preview_layout(rect(0, 0, 360, 336), 100, &saved);
         assert_eq!(l.media, rect(8, 8, 352, 200));
         let got: Vec<_> = l
             .buttons
@@ -1621,26 +1642,31 @@ mod tests {
             vec![
                 (
                     PreviewAction::Open,
-                    rect(16, 288, 176, 320),
-                    true,
+                    rect(16, 288, 156, 320),
+                    false,
                     CLIP_OPEN
                 ),
                 (
                     PreviewAction::Copy,
-                    rect(184, 288, 344, 320),
+                    rect(164, 288, 304, 320),
                     false,
                     CLIP_COPY
                 ),
                 (
                     PreviewAction::Folder,
-                    rect(16, 328, 344, 360),
+                    rect(312, 288, 344, 320),
                     false,
                     CLIP_FOLDER
                 ),
             ]
         );
         assert_eq!(l.hit(Point { x: 100, y: 100 }), Some(PreviewAction::Open));
-        assert_eq!(l.hit(Point { x: 100, y: 340 }), Some(PreviewAction::Folder));
+        assert_eq!(l.hit(Point { x: 330, y: 300 }), Some(PreviewAction::Folder));
+        // Only the folder is an icon button, named and tipped by its label.
+        let tipped = l.tip_at(Point { x: 330, y: 300 }).map(|b| b.label);
+        assert_eq!(tipped, Some(CLIP_FOLDER));
+        assert_eq!(l.name_at(Point { x: 330, y: 300 }), Some(CLIP_FOLDER));
+        assert!(l.tip_at(Point { x: 100, y: 300 }).is_none());
         // No card is taller: the window made for it never grows.
         let tallest = tallest_preview_rect(rect(0, 0, 1000, 1000), 100);
         let notes = [
@@ -1667,7 +1693,7 @@ mod tests {
 
     /// A temporary recording's card (auto-save off: copied, never saved) has Open and Copy
     /// side by side as a saved one has, and no "Open screen recordings folder": one row of
-    /// buttons, the card a row shorter.
+    /// buttons, the card as tall.
     #[test]
     fn a_temporary_recording_has_no_folder_button() {
         let copied = PreviewNote::ClipSaved {
@@ -1706,8 +1732,8 @@ mod tests {
             temporary: false,
         };
         // Three lines of warning: 20 DIPs more than the plain card.
-        assert_eq!(card_height_dip(&note), 396.0);
-        let l = preview_layout(rect(0, 0, 360, 396), 100, &note);
+        assert_eq!(card_height_dip(&note), 356.0);
+        let l = preview_layout(rect(0, 0, 360, 356), 100, &note);
         assert_eq!(l.media, rect(8, 8, 352, 200));
         let actions: Vec<_> = l.buttons.iter().map(|b| b.action).collect();
         assert_eq!(
@@ -1791,7 +1817,7 @@ mod tests {
                 true
             ),
             "Screen recording saved. Screen recordings are automatically saved to your Screen \
-             Recordings folder"
+             Recordings folder."
         );
         // Auto-save off: the clip was copied, not saved.
         assert_eq!(

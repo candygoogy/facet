@@ -123,7 +123,7 @@ impl fmt::Display for AlwaysStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AlwaysStatus::Off => f.write_str("off"),
-            AlwaysStatus::Active => f.write_str("on: Win+Shift+S opens Facet everywhere"),
+            AlwaysStatus::Active => f.write_str("on: Win + Shift + S opens Facet everywhere"),
             AlwaysStatus::NeedsUserStep(step) => write!(f, "waiting for you: {step}"),
             AlwaysStatus::Failed(why) => write!(f, "failed: {why}"),
         }

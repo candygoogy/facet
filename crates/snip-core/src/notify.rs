@@ -792,7 +792,7 @@ mod tests {
         assert!(xml.contains("<text>Screen recording saved</text>"), "{xml}");
         assert!(xml.contains(
             "<text>Screen recordings are automatically saved to your Screen Recordings \
-             folder</text>"
+             folder.</text>"
         ));
         assert!(xml.contains("launch=\"clip:s:7\""));
         assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
@@ -934,7 +934,7 @@ mod tests {
         assert!(xml.contains("<text>Automatically saved to screenshots folder.</text>"));
         assert!(xml.contains(
             "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
-             alt=\"Snipped screen area\"/>"
+             alt=\"Captured screen area\"/>"
         ));
         assert!(xml.contains("launch=\"open:s:7\""));
         assert!(xml.contains("content=\"Mark up\" arguments=\"open:s:7\""));
@@ -959,7 +959,7 @@ mod tests {
         assert!(save.is_some() && save < open, "{xml}");
         assert!(!xml.contains("disk full"));
         let copy = notice_xml(&notice(PreviewNote::CopyFailed, false), "s", None);
-        assert!(copy.contains("<text>Couldn\u{2019}t copy that image.</text>"));
+        assert!(copy.contains("<text>Couldn\u{2019}t copy that image</text>"));
         let black = notice_xml(&notice(PreviewNote::MaybeProtected, false), "s", None);
         assert!(black.contains("<text>This area may be protected and came out black.</text>"));
     }

@@ -25,8 +25,9 @@ pub(crate) const CHEVRON: char = '\u{E70D}';
 /// The tooltip (for a menu item, the label) and icon of a control.
 fn face(id: ControlId) -> (&'static str, char) {
     match id {
-        // `snippingModeDropdown/ToolTipService/ToolTip`; the icon is the current mode's.
-        ControlId::ModeMenu => ("Snipping area", '\u{F407}'),
+        // `snippingModeDropdown/ToolTipService/ToolTip` says "Snipping area"; Facet says
+        // screenshot everywhere. The icon is the current mode's.
+        ControlId::ModeMenu => ("Screenshot area", '\u{F407}'),
         // `snippingModeRectangleDropDownOption/Text`; RectangularClipping.
         ControlId::ModeRectangle => ("Rectangle", '\u{F407}'),
         // `snippingModeWindowDropDownOption/Text`; WindowSnipping.
@@ -35,8 +36,8 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::ModeFullScreen => ("Full screen", '\u{E740}'),
         // `snippingModeFreeformDropDownOption/Text`; FreeFormClipping.
         ControlId::ModeFreeform => ("Freeform", '\u{F408}'),
-        // `SnipLabel`; Camera.
-        ControlId::Photo => ("Snip", '\u{E722}'),
+        // `SnipLabel` says "Snip"; Facet says screenshot everywhere. Camera.
+        ControlId::Photo => ("Screenshot", '\u{E722}'),
         // `RecordLabel`; Video.
         ControlId::Video => ("Record", '\u{E714}'),
         // `LiveAnnotationModeToolTip`; Edit.
@@ -91,7 +92,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::Swatch(i) => (super::toolbar::swatch_name(i), '\u{0}'),
         ControlId::Thickness => ("Thickness", '\u{0}'),
         // `BlurButtonTooltip`; PortraitBlur.
-        ControlId::Blur => ("Blur (Ctrl+U)", '\u{EABE}'),
+        ControlId::Blur => ("Blur (Ctrl + U)", '\u{EABE}'),
         // TODO(F7 observe): the two looks have no strings in the sheet. PortraitBlur and
         // GridViewSmall (small squares: blocks).
         ControlId::BlurLookBlur => ("Blur", '\u{EABE}'),
@@ -115,8 +116,9 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::FormatRgb => ("RGB", '\u{0}'),
         // TODO(F7 observe): the value has no tooltip in the sheet; a click copies it.
         ControlId::HexValue | ControlId::RgbValue => ("Copy", '\u{0}'),
-        // snip's own: no Snipping Tool counterpart. Copy's glyph.
-        ControlId::CopyOnClick => ("Copy on click", '\u{E8C8}'),
+        // snip's own: no Snipping Tool counterpart. Click, an arrow pointer: Copy's glyph
+        // is on the value beside it, and TouchPointer is Select's.
+        ControlId::CopyOnClick => ("Copy on click", '\u{E8B0}'),
         // The editor's right-click menu (`CopyMenuItem/Text`,
         // `SaveMenuItem/Text`, `DeleteMenuItem/Text`, `UndoMenuItemText`,
         // `RedoMenuItemText`); the toolbar's glyphs.
@@ -203,6 +205,21 @@ fn face(id: ControlId) -> (&'static str, char) {
         | ControlId::DialogPrimary
         | ControlId::DialogSecondary
         | ControlId::DialogClose => super::clip_bar::clip_face(id),
+    }
+}
+
+/// The keys of menu item `id`, one keycap each, shown at the right of its row: the editor's
+/// "..." and right-click menus and the text menu, as the tray menu shows its own. Empty
+/// for an item without a key. Only keys that do the item's work where its menu opens.
+pub fn menu_keys(id: ControlId) -> &'static [&'static str] {
+    match id {
+        ControlId::MenuCopy | ControlId::TextMenu(TextMenuItem::CopyText) => &["Ctrl", "C"],
+        ControlId::MenuSaveAs => &["Ctrl", "S"],
+        ControlId::MenuUndo => &["Ctrl", "Z"],
+        ControlId::MenuRedo => &["Ctrl", "Y"],
+        ControlId::MorePin => &["Ctrl", "T"],
+        ControlId::TextMenu(TextMenuItem::SelectAll) => &["Ctrl", "A"],
+        _ => &[],
     }
 }
 

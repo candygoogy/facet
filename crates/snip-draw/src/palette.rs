@@ -62,9 +62,10 @@ pub const PALETTE: [NamedColor; 30] = [
     named("Pastel green", 0xb8e6a8),
 ];
 
-/// "Transparent", offered for a shape's fill: no fill.
+/// "No fill", offered for a shape's fill (Snipping Tool says "Transparent", which read as
+/// white beside the colours).
 pub const TRANSPARENT: NamedColor = NamedColor {
-    name: "Transparent",
+    name: "No fill",
     color: Color {
         r: 0,
         g: 0,
