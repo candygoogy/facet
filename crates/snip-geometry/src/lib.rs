@@ -10,6 +10,7 @@ pub mod magnetic;
 mod rect;
 mod selection;
 pub mod video;
+mod zones;
 
 pub use bitmap::Bitmap;
 pub use freeform::{ClosedPath, FreeformPath};
@@ -22,3 +23,4 @@ pub use rect::{Point, PointF, Rect, RectF, Size, add_part, dip_to_px};
 pub use selection::{
     Handle, MIN_DRAG_PX, Mode, Outcome, Pointer, Region, SelKey, Selection, WindowInfo,
 };
+pub use zones::{Zone, ZoneKind, ZoneLevel, ZoneTree};
