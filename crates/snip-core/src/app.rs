@@ -5403,6 +5403,19 @@ impl App {
         self.pins.close_all();
     }
 
+    /// Hides every pin (the tray menu's "Hide pins", the pin menu's "Hide all pins"): each
+    /// fades out, keeping its place, until [`App::show_pins`] or a new pin. A pin's menu
+    /// goes with them.
+    pub fn hide_pins(&mut self) {
+        self.pin_menu = None;
+        self.pins.hide_all();
+    }
+
+    /// Shows the hidden pins again where they were (the tray menu's "Show pins (N)").
+    pub fn show_pins(&mut self) {
+        self.pins.show_all();
+    }
+
     /// Brings back the last pin closed (the pin menu's and the tray menu's "Restore closed
     /// pin", Ctrl+Shift+T on a pin): its PNG decoded off this thread, then shown where it
     /// was, at its zoom and opacity, with a new pin's motion. Once: it is taken now.
@@ -5696,6 +5709,7 @@ impl App {
             PinAction::CloseAll => self.close_all_pins(),
             PinAction::ClickThrough => self.pins.set_click_through(id, true),
             PinAction::Restore => self.restore_pin(),
+            PinAction::HideAll => self.hide_pins(),
             PinAction::Menu => {
                 if let Some(r) = self.pins.rect(id) {
                     self.open_pin_menu(
@@ -5727,8 +5741,7 @@ impl App {
     }
 
     /// "Copy": the pin's picture (its PNG, the pin at `area`) to the clipboard, decoded off
-    /// this thread; the top toast says "Copied to clipboard" (a pin has no bar to say it
-    /// under).
+    /// this thread; then the toast confirms it ([`App::say_pin_copied`]).
     fn copy_pin(&mut self, png: Arc<Vec<u8>>, area: Rect) {
         let mb = self.mailbox.clone();
         let spawned = std::thread::Builder::new()
@@ -5737,20 +5750,31 @@ impl App {
                 let copied = snip_output::encode::decode_png(&png)
                     .is_some_and(|b| snip_output::copy_image(Arc::new(b)).is_ok());
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
-                    let says = if copied {
-                        ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED)
-                    } else {
-                        ToastSays::Say(
-                            snip_render::ToastKind::Problem,
-                            crate::record_flow::COPY_FAILED_TITLE,
-                        )
-                    };
-                    app.show_toast(area, says);
+                    app.say_pin_copied(copied, area);
                 })));
             });
         if let Err(e) = spawned {
             warn!("pin: cannot copy: {e}");
         }
+    }
+
+    /// A pin's picture went to the clipboard (`copied`) or could not, the pin at `area`: the
+    /// top toast on its monitor says "Copied to clipboard" when the `copied_toast` setting is
+    /// on, as a capture's copy does (a pin has no bar to say it under); a failure always
+    /// says so.
+    fn say_pin_copied(&mut self, copied: bool, area: Rect) {
+        let says = if copied {
+            if !self.settings.screenshots.copied_toast {
+                return;
+            }
+            ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED)
+        } else {
+            ToastSays::Say(
+                snip_render::ToastKind::Problem,
+                crate::record_flow::COPY_FAILED_TITLE,
+            )
+        };
+        self.show_toast(area, says);
     }
 
     /// Decodes the pin's PNG on a worker thread, then hands the picture to `then` on this
@@ -6188,6 +6212,7 @@ impl App {
         content.pins = self.pins.count();
         content.click_through = self.pins.click_through_count();
         content.restore = self.pins.can_restore();
+        content.hidden_pins = self.pins.hidden_count();
         let opened = TrayMenuWindow::open(
             &overlay.renderer(),
             &self.tray_menu_slot,
@@ -6215,6 +6240,14 @@ impl App {
                     }
                     TrayItem::RestorePin => {
                         mb.send(Event::Call(Box::new(|app: &mut App| app.restore_pin())));
+                        return;
+                    }
+                    TrayItem::HidePins => {
+                        mb.send(Event::Call(Box::new(|app: &mut App| app.hide_pins())));
+                        return;
+                    }
+                    TrayItem::ShowPins => {
+                        mb.send(Event::Call(Box::new(|app: &mut App| app.show_pins())));
                         return;
                     }
                     // The pin menu's rows: never in the tray menu.
@@ -6968,6 +7001,8 @@ enum PinAction {
     ClickThrough,
     /// Bring back the last pin closed ("Restore closed pin", Ctrl+Shift+T).
     Restore,
+    /// Hide every pin (its menu's "Hide all pins").
+    HideAll,
 }
 
 /// What the pin menu's row `item` does, with the menu's opacity `opacity` then.
@@ -6982,6 +7017,7 @@ fn pin_menu_action(item: TrayItem, opacity: Option<u8>) -> Option<PinAction> {
         TrayItem::PinCloseAll | TrayItem::ClosePins => PinAction::CloseAll,
         TrayItem::PinClickThrough => PinAction::ClickThrough,
         TrayItem::RestorePin => PinAction::Restore,
+        TrayItem::PinHideAll | TrayItem::HidePins => PinAction::HideAll,
         _ => return None,
     })
 }
@@ -9001,6 +9037,37 @@ enabled = false
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A pin's Copy says "Copied to clipboard" on the top toast, unless the "copied" toast is
+    /// off; a failed copy always says so. Headless: the toast is only asked for.
+    #[test]
+    fn a_pin_copy_says_copied_unless_the_copied_toast_is_off() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-pin-copied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.toml"), "").unwrap();
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let area = Rect {
+            left: 100,
+            top: 120,
+            right: 500,
+            bottom: 420,
+        };
+        app.say_pin_copied(true, area);
+        assert_eq!(app.toasts_said, [crate::record_flow::COPIED]);
+        app.toasts_said.clear();
+        app.settings.screenshots.copied_toast = false;
+        app.say_pin_copied(true, area);
+        assert!(app.toasts_said.is_empty());
+        app.say_pin_copied(false, area);
+        assert_eq!(app.toasts_said, [crate::record_flow::COPY_FAILED_TITLE]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The pin menu's rows and a focused pin's keys map to their actions.
     #[test]
     fn pin_menu_rows_and_keys_map_to_actions() {
@@ -9027,6 +9094,10 @@ enabled = false
         assert_eq!(
             pin_menu_action(TrayItem::RestorePin, None),
             Some(PinAction::Restore)
+        );
+        assert_eq!(
+            pin_menu_action(TrayItem::PinHideAll, None),
+            Some(PinAction::HideAll)
         );
         assert_eq!(pin_menu_action(TrayItem::Settings, None), None);
         assert_eq!(pin_key(u16::from(b'C'), true, false), Some(PinAction::Copy));

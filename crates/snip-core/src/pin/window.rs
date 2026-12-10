@@ -16,7 +16,7 @@
 
 use snip_geometry::design::motion;
 use snip_geometry::{
-    PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen,
+    PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen, pin_min_zoom,
     pin_opacity_wheel, pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
 };
 use snip_render::{
@@ -42,10 +42,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA,
     GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST,
     IDC_ARROW, IDC_SIZEALL, IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SC_CLOSE, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    RegisterClassExW, SC_CLOSE, SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+    SetCursor, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SETFOCUS, WM_SETTINGCHANGE,
@@ -68,8 +68,10 @@ const TIMER_CLOSED: usize = 1;
 const TIMER_HINT: usize = 2;
 /// Timer id: the pointer has rested on a click-through pin's badge: its tooltip may show.
 const TIMER_TIP: usize = 4;
+/// Timer id: a hidden pin's fade has played; its windows can go out of sight.
+const TIMER_HIDDEN: usize = 5;
 /// Every timer a pin window sets.
-const TIMERS: [usize; 3] = [TIMER_CLOSED, TIMER_HINT, TIMER_TIP];
+const TIMERS: [usize; 4] = [TIMER_CLOSED, TIMER_HINT, TIMER_TIP, TIMER_HIDDEN];
 /// The window class of a click-through pin's badge ([`sync_badge`]).
 const BADGE_CLASS: PCWSTR = w!("snip.pinbadge");
 /// The badge's window hands its mouse message (`wParam`, with its `lParam`) to the pin's.
@@ -122,6 +124,9 @@ pub(super) struct PinState {
     pub(super) follower: Cell<Option<(HWND, i32)>>,
     /// It is closing (or closed): it takes no more input.
     pub(super) closing: Cell<bool>,
+    /// It is hidden with the others ([`hide`]): out of sight and taking no input until shown
+    /// again ([`show`]).
+    pub(super) hidden: Cell<bool>,
     /// Windows' animation effects were on when it was made.
     pub(super) animate: Cell<bool>,
     /// It has the keyboard focus: its ring's glow shows.
@@ -233,6 +238,7 @@ impl PinWindow {
             through: Cell::new(false),
             follower: Cell::new(None),
             closing: Cell::new(false),
+            hidden: Cell::new(false),
             animate: Cell::new(animate),
             focused: Cell::new(false),
             hints_left: Rc::clone(hints_left),
@@ -269,6 +275,7 @@ impl PinWindow {
         s.through.set(false);
         s.follower.set(None);
         s.closing.set(false);
+        s.hidden.set(false);
         s.animate.set(animate);
         s.focused.set(false);
         s.hint_up.set(false);
@@ -368,7 +375,8 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
         // The button, label and hint leave with the pin, not before it.
         let _ = c.layer.close();
     }
-    if s.animate.get() {
+    // A hidden pin is out of sight already: it goes at once.
+    if s.animate.get() && !s.hidden.get() {
         let size = window_rect(hwnd).size();
         let opacity = f32::from(s.opacity.get()) / 100.0;
         let faded = s
@@ -386,6 +394,88 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     let _ = s.layer.commit();
     hide_windows(hwnd, s);
     s.notes.borrow_mut().push_back(Note::Gone(id));
+}
+
+/// Hides the pin with the others (the tray's and its menu's "Hide pins"): it takes no input
+/// from now (no hover, so no zone or hint either), its button, label and hint go, and it
+/// fades out as a pin closing does (with `animate`, else at once), its windows then out of
+/// sight. It keeps its place, zoom, opacity and click-through for [`show`].
+pub(super) fn hide(hwnd: HWND, s: &PinState, animate: bool) {
+    if s.closing.get() || s.hidden.replace(true) {
+        return;
+    }
+    set_click_through(hwnd, true);
+    s.grab.set(None);
+    if s.button_down.get() || s.badge_down.get() {
+        // SAFETY: releasing the mouse is harmless when this window does not hold it.
+        let _ = unsafe { ReleaseCapture() };
+    }
+    cancel_hint(hwnd, s, false);
+    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+    s.button_hot.set(false);
+    s.button_down.set(false);
+    s.badge_hot.set(false);
+    s.badge_down.set(false);
+    if s.hovered.replace(false) {
+        s.note(PinEvent::HoverLeave(s.id.get()));
+    }
+    sync_badge(hwnd, s);
+    if let Some(c) = s.chrome.borrow().as_ref() {
+        let _ = c.layer.close();
+    }
+    if animate && s.animate.get() {
+        let size = window_rect(hwnd).size();
+        let opacity = f32::from(s.opacity.get()) / 100.0;
+        let faded = s
+            .layer
+            .fade_out(size, opacity)
+            .and_then(|()| s.layer.commit())
+            .inspect_err(|e| s.failed("its hiding", e));
+        let ms = motion::FAST_MS as u32 + 17;
+        // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it.
+        if faded.is_ok() && unsafe { SetTimer(Some(hwnd), TIMER_HIDDEN, ms, None) } != 0 {
+            return;
+        }
+    }
+    s.commit("its hiding");
+    hide_windows(hwnd, s);
+}
+
+/// Shows a pin hidden by [`hide`] again, where it was, at its zoom and opacity, taking the
+/// mouse as before (or letting it through, as before): its windows come back in their
+/// place in the Z order and it fades in as a pin appears (with animations on). `visible`:
+/// the manager shows its windows.
+pub(super) fn show(hwnd: HWND, s: &PinState, visible: bool) {
+    if s.closing.get() || !s.hidden.replace(false) {
+        return;
+    }
+    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDDEN) };
+    set_click_through(hwnd, s.through.get());
+    if visible {
+        // SAFETY: our windows, on this thread; shown without being activated, where they
+        // were in the Z order.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            if let Some(c) = s.chrome.borrow().as_ref() {
+                let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+            }
+        }
+    }
+    let size = window_rect(hwnd).size();
+    let opacity = f32::from(s.opacity.get()) / 100.0;
+    let shown = if s.animate.get() {
+        s.layer.fade_in(size, opacity)
+    } else {
+        s.layer.unfade(opacity)
+    };
+    if let Err(e) = shown {
+        s.failed("its showing", &e);
+    }
+    sync_badge(hwnd, s);
+    sync_chrome(s);
+    s.commit("its showing");
 }
 
 /// Whether `msg` asks the window to close the way Windows closes windows: Alt+F4 (which
@@ -534,10 +624,9 @@ pub(super) fn scale_of(hwnd: HWND) -> u32 {
 /// The close button's place in the pin window, while the chrome shows it (none on a pin
 /// too small for one).
 fn close_button(hwnd: HWND, s: &PinState) -> Option<Rect> {
-    if s.chrome.borrow().is_none() || s.closing.get() {
-        return None;
-    }
-    pin_close_button(window_rect(hwnd).size(), scale_of(hwnd))
+    let chrome = s.chrome.borrow();
+    let c = chrome.as_ref().filter(|_| !s.closing.get())?;
+    pin_close_button(window_rect(hwnd).size(), scale_of(hwnd), c.layer.small())
 }
 
 /// The pointer is at `client` in the pin: the close button lights or goes dark.
@@ -659,8 +748,14 @@ pub(super) fn show_chrome_at(chrome: HWND, pin: Rect, margin: i32, show: bool) {
 
 /// Zooms the pin `notches` steps around `anchor` (on the virtual desktop): the zoom keys.
 pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
-    let zoom = pin_zoom_step(s.zoom.get(), notches);
+    let zoom = pin_zoom_step(s.zoom.get(), notches, min_zoom(hwnd, s));
     set_zoom(hwnd, s, zoom, anchor);
+}
+
+/// The pin's smallest zoom on its monitor now ([`pin_min_zoom`]): its short side never under
+/// 48 DIP.
+pub(super) fn min_zoom(hwnd: HWND, s: &PinState) -> f32 {
+    pin_min_zoom(s.picture.get(), scale_of(hwnd))
 }
 
 /// Ctrl+wheel (or a touchpad pinch) moved `delta` units over the pin, with the pointer at
@@ -668,7 +763,7 @@ pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
 /// follows the hand and a notch is one step. Where the zoom holds (at 10 % or 800 %, or in
 /// the stop at 100 %) the news comes all the same, so the label shows where it stands.
 fn wheel_zoom(hwnd: HWND, s: &PinState, delta: i32, anchor: Point) {
-    let (zoom, held) = pin_zoom_wheel(s.zoom.get(), delta, s.zoom_held.get());
+    let (zoom, held) = pin_zoom_wheel(s.zoom.get(), delta, s.zoom_held.get(), min_zoom(hwnd, s));
     s.zoom_held.set(held);
     if zoom == s.zoom.get() {
         if delta != 0 {
@@ -808,7 +903,8 @@ pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
     if s.closing.get() || s.through.replace(on) == on {
         return;
     }
-    set_click_through(hwnd, on);
+    // A hidden pin stays out of the mouse's way until it shows again.
+    set_click_through(hwnd, on || s.hidden.get());
     s.badge_hot.set(false);
     s.badge_down.set(false);
     // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
@@ -845,7 +941,7 @@ pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
 pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
     let chrome = s.chrome.borrow();
     let Some(c) = chrome.as_ref() else { return };
-    let want = s.through.get() && !s.closing.get();
+    let want = s.through.get() && !s.closing.get() && !s.hidden.get();
     let badge = match c.badge.get() {
         Some(b) => b,
         None if want => match create_badge_window(c.hwnd, hwnd) {
@@ -875,7 +971,7 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
         return;
     }
     let pin = window_rect(hwnd);
-    let r = pin_badge(pin.size(), scale_of(hwnd)).translate(pin.left, pin.top);
+    let r = pin_badge(scale_of(hwnd), c.layer.small()).translate(pin.left, pin.top);
     // Directly above the chrome (the window above it goes first), unless it is already.
     // SAFETY: a plain query; none above gives an error.
     let above = unsafe { GetWindow(c.hwnd, GW_HWNDPREV) }
@@ -1140,7 +1236,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
     match msg {
         // The client area is the whole window.
         WM_NCCALCSIZE => Some(LRESULT(0)),
-        WM_NCHITTEST => Some(LRESULT(if s.closing.get() {
+        WM_NCHITTEST => Some(LRESULT(if s.closing.get() || s.hidden.get() {
             HTTRANSPARENT as isize
         } else {
             HTCLIENT as isize
@@ -1372,6 +1468,14 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         }
         WM_BADGE => {
             badge_input(hwnd, s, wp.0 as u32, lp);
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == TIMER_HIDDEN => {
+            // SAFETY: our window's timer, on this thread.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDDEN) };
+            if s.hidden.get() && !s.closing.get() {
+                hide_windows(hwnd, s);
+            }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_CLOSED => {

@@ -300,6 +300,8 @@ impl PinManager {
         };
         self.make(renderer, id, parts, drawing, region, below, look)?;
         self.next_id += 1;
+        // A new pin while the others are hidden: they all show again.
+        self.show_all();
         Ok(id)
     }
 
@@ -326,6 +328,7 @@ impl PinManager {
         };
         self.make(renderer, id, parts, drawing, region, &[], look)?;
         self.next_id += 1;
+        self.show_all();
         Ok(id)
     }
 
@@ -622,7 +625,7 @@ impl PinManager {
                     s.zoom.get(),
                     s.opacity.get(),
                     p.png.clone(),
-                    s.through.get(),
+                    (s.through.get(), s.hidden.get()),
                 )
             })
             .collect();
@@ -632,7 +635,7 @@ impl PinManager {
         self.spare = None;
         let mut made = 0;
         let mut closed = Vec::new();
-        for (id, rect, zoom, opacity, png, through) in old {
+        for (id, rect, zoom, opacity, png, (through, hidden)) in old {
             let bitmap = png
                 .as_deref()
                 .and_then(|b| snip_output::encode::decode_png(b));
@@ -667,6 +670,9 @@ impl PinManager {
                         p.png = png;
                         if through {
                             window::click_through(p.window.hwnd, &p.window.state, true);
+                        }
+                        if hidden {
+                            window::hide(p.window.hwnd, &p.window.state, false);
                         }
                     }
                     made += 1;
@@ -777,7 +783,8 @@ impl PinManager {
                 x: (r.left + r.right) / 2,
                 y: (r.top + r.bottom) / 2,
             };
-            let zoom = zoom.clamp(snip_geometry::PIN_MIN_ZOOM, snip_geometry::PIN_MAX_ZOOM);
+            let min = window::min_zoom(p.window.hwnd, &p.window.state);
+            let zoom = zoom.clamp(min, snip_geometry::PIN_MAX_ZOOM);
             window::set_zoom(p.window.hwnd, &p.window.state, zoom, centre);
         }
     }
@@ -846,6 +853,51 @@ impl PinManager {
         }
     }
 
+    /// Hides every pin (the tray menu's "Hide pins", a pin menu's "Hide all pins"): each
+    /// fades out as a closing pin does and takes no input (no hover, so no zone or hint)
+    /// until [`PinManager::show_all`], or a new pin, shows them again where they were.
+    /// [`PinManager::close_all`] still closes them.
+    pub fn hide_all(&mut self) {
+        let mut n = 0;
+        for p in &self.pins {
+            if !p.window.state.hidden.get() && !p.window.state.closing.get() {
+                window::hide(p.window.hwnd, &p.window.state, true);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            info!(pins = n, "pin: all hidden");
+        }
+    }
+
+    /// Shows every hidden pin again, where it was, at its zoom, opacity and click-through,
+    /// fading in as a pin appears.
+    pub fn show_all(&mut self) {
+        let mut n = 0;
+        for p in &self.pins {
+            if p.window.state.hidden.get() {
+                window::show(p.window.hwnd, &p.window.state, self.options.show);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            info!(pins = n, "pin: all shown again");
+        }
+    }
+
+    /// How many pins are hidden (the tray menu's "Show pins (N)").
+    pub fn hidden_count(&self) -> usize {
+        self.pins
+            .iter()
+            .filter(|p| p.window.state.hidden.get() && !p.window.state.closing.get())
+            .count()
+    }
+
+    /// Whether the pin is hidden ([`PinManager::hide_all`]).
+    pub fn is_hidden(&self, id: PinId) -> bool {
+        self.find(id).is_some_and(|p| p.window.state.hidden.get())
+    }
+
     /// Whether a closed pin can be brought back ([`PinManager::take_closed`]).
     pub fn can_restore(&self) -> bool {
         self.closed.is_some()
@@ -880,9 +932,10 @@ impl PinManager {
                 x: closed.rect.left,
                 y: closed.rect.top,
             },
-            zoom: closed
-                .zoom
-                .clamp(snip_geometry::PIN_MIN_ZOOM, snip_geometry::PIN_MAX_ZOOM),
+            zoom: closed.zoom.clamp(
+                snip_geometry::pin_min_zoom(size, scale_at(closed.rect).unwrap_or(100)),
+                snip_geometry::PIN_MAX_ZOOM,
+            ),
             opacity: closed.opacity.clamp(snip_geometry::PIN_MIN_OPACITY, 100),
             grow_from: None,
             lift: true,
@@ -894,6 +947,7 @@ impl PinManager {
             p.png = Some(closed.png);
             window::keep_on_screen(p.window.hwnd, &p.window.state);
         }
+        self.show_all();
         info!(id = id.0, "pin: brought back");
         Ok(id)
     }
@@ -1012,8 +1066,8 @@ impl PinManager {
 }
 
 /// What a pin is made again from after a device loss: its id, window, zoom, opacity, PNG,
-/// and whether it lets the mouse through.
-type Rebuilt = (PinId, Rect, f32, u8, Option<Arc<Vec<u8>>>, bool);
+/// and whether it lets the mouse through and is hidden.
+type Rebuilt = (PinId, Rect, f32, u8, Option<Arc<Vec<u8>>>, (bool, bool));
 
 /// The scale of the monitor under the middle of `rect`, where a window there takes its
 /// scale from.

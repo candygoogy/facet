@@ -282,54 +282,117 @@ impl PinLayer {
 
     /// The close: from `opacity` to nothing and from its size to [`CLOSE_SCALE`] about the
     /// centre of a window of `window` pixels, over [`motion::FAST_MS`] on accelerate, played
-    /// by the compositor from the next commit. Nothing needs painting meanwhile.
+    /// by the compositor from the next commit. Nothing needs painting meanwhile. A pin
+    /// hidden with the others leaves the same way.
     pub fn fade_out(&self, window: Size, opacity: f32) -> Result<(), WinError> {
-        let seconds = motion::FAST_MS as f64 / 1000.0;
-        let unit = accelerate_curve(seconds);
-        let fade = unit.lerp(opacity.clamp(0.0, 1.0), 0.0);
-        // The frame's whole goes from 1: its parts keep their own opacities under it.
-        let frame_fade = unit.lerp(1.0, 0.0);
-        let shrink = unit.lerp(1.0, CLOSE_SCALE);
+        let unit = accelerate_curve(motion::FAST_MS as f64 / 1000.0);
+        self.play_whole(
+            window,
+            &unit,
+            (opacity.clamp(0.0, 1.0), 0.0),
+            (1.0, CLOSE_SCALE),
+        )
+        .map_err(win("render: PinLayer::fade_out"))
+    }
+
+    /// A hidden pin coming back: [`PinLayer::fade_out`] backwards, from nothing to
+    /// `opacity` and from [`CLOSE_SCALE`] to its size, over [`motion::FAST_MS`] on
+    /// decelerate (the appear curve), from the next commit.
+    pub fn fade_in(&self, window: Size, opacity: f32) -> Result<(), WinError> {
+        let unit = decelerate_curve(motion::FAST_MS as f64 / 1000.0);
+        self.play_whole(
+            window,
+            &unit,
+            (0.0, opacity.clamp(0.0, 1.0)),
+            (CLOSE_SCALE, 1.0),
+        )
+        .map_err(win("render: PinLayer::fade_in"))
+    }
+
+    /// A hidden pin back at once, at `opacity`, its whole and its frame's at full size
+    /// (animations off).
+    pub fn unfade(&self, opacity: f32) -> Result<(), WinError> {
         let run = || -> windows::core::Result<()> {
-            let scale = match self.shrink.take() {
-                Some(s) => s,
-                // SAFETY: a plain call on a live device.
-                None => unsafe { self.device.CreateScaleTransform()? },
-            };
-            let fade_anim = compositor_animation(&self.device, &fade)?;
-            let frame_fade_anim = compositor_animation(&self.device, &frame_fade)?;
-            let shrink_anim = compositor_animation(&self.device, &shrink)?;
-            // SAFETY: plain calls on live objects of one device; the animations are copied
-            // by the calls that take them.
+            // SAFETY: plain calls on live objects of one device.
             unsafe {
-                scale.SetCenterX2(window.w as f32 / 2.0)?;
-                scale.SetCenterY2(window.h as f32 / 2.0)?;
-                scale.SetScaleX(&shrink_anim)?;
-                scale.SetScaleY(&shrink_anim)?;
-                self.root.SetTransform(&scale)?;
-                self.effect.SetOpacity(&fade_anim)?;
-                self.root.SetEffect(&self.effect)?;
-                // The frame: the same curves about the same centre (its origin is the
-                // picture's), on a transform of its own.
+                if let Some(scale) = self.shrink.take() {
+                    scale.SetScaleX2(1.0)?;
+                    scale.SetScaleY2(1.0)?;
+                    self.shrink.set(Some(scale));
+                }
                 if let Some(Frame {
                     root: (visual, effect),
                     ..
                 }) = self.frame.borrow().as_ref()
                 {
-                    let frame = self.device.CreateScaleTransform()?;
-                    frame.SetCenterX2(window.w as f32 / 2.0)?;
-                    frame.SetCenterY2(window.h as f32 / 2.0)?;
-                    frame.SetScaleX(&shrink_anim)?;
-                    frame.SetScaleY(&shrink_anim)?;
-                    visual.SetTransform(&frame)?;
-                    effect.SetOpacity(&frame_fade_anim)?;
+                    let identity = self.device.CreateScaleTransform()?;
+                    visual.SetTransform(&identity)?;
+                    effect.SetOpacity2(1.0)?;
                     visual.SetEffect(effect)?;
                 }
             }
-            self.shrink.set(Some(scale));
             Ok(())
         };
-        run().map_err(win("render: PinLayer::fade_out"))
+        run().map_err(win("render: PinLayer::unfade"))?;
+        self.set_opacity(opacity)
+    }
+
+    /// The whole pin (the picture's root and the frame's) from `opacity.0` to `opacity.1`
+    /// (the frame's whole from nothing or to nothing alongside, its parts keeping their own
+    /// opacities under it) and from `scale.0` to `scale.1` about the centre of a window of
+    /// `window` pixels, along `unit` (0 to 1).
+    fn play_whole(
+        &self,
+        window: Size,
+        unit: &CubicCurve,
+        opacity: (f32, f32),
+        scale: (f32, f32),
+    ) -> windows::core::Result<()> {
+        let fade = unit.lerp(opacity.0, opacity.1);
+        // The frame's whole goes from or to 1: its parts keep their own opacities under it.
+        let frame_fade = if opacity.1 >= opacity.0 {
+            unit.lerp(0.0, 1.0)
+        } else {
+            unit.lerp(1.0, 0.0)
+        };
+        let shrink = unit.lerp(scale.0, scale.1);
+        let transform = match self.shrink.take() {
+            Some(s) => s,
+            // SAFETY: a plain call on a live device.
+            None => unsafe { self.device.CreateScaleTransform()? },
+        };
+        let fade_anim = compositor_animation(&self.device, &fade)?;
+        let frame_fade_anim = compositor_animation(&self.device, &frame_fade)?;
+        let shrink_anim = compositor_animation(&self.device, &shrink)?;
+        // SAFETY: plain calls on live objects of one device; the animations are copied by
+        // the calls that take them.
+        unsafe {
+            transform.SetCenterX2(window.w as f32 / 2.0)?;
+            transform.SetCenterY2(window.h as f32 / 2.0)?;
+            transform.SetScaleX(&shrink_anim)?;
+            transform.SetScaleY(&shrink_anim)?;
+            self.root.SetTransform(&transform)?;
+            self.effect.SetOpacity(&fade_anim)?;
+            self.root.SetEffect(&self.effect)?;
+            // The frame: the same curves about the same centre (its origin is the
+            // picture's), on a transform of its own.
+            if let Some(Frame {
+                root: (visual, effect),
+                ..
+            }) = self.frame.borrow().as_ref()
+            {
+                let frame = self.device.CreateScaleTransform()?;
+                frame.SetCenterX2(window.w as f32 / 2.0)?;
+                frame.SetCenterY2(window.h as f32 / 2.0)?;
+                frame.SetScaleX(&shrink_anim)?;
+                frame.SetScaleY(&shrink_anim)?;
+                visual.SetTransform(&frame)?;
+                effect.SetOpacity(&frame_fade_anim)?;
+                visual.SetEffect(effect)?;
+            }
+        }
+        self.shrink.set(Some(transform));
+        Ok(())
     }
 
     /// The entrance of a pin made from a picture shown elsewhere (the editor's): from

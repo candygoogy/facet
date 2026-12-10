@@ -781,3 +781,64 @@ fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
     }
     assert!(!pins.take_failed());
 }
+
+/// "Hide pins" hides every pin, which then takes no mouse (no hover, no zone), keeping its
+/// place; "Show pins" brings them back as they were; a new pin shows the hidden ones again;
+/// "Close all" still closes hidden ones.
+#[test]
+fn pins_hide_and_show_again_as_they_were() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, HTTRANSPARENT, WM_NCHITTEST, WS_EX_TRANSPARENT,
+    };
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    let a = pins
+        .pin_bitmap(&renderer, &pattern(40, 30), Point { x: 0, y: 0 })
+        .unwrap();
+    let b = pins
+        .pin_bitmap(&renderer, &pattern(40, 30), Point { x: 100, y: 0 })
+        .unwrap();
+    pins.set_click_through(b, true);
+    let hwnd = HWND(pins.hwnd(a).unwrap() as *mut core::ffi::c_void);
+    // SAFETY: plain queries and messages of our own window, on its thread.
+    let style = || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    // SAFETY: as above.
+    let hit =
+        || unsafe { SendMessageW(hwnd, WM_NCHITTEST, None, Some(lparam(Point { x: 5, y: 5 }))) }.0;
+    let place = pins.rect(a);
+    pins.take_events();
+
+    pins.hide_all();
+    assert_eq!(pins.hidden_count(), 2);
+    assert!(pins.is_hidden(a) && pins.is_hidden(b));
+    assert_eq!(style() & WS_EX_TRANSPARENT.0, WS_EX_TRANSPARENT.0);
+    assert_eq!(hit(), HTTRANSPARENT as isize);
+    assert_eq!(pins.count(), 2);
+
+    pins.show_all();
+    assert_eq!(pins.hidden_count(), 0);
+    assert_eq!(style() & WS_EX_TRANSPARENT.0, 0, "takes the mouse again");
+    assert_ne!(hit(), HTTRANSPARENT as isize);
+    assert!(pins.is_click_through(b), "keeps its click-through");
+    assert_eq!(pins.rect(a), place);
+
+    // A new pin while they are hidden shows them all.
+    pins.hide_all();
+    let c = pins
+        .pin_bitmap(&renderer, &pattern(40, 30), Point { x: 200, y: 0 })
+        .unwrap();
+    assert_eq!(pins.hidden_count(), 0);
+    assert!(!pins.is_hidden(c));
+
+    // Close all closes hidden ones too.
+    pins.hide_all();
+    pins.close_all();
+    let closed = pins
+        .take_events()
+        .into_iter()
+        .filter(|e| matches!(e, PinEvent::Closed(_)))
+        .count();
+    assert_eq!((closed, pins.count()), (3, 0));
+    assert!(!pins.take_failed());
+}
