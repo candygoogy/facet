@@ -454,6 +454,8 @@ struct FakeTrayState {
     made: u32,
     removed: u32,
     paused: Vec<bool>,
+    /// The pause state each icon was made with.
+    made_paused: Vec<bool>,
     on: Option<Rc<dyn Fn(TrayCommand)>>,
 }
 
@@ -476,9 +478,10 @@ impl FakeTray {
     fn options(&self) -> Options {
         let mut options = headless();
         let me = self.clone();
-        options.tray = Box::new(move |_paused, on| {
+        options.tray = Box::new(move |paused, on| {
             let mut state = me.0.lock().unwrap();
             state.made += 1;
+            state.made_paused.push(paused);
             state.on = Some(Rc::from(on));
             Ok(Box::new(FakeIcon(me.clone())))
         });
@@ -592,6 +595,36 @@ tray_icon = true
     app.run_pending();
     assert!(!app.is_paused());
     assert_eq!(tray.0.lock().unwrap().paused, [true, false]);
+}
+
+#[test]
+fn pause_outlasts_a_restart_until_resumed() {
+    let sb = Sandbox::new("pause-restart");
+    sb.write(
+        "[general]
+first_run_done = true
+tray_icon = true
+",
+    );
+    let paused_in_file = || {
+        let text = std::fs::read_to_string(sb.settings()).unwrap();
+        snip_settings::parse(&text).unwrap().general.paused
+    };
+    let mut app = sb.start(FakeTray::default().options());
+    app.on_command(Command::Pause);
+    assert!(paused_in_file(), "Pause is written into the settings file");
+    drop(app);
+
+    // Started again: paused at once, the icon made in its paused look, no trigger taken.
+    let tray = FakeTray::default();
+    let mut app = sb.start(tray.options());
+    assert!(app.is_paused());
+    assert_eq!(tray.0.lock().unwrap().made_paused, [true]);
+    app.on_trigger(Trigger::Screenshot);
+    assert_eq!(app.captures_started(), 0);
+    app.on_command(Command::Resume);
+    assert!(!app.is_paused());
+    assert!(!paused_in_file(), "Resume clears the key");
 }
 
 // ---------- First run ----------

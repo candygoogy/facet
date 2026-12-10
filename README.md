@@ -71,7 +71,7 @@ To remove it, use Windows' Installed apps. The uninstaller puts back every Windo
 
 On the capture screen, Enter or Ctrl+C copies the selection, Ctrl+S saves it under a name you choose, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
 
-Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" turns Facet's keys off until you resume or Facet restarts.
+Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" turns Facet's keys off until you resume them.
 
 Keys pressed over a window that runs as administrator never reach Facet, which does not run as administrator itself. To have Win+Shift+S open Facet there too, switch on "Always use this tool for Win+Shift+S" on the same page and pick Facet in Windows' Default apps.
 

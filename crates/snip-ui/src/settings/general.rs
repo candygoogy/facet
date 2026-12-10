@@ -97,7 +97,7 @@ fn summary_status(
     } else if paused == Some(true) {
         (
             "Shortcuts are paused",
-            "Shortcuts stay off until you resume or Facet restarts",
+            "Shortcuts stay off until you resume them",
             GeneralState::Paused,
             "paused",
         )
@@ -331,7 +331,7 @@ mod tests {
             summary_status(false, true, Some(true)),
             (
                 "Shortcuts are paused",
-                "Shortcuts stay off until you resume or Facet restarts",
+                "Shortcuts stay off until you resume them",
                 GeneralState::Paused,
                 "paused"
             )

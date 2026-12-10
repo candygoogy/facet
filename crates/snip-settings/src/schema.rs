@@ -35,6 +35,8 @@ pub struct General {
     pub tray_icon: bool,
     /// The first-run page has been shown. Default off.
     pub first_run_done: bool,
+    /// Core's shortcuts are paused (Pause / Resume), kept across restarts. Default off.
+    pub paused: bool,
 }
 
 impl Default for General {
@@ -43,6 +45,7 @@ impl Default for General {
             start_at_sign_in: true,
             tray_icon: false,
             first_run_done: false,
+            paused: false,
         }
     }
 }
@@ -795,6 +798,7 @@ struct GeneralFirstRun {
     start_at_sign_in: bool,
     tray_icon: bool,
     first_run_done: Option<bool>,
+    paused: bool,
 }
 
 /// Mirror of [`Settings`] used by [`first_run`] to validate the file without building a
@@ -984,6 +988,7 @@ mod tests {
                 && s.screenshots.auto_copy_edits
                 && s.screenshots.magnifier_slow_pointer
                 && !s.general.tray_icon
+                && !s.general.paused
                 && !s.shortcuts.always_win_shift_s
         );
         assert_eq!(s.screenshots.notification, Notification::Windows);
@@ -1063,7 +1068,8 @@ mod tests {
              [shortcuts]\nextra_record = \"Ctrl+Alt+F10\"\ntake_text_key = false\n\
              text_extractor = \"Ctrl+Alt+T\"\n\
              [recording]\nfps = 30\nafter_stop = \"notify\"\nauto_save = false\n\
-             [text]\nextractor_auto_copy = true\nextractor_remove_line_breaks = false\n",
+             [text]\nextractor_auto_copy = true\nextractor_remove_line_breaks = false\n\
+             [general]\npaused = true\n",
         );
         let mut want = Settings::default();
         let w = &mut want.screenshots;
@@ -1090,6 +1096,7 @@ mod tests {
         want.recording.auto_save = false;
         want.text.extractor_auto_copy = true;
         want.text.extractor_remove_line_breaks = false;
+        want.general.paused = true;
         assert_eq!(s, Ok(want));
     }
 
