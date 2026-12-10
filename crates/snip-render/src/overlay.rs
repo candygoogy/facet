@@ -2313,6 +2313,11 @@ fn bar_slots(
                     (b.id, b.from, b.t.to_bits()).hash(h);
                 }
             }
+            for (id, dip) in &m.dips {
+                if has_id(controls, *id) {
+                    (*id, dip.to_bits()).hash(h);
+                }
+            }
             for f in &m.copy_fades {
                 if has_id(controls, f.id) {
                     (f.id, f.copy.to_bits(), f.check.to_bits()).hash(h);
@@ -2570,6 +2575,9 @@ pub fn motion_hash(m: &Motion, h: &mut DefaultHasher) {
         .map(|(b, e)| (b.rect, entrance(e)))
         .hash(h);
     m.bar_away.hash(h);
+    for (id, dip) in &m.dips {
+        (*id, dip.to_bits()).hash(h);
+    }
     m.tooltip_fade.map(f32::to_bits).hash(h);
     m.tooltip_ghost
         .as_ref()

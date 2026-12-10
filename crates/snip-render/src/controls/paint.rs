@@ -14,7 +14,7 @@ use super::flyout::Behind;
 use super::layout::Metrics;
 use super::magnifier::ColorFormat;
 use super::motion::{
-    Entrance, Morph, Motion, RecordMorph, StripMorph, TOOLBAR_SLIDE_DIP, menu_item_state,
+    DIP_DIP, Entrance, Morph, Motion, RecordMorph, StripMorph, TOOLBAR_SLIDE_DIP, menu_item_state,
     shown_state,
 };
 use super::record_bar::{
@@ -386,6 +386,19 @@ impl Look {
 
 /// Whether the toolbar button `id` opens a flyout (a second click on the chosen tool):
 /// it shows a small chevron at its bottom right, on both bars.
+/// Whether `id`'s button carries a drop-down chevron, which dips while it is pressed
+/// ([`super::motion::DIP_DIP`]).
+pub(crate) fn has_chevron(id: ControlId) -> bool {
+    has_flyout(id)
+        || matches!(
+            id,
+            ControlId::ModeMenu
+                | ControlId::MoreTools
+                | ControlId::RedactOptions
+                | ControlId::ColorFormat
+        )
+}
+
 pub(crate) fn has_flyout(id: ControlId) -> bool {
     matches!(
         id,
@@ -1434,6 +1447,14 @@ impl Painting<'_> {
             let h = mark.bottom - mark.top;
             p.fill_round_rect(mark, h / 2.0, shown.mark);
         }
+        // The chevron dips while its button is pressed.
+        let pressed = c.state == ControlState::Pressed;
+        let dip = self.motion.dip(c.id, pressed) * self.px(DIP_DIP);
+        let dipped = |r: RectF| RectF {
+            top: r.top + dip,
+            bottom: r.bottom + dip,
+            ..r
+        };
         if matches!(c.id, ControlId::ModeMenu | ControlId::MoreTools) {
             let column = |(from, to): (f32, f32)| RectF {
                 left: r.left + self.px(from),
@@ -1448,7 +1469,7 @@ impl Painting<'_> {
             glyph(
                 p,
                 CHEVRON,
-                column(DROPDOWN_CHEVRON_DIP),
+                dipped(column(DROPDOWN_CHEVRON_DIP)),
                 &chevron_style,
                 t.icon_secondary,
             );
@@ -1458,7 +1479,7 @@ impl Painting<'_> {
                 size: self.px(CHEVRON_DIP),
                 ..*icon_style
             };
-            glyph(p, c.icon, r, &chevron_style, t.icon_secondary);
+            glyph(p, c.icon, dipped(r), &chevron_style, t.icon_secondary);
         } else if c.id == ControlId::Shapes {
             // The font has no Shapes icon: a square overlapped by a circle, 16 DIPs.
             let (cx, cy, u) = (
@@ -1504,7 +1525,7 @@ impl Painting<'_> {
                 ..*icon_style
             };
             let color = fade(shown.icon, FLYOUT_CHEVRON_ALPHA);
-            glyph(p, CHEVRON, corner, &chevron_style, color);
+            glyph(p, CHEVRON, dipped(corner), &chevron_style, color);
         }
         self.focus_ring(p, c);
     }
@@ -1587,10 +1608,13 @@ impl Painting<'_> {
                 bottom: r.bottom - raise,
             };
             p.text(name, label, &label_style, color);
+            let pressed = c.state == ControlState::Pressed;
+            let dip = self.motion.dip(c.id, pressed) * self.px(DIP_DIP);
             let chevron = RectF {
                 left: r.right - self.px(26.0),
                 right: r.right - self.px(8.0),
-                ..r
+                top: r.top + dip,
+                bottom: r.bottom + dip,
             };
             let chevron_style = TextStyle {
                 size: self.px(CHEVRON_DIP),

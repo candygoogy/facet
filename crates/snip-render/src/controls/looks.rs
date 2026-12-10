@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion as table;
 
-use super::motion::{Blend, Motion, item_state, progress, shown_state};
+use super::motion::{Blend, Dips, Motion, item_state, progress, shown_state};
 use super::{Bar, ControlId, ControlState, Flyout, FlyoutKind};
 use crate::easing::{decelerate, decelerate_inverse};
 
@@ -288,6 +288,7 @@ impl Inks {
 pub struct BarLooks {
     looks: Looks<ControlId, ControlState>,
     inks: Inks,
+    dips: Dips,
 }
 
 impl BarLooks {
@@ -296,6 +297,7 @@ impl BarLooks {
         BarLooks {
             looks: Looks::new(enabled, button_pace),
             inks: Inks::new(enabled),
+            dips: Dips::new(enabled),
         }
     }
 
@@ -311,6 +313,9 @@ impl BarLooks {
         for i in &bar.menu.items {
             self.looks.set(i.id, item_state(bar, i), now);
         }
+        // The chevrons follow the press itself, not an open menu's pressed look.
+        self.dips
+            .update(bar.controls.iter().map(|c| (c.id, c.state)), now);
         self.inks.update(&[&bar.ink], now);
     }
 
@@ -323,13 +328,14 @@ impl BarLooks {
                 .map(|(id, from, t)| Blend { id, from, t })
                 .collect(),
             ink_fades: self.inks.fades(now),
+            dips: self.dips.shown(now),
             ..Motion::SETTLED
         }
     }
 
     /// Whether a button or an ink bar still blends at `now`.
     pub fn running(&self, now: Instant) -> bool {
-        self.looks.running(now) || self.inks.running(now)
+        self.looks.running(now) || self.inks.running(now) || self.dips.running(now)
     }
 }
 
