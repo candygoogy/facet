@@ -97,7 +97,7 @@ impl ZoneProvider for ZoneSource {
     }
 }
 
-/// Cached occlusion result for one `(window_id, monitor_clipped_zone_rect)`.
+/// Cached occlusion result for one `(window_id, monitor_clipped_zone_rect, is_window)`.
 #[derive(Debug, Clone, Copy)]
 enum OccludeEntry {
     /// Exact maximal uncovered rectangles (sorted largest first) stored in
@@ -125,10 +125,10 @@ pub(super) struct ZoneHover {
     occlude_scratch: OccludeScratch,
     /// Scratch output for one `occlude_rects` call, reused across hover frames.
     occlude_tmp: Vec<Rect>,
-    /// Cached occlusion results per `(window_id, clipped_zone_rect)`: they depend only on
+    /// Cached occlusion results per `(window_id, clipped_zone_rect, is_window)`: they depend only on
     /// the windows above, so they hold until the window list changes (cleared also when a
     /// worker delivers, which bounds their number).
-    occlude_cache: HashMap<(u64, Rect), OccludeEntry>,
+    occlude_cache: HashMap<(u64, Rect, bool), OccludeEntry>,
     /// Flat arena of cached maximal uncovered rectangles referenced by `occlude_cache`.
     occlude_rects: Vec<Rect>,
     /// `(ptr, len)` of the window list the occlusion cache was built against.
@@ -160,19 +160,28 @@ impl ZoneHover {
     }
 
     /// Trims `zone_rect` against `self.occluders` (windows above `window_id` in Z order),
-    /// reusing the cache keyed by `(window_id, zone_rect)` and picking the largest
-    /// uncovered rectangle that contains `p`.
-    fn occlude_zone(&mut self, window_id: u64, zone_rect: Rect, p: Point) -> Option<Rect> {
+    /// reusing the cache keyed by `(window_id, zone_rect, is_window)` and picking the
+    /// largest uncovered rectangle that contains `p`. The top-level window's level
+    /// (`is_window`) is never dropped for being mostly covered, only where `p` is covered;
+    /// child windows and parts go when less than a third of them stays visible.
+    fn occlude_zone(
+        &mut self,
+        window_id: u64,
+        zone_rect: Rect,
+        is_window: bool,
+        p: Point,
+    ) -> Option<Rect> {
         if self.occluders.is_empty() {
             return zone_rect.contains(p).then_some(zone_rect);
         }
-        let key = (window_id, zone_rect);
+        let key = (window_id, zone_rect, is_window);
         let entry = if let Some(&entry) = self.occlude_cache.get(&key) {
             entry
         } else {
             let exact = occlude_rects(
                 zone_rect,
                 &self.occluders,
+                is_window,
                 &mut self.occlude_scratch,
                 &mut self.occlude_tmp,
             );
@@ -202,9 +211,13 @@ impl ZoneHover {
                     .copied()
                     .find(|r| r.contains(p))
             }
-            OccludeEntry::Complex => {
-                occlude_rect_at(zone_rect, p, &self.occluders, &mut self.occlude_scratch)
-            }
+            OccludeEntry::Complex => occlude_rect_at(
+                zone_rect,
+                p,
+                &self.occluders,
+                is_window,
+                &mut self.occlude_scratch,
+            ),
         }
     }
 }
@@ -520,7 +533,8 @@ impl State {
         }
         // Child windows and parts are clipped to the monitor under the pointer (the window
         // keeps its frame, as in Window mode), then every level is trimmed by the windows
-        // above; a level that is too small, mostly covered or covered at the pointer goes.
+        // above; a child or part that is too small, mostly covered or covered at the pointer
+        // goes, while the window's level stays wherever the pointer is on a visible part.
         s.zones.chain.clear();
         for i in 0..s.zones.raw_chain.len() {
             let zone = s.zones.raw_chain[i];
@@ -535,7 +549,8 @@ impl State {
                 }
                 r
             };
-            if let Some(rect) = s.zones.occlude_zone(id, rect, p) {
+            let is_window = zone.kind == ZoneKind::Window;
+            if let Some(rect) = s.zones.occlude_zone(id, rect, is_window, p) {
                 s.zones.chain.push(Zone { rect, ..zone });
             }
         }

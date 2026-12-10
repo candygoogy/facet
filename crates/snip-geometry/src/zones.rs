@@ -393,7 +393,8 @@ const MAX_OCCLUDE_CANDIDATES: usize = 32;
 
 /// Computes every maximal uncovered axis-aligned rectangle of `zone` after subtracting all
 /// `occluders` (windows above it in Z order), keeping only pieces with at least a third of
-/// `zone`'s area and (when trimmed) passing [`zone_large_enough`]. Results are written into
+/// `zone`'s area and (when trimmed) passing [`zone_large_enough`]; with `keep_any` (the
+/// top-level window's level, never dropped) every uncovered piece is kept. Results are written into
 /// `out` (cleared first), sorted largest area first so the first piece containing a pointer
 /// is the best one.
 ///
@@ -402,6 +403,7 @@ const MAX_OCCLUDE_CANDIDATES: usize = 32;
 pub fn occlude_rects(
     zone: Rect,
     occluders: &[Rect],
+    keep_any: bool,
     scratch: &mut OccludeScratch,
     out: &mut Vec<Rect>,
 ) -> bool {
@@ -413,7 +415,7 @@ pub fn occlude_rects(
         out.push(zone);
         return true;
     }
-    let orig_area = area(&zone);
+    let orig_area = if keep_any { 0 } else { area(&zone) };
     scratch.a.clear();
     scratch.a.push(zone);
     for &occ in occluders {
@@ -438,7 +440,7 @@ pub fn occlude_rects(
         }
     }
     for &r in &scratch.a {
-        if r == zone || zone_large_enough(&r) {
+        if keep_any || r == zone || zone_large_enough(&r) {
             out.push(r);
         }
     }
@@ -448,11 +450,13 @@ pub fn occlude_rects(
 
 /// The largest uncovered axis-aligned rectangle of `zone \ occluders` that still contains
 /// `p`, or `None` if `p` is covered, less than a third of `zone` stays visible, or the
-/// trimmed result fails [`zone_large_enough`].
+/// trimmed result fails [`zone_large_enough`]. With `keep_any` only a covered `p` gives
+/// `None`.
 pub fn occlude_rect_at(
     zone: Rect,
     p: Point,
     occluders: &[Rect],
+    keep_any: bool,
     scratch: &mut OccludeScratch,
 ) -> Option<Rect> {
     if !zone.contains(p) {
@@ -461,7 +465,7 @@ pub fn occlude_rect_at(
     if !occluders.iter().any(|c| zone.intersect(c).is_some()) {
         return Some(zone);
     }
-    let orig_area = area(&zone);
+    let orig_area = if keep_any { 0 } else { area(&zone) };
     scratch.a.clear();
     scratch.a.push(zone);
     for &occ in occluders {
@@ -492,7 +496,7 @@ pub fn occlude_rect_at(
         .a
         .iter()
         .copied()
-        .filter(|r| *r == zone || zone_large_enough(r))
+        .filter(|r| keep_any || *r == zone || zone_large_enough(r))
         .max_by_key(area)
 }
 
@@ -952,30 +956,66 @@ mod tests {
         let row = rect(100, 200, 800, 260);
         // Full-height covering window on the right: trimmed to uncovered left side.
         let right_cover = [rect(500, 0, 1200, 800)];
-        assert!(occlude_rects(row, &right_cover, &mut scratch, &mut out));
+        assert!(occlude_rects(
+            row,
+            &right_cover,
+            false,
+            &mut scratch,
+            &mut out
+        ));
         assert_eq!(out, vec![rect(100, 200, 500, 260)]);
 
         // Corner cover leaving an L-shape: left strip (600x800) vs top strip (1000x400).
         let corner = [rect(600, 400, 1200, 1000)];
-        assert!(occlude_rects(WINDOW, &corner, &mut scratch, &mut out));
+        assert!(occlude_rects(
+            WINDOW,
+            &corner,
+            false,
+            &mut scratch,
+            &mut out
+        ));
         assert_eq!(out, vec![rect(0, 0, 600, 800), rect(0, 0, 1000, 400)]);
         assert_eq!(
-            occlude_rect_at(WINDOW, Point { x: 200, y: 200 }, &corner, &mut scratch),
+            occlude_rect_at(
+                WINDOW,
+                Point { x: 200, y: 200 },
+                &corner,
+                false,
+                &mut scratch
+            ),
             Some(rect(0, 0, 600, 800)),
             "in both strips: larger wins"
         );
         assert_eq!(
-            occlude_rect_at(WINDOW, Point { x: 800, y: 200 }, &corner, &mut scratch),
+            occlude_rect_at(
+                WINDOW,
+                Point { x: 800, y: 200 },
+                &corner,
+                false,
+                &mut scratch
+            ),
             Some(rect(0, 0, 1000, 400)),
             "in top leg only: top strip wins"
         );
 
         // Mostly covered (only 150/700 = 21% left uncovered < 1/3): dropped.
         let heavy_cover = [rect(250, 0, 1200, 800)];
-        assert!(occlude_rects(row, &heavy_cover, &mut scratch, &mut out));
+        assert!(occlude_rects(
+            row,
+            &heavy_cover,
+            false,
+            &mut scratch,
+            &mut out
+        ));
         assert!(out.is_empty(), "less than a third visible is dropped");
         assert_eq!(
-            occlude_rect_at(row, Point { x: 150, y: 230 }, &heavy_cover, &mut scratch),
+            occlude_rect_at(
+                row,
+                Point { x: 150, y: 230 },
+                &heavy_cover,
+                false,
+                &mut scratch
+            ),
             None
         );
     }

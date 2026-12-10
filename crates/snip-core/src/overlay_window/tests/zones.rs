@@ -410,7 +410,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
 }
 
 #[test]
-fn zone_mostly_covered_by_window_above_is_dropped() {
+fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     let back = rect(100, 100, 900, 600);
     // Covers x = 300..900 of `back`, leaving only 200/800 (25% < 1/3) uncovered on the left.
@@ -468,12 +468,14 @@ fn zone_mostly_covered_by_window_above_is_dropped() {
         .unwrap();
     settle_frames(&mut overlay);
 
-    // Over the mostly-covered row and mostly-covered window: both dropped -> nothing lit.
+    // Over the mostly-covered row: the row goes, and the window's level, though only a
+    // quarter of it shows, stays as its uncovered strip.
+    let strip = rect(100, 100, 300, 600);
     overlay.state.borrow_mut().on_move(at(200, 230), false);
-    assert_eq!(lit(&overlay), None);
-    // Over the fully-uncovered button: kept, and wheel up does not bring back the dropped window.
+    assert_eq!(lit(&overlay), Some(strip));
+    // Over the fully-uncovered button: kept, and wheel up steps to the window's strip.
     overlay.state.borrow_mut().on_move(at(170, 330), false);
     assert_eq!(lit(&overlay), Some(small_btn));
     assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(small_btn));
+    assert_eq!(lit(&overlay), Some(strip));
 }
