@@ -76,7 +76,7 @@ fn pin_window_zooms_around_the_pointer_and_closes_on_double_click() {
     let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
 
     // One notch in with the pointer on the top-left pixel: it stays, the window grows.
-    wheel(hwnd, 1, false, at);
+    wheel(hwnd, 1, true, at);
     assert_eq!(pins.zoom(id), Some(1.1));
     assert_eq!(pins.rect(id), Some(rect(100, 120, 44, 33)));
     // Shift+wheel: opacity, the size unchanged.
@@ -137,7 +137,7 @@ fn a_pin_frame_shows_at_rest_and_follows_the_zoom() {
     };
     around(pins.rect(id).unwrap(), pins.chrome_rect(id).unwrap());
     let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
-    wheel(hwnd, 1, false, at);
+    wheel(hwnd, 1, true, at);
     assert_eq!(pins.rect(id), Some(rect(300, 200, 44, 33)));
     around(pins.rect(id).unwrap(), pins.chrome_rect(id).unwrap());
 }
@@ -383,11 +383,44 @@ fn the_pin_hint_shows_until_a_pin_is_zoomed() {
     assert_eq!(rest(&mut pins, Point { x: 50, y: 30 }), None);
 }
 
-/// The wheel zooms by every unit it moves (a smooth wheel, a touchpad), no notch needed;
-/// Ctrl+wheel (a touchpad pinch) zooms the same; a notch glides (animations on) to the same
-/// place, with nothing failing.
+/// The window's rect on the virtual desktop.
+fn window_of(hwnd: HWND) -> Rect {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    // SAFETY: a plain query of our own window.
+    unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
+    rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+/// The wheel alone does nothing to a pin: only Ctrl+wheel (a touchpad pinch comes as that)
+/// zooms it.
 #[test]
-fn a_pin_zooms_by_every_wheel_unit_with_or_without_ctrl() {
+fn only_ctrl_wheel_zooms_a_pin() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    let at = Point { x: 100, y: 100 };
+    let id = pins.pin_bitmap(&renderer, &pattern(200, 100), at).unwrap();
+    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    pins.take_events();
+    wheel(hwnd, 3, false, at);
+    wheel_units(hwnd, WM_MOUSEWHEEL, -40, 0, at);
+    assert_eq!(pins.zoom(id), Some(1.0));
+    assert_eq!(window_of(hwnd), rect(100, 100, 200, 100));
+    assert!(pins.take_events().is_empty(), "no zoom, no label");
+    wheel(hwnd, 1, true, at);
+    assert_eq!(pins.zoom(id), Some(1.1));
+    assert_eq!(window_of(hwnd), rect(100, 100, 220, 110));
+    assert!(!pins.take_failed());
+}
+
+/// Ctrl+wheel zooms by every unit (a smooth wheel, a pinch), at once: a notch's worth of
+/// small steps comes to the same size as the notch, and after every step the window is the
+/// picture at its zoom, round the same point, its chrome round it.
+#[test]
+fn small_ctrl_wheel_steps_zoom_as_one_notch_the_window_in_step() {
+    use snip_geometry::pin_size;
     snip_win::set_dpi_awareness().unwrap();
     let renderer = Renderer::new(Backend::Hardware).unwrap();
     let mut pins = PinManager::new(PinOptions {
@@ -395,29 +428,50 @@ fn a_pin_zooms_by_every_wheel_unit_with_or_without_ctrl() {
         animate: Some(true),
     });
     pins.prepare_spare(&renderer);
+    let picture = Size { w: 200, h: 100 };
     let at = Point { x: 100, y: 100 };
-    let id = pins.pin_bitmap(&renderer, &pattern(200, 100), at).unwrap();
-    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
-    // A notch out of 100 %, gliding.
-    wheel(hwnd, 1, false, at);
-    assert_eq!(pins.zoom(id), Some(1.1));
-    assert_eq!(pins.rect(id), Some(rect(100, 100, 220, 110)));
-    // A quarter notch: a quarter step at once, with Ctrl as without.
-    for keys in [0, CTRL] {
-        let before = pins.zoom(id).unwrap();
-        wheel_units(hwnd, WM_MOUSEWHEEL, 30, keys, at);
-        let after = pins.zoom(id).unwrap();
-        assert!(
-            (after / before - 1.1f32.powf(0.25)).abs() < 1e-4,
-            "{before} to {after}"
+    let fine = pins.pin_bitmap(&renderer, &pattern(200, 100), at).unwrap();
+    let notch = pins
+        .pin_bitmap(&renderer, &pattern(200, 100), Point { x: 600, y: 100 })
+        .unwrap();
+    let hwnd = |id| HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let (fine_hwnd, notch_hwnd) = (hwnd(fine), hwnd(notch));
+    let in_step = |pins: &PinManager, id, hwnd: HWND| {
+        let window = window_of(hwnd);
+        assert_eq!(window.size(), pin_size(picture, pins.zoom(id).unwrap()));
+        assert_eq!(Some(window), pins.rect(id));
+        let chrome = pins.chrome_rect(id).unwrap();
+        let m = window.left - chrome.left;
+        assert_eq!(
+            (window.top - chrome.top, chrome.right - window.right),
+            (m, m)
         );
+    };
+    // Two notches in, each in 15 steps of 8 units (a precision touchpad), past the detent.
+    for _ in 0..30 {
+        wheel_units(fine_hwnd, WM_MOUSEWHEEL, 8, CTRL, at);
+        in_step(&pins, fine, fine_hwnd);
     }
-    // The corner under the pointer stays; the chrome follows; nothing failed.
-    let r = pins.rect(id).unwrap();
+    for _ in 0..2 {
+        wheel(notch_hwnd, 1, true, Point { x: 600, y: 100 });
+        in_step(&pins, notch, notch_hwnd);
+    }
+    // And one out: no window held larger than the pin while it shrinks.
+    for _ in 0..15 {
+        wheel_units(fine_hwnd, WM_MOUSEWHEEL, -8, CTRL, at);
+        in_step(&pins, fine, fine_hwnd);
+    }
+    wheel(notch_hwnd, -1, true, Point { x: 600, y: 100 });
+    in_step(&pins, notch, notch_hwnd);
+    let (a, b) = (pins.zoom(fine).unwrap(), pins.zoom(notch).unwrap());
+    assert!((a - b).abs() < 1e-4, "{a} against {b}");
+    assert_eq!(
+        pins.rect(fine).unwrap().size(),
+        pins.rect(notch).unwrap().size()
+    );
+    // The corner under the pointer stayed.
+    let r = pins.rect(fine).unwrap();
     assert_eq!((r.left, r.top), (100, 100));
-    assert_eq!(r.width(), (200.0 * pins.zoom(id).unwrap()).round() as u32);
-    let chrome = pins.chrome_rect(id).unwrap();
-    assert_eq!(r.left - chrome.left, chrome.right - r.right);
     pins.take_events();
     assert!(!pins.take_failed());
 }
@@ -439,7 +493,7 @@ fn a_pin_fades_on_shift_wheel_and_thumb_wheel_and_resets_on_middle_click() {
     wheel_units(hwnd, WM_MOUSEHWHEEL, -36, 0, at);
     assert_eq!(pins.opacity(id), Some(77));
     assert_eq!(pins.zoom(id), Some(1.0));
-    wheel(hwnd, 3, false, at);
+    wheel(hwnd, 3, true, at);
     assert!(pins.zoom(id).unwrap() > 1.3);
     pins.take_events();
     // SAFETY: a message to our own window, on its thread.
@@ -451,53 +505,6 @@ fn a_pin_fades_on_shift_wheel_and_thumb_wheel_and_resets_on_middle_click() {
     let events = pins.take_events();
     assert!(matches!(events.last(), Some(PinEvent::Zoomed { zoom, .. }) if *zoom == 1.0));
     assert!(events.contains(&PinEvent::Opacity { id, percent: 100 }));
-}
-
-/// A zoom out glides without cutting the picture: the window (and its chrome) stays as large
-/// as it was until the glide's end, then takes the pin's size in one batch; a zoom in grows
-/// the window at once.
-#[test]
-fn a_pin_zooming_out_keeps_its_window_until_the_glide_ends() {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_TIMER};
-    snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
-    let mut pins = PinManager::new(PinOptions {
-        show: false,
-        animate: Some(true),
-    });
-    pins.prepare_spare(&renderer);
-    let id = pins
-        .pin_bitmap(&renderer, &pattern(200, 100), Point { x: 300, y: 200 })
-        .unwrap();
-    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
-    let window = || {
-        let mut r = RECT::default();
-        // SAFETY: a plain query of our own window.
-        unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
-        rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
-    };
-    let centre = Point { x: 400, y: 250 };
-    // In: the window grows at once.
-    wheel(hwnd, 1, false, centre);
-    assert_eq!(window(), pins.rect(id).unwrap());
-    let big = window();
-    // Out: the pin is smaller, its window held at the larger size, its chrome round it.
-    wheel(hwnd, -1, false, centre);
-    let pin = pins.rect(id).unwrap();
-    assert_eq!(pin.size(), Size { w: 200, h: 100 });
-    assert_eq!(window(), big);
-    let chrome = pins.chrome_rect(id).unwrap();
-    assert_eq!(big.left - chrome.left, chrome.right - big.right);
-    // The glide's end (its timer, sent): the window takes the pin's rect, the chrome too.
-    // SAFETY: a message to our own window, on its thread.
-    unsafe { SendMessageW(hwnd, WM_TIMER, Some(WPARAM(3)), Some(LPARAM(0))) };
-    assert_eq!(window(), pin);
-    let chrome = pins.chrome_rect(id).unwrap();
-    assert_eq!(pin.left - chrome.left, chrome.right - pin.right);
-    assert_eq!(pin.top - chrome.top, chrome.bottom - pin.bottom);
-    pins.take_events();
-    assert!(!pins.take_failed());
 }
 
 /// The arrow keys nudge a focused pin a pixel, ten with Shift (read from the keyboard's
@@ -692,41 +699,12 @@ fn a_click_on_a_click_through_pins_badge_turns_it_back() {
     assert!(!pins.take_failed());
 }
 
-/// The timer that settles a window held larger for a zoom's glide goes whenever the hold
-/// does, here a zoom back in before the glide's end: it never keeps firing with nothing
-/// to settle.
-#[test]
-fn a_glide_hold_cut_short_leaves_no_timer() {
-    use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-    snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
-    let mut pins = PinManager::new(PinOptions {
-        show: false,
-        animate: Some(true),
-    });
-    pins.prepare_spare(&renderer);
-    let id = pins
-        .pin_bitmap(&renderer, &pattern(200, 100), Point { x: 300, y: 200 })
-        .unwrap();
-    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
-    let centre = Point { x: 400, y: 250 };
-    // Out (held, its timer set), then in past the start: the window grows, nothing held.
-    wheel(hwnd, -1, false, centre);
-    wheel(hwnd, 1, false, centre);
-    wheel(hwnd, 1, false, centre);
-    // SAFETY: our own window's timer, on its thread.
-    let settle_timer = unsafe { KillTimer(Some(hwnd), 3) };
-    assert!(settle_timer.is_err(), "the settle timer was left running");
-    pins.take_events();
-    assert!(!pins.take_failed());
-}
-
 /// A zoom while the pin is dragged comes at once, the window the pin's own, and the drag
 /// keeps holding the same point of the picture: no jump at the next move, no snap back.
 #[test]
 fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_TIMER};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     snip_win::set_dpi_awareness().unwrap();
     let renderer = Renderer::new(Backend::Hardware).unwrap();
     let mut pins = PinManager::new(PinOptions {
@@ -754,10 +732,10 @@ fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
     assert_eq!(window(), rect(310, 200, 200, 100));
     // The pointer is at (360, 250) on the desktop; a notch out there.
     let pointer = Point { x: 360, y: 250 };
-    wheel(hwnd, -1, false, pointer);
+    wheel(hwnd, -1, true, pointer);
     let zoomed = pins.rect(id).unwrap();
     assert!(zoomed.width() < 200);
-    assert_eq!(window(), zoomed, "no window held larger while dragged");
+    assert_eq!(window(), zoomed, "the window is the pin's own");
     // SAFETY: messages to our own hidden window, on its thread.
     unsafe {
         let still = Point {
@@ -770,8 +748,6 @@ fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
             zoomed,
             "the pointer did not move: neither did the pin"
         );
-        SendMessageW(hwnd, WM_TIMER, Some(WPARAM(3)), Some(LPARAM(0)));
-        assert_eq!(window(), zoomed, "no settle back");
         SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam(still)));
     }
     assert!(!pins.take_failed());

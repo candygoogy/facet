@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
-use snip_geometry::{Size, design::motion, pin_size};
+use snip_geometry::{Size, design::motion};
 use snip_win::WinError;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
 use crate::easing::{CubicCurve, accelerate_curve, open_curve};
-use crate::pin_chrome::{PinChrome, decelerate_curve};
+use crate::pin_chrome::decelerate_curve;
 use crate::renderer::{Renderer, SurfaceLayer, Target, begin_time, is_loss, set_opacity, win};
 
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
@@ -73,7 +73,7 @@ pub struct PinLayer {
     _target: IDCompositionTarget,
     root: IDCompositionVisual,
     picture: IDCompositionVisual,
-    /// The picture's zoom: set in place, or played as the zoom glides.
+    /// The picture's zoom.
     zoom: IDCompositionScaleTransform,
     effect: IDCompositionEffectGroup,
     /// The close's shrink, made on first use.
@@ -194,7 +194,7 @@ impl PinLayer {
         } else {
             DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR
         };
-        // SAFETY: plain values into live objects; a static value ends a glide's animation.
+        // SAFETY: plain values into live objects.
         unsafe {
             self.zoom
                 .SetScaleX2(zoom)
@@ -204,77 +204,6 @@ impl PinLayer {
                 .and_then(|()| self.picture.SetBitmapInterpolationMode(mode))
         }
         .map_err(win("render: PinLayer::set_zoom"))
-    }
-
-    /// The zoom glides to the one set last ([`PinLayer::set_zoom`], called first, with the
-    /// window already placed for the glide): from `from_zoom` with the picture's top-left
-    /// pixel at `from_offset` in the window, to its place at `shift` in the window (not 0
-    /// while the window is held larger than the pin, so a picture shrinking is never cut),
-    /// over [`motion::FASTER_MS`] on decelerate, its frame in `chrome` (laid out for the new
-    /// size first, and shifted as the picture) following its edges all the way. Played by
-    /// the compositor from the next commit; nothing is painted.
-    pub fn glide(
-        &self,
-        chrome: Option<&PinChrome>,
-        from_zoom: f32,
-        to_zoom: f32,
-        from_offset: (f32, f32),
-        shift: (f32, f32),
-    ) -> Result<(), WinError> {
-        let unit = glide_curve();
-        // The frame's origin is the picture's place, `shift` into the chrome's.
-        let frame_from = (from_offset.0 - shift.0, from_offset.1 - shift.1);
-        let run = || -> windows::core::Result<()> {
-            let scale = lerp_animation(&self.device, unit, from_zoom, to_zoom)?;
-            let x = lerp_animation(&self.device, unit, from_offset.0, shift.0)?;
-            let y = lerp_animation(&self.device, unit, from_offset.1, shift.1)?;
-            let fx = lerp_animation(&self.device, unit, frame_from.0, 0.0)?;
-            let fy = lerp_animation(&self.device, unit, frame_from.1, 0.0)?;
-            // SAFETY: plain calls on live objects of one device; the animations are copied
-            // by the calls that take them.
-            unsafe {
-                self.zoom.SetScaleX(&scale)?;
-                self.zoom.SetScaleY(&scale)?;
-                self.picture.SetOffsetX(&x)?;
-                self.picture.SetOffsetY(&y)?;
-                if let Some(frame) = self.frame.borrow().as_ref() {
-                    frame.root.0.SetOffsetX(&fx)?;
-                    frame.root.0.SetOffsetY(&fy)?;
-                }
-            }
-            Ok(())
-        };
-        run().map_err(win("render: PinLayer::glide"))?;
-        match chrome {
-            Some(c) => c
-                .set_shift(shift)
-                .and_then(|()| c.glide(pin_size(self.size.get(), from_zoom), frame_from, unit)),
-            None => Ok(()),
-        }
-    }
-
-    /// The window is no longer held larger than the pin (it has its own size again): the
-    /// picture and its frame, in `chrome`, sit at the window's corner from the next commit.
-    pub fn unshift(&self, chrome: Option<&PinChrome>) -> Result<(), WinError> {
-        // SAFETY: plain values into live visuals; static values end the glide's offsets.
-        unsafe {
-            self.picture
-                .SetOffsetX2(0.0)
-                .and_then(|()| self.picture.SetOffsetY2(0.0))
-                .and_then(|()| match self.frame.borrow().as_ref() {
-                    Some(frame) => frame
-                        .root
-                        .0
-                        .SetOffsetX2(0.0)
-                        .and_then(|()| frame.root.0.SetOffsetY2(0.0)),
-                    None => Ok(()),
-                })
-        }
-        .map_err(win("render: PinLayer::unshift"))?;
-        match chrome {
-            Some(c) => c.set_shift((0.0, 0.0)),
-            None => Ok(()),
-        }
     }
 
     /// The whole pin shows at `opacity` (0.0 to 1.0), its frame with it: its shadow fading
@@ -294,7 +223,7 @@ impl PinLayer {
     /// from the next commit.
     pub fn fade_to(&self, from: f32, to: f32) -> Result<(), WinError> {
         self.opacity.set(to);
-        let unit = glide_curve();
+        let unit = fade_curve();
         let play = |visual: &IDCompositionVisual,
                     effect: &IDCompositionEffectGroup,
                     a: f32,
@@ -499,15 +428,15 @@ fn frame_set_opacity(frame: &Frame, opacity: f32) -> windows::core::Result<()> {
         .and_then(|()| set_opacity(&frame.ring.0, &frame.ring.1, ring))
 }
 
-/// The unit curve every zoom glide plays ([`motion::FASTER_MS`] on decelerate), made once.
-pub(crate) fn glide_curve() -> &'static CubicCurve {
+/// The unit curve every opacity fade plays ([`motion::FASTER_MS`] on decelerate), made once.
+fn fade_curve() -> &'static CubicCurve {
     static CURVE: std::sync::OnceLock<CubicCurve> = std::sync::OnceLock::new();
     CURVE.get_or_init(|| decelerate_curve(motion::FASTER_MS as f64 / 1000.0))
 }
 
 /// `unit` (0 to 1) mapped onto `from` to `to` ([`CubicCurve::lerp`]) as a DirectComposition
 /// animation of `device` starting at the compositor's current time, without making the
-/// mapped curve: a glide makes a few dozen of these per wheel notch.
+/// mapped curve.
 pub(crate) fn lerp_animation(
     device: &IDCompositionDevice,
     unit: &CubicCurve,
