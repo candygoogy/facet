@@ -797,3 +797,60 @@ fn the_key_opened_picker_s_magnifier_fades_in() {
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
+
+/// [`picker_by_key`] (Copy on click, HEX, no animations) over a first picture that may
+/// hold the pointer: its pointer-free picture, all white, comes `after` the overlay opens.
+fn picker_by_key_before_the_clean_picture(after: Duration) -> Overlay {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let mut frozen = pattern_frozen(&mut overlay, &layout);
+    let mut white = snip_geometry::Bitmap::new(layout.monitors()[0].bounds.size());
+    white.bgra.fill(0xff);
+    frozen.clean_later(0, Some(white), after).unwrap();
+    overlay.set_picker_options(true, PickerCopyFormat::Hex);
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 300, y: 200 });
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    assert!(picking(&overlay));
+    copied_on_click();
+    overlay
+}
+
+/// Opened by its key the pointer sits on the pixel picked, and the first picture may hold
+/// it (a software pointer, a Desktop Duplication frame with it drawn in): a click before
+/// the pointer-free picture is in waits for it and copies its colour, never the pointer's.
+#[test]
+fn the_key_opened_picker_copies_from_the_pointer_free_picture() {
+    let mut overlay = picker_by_key_before_the_clean_picture(Duration::from_millis(100));
+    click_at(&mut overlay, at(300, 200));
+    assert!(!overlay.is_open());
+    match overlay.take_result().map(|(r, _)| r) {
+        Some(OverlayResult::ColorCopied { colour, .. }) => {
+            assert_eq!(colour.color, [0xff, 0xff, 0xff, 0xff]);
+        }
+        other => panic!("{other:?}"),
+    }
+    settle_frames(&mut overlay);
+}
+
+/// When the pointer-free picture comes in, the key-opened picker's magnifier stays at the
+/// pointer, showing its pixels, without waiting for the mouse to move.
+#[test]
+fn the_key_opened_picker_s_magnifier_stays_when_the_clean_picture_comes() {
+    let mut overlay = picker_by_key_before_the_clean_picture(Duration::from_millis(30));
+    let clean_in = |o: &Overlay| {
+        let state = o.state.borrow();
+        let frozen = state.session.as_ref().and_then(|s| s.frozen.as_ref());
+        frozen.is_some_and(|f| !f.clean_pending())
+    };
+    assert!(run_until(&mut overlay, Duration::from_secs(5), clean_in));
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let view = picker
+            .view(Instant::now())
+            .expect("the magnifier still shows");
+        assert_eq!(centre_cell(&view), Some([0xff, 0xff, 0xff, 0xff]));
+        assert_eq!(view.opacity, 1.0);
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}

@@ -13,7 +13,9 @@
 //! pointer already on the pixel wanted: the 11 × 11 pixels around it are read first, so
 //! the first frame's magnifier never waits for the whole desktop, which is read from the
 //! same freeze meanwhile. With no dim to ride, its magnifier fades in over 83 ms where it
-//! first appears ([`snip_render::LOUPE`]).
+//! first appears ([`snip_render::LOUPE`]). Until the pointer-free picture is in, the
+//! magnifier shows the first one, which may hold the pointer right under it; when it comes
+//! the pixels are read again ([`Picker::reread`]), and a pick before then waits for it.
 //!
 //! The editor shows the same bar for its colour picker; the functions at the end run it in
 //! both windows.
@@ -124,11 +126,13 @@ impl Picker {
     }
 
     /// The frozen screen changed (the pointer-free picture came in): its pixels are read
+    /// again, those around the pointer at `at` first and waited for (as [`Picker::by_key`]
+    /// does), and the magnifier shows them at once, still where it was, without fading in
     /// again.
-    pub(crate) fn reread(&mut self, frozen: &Frozen, layout: &Layout) {
+    pub(crate) fn reread(&mut self, frozen: &Frozen, layout: &Layout, at: Option<Point>) {
+        self.first = at.and_then(|at| read_around(frozen, layout, at).map(|cells| (at, cells)));
         self.pixels = read(frozen, layout.virtual_bounds());
-        self.shown = None;
-        self.first = None;
+        self.follow(at, layout);
     }
 
     /// The desktop's pixels, waiting for the graphics card the first time if it has not

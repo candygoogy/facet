@@ -262,7 +262,18 @@ impl State {
     /// monitor clicked. Otherwise the bar confirms it in place: the value's copy button
     /// shows the check for 1.5 s ([`snip_render::CopiedCheck`]); the picker stays open. A
     /// new colour not copied ends a check showing: the bar no longer shows what was copied.
+    ///
+    /// Before the pointer-free picture is in, the colour is read from it once it is: the
+    /// first picture may hold the pointer, drawn right where it clicks.
     pub(super) fn pick_at(&mut self, p: Point, shift: bool) {
+        let pending = self
+            .session
+            .as_ref()
+            .and_then(|s| s.frozen.as_ref())
+            .is_some_and(|f| f.clean_pending());
+        if pending {
+            self.settle_clean();
+        }
         let now = Instant::now();
         let Some(s) = &mut self.session else { return };
         let by_key = s.picker_by_key();

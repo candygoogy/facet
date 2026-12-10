@@ -4092,17 +4092,41 @@ impl State {
     /// bars' blurred backdrops and shadows), the monitor repainted whole once. The windows
     /// stay out of captures until they are retired ([`State::hide`]).
     fn take_clean(&mut self) {
+        self.swap_clean(false);
+    }
+
+    /// [`State::take_clean`], waiting for the pointer-free pictures still on their way
+    /// ([`Frozen::settle`], no longer than the freeze would have): before the colour
+    /// picker reads a colour to keep, which must not be the pointer's.
+    pub(super) fn settle_clean(&mut self) {
+        let started = Instant::now();
+        self.swap_clean(true);
+        info!(
+            ms = started.elapsed().as_secs_f64() * 1000.0,
+            "overlay: waited for the pointer-free picture"
+        );
+    }
+
+    /// The pointer-free pictures in (with `wait`, waited for) replace the first ones.
+    fn swap_clean(&mut self, wait: bool) {
         let Some(frozen) = self.session.as_mut().and_then(|s| s.frozen.as_mut()) else {
             return;
         };
-        let settled = frozen.take_clean();
+        let settled = if wait {
+            frozen.settle()
+        } else {
+            frozen.take_clean()
+        };
         let mut replaced = false;
+        // The colour picker reads the frozen screen itself, shown or not.
+        let mut swapped_any = false;
         for (index, note) in frozen.notes().iter().enumerate() {
             if !settled.contains(&note.monitor) {
                 continue;
             }
             let clean = note.clean();
             let swapped = matches!(clean, CleanPicture::Replaced(_));
+            swapped_any |= swapped;
             info!(
                 monitor = index,
                 method = ?note.method,
@@ -4132,9 +4156,16 @@ impl State {
         }
         if replaced && let Some(s) = self.session.as_mut() {
             s.magnetic.invalidate_pixels();
+        }
+        if swapped_any && let Some(s) = self.session.as_mut() {
+            // The magnifier stays where it is, showing the new pixels.
+            let at = (self.pointer_now)().filter(|p| !over_capture_bar(s, *p));
             let (mode, frozen) = (&mut s.mode, s.frozen.as_ref());
             if let (SessionMode::Picker { picker, .. }, Some(frozen)) = (mode, frozen) {
-                picker.reread(frozen, &self.layout);
+                picker.reread(frozen, &self.layout, at);
+                if !replaced {
+                    self.redraw();
+                }
             }
         }
         if replaced {
