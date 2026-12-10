@@ -1496,6 +1496,22 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Shortcuts has a row for the colour picker's key (Win+Shift+C), its take-over switch on by
+/// default; turning it off writes `take_picker_key = false`.
+#[gpui::test]
+fn the_colour_picker_key_has_its_row_and_switch(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("picker-key", None);
+    let cx = open_tall(cx, &core, &path, Page::Shortcuts);
+    assert!(
+        cx.debug_bounds(leak(setting_selector("shortcuts.color_picker.caps")))
+            .is_some()
+    );
+    click(cx, &setting_selector("shortcuts.take_picker_key"));
+    assert!(!read(&path).shortcuts.take_picker_key);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// While text recognition is off, the Text extractor take-over toggle on Shortcuts is
 /// disabled and ignores clicks.
 #[gpui::test]

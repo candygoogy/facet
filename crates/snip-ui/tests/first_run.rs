@@ -151,6 +151,7 @@ fn done_writes_the_switches_the_offer_and_first_run_done(cx: &mut TestAppContext
         "first_run_done = true\n",
         "take_screenshot_key = true\n",
         "take_text_key = true\n",
+        "take_picker_key = true\n",
         "take_record_key = true\n",
         "start_at_sign_in = true\n",
     ] {

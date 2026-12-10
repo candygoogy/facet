@@ -28,6 +28,7 @@ pub mod first_run;
 pub mod home;
 pub mod main_window;
 pub mod measure;
+pub mod powertoys;
 pub mod settings;
 pub mod theme;
 pub mod widgets;
