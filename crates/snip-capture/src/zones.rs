@@ -248,22 +248,26 @@ impl ZoneSource {
         })
     }
 
-    /// Starts an overlay session: forgets every window's zones and whatever the workers
-    /// still had queued, and wakes the overlay with `wake` when new zones are ready.
+    /// Starts an overlay session: forgets every window's zones (kept since the last session
+    /// ended) and whatever the workers still had queued, and wakes the overlay with `wake`
+    /// when new zones are ready.
     pub fn begin_session(&mut self, wake: Wake) {
         self.end_session();
-        self.wake = Some(wake);
-    }
-
-    /// Ends the session: drops the cache, and the workers skip what is still queued.
-    pub fn end_session(&mut self) {
-        self.session.fetch_add(1, Ordering::Relaxed);
         self.cache.clear();
         self.windows = None;
         self.windows_asked = false;
         self.desktop.get_mut().clear();
-        self.wake = None;
         while self.done.try_recv().is_ok() {}
+        self.wake = Some(wake);
+    }
+
+    /// Ends the session: the workers skip what is still queued, and nothing more wakes the
+    /// overlay. What it gathered is freed when the next session begins, not here: the
+    /// session ends as the overlay closes (a capture on its way to the clipboard), where
+    /// freeing every window's tree would only add to the wait.
+    pub fn end_session(&mut self) {
+        self.session.fetch_add(1, Ordering::Relaxed);
+        self.wake = None;
     }
 
     /// Asks for the zones of top-level window `id` (its `HWND`, as
@@ -738,6 +742,39 @@ mod tests {
         assert!(parts_jobs.try_recv().is_err(), "window 2 is done");
     }
 
+    /// The session's trees stay when it ends (the overlay closing, a capture on its way)
+    /// and go when the next begins: no zone of the last session shows in the next.
+    #[test]
+    fn zone_trees_go_when_the_next_session_begins_not_when_one_ends() {
+        let (children, children_jobs) = channel();
+        let (parts, _parts_jobs) = channel();
+        let (_done_tx, done) = channel();
+        let mut source = ZoneSource {
+            children,
+            parts,
+            done,
+            session: Arc::new(AtomicU64::new(0)),
+            wake: None,
+            cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
+            desktop: RefCell::new(HashMap::new()),
+        };
+        source.begin_session(Arc::new(|| {}));
+        let a = rect(0, 0, 400, 300);
+        // The window's own zone at once; its child windows asked for.
+        source.request(1, a, false);
+        assert!(source.get(1).is_some());
+        assert_eq!(children_jobs.try_recv().map(|j| j.id).ok(), Some(1));
+        source.end_session();
+        assert!(source.get(1).is_some(), "freed only when the next begins");
+        source.begin_session(Arc::new(|| {}));
+        assert!(source.get(1).is_none(), "nothing of the last session");
+        // Asked again in the new session.
+        source.request(1, a, false);
+        assert_eq!(children_jobs.try_recv().map(|j| j.id).ok(), Some(1));
+    }
+
     #[test]
     fn zone_source_gives_the_window_at_once_then_its_child_windows_and_no_parts_of_its_own() {
         snip_win::set_dpi_awareness().unwrap();
@@ -782,7 +819,9 @@ mod tests {
             source.windows().map(<[WindowInfo]>::len)
         });
 
+        // Gone by the next session.
         source.end_session();
+        source.begin_session(Arc::new(|| {}));
         assert!(source.get(id).is_none());
         assert!(source.windows().is_none());
     }
