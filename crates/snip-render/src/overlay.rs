@@ -2445,6 +2445,7 @@ fn bar_slots(
         m.flyout_reveal.map(f32::to_bits).hash(&mut h);
         m.flyout_slide.map(f32::to_bits).hash(&mut h);
         m.flyout_thumb.map(f32::to_bits).hash(&mut h);
+        m.flyout_segment.map(f32::to_bits).hash(&mut h);
         for b in &m.flyout_blends {
             (b.id, b.from, b.t.to_bits()).hash(&mut h);
         }

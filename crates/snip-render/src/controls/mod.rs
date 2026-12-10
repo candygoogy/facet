@@ -83,8 +83,8 @@ pub use layout::place_toolbar;
 pub(crate) use lens::prepare_lens;
 pub use lens::{LENS_SIDE_DIP, LENS_ZOOM, Lens, LensLook, LensMotion, LensView, LensZoom, lens};
 pub use looks::{
-    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE, ScalarBlend,
-    button_pace, row_pace,
+    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
+    SEGMENT_GLIDE, ScalarBlend, button_pace, row_pace, segment_glide,
 };
 pub(crate) use magnifier::prepare_magnifier;
 pub use magnifier::{

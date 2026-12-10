@@ -88,8 +88,8 @@ pub use controls::{
     paused_word_share, record_bar, size_text, start_bar, start_size, time_slot_repaint_ms,
 };
 pub use controls::{
-    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE, ScalarBlend,
-    button_pace, row_pace, same_flyout,
+    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
+    SEGMENT_GLIDE, ScalarBlend, button_pace, row_pace, same_flyout, segment_glide,
 };
 pub use controls::{
     CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, GIF_TOO_LONG_MESSAGE,
