@@ -7,6 +7,7 @@ pub mod design;
 mod freeform;
 mod layout;
 pub mod magnetic;
+mod pin;
 mod rect;
 mod selection;
 pub mod video;
@@ -17,6 +18,11 @@ pub use layout::{Layout, LayoutError, Monitor, MonitorId};
 pub use magnetic::{
     NUDGE_RELEASE_DIP, SAMPLE_LEN_DIP, SLOW_SPEED_DIP_PER_S, SNAP_REACH_DIP, SnapGate, SnapResult,
     StartSnapResult, luma_bgra, snap_corner, snap_edges, snap_start_point,
+};
+pub use pin::{
+    PIN_GRAB_DIP, PIN_MAX_ZOOM, PIN_MIN_OPACITY, PIN_MIN_VISIBLE_DIP, PIN_MIN_ZOOM,
+    PIN_OPACITY_STEP, PIN_ZOOM_STEP, pin_clamp_drag, pin_keep_on_screen, pin_opacity_step,
+    pin_size, pin_zoom_around, pin_zoom_step,
 };
 pub use rect::{Point, PointF, Rect, RectF, Size, add_part, dip_to_px};
 pub use selection::{
