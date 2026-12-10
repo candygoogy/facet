@@ -3829,10 +3829,13 @@ impl State {
         // Focused with no shell surface in front: the first visible frame goes before the
         // foreground switch ([`FirstFrame`]). Its entrance can't be held then: only a shell
         // surface holds it.
-        let early = !deferred_show
+        let mut early = !deferred_show
             && !unfocused
             && shell_before.is_none()
             && self.first_frame == FirstFrame::BeforeForeground;
+        // What the first frame's selection made of the pointer, when learned before the
+        // foreground switch but held until after it.
+        let mut first_outcome = None;
         // When the first visible frame's work began and when it was presented.
         let mut painted_at = None;
         // When the foreground switch began.
@@ -3871,10 +3874,22 @@ impl State {
             }
             foreground_at = Instant::now();
             if early {
-                let from = foreground_at;
-                self.begin_entrance(now)?;
-                self.first_visible_frame(cursor, mode, true)?;
-                painted_at = Some((from, Instant::now()));
+                let outcome = self.first_outcome(cursor, mode);
+                if matches!(outcome, Outcome::None | Outcome::Redraw) {
+                    let from = foreground_at;
+                    self.begin_entrance(now)?;
+                    self.first_visible_frame(outcome, true)?;
+                    painted_at = Some((from, Instant::now()));
+                } else {
+                    // An outcome that ends the session or starts something (Full screen
+                    // with Quick markup off copies, in combined capture mode's Record it
+                    // starts recording) waits for the foreground switch, as in the old
+                    // order: ended before it, the session would never learn `shown_over`
+                    // and `had_focus`, and the switch would hand the focus to the hidden
+                    // overlay instead of giving it back to the program it opened over.
+                    early = false;
+                    first_outcome = Some(outcome);
+                }
             }
             switch_at = Instant::now();
             // Over a full-screen program the focus stays with it: taking it would minimise it.
@@ -3946,7 +3961,11 @@ impl State {
         if !early {
             // A deferred show learns where the pointer is too; its frame comes later.
             let paint = self.session.is_some() && !deferred_show;
-            self.first_visible_frame(cursor, mode, paint)?;
+            let outcome = match first_outcome {
+                Some(outcome) => outcome,
+                None => self.first_outcome(cursor, mode),
+            };
+            self.first_visible_frame(outcome, paint)?;
             if paint {
                 painted_at = Some((foreground_done, Instant::now()));
             }
@@ -4042,19 +4061,13 @@ impl State {
         Ok(())
     }
 
-    /// The first visible frame of a show: the selection learns where the pointer is
+    /// Before the first visible frame of a show: the selection learns where the pointer is
     /// (`cursor`; Window mode lights up the window under it, Full screen mode selects its
-    /// monitor at once), and with `paint` the frame is painted and presented, its presents
-    /// timed into [`State::presenting`] and [`State::unveil_wait`].
-    fn first_visible_frame(
-        &mut self,
-        cursor: Option<Point>,
-        mode: Mode,
-        paint: bool,
-    ) -> Result<(), WinError> {
+    /// monitor at once). The outcome goes to [`State::first_visible_frame`].
+    fn first_outcome(&mut self, cursor: Option<Point>, mode: Mode) -> Outcome {
         self.presenting = Duration::ZERO;
         self.unveil_wait = Duration::ZERO;
-        // `Outcome::Redraw` needs no extra `redraw()` here: the paint below paints the frame.
+        // `Outcome::Redraw` needs no extra `redraw()`: the first frame's paint paints it.
         let mut outcome = Outcome::Redraw;
         if let (Some(p), Some(s)) = (cursor, self.session.as_mut()) {
             outcome = s.selection.on_pointer(Pointer::Move(p));
@@ -4062,6 +4075,13 @@ impl State {
                 outcome = s.selection.set_mode(Mode::FullScreen);
             }
         }
+        outcome
+    }
+
+    /// The first visible frame of a show: the selection's `outcome`
+    /// ([`State::first_outcome`]) applies, and with `paint` the frame is painted and
+    /// presented, its presents timed into [`State::presenting`] and [`State::unveil_wait`].
+    fn first_visible_frame(&mut self, outcome: Outcome, paint: bool) -> Result<(), WinError> {
         if outcome != Outcome::Redraw {
             self.apply(outcome);
         }

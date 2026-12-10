@@ -1041,3 +1041,72 @@ fn esc_cancel_with_fade_sets_click_through_noactivate_and_restores_foreground() 
     assert_eq!(hidden_style & WS_EX_TRANSPARENT.0 as isize, 0);
     assert_eq!(hidden_style & WS_EX_NOACTIVATE.0 as isize, 0);
 }
+
+/// An open whose first frame ends the session at once (Full screen with Quick markup off
+/// copies) still takes the foreground first and hands it back to the program it opened
+/// over, with the first frame before the foreground switch ([`FirstFrame::BeforeForeground`])
+/// as with the old order. Full screen in combined capture mode's Record makes its result
+/// before any window shows: the focus never leaves that program.
+#[test]
+fn an_open_that_ends_at_once_gives_the_focus_back_to_the_program_it_opened_over() {
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static RESTORED: Cell<isize> = const { Cell::new(0) };
+    }
+    fn current_fg() -> isize {
+        FG.get()
+    }
+    fn take_fg_ok(hwnd: isize) -> bool {
+        FG.set(hwnd);
+        true
+    }
+    fn record_restore(hwnd: isize) {
+        RESTORED.set(hwnd);
+        FG.set(hwnd);
+    }
+    for (record, order) in [
+        (true, FirstFrame::BeforeForeground),
+        (false, FirstFrame::BeforeForeground),
+        (false, FirstFrame::AfterForeground),
+        (true, FirstFrame::AfterForeground),
+    ] {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.first_frame = order;
+            state.pointer_now = || Some(Point { x: 400, y: 300 });
+            state.foreground = current_fg;
+            state.take_foreground = take_fg_ok;
+            state.restore_foreground = record_restore;
+        }
+        if record {
+            overlay.set_video(true, true);
+            overlay.set_unified_overlay(true);
+            overlay.set_record_countdown(false);
+        }
+        FG.set(GAME);
+        RESTORED.set(0);
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show(frozen, Vec::new(), Mode::FullScreen, false)
+            .unwrap();
+        settle_frames(&mut overlay);
+        let result = overlay.take_result().map(|(r, _)| r);
+        if record {
+            assert!(
+                matches!(result, Some(OverlayResult::Record(_))),
+                "{order:?}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Some(OverlayResult::Copy(..))),
+                "{order:?}: {result:?}"
+            );
+        }
+        let restored = if record { 0 } else { GAME };
+        assert_eq!(RESTORED.get(), restored, "record {record}, {order:?}");
+        assert_eq!(FG.get(), GAME, "record {record}, {order:?}");
+        overlay.end_exit();
+        settle_frames(&mut overlay);
+    }
+}
