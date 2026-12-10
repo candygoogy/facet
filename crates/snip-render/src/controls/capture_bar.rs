@@ -115,8 +115,9 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::FormatRgb => ("RGB", '\u{0}'),
         // TODO(F7 observe): the value has no tooltip in the sheet; a click copies it.
         ControlId::HexValue | ControlId::RgbValue => ("Copy", '\u{0}'),
-        // snip's own: no Snipping Tool counterpart. Copy's glyph.
-        ControlId::CopyOnClick => ("Copy on click", '\u{E8C8}'),
+        // snip's own: no Snipping Tool counterpart. Click, an arrow pointer: Copy's glyph
+        // is on the value beside it, and TouchPointer is Select's.
+        ControlId::CopyOnClick => ("Copy on click", '\u{E8B0}'),
         // The editor's right-click menu (`CopyMenuItem/Text`,
         // `SaveMenuItem/Text`, `DeleteMenuItem/Text`, `UndoMenuItemText`,
         // `RedoMenuItemText`); the toolbar's glyphs.
