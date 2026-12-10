@@ -257,6 +257,39 @@ fn picture_layer_from(value: Option<&str>) -> PictureLayer {
     }
 }
 
+/// The environment variable that says when a focused open paints its first visible frame
+/// ([`FirstFrame::from_env`]): `after` for the order before 2026-12-10, for an on-screen A/B.
+pub const FIRST_FRAME_VAR: &str = "SNIP_FIRST_FRAME";
+
+/// When a focused open paints its first visible frame, relative to taking the foreground
+/// ([`snip_win::take_foreground`], which waits for the program in front to let go: 2.8 ms
+/// at the median and 6.4 ms at p95 of a 7.6 ms show, the user's bench of 2026-12-09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirstFrame {
+    /// Painted right after the windows show, then the foreground is taken. Nothing in that
+    /// frame depends on the switch: the focus only feeds the watch, the cursor clip and the
+    /// shell surface's held entrance, and that path keeps the old order (a shell surface in
+    /// front, a deferred show) as do unfocused opens, which take no foreground. The default.
+    BeforeForeground,
+    /// Painted after the foreground switch (`SNIP_FIRST_FRAME=after`).
+    AfterForeground,
+}
+
+impl FirstFrame {
+    /// From [`FIRST_FRAME_VAR`]: `after` for [`FirstFrame::AfterForeground`], anything else
+    /// (or nothing) for [`FirstFrame::BeforeForeground`].
+    pub(crate) fn from_env() -> FirstFrame {
+        FirstFrame::parse(std::env::var(FIRST_FRAME_VAR).ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> FirstFrame {
+        match value.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("after") => FirstFrame::AfterForeground,
+            _ => FirstFrame::BeforeForeground,
+        }
+    }
+}
+
 /// The environment variable that says how [`Overlay::warm_up`] shows the windows
 /// ([`WarmShow::from_env`]).
 pub const WARM_SHOW_VAR: &str = "SNIP_WARM_OVERLAY";
@@ -338,6 +371,10 @@ pub(crate) struct ShowSteps {
     pub(crate) unveil_pending: bool,
     /// After it: the pointer's shape set, and the bars made ahead ([`State::prepare_bars`]).
     pub(crate) bars_ms: f64,
+    /// From the show's start to the first visible frame presented.
+    pub(crate) first_frame_ms: f64,
+    /// That frame was painted before the foreground switch ([`FirstFrame`]).
+    pub(crate) first_frame_early: bool,
     /// The whole show.
     pub(crate) total_ms: f64,
 }
@@ -1802,6 +1839,8 @@ struct State {
     frame_drawn: fn(&mut Target) -> bool,
     /// Where the last show's time went ([`ShowSteps`]).
     show_steps: Option<ShowSteps>,
+    /// When a focused open paints its first visible frame ([`FIRST_FRAME_VAR`]).
+    first_frame: FirstFrame,
     /// The pointer shape the overlay last set, so a redraw that leaves it as it is skips
     /// asking Windows what is under the pointer.
     cursor_set: Cell<Option<Shape>>,
@@ -2087,6 +2126,7 @@ impl Overlay {
             unveil_wait: Duration::ZERO,
             frame_drawn,
             show_steps: None,
+            first_frame: FirstFrame::from_env(),
             pointer_now: cursor_pos,
             move_cursor: nudge::move_cursor,
             move_history: snip_win::move_history,
@@ -3786,6 +3826,17 @@ impl State {
         }
         let mut foreground_at = showing;
         let mut hold_entrance = deferred_show;
+        // Focused with no shell surface in front: the first visible frame goes before the
+        // foreground switch ([`FirstFrame`]). Its entrance can't be held then: only a shell
+        // surface holds it.
+        let early = !deferred_show
+            && !unfocused
+            && shell_before.is_none()
+            && self.first_frame == FirstFrame::BeforeForeground;
+        // When the first visible frame's work began and when it was presented.
+        let mut painted_at = None;
+        // When the foreground switch began.
+        let mut switch_at = showing;
         if !deferred_show {
             let mut shell_anim = shell_before.and_then(|_| {
                 snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
@@ -3819,6 +3870,13 @@ impl State {
                 }
             }
             foreground_at = Instant::now();
+            if early {
+                let from = foreground_at;
+                self.begin_entrance(now)?;
+                self.first_visible_frame(cursor, mode, true)?;
+                painted_at = Some((from, Instant::now()));
+            }
+            switch_at = Instant::now();
             // Over a full-screen program the focus stays with it: taking it would minimise it.
             let had_focus = focus_window
                 .filter(|_| !unfocused)
@@ -3876,53 +3934,29 @@ impl State {
         // Now the dim rises (unless held at Stage::Before while a shell surface dismisses):
         // the next frames paint both layers, and the compositor fades the dim in as each
         // window has presented them ([`State::paint_windows`]).
-        if !hold_entrance {
-            let mut snap_dim = false;
-            if let Some(s) = self.session.as_mut()
-                && s.stage == Stage::Before
-            {
-                if s.animations {
-                    s.stage = Stage::Entering { since: now };
-                } else {
-                    s.stage = Stage::Settled;
-                    snap_dim = true;
-                }
-            }
-            if snap_dim {
-                for w in &mut self.windows {
-                    w.stack.set_dim(1.0)?;
-                    w.commit_pending = true;
-                }
-            }
+        if !hold_entrance && !early {
+            self.begin_entrance(now)?;
         }
         let foreground_done = Instant::now();
-        // The first visible frame: painted as the selection learns where the pointer is
-        // (`apply`), or by the paint after it.
-        self.presenting = Duration::ZERO;
-        self.unveil_wait = Duration::ZERO;
         if let Some(first) = self.windows.first() {
             // SAFETY: our own window; no callback, so WM_TIMER is posted to it. If it fails,
             // only the watch is missing; the system events still close the overlay.
             unsafe { SetTimer(Some(first.hwnd), WATCH_TIMER, WATCH_EVERY_MS, None) };
         }
-        // The selection learns where the pointer is: Window mode lights up the window under
-        // it, Full screen mode selects its monitor at once. `Outcome::Redraw` needs no extra
-        // `redraw()` here because `self.paint()` paints the first visible frame immediately.
-        let mut outcome = Outcome::Redraw;
-        if let (Some(p), Some(s)) = (cursor, self.session.as_mut()) {
-            outcome = s.selection.on_pointer(Pointer::Move(p));
-            if mode == Mode::FullScreen {
-                outcome = s.selection.set_mode(Mode::FullScreen);
+        if !early {
+            // A deferred show learns where the pointer is too; its frame comes later.
+            let paint = self.session.is_some() && !deferred_show;
+            self.first_visible_frame(cursor, mode, paint)?;
+            if paint {
+                painted_at = Some((foreground_done, Instant::now()));
             }
         }
-        if outcome != Outcome::Redraw {
-            self.apply(outcome);
-        }
         self.has_shown = true;
-        if self.session.is_some() && !deferred_show {
-            self.paint()?;
+        if let (Some(_), false, Some((paint_from, presented))) =
+            (&self.session, deferred_show, painted_at)
+        {
             let present = self.presenting;
-            let painted = foreground_done.elapsed();
+            let painted = presented.saturating_duration_since(paint_from);
             let bars_at = Instant::now();
             // SetCursor only changes what is seen once Windows has given the pointer to these
             // windows, on the next mouse move it handles (a real one, or the one it makes after
@@ -3939,13 +3973,15 @@ impl State {
             let steps = ShowSteps {
                 setup_ms: ms(started, showing),
                 show_windows_ms: ms(showing, foreground_at),
-                take_foreground_ms: ms(foreground_at, foreground_done),
+                take_foreground_ms: ms(switch_at, foreground_done),
                 paint_ms: snip_capture::ms(painted.saturating_sub(present)),
                 present_ms: snip_capture::ms(present),
                 unveil_wait_ms: snip_capture::ms(self.unveil_wait),
                 unveil_pending: self.windows.iter().any(|w| w.veiled && w.unveil_tries > 0),
                 bars_ms: snip_capture::ms(bars_at.elapsed()),
                 total_ms: snip_capture::ms(started.elapsed()),
+                first_frame_ms: ms(started, presented),
+                first_frame_early: early,
             };
             // Where the key-to-overlay time goes once the freeze is in (review C): the
             // windows shown, the foreground taken, then the first visible frame.
@@ -3959,6 +3995,8 @@ impl State {
                 unveil_pending = steps.unveil_pending,
                 bars_ms = steps.bars_ms,
                 total_ms = steps.total_ms,
+                first_frame_ms = steps.first_frame_ms,
+                first_frame_early = steps.first_frame_early,
                 ?activation,
                 "overlay: shown, step by step"
             );
@@ -3975,6 +4013,60 @@ impl State {
             self.scan_hidden();
         } else {
             log_open_diag();
+        }
+        Ok(())
+    }
+
+    /// The entrance starts (unless held at [`Stage::Before`] while a shell surface
+    /// dismisses): the next frames paint both layers, and the compositor fades the dim in as
+    /// each window has presented them ([`State::paint_windows`]). Without animations the dim
+    /// is there at once.
+    fn begin_entrance(&mut self, now: Instant) -> Result<(), WinError> {
+        let mut snap_dim = false;
+        if let Some(s) = self.session.as_mut()
+            && s.stage == Stage::Before
+        {
+            if s.animations {
+                s.stage = Stage::Entering { since: now };
+            } else {
+                s.stage = Stage::Settled;
+                snap_dim = true;
+            }
+        }
+        if snap_dim {
+            for w in &mut self.windows {
+                w.stack.set_dim(1.0)?;
+                w.commit_pending = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first visible frame of a show: the selection learns where the pointer is
+    /// (`cursor`; Window mode lights up the window under it, Full screen mode selects its
+    /// monitor at once), and with `paint` the frame is painted and presented, its presents
+    /// timed into [`State::presenting`] and [`State::unveil_wait`].
+    fn first_visible_frame(
+        &mut self,
+        cursor: Option<Point>,
+        mode: Mode,
+        paint: bool,
+    ) -> Result<(), WinError> {
+        self.presenting = Duration::ZERO;
+        self.unveil_wait = Duration::ZERO;
+        // `Outcome::Redraw` needs no extra `redraw()` here: the paint below paints the frame.
+        let mut outcome = Outcome::Redraw;
+        if let (Some(p), Some(s)) = (cursor, self.session.as_mut()) {
+            outcome = s.selection.on_pointer(Pointer::Move(p));
+            if mode == Mode::FullScreen {
+                outcome = s.selection.set_mode(Mode::FullScreen);
+            }
+        }
+        if outcome != Outcome::Redraw {
+            self.apply(outcome);
+        }
+        if paint && self.session.is_some() {
+            self.paint()?;
         }
         Ok(())
     }
