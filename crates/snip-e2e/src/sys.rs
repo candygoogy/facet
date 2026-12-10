@@ -534,6 +534,25 @@ pub fn process_figures(pid: u32) -> Option<(u64, u64)> {
     figures
 }
 
+/// The private bytes of process `pid` now and at their peak over its life
+/// (`PagefileUsage` and `PeakPagefileUsage`: the commit charge, private bytes' measure).
+pub fn peak_private(pid: u32) -> Option<(u64, u64)> {
+    let h = open_for_figures(pid)?;
+    let mut mem = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mem` is a live PROCESS_MEMORY_COUNTERS_EX whose size is passed; `h` is a
+    // valid process handle, closed right after and not used again.
+    let ok = unsafe {
+        let ok = GetProcessMemoryInfo(h, (&raw mut mem).cast::<PROCESS_MEMORY_COUNTERS>(), mem.cb)
+            .is_ok();
+        let _ = CloseHandle(h);
+        ok
+    };
+    ok.then_some((mem.PagefileUsage as u64, mem.PeakPagefileUsage as u64))
+}
+
 /// A handle to process `pid` that [`figures_of`], `GetProcessHandleCount` and
 /// `GetGuiResources` accept; the caller closes it.
 fn open_for_figures(pid: u32) -> Option<HANDLE> {
