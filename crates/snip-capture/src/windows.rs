@@ -52,7 +52,7 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
     state.rects
 }
 
-fn virtual_screen_bounds() -> Option<Rect> {
+pub(crate) fn virtual_screen_bounds() -> Option<Rect> {
     // SAFETY: plain read-only system metrics queries.
     let (left, top, width, height) = unsafe {
         (

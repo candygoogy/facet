@@ -4,8 +4,9 @@
 
 use crate::rect::{Point, Rect};
 
-/// Where a zone comes from. The order is the precedence when two zones have the same
-/// rectangle: a window wins over a child window, a child window over a part.
+/// Where a zone comes from. The order puts broader containers before finer parts so a
+/// window keeps its kind when a full-window child or part collapses into it, while among
+/// non-window zones nested within [`NEAR_RECT_PX`] pixels the inner kind wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ZoneKind {
     /// A top-level window's visible frame.
@@ -14,6 +15,94 @@ pub enum ZoneKind {
     Child,
     /// A UI Automation element of the window.
     Part,
+}
+
+/// Minimum width and height of an inner zone (and of an occluded zone), in pixels.
+pub const MIN_ZONE_SIDE_PX: u32 = 6;
+
+/// Minimum area of an inner zone (and of an occluded zone), in pixels squared (12 × 12).
+pub const MIN_ZONE_AREA_PX: u64 = 12 * 12;
+
+/// Nested zones whose four edges each differ by at most this many pixels collapse into one
+/// level.
+pub const NEAR_RECT_PX: u32 = 2;
+
+/// True when `r` is large enough to offer as a zone: at least [`MIN_ZONE_SIDE_PX`] px on
+/// each side and at least [`MIN_ZONE_AREA_PX`] px² in area.
+pub fn zone_large_enough(r: &Rect) -> bool {
+    r.width() >= MIN_ZONE_SIDE_PX && r.height() >= MIN_ZONE_SIDE_PX && area(r) >= MIN_ZONE_AREA_PX
+}
+
+/// True when every edge of `a` and `b` differs by at most [`NEAR_RECT_PX`] pixels.
+pub fn rects_near(a: &Rect, b: &Rect) -> bool {
+    a.left.abs_diff(b.left) <= NEAR_RECT_PX
+        && a.top.abs_diff(b.top) <= NEAR_RECT_PX
+        && a.right.abs_diff(b.right) <= NEAR_RECT_PX
+        && a.bottom.abs_diff(b.bottom) <= NEAR_RECT_PX
+}
+
+/// One UI Automation element from a window snapshot, in pre-order (every parent before its
+/// children), before clipping to its ancestors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawPart {
+    /// Bounding rectangle in physical virtual-screen pixels (empty when unread or zero).
+    pub rect: Rect,
+    /// Index of this element's parent in the snapshot slice, or `None` for direct children
+    /// of the top-level window.
+    pub parent: Option<usize>,
+    /// UI Automation ControlType id (`UIA_ButtonControlTypeId` = 50000); 0 when unread.
+    pub control: u16,
+    /// True when this element and its subtree are ignored (offscreen or a tooltip).
+    pub skip: bool,
+}
+
+/// Clips UI Automation parts in pre-order (`parent < index`) to every ancestor's rectangle
+/// and to `root_clip` (the top-level window's visible frame / monitor clip), dropping
+/// skipped subtrees, scrolled-out elements and parts that fail [`zone_large_enough`].
+///
+/// An unskipped element with an empty bounding rectangle is not emitted itself, but passes
+/// its parent's clip down to its children so purely structural wrappers do not wipe out
+/// visible descendants.
+pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
+    if root_clip.is_empty() || raw.is_empty() {
+        return Vec::new();
+    }
+    let mut clips: Vec<Option<Rect>> = Vec::with_capacity(raw.len());
+    let mut depths: Vec<u16> = Vec::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for (i, part) in raw.iter().enumerate() {
+        let (parent_clip, depth) = match part.parent {
+            None => (Some(root_clip), 1u16),
+            Some(p) if p < i => (clips[p], depths[p].saturating_add(1)),
+            Some(_) => (None, 1u16),
+        };
+        depths.push(depth);
+        if part.skip {
+            clips.push(None);
+            continue;
+        }
+        let Some(pclip) = parent_clip else {
+            clips.push(None);
+            continue;
+        };
+        if part.rect.is_empty() {
+            clips.push(Some(pclip));
+            continue;
+        }
+        let clipped = part.rect.intersect(&pclip);
+        clips.push(clipped);
+        if let Some(rect) = clipped
+            && zone_large_enough(&rect)
+        {
+            out.push(Zone {
+                rect,
+                kind: ZoneKind::Part,
+                depth,
+                control: part.control,
+            });
+        }
+    }
+    out
 }
 
 /// One rectangle a click in Rectangle mode can take, in physical pixels on the virtual
@@ -120,10 +209,12 @@ pub struct ZoneTree {
 impl ZoneTree {
     /// The tree of the window `window` and the zones `inner` (child windows and parts).
     ///
-    /// Each zone is clipped to the window; empty ones are dropped. A zone's parent is the
-    /// deepest zone that holds it whole (the topmost of equally deep ones); a zone with its
-    /// parent's very rectangle adds nothing and is dropped. Among overlapping siblings, one
-    /// later in `inner` is on top.
+    /// Each zone is clipped to the window; empty ones and ones failing [`zone_large_enough`]
+    /// are dropped. A zone's parent is the deepest zone that holds it whole (the topmost of
+    /// equally deep ones). Nested zones whose four edges each differ by at most
+    /// [`NEAR_RECT_PX`] pixels collapse into one level (the inner kind and control win, while
+    /// the top-level window keeps [`ZoneKind::Window`]). Containers that equal their only
+    /// child are skipped. Among overlapping siblings, one later in `inner` is on top.
     pub fn new(window: Rect, inner: impl IntoIterator<Item = Zone>) -> ZoneTree {
         let mut nodes = vec![Node {
             zone: Zone {
@@ -141,13 +232,13 @@ impl ZoneTree {
             .into_iter()
             .filter_map(|z| {
                 let rect = z.rect.intersect(&window)?;
-                Some(Zone { rect, ..z })
+                zone_large_enough(&rect).then_some(Zone { rect, ..z })
             })
             .enumerate()
             .collect();
-        // Larger first, so every parent is placed before its children; a stable sort keeps
-        // input order among equals, and the kind breaks ties of equal rectangles.
-        zones.sort_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, *i));
+        // Larger first, so every parent is placed before its children; among equals, outer
+        // kind and shallower source depth come first, then input order.
+        zones.sort_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
         // Input order of each placed node, to keep children in it.
         let mut order = vec![0usize];
         // Each grid cell lists the placed zones that cover part of it. A zone's parent
@@ -163,7 +254,12 @@ impl ZoneTree {
                 .filter(|&c| holds(&nodes[c as usize].zone.rect, r))
                 .max_by_key(|&c| (nodes[c as usize].zone.depth, order[c as usize]))
                 .map_or(0, |c| c as usize);
-            if nodes[parent].zone.rect == *r {
+            if rects_near(&nodes[parent].zone.rect, r) {
+                if parent != 0 {
+                    // Collapse into one level; the inner kind and control win.
+                    nodes[parent].zone.kind = zone.kind;
+                    nodes[parent].zone.control = zone.control;
+                }
                 continue;
             }
             let Ok(id) = u32::try_from(nodes.len()) else {
@@ -281,6 +377,218 @@ impl ZoneLevel {
     pub fn reset(&mut self) {
         self.held = None;
     }
+}
+
+/// Reusable scratch buffers for [`occlude_rects`] and [`occlude_rect_at`], kept across
+/// hover frames so occlusion trimming allocates nothing per frame.
+#[derive(Debug, Default)]
+pub struct OccludeScratch {
+    a: Vec<Rect>,
+    b: Vec<Rect>,
+}
+
+/// Cap on intermediate candidate rectangles when computing all uncovered pieces of a zone.
+/// Realistic desktops have 1–4; exceeding this falls back to pointer-guided [`occlude_rect_at`].
+const MAX_OCCLUDE_CANDIDATES: usize = 32;
+
+/// Computes every maximal uncovered axis-aligned rectangle of `zone` after subtracting all
+/// `occluders` (windows above it in Z order), keeping only pieces with at least a third of
+/// `zone`'s area and (when trimmed) passing [`zone_large_enough`]; with `keep_any` (the
+/// top-level window's level, never dropped) every uncovered piece is kept. Results are written into
+/// `out` (cleared first), sorted largest area first so the first piece containing a pointer
+/// is the best one.
+///
+/// Returns `true` when the exact set fit within the candidate cap; `false` when the
+/// occluder layout was too fragmented and the caller should fall back to [`occlude_rect_at`].
+pub fn occlude_rects(
+    zone: Rect,
+    occluders: &[Rect],
+    keep_any: bool,
+    scratch: &mut OccludeScratch,
+    out: &mut Vec<Rect>,
+) -> bool {
+    out.clear();
+    if zone.is_empty() {
+        return true;
+    }
+    if !occluders.iter().any(|c| zone.intersect(c).is_some()) {
+        out.push(zone);
+        return true;
+    }
+    let orig_area = if keep_any { 0 } else { area(&zone) };
+    scratch.a.clear();
+    scratch.a.push(zone);
+    for &occ in occluders {
+        if zone.intersect(&occ).is_none() {
+            continue;
+        }
+        scratch.b.clear();
+        for &cand in &scratch.a {
+            if let Some(o) = cand.intersect(&occ) {
+                push_uncovered_strips(cand, o, orig_area, None, &mut scratch.b);
+            } else {
+                scratch.b.push(cand);
+            }
+        }
+        prune_dominated(&mut scratch.b);
+        if scratch.b.len() > MAX_OCCLUDE_CANDIDATES {
+            return false;
+        }
+        std::mem::swap(&mut scratch.a, &mut scratch.b);
+        if scratch.a.is_empty() {
+            return true;
+        }
+    }
+    for &r in &scratch.a {
+        if keep_any || r == zone || zone_large_enough(&r) {
+            out.push(r);
+        }
+    }
+    out.sort_unstable_by_key(|r| (std::cmp::Reverse(area(r)), r.left, r.top, r.right, r.bottom));
+    true
+}
+
+/// The largest uncovered axis-aligned rectangle of `zone \ occluders` that still contains
+/// `p`, or `None` if `p` is covered, less than a third of `zone` stays visible, or the
+/// trimmed result fails [`zone_large_enough`]. With `keep_any` only a covered `p` gives
+/// `None`.
+pub fn occlude_rect_at(
+    zone: Rect,
+    p: Point,
+    occluders: &[Rect],
+    keep_any: bool,
+    scratch: &mut OccludeScratch,
+) -> Option<Rect> {
+    if !zone.contains(p) {
+        return None;
+    }
+    if !occluders.iter().any(|c| zone.intersect(c).is_some()) {
+        return Some(zone);
+    }
+    let orig_area = if keep_any { 0 } else { area(&zone) };
+    scratch.a.clear();
+    scratch.a.push(zone);
+    for &occ in occluders {
+        if zone.intersect(&occ).is_none() {
+            continue;
+        }
+        scratch.b.clear();
+        for &cand in &scratch.a {
+            if let Some(o) = cand.intersect(&occ) {
+                push_uncovered_strips(cand, o, orig_area, Some(p), &mut scratch.b);
+            } else {
+                scratch.b.push(cand);
+            }
+        }
+        prune_dominated(&mut scratch.b);
+        if scratch.b.len() > MAX_OCCLUDE_CANDIDATES {
+            scratch
+                .b
+                .sort_unstable_by_key(|r| std::cmp::Reverse(area(r)));
+            scratch.b.truncate(MAX_OCCLUDE_CANDIDATES);
+        }
+        std::mem::swap(&mut scratch.a, &mut scratch.b);
+        if scratch.a.is_empty() {
+            return None;
+        }
+    }
+    scratch
+        .a
+        .iter()
+        .copied()
+        .filter(|r| keep_any || *r == zone || zone_large_enough(r))
+        .max_by_key(area)
+}
+
+/// Pushes the up to four maximal uncovered strips of `cand \ overlap` that hold at least a
+/// third of `orig_area` (and contain `point`, when given).
+fn push_uncovered_strips(
+    cand: Rect,
+    overlap: Rect,
+    orig_area: u64,
+    point: Option<Point>,
+    out: &mut Vec<Rect>,
+) {
+    let strips = [
+        // Left of overlap
+        Rect {
+            left: cand.left,
+            top: cand.top,
+            right: overlap.left,
+            bottom: cand.bottom,
+        },
+        // Right of overlap
+        Rect {
+            left: overlap.right,
+            top: cand.top,
+            right: cand.right,
+            bottom: cand.bottom,
+        },
+        // Above overlap
+        Rect {
+            left: cand.left,
+            top: cand.top,
+            right: cand.right,
+            bottom: overlap.top,
+        },
+        // Below overlap
+        Rect {
+            left: cand.left,
+            top: overlap.bottom,
+            right: cand.right,
+            bottom: cand.bottom,
+        },
+    ];
+    for r in strips {
+        if r.is_empty() {
+            continue;
+        }
+        if let Some(p) = point
+            && !r.contains(p)
+        {
+            continue;
+        }
+        if area(&r).saturating_mul(3) >= orig_area {
+            out.push(r);
+        }
+    }
+}
+
+/// Drops any rectangle in `rects` that is wholly contained in another (keeping the first of
+/// exact duplicates), in place.
+fn prune_dominated(rects: &mut Vec<Rect>) {
+    let mut w = 0usize;
+    for i in 0..rects.len() {
+        let r = rects[i];
+        let dominated = rects[..w].iter().any(|o| holds(o, &r))
+            || rects[i + 1..].iter().any(|o| holds(o, &r) && *o != r);
+        if !dominated {
+            rects[w] = r;
+            w += 1;
+        }
+    }
+    rects.truncate(w);
+}
+
+/// Collapses adjacent levels in a hit-tested chain (largest first, e.g. after occlusion
+/// trimming) whose four edges each differ by at most [`NEAR_RECT_PX`] pixels, in place.
+/// Keeps [`ZoneKind::Window`] when the top-level window is involved; otherwise the inner
+/// kind and control win.
+pub fn collapse_chain(chain: &mut Vec<Zone>) {
+    let mut w = 0usize;
+    for i in 0..chain.len() {
+        let z = chain[i];
+        if w > 0 && rects_near(&chain[w - 1].rect, &z.rect) {
+            if chain[w - 1].kind != ZoneKind::Window {
+                chain[w - 1].kind = z.kind;
+                chain[w - 1].control = z.control;
+            }
+        } else {
+            chain[w] = z;
+            w += 1;
+        }
+    }
+    chain.truncate(w);
 }
 
 /// Cells per side of the grid that [`ZoneTree::new`] finds parents with.
@@ -429,7 +737,7 @@ mod tests {
         );
         let twin = tree.chain(Point { x: 150, y: 150 });
         assert_eq!(twin.len(), 2);
-        assert_eq!(twin[1].kind, ZoneKind::Child, "child window wins a tie");
+        assert_eq!(twin[1].kind, ZoneKind::Part, "inner kind wins a tie");
         assert_eq!(tree.window().kind, ZoneKind::Window);
     }
 
@@ -512,5 +820,203 @@ mod tests {
         );
         assert_eq!(tree.len(), 1);
         assert!(tree.chain(Point { x: 5, y: 5 }).is_empty());
+    }
+
+    #[test]
+    fn zone_near_identical_nested_rects_collapse_to_one_level_and_tiny_zones_drop() {
+        let tree = ZoneTree::new(
+            WINDOW,
+            [
+                // Within 2 px of Window: collapses into Window, keeping ZoneKind::Window.
+                zone(ZoneKind::Part, rect(1, 2, 999, 798)),
+                // Container + inner Button within 2 px on every side: one level, inner wins.
+                Zone {
+                    rect: rect(100, 100, 300, 200),
+                    kind: ZoneKind::Child,
+                    depth: 1,
+                    control: 0,
+                },
+                Zone {
+                    rect: rect(101, 102, 299, 198),
+                    kind: ZoneKind::Part,
+                    depth: 2,
+                    control: 50_000,
+                },
+                // Differs by 3 px on one side: kept as a separate level.
+                Zone {
+                    rect: rect(100, 100, 297, 200),
+                    kind: ZoneKind::Part,
+                    depth: 3,
+                    control: 50_020,
+                },
+                // Container equal to its only child: skipped, inner kind wins.
+                Zone {
+                    rect: rect(400, 100, 600, 200),
+                    kind: ZoneKind::Part,
+                    depth: 1,
+                    control: 50_026,
+                },
+                Zone {
+                    rect: rect(400, 100, 600, 200),
+                    kind: ZoneKind::Part,
+                    depth: 2,
+                    control: 50_000,
+                },
+                // Thinner than 6 px (100x5) and smaller than 12x12 (10x10): dropped.
+                zone(ZoneKind::Part, rect(50, 600, 150, 605)),
+                zone(ZoneKind::Part, rect(50, 620, 60, 630)),
+            ],
+        );
+        assert_eq!(tree.window().kind, ZoneKind::Window);
+        let chain = tree.chain(Point { x: 150, y: 150 });
+        assert_eq!(
+            chain.len(),
+            3,
+            "window, collapsed button, 3-px-smaller text"
+        );
+        assert_eq!(chain[1].kind, ZoneKind::Part);
+        assert_eq!(chain[1].control, 50_000, "inner kind wins collapse");
+        assert_eq!(chain[2].control, 50_020);
+
+        let equal_chain = tree.chain(Point { x: 450, y: 150 });
+        assert_eq!(
+            equal_chain.len(),
+            2,
+            "container equal to only child skipped"
+        );
+        assert_eq!(equal_chain[1].control, 50_000);
+
+        assert_eq!(
+            tree.chain(Point { x: 80, y: 602 }).len(),
+            1,
+            "thin 5-px zone dropped"
+        );
+        assert_eq!(
+            tree.chain(Point { x: 55, y: 625 }).len(),
+            1,
+            "10x10 zone dropped"
+        );
+    }
+
+    #[test]
+    fn zone_part_overflowing_its_parent_is_clipped() {
+        let raw = [
+            // 0: List pane inside the window.
+            RawPart {
+                rect: rect(100, 100, 500, 600),
+                parent: None,
+                control: 50_008,
+                skip: false,
+            },
+            // 1: Message row overflowing right and bottom out of the list.
+            RawPart {
+                rect: rect(100, 550, 900, 650),
+                parent: Some(0),
+                control: 50_007,
+                skip: false,
+            },
+            // 2: Scrolled-out row completely below the list (still inside the window).
+            RawPart {
+                rect: rect(100, 650, 500, 700),
+                parent: Some(0),
+                control: 50_007,
+                skip: false,
+            },
+            // 3: Sliver that clips to 400x3 (< 6 px tall) and must be dropped.
+            RawPart {
+                rect: rect(100, 597, 500, 640),
+                parent: Some(0),
+                control: 50_007,
+                skip: false,
+            },
+            // 4: Offscreen container whose child must also be skipped.
+            RawPart {
+                rect: rect(600, 100, 900, 400),
+                parent: None,
+                control: 50_026,
+                skip: true,
+            },
+            RawPart {
+                rect: rect(620, 120, 800, 200),
+                parent: Some(4),
+                control: 50_000,
+                skip: false,
+            },
+        ];
+        let clipped = clip_parts_to_ancestors(WINDOW, &raw);
+        assert_eq!(clipped.len(), 2, "list and clipped row only");
+        assert_eq!(clipped[0].rect, rect(100, 100, 500, 600));
+        assert_eq!(clipped[1].rect, rect(100, 550, 500, 600));
+    }
+
+    #[test]
+    fn zone_occlusion_trims_sides_picks_largest_rect_at_pointer_and_drops_mostly_covered() {
+        let mut scratch = OccludeScratch::default();
+        let mut out = Vec::new();
+        let row = rect(100, 200, 800, 260);
+        // Full-height covering window on the right: trimmed to uncovered left side.
+        let right_cover = [rect(500, 0, 1200, 800)];
+        assert!(occlude_rects(
+            row,
+            &right_cover,
+            false,
+            &mut scratch,
+            &mut out
+        ));
+        assert_eq!(out, vec![rect(100, 200, 500, 260)]);
+
+        // Corner cover leaving an L-shape: left strip (600x800) vs top strip (1000x400).
+        let corner = [rect(600, 400, 1200, 1000)];
+        assert!(occlude_rects(
+            WINDOW,
+            &corner,
+            false,
+            &mut scratch,
+            &mut out
+        ));
+        assert_eq!(out, vec![rect(0, 0, 600, 800), rect(0, 0, 1000, 400)]);
+        assert_eq!(
+            occlude_rect_at(
+                WINDOW,
+                Point { x: 200, y: 200 },
+                &corner,
+                false,
+                &mut scratch
+            ),
+            Some(rect(0, 0, 600, 800)),
+            "in both strips: larger wins"
+        );
+        assert_eq!(
+            occlude_rect_at(
+                WINDOW,
+                Point { x: 800, y: 200 },
+                &corner,
+                false,
+                &mut scratch
+            ),
+            Some(rect(0, 0, 1000, 400)),
+            "in top leg only: top strip wins"
+        );
+
+        // Mostly covered (only 150/700 = 21% left uncovered < 1/3): dropped.
+        let heavy_cover = [rect(250, 0, 1200, 800)];
+        assert!(occlude_rects(
+            row,
+            &heavy_cover,
+            false,
+            &mut scratch,
+            &mut out
+        ));
+        assert!(out.is_empty(), "less than a third visible is dropped");
+        assert_eq!(
+            occlude_rect_at(
+                row,
+                Point { x: 150, y: 230 },
+                &heavy_cover,
+                false,
+                &mut scratch
+            ),
+            None
+        );
     }
 }

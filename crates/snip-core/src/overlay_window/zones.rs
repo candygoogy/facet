@@ -13,11 +13,15 @@
 //! Ctrl, on bare desktop).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use snip_capture::{Wake, ZoneSource};
-use snip_geometry::{MIN_DRAG_PX, Mode, Point, Rect, WindowInfo, Zone, ZoneLevel, ZoneTree};
+use snip_geometry::{
+    MIN_DRAG_PX, Mode, OccludeScratch, Point, Rect, WindowInfo, Zone, ZoneKind, ZoneLevel,
+    ZoneTree, collapse_chain, occlude_rect_at, occlude_rects, zone_large_enough,
+};
 use snip_settings::{MagnifierMode, RectangleZones};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -93,14 +97,42 @@ impl ZoneProvider for ZoneSource {
     }
 }
 
+/// Cached occlusion result for one `(window_id, monitor_clipped_zone_rect, is_window)`.
+#[derive(Debug, Clone, Copy)]
+enum OccludeEntry {
+    /// Exact maximal uncovered rectangles (sorted largest first) stored in
+    /// `ZoneHover::occlude_rects[start..start + len]`.
+    Rects { start: u32, len: u16 },
+    /// Too many overlapping fragments to cache; recomputed at the pointer.
+    Complex,
+}
+
 /// A session's zone hover.
 #[derive(Debug, Default)]
 pub(super) struct ZoneHover {
     /// The provider's session began (after the first frame): hovers may ask it.
     began: bool,
-    /// The chain under the pointer at the last hit test, largest first; kept so a hover
-    /// frame allocates nothing.
+    /// The occluded, collapsed chain under the pointer at the last hit test, largest first;
+    /// kept so a hover frame allocates nothing.
     chain: Vec<Zone>,
+    /// Unoccluded chain scratch buffer from the tree, reused per hit test.
+    raw_chain: Vec<Zone>,
+    /// Bounds of the windows above `occluders_for` in Z order that overlap it, reused.
+    occluders: Vec<Rect>,
+    /// Which `(window_index, window_id, window_bounds)` `occluders` was collected for.
+    occluders_for: Option<(usize, u64, Rect)>,
+    /// Scratch buffers for rectangle subtraction, reused across hover frames.
+    occlude_scratch: OccludeScratch,
+    /// Scratch output for one `occlude_rects` call, reused across hover frames.
+    occlude_tmp: Vec<Rect>,
+    /// Cached occlusion results per `(window_id, clipped_zone_rect, is_window)`: they depend only on
+    /// the windows above, so they hold until the window list changes (cleared also when a
+    /// worker delivers, which bounds their number).
+    occlude_cache: HashMap<(u64, Rect, bool), OccludeEntry>,
+    /// Flat arena of cached maximal uncovered rectangles referenced by `occlude_cache`.
+    occlude_rects: Vec<Rect>,
+    /// `(ptr, len)` of the window list the occlusion cache was built against.
+    cache_list_key: Option<(usize, usize)>,
     /// The level the wheel stepped to.
     level: ZoneLevel,
     /// Where the press that holds a lit zone went down (the pointer itself, never snapped).
@@ -116,6 +148,78 @@ pub(super) struct ZoneHover {
     rest: Option<(Point, Instant)>,
     /// The hint about the wheel showed in this capture ([`ZONES_HINT`]).
     hint_shown: bool,
+}
+
+impl ZoneHover {
+    /// Clears cached occlusion results while keeping allocated capacity for the session.
+    fn invalidate_occlude_cache(&mut self) {
+        self.occluders_for = None;
+        self.occlude_cache.clear();
+        self.occlude_rects.clear();
+        self.cache_list_key = None;
+    }
+
+    /// Trims `zone_rect` against `self.occluders` (windows above `window_id` in Z order),
+    /// reusing the cache keyed by `(window_id, zone_rect, is_window)` and picking the
+    /// largest uncovered rectangle that contains `p`. The top-level window's level
+    /// (`is_window`) is never dropped for being mostly covered, only where `p` is covered;
+    /// child windows and parts go when less than a third of them stays visible.
+    fn occlude_zone(
+        &mut self,
+        window_id: u64,
+        zone_rect: Rect,
+        is_window: bool,
+        p: Point,
+    ) -> Option<Rect> {
+        if self.occluders.is_empty() {
+            return zone_rect.contains(p).then_some(zone_rect);
+        }
+        let key = (window_id, zone_rect, is_window);
+        let entry = if let Some(&entry) = self.occlude_cache.get(&key) {
+            entry
+        } else {
+            let exact = occlude_rects(
+                zone_rect,
+                &self.occluders,
+                is_window,
+                &mut self.occlude_scratch,
+                &mut self.occlude_tmp,
+            );
+            let entry = if exact {
+                match (
+                    u32::try_from(self.occlude_rects.len()).ok(),
+                    u16::try_from(self.occlude_tmp.len()).ok(),
+                ) {
+                    (Some(start), Some(len)) => {
+                        self.occlude_rects.extend_from_slice(&self.occlude_tmp);
+                        OccludeEntry::Rects { start, len }
+                    }
+                    _ => OccludeEntry::Complex,
+                }
+            } else {
+                OccludeEntry::Complex
+            };
+            self.occlude_cache.insert(key, entry);
+            entry
+        };
+        match entry {
+            OccludeEntry::Rects { start, len } => {
+                let s = start as usize;
+                let e = s + usize::from(len);
+                self.occlude_rects[s..e]
+                    .iter()
+                    .copied()
+                    .find(|r| r.contains(p))
+            }
+            OccludeEntry::Complex => occlude_rect_at(
+                zone_rect,
+                p,
+                &self.occluders,
+                is_window,
+                &mut self.occlude_scratch,
+            ),
+        }
+    }
 }
 
 /// The breadcrumb of `chain` (largest first) with `picked` its picked level: each zone's
@@ -213,6 +317,7 @@ impl State {
         });
         src.begin_session(wake);
         s.zones.began = true;
+        s.zones.invalidate_occlude_cache();
         if s.selection.windows().is_empty() {
             src.request_windows();
         }
@@ -227,12 +332,16 @@ impl State {
             src.end_session();
         }
         s.zones.began = false;
+        s.zones.invalidate_occlude_cache();
     }
 
     /// A worker finished something ([`WM_OVERLAY_ZONES`]): the hover is tested again.
     pub(super) fn take_zones(&mut self) {
         let changed = self.zone_source.as_mut().is_some_and(|src| src.poll());
         if changed {
+            if let Some(s) = &mut self.session {
+                s.zones.invalidate_occlude_cache();
+            }
             self.refresh_zone();
         }
     }
@@ -354,6 +463,7 @@ impl State {
         let s = self.session.as_ref()?;
         let shows =
             self.zones_on(s) && !s.bar.menu_open() && !over_controls(s, p) && !self.ctrl_by_hand(s);
+        let monitor = self.layout.monitor_at(p).map(|m| m.bounds);
         let s = self.session.as_mut()?;
         if !shows {
             s.zones.level.reset();
@@ -371,34 +481,80 @@ impl State {
         } else {
             s.selection.windows()
         };
+        let list_key = (list.as_ptr() as usize, list.len());
+        if s.zones.cache_list_key != Some(list_key) {
+            s.zones.invalidate_occlude_cache();
+            s.zones.cache_list_key = Some(list_key);
+        }
         // Front to back; the overlay's own windows and the shell's desktop cover every
         // monitor and are never zones (bare desktop lights nothing).
         let hit = list
             .iter()
-            .find(|w| {
+            .enumerate()
+            .find(|(_, w)| {
                 w.bounds.contains(p)
                     && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
                     && !src.is_desktop(w.id)
             })
-            .map(|w| (w.id, w.bounds));
-        s.zones.window = hit.map(|(id, _)| id);
-        let Some((id, bounds)) = hit else {
+            .map(|(idx, w)| (idx, w.id, w.bounds));
+        s.zones.window = hit.map(|(_, id, _)| id);
+        let Some((win_idx, id, bounds)) = hit else {
             s.zones.chain.clear();
             return None;
         };
+        // The windows above the hit one that overlap it trim its zones; taken again only
+        // when the hit window (or the list) changed.
+        if s.zones.occluders_for != Some((win_idx, id, bounds)) {
+            s.zones.occluders.clear();
+            s.zones.occluders.extend(
+                list[..win_idx]
+                    .iter()
+                    .filter(|w| {
+                        w.bounds.intersect(&bounds).is_some()
+                            && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
+                            && !src.is_desktop(w.id)
+                    })
+                    .map(|w| w.bounds),
+            );
+            s.zones.occluders_for = Some((win_idx, id, bounds));
+        }
         src.request(id, bounds, parts);
         match src.get(id) {
-            Some(tree) => tree.chain_into(p, &mut s.zones.chain),
+            Some(tree) => tree.chain_into(p, &mut s.zones.raw_chain),
             None => {
-                s.zones.chain.clear();
-                s.zones.chain.push(Zone {
+                s.zones.raw_chain.clear();
+                s.zones.raw_chain.push(Zone {
                     rect: bounds,
-                    kind: snip_geometry::ZoneKind::Window,
+                    kind: ZoneKind::Window,
                     depth: 0,
                     control: 0,
                 });
             }
         }
+        // Child windows and parts are clipped to the monitor under the pointer (the window
+        // keeps its frame, as in Window mode), then every level is trimmed by the windows
+        // above; a child or part that is too small, mostly covered or covered at the pointer
+        // goes, while the window's level stays wherever the pointer is on a visible part.
+        s.zones.chain.clear();
+        for i in 0..s.zones.raw_chain.len() {
+            let zone = s.zones.raw_chain[i];
+            let rect = if zone.kind == ZoneKind::Window {
+                zone.rect
+            } else {
+                let Some(r) = monitor.map_or(Some(zone.rect), |m| zone.rect.intersect(&m)) else {
+                    continue;
+                };
+                if !zone_large_enough(&r) {
+                    continue;
+                }
+                r
+            };
+            let is_window = zone.kind == ZoneKind::Window;
+            if let Some(rect) = s.zones.occlude_zone(id, rect, is_window, p) {
+                s.zones.chain.push(Zone { rect, ..zone });
+            }
+        }
+        collapse_chain(&mut s.zones.chain);
         s.zones.level.pick(&s.zones.chain).map(|z| z.rect)
     }
 
