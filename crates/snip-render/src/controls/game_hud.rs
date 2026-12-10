@@ -1311,7 +1311,19 @@ fn paint_pill(
     let scale = metrics.scale_percent;
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let t = theme(dark);
-    let palette = if dark { &STATUS_DARK } else { &STATUS_LIGHT };
+    // A contrast theme: everything in WindowText on Window, status glyphs in Window.
+    let contrast = t.contrast.map(|c| StatusPalette {
+        text: c.text,
+        success: c.text,
+        note: c.text,
+        caution: c.text,
+        on_status: c.window,
+    });
+    let palette = match &contrast {
+        Some(c) => c,
+        None if dark => &STATUS_DARK,
+        None => &STATUS_LIGHT,
+    };
 
     let pill = RectF {
         left: frame.pill_rect.left.round(),
@@ -1345,7 +1357,11 @@ fn paint_pill(
         p.soft_shadow(backdrop, pill, radius, &layers, 1.0);
     }
 
-    let surface_fill = if dark { SURFACE_DARK } else { SURFACE_LIGHT };
+    let surface_fill = match t.contrast {
+        Some(c) => c.window,
+        None if dark => SURFACE_DARK,
+        None => SURFACE_LIGHT,
+    };
     p.fill_round_rect(pill, radius, surface_fill);
 
     let inner = pill.grow(-1.0);
@@ -1359,7 +1375,11 @@ fn paint_pill(
         // Subtle WinUI 3 `ControlElevationBorderBrush` top-edge highlight rim, inset
         // inside the outer 1 px perimeter stroke so the surface catches light like native
         // Windows 11 Flyouts without allocating per-frame geometries during morphs.
-        let rim_color = if dark { TOP_RIM_DARK } else { TOP_RIM_LIGHT };
+        let rim_color = match t.contrast {
+            Some(_) => [0, 0, 0, 0],
+            None if dark => TOP_RIM_DARK,
+            None => TOP_RIM_LIGHT,
+        };
         let inner_radius = (radius - 1.0).max(0.0);
         let rim_w = (scale as f32 / 100.0).clamp(1.0, 1.5);
         let top_band = RectF {
@@ -1378,7 +1398,18 @@ fn paint_pill(
         });
     }
 
-    p.stroke_round_rect(pill.grow(-0.5), (radius - 0.5).max(0.0), 1.0, t.stroke);
+    // 1 px, as the board has it; 2 DIPs in a contrast theme.
+    let w = if t.contrast.is_some() {
+        super::paint::edge_px(t, scale)
+    } else {
+        1.0
+    };
+    p.stroke_round_rect(
+        pill.grow(-w / 2.0),
+        (radius - w / 2.0).max(0.0),
+        w,
+        t.stroke,
+    );
 }
 
 /// Paints a soft shadow for a morphing pill by slicing a single cached reference shadow

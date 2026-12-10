@@ -34,7 +34,8 @@ thread_local! {
 /// "ImmersiveColorSet", [`snip_win::is_theme_change`]): the layers' and the record bar's
 /// windows. The loop then repaints them in the new theme ([`take_theme_change`]).
 pub fn note_theme_change(msg: u32, lparam: isize) {
-    if snip_win::is_theme_change(msg, lparam) {
+    // A contrast theme turned on, off or changed counts as a theme change too.
+    if snip_render::contrast::heard(msg) || snip_win::is_theme_change(msg, lparam) {
         THEME_CHANGED.with(|c| c.set(true));
     }
 }

@@ -33,6 +33,8 @@ fn main() -> ExitCode {
         tracing::error!("panic: {info}");
         default_hook(info);
     }));
+    // Windows' contrast theme, read once here and again only on its change messages.
+    snip_render::contrast::refresh();
     ExitCode::from(run(launch, &args, started))
 }
 

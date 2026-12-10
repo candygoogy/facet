@@ -755,7 +755,7 @@ pub(crate) fn paint_flyout_in(
         FlyoutPainting {
             f,
             dark,
-            accent,
+            accent: crate::contrast::accent(accent),
             focus,
             motion,
             backdrop,
@@ -954,6 +954,20 @@ impl FlyoutPainting<'_> {
             ControlState::Hovered => t.hover,
             ControlState::Pressed => t.pressed,
             _ => [0, 0, 0, 0],
+        }
+    }
+
+    /// `ink` of a part of `c` over its hover or press fill: in a contrast theme, turning
+    /// to HighlightText as the Highlight fill comes in.
+    fn on_fill(&self, c: &Control, ink: [u8; 4]) -> [u8; 4] {
+        match theme(self.dark).contrast {
+            None => ink,
+            Some(hc) => {
+                let lit = self.weight(c, |s| {
+                    matches!(s, ControlState::Hovered | ControlState::Pressed)
+                });
+                mix(ink, hc.highlight_text, lit)
+            }
         }
     }
 
@@ -1165,7 +1179,7 @@ impl FlyoutPainting<'_> {
             if fill[3] > 0 {
                 p.fill_round_rect(r, radius, fill);
             }
-            let color = mix(t.icon, self.accent, checked);
+            let color = self.on_fill(c, mix(t.icon, self.accent, checked));
             if c.id == ControlId::ShapeLine {
                 let (cx, cy, h) = (
                     (r.left + r.right) / 2.0,
@@ -1235,7 +1249,10 @@ impl FlyoutPainting<'_> {
             if fill[3] > 0 {
                 p.fill_round_rect(r, radius, fill);
             }
-            let (icon_color, text_color) = (mix(t.icon, self.accent, checked), t.icon);
+            let (icon_color, text_color) = (
+                self.on_fill(c, mix(t.icon, self.accent, checked)),
+                self.on_fill(c, t.icon),
+            );
             let text_w = p.text_width(c.tooltip, &label);
             let (icon_w, gap) = (self.px(16.0), self.px(8.0));
             let left = ((r.left + r.right) / 2.0 - (icon_w + gap + text_w) / 2.0).round();
@@ -1298,7 +1315,7 @@ impl FlyoutPainting<'_> {
             name,
             label,
             &self.text(14.0, 400, TextAlign::Start),
-            t.icon,
+            self.on_fill(c, t.icon),
             1,
         );
         let chevron = RectF {
@@ -1312,7 +1329,13 @@ impl FlyoutPainting<'_> {
             weight: 400,
             align: TextAlign::Center,
         };
-        glyph(p, CHEVRON, chevron, &style, t.icon_secondary);
+        glyph(
+            p,
+            CHEVRON,
+            chevron,
+            &style,
+            self.on_fill(c, t.icon_secondary),
+        );
         self.focus_ring(p, c, radius);
     }
 
@@ -1372,7 +1395,7 @@ impl FlyoutPainting<'_> {
             c.tooltip,
             label,
             &self.text(14.0, 400, TextAlign::Start),
-            t.icon,
+            self.on_fill(c, t.icon),
         );
         // The knob slides over [`crate::KNOB_SLIDE`] as the tray menu's does; it grows
         // and stretches with the row's hover and press.
@@ -1405,7 +1428,7 @@ impl FlyoutPainting<'_> {
             c.tooltip,
             r,
             &self.text(14.0, 400, TextAlign::Center),
-            t.icon,
+            self.on_fill(c, t.icon),
         );
         self.focus_ring(p, c, radius);
     }
@@ -1432,7 +1455,7 @@ impl FlyoutPainting<'_> {
         let ink = if c.state == ControlState::Disabled {
             t.icon_disabled
         } else {
-            t.icon
+            self.on_fill(c, t.icon)
         };
         glyph(p, c.icon, icon_r, &icon, ink);
         let label = RectF {

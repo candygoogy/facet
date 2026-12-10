@@ -643,7 +643,7 @@ impl App {
             waker,
             look: Look {
                 dark,
-                accent: snip_win::accent_color_for_theme(dark),
+                accent: snip_render::contrast::accent_for_theme(dark),
                 animate: snip_win::animations_enabled(),
             },
             system_sound: false,
@@ -738,7 +738,7 @@ impl App {
     /// follow it themselves.
     fn theme_changed(&mut self) {
         let dark = snip_win::is_dark_mode();
-        let accent = snip_win::accent_color_for_theme(dark);
+        let accent = snip_render::contrast::accent_for_theme(dark);
         if dark == self.look.dark && accent == self.look.accent {
             return;
         }

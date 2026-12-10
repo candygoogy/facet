@@ -424,7 +424,7 @@ fn opening_in_dark_vs_light_applies_matching_theme_dim() {
     }
 
     // Live theme flip back to dark while open switches Layers and repaints cleanly.
-    overlay.state.borrow_mut().refresh_theme(true);
+    overlay.state.borrow_mut().refresh_theme(true, false);
     settle_frames(&mut overlay);
     {
         let state = overlay.state.borrow();

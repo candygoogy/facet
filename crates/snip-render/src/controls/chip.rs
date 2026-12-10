@@ -346,6 +346,24 @@ pub(crate) fn paint_accent_button_from(
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let radius = px(BUTTON_RADIUS);
     let w = px(1.0).max(1.0);
+    if let Some(c) = super::paint::theme(dark).contrast {
+        // WinUI's contrast AccentButton: Highlight with HighlightText, swapped under the
+        // pointer and while pressed, with a Highlight edge.
+        let lit = |s: ControlState| {
+            f32::from(u8::from(matches!(
+                s,
+                ControlState::Hovered | ControlState::Pressed
+            )))
+        };
+        let mut k = lit(state);
+        if let Some((old, t)) = from.filter(|(_, t)| *t < 1.0) {
+            k = lit(old) + (k - lit(old)) * t.clamp(0.0, 1.0);
+        }
+        let fill = mix(c.highlight, c.highlight_text, k);
+        p.fill_round_rect(r, radius, fill);
+        p.stroke_round_rect(r.grow(-w), radius - w, 2.0 * w, c.highlight);
+        return mix(c.highlight_text, c.highlight, k);
+    }
     let (ink, ink_pressed) = on_accent(accent);
     // Its fill, how much of its edge it has, and its text's colour.
     let look = |state: ControlState| match state {
@@ -551,8 +569,8 @@ pub(crate) fn paint_chip_in(
     // Copy: a subtle button, as the toolbar's.
     let cr = RectF::from(c.copy.rect);
     let (fill, ink) = match shown(&c.copy, hovered) {
-        ControlState::Pressed => (Some(t.pressed), t.icon_secondary),
-        ControlState::Hovered => (Some(t.hover), t.icon),
+        ControlState::Pressed => (Some(t.pressed), t.on_fill(t.icon_secondary)),
+        ControlState::Hovered => (Some(t.hover), t.on_fill(t.icon)),
         _ => (None, t.icon),
     };
     if let Some(fill) = fill {

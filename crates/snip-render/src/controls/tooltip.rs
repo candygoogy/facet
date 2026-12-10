@@ -227,8 +227,10 @@ pub(crate) fn paint_hint_with(
         if !acrylic {
             p.fill_round_rect(r, radius, theme.solid);
         }
-        let w = px(1.0).max(1.0);
-        let stroke = if dark {
+        let w = super::paint::edge_px(theme, scale_percent);
+        let stroke = if theme.contrast.is_some() {
+            theme.stroke
+        } else if dark {
             HINT_STROKE_DARK
         } else {
             HINT_STROKE_LIGHT

@@ -51,8 +51,7 @@ use snip_ocr::Done;
 use snip_output::{ClipError, Kind, SaveOutcome};
 use snip_render::window::transient::{primary_work_area, work_area_for};
 use snip_render::window::{
-    MICA_BASE_DARK, MICA_BASE_LIGHT, frame_client_size, frame_outer_for, frame_scale,
-    mica_or_solid, register_frame_class,
+    frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
 };
 use snip_render::{
     Appearing, Backend, Backing, Bar, BarAnimations, BarLooks, BarResponse, BarToast, Behind,
@@ -88,8 +87,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_EX_APPWINDOW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
+    WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -826,7 +825,7 @@ impl Editor {
             layout: single_layout(client, scale)?,
             scale,
             dark,
-            accent: snip_win::accent_color_for_theme(dark),
+            accent: snip_render::contrast::accent_for_theme(dark),
             mica,
             client,
             zoom: Zoom { factor: 1.0 },
@@ -1671,9 +1670,12 @@ impl State {
                 self.min_size(lp);
                 Some(LRESULT(0))
             }
-            WM_SETTINGCHANGE => {
-                self.hover_time_ms = snip_win::mouse_hover_time().as_millis() as u32;
-                if snip_win::is_theme_change(msg, lp.0) {
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if msg == WM_SETTINGCHANGE {
+                    self.hover_time_ms = snip_win::mouse_hover_time().as_millis() as u32;
+                }
+                let contrast = snip_render::contrast::heard(msg);
+                if contrast || snip_win::is_theme_change(msg, lp.0) {
                     self.theme_changed();
                 }
                 None
@@ -3933,7 +3935,7 @@ impl State {
     fn theme_changed(&mut self) {
         self.acrylic_changed();
         self.dark = snip_win::is_dark_mode();
-        self.accent = snip_win::accent_color_for_theme(self.dark);
+        self.accent = snip_render::contrast::accent_for_theme(self.dark);
         snip_win::set_dark_frame(self.hwnd.0 as isize, self.dark);
         self.whole = true;
     }
@@ -4933,11 +4935,7 @@ impl State {
         {
             let mut p = target.begin()?;
             p.translate(-area.left as f32, -area.top as f32, |p| {
-                let base = if self.dark {
-                    MICA_BASE_DARK
-                } else {
-                    MICA_BASE_LIGHT
-                };
+                let base = snip_render::window::mica_base(self.dark);
                 p.fill_rect(RectF::from(area), base);
                 // As it is once the highlights and chips have faded in or out.
                 self.paint_canvas_layer(p, None, None, None);
@@ -5028,12 +5026,8 @@ impl State {
 
     fn paint_scene(&self, p: &mut Painter<'_>, area: Rect, frame: &CanvasFrame<'_>) {
         let now = frame.now;
-        if !self.mica {
-            let base = if self.dark {
-                MICA_BASE_DARK
-            } else {
-                MICA_BASE_LIGHT
-            };
+        if snip_render::window::frame_paints_base(self.mica) {
+            let base = snip_render::window::mica_base(self.dark);
             p.fill_rect(RectF::from(area), base);
         }
         let canvas = self.canvas();

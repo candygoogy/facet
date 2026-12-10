@@ -390,7 +390,9 @@ fn paint_strip(
     }
     if let Some((start, end)) = t.handles(scale) {
         // TextOnAccentFillColorPrimary, as the switch's knob.
-        let on_accent = if view.dark {
+        let on_accent = if let Some(c) = crate::contrast::current() {
+            c.highlight_text
+        } else if view.dark {
             [0x00, 0x00, 0x00, 0xff]
         } else {
             [0xff, 0xff, 0xff, 0xff]

@@ -40,6 +40,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Point, Rect, Size};
+use snip_render::contrast::accent_for_theme as accent_color_for_theme;
 use snip_render::{
     Appearing, Image, PREVIEW_BLEND, PreviewAction, PreviewLayout, PreviewLooks, PreviewNote,
     PreviewView, Renderer, Surface, TIP, Tooltip, cover, fit_clip_lines, paint_preview,
@@ -47,7 +48,7 @@ use snip_render::{
     replace_progress, tallest_preview_rect, tooltip_above,
 };
 use snip_win::announce::{self, Description, Urgency};
-use snip_win::{WinError, accent_color_for_theme, animations_enabled, is_dark_mode};
+use snip_win::{WinError, animations_enabled, is_dark_mode};
 use tracing::warn;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_CLIENT, ROLE_SYSTEM_PUSHBUTTON};

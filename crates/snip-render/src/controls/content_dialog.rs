@@ -155,7 +155,10 @@ fn paint_dialog(p: &mut Painter<'_>, bar: &Bar, content: &DialogContent, look: &
     let radius = px(8.0);
     let w = px(1.0).max(1.0);
     p.clip_round_rect(r.grow(-w), radius - w, |p| {
-        p.fill_rect(footer, t.pressed);
+        // A contrast theme's footer is the dialog's Window, under its WindowText line.
+        if t.contrast.is_none() {
+            p.fill_rect(footer, t.pressed);
+        }
         p.fill_rect(
             RectF {
                 bottom: footer.top + w,

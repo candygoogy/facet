@@ -708,7 +708,9 @@ pub fn paint_tray_menu(p: &mut Painter<'_>, view: &TrayMenuView<'_>) {
         bottom: m.size.h as f32,
     };
     let radius = px(RADIUS);
+    let contrast = super::paint::contrast_surface(p, whole, radius, scale);
     match view.surface {
+        _ if contrast => {}
         Surface::System => acrylic_layers(p, whole, radius, view.dark),
         Surface::SystemFlat => {}
         Surface::Solid => {
@@ -762,6 +764,15 @@ pub fn paint_tray_menu(p: &mut Painter<'_>, view: &TrayMenuView<'_>) {
             t.icon_secondary,
             weight(|s| s == ControlState::Pressed),
         );
+        // In a contrast theme, HighlightText as the Highlight fill comes in.
+        let ink = match t.contrast {
+            Some(c) => mix(
+                ink,
+                c.highlight_text,
+                weight(|s| matches!(s, ControlState::Hovered | ControlState::Pressed)),
+            ),
+            None => ink,
+        };
         if item == TrayItem::Shortcuts {
             let lit = weight(|s| matches!(s, ControlState::Hovered | ControlState::Pressed));
             let pressed = weight(|s| s == ControlState::Pressed);
@@ -877,7 +888,14 @@ fn paint_header(
                 tray_status_line(paused),
                 status,
                 &small,
-                fade(t.icon_secondary, alpha),
+                fade(
+                    if t.contrast.is_some() {
+                        ink
+                    } else {
+                        t.icon_secondary
+                    },
+                    alpha,
+                ),
             );
         }
     }

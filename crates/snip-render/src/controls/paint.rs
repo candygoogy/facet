@@ -22,6 +22,7 @@ use super::record_bar::{
     paint_zone_size,
 };
 use super::{Bar, Control, ControlId, ControlState, Menu, paint_copy_glyph};
+use crate::contrast::Contrast;
 use crate::painter::{
     Backdrop, ICON_FONT, Painter, Recipe, ShadowLayer, TextAlign, TextStyle, UI_FONT, Under,
 };
@@ -135,6 +136,10 @@ pub(crate) const IN_APP_LIGHT: Recipe = Recipe {
 /// rounded to `radius`), without the blurred backdrop: for windows whose backdrop Windows
 /// draws behind them, so they are as opaque as the capture bar.
 pub(crate) fn acrylic_layers(p: &mut Painter<'_>, r: RectF, radius: f32, dark: bool) {
+    if let Some(c) = crate::contrast::current() {
+        p.fill_round_rect(r, radius, c.window);
+        return;
+    }
     let recipe = if dark { &ACRYLIC_DARK } else { &ACRYLIC_LIGHT };
     for layer in [recipe.luminosity, recipe.tint] {
         if layer[3] > 0 {
@@ -192,13 +197,94 @@ pub(crate) struct Theme {
     pub(crate) critical: [u8; 4],
     /// SystemFillColorCaution: the record bar's pause mark while paused.
     pub(crate) caution: [u8; 4],
-    /// Whether this is the dark theme.
+    /// Whether this is the dark theme (a contrast theme's: whether its Window is dark).
     pub(crate) dark: bool,
+    /// A contrast theme's system colours, when this is one ([`crate::contrast`]).
+    pub(crate) contrast: Option<Contrast>,
 }
 
-/// The colours of the dark or light theme.
+impl Theme {
+    /// The ink of a part over a [`Theme::hover`] or [`Theme::pressed`] fill whose ink is
+    /// otherwise `ink`: HighlightText in a contrast theme, where those fills are Highlight.
+    #[inline]
+    pub(crate) fn on_fill(&self, ink: [u8; 4]) -> [u8; 4] {
+        self.contrast.map_or(ink, |c| c.highlight_text)
+    }
+}
+
+/// The colours of the dark or light theme; while a contrast theme is on, its colours
+/// whatever `dark` is ([`crate::contrast`]).
+#[inline]
 pub(crate) fn theme(dark: bool) -> &'static Theme {
+    if let Some(t) = crate::contrast::theme() {
+        return t;
+    }
     if dark { &DARK } else { &LIGHT }
+}
+
+/// The width of a panel's edge at `scale` in theme `t`: 1 DIP, 2 in a contrast theme
+/// (Fluent's border for flyouts and other surfaces that come and go).
+pub(crate) fn edge_px(t: &Theme, scale: u32) -> f32 {
+    let dip = if t.contrast.is_some() { 2.0 } else { 1.0 };
+    (dip_to_px(dip, scale) as f32).max(dip)
+}
+
+/// While a contrast theme is on, paints a surface in `r` (corners `radius`) as it has
+/// them, Window with a 2-DIP WindowText edge, and returns true; else paints nothing and
+/// returns false. For windows whose surface is Windows' material or their own tint.
+pub(crate) fn contrast_surface(p: &mut Painter<'_>, r: RectF, radius: f32, scale: u32) -> bool {
+    let Some(t) = crate::contrast::theme() else {
+        return false;
+    };
+    let w = edge_px(t, scale);
+    p.fill_round_rect(r, radius, t.solid);
+    p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
+    true
+}
+
+/// The theme painted while contrast theme `c` is on: surfaces in Window with a WindowText
+/// edge, no acrylic tint and no shadow; text, icons and dividers in WindowText; hover,
+/// press and checked fills in Highlight; disabled in GrayText; the switch's raised side and
+/// the slider's thumb as a standard button (ButtonFace, a ButtonText edge); status colours
+/// in WindowText, as the glyph carries the meaning.
+pub(crate) fn contrast_theme(c: Contrast) -> Theme {
+    const NONE: [u8; 4] = [0, 0, 0, 0];
+    let solid = |[b, g, r, _]: [u8; 4], a: u8| [b, g, r, a];
+    let recipe = Recipe {
+        blur_dip: 30.0,
+        saturation: 1.0,
+        luminosity: c.window,
+        tint: solid(c.window, 0),
+        noise: 0.0,
+        blend: false,
+    };
+    Theme {
+        acrylic: recipe,
+        solid: c.window,
+        stroke: c.text,
+        shadow: [(0.0, 1.0, NONE), (8.0, 8.0, NONE)],
+        divider: c.text,
+        icon: c.text,
+        icon_secondary: c.text,
+        icon_disabled: c.gray,
+        hover: c.highlight,
+        pressed: c.highlight,
+        track: c.window,
+        raised: c.button,
+        raised_edge: Some(c.button_text),
+        raised_band: (1.0, NONE),
+        raised_shadow: (1.0, 1.0, NONE),
+        focus: (c.text, c.window),
+        label: (c.window, c.text, NONE),
+        divider_strong: c.text,
+        slider_rail: c.text,
+        thumb: c.button,
+        success: c.text,
+        critical: c.text,
+        caution: c.text,
+        dark: c.dark(),
+        contrast: Some(c),
+    }
 }
 
 /// A panel with the bars' look: shadow, fill and inner edge, corners rounded to
@@ -222,7 +308,7 @@ pub(crate) fn panel(
     if !acrylic {
         p.fill_round_rect(r, radius, t.solid);
     }
-    let w = (dip_to_px(1.0, scale) as f32).max(1.0);
+    let w = edge_px(t, scale);
     p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
 }
 
@@ -258,6 +344,7 @@ const DARK: Theme = Theme {
     critical: [0xa4, 0x99, 0xff, 0xff],
     caution: [0x00, 0xe1, 0xfc, 0xff],
     dark: true,
+    contrast: None,
 };
 
 const LIGHT: Theme = Theme {
@@ -292,6 +379,7 @@ const LIGHT: Theme = Theme {
     critical: [0x1c, 0x2b, 0xc4, 0xff],
     caution: [0x00, 0x5d, 0x9d, 0xff],
     dark: false,
+    contrast: None,
 };
 
 /// `bgra` with its alpha multiplied by `amount` (0.0 to 1.0).
@@ -360,6 +448,16 @@ pub(crate) fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
 
 const CLEAR: [u8; 4] = [0, 0, 0, 0];
 
+/// The secondary ink beside a part whose own ink is `icon`: the theme's secondary, or in a
+/// contrast theme `icon` itself, so it stays readable on a Highlight fill.
+fn secondary_on(t: &Theme, icon: [u8; 4]) -> [u8; 4] {
+    if t.contrast.is_some() {
+        icon
+    } else {
+        t.icon_secondary
+    }
+}
+
 /// How a button looks in one state.
 #[derive(Clone, Copy)]
 struct Look {
@@ -418,6 +516,9 @@ fn is_switch(id: ControlId) -> bool {
 /// raised with an accent icon; a checked tool (Quick markup) gets the hover fill, an accent
 /// icon and an accent mark under it.
 fn look(t: &Theme, id: ControlId, state: ControlState, accent: [u8; 4]) -> Look {
+    if let Some(c) = t.contrast {
+        return contrast_look(&c, id, state);
+    }
     let rest = if is_switch(id) {
         t.icon_secondary
     } else {
@@ -442,6 +543,31 @@ fn look(t: &Theme, id: ControlId, state: ControlState, accent: [u8; 4]) -> Look 
             ..plain(t.hover, accent)
         },
         ControlState::Disabled => plain(CLEAR, t.icon_disabled),
+    }
+}
+
+/// [`look`] in contrast theme `c`: WindowText at rest; hovered, pressed and checked in
+/// Highlight with HighlightText (a checked tool keeps its mark, in HighlightText; the
+/// switch's checked side is raised as a standard button); disabled in GrayText.
+fn contrast_look(c: &Contrast, id: ControlId, state: ControlState) -> Look {
+    let plain = |fill, icon| Look {
+        fill,
+        icon,
+        mark: CLEAR,
+        raised: 0.0,
+    };
+    match state {
+        ControlState::Normal => plain(CLEAR, c.text),
+        ControlState::Hovered | ControlState::Pressed => plain(c.highlight, c.highlight_text),
+        ControlState::Checked if is_switch(id) => Look {
+            raised: 1.0,
+            ..plain(CLEAR, c.button_text)
+        },
+        ControlState::Checked => Look {
+            mark: c.highlight_text,
+            ..plain(c.highlight, c.highlight_text)
+        },
+        ControlState::Disabled => plain(CLEAR, c.gray),
     }
 }
 
@@ -707,8 +833,8 @@ pub(crate) fn paint_bar_moving(
 ) {
     Painting {
         bar,
-        t: if dark { &DARK } else { &LIGHT },
-        accent,
+        t: theme(dark),
+        accent: crate::contrast::accent(accent),
         focus,
         motion,
         backdrop,
@@ -735,8 +861,8 @@ pub fn paint_command_row(
     let backdrop = Backdrop::new(0.0);
     Painting {
         bar,
-        t: if dark { &DARK } else { &LIGHT },
-        accent,
+        t: theme(dark),
+        accent: crate::contrast::accent(accent),
         focus,
         motion,
         backdrop: &backdrop,
@@ -779,7 +905,7 @@ impl<'a> Insides<'a> {
         Painting {
             bar,
             t: theme(self.dark),
-            accent: self.accent,
+            accent: crate::contrast::accent(self.accent),
             focus: self.focus,
             motion: self.motion,
             backdrop,
@@ -903,7 +1029,7 @@ pub(crate) fn paint_record_morph(
     let painter = Painting {
         bar: to,
         t: theme(dark),
-        accent,
+        accent: crate::contrast::accent(accent),
         focus: None,
         motion: &Motion::SETTLED,
         backdrop,
@@ -994,7 +1120,7 @@ pub(crate) fn paint_strip_morph(
     let painter = Painting {
         bar: to,
         t: theme(dark),
-        accent,
+        accent: crate::contrast::accent(accent),
         focus: None,
         motion: &Motion::SETTLED,
         backdrop,
@@ -1099,7 +1225,7 @@ impl Painting<'_> {
         if !acrylic {
             p.fill_round_rect(r, radius, t.solid);
         }
-        let w = self.px(1.0).max(1.0);
+        let w = edge_px(t, scale);
         p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
     }
 
@@ -1290,7 +1416,7 @@ impl Painting<'_> {
         if !acrylic {
             p.fill_round_rect(r, radius, t.solid);
         }
-        let w = self.px(1.0).max(1.0);
+        let w = edge_px(t, scale);
         p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
     }
 
@@ -1471,7 +1597,7 @@ impl Painting<'_> {
                 CHEVRON,
                 dipped(column(DROPDOWN_CHEVRON_DIP)),
                 &chevron_style,
-                t.icon_secondary,
+                secondary_on(t, shown.icon),
             );
         } else if c.id == ControlId::RedactOptions {
             // The chevron beside Quick redact, as on the drop-down buttons.
@@ -1479,7 +1605,13 @@ impl Painting<'_> {
                 size: self.px(CHEVRON_DIP),
                 ..*icon_style
             };
-            glyph(p, c.icon, dipped(r), &chevron_style, t.icon_secondary);
+            glyph(
+                p,
+                c.icon,
+                dipped(r),
+                &chevron_style,
+                secondary_on(t, shown.icon),
+            );
         } else if c.id == ControlId::Shapes {
             // The font has no Shapes icon: a square overlapped by a circle, 16 DIPs.
             let (cx, cy, u) = (
@@ -1524,7 +1656,11 @@ impl Painting<'_> {
                 size: side,
                 ..*icon_style
             };
-            let color = fade(shown.icon, FLYOUT_CHEVRON_ALPHA);
+            let color = if t.contrast.is_some() {
+                shown.icon
+            } else {
+                fade(shown.icon, FLYOUT_CHEVRON_ALPHA)
+            };
             glyph(p, CHEVRON, dipped(corner), &chevron_style, color);
         }
         self.focus_ring(p, c);
@@ -1718,10 +1854,13 @@ impl Painting<'_> {
                     right: r.left + w,
                     bottom: r.top + top + h,
                 };
-                p.fill_round_rect(mark, w / 2.0, self.accent);
+                let mark_ink = t.contrast.map_or(self.accent, |c| c.highlight_text);
+                p.fill_round_rect(mark, w / 2.0, mark_ink);
             }
             let color = if item.state == ControlState::Disabled {
                 t.icon_disabled
+            } else if let Some(c) = t.contrast.filter(|_| fill[3] > 0) {
+                c.highlight_text
             } else {
                 t.icon
             };
@@ -1794,6 +1933,31 @@ pub(crate) fn paint_switch(
         look.press.clamp(0.0, 1.0),
     );
     let half = (track.bottom - track.top) / 2.0;
+    if let Some(c) = t.contrast {
+        // Off: a Window track with a WindowText edge and knob; on: Highlight with a
+        // HighlightText knob.
+        p.fill_round_rect(track, half, mix(c.window, c.highlight, on));
+        p.stroke_round_rect(
+            track.grow(-w / 2.0),
+            half - w / 2.0,
+            w,
+            mix(c.text, c.highlight, on),
+        );
+        let h = dip(12.0 + 2.0 * on + 1.5 * hover);
+        let knob_w = h + dip(3.0 * press);
+        let inset = dip(1.5 * press);
+        let cx =
+            track.left + half + inset + (track.right - track.left - 2.0 * half - 2.0 * inset) * on;
+        let cy = (track.top + track.bottom) / 2.0;
+        let knob = RectF {
+            left: cx - knob_w / 2.0,
+            top: cy - h / 2.0,
+            right: cx + knob_w / 2.0,
+            bottom: cy + h / 2.0,
+        };
+        p.fill_round_rect(knob, h / 2.0, mix(c.text, c.highlight_text, on));
+        return;
+    }
     if on < 1.0 {
         p.fill_round_rect(track, half, fade(t.track, 1.0 - on));
         let rail = fade(t.slider_rail, 1.0 - on);
@@ -1970,12 +2134,14 @@ pub(crate) const LABEL_SHADOW_PX: i32 = 3;
 /// The panel of a small label ([`paint_label`]) in `r`, without its text: the label's tint,
 /// its 1 px edge and its soft shadow, corners as a button's.
 pub(crate) fn paint_label_panel(p: &mut Painter<'_>, r: RectF, dark: bool, scale: u32) {
-    let t = if dark { &DARK } else { &LIGHT };
+    let t = theme(dark);
     let radius = dip_to_px(BUTTON_RADIUS_DIP, scale) as f32;
     let (fill, edge, shadow) = t.label;
     // Two rings, each as dark as four would be together.
     let [b, g, red, a] = shadow;
-    ring_shadow(p, r, radius, 2, 1.0, [b, g, red, a.saturating_mul(2)]);
+    if a > 0 {
+        ring_shadow(p, r, radius, 2, 1.0, [b, g, red, a.saturating_mul(2)]);
+    }
     p.fill_round_rect(r, radius, fill);
     p.stroke_round_rect(r.grow(-0.5), radius - 0.5, 1.0, edge);
 }
@@ -2047,7 +2213,17 @@ pub(crate) fn paint_keycap(
     dark: bool,
     scale: u32,
 ) {
-    let c = if dark { keycap::DARK } else { keycap::LIGHT };
+    let c = match theme(dark).contrast {
+        // A flat key in a contrast theme: Window with a WindowText edge and text.
+        Some(hc) => keycap::Colours {
+            fill: hc.window,
+            lip: hc.window,
+            edge: hc.text,
+            text: hc.text,
+        },
+        None if dark => keycap::DARK,
+        None => keycap::LIGHT,
+    };
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let radius = px(k.radius);
     let line = px(1.0).max(1.0);
@@ -2085,7 +2261,7 @@ pub(crate) fn paint_passing_label(
 }
 
 fn label_in(p: &mut Painter<'_>, text: &str, r: RectF, dark: bool, scale: u32, passing: bool) {
-    let t = if dark { &DARK } else { &LIGHT };
+    let t = theme(dark);
     paint_label_panel(p, r, dark, scale);
     let style = label_style(scale);
     if passing {

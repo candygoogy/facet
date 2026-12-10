@@ -434,10 +434,11 @@ fn current_look() -> ChromeLook {
 /// for the accent and the colour on it.
 fn read_look() -> ChromeLook {
     let dark = snip_win::is_dark_mode();
-    let contrast = snip_win::high_contrast_colors();
-    let bgra = |[r, g, b]: [u8; 3]| [b, g, r, 0xff];
+    // The kept contrast theme ([`snip_render::contrast`]) while one is on: its Highlight
+    // and HighlightText.
+    let contrast = snip_render::contrast::current();
     let (accent, on_accent) = match contrast {
-        Some(c) => (bgra(c.highlight), bgra(c.highlight_text)),
+        Some(c) => (c.highlight, c.highlight_text),
         None => {
             let accent = snip_win::accent_color_for_theme(dark);
             (accent, text_on_accent(accent))
@@ -455,10 +456,13 @@ fn read_look() -> ChromeLook {
 /// A window of ours heard `msg`: after one that may change Windows' theme or accent the look
 /// is read again when next needed. (The overlay drops its own cache on the same messages.)
 fn forget_look(msg: u32) {
-    if matches!(
-        msg,
-        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED
-    ) {
+    let contrast = snip_render::contrast::heard(msg);
+    if contrast
+        || matches!(
+            msg,
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED
+        )
+    {
         LOOK.set(None);
     }
 }

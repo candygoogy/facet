@@ -254,7 +254,10 @@ pub fn command_row_dividers(bar: &Bar) -> Vec<Rect> {
 /// `scale` percent: the layer over the Mica with its 1-DIP top edge, and the soft shadow
 /// of the picture shown at `picture`. The picture itself is painted after this.
 pub fn paint_canvas(p: &mut Painter<'_>, canvas: Rect, picture: Rect, dark: bool, scale: u32) {
-    let (layer, stroke, shadow) = if dark {
+    let (layer, stroke, shadow) = if let Some(c) = crate::contrast::current() {
+        // Window with a WindowText top edge, no shadow.
+        (c.window, c.text, [0, 0, 0, 0])
+    } else if dark {
         (LAYER_DARK, LAYER_STROKE_DARK, SHADOW_DARK)
     } else {
         (LAYER_LIGHT, LAYER_STROKE_LIGHT, SHADOW_LIGHT)
@@ -269,7 +272,11 @@ pub fn paint_canvas(p: &mut Painter<'_>, canvas: Rect, picture: Rect, dark: bool
         },
         stroke,
     );
-    let rings = dip_to_px(SHADOW_DIP, scale).max(1);
+    let rings = if shadow[3] == 0 {
+        0
+    } else {
+        dip_to_px(SHADOW_DIP, scale).max(1)
+    };
     let drop = dip_to_px(SHADOW_DROP_DIP, scale) as f32;
     let r = RectF::from(picture);
     p.clip(c, |p| {
@@ -288,7 +295,8 @@ pub fn paint_picture_edge(p: &mut Painter<'_>, picture: Rect, dark: bool, scale:
     let _ = dark;
     let w = (dip_to_px(1.0, scale) as f32).max(1.0);
     let r = RectF::from(picture);
-    p.fill_around(r.grow(w), r, PICTURE_STROKE);
+    let edge = crate::contrast::current().map_or(PICTURE_STROKE, |c| c.text);
+    p.fill_around(r.grow(w), r, edge);
 }
 
 /// Paints the crop tool over the picture shown at `picture`: the parts outside `crop`
