@@ -83,18 +83,26 @@ pub(super) const TIMER_SETTLE: usize = 7;
 /// settled, and at the latest after these, so the pin never wakes for nothing.
 const SETTLE_MS: u32 = 50;
 const SETTLE_TICKS: u8 = 8;
-/// [`PinState::diag_owed`]: the first mouse move, mouse leave and drag move since a give-back.
+/// Timer id: a new pin has landed; its hover is looked at once ([`landed`]).
+pub(super) const TIMER_LANDED: usize = 8;
+/// How long after a new pin shows that look comes: its landing has played (the ring and
+/// shadow over 250 ms, the badge 83 ms later) and the overlay of the capture it was made
+/// from, which fades out over it for 350 ms, has gone.
+const LANDED_MS: u32 = 500;
+/// [`PinState::diag_owed`]: the first mouse move, mouse leave and drag move since the pin was
+/// made or its chrome given back.
 const DIAG_MOVE: u8 = 1;
 const DIAG_LEAVE: u8 = 2;
 const DIAG_DRAG: u8 = 4;
 /// Every timer a pin window sets.
-const TIMERS: [usize; 6] = [
+const TIMERS: [usize; 7] = [
     TIMER_CLOSED,
     TIMER_HINT,
     TIMER_TIP,
     TIMER_HIDDEN,
     TIMER_COVER,
     TIMER_SETTLE,
+    TIMER_LANDED,
 ];
 /// The window class of a click-through pin's badge ([`sync_badge`]).
 const BADGE_CLASS: PCWSTR = w!("snip.pinbadge");
@@ -180,8 +188,9 @@ pub(super) struct PinState {
     /// went down on it.
     badge_hot: Cell<bool>,
     badge_down: Cell<bool>,
-    /// The `diag:` lines still owed since the last give-back ([`uncover`]): the first
-    /// mouse move, mouse leave and drag move ([`DIAG_MOVE`], [`DIAG_LEAVE`], [`DIAG_DRAG`]).
+    /// The `diag:` lines still owed since the pin was made ([`made`]) or the last give-back
+    /// ([`uncover`]): the first mouse move, mouse leave and drag move ([`DIAG_MOVE`],
+    /// [`DIAG_LEAVE`], [`DIAG_DRAG`]).
     diag_owed: Cell<u8>,
     /// The chrome, made with the window (none only when it could not be made).
     pub(super) chrome: RefCell<Option<ChromeWindow>>,
@@ -335,6 +344,7 @@ impl PinWindow {
 
     /// Puts the window at `rect` on the virtual desktop and shows it without taking the
     /// focus: on top of every topmost window, or directly under `below` (our own window).
+    /// The window alone: its chrome, left under it, follows ([`show_chrome_over`]).
     pub(super) fn show_at(&self, rect: Rect, below: Option<HWND>, show: bool) {
         let after = below.unwrap_or(HWND_TOPMOST);
         let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
@@ -590,16 +600,7 @@ pub(super) fn uncover(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
     let chrome = s.chrome.borrow();
     let Some(c) = chrome.as_ref() else { return };
     set_owner(c.hwnd, hwnd);
-    // Directly above the pin: under the window over it, unless that is the chrome already.
-    // SAFETY: a plain query; none above gives an error.
-    let above = unsafe { GetWindow(hwnd, GW_HWNDPREV) }
-        .ok()
-        .filter(|h| !h.is_invalid());
-    let (after, z) = match above {
-        Some(h) if h == c.hwnd => (None, SWP_NOZORDER),
-        Some(h) => (Some(h), SWP_NOOWNERZORDER),
-        None => (Some(HWND_TOP), SWP_NOOWNERZORDER),
-    };
+    let (after, z) = directly_above(hwnd, c.hwnd);
     // Shown with the pin, should the overlay's windows have taken it out of sight as they hid.
     // SAFETY: plain queries of our windows.
     let lost = !s.closing.get()
@@ -910,6 +911,45 @@ pub(super) fn show_chrome_at(chrome: HWND, pin: Rect, margin: i32, show: bool) {
             rect.width() as i32,
             rect.height() as i32,
             SWP_NOACTIVATE | SWP_NOZORDER | visibility,
+        )
+    };
+}
+
+/// How to put the chrome window `chrome` directly above its pin's window `pin` in the Z
+/// order: the window to go under (the one over the pin) with the flag for that call, or no
+/// change of the Z order when it is there already. The owner is never moved along.
+fn directly_above(pin: HWND, chrome: HWND) -> (Option<HWND>, SET_WINDOW_POS_FLAGS) {
+    // SAFETY: a plain query; none above gives an error.
+    let above = unsafe { GetWindow(pin, GW_HWNDPREV) }
+        .ok()
+        .filter(|h| !h.is_invalid());
+    match above {
+        Some(h) if h == chrome => (None, SWP_NOZORDER),
+        Some(h) => (Some(h), SWP_NOOWNERZORDER),
+        None => (Some(HWND_TOP), SWP_NOOWNERZORDER),
+    }
+}
+
+/// Shows a new pin's chrome window round the pin `pin` (its window rect `rect`), `margin`
+/// larger each side, without taking the focus, directly above the pin in the Z order. The
+/// pin's own show ([`PinWindow::show_at`]) moves the pin alone, to the top or under a
+/// capture's overlay: above its chrome, made before it. Left there (Windows keeps an owned
+/// window above its owner only in calls that move both), the picture covered what the
+/// chrome shows over it, the close button, the hint and the badge's inner part, until the
+/// pin was next activated. One window call, as [`show_chrome_at`]'s.
+pub(super) fn show_chrome_over(chrome: HWND, pin: HWND, rect: Rect, margin: i32, show: bool) {
+    let (after, z) = directly_above(pin, chrome);
+    let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    // SAFETY: our window; plain values.
+    let _ = unsafe {
+        SetWindowPos(
+            chrome,
+            after,
+            rect.left - margin,
+            rect.top - margin,
+            rect.width() as i32 + 2 * margin,
+            rect.height() as i32 + 2 * margin,
+            SWP_NOACTIVATE | z | visibility,
         )
     };
 }
@@ -1657,6 +1697,11 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             settle_hover(hwnd, s, under);
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == TIMER_LANDED => {
+            let under = under_pointer(hwnd, s, cursor_pos());
+            landed(hwnd, s, under);
+            Some(LRESULT(0))
+        }
         WM_TIMER if wp.0 == TIMER_CLOSED => {
             // SAFETY: our window's timer, on this thread.
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLOSED) };
@@ -1851,6 +1896,50 @@ pub(super) fn settle_hover(hwnd: HWND, s: &PinState, under: Under) -> bool {
         s,
     );
     stopped
+}
+
+/// A new pin has just shown (`how`: `key=value` pairs for its `diag:` line): its state is
+/// logged, with its first mouse move, leave and drag to come, and it is looked at once more
+/// when it has landed ([`landed`], at [`TIMER_LANDED`]).
+pub(super) fn made(hwnd: HWND, s: &PinState, how: &str) {
+    s.diag_owed.set(DIAG_MOVE | DIAG_LEAVE | DIAG_DRAG);
+    // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it. Set
+    // again, it is replaced.
+    unsafe { SetTimer(Some(hwnd), TIMER_LANDED, LANDED_MS, None) };
+    diag("created", how, hwnd, s);
+}
+
+/// A new pin has landed, with `under` under the pointer: the one look at it after it showed
+/// ([`LANDED_MS`]). A pin shows under a still pointer, often under the closing overlay it
+/// was made from, and hears of the pointer only through the moves Windows sends as windows
+/// come and go: a hover that began so is judged as after a give-back ([`hover_verdict`]),
+/// ended with the pointer elsewhere and its leave asked for if it is not, so the pin is
+/// never left looking hovered. A press or drag under way, or that check already running, is
+/// left alone. Logged either way.
+pub(super) fn landed(hwnd: HWND, s: &PinState, under: Under) {
+    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_LANDED) };
+    if s.closing.get() {
+        return;
+    }
+    let tracked = s.tracked.get();
+    let held = s.grab.get().is_some() || s.button_down.get() || s.badge_down.get();
+    let verdict = if held || s.settle_ticks.get() != 0 {
+        Settle::Done
+    } else {
+        hover_verdict(s.hovered.get(), s.covered.get(), tracked, under)
+    };
+    match verdict {
+        Settle::Leave => leave(hwnd, s),
+        Settle::Arm => track_leave(hwnd, s),
+        Settle::Done => {}
+    }
+    diag(
+        "landed",
+        &format!("under={under:?} tracked={tracked} held={held} verdict={verdict:?}"),
+        hwnd,
+        s,
+    );
 }
 
 /// The drag ends; the place it ended at is news, and a pin picked up is put down: its
