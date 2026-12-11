@@ -78,7 +78,7 @@ use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 const USAGE: &str = "usage: harness e2e|bench|smooth|rec-test|soak|demo --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
-                     [--grant-foreground] [--region full] [--only <name,...>] [--no-recorder] \
+                     [--grant-foreground] [--trigger keys|uri] [--region full] [--only <name,...>] [--no-recorder] \
                      [--unfocused] [--seconds N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
@@ -134,6 +134,8 @@ struct Args {
     /// foreground, lets snip take it, so the overlay can be activated by its own show as in
     /// most real opens (injected keys alone give snip no such right).
     grant_foreground: bool,
+    /// `bench`: how each open is asked for ([`Trigger`]).
+    trigger: Trigger,
     /// `bench --region full`: whole-screen captures (PrtScn) instead of a 400 x 300 one.
     full_screen: bool,
     snipping_tool: bool,
@@ -149,6 +151,22 @@ struct Args {
     /// `soak`'s options.
     soak: soak::SoakArgs,
 }
+
+/// How `bench` asks for each open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// Win+Shift+S, injected: the prefix makes Core's warm sessions first.
+    Keys,
+    /// `facet.exe --uri ms-screenclip:///?source=PrintScreen`, as Windows runs it for a
+    /// link (no Default apps setting involved: the harness runs it): Core opens the
+    /// overlay as for PrtScn, with no prefix, so a pause of 15 s or more before it makes a
+    /// cold open (`SNIP_COLD_OPEN_WARM`). Timed from the launch, so `key_to_overlay_ms`
+    /// includes starting that process; `shown_ms` is Core's own time from the request.
+    Uri,
+}
+
+/// The link `--trigger uri` hands to Core: what Windows runs for PrtScn.
+const BENCH_LINK: &str = "ms-screenclip:///?source=PrintScreen";
 
 fn parse_args() -> Result<Args, String> {
     parse_args_from(std::env::args().skip(1))
@@ -168,6 +186,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         gap_seconds: 0,
         prefix_lead_ms: sys::DEFAULT_PREFIX_LEAD.as_millis() as u32,
         grant_foreground: false,
+        trigger: Trigger::Keys,
         full_screen: false,
         snipping_tool: false,
         only: Vec::new(),
@@ -240,6 +259,13 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 args.gap_seconds = value
                     .parse()
                     .map_err(|_| format!("{flag} takes a whole number of seconds"))?;
+            }
+            "--trigger" => {
+                args.trigger = match value.as_str() {
+                    "keys" => Trigger::Keys,
+                    "uri" => Trigger::Uri,
+                    _ => return Err("--trigger takes keys or uri".to_owned()),
+                };
             }
             "--prefix-lead-ms" => {
                 args.prefix_lead_ms = value
@@ -920,6 +946,19 @@ fn e2e(args: &Args) -> Result<bool, String> {
 /// sets it deletes the folder afterwards.
 fn keep_scratch_value(v: Option<&std::ffi::OsStr>) -> bool {
     v.is_some_and(|s| !s.is_empty() && s != "0")
+}
+
+/// The bench's end: the captures go (`Screenshots`, `Recordings`), Facet's logs of the run
+/// stay in `dir`'s `data\logs` for reading afterwards; the next run with the same `--dir`
+/// starts by deleting them.
+fn keep_only_logs(dir: &Path) {
+    for sub in ["Screenshots", "Recordings"] {
+        let _ = std::fs::remove_dir_all(dir.join(sub));
+    }
+    println!(
+        "harness: Facet's logs of the run are in {}",
+        dir.join("data").join("logs").display()
+    );
 }
 
 fn remove_scratch(dir: &Path) {
@@ -2081,7 +2120,7 @@ fn bench(args: &Args) -> Result<bool, String> {
         |_| bench_runs(args),
         || {
             sys::empty_clipboard();
-            remove_scratch(&args.dir);
+            keep_only_logs(&args.dir);
         },
     );
     if let Some(folder) = &real_shots {
@@ -2151,6 +2190,15 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
                 .to_owned(),
         );
     }
+    if args.trigger == Trigger::Uri
+        && (args.snipping_tool || args.full_screen || args.grant_foreground)
+    {
+        return Err(
+            "--trigger uri measures Facet's overlay only (no --tool snipping-tool, \
+             --region full or --grant-foreground)"
+                .to_owned(),
+        );
+    }
     let ctx = Ctx::new(args)?;
     if args.full_screen {
         if args.snipping_tool {
@@ -2190,6 +2238,7 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
     let (mut overlay_ms, mut clipboard_ms, mut missed) = (Vec::new(), Vec::new(), 0u32);
     // Where the open paid for the foreground switch, from snip's own step line.
     let (mut show_windows_ms, mut take_fg_ms, mut refused) = (Vec::new(), Vec::new(), 0u32);
+    let (mut shown_ms, mut cold_warm_ms) = (Vec::new(), Vec::new());
     let lead = Duration::from_millis(u64::from(args.prefix_lead_ms));
     let grant_to = snip
         .as_ref()
@@ -2224,13 +2273,28 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         dda.drain();
         ctx.ready_to_trigger()?;
         let steps_before = ctx.log.count(OVERLAY_SHOWN);
+        let captures_before = ctx.log.count(CAPTURE_SHOWN);
+        let freezes_before = ctx.log.count(FREEZE_TIMING);
         let mut granted = true;
-        let Some(t0) = sys::press_win_shift_s_with(&ctx.clock, lead, || {
-            if let Some(pid) = grant_to {
-                granted = grant_foreground(&ctx, pid);
+        // `--trigger uri`: the launch, reaped once the run is over.
+        let mut launched = None;
+        let t0 = match args.trigger {
+            Trigger::Keys => sys::press_win_shift_s_with(&ctx.clock, lead, || {
+                if let Some(pid) = grant_to {
+                    granted = grant_foreground(&ctx, pid);
+                }
+            })
+            .ok_or("the key press was refused")?,
+            Trigger::Uri => {
+                let mut c = ctx.snip_command();
+                c.args(["--uri", BENCH_LINK]);
+                let t0 = ctx.clock.now();
+                launched = Some(
+                    c.spawn()
+                        .map_err(|e| format!("start {} --uri: {e}", ctx.snip.display()))?,
+                );
+                t0
             }
-        }) else {
-            return Err("the key press was refused".to_owned());
         };
         if !granted {
             refused += 1;
@@ -2298,12 +2362,38 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         let (sw, tf) = steps.unwrap_or_default();
         show_windows_ms.extend(sw);
         take_fg_ms.extend(tf);
+        // Core's own view of the open: its time from the request, and whether the sessions
+        // came from the prefix (`warm_sessions`) or the cold-open warm-up (`cold_*`).
+        let captured = snip.as_ref().and_then(|_| {
+            ctx.log
+                .wait_for_more(CAPTURE_SHOWN, captures_before, Duration::from_secs(1))
+                .ok()
+        });
+        let freeze = snip
+            .as_ref()
+            .and_then(|_| ctx.log.newer_than(FREEZE_TIMING, freezes_before));
+        let field = |l: &Option<String>, k: &str| l.as_deref().and_then(|l| log_number(l, k));
+        let core_shown = field(&captured, "shown_ms");
+        shown_ms.extend(core_shown);
+        let cold_warm = field(&captured, "cold_warm_ms");
+        cold_warm_ms.extend(cold_warm);
         let show = |v: Option<f64>| v.map_or("none".to_owned(), |v| format!("{v:.2}"));
         println!(
-            "run={run} overlay_ms={o:.2} clipboard_ms={} show_windows_ms={} take_foreground_ms={}{}",
+            "run={run} overlay_ms={o:.2} clipboard_ms={} show_windows_ms={} take_foreground_ms={} \
+             shown_ms={} warm_sessions={} cold_sessions={} cold_warm_ms={} freeze_warm={} \
+             freeze_first_frame_ms={}{}",
             c.map_or("timeout".to_owned(), |c| format!("{c:.2}")),
             show(sw),
             show(tf),
+            show(core_shown),
+            field(&captured, "warm_sessions").map_or("none".to_owned(), |n| format!("{n}")),
+            field(&captured, "cold_sessions").map_or("none".to_owned(), |n| format!("{n}")),
+            show(cold_warm),
+            freeze
+                .as_deref()
+                .and_then(|l| log_word(l, "warm"))
+                .unwrap_or("none"),
+            show(field(&freeze, "first_frame_ms")),
             if granted { "" } else { " grant=refused" }
         );
         overlay_ms.push(o);
@@ -2317,17 +2407,25 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
             std::thread::sleep(Duration::from_millis(500));
         }
         clean_screenshots(&ctx.shots);
+        if let Some(mut child) = launched {
+            let _ = child.wait();
+        }
     }
 
     let mut lines = vec![
         header,
         format!(
-            "tool={tool} runs={} monitors={} gap_s={} prefix_lead_ms={} grant_foreground={}",
+            "tool={tool} runs={} monitors={} gap_s={} prefix_lead_ms={} grant_foreground={} \
+             trigger={}",
             args.runs,
             ctx.layout.monitors().len(),
             args.gap_seconds,
             args.prefix_lead_ms,
-            args.grant_foreground
+            args.grant_foreground,
+            match args.trigger {
+                Trigger::Keys => "keys",
+                Trigger::Uri => "uri",
+            }
         ),
     ];
     let stat = |name: &str, v: &[f64]| match median_p95(v) {
@@ -2345,6 +2443,8 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         // places), unlike most real opens (`cargo xtask uselog`).
         lines.push(stat("show_windows_ms", &show_windows_ms));
         lines.push(stat("take_foreground_ms", &take_fg_ms));
+        lines.push(stat("shown_ms", &shown_ms));
+        lines.push(stat("cold_warm_ms", &cold_warm_ms));
         let in_show = take_fg_ms
             .iter()
             .filter(|&&t| t < ACTIVATED_IN_SHOW_MS)
@@ -2372,6 +2472,20 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
     let mut text = lines.join("\n");
     text.push('\n');
     Ok((text, missed == 0))
+}
+
+/// The line Core logs once the overlay is up, with `shown_ms` and where its Duplication
+/// sessions came from (`warm_sessions`, `cold_sessions`, `cold_warm_ms`).
+const CAPTURE_SHOWN: &[&str] = &["capture: overlay shown"];
+
+/// The line Core logs for each monitor's freeze (`warm`, `first_frame_ms`).
+const FREEZE_TIMING: &[&str] = &["overlay freeze timing"];
+
+/// The word after ` key=` in a log line (`warm=true`), if any.
+fn log_word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let at = line.find(&format!(" {key}="))? + key.len() + 2;
+    let rest = &line[at..];
+    Some(&rest[..rest.find([' ', ',']).unwrap_or(rest.len())])
 }
 
 /// A `take_foreground_ms` under this means snip found its overlay in front already: Windows
@@ -2632,6 +2746,22 @@ mod tests {
         assert!(real.grant_foreground);
         assert!(parse(&["--prefix-lead-ms", "2001"]).is_err());
         assert!(parse(&["--prefix-lead-ms", "-5"]).is_err());
+    }
+
+    #[test]
+    fn bench_triggers_with_keys_unless_told_uri() {
+        let parse = |extra: &[&str]| {
+            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
+            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
+        };
+        assert_eq!(parse(&[]).unwrap().trigger, Trigger::Keys);
+        assert_eq!(
+            parse(&["--trigger", "keys"]).unwrap().trigger,
+            Trigger::Keys
+        );
+        assert_eq!(parse(&["--trigger", "uri"]).unwrap().trigger, Trigger::Uri);
+        assert!(parse(&["--trigger", "prtscn"]).is_err());
+        assert!(parse(&["--trigger"]).is_err());
     }
 
     #[test]
