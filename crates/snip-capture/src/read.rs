@@ -299,11 +299,7 @@ fn assemble_split(
     let (w, h) = (size.w as usize, size.h as usize);
     let row = w * 4;
     let total = row.checked_mul(h)?;
-    let covered: usize = parts
-        .iter()
-        .map(|(p, ..)| p.width() as usize * p.height() as usize)
-        .sum();
-    let gaps = covered < w * h;
+    let gaps = leaves_gaps(bounds, parts);
     // The tap's rows, if it has room for them.
     let mut tap = tap;
     let tap_rows = tap
@@ -358,6 +354,13 @@ fn assemble_split(
         Some(Bitmap { size, bgra }),
         colour.load(Ordering::Relaxed) & !ALPHA != 0,
     ))
+}
+
+/// Whether some pixel of `bounds` may be covered by none of `parts`, so rows must be
+/// zeroed before the parts are copied in. Only a single part that is the whole picture
+/// leaves none: summing areas would miss gaps when parts overlap (odd monitor layouts).
+fn leaves_gaps(bounds: Rect, parts: &[Part<'_>]) -> bool {
+    !matches!(parts, [(part, ..)] if *part == bounds)
 }
 
 /// Writes rows `ys` of the picture of `bounds` (counted from its top) from `parts` into
@@ -964,6 +967,21 @@ mod tests {
         assert_eq!(out.pixel(0, 0), Some([10, 20, 7, 255]));
         assert_eq!(out.pixel(5, 2), Some([15, 22, 7, 255]));
         assert_eq!(out.pixel(2, 1), Some([0, 0, 0, 0]), "gap");
+    }
+
+    #[test]
+    fn overlapping_parts_count_as_gaps() {
+        // Two 2x2 parts of a 4x2 selection overlap by a column, so their areas sum to the
+        // whole (8 pixels) while column 3 is covered by neither.
+        let bounds = rect(0, 0, 4, 2);
+        let data = [0u8; 16];
+        let overlapping: [Part<'_>; 2] = [
+            (rect(0, 0, 2, 2), &data[..], 8),
+            (rect(1, 0, 3, 2), &data[..], 8),
+        ];
+        assert!(leaves_gaps(bounds, &overlapping));
+        let whole: [Part<'_>; 1] = [(bounds, &data[..], 16)];
+        assert!(!leaves_gaps(bounds, &whole));
     }
 
     #[test]
