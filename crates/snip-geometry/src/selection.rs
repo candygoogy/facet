@@ -739,6 +739,26 @@ impl Selection {
         true
     }
 
+    /// A press that lit nothing is a click on `zone` (clipped to the virtual bounds), as the
+    /// overlay decided: the release that comes next takes it as a click on a lit zone
+    /// would, wherever the drag's start was snapped. True when it holds it now; only while
+    /// a press in Rectangle mode holds no zone.
+    pub fn hold_zone(&mut self, zone: Rect) -> bool {
+        let Phase::Dragging { anchor, current } = &mut self.phase else {
+            return false;
+        };
+        if self.mode != Mode::Rectangle || self.region.is_some() || self.zone.is_some() {
+            return false;
+        }
+        let Some(zone) = zone.intersect(&self.layout.virtual_bounds()) else {
+            return false;
+        };
+        *anchor = *current;
+        self.zone = Some(zone);
+        self.revision += 1;
+        true
+    }
+
     /// The zone lit in Rectangle mode, held by a press or not.
     pub fn zone(&self) -> Option<Rect> {
         self.zone

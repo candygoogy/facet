@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use snip_capture::Wake;
 use snip_geometry::{Zone, ZoneKind, ZoneTree};
-use snip_settings::RectangleZones;
+use snip_settings::{RectangleZones, ZonesLight};
 
 use super::super::zones::{CRUMB_SHOWS, ZONES_HINT, ZONES_HINT_REST, ZONES_HINT_TIMES, breadcrumb};
 use super::*;
@@ -55,15 +55,37 @@ const ON_BUTTON: Point = Point { x: 250, y: 230 };
 const DESKTOP: u64 = 1;
 
 /// A hidden overlay in Rectangle mode, opened as Core opens it (no window list), with the
-/// stand-in's zones and the setting as `setting`.
+/// stand-in's zones and the setting as `setting`; zones light under every move
+/// ([`ZonesLight::Always`]).
 fn overlay_with_zones(quick_markup: bool, setting: RectangleZones) -> Overlay {
     overlay_with(quick_markup, setting, false)
 }
 
 /// [`overlay_with_zones`], with magnetic edges on when `magnetic` is set.
 fn overlay_with(quick_markup: bool, setting: RectangleZones, magnetic: bool) -> Overlay {
+    overlay_lit(quick_markup, setting, magnetic, ZonesLight::Always)
+}
+
+/// [`overlay_with_zones`] with parts, zones lighting once the pointer settles (the
+/// default).
+fn settled_overlay(quick_markup: bool) -> Overlay {
+    overlay_lit(
+        quick_markup,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+    )
+}
+
+fn overlay_lit(
+    quick_markup: bool,
+    setting: RectangleZones,
+    magnetic: bool,
+    light: ZonesLight,
+) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_magnetic_edges(magnetic);
+    overlay.set_zones_light(light);
     let zone = |rect, kind, control| Zone {
         rect,
         kind,
@@ -354,6 +376,7 @@ fn zone_scroll_hint_shows_on_a_rest_three_times_and_never_after_a_wheel_step() {
 #[test]
 fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_zones_light(ZonesLight::Always);
     let back = rect(100, 100, 900, 600);
     let front = rect(500, 50, 1100, 650);
     let row = rect(150, 200, 850, 260);
@@ -412,6 +435,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
 #[test]
 fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_zones_light(ZonesLight::Always);
     let back = rect(100, 100, 900, 600);
     // Covers x = 300..900 of `back`, leaving only 200/800 (25% < 1/3) uncovered on the left.
     let front = rect(300, 50, 1100, 650);
@@ -478,4 +502,146 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     assert_eq!(lit(&overlay), Some(small_btn));
     assert!(overlay.state.borrow_mut().zone_wheel(120));
     assert_eq!(lit(&overlay), Some(strip));
+}
+
+/// Hover moves along a row from `from`, one every 8 ms (a 125 Hz mouse) from `t0` + `start`
+/// ms, `step` px apart: what lights after each.
+fn glide(
+    overlay: &Overlay,
+    t0: Instant,
+    start: u64,
+    from: Point,
+    step: i32,
+    moves: i32,
+) -> Vec<Option<Rect>> {
+    (0..moves)
+        .map(|i| {
+            let ms = start + 8 * u64::try_from(i).unwrap();
+            let p = at(from.x + step * i, from.y);
+            overlay
+                .state
+                .borrow_mut()
+                .hover_zone_at(p, t0 + Duration::from_millis(ms));
+            lit(overlay)
+        })
+        .collect()
+}
+
+#[test]
+fn zone_settled_lights_nothing_while_travelling_and_lights_once_the_pointer_settles() {
+    let overlay = settled_overlay(false);
+    let t0 = Instant::now();
+    // 4 px a report at 100 % is 500 DIP/s: travelling across the pane and the button.
+    let travel = glide(&overlay, t0, 0, at(160, 230), 4, 25);
+    assert!(travel.iter().all(Option::is_none), "{travel:?}");
+    // 1 px a report (125 DIP/s) on the button: lit once slow (from the fourth slow
+    // report, 32 ms of them) for the dwell (110 ms).
+    let slow = glide(&overlay, t0, 200, at(250, 230), 1, 20);
+    let first = slow.iter().position(Option::is_some);
+    assert_eq!(first, Some(18), "{slow:?}");
+    assert_eq!(slow.last(), Some(&Some(button())));
+    // Away fast (40 px a report): the zone goes as the pointer leaves it, and nothing
+    // else lights on the way.
+    let away = glide(&overlay, t0, 360, at(270, 230), 40, 8);
+    assert_eq!(away[0], Some(button()), "kept while the pointer is in it");
+    assert!(away[1..].iter().all(Option::is_none), "{away:?}");
+    // A rest lights where the pointer stopped (in the window, past the pane), by the
+    // lens's timer alone.
+    let last = t0 + Duration::from_millis(360 + 8 * 7);
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(last + Duration::from_millis(140));
+    assert_eq!(lit(&overlay), Some(window()));
+}
+
+#[test]
+fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_stands() {
+    // Quick markup: a click on an unlit button takes it; a drag from there draws.
+    let overlay = settled_overlay(true);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), None, "not settled yet");
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_up(ON_BUTTON);
+    let (region, strip, _) = selection_and_strip(&overlay);
+    assert_eq!(region, Some(Region::Rect(button())));
+    assert_eq!(strip, Some(button()), "standing, with its toolbar");
+    let overlay = settled_overlay(true);
+    let end = at(400, 400);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_move(end, true);
+    assert_eq!(lit(&overlay), None, "a drag never shows the zone");
+    overlay.state.borrow_mut().on_up(end);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(
+        region,
+        Some(Region::Rect(Rect::from_points(ON_BUTTON, end)))
+    );
+    // Without Quick markup the click would capture at once what never showed: a plain
+    // click, which takes nothing.
+    let mut plain = settled_overlay(false);
+    plain.state.borrow_mut().on_move(ON_BUTTON, false);
+    click_at(&mut plain, ON_BUTTON);
+    assert!(plain.take_result().is_none());
+}
+
+/// The cost of one hover move over zones, as the move handler pays it (the clock read
+/// included): a zigzag across the window, the pane and the button, many rounds, the median
+/// printed; zones lighting under every move, then settled with the pointer travelling
+/// (500 DIP/s and more) and settled with it slow (125 DIP/s, lit once settled). Moves are
+/// 8 ms apart on the pace's clock. A release build only: `cargo nextest run --release -p
+/// snip-core -E 'test(zones_bench_hover_per_move)' --run-ignored only --no-capture`.
+#[test]
+#[ignore = "micro-bench: run in release with --run-ignored only"]
+fn zones_bench_hover_per_move() {
+    let zigzag: Vec<Point> = (0..400)
+        .map(|i| {
+            let t = i % 200;
+            at(110 + t * 4, 110 + (t * 7) % 480)
+        })
+        .collect();
+    let crawl: Vec<Point> = (0..400)
+        .map(|i| {
+            let t = i % 200;
+            at(160 + if t < 100 { t } else { 200 - t }, 230)
+        })
+        .collect();
+    let runs = [
+        ("always", ZonesLight::Always, &zigzag),
+        ("settled, travelling", ZonesLight::Settled, &zigzag),
+        ("settled, slow", ZonesLight::Settled, &crawl),
+    ];
+    let reps = 25;
+    let mut medians = [Vec::new(), Vec::new(), Vec::new()];
+    let overlays: Vec<Overlay> = runs
+        .iter()
+        .map(|(_, light, _)| overlay_lit(false, RectangleZones::Parts, false, *light))
+        .collect();
+    let t0 = Instant::now();
+    let mut tick = 0u64;
+    // Interleaved rounds, so a busy moment of the PC falls on all three alike.
+    for _ in 0..41 {
+        for (k, (_, _, path)) in runs.iter().enumerate() {
+            let mut state = overlays[k].state.borrow_mut();
+            let start = Instant::now();
+            for _ in 0..reps {
+                for &p in path.iter() {
+                    tick += 8;
+                    std::hint::black_box(Instant::now());
+                    let now = t0 + Duration::from_millis(tick);
+                    std::hint::black_box(state.hover_zone_at(std::hint::black_box(p), now));
+                }
+            }
+            medians[k].push(start.elapsed().as_nanos() as f64 / (reps * path.len()) as f64);
+        }
+    }
+    for (k, (name, _, _)) in runs.iter().enumerate() {
+        let m = &mut medians[k];
+        m.sort_by(f64::total_cmp);
+        eprintln!(
+            "zones hover, {name}: median {:.1} ns/move (p10 {:.1}, p90 {:.1})",
+            m[20], m[4], m[36]
+        );
+    }
 }

@@ -13,6 +13,7 @@ use gpui::{
 };
 use snip_settings::{
     ImageFormat, MagnifierMode, ModeName, PickerCopyFormat, RectangleZones, Settings, StartTool,
+    ZonesLight,
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -154,24 +155,47 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .icon(SNAP_BORDERS_GLYPH)
         .description("Snap edges to nearby borders; hold Ctrl to place by hand")
         .into_any_element(),
-        SettingsCard::new(
-            "screenshots.rectangle_zones.card",
-            "Pick windows and parts with a click",
-        )
-        .icon(glyph::MOUSE)
-        .description("In Rectangle mode, click what is lit under the pointer; drag to draw")
-        .child(select_control(
-            model,
-            "screenshots.rectangle_zones",
-            "Pick windows and parts with a click",
-            &RECTANGLE_ZONES,
-            sh.rectangle_zones,
-            |s, v| s.screenshots.rectangle_zones = v,
-            None,
-            None,
-            false,
-        ))
-        .into_any_element(),
+        CardGroup::new()
+            .row(
+                SettingsCard::new(
+                    "screenshots.rectangle_zones.card",
+                    "Pick windows and parts with a click",
+                )
+                .icon(glyph::MOUSE)
+                .description("In Rectangle mode, click what is lit under the pointer; drag to draw")
+                .child(select_control(
+                    model,
+                    "screenshots.rectangle_zones",
+                    "Pick windows and parts with a click",
+                    &RECTANGLE_ZONES,
+                    sh.rectangle_zones,
+                    |s, v| s.screenshots.rectangle_zones = v,
+                    None,
+                    None,
+                    false,
+                )),
+            )
+            // With zones off there is nothing to light: the row folds away.
+            .row_if(
+                switch_card(
+                    model,
+                    "screenshots.zones_light",
+                    "Light only where the pointer stops",
+                    |s| s.screenshots.zones_light == ZonesLight::Settled,
+                    |s, v| {
+                        s.screenshots.zones_light = if v {
+                            ZonesLight::Settled
+                        } else {
+                            ZonesLight::Always
+                        }
+                    },
+                    cx,
+                )
+                .dependent()
+                .description("Nothing lights while the pointer travels"),
+                sh.rectangle_zones != RectangleZones::Off,
+            )
+            .into_any_element(),
         SettingsCard::new("screenshots.start_tool.card", "Start with")
             .icon(glyph::SLIDERS)
             .description("Default tool in quick mark-up and the editor")

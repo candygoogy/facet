@@ -4641,6 +4641,7 @@ impl App {
         overlay.set_magnifier_hint_shown(s.magnifier_hint_shown);
         overlay.set_magnetic_edges(s.magnetic_edges);
         overlay.set_rectangle_zones(s.rectangle_zones);
+        overlay.set_zones_light(s.zones_light);
         overlay.set_pins(s.pins);
         overlay.set_zones_hint_shown(s.zones_hint_shown);
         overlay.set_text(t.enabled, self.mailbox.text_sink());

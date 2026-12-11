@@ -11,6 +11,15 @@
 //! the overlay's hint ([`State::show_hint`]): WinUI's ToolTip look and fade, one at a time,
 //! gone on a press or a key, and they fade out where no zone is lit (over the bars, with
 //! Ctrl, on bare desktop).
+//!
+//! With `[screenshots] zones_light = "settled"` (the default) a zone lights only once the
+//! pointer settles, by the lens's own measure ([`Pace`]): under
+//! [`super::loupe::SLOW_DIP_S`] for [`super::loupe::DWELL`], or
+//! [`super::loupe::REST_DWELL`] with no move. Travelling lights nothing; a zone lit stays
+//! while the pointer is in it, and goes once it leaves, until the pointer settles again.
+//! A press before anything is lit takes the zone under it on a click when the selection
+//! then stands (Quick markup), unseen; a drag never shows one. `"always"` lights the zone
+//! under every move.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -22,10 +31,11 @@ use snip_geometry::{
     MIN_DRAG_PX, Mode, OccludeScratch, Point, Rect, WindowInfo, Zone, ZoneKind, ZoneLevel,
     ZoneTree, collapse_chain, occlude_rect_at, occlude_rects, zone_large_enough,
 };
-use snip_settings::{MagnifierMode, RectangleZones};
+use snip_settings::{MagnifierMode, RectangleZones, ZonesLight};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use super::loupe::Pace;
 use super::{HINT_SHOWS, Press, Session, State, over_controls};
 
 /// Posted to the first window by a zone worker: something new came in
@@ -153,6 +163,12 @@ pub(super) struct ZoneHover {
     rest: Option<(Point, Instant)>,
     /// The hint about the wheel showed in this capture ([`ZONES_HINT`]).
     hint_shown: bool,
+    /// The pointer's pace with no button held, for [`ZonesLight::Settled`]: a zone lights
+    /// only while it reads settled.
+    pace: Pace,
+    /// A press with nothing lit, where a click leaves a standing selection: the zone under
+    /// it, never shown; a release before the press is a drag takes it.
+    unseen: Option<Rect>,
 }
 
 /// Room made at the session's start in [`ZoneHover`]'s buffers: levels of a chain, windows
@@ -172,6 +188,7 @@ impl ZoneHover {
         self.occlude_cache.reserve(OCCLUDE_CACHE_ROOM);
         self.occlude_rects.reserve(OCCLUDE_CACHE_ROOM);
         self.occlude_scratch.reserve();
+        self.pace.reserve();
     }
 
     /// Clears cached occlusion results while keeping allocated capacity for the session.
@@ -381,19 +398,62 @@ impl State {
         if s.press.is_some() {
             return false;
         }
-        let zone = self.zone_at(p);
+        self.hover_zone_at(p, Instant::now())
+    }
+
+    /// [`State::hover_zone`] with no button held, the move at `now`.
+    pub(super) fn hover_zone_at(&mut self, p: Point, now: Instant) -> bool {
+        if self.zones_light == ZonesLight::Always {
+            let zone = self.zone_at(p);
+            return self.light_zone(zone, p, now);
+        }
+        // Settled: the pace takes the move (nothing before the provider's session, which
+        // also makes room for it); a zone lights only while it reads settled.
+        let scale = self.layout.nearest(p).scale_percent;
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        if !s.zones.began {
+            return false;
+        }
+        s.zones.pace.sample(p, scale, now);
+        let settled = s.zones.pace.shown();
+        let zone = self.settled_zone(p, settled);
+        let changed = self.light_zone(zone, p, now);
+        if !settled {
+            self.arm_lens_timer(now);
+        }
+        changed
+    }
+
+    /// The zone the pointer at `p` lights with [`ZonesLight::Settled`]: when `settled`, the
+    /// one under it as [`State::zone_at`] finds it; otherwise nothing new, only the zone
+    /// already lit while the pointer is still in it (the window under the pointer is still
+    /// hit, so its zones are asked for before it settles there).
+    fn settled_zone(&mut self, p: Point, settled: bool) -> Option<Rect> {
+        if settled {
+            return self.zone_at(p);
+        }
+        self.zone_hit(p)?;
+        let s = self.session.as_ref()?;
+        s.selection.zone().filter(|z| z.contains(p))
+    }
+
+    /// Lights `zone` (or none) for the pointer at `p` at `now`; true when that changed what
+    /// shows. The wheel's hint follows the rest; the breadcrumb goes where nothing is lit.
+    fn light_zone(&mut self, zone: Option<Rect>, p: Point, now: Instant) -> bool {
         let Some(s) = &mut self.session else {
             return false;
         };
         if s.zones.rest.is_none_or(|(at, _)| at != p) {
-            s.zones.rest = Some((p, Instant::now()));
+            s.zones.rest = Some((p, now));
         }
         let changed = s.selection.set_zone(zone);
         if zone.is_none() && zones_hint_shows(s) {
             self.end_hint(true);
         }
         if self.zones_hint_due().is_some() {
-            self.arm_lens_timer(Instant::now());
+            self.arm_lens_timer(now);
         }
         changed
     }
@@ -408,7 +468,7 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
-        if s.press != Some(Press::Selection) || s.selection.zone().is_none() {
+        if s.press != Some(Press::Selection) {
             return false;
         }
         let at = s.zones.press_at;
@@ -416,7 +476,15 @@ impl State {
             at.x.abs_diff(p.x) >= MIN_DRAG_PX.unsigned_abs()
                 || at.y.abs_diff(p.y) >= MIN_DRAG_PX.unsigned_abs()
         });
-        if !far {
+        // An unseen zone is let go as quietly as it was taken: nothing showed.
+        if s.zones.unseen.is_some() {
+            if far {
+                s.zones.unseen = None;
+                s.zones.press_at = None;
+            }
+            return false;
+        }
+        if s.selection.zone().is_none() || !far {
             return false;
         }
         s.zones.press_at = None;
@@ -430,6 +498,32 @@ impl State {
             return false;
         };
         s.selection.release_zone(anchor)
+    }
+
+    /// When a zone lights under a pointer that has come to rest, if it rests till then
+    /// ([`ZonesLight::Settled`]): the pace's dwell, while zones may show, no button is held
+    /// and the pace does not read settled yet.
+    pub(super) fn zones_light_due(&self) -> Option<Instant> {
+        if self.zones_light != ZonesLight::Settled {
+            return None;
+        }
+        let s = self.session.as_ref()?;
+        if s.press.is_some() || !self.zones_on(s) {
+            return None;
+        }
+        s.zones.pace.due()
+    }
+
+    /// The lens's timer at `now` found the zones' dwell due: once the pace reads settled,
+    /// the zone under the resting pointer lights.
+    pub(super) fn settle_zone(&mut self, now: Instant) {
+        let Some(s) = &mut self.session else { return };
+        let Some((p, _)) = s.zones.rest else { return };
+        if !s.zones.pace.tick(now) {
+            return;
+        }
+        let zone = self.zone_at(p);
+        self.light_zone(zone, p, now);
     }
 
     /// When the hint about the wheel is due, if the pointer rests till then: while it has
@@ -480,14 +574,16 @@ impl State {
         self.show_hint_runs(Cow::Owned(text), Some(bold), p, CRUMB_SHOWS);
     }
 
-    /// The zone the pointer at `p` lights, or none: the smallest of the chain under it, or
-    /// the wheel's level. Nothing over the bars, with the menu open or with Ctrl held, and
-    /// then the wheel's level starts over.
-    fn zone_at(&mut self, p: Point) -> Option<Rect> {
+    /// The window under the pointer at `p` that may light a zone, as `(index in the list,
+    /// id, bounds)`, or none: nothing over the bars, with the menu open or with Ctrl held
+    /// (then the wheel's level starts over), on bare desktop or over the overlay's own
+    /// windows. When the hit window changes, the windows above it that cover it are taken
+    /// again ([`ZoneHover::occluders`]) and its zones are asked for; a move within the
+    /// same window does neither.
+    fn zone_hit(&mut self, p: Point) -> Option<(usize, u64, Rect)> {
         let s = self.session.as_ref()?;
         let shows =
             self.zones_on(s) && !s.bar.menu_open() && !over_controls(s, p) && !self.ctrl_by_hand(s);
-        let monitor = self.layout.monitor_at(p).map(|m| m.bounds);
         let s = self.session.as_mut()?;
         if !shows {
             s.zones.level.reset();
@@ -527,7 +623,8 @@ impl State {
             return None;
         };
         // The windows above the hit one that overlap it trim its zones; taken again only
-        // when the hit window (or the list) changed.
+        // when the hit window (or the list) changed, and its zones are asked for then (a
+        // request again for the same window and frame changes nothing).
         if s.zones.occluders_for != Some((win_idx, id, bounds)) {
             s.zones.occluders.clear();
             s.zones.occluders.extend(
@@ -541,8 +638,18 @@ impl State {
                     .map(|w| w.bounds),
             );
             s.zones.occluders_for = Some((win_idx, id, bounds));
+            src.request(id, bounds, parts);
         }
-        src.request(id, bounds, parts);
+        Some((win_idx, id, bounds))
+    }
+
+    /// The zone the pointer at `p` lights, or none: the smallest of the chain under it, or
+    /// the wheel's level, in the window [`State::zone_hit`] finds.
+    fn zone_at(&mut self, p: Point) -> Option<Rect> {
+        let (_, id, bounds) = self.zone_hit(p)?;
+        let monitor = self.layout.monitor_at(p).map(|m| m.bounds);
+        let s = self.session.as_mut()?;
+        let src = self.zone_source.as_ref()?;
         match src.get(id) {
             Some(tree) => tree.chain_into(p, &mut s.zones.raw_chain),
             None => {
@@ -593,10 +700,31 @@ impl State {
         }
     }
 
-    /// A press went down at `p` on the selection: a lit zone is held for a click.
+    /// A press went down at `p` on the selection: a lit zone is held for a click. With
+    /// [`ZonesLight::Settled`] and nothing lit yet, where a click leaves a standing
+    /// selection (Quick markup), the zone under the press is remembered unseen for the
+    /// click instead ([`State::take_unseen_zone`]); otherwise the press is a plain one.
     pub(super) fn press_zone(&mut self, p: Point) {
-        if let Some(s) = &mut self.session {
-            s.zones.press_at = s.selection.zone().is_some().then_some(p);
+        let Some(s) = &mut self.session else { return };
+        s.zones.unseen = None;
+        let lit = s.selection.zone().is_some();
+        let unseen = !lit && self.zones_light == ZonesLight::Settled && s.keeps_selection();
+        let zone = if unseen { self.zone_at(p) } else { None };
+        let Some(s) = &mut self.session else { return };
+        s.zones.unseen = zone;
+        s.zones.press_at = (lit || zone.is_some()).then_some(p);
+    }
+
+    /// The release of a press that remembered an unseen zone, not let go since: the
+    /// selection takes it as a click on a lit zone ([`Selection::hold_zone`]).
+    pub(super) fn take_unseen_zone(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(zone) = s.zones.unseen.take() else {
+            return;
+        };
+        s.zones.press_at = None;
+        if s.press == Some(Press::Selection) {
+            s.selection.hold_zone(zone);
         }
     }
 

@@ -29,7 +29,7 @@ use snip_render::{
     SnapGuides, TIP, Target, Tooltip, capture_bar, dim_for_theme, extractor_bar, prepare_flyout,
     prepare_overlay_with, warm_up,
 };
-use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones};
+use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones, ZonesLight};
 use snip_text::QR_TEXT_COPIED;
 use snip_win::{MovePoint, OverlayKey, PriorityBoost, WinError};
 
@@ -2124,6 +2124,9 @@ struct State {
     /// What a hover in Rectangle mode lights (`[screenshots] rectangle_zones`), for the next
     /// capture.
     rectangle_zones: RectangleZones,
+    /// When a zone lights in Rectangle mode (`[screenshots] zones_light`), for the next
+    /// capture.
+    zones_light: ZonesLight,
     /// Pin to screen (`[screenshots] pins`), for the next capture: Quick markup's Pin
     /// button and Ctrl+T.
     pins: bool,
@@ -2375,6 +2378,7 @@ impl Overlay {
             unified_overlay: false,
             magnetic_edges: false,
             rectangle_zones: RectangleZones::Parts,
+            zones_light: ZonesLight::Settled,
             pins: true,
             zone_source: None,
             zones_hint_shown: 0,
@@ -2952,6 +2956,12 @@ impl Overlay {
     /// rectangle_zones`), for the next capture.
     pub fn set_rectangle_zones(&mut self, zones: RectangleZones) {
         self.state.borrow_mut().rectangle_zones = zones;
+    }
+
+    /// When a zone lights in Rectangle mode (`[screenshots] zones_light`), for the next
+    /// capture.
+    pub fn set_zones_light(&mut self, light: ZonesLight) {
+        self.state.borrow_mut().zones_light = light;
     }
 
     /// Pin to screen (`[screenshots] pins`), for the next capture: off, Quick markup has no
@@ -6701,8 +6711,10 @@ impl State {
             let time = (self.message_time)();
             self.add_ink(MovePoint { at: p, time }, false);
         }
-        // A release past the drag threshold from a press on a lit zone is a drag.
+        // A release past the drag threshold from a press on a lit zone is a drag; within
+        // it, a zone remembered unseen at the press is taken as a lit one would be.
         self.let_go_zone(p);
+        self.take_unseen_zone();
         let Some(s) = &mut self.session else { return };
         s.ink = None;
         let press = s.press.take();

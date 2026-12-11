@@ -198,6 +198,9 @@ pub struct Screenshots {
     /// What a hover in Rectangle mode lights and a click takes: windows, their child windows
     /// and UI Automation parts (the default), windows and child windows only, or nothing.
     pub rectangle_zones: RectangleZones,
+    /// When a zone lights in Rectangle mode: once the pointer settles on it (the default),
+    /// or under every move, also while the pointer only travels.
+    pub zones_light: ZonesLight,
     /// How many times the overlay has shown its "Scroll to pick a larger or smaller part"
     /// hint over a zone with levels; it stops at 3, and sets 3 once the wheel has stepped a
     /// level. Default 0. Not in the Settings window.
@@ -236,6 +239,7 @@ impl Default for Screenshots {
             unified_overlay: false,
             magnetic_edges: false,
             rectangle_zones: RectangleZones::Parts,
+            zones_light: ZonesLight::Settled,
             zones_hint_shown: 0,
             pin_hint_shown: 0,
             pins: true,
@@ -486,6 +490,47 @@ impl<'de> Deserialize<'de> for RectangleZones {
                     "windows" => RectangleZones::Windows,
                     "off" => RectangleZones::Off,
                     _ => RectangleZones::Parts,
+                })
+            }
+        }
+        d.deserialize_str(Visitor)
+    }
+}
+
+/// When a zone lights in Rectangle mode, written `settled` or `always`.
+///
+/// An unknown word reads as the default, so a file from a later version still opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ZonesLight {
+    /// Once the pointer slows down on it or rests: travelling lights nothing.
+    #[default]
+    Settled,
+    /// Under every move, the pointer travelling or not.
+    Always,
+}
+
+impl ZonesLight {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ZonesLight::Settled => "settled",
+            ZonesLight::Always => "always",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ZonesLight {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ZonesLight;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("`settled` or `always`")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<ZonesLight, E> {
+                Ok(match v {
+                    "always" => ZonesLight::Always,
+                    _ => ZonesLight::Settled,
                 })
             }
         }
@@ -1261,6 +1306,26 @@ mod tests {
         }
         let unknown = parse("[screenshots]\nrectangle_zones = \"elements\"\n").unwrap();
         assert_eq!(unknown.screenshots.rectangle_zones, RectangleZones::Parts);
+    }
+
+    #[test]
+    fn zones_light_defaults_to_settled_round_trips_and_reads_unknown_words_as_default() {
+        assert_eq!(
+            parse("").unwrap().screenshots.zones_light,
+            ZonesLight::Settled
+        );
+        for light in [ZonesLight::Settled, ZonesLight::Always] {
+            let mut s = Settings::default();
+            s.screenshots.zones_light = light;
+            let text = to_toml(&s);
+            assert!(
+                text.contains(&format!("zones_light = \"{}\"", light.as_str())),
+                "{text}"
+            );
+            assert_eq!(parse(&text), Ok(s));
+        }
+        let unknown = parse("[screenshots]\nzones_light = \"dwell\"\n").unwrap();
+        assert_eq!(unknown.screenshots.zones_light, ZonesLight::Settled);
     }
 }
 

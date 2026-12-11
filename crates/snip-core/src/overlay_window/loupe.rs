@@ -119,6 +119,13 @@ impl Pace {
         self.shown
     }
 
+    /// Makes room for every position it keeps, once, so no later sample allocates: the
+    /// buffer then works as a fixed ring of [`KEEP`] positions.
+    pub(super) fn reserve(&mut self) {
+        self.samples
+            .reserve(KEEP.saturating_sub(self.samples.len()));
+    }
+
     /// The pointer at `at` (physical pixels, on a monitor at `scale_percent`) at `now`.
     pub(super) fn sample(&mut self, at: Point, scale_percent: u32, now: Instant) {
         let step_dip = self
@@ -701,7 +708,8 @@ impl State {
     /// When something about the lens is next due at `now`: *Auto*'s pace showing it after a
     /// rest, Ctrl's hold showing it, a nudge's linger ending, the hint about Ctrl showing,
     /// or Ctrl read again over an overlay without the focus; or the hint about the wheel
-    /// over zones showing ([`State::zones_hint_due`]). `None` for nothing.
+    /// over zones showing ([`State::zones_hint_due`]), or a zone lighting under a pointer
+    /// that came to rest ([`State::zones_light_due`]). `None` for nothing.
     pub(super) fn lens_due(&self, now: Instant) -> Option<Instant> {
         let s = self.session.as_ref()?;
         let paced = match self.selection_magnifier {
@@ -719,6 +727,7 @@ impl State {
             self.hint_due(),
             poll,
             self.zones_hint_due(),
+            self.zones_light_due(),
         ]
         .into_iter()
         .flatten()
@@ -754,6 +763,9 @@ impl State {
         }
         if self.hint_due().is_some_and(|due| now >= due) {
             self.show_ctrl_hint();
+        }
+        if self.zones_light_due().is_some_and(|due| now >= due) {
+            self.settle_zone(now);
         }
         if self.zones_hint_due().is_some_and(|due| now >= due) {
             self.show_zones_hint();
