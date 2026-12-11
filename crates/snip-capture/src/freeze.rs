@@ -130,6 +130,9 @@ pub struct FreezeTiming {
     pub first_frame: Option<Duration>,
     /// Copying Desktop Duplication's frame into the kept texture (and converting HDR).
     pub copy: Option<Duration>,
+    /// The frame was copied into a texture made ahead with the session
+    /// ([`WarmDuplication::make_pictures`]).
+    pub picture_ahead: bool,
     /// Desktop Duplication's frame was HDR (half-float) and converted to normal colours.
     pub hdr: bool,
     /// Graphics Capture, whole, when it ran here rather than on the worker.
@@ -626,10 +629,10 @@ fn freeze_methods(
         owns_context: true,
     };
     // Sessions made on another device (the renderer was made again since) are no use.
-    let mut warm: WarmSet<IDXGIOutputDuplication> = warm
-        .filter(|w| w.device == *device)
-        .map(|w| w.sessions)
-        .unwrap_or_default();
+    let (mut warm, mut pictures): (WarmSet<IDXGIOutputDuplication>, WarmSet<ID3D11Texture2D>) =
+        warm.filter(|w| w.device == *device)
+            .map(|w| (w.sessions, w.pictures))
+            .unwrap_or_default();
     let mut outputs: Option<Vec<(HMONITOR, IDXGIOutput)>> = None;
     let find_output = |outputs: &mut Option<Vec<(HMONITOR, IDXGIOutput)>>,
                        handle: HMONITOR|
@@ -679,7 +682,8 @@ fn freeze_methods(
             let shot = match method {
                 Method::Duplication => {
                     if let Some(session) = made_ahead.take() {
-                        match first_frame(&gpu, &session, &screen, m.bounds, &mut timing) {
+                        let picture = pictures.take(screen.handle.0 as isize, m.bounds);
+                        match first_frame(&gpu, &session, &screen, m.bounds, &mut timing, picture) {
                             Ok(shot) => {
                                 timing.warm = true;
                                 Ok(shot)
@@ -1032,16 +1036,18 @@ fn duplicate_once(
     let session = unsafe { output.DuplicateOutput1(gpu.device, 0, &DUPLICATION_FORMATS) }
         .map_err(|e| capture_error("DuplicateOutput1", &e));
     add(&mut timing.session, started.elapsed());
-    first_frame(gpu, &session?, screen, bounds, timing)
+    first_frame(gpu, &session?, screen, bounds, timing, None)
 }
 
-/// The first frame of `session` with a desktop image, copied into a texture of our own.
+/// The first frame of `session` with a desktop image, copied into a texture of our own
+/// (`picture` when it was made ahead and fits).
 fn first_frame(
     gpu: &Gpu<'_>,
     session: &IDXGIOutputDuplication,
     screen: &Screen,
     bounds: Rect,
     timing: &mut FreezeTiming,
+    mut picture: Option<ID3D11Texture2D>,
 ) -> Result<Shot, CaptureError> {
     let started = Instant::now();
     // SAFETY: a plain getter on a valid session.
@@ -1091,8 +1097,10 @@ fn first_frame(
                     .map_err(|e| capture_error("desktop frame texture", &e))?;
                 // `keep` has queued and sent its copy of the frame before `_held` releases it.
                 let copying = Instant::now();
-                let shot = keep(gpu, &texture, screen, bounds, keep_waits());
+                let ahead = picture.is_some();
+                let shot = keep(gpu, &texture, screen, bounds, keep_waits(), &mut picture);
                 add(&mut timing.copy, copying.elapsed());
+                timing.picture_ahead = ahead && picture.is_none();
                 let mut shot = shot?;
                 timing.hdr = shot.hdr;
                 shot.pointer = Some(pointer);
@@ -1283,7 +1291,7 @@ fn first_capture_frame(
             // Waited for, as before: the frame pool's surface is used again once the frame is
             // closed, and Graphics Capture mostly runs on the worker, off the way to showing
             // the overlay.
-            let shot = texture.and_then(|t| keep(gpu, &t, screen, bounds, true));
+            let shot = texture.and_then(|t| keep(gpu, &t, screen, bounds, true, &mut None));
             let _ = frame.Close();
             return shot.map(|shot| Shot {
                 cursor_drawn,
@@ -1466,12 +1474,16 @@ fn blit(gpu: &Gpu<'_>, screen: HDC, bounds: Rect) -> Result<Shot, CaptureError> 
 /// across processes. The same holds for an HDR frame converted on the graphics card; only the
 /// CPU fallback for HDR waits, as the CPU reads the pixels. [`KEEP_WAIT_VAR`] brings the wait
 /// back.
+///
+/// A normal-colour frame goes into `ahead` (taken) when that texture was made ahead for it
+/// ([`WarmDuplication::make_pictures`]) and fits, else into a new one.
 fn keep(
     gpu: &Gpu<'_>,
     src: &ID3D11Texture2D,
     screen: &Screen,
     bounds: Rect,
     wait: bool,
+    ahead: &mut Option<ID3D11Texture2D>,
 ) -> Result<Shot, CaptureError> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc` is a valid out pointer.
@@ -1481,7 +1493,10 @@ fn keep(
         return Err(CaptureError::Unsupported);
     }
     if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
-        let texture = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)?;
+        let texture = match ahead.take_if(|t| fits(t, w, h)) {
+            Some(t) => t,
+            None => gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)?,
+        };
         // SAFETY: both textures are on our device, of the same size and format.
         unsafe {
             gpu.context
@@ -1643,6 +1658,15 @@ pub(crate) fn forget_sdr_white_levels() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
+}
+
+/// Whether `t` is a normal-colour picture of `w` x `h` the overlay can show.
+fn fits(t: &ID3D11Texture2D, w: u32, h: u32) -> bool {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` is a valid out pointer.
+    unsafe { t.GetDesc(&mut desc) };
+    (desc.Width, desc.Height, desc.Format) == (w, h, DXGI_FORMAT_B8G8R8A8_UNORM)
+        && desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0
 }
 
 /// Releases cached GPU HDR conversion buffers when idle so zero VRAM stays resident.
@@ -2104,6 +2128,63 @@ mod tests {
     use super::*;
 
     use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
+
+    /// A frame goes into the texture made ahead for it when that one fits; one that does not
+    /// fit is left as it was and the frame goes into a new texture.
+    #[test]
+    fn a_frame_goes_into_the_picture_made_ahead_when_it_fits() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+        let (mut device, mut context) = (None, None);
+        // SAFETY: plain device creation; the out pointers are live locals.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .unwrap();
+        let (device, context) = (device.unwrap(), context.unwrap());
+        let gpu = Gpu {
+            device: &device,
+            context: &context,
+            owns_context: true,
+        };
+        let new = |w, h| {
+            gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)
+                .unwrap()
+        };
+        let screen = Screen {
+            handle: HMONITOR::default(),
+            device: [0; 32],
+        };
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 32,
+        };
+        let src = new(64, 32);
+        let mut ahead = Some(new(64, 32));
+        let made = ahead.as_ref().map(Interface::as_raw);
+        let shot = keep(&gpu, &src, &screen, bounds, true, &mut ahead).unwrap();
+        assert!(ahead.is_none());
+        assert_eq!(Some(shot.texture.as_raw()), made);
+        let mut other = Some(new(32, 32));
+        let shot = keep(&gpu, &src, &screen, bounds, true, &mut other).unwrap();
+        let other = other.expect("left as it was");
+        assert_ne!(shot.texture.as_raw(), other.as_raw());
+        assert!(fits(&shot.texture, 64, 32));
+    }
 
     #[test]
     fn pointer_only_frames_have_no_desktop_image() {

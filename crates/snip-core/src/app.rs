@@ -2260,9 +2260,13 @@ impl App {
         let made = self.warm.on_held(allowed, Instant::now(), || {
             let layout = snip_win::monitors().ok()?;
             let device = overlay.as_mut()?.device().ok()?;
-            let warm = WarmDuplication::make(&device, &layout);
+            let mut warm = WarmDuplication::make(&device, &layout);
+            // The textures their frames go into, too: the first frame need not wait for a new
+            // texture's first use on the graphics card.
+            let pictures = warm.make_pictures(&layout);
             info!(
                 sessions = warm.len(),
+                pictures,
                 monitors = layout.monitors().len(),
                 made_ms = snip_capture::ms(warm.took()),
                 "warm-up: duplication sessions made ahead"
@@ -7111,6 +7115,7 @@ fn log_freeze_timing(monitor: usize, t: FreezeTiming) {
         session_ms = ms(t.session),
         first_frame_ms = ms(t.first_frame),
         copy_ms = ms(t.copy),
+        picture_ahead = t.picture_ahead,
         hdr = t.hdr,
         graphics_capture_ms = ms(t.graphics_capture),
         screen_copy_ms = ms(t.screen_copy),
