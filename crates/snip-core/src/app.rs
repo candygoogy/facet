@@ -40,8 +40,8 @@ use snip_capture::{
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
 use snip_output::{Kind, LocalTime, SaveOutcome, file_name, unique_path};
-use snip_render::window::Toast;
 use snip_render::window::transient::{HostSlot, primary_work_area};
+use snip_render::window::{ShowSteps, StagedToast, Toast};
 use snip_render::{
     Flattening, PreviewAction, PreviewNote, Renderer, ToastSays, TrayItem, flatten,
     start_flatten_parts,
@@ -1550,6 +1550,9 @@ struct Delivery {
     copy_ms: Option<f64>,
     /// When the toast started to show, and how long showing it took.
     toast: Option<(f64, f64)>,
+    /// The toast's show in steps, and whether it was staged while the copy ran
+    /// ([`App::stage_toast`]): then only `show_ms` came after the clipboard's answer.
+    toast_steps: Option<(ShowSteps, bool)>,
     card: Option<(f64, f64)>,
     over_fade: bool,
 }
@@ -1561,12 +1564,23 @@ impl Delivery {
             copy_ms = self.copy_ms,
             toast_at_ms = self.toast.map(|t| t.0),
             toast_ms = self.toast.map(|t| t.1),
+            toast_place_ms = self.toast_steps.map(|s| s.0.place_ms),
+            toast_paint_ms = self.toast_steps.map(|s| s.0.paint_ms),
+            toast_show_ms = self.toast_steps.map(|s| s.0.show_ms),
+            toast_staged = self.toast_steps.map(|s| s.1),
             card_at_ms = self.card.map(|c| c.0),
             card_ms = self.card.map(|c| c.1),
             over_fade = self.over_fade,
             "capture: after confirm"
         );
     }
+}
+
+/// `SNIP_TOAST_STAGE=0` (read once): a screenshot's toast is placed and painted when the
+/// clipboard answers, as before, rather than while the copy runs ([`App::stage_toast`]).
+fn toast_stage_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::warm::switch_on(std::env::var("SNIP_TOAST_STAGE").ok().as_deref()))
 }
 
 /// What the last capture still shows once the copy has answered ([`next_show`]).
@@ -1578,6 +1592,8 @@ struct Waiting {
     /// The corner card, as [`App::show_card`] decides.
     card: bool,
     timing: Option<Delivery>,
+    /// The toast of capture `.0`, made ready while its copy runs ([`App::stage_toast`]).
+    staged: Option<(u64, StagedToast)>,
 }
 
 /// Whether the "copied" toast shows: only when the picture is on the clipboard, and
@@ -3009,11 +3025,19 @@ impl App {
         }
         match next {
             Some(Show::Toast) => {
+                let mut staged = false;
                 if let Some((area, says)) = self.waiting.toast.take() {
-                    self.show_toast(area, says);
+                    match self.take_staged_toast(area, says) {
+                        Some(s) => {
+                            self.toast = Some(s.show());
+                            staged = true;
+                        }
+                        None => self.show_toast(area, says),
+                    }
                 }
                 if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
                     d.toast = self.toast.is_some().then(|| (at, ms_since(started)));
+                    d.toast_steps = self.toast.as_ref().map(|t| (t.show_steps(), staged));
                 }
             }
             Some(Show::Card) => {
@@ -3024,7 +3048,7 @@ impl App {
                 }
                 self.forget_finished_capture();
             }
-            None => {}
+            None => self.stage_toast(),
         }
         if self.waiting.toast.is_none()
             && !self.waiting.card
@@ -3033,6 +3057,56 @@ impl App {
         {
             d.log();
         }
+    }
+
+    /// While a screenshot's copy runs and the overlay no longer needs the UI thread, makes
+    /// its "copied" toast ready to show (placed, painted and presented, hidden: [`Toast::stage`]),
+    /// so the clipboard's answer only shows the window. Only when no toast shows (one that
+    /// does may take the new one's place: [`Toast::show`]). `SNIP_TOAST_STAGE=0` turns it
+    /// off ([`toast_stage_on`]). A staged toast no longer wanted (another capture, a failed
+    /// copy, a different text) goes back to its slot, hidden.
+    fn stage_toast(&mut self) {
+        let capture = self.waiting.timing.as_ref().map(|d| d.capture);
+        let wanted = self.waiting.toast.zip(capture);
+        if let Some((id, s)) = &self.waiting.staged
+            && wanted.is_none_or(|((area, says), c)| c != *id || !s.is_for(area, says))
+        {
+            self.waiting.staged = None;
+        }
+        let Some(((area, says), id)) = wanted else {
+            return;
+        };
+        let busy = self
+            .overlay
+            .as_ref()
+            .is_none_or(|o| o.is_open() || o.exit_needs_frames());
+        if self.waiting.staged.is_some()
+            || !matches!(says, ToastSays::Copied | ToastSays::CopiedAndSaved)
+            || busy
+            || !self.stage.holds_windows()
+            || self.toast.is_some()
+            || !toast_stage_on()
+        {
+            return;
+        }
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if overlay.device().is_err() {
+            return;
+        }
+        match Toast::stage(&overlay.renderer(), &self.toast_slot, area, says) {
+            Ok(s) => self.waiting.staged = Some((id, s)),
+            Err(e) => warn!("toast: cannot make it ready ahead: {e}"),
+        }
+    }
+
+    /// The staged toast ([`App::stage_toast`]) if it is the one to show now for `area`
+    /// saying `says` and no toast shows; any other staged one goes.
+    fn take_staged_toast(&mut self, area: Rect, says: ToastSays) -> Option<StagedToast> {
+        let capture = self.waiting.timing.as_ref().map(|d| d.capture);
+        let (id, s) = self.waiting.staged.take()?;
+        (capture == Some(id) && s.is_for(area, says) && self.toast.is_none()).then_some(s)
     }
 
     /// Makes the toast's and the card's windows ahead of their first use: made on the spot,
@@ -4935,6 +5009,7 @@ impl App {
             read_ms: None,
             copy_ms: None,
             toast: None,
+            toast_steps: None,
             card: None,
             over_fade: false,
         });

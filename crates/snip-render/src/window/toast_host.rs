@@ -305,6 +305,46 @@ pub struct Toast {
     entrance: Option<Vec<Instant>>,
     /// The entrance is at rest: no more of its frames are kept.
     entered: bool,
+    /// How long its show's steps took.
+    steps: ShowSteps,
+}
+
+/// How long the steps of a toast's show took, in ms, for the owner's log: placing its
+/// hidden window (where it goes, its text measured, its name, opacity, place and buffers),
+/// painting and presenting its first frame there, and showing the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShowSteps {
+    /// Placing the hidden window.
+    pub place_ms: f64,
+    /// Painting and presenting its first frame.
+    pub paint_ms: f64,
+    /// Showing the window.
+    pub show_ms: f64,
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// A toast placed, painted and presented while its window stays hidden ([`Toast::stage`]),
+/// for the moment it is wanted: then [`StagedToast::show`] only shows the window. Dropped
+/// unshown, its window goes back to its slot, hidden.
+pub struct StagedToast {
+    toast: Toast,
+    area: Rect,
+    says: ToastSays,
+}
+
+impl StagedToast {
+    /// Whether it is the toast [`Toast::show`] would make for `area` saying `says`.
+    pub fn is_for(&self, area: Rect, says: ToastSays) -> bool {
+        self.area == area && self.says == says
+    }
+
+    /// Shows it: the motion and the hold count from now, as [`Toast::show`]'s.
+    pub fn show(self) -> Toast {
+        self.toast.reveal()
+    }
 }
 
 /// How many entrance frames a toast keeps room for when it shows: its 250 ms at 500 Hz, so
@@ -418,6 +458,7 @@ impl Toast {
         says: ToastSays,
         old: Option<Toast>,
     ) -> Result<Toast, WinError> {
+        let t = Instant::now();
         let (placed, scale) = toast_place(renderer, area, says)?;
         let mut gone = None;
         if let Some(mut old) = old {
@@ -427,6 +468,43 @@ impl Toast {
             }
             gone = old.leaving();
         }
+        let mut toast = Toast::hidden(renderer, slot, placed, scale, says, t)?;
+        toast.gone = gone;
+        Ok(toast.reveal())
+    }
+
+    /// Everything [`Toast::show`] does for a toast saying `says` for `area`, except showing
+    /// its window: placed, painted and presented while hidden, so that the moment it is
+    /// wanted only [`StagedToast::show`] is left (the clipboard's answer, which the UI thread
+    /// otherwise only waits for). Not for a toast that would take the place of one still
+    /// showing: that one goes through [`Toast::show`].
+    pub fn stage(
+        renderer: &Renderer,
+        slot: &HostSlot,
+        area: Rect,
+        says: ToastSays,
+    ) -> Result<StagedToast, WinError> {
+        let t = Instant::now();
+        let (placed, scale) = toast_place(renderer, area, says)?;
+        let toast = Toast::hidden(renderer, slot, placed, scale, says, t)?;
+        Ok(StagedToast { toast, area, says })
+    }
+
+    /// How long the last show's steps took ([`ShowSteps`]).
+    pub fn show_steps(&self) -> ShowSteps {
+        self.steps
+    }
+
+    /// The toast at `placed` and `scale` saying `says`, its window placed, painted and
+    /// presented but still hidden; `started` is when its show began.
+    fn hidden(
+        renderer: &Renderer,
+        slot: &HostSlot,
+        placed: Rect,
+        scale: u32,
+        says: ToastSays,
+        started: Instant,
+    ) -> Result<Toast, WinError> {
         let message = ToastMessage {
             kind: says.kind(),
             text: says.text(),
@@ -460,9 +538,9 @@ impl Toast {
             name,
             dark,
         )?;
-        let hwnd = host.hwnd();
+        let place_ms = ms_since(started);
         let mut toast = Toast {
-            gone,
+            gone: None,
             host: Some(host),
             slot: Rc::clone(slot),
             broken: false,
@@ -487,23 +565,38 @@ impl Toast {
             animate,
             entrance: animate.then(|| Vec::with_capacity(ENTRANCE_FRAMES)),
             entered: false,
+            steps: ShowSteps {
+                place_ms,
+                ..ShowSteps::default()
+            },
         };
+        let t = Instant::now();
         // On error, dropping `toast` hides the window and destroys it.
         if let Some(target) = toast.host.as_mut().and_then(Host::target_mut) {
             let _ = target.frame_ready();
         }
         toast.paint()?;
-        transient::show(hwnd);
+        toast.steps.paint_ms = ms_since(t);
+        Ok(toast)
+    }
+
+    /// Shows the window [`Toast::hidden`] made ready.
+    fn reveal(mut self) -> Toast {
+        let t = Instant::now();
+        if let Some(hwnd) = self.host.as_ref().map(Host::hwnd) {
+            transient::show(hwnd);
+        }
         // Once more at the first frame now that it shows: a flip-model swap chain may show
         // nothing presented while its window was hidden. Not now: a second present in a
         // row would wait for the display to take the first.
-        toast.stale = true;
+        self.stale = true;
         // The motion and the hold count from when the window shows.
         let shown = Instant::now();
-        toast.enter = Phase::enter(&TOAST_MOTION, shown);
-        toast.placed_at = shown;
-        toast.leave_at = shown + entrance_time(animate) + hold;
-        Ok(toast)
+        self.enter = Phase::enter(&TOAST_MOTION, shown);
+        self.placed_at = shown;
+        self.leave_at = shown + entrance_time(self.animate) + self.hold;
+        self.steps.show_ms = ms_since(t);
+        self
     }
 
     /// Whether a toast at `placed` (physical pixels) and `scale` may take this one's place
@@ -1093,7 +1186,64 @@ mod tests {
             animate,
             entrance: None,
             entered: true,
+            steps: ShowSteps::default(),
         }
+    }
+
+    /// A staged toast is placed and painted with its window still hidden, for the area and
+    /// text it was staged for only; dropped unshown, its window goes back to the slot,
+    /// hidden. `SNIP_TEST_TOAST_ROUNDS=<n>` (by hand, release, hardware) prints the medians
+    /// of its steps over `n` stagings, the part of a show the clipboard's answer no longer
+    /// waits for.
+    #[test]
+    fn a_staged_toast_is_ready_and_hidden_until_shown() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        let rounds: usize = std::env::var("SNIP_TEST_TOAST_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let backend = if rounds > 1 {
+            crate::Backend::Hardware
+        } else {
+            crate::Backend::Software
+        };
+        let renderer = Renderer::new(backend).unwrap();
+        let slot = HostSlot::default();
+        let (work, _) = transient::primary_work_area().unwrap();
+        Toast::prepare(&renderer, &slot).unwrap();
+        let mut place = Vec::new();
+        let mut paint = Vec::new();
+        for _ in 0..rounds {
+            let staged = Toast::stage(&renderer, &slot, work, ToastSays::Copied).unwrap();
+            assert!(slot.borrow().is_none(), "the staged toast holds the window");
+            let hwnd = staged.toast.host.as_ref().map(Host::hwnd).unwrap();
+            // SAFETY: plain query of our own window.
+            assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+            assert!(staged.is_for(work, ToastSays::Copied));
+            assert!(!staged.is_for(work, ToastSays::CopiedAndSaved));
+            assert!(!staged.is_for(work.translate(1, 0), ToastSays::Copied));
+            let steps = staged.toast.show_steps();
+            assert_eq!(steps.show_ms, 0.0);
+            place.push(steps.place_ms);
+            paint.push(steps.paint_ms);
+            drop(staged);
+            assert!(slot.borrow().is_some(), "back in the slot");
+            // SAFETY: as above.
+            assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+            if rounds > 1 {
+                // Presents a frame apart, as captures are: none waits for the one before.
+                std::thread::sleep(ms(30));
+            }
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        eprintln!(
+            "toast staged rounds={rounds} place_ms={:.3} paint_ms={:.3}",
+            median(&mut place),
+            median(&mut paint)
+        );
     }
 
     /// A toast replaced by one on another monitor leaves as at its hold's end, from where it
