@@ -6,10 +6,8 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, HWND};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -17,11 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
-    SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    GetForegroundWindow, GetWindowThreadProcessId, SPI_GETCLIENTAREAANIMATION,
+    SPI_SETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, PWSTR};
 
 /// A shell surface, by the program that draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,77 +186,6 @@ pub fn send_escape_to_shell(shell: isize) -> Option<isize> {
         return None;
     }
     Some(foreground())
-}
-
-/// The taskbar's overflow of hidden icons while it shows (Windows 11's XAML flyout,
-/// `TopLevelWindowForOverflowXamlIsland`, or Windows 10's `NotifyIconOverflowWindow`): its
-/// window, or `None`. Explorer keeps the window and hides it when the flyout closes.
-pub fn overflow_flyout() -> Option<isize> {
-    [
-        w!("TopLevelWindowForOverflowXamlIsland"),
-        w!("NotifyIconOverflowWindow"),
-    ]
-    .into_iter()
-    // SAFETY: plain calls with static NUL-terminated class names.
-    .filter_map(|class| unsafe { FindWindowW(class, PCWSTR::null()) }.ok())
-    .find(|&h| shows(h))
-    .map(|h| h.0 as isize)
-}
-
-/// Visible and not cloaked.
-fn shows(h: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: plain query; DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
-    unsafe {
-        IsWindowVisible(h).as_bool()
-            && !(DwmGetWindowAttribute(
-                h,
-                DWMWA_CLOAKED,
-                (&raw mut cloaked).cast(),
-                size_of::<u32>() as u32,
-            )
-            .is_ok()
-                && cloaked != 0)
-    }
-}
-
-/// What [`clear_overflow_flyout`] found and did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OverflowClear {
-    /// The flyout was the foreground window, so an Esc was sent to close it.
-    pub sent_escape: bool,
-    /// It was gone (hidden or cloaked) within the wait.
-    pub gone: bool,
-    /// How long it was waited for, in microseconds.
-    pub waited_us: u64,
-}
-
-/// Clears the overflow of hidden icons `flyout` ([`overflow_flyout`]) off the screen before
-/// a capture started from the tray icon in it: one Esc if it is still the foreground window
-/// (sent as [`send_escape_to_shell`] sends it, the foreground read again just before), then
-/// up to `wait` for Explorer to hide it (it also closes by itself once an icon's click
-/// takes the foreground away), then one composition so a freeze no longer holds it.
-pub fn clear_overflow_flyout(flyout: isize, wait: Duration) -> OverflowClear {
-    let h = HWND(flyout as *mut _);
-    // SAFETY: plain call.
-    let foreground = || unsafe { GetForegroundWindow() }.0 as isize;
-    let sent_escape = foreground() == flyout
-        && !shortcut_modifiers_held()
-        && crate::keys::send_own_key(VK_ESCAPE.0) == 2;
-    let start = Instant::now();
-    let mut gone = !shows(h);
-    while !gone && start.elapsed() < wait {
-        std::thread::sleep(Duration::from_millis(2));
-        gone = !shows(h);
-    }
-    let waited_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    // SAFETY: plain call. On failure the freeze may hold the flyout's last frame.
-    let _ = unsafe { DwmFlush() };
-    OverflowClear {
-        sent_escape,
-        gone,
-        waited_us,
-    }
 }
 
 #[derive(Debug, Default)]

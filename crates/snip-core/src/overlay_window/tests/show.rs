@@ -241,11 +241,11 @@ fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {
     assert!(!activates(false, false));
 }
 
-/// The switch after an early frame goes to the helper thread (unless `SNIP_FG_THREAD=0`): the
-/// watch leaves the overlay as it is until the answer, which finishes the switch on the UI
-/// thread (an older show's answer does nothing). A session that ended first gives the
-/// foreground back to the program it opened over; once the next session has shown, that
-/// answer does nothing and the watch no longer waits for it.
+/// The switch after an early frame goes to the helper thread: the watch leaves the overlay
+/// as it is until the answer, which finishes the switch on the UI thread (an older show's
+/// answer does nothing). A session that ended first gives the foreground back to the
+/// program it opened over; once the next session has shown, that answer does nothing and
+/// the watch no longer waits for it.
 #[test]
 fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
     thread_local! {
@@ -267,7 +267,6 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     {
         let mut state = overlay.state.borrow_mut();
-        state.fg_thread = true;
         state.take_foreground_on_helper = hand;
         state.take_foreground = take;
         state.foreground = || FG.get();
@@ -317,8 +316,9 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
         drop(state);
         settle_frames(&mut overlay);
     }
-    // Session 1's answer comes after session 2 has shown, here without the helper (it may
-    // be unfocused over a full-screen game): nothing is taken for session 1's window.
+    // Session 1's answer comes after session 2 has shown, here without the helper (it could
+    // not be handed over, or it may be unfocused over a full-screen game): nothing is taken
+    // for session 1's window.
     FG.set(GAME);
     TAKEN.set(0);
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -328,7 +328,7 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
     let stale = HANDED.take().expect("handed to the helper");
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().fg_thread = false;
+    overlay.state.borrow_mut().take_foreground_on_helper = |_, _, _| false;
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
