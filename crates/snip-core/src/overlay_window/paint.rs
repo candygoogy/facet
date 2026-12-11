@@ -888,6 +888,24 @@ impl State {
             } else {
                 compositor_line.filter(|(r, _)| r.intersect(&origin).is_some())
             };
+            // A line shown whose look is unknown, staying: painted again as it is, at the
+            // opacity and scale the compositor has it at.
+            if std::mem::take(&mut w.highlight_repaint)
+                && w.highlight_shown == wanted
+                && let Some((r, _)) = wanted
+            {
+                let local = r.translate(-origin.left, -origin.top);
+                let size = w.marks.target.size();
+                if let Err(e) =
+                    paint_highlight_layer(&self.renderer, w, local, size, (scale, dim, s.dark))
+                {
+                    warn!("overlay: the highlight layer failed, the marks draw the line: {e}");
+                    highlight_failed = true;
+                    w.stack.hide_highlight()?;
+                    w.highlight_shown = None;
+                }
+                commit = true;
+            }
             if w.highlight_shown != wanted {
                 match wanted {
                     Some((r, since)) => {

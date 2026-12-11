@@ -699,6 +699,9 @@ struct Window {
     /// The line the highlight layer shows now (the window, in virtual-screen pixels, and
     /// when it began coming in); `None` while the layer shows nothing.
     highlight_shown: Option<(Rect, Instant)>,
+    /// The line shown is painted again at the next frame, as it is (a theme's change, a
+    /// new picture): its look is unknown, never where it is.
+    highlight_repaint: bool,
     /// The marks are held at 0 until a frame is presented while the window is shown: its
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
@@ -802,8 +805,9 @@ impl Window {
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
     fn forget_marks(&mut self) {
-        // The highlight layer is painted again too (a theme's change).
-        self.highlight_shown = None;
+        // The highlight layer's line is painted again too (a theme's change), still known to
+        // be shown: whatever comes next takes it away as it always does.
+        self.highlight_repaint = self.highlight_shown.is_some();
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
@@ -3598,6 +3602,7 @@ impl State {
                 fade: None,
                 highlight: None,
                 highlight_shown: None,
+                highlight_repaint: false,
                 veiled: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,

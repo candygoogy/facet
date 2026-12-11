@@ -882,3 +882,17 @@ fn zone_space_takes_the_line_away_with_the_light_on_the_compositor() {
     );
     assert_eq!(at_once.ghost, None);
 }
+
+/// A window that forgets what its layers show (a theme's change, the pointer-free picture)
+/// still knows its highlight layer shows a line: the line goes as it always does when the
+/// pointer leaves before the next frame, never left on screen.
+#[test]
+fn zone_line_forgotten_by_a_repaint_still_leaves_when_the_pointer_does() {
+    let mut overlay = button_lit_on_the_compositor();
+    overlay.state.borrow_mut().windows[0].forget_marks();
+    overlay.state.borrow_mut().on_move(at(1000, 650), false);
+    settle_frames(&mut overlay);
+    assert_eq!(lit(&overlay), None);
+    assert_eq!(overlay.state.borrow().windows[0].highlight_shown, None);
+    leaves_as_a_line(highlight_set(&overlay));
+}
