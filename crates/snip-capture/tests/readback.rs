@@ -114,6 +114,64 @@ fn a_polled_readback_gives_the_pixels_a_waited_one_does() {
     assert_eq!(read_region(&frozen, &region).unwrap(), picture.bitmap);
 }
 
+/// A selection over `OFF_THREAD_MIN` bytes is copied out of the mapped textures on the copy
+/// thread, with the pixels a waited read gives: opaque on the monitors, transparent in the
+/// gap below the second. One dropped while the copy thread copies it stops that copy.
+#[test]
+fn a_large_selection_is_copied_on_the_copy_thread() {
+    let monitor = |id, bounds| Monitor {
+        id: MonitorId(id),
+        bounds,
+        scale_percent: 100,
+        hdr: false,
+    };
+    let layout = Layout::new(vec![
+        monitor(1, rect(0, 0, 1024, 768)),
+        monitor(2, rect(1024, 0, 1600, 512)),
+    ])
+    .unwrap();
+    let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let region = Region::Rect(layout.virtual_bounds());
+    let read = |frozen: &Frozen| {
+        let mut readback = start_read(frozen, &region).unwrap();
+        let mut copying = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(picture) = readback.poll().unwrap() {
+                return (picture, copying);
+            }
+            copying |= readback.copying();
+            assert!(Instant::now() < deadline, "the readback never became ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let (picture, copying) = read(&frozen);
+    assert!(copying, "copied on the copy thread");
+    let b = &picture.bitmap;
+    assert_eq!((b.size.w, b.size.h), (1600, 768));
+    assert_eq!(b.pixel(1000, 700), Some([232, 188, 50, 255]));
+    assert_eq!(b.pixel(1500, 500), Some([220, 244, 100, 255]));
+    assert_eq!(
+        b.pixel(1500, 600),
+        Some([0, 0, 0, 0]),
+        "below the second monitor"
+    );
+    assert!(!picture.all_black);
+    assert_eq!(read_region(&frozen, &region).unwrap(), picture.bitmap);
+
+    let mut cut_short = start_read(&frozen, &region).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cut_short.copying() {
+        assert!(
+            cut_short.poll().unwrap().is_none(),
+            "came back before it was cut short"
+        );
+        assert!(Instant::now() < deadline, "never handed to the copy thread");
+    }
+    drop(cut_short);
+    assert_eq!(read(&frozen).0, picture);
+}
+
 #[test]
 fn the_readback_outlives_the_frozen_screen() {
     let layout = layout();

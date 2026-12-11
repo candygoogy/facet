@@ -3,10 +3,11 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Rect, RectF, Size};
-use snip_win::WinError;
+use snip_win::{CopyJob, Taken, Wake, WinError, copy_off_thread};
 use windows::Win32::Foundation::{
     CloseHandle, D2DERR_RECREATE_TARGET, HANDLE, HMODULE, HWND, POINT, RECT, WAIT_OBJECT_0,
 };
@@ -1031,6 +1032,7 @@ fn stroke_styles(
 }
 
 const E_INVALIDARG: i32 = windows::Win32::Foundation::E_INVALIDARG.0;
+const E_FAIL: i32 = windows::Win32::Foundation::E_FAIL.0;
 
 /// What the picture layer of [`Renderer::for_layered_window`] is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2320,7 +2322,12 @@ impl Target {
             return Err(WinError::new("render: read-back source", E_INVALIDARG));
         }
         let mut rb = match keep.filter(|k| Rc::ptr_eq(&k.dev, &self.dev) && k.size == self.size) {
-            Some(k) => k,
+            Some(mut k) => {
+                // Its texture is copied into again: a copy of its pixels still on the copy
+                // thread stops first, and it is unmapped.
+                k.settle();
+                k
+            }
             None => ReadBack::new(&self.dev, self.size)?,
         };
         let area = D3D11_BOX {
@@ -2433,10 +2440,12 @@ impl Target {
 /// A target's pixels on their way back from the graphics card ([`Target::start_read_back`]).
 ///
 /// [`ReadBack::poll`] takes them once the card has copied them, never waiting, so the
-/// thread that paints goes on meanwhile. It keeps its staging texture, which the next
-/// read-back of the same size may reuse. Use it on the thread that renders, like the
-/// target. Dropping it, with a copy under way or not, is safe; after a lost device,
-/// polling fails.
+/// thread that paints goes on meanwhile; a large picture is copied out of the mapped
+/// staging texture on the copy thread ([`snip_win::copy_off_thread`]), so this thread only
+/// maps and unmaps it. It keeps its staging texture, which the next read-back of the same
+/// size may reuse. Use it on the thread that renders, like the target. Dropping it, with a
+/// copy under way or not, is safe (a copy on the copy thread is stopped and waited for
+/// first); after a lost device, polling fails.
 pub struct ReadBack {
     dev: Rc<DeviceState>,
     context: ID3D11DeviceContext,
@@ -2444,7 +2453,21 @@ pub struct ReadBack {
     size: Size,
     /// A copy was started and its pixels were not taken yet.
     pending: bool,
+    /// The staging texture is mapped for the copy thread: unmapped once it is done.
+    mapped: bool,
+    /// The copy thread copying the mapped pixels out.
+    copy: Option<CopyJob<Option<Vec<u8>>>>,
+    /// Called on the copy thread when its copy is done ([`ReadBack::wake_with`]).
+    wake: Option<Wake>,
 }
+
+/// From this many bytes on (about 512 x 512 pixels) a read-back is copied out on the copy
+/// thread; a smaller one at once, where handing it over would cost a later turn for a copy
+/// of a fraction of a millisecond.
+pub const OFF_THREAD_MIN: usize = 1 << 20;
+
+/// Rows copied between two looks at whether the copy is still wanted.
+const BAND: usize = 64;
 
 impl ReadBack {
     fn new(dev: &Rc<DeviceState>, size: Size) -> Result<ReadBack, WinError> {
@@ -2483,12 +2506,16 @@ impl ReadBack {
             staging,
             size,
             pending: false,
+            mapped: false,
+            copy: None,
+            wake: None,
         })
     }
 
     /// The pixels, as [`Target::read_back`] gives them, once the graphics card has copied
-    /// them, else `None` (ask again on a later turn). Never waits. Once it has given them,
-    /// `None` until the read-back is started again.
+    /// them (and, for a large picture, the copy thread has copied them out), else `None`
+    /// (ask again on a later turn). Never waits. Once it has given them, `None` until the
+    /// read-back is started again.
     pub fn poll(&mut self) -> Result<Option<Bitmap>, WinError> {
         self.take(false, false)
     }
@@ -2499,6 +2526,17 @@ impl ReadBack {
         self.take(true, false)
     }
 
+    /// Has `wake` called (on the copy thread) each time the copy thread has copied this
+    /// read-back's pixels out, so a thread that waits for messages looks again at once.
+    pub fn wake_with(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+    }
+
+    /// Whether the copy thread is copying the pixels out now.
+    pub fn copying(&self) -> bool {
+        self.copy.is_some()
+    }
+
     /// [`ReadBack::poll`] / [`ReadBack::wait`] returning straight-alpha pixels by fusing
     /// unpremultiply into each L1-resident row during the staging copy.
     pub(crate) fn take_straight(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
@@ -2506,6 +2544,28 @@ impl ReadBack {
     }
 
     fn take(&mut self, wait: bool, straight: bool) -> Result<Option<Bitmap>, WinError> {
+        if let Some(mut copy) = self.copy.take() {
+            let got = if wait {
+                copy.wait().flatten()
+            } else {
+                match copy.try_take() {
+                    Taken::Running => {
+                        self.copy = Some(copy);
+                        return Ok(None);
+                    }
+                    Taken::Done(bgra) => bgra,
+                    Taken::Lost => None,
+                }
+            };
+            // The copy thread is done with the mapped pixels.
+            self.unmap();
+            self.dev.check()?;
+            let bgra = got.ok_or(WinError::new("render: read-back copy", E_FAIL))?;
+            return Ok(Some(Bitmap {
+                size: self.size,
+                bgra,
+            }));
+        }
         if !self.pending {
             return Ok(None);
         }
@@ -2520,7 +2580,8 @@ impl ReadBack {
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: a staging texture with CPU read access on this context, not mapped (each
-        // map is undone below). Without DO_NOT_WAIT, Map waits for the copy.
+        // map is undone below, or by `unmap` once the copy thread is done). Without
+        // DO_NOT_WAIT, Map waits for the copy.
         let result = unsafe {
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
@@ -2537,49 +2598,129 @@ impl ReadBack {
             Ok(()) => {}
         }
         self.pending = false;
+        self.mapped = true;
         let row = self.size.w as usize * 4;
         let pitch = mapped.RowPitch as usize;
-        let out = if mapped.pData.is_null() || pitch < row {
-            Err(WinError::new("render: read-back map", E_INVALIDARG))
-        } else {
-            let rows = self.size.h as usize;
-            // Filled by the copy, not zeroed first.
-            let mut bgra = Vec::with_capacity(row * rows);
-            let src = mapped.pData.cast::<u8>().cast_const();
-            if !straight && pitch == row {
-                // SAFETY: while mapped, `pData` holds `size.h` rows of `row` bytes with no
-                // gap between them (`RowPitch == row`); read before `Unmap`.
-                bgra.extend_from_slice(unsafe { std::slice::from_raw_parts(src, row * rows) });
-            } else {
-                for y in 0..rows {
-                    let start = bgra.len();
-                    // SAFETY: while mapped, `pData` holds `size.h` rows `RowPitch` apart,
-                    // each at least `row` bytes long (checked above); read before `Unmap`.
-                    let line = unsafe { std::slice::from_raw_parts(src.add(y * pitch), row) };
-                    bgra.extend_from_slice(line);
-                    if straight {
-                        crate::flatten::unpremultiply_slice(&mut bgra[start..]);
-                    }
-                }
-            }
-            Ok(Some(Bitmap {
-                size: self.size,
-                bgra,
-            }))
+        if mapped.pData.is_null() || pitch < row {
+            self.unmap();
+            return Err(WinError::new("render: read-back map", E_INVALIDARG));
+        }
+        let rows = MappedRows {
+            data: mapped.pData.cast::<u8>().cast_const(),
+            pitch,
+            row,
+            rows: self.size.h as usize,
         };
-        // SAFETY: the texture was mapped above; nothing refers to its bytes any more.
-        unsafe { self.context.Unmap(&self.staging, 0) };
-        out
+        if !wait && row.saturating_mul(rows.rows) >= OFF_THREAD_MIN {
+            self.copy = Some(copy_off_thread(
+                move |stop: &AtomicBool| {
+                    // SAFETY: the texture stays mapped until this job has ended: `take`
+                    // unmaps it only once the job's result is in, and `settle` (dropping,
+                    // reusing the texture) stops the job and waits for it first.
+                    unsafe { copy_rows(rows, straight, &|| stop.load(Ordering::Acquire)) }
+                },
+                self.wake.clone(),
+            ));
+            // The job may be done already (it ran here when the copy thread could not).
+            return self.take(false, straight);
+        }
+        // SAFETY: mapped until `unmap` below.
+        let bgra = unsafe { copy_rows(rows, straight, &|| false) };
+        self.unmap();
+        let bgra = bgra.ok_or(WinError::new("render: read-back copy", E_FAIL))?;
+        Ok(Some(Bitmap {
+            size: self.size,
+            bgra,
+        }))
+    }
+
+    /// Unmaps the staging texture if it is mapped. Only once nothing reads it any more.
+    fn unmap(&mut self) {
+        if std::mem::take(&mut self.mapped) {
+            // SAFETY: the texture was mapped by `take`, and the copy thread is done with it
+            // (every caller took its result or stopped it first).
+            unsafe { self.context.Unmap(&self.staging, 0) };
+        }
+    }
+
+    /// Stops a copy of the pixels still on the copy thread, waits for it, and unmaps the
+    /// texture: its pixels never come.
+    fn settle(&mut self) {
+        if let Some(copy) = self.copy.take() {
+            copy.stop();
+        }
+        self.unmap();
+        self.pending = false;
     }
 }
 
-#[cfg(feature = "test-support")]
 impl Drop for ReadBack {
     fn drop(&mut self) {
+        self.settle();
+        #[cfg(feature = "test-support")]
         self.dev
             .staging
             .set(self.dev.staging.get().saturating_sub(1));
     }
+}
+
+/// The rows of a mapped staging texture, sendable to the copy thread.
+#[derive(Clone, Copy)]
+struct MappedRows {
+    data: *const u8,
+    /// Bytes from one row's start to the next's.
+    pitch: usize,
+    /// Bytes of pixels in a row.
+    row: usize,
+    rows: usize,
+}
+
+// SAFETY: a plain address of memory the mapping keeps valid; reading it from another thread
+// is allowed (only Map and Unmap belong to the context's thread). The `ReadBack` that sends
+// it keeps the texture mapped until the reading thread is done.
+unsafe impl Send for MappedRows {}
+
+/// The pixels of `src` as one block of rows with no gap, straight alpha when `straight`;
+/// `None` once `stop` says so (looked at every [`BAND`] rows).
+///
+/// # Safety
+/// `src` stays mapped until this returns: `rows` rows of `row` bytes, `pitch` apart.
+unsafe fn copy_rows(src: MappedRows, straight: bool, stop: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    let MappedRows {
+        data,
+        pitch,
+        row,
+        rows,
+    } = src;
+    // Filled by the copy, not zeroed first.
+    let mut bgra = Vec::with_capacity(row * rows);
+    let mut y = 0;
+    while y < rows {
+        if stop() {
+            return None;
+        }
+        let band = BAND.min(rows - y);
+        if !straight && pitch == row {
+            // SAFETY: while mapped (the caller's promise), `data` holds `rows` rows of `row`
+            // bytes with no gap between them (`pitch == row`).
+            bgra.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(data.add(y * row), band * row)
+            });
+        } else {
+            for y in y..y + band {
+                let start = bgra.len();
+                // SAFETY: while mapped (the caller's promise), `data` holds `rows` rows
+                // `pitch` apart, each at least `row` bytes long.
+                let line = unsafe { std::slice::from_raw_parts(data.add(y * pitch), row) };
+                bgra.extend_from_slice(line);
+                if straight {
+                    crate::flatten::unpremultiply_slice(&mut bgra[start..]);
+                }
+            }
+        }
+        y += band;
+    }
+    Some(bgra)
 }
 
 /// An animation's begin time, `frames_ago` compositor frames before `now` (both in the

@@ -3,6 +3,8 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
+use std::time::{Duration, Instant};
+
 use snip_geometry::{Bitmap, PointF, Rect, RectF, Size};
 use snip_render::{Backend, Painter, Renderer, TextAlign, TextStyle, UI_FONT, assert_picture};
 use windows::Win32::Foundation::HMODULE;
@@ -715,4 +717,62 @@ fn text_outside_the_clip_is_skipped_and_text_drawn_again_is_the_same() {
     let shown = draw(rectf(0.0, 0.0, 64.0, 32.0));
     assert!((0..64).any(|x| (0..32).any(|y| shown.pixel(x, y) != Some(WHITE))));
     assert_all(&draw(rectf(60.0, 0.0, 64.0, 32.0)), WHITE);
+}
+
+/// A 4K read-back is copied out of the mapped staging texture on the copy thread, with the
+/// pixels the waited read-back gives, transparent and translucent ones too. Reusing its
+/// texture while the copy thread copies it stops that copy and lets go of the texture
+/// first: the next read-back in it gives the new pixels.
+#[test]
+fn a_large_read_back_is_copied_off_this_thread_and_can_be_cut_short() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let mut t = r.offscreen(Size { w: 3840, h: 2160 }).unwrap();
+    let mut paint = |colour: [u8; 4]| {
+        let mut p = t.begin().unwrap();
+        p.clear([0, 0, 0, 0]);
+        p.fill_rect(rectf(0.0, 0.0, 1920.0, 2160.0), colour);
+        p.fill_rect(rectf(1920.0, 0.0, 3840.0, 1080.0), [0, 0, 255, 128]);
+        p.finish().unwrap();
+        let expected = t.read_back().unwrap();
+        (t.start_read_back(None).unwrap(), expected)
+    };
+    let (mut first, expected) = paint(RED);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut copying = false;
+    let got = loop {
+        if let Some(b) = first.poll().unwrap() {
+            break b;
+        }
+        copying |= first.copying();
+        assert!(Instant::now() < deadline, "the read-back never came");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(copying, "copied on the copy thread");
+    assert_eq!(got.pixel(3000, 2000), Some([0, 0, 0, 0]));
+    assert!(got == expected, "the same pixels as a waited read-back");
+    drop(first);
+
+    let (mut cut_short, _) = paint(GREY);
+    while !cut_short.copying() {
+        assert!(
+            cut_short.poll().unwrap().is_none(),
+            "came back before it was cut short"
+        );
+        assert!(Instant::now() < deadline, "never handed to the copy thread");
+    }
+    let mut p = t.begin().unwrap();
+    p.clear([0, 0, 0, 0]);
+    p.fill_rect(rectf(0.0, 0.0, 3840.0, 2160.0), WHITE);
+    p.finish().unwrap();
+    let mut again = t.start_read_back(Some(cut_short)).unwrap();
+    assert_eq!(r.staging_textures(), 1, "its texture reused");
+    let got = again.wait().unwrap().unwrap();
+    assert_all_fast(&got, WHITE);
+}
+
+fn assert_all_fast(b: &Bitmap, px: [u8; 4]) {
+    assert!(
+        b.bgra.as_chunks::<4>().0.iter().all(|p| *p == px),
+        "every pixel {px:?}"
+    );
 }

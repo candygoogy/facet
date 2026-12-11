@@ -92,6 +92,15 @@ impl Flattening {
         self.take(true)
     }
 
+    /// Has `wake` called (on the copy thread) once a large picture has been copied out of
+    /// the graphics card's memory there ([`ReadBack::wake_with`]), so a window that waits
+    /// for messages takes it at once.
+    pub fn wake_with(&mut self, wake: snip_win::Wake) {
+        if let Some(rb) = &mut self.reading {
+            rb.wake_with(wake);
+        }
+    }
+
     /// Whether the picture was made on the processor and is there already.
     pub fn is_ready(&self) -> bool {
         self.ready.is_some()
