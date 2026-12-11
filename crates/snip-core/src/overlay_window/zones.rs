@@ -477,15 +477,17 @@ impl State {
             let zone = self.zone_at(p);
             return self.light_zone(zone, p, now);
         }
-        // Settled: the pace takes the move (nothing before the provider's session, which
-        // also makes room for it); a zone lights only while it reads settled.
+        // Settled: where zones may not show at all (another mode, a selection standing,
+        // muted, or before the provider's session, which makes room for the pace) the move
+        // costs nothing more than in `Always`. Otherwise the pace takes it, and a zone
+        // lights only while it reads settled.
+        if !self.session.as_ref().is_some_and(|s| self.zones_on(s)) {
+            return self.light_zone(None, p, now);
+        }
         let scale = self.layout.nearest(p).scale_percent;
         let Some(s) = &mut self.session else {
             return false;
         };
-        if !s.zones.began {
-            return false;
-        }
         // Nothing lights before the pointer's first move in the capture (a move message at
         // the place it opened at is none).
         if let Some(at) = s.zones.opened_at {
