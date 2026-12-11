@@ -28,6 +28,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // `cool` with no copy running: nothing holds a GPU, nothing to start.
+    if ask == snip_ui::Ask::Cool {
+        return ExitCode::SUCCESS;
+    }
     // Only the copy that runs reads (a forwarding one would read for nothing), and before
     // GPUI starts, so the reads overlap its start.
     let ahead = snip_ui::read_ahead(ask);
