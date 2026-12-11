@@ -26,6 +26,7 @@ mod sound;
 mod text_actions;
 mod tool_memory;
 mod tray_menu;
+mod turn_watch;
 mod ui_helper;
 mod uia;
 mod vblank_guard;

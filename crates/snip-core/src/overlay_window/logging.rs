@@ -7,7 +7,7 @@ use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
 use super::{LateLatch, Shape, State, cursor_pos, system_cursor};
 use crate::compositor_stats::CompositorSample;
-use crate::frame_pacing::{DragFrames, FramePacing, HighlightTiming};
+use crate::frame_pacing::{DragFrames, FadeFrames, FadeGap, HighlightTiming};
 
 impl State {
     /// Logs whether the pointer can be seen: Windows' cursor flags (0 hidden, 1 showing,
@@ -59,8 +59,29 @@ impl State {
 /// length, and `frames` (over `ms`, with `longest_gap_ms` between two) the frames painted
 /// meanwhile, for input or the bars' own animations: none when the user did nothing.
 /// `complete` is false when it was cut short (the overlay closed, or a new capture started).
-pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FramePacing, complete: bool) {
+///
+/// Those frames' refreshes, from the swap chain's statistics after each (the frame that
+/// started the fade included): `dxgi_refreshes` counted, `dxgi_missed` that showed no new
+/// frame, `dxgi_worst_gap` the most refreshes one frame stayed (1: none missed).
+///
+/// `first_gap_*`: from the frame that started the fade (not counted in `frames`) to the
+/// first counted. `gap_*`: the longest gap (`longest_gap_ms`), closed by counted frame
+/// `gap_frame` (1 the first), `gap_at_ms` after the show began. Each breaks down as
+/// [`FadeGap`]: `*_signal_ms` from the previous frame's signal to this one's, `*_wait_ms`
+/// from this frame's signal to its painting (`*_prev_wait_ms` the previous frame's);
+/// `*_prev_busy_ms` the previous frame from its painting to the end of its commit; then
+/// after it, what the UI thread did ([`crate::turn_watch`]): `*_waited_ms` blocked in the
+/// loop's wait, `*_procs_ms` in the overlay's window procedure for `*_messages` messages
+/// (`*_msgs` the costliest kinds, with counts and time; sent messages included), `*_drain_ms`
+/// in Core's drain of its events, `*_other_ms` the rest (other windows, the loop); last
+/// this frame's `*_paint_ms`, `*_present_ms` and `*_commit_ms`.
+pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, complete: bool) {
     let s = own.summary();
+    let r = own.refreshes();
+    let to_ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let g = own.worst_gap();
+    let f = own.first_gap();
+    let msgs = |g: Option<FadeGap>| g.map(|g| g.activity.kinds_text()).unwrap_or_default();
     info!(
         phase,
         compositor_ms = length.as_secs_f64() * 1000.0,
@@ -68,6 +89,32 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FramePacing,
         ms = s.map_or(0.0, |s| s.span.as_secs_f64() * 1000.0),
         longest_gap_ms = s.map_or(0.0, |s| s.longest_gap.as_secs_f64() * 1000.0),
         complete,
+        dxgi_refreshes = r.refreshes,
+        dxgi_missed = r.missed,
+        dxgi_worst_gap = r.worst_gap,
+        first_gap_ms = f.map(|f| to_ms(f.gap.gap)),
+        first_gap_at_ms = f.and_then(|f| f.since_show).map(to_ms),
+        first_gap_prev_busy_ms = f.map(|f| to_ms(f.prev_busy)),
+        first_gap_waited_ms = f.map(|f| to_ms(f.activity.waited)),
+        first_gap_procs_ms = f.map(|f| to_ms(f.activity.procs)),
+        first_gap_drain_ms = f.map(|f| to_ms(f.activity.drain)),
+        first_gap_other_ms = f.map(|f| to_ms(f.other())),
+        first_gap_msgs = %msgs(f),
+        gap_frame = g.map(|g| g.index),
+        gap_at_ms = g.and_then(|g| g.since_show).map(to_ms),
+        gap_signal_ms = g.and_then(|g| g.gap.signal_gap).map(to_ms),
+        gap_wait_ms = g.and_then(|g| g.gap.wait).map(to_ms),
+        gap_prev_wait_ms = g.and_then(|g| g.gap.prev_wait).map(to_ms),
+        gap_prev_busy_ms = g.map(|g| to_ms(g.prev_busy)),
+        gap_waited_ms = g.map(|g| to_ms(g.activity.waited)),
+        gap_procs_ms = g.map(|g| to_ms(g.activity.procs)),
+        gap_messages = g.map(|g| g.activity.messages),
+        gap_msgs = %msgs(g),
+        gap_drain_ms = g.map(|g| to_ms(g.activity.drain)),
+        gap_other_ms = g.map(|g| to_ms(g.other())),
+        gap_paint_ms = g.map(|g| to_ms(g.gap.paint)),
+        gap_present_ms = g.map(|g| to_ms(g.gap.present)),
+        gap_commit_ms = g.map(|g| to_ms(g.gap.commit)),
         "overlay animation"
     );
 }

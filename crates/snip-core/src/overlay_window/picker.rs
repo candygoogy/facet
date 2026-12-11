@@ -46,6 +46,7 @@ impl State {
             if entering {
                 s.stage = Stage::Settled;
                 s.pacing = None;
+                crate::turn_watch::stop();
             }
             s.picker_dim = if animations && from > 0.0 {
                 Some(PickerDim {

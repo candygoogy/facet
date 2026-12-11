@@ -88,3 +88,70 @@ fn an_exit_that_runs_to_its_end_clears_the_marks_before_the_windows_hide() {
         assert_eq!(presents(&overlay), Some(before + cleared), "early: {early}");
     }
 }
+
+/// During the entrance a frame an animation needs goes before the messages waiting
+/// ([`ENTRANCE_FIRST_VAR`]), unless input waits; not once the dim has risen, nor with the
+/// switch off.
+#[test]
+fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
+    overlay.state.borrow_mut().entrance_first = true;
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
+    // Nothing moves: no frame to put first.
+    assert!(!overlay.entrance_paints_first());
+    let stale = |o: &mut Overlay| o.state.borrow_mut().windows[0].stale = true;
+    stale(&mut overlay);
+    assert!(overlay.entrance_paints_first());
+    overlay.state.borrow_mut().input_waiting = || true;
+    assert!(!overlay.entrance_paints_first());
+    overlay.state.borrow_mut().input_waiting = || false;
+    overlay.state.borrow_mut().entrance_first = false;
+    assert!(!overlay.entrance_paints_first());
+    overlay.state.borrow_mut().entrance_first = true;
+    end_fades(&mut overlay);
+    stale(&mut overlay);
+    assert!(!overlay.entrance_paints_first());
+}
+
+/// The entrance's frames (here a highlight coming in under the pointer) are counted with
+/// what made up their gaps: the one after the frame that started the fade on its own, and
+/// what the thread did meanwhile is watched only until the entrance is over.
+#[test]
+fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let window = WindowInfo {
+        id: 1,
+        bounds: rect(100, 100, 700, 500),
+        title: "window".to_owned(),
+    };
+    overlay
+        .show(frozen, vec![window], Mode::Window, true)
+        .unwrap();
+    assert!(crate::turn_watch::on());
+    overlay.state.borrow_mut().on_move(at(300, 300), false);
+    let counted = |o: &Overlay| {
+        let state = o.state.borrow();
+        let pacing = state.session.as_ref().and_then(|s| s.pacing.as_ref());
+        pacing.and_then(FadeFrames::summary).map_or(0, |s| s.frames)
+    };
+    assert!(run_until(&mut overlay, Duration::from_millis(250), |o| {
+        counted(o) >= 3
+    }));
+    {
+        let state = overlay.state.borrow();
+        let pacing = state.session.as_ref().unwrap().pacing.as_ref().unwrap();
+        let first = pacing.first_gap().unwrap();
+        assert_eq!(first.index, 1);
+        assert!(first.since_show.is_some_and(|d| d >= first.gap.gap));
+        let worst = pacing.worst_gap().unwrap();
+        assert!(worst.index >= 2);
+        assert_eq!(Some(worst.gap.gap), pacing.summary().map(|s| s.longest_gap));
+    }
+    end_fades(&mut overlay);
+    assert!(!crate::turn_watch::on());
+}

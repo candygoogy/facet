@@ -236,6 +236,8 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.take_foreground = |_| true;
     // Nor the helper thread's switch: refused, so the show takes it with the stub above.
     state.take_foreground_on_helper = |_, _, _| false;
+    // Nor the thread's real queue: no input waits unless a test says so.
+    state.input_waiting = || false;
     state.restore_foreground = |_| {};
     state.hand_back = |_, _| {};
     state.free_clip = || {};

@@ -17,7 +17,7 @@ use super::{
     HINT_TIMER, LOUPE_TIMER, Overlay, OverlayResult, SHELL_TIMER, Session, SessionMode, Stage,
     State, TOOLTIP_TIMER, Taker, WATCH_TIMER,
 };
-use crate::frame_pacing::FramePacing;
+use crate::frame_pacing::FadeFrames;
 
 /// How long after a fade's curve ends its layers change or the windows hide: the
 /// compositor's frame at the end, with room.
@@ -315,6 +315,7 @@ impl State {
         {
             log_fade("entrance", DIM_TIME, &p, false);
         }
+        crate::turn_watch::stop();
         self.stop_fade_timer();
         for w in &self.windows {
             // SAFETY: our own window. Killing a timer it does not have fails harmlessly.
@@ -418,7 +419,7 @@ impl State {
         fade_marks: bool,
         restore_now: bool,
     ) {
-        session.pacing = Some(FramePacing::default());
+        session.pacing = Some(FadeFrames::default());
         // For cancels and recording handoffs (`restore_now`), make every overlay window
         // click-through and non-activating immediately at 0 ms and restore foreground to the
         // window underneath. Screenshot/colour/text copy fades (`!restore_now`) set only
@@ -633,6 +634,7 @@ impl State {
         }
         s.stage = Stage::Settled;
         let pacing = s.pacing.take();
+        crate::turn_watch::stop();
         let pressed = s.press.is_some();
         // A freeform shape's dim, painted as it rose, gets its last frame at full dim.
         let painted_dim = matches!(s.selection.region(), Some(Region::Path(_)));

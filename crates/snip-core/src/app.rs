@@ -2726,8 +2726,11 @@ impl App {
                 }
                 continue;
             }
+            let waiting = crate::turn_watch::wait_begins();
             // SAFETY: `msg` is a live local; the loop ends on WM_QUIT (0) or an error (-1).
-            if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+            let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            crate::turn_watch::wait_ends(waiting);
+            if got.0 <= 0 {
                 break;
             }
             self.handle_message(&msg);
@@ -2799,11 +2802,13 @@ impl App {
         } else {
             FRAME_WAIT_LIMIT_MS
         };
+        let waiting = crate::turn_watch::wait_begins();
         // SAFETY: `waits` are handles owned by the overlay's, the preview's and the toast's
         // targets; no message was handled since `frame_waits` gave them, so none was closed.
         let wait = unsafe {
             MsgWaitForMultipleObjectsEx(Some(waits), limit_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
+        crate::turn_watch::wait_ends(waiting);
         let woke = Instant::now();
         let woke_qpc = frame_trace::on().then(vblank_guard::qpc_now);
         let signalled = wait
@@ -2816,7 +2821,7 @@ impl App {
             signalled.is_some(),
             self.overlay
                 .as_ref()
-                .is_some_and(|o| o.catches_up() || o.watching()),
+                .is_some_and(|o| o.catches_up() || o.watching() || o.entrance_paints_first()),
         );
         if first && let Some(overlay) = self.overlay.as_mut() {
             let turn = FrameTurn {
@@ -3077,6 +3082,13 @@ impl App {
     /// Takes the overlay's result, then every waiting event, then applies settings that
     /// waited for the capture's end, then serves what the editor windows ask for.
     fn drain(&mut self) {
+        let draining = crate::turn_watch::drain_begins();
+        self.drain_events();
+        crate::turn_watch::drain_ends(draining);
+    }
+
+    /// [`App::drain`]'s work.
+    fn drain_events(&mut self) {
         loop {
             if let Some((result, frozen)) = self.overlay.as_mut().and_then(Overlay::take_result) {
                 self.sync_key_routing();
