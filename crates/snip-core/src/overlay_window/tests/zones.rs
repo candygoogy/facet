@@ -1,5 +1,6 @@
 //! Rectangle mode's zones, with a stand-in for the workers that has one window's tree
-//! ready: a window, a pane in it and a button in the pane.
+//! ready: a window, a pane in it and in the pane a part worth a screenshot (an image, named
+//! `button` from before the default level skipped leaf controls).
 
 use std::collections::HashMap;
 
@@ -53,7 +54,7 @@ fn pane() -> Rect {
 }
 
 fn button() -> Rect {
-    rect(200, 200, 300, 260)
+    rect(200, 200, 320, 310)
 }
 
 /// A point on the button.
@@ -136,8 +137,8 @@ fn app_tree(button: bool) -> ZoneTree {
         control,
     };
     let pane = zone(pane(), ZoneKind::Child, 0);
-    // UIA_ButtonControlTypeId.
-    let part = zone(self::button(), ZoneKind::Part, 50_000);
+    // UIA_ImageControlTypeId: not a leaf control, large enough to be the default.
+    let part = zone(self::button(), ZoneKind::Part, 50_006);
     if button {
         ZoneTree::new(window(), [pane, part])
     } else {
@@ -310,6 +311,15 @@ fn zone_wheel_steps_one_level_larger_and_back() {
 }
 
 #[test]
+fn zone_windows_only_lights_the_top_level_window_alone() {
+    let overlay = overlay_with_zones(false, RectangleZones::Windows);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(window()), "not the pane or the part");
+    assert!(overlay.state.borrow_mut().zone_wheel(-120));
+    assert_eq!(lit(&overlay), Some(window()), "no smaller level by wheel");
+}
+
+#[test]
 fn zones_off_light_nothing_and_a_click_takes_nothing() {
     let mut overlay = overlay_with_zones(false, RectangleZones::Off);
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
@@ -362,7 +372,7 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
     assert_eq!(
         hint(&overlay),
         Some((
-            "Window \u{203a} Pane \u{203a} Button".to_owned(),
+            "Window \u{203a} Pane \u{203a} Image".to_owned(),
             Some("Pane".to_owned())
         ))
     );
@@ -514,8 +524,8 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     let front = rect(300, 50, 1100, 650);
     // Wide row: only 150/700 (21% < 1/3) uncovered -> dropped.
     let wide_row = rect(150, 200, 850, 260);
-    // Small button entirely in the uncovered left strip -> kept.
-    let small_btn = rect(120, 300, 220, 360);
+    // Small image entirely in the uncovered left strip -> kept.
+    let small_btn = rect(120, 300, 280, 400);
     let back_tree = ZoneTree::new(
         back,
         [
@@ -529,7 +539,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
                 rect: small_btn,
                 kind: ZoneKind::Part,
                 depth: 1,
-                control: 50_000,
+                control: 50_006,
             },
         ],
     );
@@ -616,7 +626,7 @@ fn zone_settled_lights_nothing_while_travelling_and_lights_once_the_pointer_sett
     assert_eq!(slow.last(), Some(&Some(button())));
     // Away fast (40 px a report): the zone goes as the pointer leaves it, and nothing
     // else lights on the way.
-    let away = glide(&overlay, t0, 360, at(270, 230), 40, 8);
+    let away = glide(&overlay, t0, 360, at(290, 230), 40, 8);
     assert_eq!(away[0], Some(button()), "kept while the pointer is in it");
     assert!(away[1..].iter().all(Option::is_none), "{away:?}");
     // A rest lights where the pointer stopped (in the window, past the pane), by the

@@ -28,6 +28,17 @@ use super::misclick::bar_away;
 /// ([`snip_render::Layers::fade_dim_begun`]).
 const ENTRANCE_HEAD_START_FRAMES: u32 = 1;
 
+/// The environment variable that turns off the light's fade with the line, in Window mode
+/// and Rectangle mode's zones (`0`, `off` or `false`): the light then opens and closes at
+/// once, as before ([`snip_render::LightFade`]). Read once.
+const ZONE_FADE_VAR: &str = "SNIP_ZONE_FADE";
+
+/// Whether the light comes in and goes with the line's fade ([`ZONE_FADE_VAR`]).
+pub(super) fn zone_fade() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(ZONE_FADE_VAR).ok().as_deref()))
+}
+
 /// The longest the commit that brings the marks waits, on one turn, for their first
 /// frame's drawing on the graphics card ([`frame_drawn`]).
 pub(super) const UNVEIL_WAIT: Duration = Duration::from_millis(4);
@@ -116,6 +127,10 @@ impl State {
         mut pick: impl FnMut(&mut Window) -> bool,
         mut ready: impl FnMut(&mut Target, bool, bool, bool) -> Go,
     ) -> Result<(), WinError> {
+        // The paint's start, for the first frame's parts ([`super::FirstParts::prepare_ms`]).
+        let mut entered = Some(Instant::now());
+        // The end of the commit that brought the marks ([`super::FirstParts::tail_ms`]).
+        let mut tail_from: Option<Instant> = None;
         self.prepare_flyout();
         let now = Instant::now();
         // What the thread did since the last frame of a fade counted, while that is watched.
@@ -546,6 +561,10 @@ impl State {
             let mut traced: Option<TraceRow> = None;
             // Whether this window's marks layer presented a frame on this pass.
             let mut presented_marks = false;
+            // For the frame that brings the marks: when its present returned, and its wait
+            // for the graphics card on this pass ([`super::FirstParts::layers_ms`]).
+            let mut unveil_returned: Option<Instant> = None;
+            let mut unveil_waited = Duration::ZERO;
             // A frame the marks layer presents now brings the marks ([`Window::veiled`]);
             // not at the exit, whose fade takes them from where they are, and not while
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
@@ -689,17 +708,22 @@ impl State {
                         );
                         let finishing = Instant::now();
                         p.finish()?;
-                        // The frame that brings the marks: where its paint went, for the log.
-                        if unveiling {
-                            let parts = &mut self.first_parts;
-                            parts.add(|p| &mut p.begin_ms, drawing - beginning);
-                            parts.add(|p| &mut p.draw_ms, finishing - drawing);
-                            parts.add(|p| &mut p.finish_ms, finishing.elapsed());
-                        }
+                        let marking = Instant::now();
                         // The frame that brings the marks waits for its drawing alone, not
                         // for what its present queues ([`Target::mark_drawn`]).
                         if unveiling && matches!(changed, Changed::Whole) {
                             layer.target.mark_drawn();
+                        }
+                        // The frame that brings the marks: where its paint went, for the log.
+                        if unveiling {
+                            let parts = &mut self.first_parts;
+                            if let Some(from) = entered.take() {
+                                parts.add(|p| &mut p.prepare_ms, beginning - from);
+                            }
+                            parts.add(|p| &mut p.begin_ms, drawing - beginning);
+                            parts.add(|p| &mut p.draw_ms, finishing - drawing);
+                            parts.add(|p| &mut p.finish_ms, marking - finishing);
+                            parts.add(|p| &mut p.mark_ms, marking.elapsed());
                         }
                         if let Some(t) = &mut traced {
                             t.marks_painted_qpc = Some(vblank_guard::qpc_now());
@@ -730,6 +754,9 @@ impl State {
                             }
                         }
                         let returned = Instant::now();
+                        if unveiling {
+                            unveil_returned = Some(returned);
+                        }
                         if let Some(t) = &mut traced {
                             t.present_done_qpc = Some(vblank_guard::qpc_now());
                         }
@@ -923,6 +950,24 @@ impl State {
                 w.stack.set_bands(bands.as_ref())?;
                 commit = true;
             }
+            // The light coming in or going: the compositor fades its cover in the same
+            // commit as the bands it lies in, with no frame of ours meanwhile. At the exit
+            // it stays as it is and fades out with the dim.
+            if !exiting {
+                let cover = motion
+                    .marks
+                    .light_fade
+                    .filter(|_| !picking && bands.is_some())
+                    .and_then(|f| {
+                        let r = f.rect.intersect(&origin)?;
+                        Some((r.translate(-origin.left, -origin.top), f))
+                    });
+                if w.stack
+                    .show_light_cover(cover.as_ref().map(|(r, f)| (*r, f)))?
+                {
+                    commit = true;
+                }
+            }
             // The marks come with their first frame presented on the shown window
             // ([`Window::veiled`]), in the same commit. That commit waits for the graphics
             // card to finish the frame's drawing ([`frame_drawn`]): a commit that reached
@@ -934,6 +979,7 @@ impl State {
                 let waiting = Instant::now();
                 let done = frame_drawn_now(&mut w.marks.target);
                 let waited = waiting.elapsed();
+                unveil_waited = waited;
                 self.presenting = self.presenting.saturating_add(waited);
                 self.unveil_wait = self.unveil_wait.saturating_add(waited);
                 w.unveil_waited = w.unveil_waited.saturating_add(waited);
@@ -993,7 +1039,11 @@ impl State {
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
+                    let fading = Instant::now();
                     w.stack.fade_dim_begun(curve, ENTRANCE_HEAD_START_FRAMES)?;
+                    if unveil_returned.is_some() {
+                        self.first_parts.add(|p| &mut p.fade_ms, fading.elapsed());
+                    }
                 }
                 commit = true;
                 let started = Instant::now();
@@ -1001,12 +1051,17 @@ impl State {
                 fades_started = Some(started);
             }
             let mut commit_took = Duration::ZERO;
+            if let Some(returned) = unveil_returned {
+                let layers = returned.elapsed().saturating_sub(unveil_waited);
+                self.first_parts.add(|p| &mut p.layers_ms, layers);
+            }
             if commit {
                 let committing = Instant::now();
                 w.stack.commit()?;
                 commit_took = committing.elapsed();
                 if unveiling {
                     self.first_parts.add(|p| &mut p.commit_ms, commit_took);
+                    tail_from = Some(Instant::now());
                 }
                 if let Some((_, _, times)) = &mut drag_frame {
                     times.commit = commit_took;
@@ -1117,6 +1172,9 @@ impl State {
         }
         if latch_cleared {
             self.arm_latch_timer();
+        }
+        if let Some(from) = tail_from {
+            self.first_parts.add(|p| &mut p.tail_ms, from.elapsed());
         }
         Ok(())
     }

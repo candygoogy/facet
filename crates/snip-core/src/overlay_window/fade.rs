@@ -399,6 +399,7 @@ impl State {
         let hide_one = |w: &mut super::Window| {
             // The highlight layer shows nothing and keeps no memory until the next line.
             let _ = w.stack.hide_highlight();
+            let _ = w.stack.show_light_cover(None);
             w.highlight_shown = None;
             if let Some(t) = &w.highlight {
                 let _ = t.trim_surface(&[]);

@@ -497,6 +497,20 @@ pub(crate) struct FirstParts {
     pub(crate) finish_ms: f64,
     /// The commit that brings them, with the dim's entrance.
     pub(crate) commit_ms: f64,
+    /// The selection told where the pointer is ([`State::first_outcome`]).
+    pub(crate) outcome_ms: f64,
+    /// From the paint's start to the marks' target made ready: the frame's state worked out.
+    pub(crate) prepare_ms: f64,
+    /// The mark of their drawing's end left on the graphics card ([`Target::mark_drawn`]).
+    pub(crate) mark_ms: f64,
+    /// From their present's return to the commit, the wait for the card left out: the
+    /// dim's bands, the marks' opacity and the dim's fade set.
+    pub(crate) layers_ms: f64,
+    /// Of `layers_ms`, the dim's fade set ([`snip_render::Layers::fade_dim_begun`], which
+    /// asks the compositor for its frame statistics).
+    pub(crate) fade_ms: f64,
+    /// From the commit to the paint's end.
+    pub(crate) tail_ms: f64,
 }
 
 impl FirstParts {
@@ -4086,6 +4100,7 @@ impl State {
                 // A line coming in is the compositor's to bring in and hold: a still
                 // pointer asks for no frame meanwhile ([`Window::highlight`]).
                 m.set_compositor(true);
+                m.set_light_fade(paint::zone_fade());
                 m
             },
             marks_lead,
@@ -4390,6 +4405,12 @@ impl State {
                 draw_ms = steps.parts.draw_ms,
                 finish_ms = steps.parts.finish_ms,
                 commit_ms = steps.parts.commit_ms,
+                outcome_ms = steps.parts.outcome_ms,
+                prepare_ms = steps.parts.prepare_ms,
+                mark_ms = steps.parts.mark_ms,
+                layers_ms = steps.parts.layers_ms,
+                fade_ms = steps.parts.fade_ms,
+                tail_ms = steps.parts.tail_ms,
                 bars_ms = steps.bars_ms,
                 pointer_ms,
                 total_ms = steps.total_ms,
@@ -4451,6 +4472,7 @@ impl State {
         self.presenting = Duration::ZERO;
         self.unveil_wait = Duration::ZERO;
         self.first_parts = FirstParts::default();
+        let started = Instant::now();
         // `Outcome::Redraw` needs no extra `redraw()`: the first frame's paint paints it.
         let mut outcome = Outcome::Redraw;
         if let (Some(p), Some(s)) = (cursor, self.session.as_mut()) {
@@ -4459,6 +4481,8 @@ impl State {
                 outcome = s.selection.set_mode(Mode::FullScreen);
             }
         }
+        self.first_parts
+            .add(|p| &mut p.outcome_ms, started.elapsed());
         outcome
     }
 

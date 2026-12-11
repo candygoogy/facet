@@ -72,6 +72,7 @@ use windows::core::Interface;
 use crate::backdrop::{
     DIM_DARK_CENTER, DIM_LIGHT_CENTER, VIGNETTE_SIZE, dim_edge, vignette_bitmap,
 };
+use crate::controls::LightFade;
 use crate::easing::CubicCurve;
 
 mod content_fade;
@@ -658,6 +659,12 @@ impl Renderer {
             let band_clips = [visual()?, visual()?, visual()?, visual()?];
             let bands = [visual()?, visual()?, visual()?, visual()?];
             let (dim_effect, marks_effect) = (effect()?, effect()?);
+            // The light's cover, made once with its opacity's animation, which each fade
+            // refills ([`Layers::show_light_cover`]).
+            let (cover_clip, cover, cover_effect) = (visual()?, visual()?, effect()?);
+            let cover_animation = device
+                .CreateAnimation()
+                .map_err(win("render: CreateAnimation"))?;
             let dim_ctx = self.context()?;
             let dark_bmp = vignette_bitmap(VIGNETTE_SIZE, dim, dim_edge(dim), 1);
             let surface_dark =
@@ -720,6 +727,24 @@ impl Renderer {
                     .and_then(|()| dim_group.AddVisual(clip, false, None::<&IDCompositionVisual>))
                     .map_err(win("render: AddVisual"))?;
             }
+            // The cover lies in the bands' hole, so it overlaps none of them either; its own
+            // opacity is multiplied in as it is composed where the device can. It keeps the
+            // dim's picture and stretch, hidden by an empty clip (and at 0) until a fade
+            // shows it, so showing and hiding it set its clip alone.
+            let _ = cover
+                .cast::<IDCompositionVisual2>()
+                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            set_vignette_transform(&cover, size)
+                .and_then(|()| cover.SetContent(&surface_dark))
+                .and_then(|()| cover_clip.SetClip2(&D2D_RECT_F::default()))
+                .and_then(|()| set_opacity(&cover, &cover_effect, 0.0))
+                .map_err(win("render: light cover setup"))?;
+            cover_clip
+                .AddVisual(&cover, false, None::<&IDCompositionVisual>)
+                .and_then(|()| {
+                    dim_group.AddVisual(&cover_clip, false, None::<&IDCompositionVisual>)
+                })
+                .map_err(win("render: AddVisual"))?;
             let picture_content: windows::core::IUnknown = match &picture {
                 Picture::Swap(swap) => swap.cast(),
                 Picture::Surface(surface, _) => surface.cast(),
@@ -741,6 +766,11 @@ impl Renderer {
                 band_clips,
                 bands,
                 shown: Cell::new([None; 4]),
+                cover_clip,
+                cover,
+                cover_effect,
+                cover_animation,
+                cover_shown: Cell::new(None),
                 monitor_size: Cell::new(size),
                 dark: Cell::new(true),
                 marks_set: Cell::new(MarksSet::Held(1.0)),
@@ -1051,8 +1081,12 @@ impl Renderer {
             ctx.CreateSolidColorBrush(&Default::default(), None)
                 .map_err(win("render: CreateSolidColorBrush"))?
         };
+        let dev = self.dev();
+        // A window's target marks and waits for its frames' drawing on the card: its event
+        // query is made now, off any frame's way (the device's first costs ~0.6 ms).
+        let fence = window.as_ref().and_then(|_| event_query(&dev.d3d));
         Ok(Target {
-            dev: self.dev(),
+            dev,
             res: TargetResources {
                 factory: self.factory.clone(),
                 brush,
@@ -1069,11 +1103,25 @@ impl Renderer {
             window,
             surface: None,
             signals_taken: 0,
+            fence,
             drawn: None,
             size,
             pending: None,
         })
     }
+}
+
+/// A new event query on `device` (`D3D11_QUERY_EVENT`), not yet ended; `None` when it
+/// could not be made.
+fn event_query(device: &ID3D11Device) -> Option<ID3D11Query> {
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut query = None;
+    // SAFETY: a plain call on a live device; `query` receives the new query.
+    unsafe { device.CreateQuery(&desc, Some(&mut query)) }.ok()?;
+    query
 }
 
 /// Device-independent round-cap and flat-cap stroke styles shared by all targets on a
@@ -1477,6 +1525,15 @@ pub struct Layers {
     bands: [IDCompositionVisual; 4],
     /// What each band shows now (window pixels); `None` when it shows nothing.
     shown: Cell<[Option<Rect>; 4]>,
+    /// The light's cover ([`Layers::show_light_cover`]): a clip visual over a content visual,
+    /// as a band, in the dim's group, its content always the dim's (an empty clip hides it);
+    /// its opacity, and the animation each fade refills.
+    cover_clip: IDCompositionVisual,
+    cover: IDCompositionVisual,
+    cover_effect: IDCompositionEffectGroup,
+    cover_animation: IDCompositionAnimation,
+    /// Where the cover lies now (window pixels) and when its fade began; `None`: hidden.
+    cover_shown: Cell<Option<(Rect, Instant)>>,
     /// Client size used to scale the vignette surface across the window.
     monitor_size: Cell<Size>,
     /// Whether the dark (`true`) or light (`false`) vignette surface is active.
@@ -1627,12 +1684,14 @@ impl Layers {
             &self.surface_light
         };
         let shown = self.shown.get();
-        for (i, band) in self.bands.iter().enumerate() {
-            if shown[i].is_some() {
-                // SAFETY: plain call on live objects of one device.
-                unsafe { band.SetContent(surface) }
-                    .map_err(win("render: Layers::set_dim_theme"))?;
-            }
+        let bands = self.bands.iter().enumerate();
+        for band in bands
+            .filter(|(i, _)| shown[*i].is_some())
+            .map(|(_, b)| b)
+            .chain([&self.cover])
+        {
+            // SAFETY: plain call on live objects of one device.
+            unsafe { band.SetContent(surface) }.map_err(win("render: Layers::set_dim_theme"))?;
         }
         self.dark.set(dark);
         Ok(true)
@@ -1646,12 +1705,15 @@ impl Layers {
             return Ok(());
         }
         let shown = self.shown.get();
-        for (i, band) in self.bands.iter().enumerate() {
-            if shown[i].is_some() {
-                // SAFETY: plain call on a live visual of one device.
-                unsafe { set_vignette_transform(band, size) }
-                    .map_err(win("render: Layers::set_dim_size"))?;
-            }
+        let bands = self.bands.iter().enumerate();
+        for band in bands
+            .filter(|(i, _)| shown[*i].is_some())
+            .map(|(_, b)| b)
+            .chain([&self.cover])
+        {
+            // SAFETY: plain call on a live visual of one device.
+            unsafe { set_vignette_transform(band, size) }
+                .map_err(win("render: Layers::set_dim_size"))?;
         }
         self.monitor_size.set(size);
         Ok(())
@@ -1661,6 +1723,69 @@ impl Layers {
     /// [`Layers::set_bands`] last set them.
     pub fn bands(&self) -> [Option<Rect>; 4] {
         self.shown.get()
+    }
+
+    /// The light's cover: the dim over `rect` (window pixels, in the bands' hole), its
+    /// opacity on `fade`'s line from `fade.from` to `fade.to`, which the compositor runs by
+    /// itself from where it is now (`fade.since` on the caller's clock); `None` hides it.
+    /// The same rectangle and fade as before cost nothing; another rectangle moves its clip
+    /// only; a new fade (another `since`) refills the one animation the layers keep. Takes
+    /// effect at the next [`Layers::commit`]. True when anything changed.
+    pub fn show_light_cover(&self, cover: Option<(Rect, &LightFade)>) -> Result<bool, WinError> {
+        let shown = self.cover_shown.get();
+        let want = cover.map(|(r, f)| (r, f.since));
+        if shown == want {
+            return Ok(false);
+        }
+        let set = || -> windows::core::Result<()> {
+            // SAFETY: plain calls on live objects of one device; the animation is copied by
+            // SetOpacity, so refilling it later changes nothing already set.
+            unsafe {
+                let Some((r, fade)) = cover else {
+                    return self.cover_clip.SetClip2(&D2D_RECT_F::default());
+                };
+                self.cover_clip.SetClip2(&D2D_RECT_F {
+                    left: r.left as f32,
+                    top: r.top as f32,
+                    right: r.right as f32,
+                    bottom: r.bottom as f32,
+                })?;
+                if shown.map(|s| s.1) == Some(fade.since) {
+                    return Ok(());
+                }
+                let length = fade.length().as_secs_f64();
+                if length <= 0.0 {
+                    return set_opacity(&self.cover, &self.cover_effect, fade.to);
+                }
+                let a = &self.cover_animation;
+                a.Reset()?;
+                if let Ok(stats) = self.device.GetFrameStatistics()
+                    && stats.timeFrequency > 0
+                {
+                    let elapsed = Instant::now().saturating_duration_since(fade.since);
+                    let back = (elapsed.as_secs_f64() * stats.timeFrequency as f64) as i64;
+                    let _ = a.SetAbsoluteBeginTime(stats.currentTime - back);
+                }
+                a.AddCubic(
+                    0.0,
+                    fade.from,
+                    ((fade.to - fade.from) as f64 / length) as f32,
+                    0.0,
+                    0.0,
+                )?;
+                a.End(length, fade.to)?;
+                self.cover_effect.SetOpacity(a)?;
+                self.cover.SetEffect(&self.cover_effect)
+            }
+        };
+        set().map_err(win("render: Layers::show_light_cover"))?;
+        self.cover_shown.set(want);
+        Ok(true)
+    }
+
+    /// Where the light's cover lies now (window pixels); `None` while hidden.
+    pub fn light_cover(&self) -> Option<Rect> {
+        self.cover_shown.get().map(|(r, _)| r)
     }
 
     /// The dim shows at `opacity` (0.0 to 1.0), held there, from the next commit.
@@ -2210,6 +2335,11 @@ pub struct Target {
     pub(crate) pending: Option<WinError>,
     /// How many frame signals [`Target::frame_ready`] has taken.
     signals_taken: u64,
+    /// The event query a window's target ends for [`Target::mark_drawn`] and
+    /// [`Target::wait_for_gpu`], made with the target and used again for each mark: making
+    /// the device's first query costs ~0.6 ms, each later one ~0.01 ms, on the first
+    /// visible frame's way.
+    fence: Option<ID3D11Query>,
     /// The mark [`Target::mark_drawn`] left after this painting's drawing, until
     /// [`Target::wait_for_drawn`] takes it or the next painting begins.
     drawn: Option<ID3D11Query>,
@@ -2438,21 +2568,16 @@ impl Target {
     }
 
     /// An event query ended on the device's immediate context: done once the card has done
-    /// all the work submitted before it. `None` when it could not be made.
+    /// all the work submitted before it. The target's own ([`Target::fence`]), ended again,
+    /// when it has one; else a new one. `None` when it could not be made.
     fn end_event(&self) -> Option<ID3D11Query> {
-        let desc = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_EVENT,
-            MiscFlags: 0,
+        let query = match &self.fence {
+            Some(q) => q.clone(),
+            None => event_query(&self.dev.d3d)?,
         };
-        // SAFETY: plain calls on a live device.
-        unsafe {
-            let ctx = self.dev.d3d.GetImmediateContext().ok()?;
-            let mut query = None;
-            self.dev.d3d.CreateQuery(&desc, Some(&mut query)).ok()?;
-            let query = query?;
-            ctx.End(&query);
-            Some(query)
-        }
+        // SAFETY: plain calls on a live device; the query is of that device.
+        unsafe { self.dev.d3d.GetImmediateContext().ok()?.End(&query) };
+        Some(query)
     }
 
     /// Waits until `until` for the event query `query` ([`Target::end_event`]). True when

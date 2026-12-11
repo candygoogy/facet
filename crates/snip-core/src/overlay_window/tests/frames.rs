@@ -1018,3 +1018,64 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     assert_eq!(timing_after.deferred, timing_before.deferred);
     assert!(state.hover_latches());
 }
+
+/// The light comes in and goes with the line's fade on the compositor (`SNIP_ZONE_FADE`):
+/// the move that shows a new highlight commits it in its own call, as with the switch off,
+/// the dim's hole open under a cover the compositor fades; the move that shows none keeps
+/// the hole open under the cover until the fade's end closes it.
+#[test]
+fn the_light_fades_with_the_line_from_the_change_s_own_frame() {
+    let bounds = rect(0, 0, 1280, 720);
+    let window = rect(200, 100, 600, 400);
+    for fade in [true, false] {
+        let (mut overlay, layout) = hidden_overlay(bounds, true);
+        let frozen = grey_frozen(&mut overlay, &layout);
+        let one = vec![WindowInfo {
+            id: 1,
+            bounds: window,
+            title: "one".to_owned(),
+        }];
+        overlay.show(frozen, one, Mode::Window, false).unwrap();
+        settle_frames(&mut overlay);
+        end_fades(&mut overlay);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.pointer_now = test_pointer;
+            state
+                .session
+                .as_mut()
+                .unwrap()
+                .marks_motion
+                .set_light_fade(fade);
+        }
+        POINTER.with(|p| p.set(Some(at(900, 600))));
+        overlay.state.borrow_mut().on_move(at(900, 600), false);
+        settle_frames(&mut overlay);
+        let cover = |o: &Overlay| o.state.borrow().windows[0].stack.light_cover();
+        let bands = |o: &Overlay| o.state.borrow().windows[0].stack.bands();
+        let open = [
+            Some(rect(0, 0, 1280, 100)),
+            Some(rect(0, 400, 1280, 720)),
+            Some(rect(0, 100, 200, 400)),
+            Some(rect(600, 100, 1280, 400)),
+        ];
+        let closed = [Some(bounds), None, None, None];
+        assert_eq!(bands(&overlay), closed);
+        // In: the move's own call shows the change, as with the switch off: the hole open
+        // and the cover over it, in the commit of its frame.
+        POINTER.with(|p| p.set(Some(at(300, 200))));
+        overlay.state.borrow_mut().on_move(at(300, 200), false);
+        assert_eq!(bands(&overlay), open, "fade {fade}");
+        assert_eq!(cover(&overlay), fade.then_some(window));
+        settle_frames(&mut overlay);
+        // Out: the hole stays open under the cover while it fades, then the dim closes.
+        POINTER.with(|p| p.set(Some(at(900, 600))));
+        overlay.state.borrow_mut().on_move(at(900, 600), false);
+        let expect = if fade { open } else { closed };
+        assert_eq!(bands(&overlay), expect, "fade {fade}");
+        assert_eq!(cover(&overlay), fade.then_some(window));
+        settle_frames(&mut overlay);
+        assert_eq!(bands(&overlay), closed, "fade {fade}");
+        assert_eq!(cover(&overlay), None);
+    }
+}

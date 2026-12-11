@@ -136,7 +136,17 @@ fn a_show_records_its_steps() {
     // The paint's own parts, within it: the marks' frame was painted.
     let p = s.parts;
     assert!(p.draw_ms > 0.0, "{s:?}");
-    let paint_parts = p.entrance_ms + p.begin_ms + p.draw_ms + p.finish_ms + p.commit_ms;
+    let paint_parts = p.entrance_ms
+        + p.outcome_ms
+        + p.prepare_ms
+        + p.begin_ms
+        + p.draw_ms
+        + p.finish_ms
+        + p.mark_ms
+        + p.layers_ms
+        + p.commit_ms
+        + p.tail_ms;
+    assert!(p.fade_ms <= p.layers_ms + 1e-6, "{s:?}");
     assert!(paint_parts <= s.paint_ms + 1e-6, "{s:?}");
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);

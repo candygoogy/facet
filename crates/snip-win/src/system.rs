@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     COLOR_3DFACE, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
     COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, EnumDisplayMonitors,
     GetMonitorInfoW, GetSysColor, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromWindow, SYS_COLOR_INDEX,
+    MONITORINFOEXW, MonitorFromRect, MonitorFromWindow, SYS_COLOR_INDEX,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -664,6 +664,29 @@ pub fn monitors() -> Result<Layout, WinError> {
         });
     }
     Ok(layout)
+}
+
+/// Windows' display scale in percent (100 is 96 DPI) of the monitor that holds the most of
+/// `r` (the nearest one when none does), physical pixels; 100 when Windows cannot tell. Two
+/// cheap calls with no lock or allocation, for the zone workers.
+pub fn scale_percent_of(r: Rect) -> u32 {
+    let rc = RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    // SAFETY: `rc` is a valid RECT for the call's duration.
+    let monitor = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_invalid() {
+        return 100;
+    }
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    // SAFETY: `monitor` came from Windows; both pointers are valid.
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_err() {
+        return 100;
+    }
+    ((dpi_x * 100 + 48) / 96).clamp(100, 500)
 }
 
 fn monitors_uncached() -> Result<Layout, WinError> {

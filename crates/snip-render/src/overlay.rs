@@ -18,11 +18,12 @@ use crate::controls::capture_bar;
 use crate::controls::toast::{BarToast, paint_bar_toast_in};
 use crate::controls::{
     Bar, Chip, Control, ControlId, ExtractorGlow, Flyout, KeyTips, LABEL_SHADOW_PX, LensView,
-    MagnifierView, MarksGhost, Motion, RecordAction, SelectionMotion, TEXT_LAYER_REACH_PX,
-    TOOLBAR_SLIDE_DIP, TextTools, ToolbarKind, Tooltip, WordLines, glow_reach_px, label_rect,
-    markup_toolbar, paint_bar_moving, paint_chip_in, paint_extractor_glow, paint_flyout_in,
-    paint_hint_with, paint_key_tips, paint_main_bar, paint_passing_label, paint_record_morph,
-    paint_strip_morph, paint_text_highlights, paint_tooltip_with, place_toolbar,
+    LightFade, MagnifierView, MarksGhost, Motion, RecordAction, SelectionMotion,
+    TEXT_LAYER_REACH_PX, TOOLBAR_SLIDE_DIP, TextTools, ToolbarKind, Tooltip, WordLines,
+    glow_reach_px, label_rect, markup_toolbar, paint_bar_moving, paint_chip_in,
+    paint_extractor_glow, paint_flyout_in, paint_hint_with, paint_key_tips, paint_main_bar,
+    paint_passing_label, paint_record_morph, paint_strip_morph, paint_text_highlights,
+    paint_tooltip_with, place_toolbar,
 };
 use crate::draw::{
     Backing, PaintList, ViewTransform, paint_document, paint_document_list, paint_list,
@@ -386,6 +387,17 @@ impl<'a> Shape<'a> {
         }
     }
 
+    /// The dim's rectangular hole with the marks `moving`: the shape's rectangle, or with
+    /// nothing to show a light that goes, open under its cover until its fade ends
+    /// ([`SelectionMotion::light_fade`]); the marks draw nothing there.
+    fn dim_hole(&self, moving: &SelectionMotion) -> Option<Rect> {
+        match self {
+            Shape::Rect(r, _) | Shape::Window(r) => Some(*r),
+            Shape::None => moving.light_fade.filter(LightFade::goes).map(|f| f.rect),
+            Shape::Path(..) | Shape::Drawing(..) => None,
+        }
+    }
+
     /// The undimmed area, as a polygon on pixel edges.
     fn hole(&self) -> Hole {
         match self {
@@ -562,10 +574,10 @@ pub fn dim_bands(
     moving: &SelectionMotion,
     monitor: Rect,
 ) -> Option<[Rect; 4]> {
-    match Shape::of(selection).lit(moving) {
+    let shape = Shape::of(selection).lit(moving);
+    match shape {
         Shape::Path(..) => None,
-        Shape::Rect(r, _) | Shape::Window(r) => Some(bands_around(monitor, Some(r))),
-        Shape::None | Shape::Drawing(..) => Some(bands_around(monitor, None)),
+        _ => Some(bands_around(monitor, shape.dim_hole(moving))),
     }
 }
 
@@ -799,11 +811,16 @@ fn paint_overlay_in(
     }
     let alpha = dim_alpha(view.dim);
     if alpha > 0 && (!marks_only || dim_painted(shape)) {
-        match shape {
-            Shape::Rect(r, _) | Shape::Window(r) => {
-                p.fill_vignette_around(monitor, RectF::from(*r), view.dim, edge);
+        match shape.dim_hole(&moving) {
+            Some(r) => {
+                p.fill_vignette_around(monitor, RectF::from(r), view.dim, edge);
+                // The light coming in or going: the compositor's cover of dim over it.
+                if let Some(f) = moving.light_fade.filter(|f| !marks_only && f.opacity > 0.0) {
+                    let k = f.opacity.min(1.0);
+                    p.fill_vignette_rect(monitor, RectF::from(f.rect), view.dim * k, edge * k);
+                }
             }
-            _ => {
+            None => {
                 p.fill_vignette_with_hole(monitor, hole.points(), view.dim, edge);
                 // A freeform shape just closed: its inside lights up.
                 if let (Shape::Path(..), Some((_, lit))) = (shape, moving.closing) {

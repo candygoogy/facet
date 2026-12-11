@@ -1,12 +1,13 @@
 //! Zones in Rectangle mode: the window under the pointer, its child windows and its UI
 //! Automation parts, nested by containment. A hover lights one zone of the chain under the
-//! pointer, the smallest by default; the wheel steps one level larger or smaller.
+//! pointer, by default the smallest worth a screenshot ([`ZoneScale::worth_default`]); the
+//! wheel steps one level larger or smaller.
 
 use crate::rect::{Point, Rect};
 
 /// Where a zone comes from. The order puts broader containers before finer parts so a
 /// window keeps its kind when a full-window child or part collapses into it, while among
-/// non-window zones nested within [`NEAR_RECT_PX`] pixels the inner kind wins.
+/// nested non-window zones that are one level ([`ZoneScale::near`]) the inner kind wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ZoneKind {
     /// A top-level window's visible frame.
@@ -17,28 +18,132 @@ pub enum ZoneKind {
     Part,
 }
 
-/// Minimum width and height of an inner zone (and of an occluded zone), in pixels.
+/// Minimum width and height of a zone a worker offers (and of an occluded zone), in pixels:
+/// a cheap pre-filter, [`ZoneScale`] sets the floor of the levels in DIP.
 pub const MIN_ZONE_SIDE_PX: u32 = 6;
 
-/// Minimum area of an inner zone (and of an occluded zone), in pixels squared (12 × 12).
+/// Minimum area of a zone a worker offers (and of an occluded zone), in pixels squared
+/// (12 × 12).
 pub const MIN_ZONE_AREA_PX: u64 = 12 * 12;
 
-/// Nested zones whose four edges each differ by at most this many pixels collapse into one
-/// level.
+/// Nested levels whose four edges each differ by at most this many pixels are always one
+/// level, at any scale and size ([`ZoneScale::near`] allows more).
 pub const NEAR_RECT_PX: u32 = 2;
 
-/// True when `r` is large enough to offer as a zone: at least [`MIN_ZONE_SIDE_PX`] px on
+/// Every level below the window is at least this many DIP on each side.
+pub const MIN_LEVEL_SIDE_DIP: u32 = 16;
+
+/// Nested levels whose four edges each differ by at most this many DIP, and by at most
+/// [`NEAR_LEVEL_PERCENT`] of the outer one's shorter side, are one level.
+pub const NEAR_LEVEL_DIP: u32 = 6;
+
+/// See [`NEAR_LEVEL_DIP`].
+pub const NEAR_LEVEL_PERCENT: u32 = 4;
+
+/// The default level is at least this many DIP on its shorter side...
+pub const DEFAULT_LEVEL_SIDE_DIP: u32 = 48;
+
+/// ...and at least this many DIP² in area (for example 48 × 250 or 100 × 120).
+pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 12_000;
+
+/// UI Automation control types that are never the default level, as bits from ControlType
+/// 50000 (`UIA_ButtonControlTypeId`): Button, Check box, Combo box, Link, Menu item, Progress
+/// bar, Radio button, Scroll bar, Slider, Spinner, Tab item, Text, Tree item, Thumb, Split
+/// button, Header item and Separator. The wheel still reaches them.
+const LEAF_CONTROLS: u64 = (1 << 0)
+    | (1 << 2)
+    | (1 << 3)
+    | (1 << 5)
+    | (1 << 11)
+    | (1 << 12)
+    | (1 << 13)
+    | (1 << 14)
+    | (1 << 15)
+    | (1 << 16)
+    | (1 << 19)
+    | (1 << 20)
+    | (1 << 24)
+    | (1 << 27)
+    | (1 << 31)
+    | (1 << 35)
+    | (1 << 38);
+
+/// True when `r` is large enough for a worker to offer: at least [`MIN_ZONE_SIDE_PX`] px on
 /// each side and at least [`MIN_ZONE_AREA_PX`] px² in area.
 pub fn zone_large_enough(r: &Rect) -> bool {
     r.width() >= MIN_ZONE_SIDE_PX && r.height() >= MIN_ZONE_SIDE_PX && area(r) >= MIN_ZONE_AREA_PX
 }
 
-/// True when every edge of `a` and `b` differs by at most [`NEAR_RECT_PX`] pixels.
-pub fn rects_near(a: &Rect, b: &Rect) -> bool {
-    a.left.abs_diff(b.left) <= NEAR_RECT_PX
-        && a.top.abs_diff(b.top) <= NEAR_RECT_PX
-        && a.right.abs_diff(b.right) <= NEAR_RECT_PX
-        && a.bottom.abs_diff(b.bottom) <= NEAR_RECT_PX
+/// The level rules at one display scale, in physical pixels, worked out once per scale with
+/// integer math: the floor of every level, when nested levels are one, and which level is
+/// the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneScale {
+    /// [`MIN_LEVEL_SIDE_DIP`], rounded up.
+    min_side_px: u32,
+    /// [`NEAR_LEVEL_DIP`], rounded down.
+    near_px: u32,
+    /// [`DEFAULT_LEVEL_SIDE_DIP`], rounded up.
+    default_side_px: u32,
+    /// [`DEFAULT_LEVEL_AREA_DIP2`], rounded up.
+    default_area_px: u64,
+}
+
+impl ZoneScale {
+    /// The rules at Windows' display scale `scale_percent` (100 is 96 DPI; 0 reads as 100).
+    pub const fn new(scale_percent: u32) -> ZoneScale {
+        let s = if scale_percent == 0 {
+            100
+        } else {
+            scale_percent as u64
+        };
+        ZoneScale {
+            min_side_px: (MIN_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
+            near_px: (NEAR_LEVEL_DIP as u64 * s / 100) as u32,
+            default_side_px: (DEFAULT_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
+            default_area_px: (DEFAULT_LEVEL_AREA_DIP2 * s * s).div_ceil(100 * 100),
+        }
+    }
+
+    /// True when `r` may be a level below the window: at least [`MIN_LEVEL_SIDE_DIP`] on
+    /// each side.
+    pub fn large_enough(&self, r: &Rect) -> bool {
+        r.width() >= self.min_side_px && r.height() >= self.min_side_px
+    }
+
+    /// True when nested levels `outer` and `inner` are one: each edge differs by at most
+    /// [`NEAR_LEVEL_DIP`] and [`NEAR_LEVEL_PERCENT`] of `outer`'s shorter side, or by
+    /// [`NEAR_RECT_PX`] whatever their size.
+    pub fn near(&self, outer: &Rect, inner: &Rect) -> bool {
+        let most = self.near_px.max(NEAR_RECT_PX);
+        let d = outer.left.abs_diff(inner.left);
+        if d > most {
+            return false;
+        }
+        let d = d.max(outer.top.abs_diff(inner.top));
+        if d > most {
+            return false;
+        }
+        let d = d
+            .max(outer.right.abs_diff(inner.right))
+            .max(outer.bottom.abs_diff(inner.bottom));
+        // Only levels already within the DIP tolerance pay for the share of the side.
+        d <= NEAR_RECT_PX
+            || (d <= most && d <= outer.width().min(outer.height()) * NEAR_LEVEL_PERCENT / 100)
+    }
+
+    /// True when `z` may be the default level: its shorter side at least
+    /// [`DEFAULT_LEVEL_SIDE_DIP`], its area at least [`DEFAULT_LEVEL_AREA_DIP2`], and not a
+    /// leaf control ([`LEAF_CONTROLS`]).
+    pub fn worth_default(&self, z: &Zone) -> bool {
+        let r = &z.rect;
+        r.width().min(r.height()) >= self.default_side_px
+            && area(r) >= self.default_area_px
+            && !(z.kind == ZoneKind::Part
+                && z.control
+                    .checked_sub(50_000)
+                    .is_some_and(|i| i < 64 && LEAF_CONTROLS & (1 << i) != 0))
+    }
 }
 
 /// One UI Automation element from a window snapshot, in pre-order (every parent before its
@@ -207,15 +312,26 @@ pub struct ZoneTree {
 }
 
 impl ZoneTree {
-    /// The tree of the window `window` and the zones `inner` (child windows and parts).
-    ///
-    /// Each zone is clipped to the window; empty ones and ones failing [`zone_large_enough`]
-    /// are dropped. A zone's parent is the deepest zone that holds it whole (the topmost of
-    /// equally deep ones). Nested zones whose four edges each differ by at most
-    /// [`NEAR_RECT_PX`] pixels collapse into one level (the inner kind and control win, while
-    /// the top-level window keeps [`ZoneKind::Window`]). Containers that equal their only
-    /// child are skipped. Among overlapping siblings, one later in `inner` is on top.
+    /// [`ZoneTree::at_scale`] at 100 %.
     pub fn new(window: Rect, inner: impl IntoIterator<Item = Zone>) -> ZoneTree {
+        ZoneTree::at_scale(window, inner, ZoneScale::new(100))
+    }
+
+    /// The tree of the window `window` and the zones `inner` (child windows and parts), with
+    /// the level rules of `scale` (the window's monitor), applied once here as the zones
+    /// arrive so a hover only walks levels that may light.
+    ///
+    /// Each zone is clipped to the window; empty ones and ones under the floor
+    /// ([`ZoneScale::large_enough`]) are dropped. A zone's parent is the deepest zone that
+    /// holds it whole (the topmost of equally deep ones). A zone that is one level with its
+    /// parent ([`ZoneScale::near`]) collapses into it: the parent keeps its rectangle, the
+    /// inner kind and control win, while the top-level window keeps [`ZoneKind::Window`].
+    /// Among overlapping siblings, one later in `inner` is on top.
+    pub fn at_scale(
+        window: Rect,
+        inner: impl IntoIterator<Item = Zone>,
+        scale: ZoneScale,
+    ) -> ZoneTree {
         let mut nodes = vec![Node {
             zone: Zone {
                 rect: window,
@@ -232,7 +348,7 @@ impl ZoneTree {
             .into_iter()
             .filter_map(|z| {
                 let rect = z.rect.intersect(&window)?;
-                zone_large_enough(&rect).then_some(Zone { rect, ..z })
+                scale.large_enough(&rect).then_some(Zone { rect, ..z })
             })
             .enumerate()
             .collect();
@@ -254,7 +370,7 @@ impl ZoneTree {
                 .filter(|&c| holds(&nodes[c as usize].zone.rect, r))
                 .max_by_key(|&c| (nodes[c as usize].zone.depth, order[c as usize]))
                 .map_or(0, |c| c as usize);
-            if rects_near(&nodes[parent].zone.rect, r) {
+            if scale.near(&nodes[parent].zone.rect, r) {
                 if parent != 0 {
                     // Collapse into one level; the inner kind and control win.
                     nodes[parent].zone.kind = zone.kind;
@@ -337,18 +453,53 @@ impl ZoneTree {
     }
 }
 
-/// Which zone of the chain under the pointer is picked: the smallest, unless the wheel
-/// stepped to another one, which stays picked until the pointer leaves it.
+/// Which zone of the chain under the pointer is picked: the default level (the smallest
+/// worth a screenshot, [`ZoneScale::worth_default`]), unless the wheel stepped to another
+/// one, which stays picked until the pointer leaves it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ZoneLevel {
-    /// The zone the wheel stepped to; `None` picks the smallest.
+    /// The zone the wheel stepped to; `None` picks the default level.
     held: Option<Rect>,
+    /// Index of the default level in the chain [`ZoneLevel::build`] last built.
+    default: usize,
 }
 
 impl ZoneLevel {
-    /// The picked zone of `chain` (largest first, as [`ZoneTree::chain`] gives it), for the
-    /// pointer's current position. A zone held by the wheel that is no longer in the chain
-    /// (the pointer left it) lets go, and the smallest is picked again.
+    /// Makes `chain` (largest first, as [`ZoneTree::chain`] gives it, after occlusion
+    /// trimming) into levels in place, in one pass with no allocation: levels below the
+    /// window under the floor ([`ZoneScale::large_enough`]) go, and a level that is one with
+    /// the level above it ([`ZoneScale::near`]) collapses into it (the outer rectangle stays,
+    /// the inner kind and control win unless the outer is the window). Notes the default
+    /// level, the smallest worth a screenshot or else the window (a scan from the smallest
+    /// up, which usually stops at once), and returns the pick.
+    pub fn build(&mut self, chain: &mut Vec<Zone>, scale: ZoneScale) -> Option<Zone> {
+        let mut w = 0usize;
+        for i in 0..chain.len() {
+            let z = chain[i];
+            if w > 0 && z.kind != ZoneKind::Window && !scale.large_enough(&z.rect) {
+                continue;
+            }
+            if w > 0 && scale.near(&chain[w - 1].rect, &z.rect) {
+                if chain[w - 1].kind != ZoneKind::Window {
+                    chain[w - 1].kind = z.kind;
+                    chain[w - 1].control = z.control;
+                }
+                continue;
+            }
+            chain[w] = z;
+            w += 1;
+        }
+        chain.truncate(w);
+        self.default = chain
+            .iter()
+            .rposition(|z| scale.worth_default(z))
+            .unwrap_or(0);
+        self.pick(chain)
+    }
+
+    /// The picked zone of `chain` as [`ZoneLevel::build`] left it, for the pointer's
+    /// current position. A zone held by the wheel that is no longer in the chain (the
+    /// pointer left it) lets go, and the default level is picked again.
     pub fn pick(&mut self, chain: &[Zone]) -> Option<Zone> {
         if let Some(held) = self.held {
             if let Some(z) = chain.iter().find(|z| z.rect == held) {
@@ -356,7 +507,9 @@ impl ZoneLevel {
             }
             self.held = None;
         }
-        chain.last().copied()
+        chain
+            .get(self.default.min(chain.len().saturating_sub(1)))
+            .copied()
     }
 
     /// Steps one level per notch: `notches > 0` (wheel up) to larger zones, `< 0` to
@@ -364,16 +517,17 @@ impl ZoneLevel {
     pub fn wheel(&mut self, chain: &[Zone], notches: i32) -> Option<Zone> {
         let current = self.pick(chain)?;
         let last = chain.len() - 1;
+        let default = self.default.min(last);
         let at = chain
             .iter()
             .position(|z| z.rect == current.rect)
-            .unwrap_or(last);
+            .unwrap_or(default);
         let to = (at as i64 - i64::from(notches)).clamp(0, last as i64) as usize;
-        self.held = (to != last).then_some(chain[to].rect);
+        self.held = (to != default).then_some(chain[to].rect);
         Some(chain[to])
     }
 
-    /// Back to the smallest zone, as at the start of a session.
+    /// Back to the default level, as at the start of a session.
     pub fn reset(&mut self) {
         self.held = None;
     }
@@ -580,27 +734,6 @@ fn prune_dominated(rects: &mut Vec<Rect>) {
     rects.truncate(w);
 }
 
-/// Collapses adjacent levels in a hit-tested chain (largest first, e.g. after occlusion
-/// trimming) whose four edges each differ by at most [`NEAR_RECT_PX`] pixels, in place.
-/// Keeps [`ZoneKind::Window`] when the top-level window is involved; otherwise the inner
-/// kind and control win.
-pub fn collapse_chain(chain: &mut Vec<Zone>) {
-    let mut w = 0usize;
-    for i in 0..chain.len() {
-        let z = chain[i];
-        if w > 0 && rects_near(&chain[w - 1].rect, &z.rect) {
-            if chain[w - 1].kind != ZoneKind::Window {
-                chain[w - 1].kind = z.kind;
-                chain[w - 1].control = z.control;
-            }
-        } else {
-            chain[w] = z;
-            w += 1;
-        }
-    }
-    chain.truncate(w);
-}
-
 /// Cells per side of the grid that [`ZoneTree::new`] finds parents with.
 const GRID: usize = 32;
 
@@ -773,16 +906,25 @@ mod tests {
         );
     }
 
+    /// The chain of [`sample`] under the part, built into levels at 100 %: the window, the
+    /// outer pane, the inner pane (the default: the smallest worth a screenshot) and the
+    /// 40 × 20 part.
+    fn sample_levels(level: &mut ZoneLevel, p: Point) -> Vec<Zone> {
+        let mut chain = sample().chain(p);
+        level.build(&mut chain, ZoneScale::new(100));
+        chain
+    }
+
     #[test]
-    fn zone_level_picks_the_smallest_steps_with_the_wheel_and_stops_at_the_ends() {
-        let tree = sample();
-        let chain = tree.chain(Point { x: 120, y: 120 });
+    fn zone_level_picks_the_default_steps_with_the_wheel_and_stops_at_the_ends() {
         let mut level = ZoneLevel::default();
-        assert_eq!(level.pick(&chain), Some(chain[3]));
+        let chain = sample_levels(&mut level, Point { x: 120, y: 120 });
+        assert_eq!(chain.len(), 4);
+        assert_eq!(level.pick(&chain), Some(chain[2]), "the smallest worth it");
+        assert_eq!(level.wheel(&chain, -1), Some(chain[3]), "smaller by wheel");
         assert_eq!(level.wheel(&chain, 1), Some(chain[2]));
-        assert_eq!(level.wheel(&chain, 2), Some(chain[0]));
         assert_eq!(
-            level.wheel(&chain, 1),
+            level.wheel(&chain, 3),
             Some(chain[0]),
             "stops at the window"
         );
@@ -794,32 +936,139 @@ mod tests {
             "stops at the smallest"
         );
         assert_eq!(level.wheel(&[], 1), None);
-        level.wheel(&chain, 1);
         level.reset();
-        assert_eq!(level.pick(&chain), Some(chain[3]));
+        assert_eq!(level.pick(&chain), Some(chain[2]));
     }
 
     #[test]
     fn zone_level_holds_while_the_pointer_stays_inside_and_resets_when_it_leaves() {
-        let tree = sample();
         let mut level = ZoneLevel::default();
-        let at_part = tree.chain(Point { x: 120, y: 120 });
+        let at_part = sample_levels(&mut level, Point { x: 120, y: 120 });
         // Up to the pane at (50, 50, 600, 500).
-        level.wheel(&at_part, 2);
-        let elsewhere_in_pane = tree.chain(Point { x: 400, y: 400 });
+        level.wheel(&at_part, 1);
+        let mut elsewhere_in_pane = sample().chain(Point { x: 400, y: 400 });
         assert_eq!(
-            level.pick(&elsewhere_in_pane).map(|z| z.rect),
+            level
+                .build(&mut elsewhere_in_pane, ZoneScale::new(100))
+                .map(|z| z.rect),
             Some(rect(50, 50, 600, 500))
         );
         // Back over the part: still the pane, it was never left.
+        let at_part = sample_levels(&mut level, Point { x: 120, y: 120 });
         assert_eq!(
             level.pick(&at_part).map(|z| z.rect),
             Some(rect(50, 50, 600, 500))
         );
-        // Out of the pane: the smallest again, and it stays so on the way back.
-        let outside = tree.chain(Point { x: 700, y: 700 });
-        assert_eq!(level.pick(&outside).map(|z| z.rect), Some(WINDOW));
-        assert_eq!(level.pick(&at_part), Some(at_part[3]));
+        // Out of the pane: the default again, and it stays so on the way back.
+        let mut outside = sample().chain(Point { x: 700, y: 700 });
+        assert_eq!(
+            level
+                .build(&mut outside, ZoneScale::new(100))
+                .map(|z| z.rect),
+            Some(WINDOW)
+        );
+        let at_part = sample_levels(&mut level, Point { x: 120, y: 120 });
+        assert_eq!(level.pick(&at_part), Some(at_part[2]));
+    }
+
+    #[test]
+    fn zone_scale_turns_the_dip_rules_into_pixels() {
+        // (scale, floor, near tolerance on a large zone, default side, default area).
+        for (scale, floor, near, side, area_px) in [
+            (100, 16, 6, 48, 12_000u32),
+            (125, 20, 7, 60, 18_750),
+            (150, 24, 9, 72, 27_000),
+            (175, 28, 10, 84, 36_750),
+            (200, 32, 12, 96, 48_000),
+        ] {
+            let s = ZoneScale::new(scale);
+            let sq = |n: u32| rect(0, 0, n as i32, n as i32);
+            assert!(s.large_enough(&sq(floor)), "{scale}: {floor} px passes");
+            assert!(!s.large_enough(&sq(floor - 1)), "{scale}: one less fails");
+            let big = rect(0, 0, 1000, 1000);
+            let inset = |d: i32| rect(d, d, 1000 - d, 1000 - d);
+            assert!(s.near(&big, &inset(near)), "{scale}: {near} px is near");
+            assert!(!s.near(&big, &inset(near + 1)), "{scale}: one more is not");
+            let part = |w: u32, h: u32, control: u16| Zone {
+                rect: rect(0, 0, w as i32, h as i32),
+                kind: ZoneKind::Part,
+                depth: 0,
+                control,
+            };
+            let long = area_px.div_ceil(side);
+            assert!(s.worth_default(&part(side, long, 50_008)));
+            assert!(!s.worth_default(&part(side - 1, 4000, 50_008)), "too thin");
+            assert!(!s.worth_default(&part(side, long - 1, 50_008)), "too small");
+            assert!(
+                !s.worth_default(&part(1000, 1000, 50_000)),
+                "a button is a leaf"
+            );
+        }
+        // The 4 % share caps the tolerance on smaller zones, never under 2 px.
+        let s = ZoneScale::new(150);
+        let r = rect(0, 0, 100, 400);
+        assert!(s.near(&r, &rect(4, 4, 96, 396)));
+        assert!(!s.near(&r, &rect(5, 0, 100, 400)));
+        let tiny = rect(0, 0, 30, 30);
+        assert!(s.near(&tiny, &rect(2, 2, 28, 28)));
+        assert!(!s.near(&tiny, &rect(3, 0, 30, 30)));
+        assert_eq!(ZoneScale::new(0), ZoneScale::new(100));
+    }
+
+    #[test]
+    fn zone_default_level_skips_leaf_controls_and_small_parts() {
+        // At 150 %: a window, a tool bar 90 px tall, a button in it.
+        let part = |r: Rect, control: u16| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            depth: 0,
+            control,
+        };
+        let window = rect(0, 0, 2400, 1500);
+        let tree = ZoneTree::at_scale(
+            window,
+            [
+                part(rect(0, 0, 2400, 90), 50_021),
+                part(rect(10, 10, 80, 80), 50_000),
+                part(rect(0, 200, 1800, 1400), 50_008),
+                part(rect(0, 200, 1800, 350), 50_007),
+                part(rect(20, 220, 1020, 320), 50_020),
+                part(rect(1200, 220, 1260, 280), 50_006),
+            ],
+            ZoneScale::new(150),
+        );
+        let mut level = ZoneLevel::default();
+        let pick = |level: &mut ZoneLevel, p: Point| {
+            let mut chain = tree.chain(p);
+            level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect)
+        };
+        assert_eq!(
+            pick(&mut level, Point { x: 40, y: 40 }),
+            Some(rect(0, 0, 2400, 90)),
+            "the tool bar, not its button"
+        );
+        assert_eq!(
+            pick(&mut level, Point { x: 500, y: 270 }),
+            Some(rect(0, 200, 1800, 350)),
+            "the list item, not its text"
+        );
+        assert_eq!(
+            pick(&mut level, Point { x: 1230, y: 250 }),
+            Some(rect(0, 200, 1800, 350)),
+            "a 60 px image is too small"
+        );
+        assert_eq!(
+            pick(&mut level, Point { x: 500, y: 1000 }),
+            Some(rect(0, 200, 1800, 1400)),
+            "the list"
+        );
+        let mut chain = tree.chain(Point { x: 40, y: 40 });
+        level.build(&mut chain, ZoneScale::new(150));
+        assert_eq!(
+            level.wheel(&chain, -1).map(|z| z.rect),
+            Some(rect(10, 10, 80, 80)),
+            "the button by wheel down"
+        );
     }
 
     #[test]
@@ -837,9 +1086,10 @@ mod tests {
         let tree = ZoneTree::new(
             WINDOW,
             [
-                // Within 2 px of Window: collapses into Window, keeping ZoneKind::Window.
-                zone(ZoneKind::Part, rect(1, 2, 999, 798)),
-                // Container + inner Button within 2 px on every side: one level, inner wins.
+                // Within 6 px of Window: collapses into Window, keeping ZoneKind::Window.
+                zone(ZoneKind::Part, rect(5, 6, 994, 798)),
+                // Container + inner Button within 4 px (4 % of 100) on every side: one level,
+                // the outer rectangle with the inner kind.
                 Zone {
                     rect: rect(100, 100, 300, 200),
                     kind: ZoneKind::Child,
@@ -847,14 +1097,14 @@ mod tests {
                     control: 0,
                 },
                 Zone {
-                    rect: rect(101, 102, 299, 198),
+                    rect: rect(103, 104, 296, 197),
                     kind: ZoneKind::Part,
                     depth: 2,
                     control: 50_000,
                 },
-                // Differs by 3 px on one side: kept as a separate level.
+                // Differs by 5 px on one side: kept as a separate level.
                 Zone {
-                    rect: rect(100, 100, 297, 200),
+                    rect: rect(100, 100, 295, 200),
                     kind: ZoneKind::Part,
                     depth: 3,
                     control: 50_020,
@@ -872,9 +1122,9 @@ mod tests {
                     depth: 2,
                     control: 50_000,
                 },
-                // Thinner than 6 px (100x5) and smaller than 12x12 (10x10): dropped.
-                zone(ZoneKind::Part, rect(50, 600, 150, 605)),
-                zone(ZoneKind::Part, rect(50, 620, 60, 630)),
+                // Under 16 px on a side (100 x 15) and 15 x 15: dropped.
+                zone(ZoneKind::Part, rect(50, 600, 150, 615)),
+                zone(ZoneKind::Part, rect(50, 620, 65, 635)),
             ],
         );
         assert_eq!(tree.window().kind, ZoneKind::Window);
@@ -882,8 +1132,9 @@ mod tests {
         assert_eq!(
             chain.len(),
             3,
-            "window, collapsed button, 3-px-smaller text"
+            "window, collapsed button, 5-px-smaller text"
         );
+        assert_eq!(chain[1].rect, rect(100, 100, 300, 200), "outer rect stays");
         assert_eq!(chain[1].kind, ZoneKind::Part);
         assert_eq!(chain[1].control, 50_000, "inner kind wins collapse");
         assert_eq!(chain[2].control, 50_020);
@@ -897,15 +1148,47 @@ mod tests {
         assert_eq!(equal_chain[1].control, 50_000);
 
         assert_eq!(
-            tree.chain(Point { x: 80, y: 602 }).len(),
+            tree.chain(Point { x: 80, y: 607 }).len(),
             1,
-            "thin 5-px zone dropped"
+            "thin 15-px zone dropped"
         );
         assert_eq!(
             tree.chain(Point { x: 55, y: 625 }).len(),
             1,
-            "10x10 zone dropped"
+            "15x15 zone dropped"
         );
+    }
+
+    #[test]
+    fn zone_levels_follow_the_monitor_scale() {
+        // A 20 px part: a level at 100 %, under the 24 px floor at 150 %.
+        let small = rect(100, 100, 120, 120);
+        let tree = |scale| ZoneTree::at_scale(WINDOW, [zone(ZoneKind::Part, small)], scale);
+        let p = Point { x: 110, y: 110 };
+        assert_eq!(tree(ZoneScale::new(100)).chain(p).len(), 2);
+        assert_eq!(tree(ZoneScale::new(150)).chain(p).len(), 1);
+        // A pane 8 px inside a 400 px panel: two levels at 100 % (6 px), one at 150 % (9 px).
+        let panel = rect(100, 100, 500, 500);
+        let pane = rect(108, 108, 492, 492);
+        let tree = |scale| {
+            ZoneTree::at_scale(
+                WINDOW,
+                [zone(ZoneKind::Child, panel), zone(ZoneKind::Child, pane)],
+                scale,
+            )
+        };
+        let p = Point { x: 300, y: 300 };
+        assert_eq!(tree(ZoneScale::new(100)).chain(p).len(), 3);
+        assert_eq!(tree(ZoneScale::new(150)).chain(p).len(), 2);
+        // The same rules on a chain built per hit test.
+        let mut chain = vec![
+            zone(ZoneKind::Window, WINDOW),
+            zone(ZoneKind::Child, panel),
+            zone(ZoneKind::Child, pane),
+        ];
+        let mut level = ZoneLevel::default();
+        level.build(&mut chain, ZoneScale::new(150));
+        assert_eq!(rects(&chain), vec![WINDOW, panel]);
     }
 
     #[test]

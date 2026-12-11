@@ -93,8 +93,8 @@ pub use magnifier::{
     Readout, cells_around, format_hex, format_rgb, magnifier, paint_magnifier, position_text,
 };
 pub use marks_motion::{
-    CropLook, CropMotion, MARKS_FADE, MARKS_GROW, MarksGhost, SelectionAnimations, SelectionMotion,
-    Spring, appear_curves, appear_out_px,
+    CropLook, CropMotion, LightFade, MARKS_FADE, MARKS_GROW, MarksGhost, SelectionAnimations,
+    SelectionMotion, Spring, appear_curves, appear_out_px,
 };
 pub use menu::{BarResponse, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{

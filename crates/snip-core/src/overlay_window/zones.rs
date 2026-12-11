@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use snip_capture::{Wake, ZoneSource};
 use snip_geometry::{
     MIN_DRAG_PX, Mode, OccludeScratch, Point, Rect, WindowInfo, Zone, ZoneKind, ZoneLevel,
-    ZoneTree, collapse_chain, occlude_rect_at, occlude_rects, zone_large_enough,
+    ZoneScale, ZoneTree, occlude_rect_at, occlude_rects, zone_large_enough,
 };
 use snip_settings::{MagnifierMode, RectangleZones, ZonesLight};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -717,19 +717,27 @@ impl State {
                     .map(|w| w.bounds),
             );
             s.zones.occluders_for = Some((win_idx, id, bounds));
-            src.request(id, bounds, parts);
+            // "Windows only" asks for no tree: the top-level window is the one level.
+            if parts {
+                src.request(id, bounds, true);
+            }
         }
         Some((win_idx, id, bounds))
     }
 
-    /// The zone the pointer at `p` lights, or none: the smallest of the chain under it, or
-    /// the wheel's level, in the window [`State::zone_hit`] finds.
+    /// The zone the pointer at `p` lights, or none: the default level of the chain under it
+    /// ([`ZoneLevel::build`]), or the wheel's level, in the window [`State::zone_hit`]
+    /// finds. "Windows only" lights the top-level window alone.
     fn zone_at(&mut self, p: Point) -> Option<Rect> {
         let (_, id, bounds) = self.zone_hit(p)?;
-        let monitor = self.layout.monitor_at(p).map(|m| m.bounds);
+        let monitor = self
+            .layout
+            .monitor_at(p)
+            .map(|m| (m.bounds, m.scale_percent));
+        let parts = self.rectangle_zones == RectangleZones::Parts;
         let s = self.session.as_mut()?;
         let src = self.zone_source.as_ref()?;
-        match src.get(id) {
+        match src.get(id).filter(|_| parts) {
             Some(tree) => tree.chain_into(p, &mut s.zones.raw_chain),
             None => {
                 s.zones.raw_chain.clear();
@@ -751,7 +759,8 @@ impl State {
             let rect = if zone.kind == ZoneKind::Window {
                 zone.rect
             } else {
-                let Some(r) = monitor.map_or(Some(zone.rect), |m| zone.rect.intersect(&m)) else {
+                let Some(r) = monitor.map_or(Some(zone.rect), |(m, _)| zone.rect.intersect(&m))
+                else {
                     continue;
                 };
                 if !zone_large_enough(&r) {
@@ -764,8 +773,11 @@ impl State {
                 s.zones.chain.push(Zone { rect, ..zone });
             }
         }
-        collapse_chain(&mut s.zones.chain);
-        s.zones.level.pick(&s.zones.chain).map(|z| z.rect)
+        let scale = ZoneScale::new(monitor.map_or(100, |(_, scale)| scale));
+        s.zones
+            .level
+            .build(&mut s.zones.chain, scale)
+            .map(|z| z.rect)
     }
 
     /// Tests the hover again where the pointer last was, with no move (zones came in,
