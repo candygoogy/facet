@@ -3687,7 +3687,22 @@ impl State {
             made => made,
         };
         match made {
-            Some(Ok(f)) => {
+            Some(Ok(mut f)) => {
+                // A large picture is copied out on the copy thread; this window looks again
+                // the moment it is done, not at the timer's next tick.
+                let hwnd = self.hwnd.0 as isize;
+                f.wake_with(Arc::new(move || {
+                    // SAFETY: posting to a window handle is safe from any thread; a window
+                    // gone meanwhile only makes the call fail.
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(HWND(hwnd as *mut core::ffi::c_void)),
+                            WM_EDITOR_WAKE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }));
                 info!(
                     ms = started.elapsed().as_secs_f64() * 1000.0,
                     ready = f.is_ready(),

@@ -1846,14 +1846,21 @@ impl Staged {
         wait: bool,
         f: impl FnOnce(&[u8], usize) -> R,
     ) -> Result<Option<R>, CaptureError> {
+        Ok(self.map(wait)?.map(|m| f(m.data(), m.pitch())))
+    }
+
+    /// Maps the texture until the [`Mapped`] given back is dropped. `Ok(None)` while the
+    /// graphics card has not finished the copy and `wait` is false, as [`Staged::map_rows`].
+    pub(crate) fn map(&self, wait: bool) -> Result<Option<Mapped>, CaptureError> {
         let flags = if wait {
             0
         } else {
             D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: a staging texture with CPU read access, not mapped (every map is undone
-        // before this returns). Without DO_NOT_WAIT, Map waits for the copy.
+        // SAFETY: a staging texture with CPU read access, not mapped: each map's `Mapped`
+        // unmaps it as it drops, and callers keep at most one at a time. Without DO_NOT_WAIT,
+        // Map waits for the copy.
         let result = unsafe {
             self.context
                 .Map(&self.texture, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
@@ -1864,22 +1871,93 @@ impl Staged {
             Ok(()) => {}
         }
         let pitch = mapped.RowPitch as usize;
-        let out = if mapped.pData.is_null() || pitch < self.row || self.rows == 0 {
-            Err(CaptureError::Unsupported)
-        } else {
-            // SAFETY: while mapped, `pData` holds `rows` rows `RowPitch` apart, each at
-            // least `row` bytes long.
-            let data = unsafe {
-                std::slice::from_raw_parts(
-                    mapped.pData.cast::<u8>(),
-                    pitch * (self.rows - 1) + self.row,
-                )
-            };
-            Ok(Some(f(data, pitch)))
+        let usable = !mapped.pData.is_null() && pitch >= self.row && self.rows > 0;
+        let m = Mapped {
+            context: self.context.clone(),
+            texture: self.texture.clone(),
+            rows: MappedRows {
+                data: mapped.pData.cast::<u8>().cast_const(),
+                len: if usable {
+                    pitch * (self.rows - 1) + self.row
+                } else {
+                    0
+                },
+                pitch,
+            },
         };
-        // SAFETY: the texture was mapped above; `data` does not outlive `f`.
+        if !usable {
+            // Unmapped again as it drops.
+            drop(m);
+            return Err(CaptureError::Unsupported);
+        }
+        Ok(Some(m))
+    }
+}
+
+/// A [`Staged`] texture while it is mapped: unmapped when dropped, on the thread that
+/// mapped it (the one that uses the immediate context).
+pub(crate) struct Mapped {
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    rows: MappedRows,
+}
+
+impl Mapped {
+    /// The rows, `pitch` bytes apart, as the graphics card left them.
+    pub(crate) fn data(&self) -> &[u8] {
+        // SAFETY: the texture stays mapped while `self` lives.
+        unsafe { self.rows.data() }
+    }
+
+    /// Bytes from one row's start to the next's.
+    pub(crate) fn pitch(&self) -> usize {
+        self.rows.pitch
+    }
+
+    /// The rows, to be read on another thread while `self` lives.
+    pub(crate) fn rows(&self) -> MappedRows {
+        self.rows
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the texture was mapped by `Staged::map`; nothing reads its bytes any more:
+        // `data()` borrows `self`, and whoever lent `rows()` to another thread waited for it
+        // to finish before dropping this.
         unsafe { self.context.Unmap(&self.texture, 0) };
-        out
+    }
+}
+
+/// The address and layout of a [`Mapped`] texture's rows, sendable to the copy thread.
+#[derive(Clone, Copy)]
+pub(crate) struct MappedRows {
+    data: *const u8,
+    len: usize,
+    pitch: usize,
+}
+
+// SAFETY: a plain address of memory the mapping keeps valid; reading it from another thread
+// is allowed (only Map and Unmap belong to the context's thread). Whoever sends it keeps the
+// `Mapped` alive until the reading thread is done.
+unsafe impl Send for MappedRows {}
+
+impl MappedRows {
+    /// The rows.
+    ///
+    /// # Safety
+    /// The [`Mapped`] these came from is alive (not unmapped) for as long as the slice is used.
+    pub(crate) unsafe fn data(&self) -> &[u8] {
+        if self.data.is_null() {
+            return &[];
+        }
+        // SAFETY: while mapped (the caller's promise), `data` holds `len` readable bytes.
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+
+    /// Bytes from one row's start to the next's.
+    pub(crate) fn pitch(&self) -> usize {
+        self.pitch
     }
 }
 
