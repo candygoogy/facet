@@ -325,10 +325,14 @@ impl Layout {
         ) else {
             return refuse("no moov before the fragments");
         };
-        if moov.kind != *b"moov"
-            || !matches!(&commit.kind, b"pdin" | b"mdat")
-            || commit.end - commit.start < 16
-        {
+        // A torn commit leaves the `pdin`'s size with the `mdat` type.
+        let commit_size = commit.end - commit.start;
+        let commit_ok = match &commit.kind {
+            b"pdin" => commit_size >= 16,
+            b"mdat" => (16..=64).contains(&commit_size),
+            _ => false,
+        };
+        if moov.kind != *b"moov" || !commit_ok {
             return refuse("no pdin and moov before the fragments");
         }
         let rest = &tops[first_moof..];
@@ -1249,6 +1253,78 @@ fn table_track(body: &[u8]) -> Result<TableTrack, InPlace> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn top(kind: &[u8; 4], start: u64, end: u64) -> Top {
+        Top {
+            kind: *kind,
+            start,
+            body: start + 8,
+            end,
+        }
+    }
+
+    #[test]
+    fn only_the_recorder_s_layout_is_taken() {
+        let recorder = [
+            top(b"ftyp", 0, 24),
+            top(b"uuid", 24, 63),
+            top(b"pdin", 63, 83),
+            top(b"moov", 83, 1239),
+            top(b"moof", 1239, 1903),
+            top(b"mdat", 1903, 5000),
+            top(b"mfra", 5000, 5312),
+        ];
+        let l = Layout::of(&recorder).unwrap();
+        assert_eq!((l.commit.start, l.moov.start), (63, 83));
+        assert!(l.leftover.is_none());
+        // A plain `moov` an interrupted pass appended is cut off and redone.
+        let mut interrupted = recorder.to_vec();
+        interrupted.push(top(b"moov", 5312, 6000));
+        assert_eq!(
+            Layout::of(&interrupted).unwrap().leftover.unwrap().start,
+            5312
+        );
+        // No `pdin` to commit with, or a `moov` among the fragments: refused.
+        let mut no_pdin = recorder.to_vec();
+        no_pdin[2].kind = *b"free";
+        assert!(matches!(Layout::of(&no_pdin), Err(InPlace::Refused(_))));
+        let mut mixed = interrupted.clone();
+        mixed.swap(6, 7);
+        assert!(matches!(Layout::of(&mixed), Err(InPlace::Refused(_))));
+        // Not fragmented at all.
+        let plain = [
+            top(b"ftyp", 0, 24),
+            top(b"mdat", 24, 900),
+            top(b"moov", 900, 1000),
+        ];
+        assert!(matches!(Layout::of(&plain), Err(InPlace::Refused(_))));
+    }
+
+    #[test]
+    fn chunks_past_4_gb_get_64_bit_offsets() {
+        let five_gb = 5u64 << 30;
+        let s = Samples {
+            durations: vec![1000; 3],
+            sizes: vec![10, 20, 30],
+            offsets: vec![100, five_gb, five_gb + 20],
+            sync: vec![true, false, true],
+            cto: vec![0; 3],
+            chunks: vec![(100, 1), (five_gb, 2)],
+            time: 3000,
+        };
+        let mut out = Vec::new();
+        sample_tables(&mut out, &s).unwrap();
+        let kids = children(&out).unwrap();
+        let kinds: Vec<&[u8; 4]> = kids.iter().map(|c| &c.kind).collect();
+        assert_eq!(kinds, [b"stts", b"stsc", b"stsz", b"co64", b"stss"]);
+        let co64 = kids[3].body;
+        assert_eq!(co64[4..8], 2u32.to_be_bytes());
+        assert_eq!(co64[16..24], five_gb.to_be_bytes());
+        // Chunks of one and two samples; key frames 1 and 3.
+        let stsc = kids[1].body;
+        assert_eq!(stsc[4..8], 2u32.to_be_bytes());
+        assert_eq!(kids[4].body[8..16], [0, 0, 0, 1, 0, 0, 0, 3]);
+    }
 
     #[test]
     fn runs_merge_equal_neighbours() {
