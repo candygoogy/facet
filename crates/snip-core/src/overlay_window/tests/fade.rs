@@ -118,8 +118,6 @@ fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
 #[test]
 fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    // The marks draw the highlight frame by frame, so there are frames to count.
-    overlay.state.borrow_mut().entrance_compositor = false;
     let frozen = grey_frozen(&mut overlay, &layout);
     let window = WindowInfo {
         id: 1,
@@ -129,6 +127,7 @@ fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
     overlay
         .show(frozen, vec![window], Mode::Window, true)
         .unwrap();
+    marks_draw_the_highlight(&overlay);
     assert!(crate::turn_watch::on());
     overlay.state.borrow_mut().on_move(at(300, 300), false);
     let counted = |o: &Overlay| {
@@ -153,40 +152,30 @@ fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
     assert!(!crate::turn_watch::on());
 }
 
-/// A highlight coming in under a still pointer is the compositor's
-/// ([`ENTRANCE_COMPOSITOR_VAR`]): one frame puts it on the highlight layer, then no frame is
-/// asked for while it fades and closes in; leaving the window hands the line back to the
-/// marks, and the layer shows nothing. Without the switch the marks draw it frame by frame.
+/// A highlight coming in under a still pointer is the compositor's: one frame puts it on the
+/// highlight layer, then no frame is asked for while it fades and closes in; leaving the
+/// window hands the line back to the marks, and the layer shows nothing.
 #[test]
 fn a_highlight_coming_in_under_a_still_pointer_asks_for_no_frames() {
     let window = rect(100, 100, 700, 500);
-    for compositor in [true, false] {
-        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-        overlay.state.borrow_mut().entrance_compositor = compositor;
-        let frozen = grey_frozen(&mut overlay, &layout);
-        let info = WindowInfo {
-            id: 1,
-            bounds: window,
-            title: "window".to_owned(),
-        };
-        overlay
-            .show(frozen, vec![info], Mode::Window, true)
-            .unwrap();
-        overlay.state.borrow_mut().on_move(at(300, 300), false);
-        let shown = |o: &Overlay| o.state.borrow().windows[0].highlight_shown.map(|(r, _)| r);
-        if compositor {
-            assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
-                shown(o) == Some(window)
-            }));
-            assert!(overlay.frame_waits().is_none(), "frames asked for");
-            overlay.state.borrow_mut().on_move(at(1000, 600), false);
-            assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
-                shown(o).is_none()
-            }));
-        } else {
-            turn(&mut overlay);
-            assert_eq!(shown(&overlay), None);
-            assert!(overlay.frame_waits().is_some());
-        }
-    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let info = WindowInfo {
+        id: 1,
+        bounds: window,
+        title: "window".to_owned(),
+    };
+    overlay
+        .show(frozen, vec![info], Mode::Window, true)
+        .unwrap();
+    overlay.state.borrow_mut().on_move(at(300, 300), false);
+    let shown = |o: &Overlay| o.state.borrow().windows[0].highlight_shown.map(|(r, _)| r);
+    assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
+        shown(o) == Some(window)
+    }));
+    assert!(overlay.frame_waits().is_none(), "frames asked for");
+    overlay.state.borrow_mut().on_move(at(1000, 600), false);
+    assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
+        shown(o).is_none()
+    }));
 }

@@ -749,8 +749,6 @@ fn full_screen_with_quick_markup_copies_on_enter_at_once() {
 fn hover_latches_only_while_highlight_target_matches_shown() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
-    // The marks draw the highlight, as the latch holds their frames.
-    overlay.state.borrow_mut().entrance_compositor = false;
     let frozen = grey_frozen(&mut overlay, &layout);
     let windows = vec![
         WindowInfo {
@@ -765,6 +763,7 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
         },
     ];
     overlay.show(frozen, windows, Mode::Window, true).unwrap();
+    marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
@@ -820,8 +819,6 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
 fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
-    // The marks draw the highlight, as the latch holds their frames.
-    overlay.state.borrow_mut().entrance_compositor = false;
     let frozen = grey_frozen(&mut overlay, &layout);
     let side_by_side = vec![
         WindowInfo {
@@ -838,6 +835,7 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     overlay
         .show(frozen, side_by_side, Mode::Window, true)
         .unwrap();
+    marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
