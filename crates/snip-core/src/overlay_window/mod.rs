@@ -2910,11 +2910,15 @@ impl Overlay {
         self.push_frame_waits(&mut waits).then_some(waits)
     }
 
-    /// Releases pooled backdrop surfaces kept across warm captures once the renderer goes idle.
+    /// Releases pooled backdrop surfaces kept across warm captures, and the last session's
+    /// zones, once the renderer goes idle.
     pub fn trim_idle(&self) {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
         for w in &state.windows {
             w.backdrop.trim_idle();
+        }
+        if let Some(zones) = state.zone_source.as_mut() {
+            zones.trim_idle();
         }
     }
 
