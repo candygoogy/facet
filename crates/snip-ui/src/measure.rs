@@ -5,8 +5,9 @@
 //! window) or `open=warm` (the process ran already, lingering or warmed up ahead), then one
 //! `<phase>_unix_us=<n>` per phase reached, in microseconds since 1970 (the clock
 //! `GetSystemTimePreciseAsFileTime` reads), then `first_frame_unix_us` and
-//! `presented_unix_us` as before, and `revealed_unix_us` when the window, held back until its
-//! first frame was presented, comes on the screen.
+//! `presented_unix_us` as before, and, for a window held back until its first frame was
+//! presented, `uncovered_unix_us` (hidden and uncloaked) and `revealed_unix_us` (shown, one
+//! compositor pass later unless `SNIP_UI_REVEAL_WAIT=0`).
 //!
 //! Cold phases: `process_start` (Windows' creation time of the process), `main`,
 //! `app_start` (before GPUI's application), `app_ready` (GPUI's start done, its GPU device
