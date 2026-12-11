@@ -338,6 +338,7 @@ impl State {
             &session.highlight,
             session.highlight_whole,
             &session.highlight_timing,
+            (self.hover_latch, session.hover_latched),
         );
         // Closed before the entrance's fade ended: log what there was.
         if let Some(p) = session.pacing.take()
