@@ -16,8 +16,8 @@
 //! - [`emergency_stop`] is what Ctrl+C, Ctrl+Break or a closed console does.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often [`watch`] looks at the pattern.
@@ -38,19 +38,38 @@ pub trait Helper {
 }
 
 /// Set once a pattern was kept on the screen because the helper recording it could not be
-/// confirmed ended: the run must end at once, pressing no key. Shared by the run's guards.
+/// confirmed ended, or once the run found a reason of its own to end ([`Halt::stop`], such
+/// as another copy of Facet whose hook would take the keys): the run must end at once,
+/// pressing no key. Shared by the run's guards.
 #[derive(Debug, Clone, Default)]
-pub struct Halt(Arc<AtomicBool>);
+pub struct Halt(Arc<AtomicBool>, Arc<Mutex<Option<String>>>);
 
 impl Halt {
-    /// Marks the run halted.
+    /// Marks the run halted: a pattern was kept ([`HALTED`]).
     pub fn set(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    /// Whether a pattern was kept.
+    /// Marks the run halted for `why`; the first reason given is the one kept.
+    pub fn stop(&self, why: String) {
+        if let Ok(mut slot) = self.1.lock() {
+            slot.get_or_insert(why);
+        }
+        self.set();
+    }
+
+    /// Whether the run is halted.
     pub fn is_set(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// Why the run halted: the reason given to [`Halt::stop`], else [`HALTED`].
+    pub fn why(&self) -> String {
+        self.1
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|| HALTED.to_owned())
     }
 }
 
@@ -208,7 +227,7 @@ pub fn watch(
 /// Runs `run` on each of `cases` in turn, and `after` once a case has returned (its
 /// [`Recording`] dropped, so its helper is ended and its pattern gone): `after` may press
 /// keys, say to close an overlay a failed case left open. Once `halt` is set, nothing more
-/// runs, not even `after`: the results so far and [`HALTED`] come back as an error.
+/// runs, not even `after`: the results so far and [`Halt::why`] come back as an error.
 #[allow(
     clippy::type_complexity,
     reason = "the results so far and why the run stopped"
@@ -222,11 +241,11 @@ pub fn run_until_halted<C, R>(
     let mut done = Vec::new();
     for case in cases {
         if halt.is_set() {
-            return Err((done, HALTED.to_owned()));
+            return Err((done, halt.why()));
         }
         done.push(run(case));
         if halt.is_set() {
-            return Err((done, HALTED.to_owned()));
+            return Err((done, halt.why()));
         }
         after();
     }
@@ -387,6 +406,25 @@ mod tests {
         );
         assert!(ran.is_err_and(|(done, why)| done.len() == 1 && why == HALTED));
         assert_eq!(*steps.borrow(), ["kept", "discard", "helper ended"]);
+    }
+
+    #[test]
+    fn a_stop_ends_the_run_with_its_own_reason_and_no_esc() {
+        let halt = Halt::default();
+        let steps = RefCell::new(Vec::new());
+        let ran = run_until_halted(
+            &halt,
+            ["failed", "next"],
+            |name| {
+                steps.borrow_mut().push(name);
+                halt.stop("another Facet runs".to_owned());
+                halt.stop("a later reason".to_owned());
+            },
+            || steps.borrow_mut().push("Esc"),
+        );
+        assert!(ran.is_err_and(|(done, why)| done.len() == 1 && why == "another Facet runs"));
+        assert_eq!(*steps.borrow(), ["failed"]);
+        assert_eq!(Halt::default().why(), HALTED);
     }
 
     #[test]

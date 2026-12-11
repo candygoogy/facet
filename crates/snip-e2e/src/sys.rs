@@ -33,9 +33,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::System::Threading::{
-    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetPriorityClass,
-    GetProcessAffinityMask, GetProcessHandleCount, GetProcessTimes, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
+    AttachThreadInput, GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentThreadId,
+    GetGuiResources, GetPriorityClass, GetProcessAffinityMask, GetProcessHandleCount,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
     TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -50,12 +51,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumWindows, GA_ROOT, GUITHREADINFO, GetAncestor,
     GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
     GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE,
-    HWND_TOPMOST, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SendMessageTimeoutW, SetCursorPos, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WindowFromPoint,
+    HWND_TOPMOST, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WindowFromPoint,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, PWSTR, w};
 
 use crate::soak::Sample;
 
@@ -479,6 +480,43 @@ pub fn foreground_window() -> isize {
     unsafe { GetForegroundWindow() }.0 as isize
 }
 
+/// A key Windows leaves unassigned (`0xE8`; Facet's own dummy key): its key-up alone is
+/// input no program acts on.
+const UNASSIGNED_VK: u16 = 0xE8;
+
+/// One try at giving `hwnd`, a window of a process the harness started, the foreground from
+/// this process. `SetForegroundWindow` works only for a process Windows lets take it, one
+/// of them "the calling process received the last input event" (Microsoft's notes on
+/// `SetForegroundWindow`): an injected key-up of [`UNASSIGNED_VK`] goes first, then the
+/// call. True when Windows says the window came in front.
+pub fn take_foreground_after_input(hwnd: isize) -> bool {
+    let _ = send(&[key(UNASSIGNED_VK, true)]);
+    // SAFETY: a plain call on a window handle; an invalid one only makes it fail.
+    unsafe { SetForegroundWindow(HWND(hwnd as *mut _)) }.as_bool()
+}
+
+/// One try at giving `hwnd` the foreground with this thread's input attached to the
+/// foreground window's thread (`AttachThreadInput`, which shares the focus and active
+/// window state), detached again right after. True when Windows says the window came in
+/// front.
+pub fn take_foreground_attached(hwnd: isize) -> bool {
+    let target = HWND(hwnd as *mut _);
+    // SAFETY: plain calls; `msg` is a live local. The peek only makes sure this thread has
+    // a message queue, which `AttachThreadInput` needs; it removes nothing.
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let own = GetCurrentThreadId();
+        let front = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let attached = front != 0 && front != own && AttachThreadInput(own, front, true).as_bool();
+        let taken = SetForegroundWindow(target).as_bool();
+        if attached {
+            let _ = AttachThreadInput(own, front, false);
+        }
+        taken
+    }
+}
+
 /// The window that holds the mouse capture on `hwnd`'s thread, if any; `None` too when the
 /// thread is gone. snip's overlay and editor take the capture as they handle a press of
 /// the left button and let it go as they handle its release, so this tells from outside
@@ -706,6 +744,74 @@ pub fn find_core() -> Option<(&'static str, u32)> {
         .find_map(|exe| find_process(exe).map(|pid| (*exe, pid)))
 }
 
+/// Every running copy of the app ([`CORE_IMAGES`]), with its program file and start time
+/// where they can be read.
+pub fn core_processes() -> Vec<crate::CoreProcess> {
+    let mut found = Vec::new();
+    each_process(|entry| {
+        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+        let name = OsString::from_wide(entry.szExeFile.get(..len).unwrap_or(&[]));
+        let name = name.to_string_lossy();
+        if CORE_IMAGES.iter().any(|exe| name.eq_ignore_ascii_case(exe)) {
+            let (path, started) = path_and_start(entry.th32ProcessID);
+            found.push(crate::CoreProcess {
+                pid: entry.th32ProcessID,
+                path,
+                started,
+            });
+        }
+    });
+    found
+}
+
+/// The process of the foreground window and its program file name (not the path); `None`
+/// without a foreground window.
+pub fn foreground_process() -> Option<(u32, Option<String>)> {
+    let mut pid = 0u32;
+    // SAFETY: plain calls; `pid` is a live local.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    (pid != 0).then(|| {
+        let name = path_and_start(pid).0.and_then(|p| {
+            std::path::Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        });
+        (pid, name)
+    })
+}
+
+/// The program file of process `pid` and when it started (UTC); `None` for what cannot be
+/// read.
+fn path_and_start(pid: u32) -> (Option<String>, Option<String>) {
+    // SAFETY: plain call; the handle is closed below.
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return (None, None);
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is a live buffer of `len` characters; `h` is a valid process handle.
+    let path = unsafe {
+        QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    }
+    .ok()
+    .map(|()| String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]));
+    let (mut c, mut e, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: the times are live locals; `h` is a valid process handle.
+    let started = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) }
+        .ok()
+        .map(|()| {
+            crate::filetime_utc((u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+        });
+    // SAFETY: `h` came from OpenProcess and is not used afterwards.
+    let _ = unsafe { CloseHandle(h) };
+    (path, started)
+}
+
 /// True for a file name the app's log writer makes (`facet.<date>.log`; `snip.` before the
 /// rename to Facet).
 pub fn is_core_log(name: &str) -> bool {
@@ -733,6 +839,27 @@ fn find_process_where(exe: &str, parent: impl Fn(u32) -> bool) -> Option<u32> {
         name.to_string_lossy().eq_ignore_ascii_case(exe) && parent(entry.th32ParentProcessID)
     })
     .map(|entry| entry.th32ProcessID)
+}
+
+/// Calls `f` with the Toolhelp entry of every running process.
+fn each_process(mut f: impl FnMut(&PROCESSENTRY32W)) {
+    // SAFETY: plain call; the handle is closed below.
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `entry` is a live PROCESSENTRY32W with its size set; `snap` is valid.
+    let mut more = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
+    while more {
+        f(&entry);
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
+    }
+    // SAFETY: `snap` came from CreateToolhelp32Snapshot and is not used afterwards.
+    let _ = unsafe { CloseHandle(snap) };
 }
 
 /// The Toolhelp entry of the first running process that passes `pick`.

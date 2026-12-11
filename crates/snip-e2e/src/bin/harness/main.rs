@@ -41,8 +41,9 @@
 //! snip's overlay opens focused, as in real use: the pattern's small focus window holds the
 //! foreground, not its main window, which covers every monitor and would count as a
 //! full-screen program (over which snip opens the overlay without the focus). Before each
-//! key the harness checks that no window over a whole monitor has the foreground
-//! ([`Ctx::ready_to_trigger`]), and every overlay must open as expected: the e2e cases fail
+//! key the harness brings that focus window in front and checks it is there, and stops the
+//! run when another copy of Facet runs, whose hook would take the key
+//! ([`Ctx::ready_to_trigger`]); and every overlay must open as expected: the e2e cases fail
 //! otherwise, and the smoothness report shows each scenario's activation. `--unfocused`
 //! gives the pattern's main window the foreground instead, so every overlay opens as over a
 //! full-screen program, without the focus.
@@ -105,7 +106,24 @@ pub(crate) fn capture_bar_model(m: &snip_geometry::Monitor) -> snip_render::Bar 
     )
 }
 
+/// The line snip logs once a settings change is applied, its keys included (the keyboard
+/// hook installed again when its keys changed): only then may a key go.
 const SETTINGS_APPLIED: &[&str] = &["settings: changes applied"];
+
+/// How long [`Ctx::hold_foreground`] tries to bring the pattern's focus window in front.
+const FOREGROUND_LIMIT: Duration = Duration::from_secs(1);
+/// How long it waits after each try.
+const FOREGROUND_TRY: Duration = Duration::from_millis(100);
+
+/// Who has the foreground, for an error: its program file name and process id (no window
+/// title or class: the window may be anyone's).
+fn foreground_owner() -> String {
+    match sys::foreground_process() {
+        Some((pid, Some(name))) => format!("in front: {name}, process {pid}"),
+        Some((pid, None)) => format!("in front: process {pid}"),
+        None => "no window in front".to_owned(),
+    }
+}
 
 /// The line snip logs once the overlay's first frame is painted and its bars prepared.
 const OVERLAY_SHOWN: &[&str] = &["overlay: shown, step by step"];
@@ -549,57 +567,127 @@ impl Ctx {
         Ok(p)
     }
 
-    /// Before every trigger: unless `--unfocused`, makes sure no window over a whole monitor
-    /// has the foreground ([`Ctx::hold_foreground`]); lifts a pointer suppressed by earlier
+    /// Before every trigger: stops the run when another copy of Facet runs
+    /// ([`Ctx::stop_on_foreign_core`]); unless `--unfocused`, brings the pattern's focus
+    /// window in front ([`Ctx::hold_foreground`]); lifts a pointer suppressed by earlier
     /// touch or pen input, which snip would otherwise read as a game's hidden pointer; then
-    /// checks the pattern ([`Ctx::pattern_shown`]). The moves are over and the pointer back
-    /// in place before the key goes: they never reach the overlay.
+    /// checks the pattern ([`Ctx::pattern_shown`]) and, last, that the focus window is still
+    /// in front. The moves are over and the pointer back in place before the key goes: they
+    /// never reach the overlay. On any error no key may be pressed.
     fn ready_to_trigger(&self) -> Result<(), String> {
         if self.halt.is_set() {
-            return Err(snip_e2e::rec_guard::HALTED.to_owned());
+            return Err(self.halt.why());
         }
-        if !self.unfocused {
-            self.hold_foreground()?;
-        }
+        self.stop_on_foreign_core()?;
+        let focus = if self.unfocused {
+            None
+        } else {
+            Some(self.hold_foreground()?)
+        };
         if !sys::nudge_mouse() {
             eprintln!("harness: the mouse nudge was not seen; the pointer may stay suppressed");
         }
-        self.pattern_shown()
+        self.pattern_shown()?;
+        match focus {
+            Some(f) if sys::foreground_window() != f => Err(format!(
+                "the pattern's focus window lost the foreground before the key ({}); no key \
+                 was pressed",
+                foreground_owner()
+            )),
+            _ => Ok(()),
+        }
     }
 
-    /// When the window in the foreground covers a whole monitor (the pattern's main window,
-    /// say, or a full-screen program under it), snip would open its overlay without the
-    /// focus: a click on the pattern's focus window gives it the foreground instead, and
-    /// the pointer goes back. Errs if it does not take it.
-    fn hold_foreground(&self) -> Result<(), String> {
-        let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
-        let full_screen = |h: isize| {
-            sys::window_rect(h).is_some_and(|r| snip_e2e::covers_a_monitor(r, &monitors))
-        };
-        let front = sys::foreground_window();
-        if front == 0 || !full_screen(front) {
+    /// Stops the run (the [`Ctx::halt`] with the reason, so no more cases run and no key is
+    /// pressed) when a copy of Facet runs from another program file than the test's own,
+    /// such as the user's installed Facet that Windows started for a key the test's hook did
+    /// not take: its hook would take every key that follows. It is only reported, never
+    /// ended: the user's program is not the harness's to touch.
+    fn stop_on_foreign_core(&self) -> Result<(), String> {
+        let own = std::fs::canonicalize(&self.snip).unwrap_or_else(|_| self.snip.clone());
+        let running = sys::core_processes();
+        let foreign = snip_e2e::foreign_cores(&running, &own.to_string_lossy());
+        if foreign.is_empty() {
             return Ok(());
         }
+        let why = snip_e2e::foreign_core_message(&foreign);
+        eprintln!("harness: {why}");
+        self.halt.stop(why.clone());
+        Err(why)
+    }
+
+    /// After a case that failed: the same check as before a key ([`Ctx::stop_on_foreign_core`]),
+    /// so a copy of Facet the failure let start ends the run there, reported, instead of
+    /// failing every case after it.
+    fn check_after_failure(&self) {
+        let _ = self.stop_on_foreign_core();
+    }
+
+    /// Brings the pattern's small focus window in front and returns it, so the overlay opens
+    /// focused, as in real use, and no window over a whole monitor (the pattern's main
+    /// window, or a full-screen program under it) has the foreground, over which snip would
+    /// open its overlay without the focus. Windows lets a process take the foreground only
+    /// on some conditions (Microsoft's notes on `SetForegroundWindow`), so it tries in turn,
+    /// until one works or [`FOREGROUND_LIMIT`] is over: the call right after an injected
+    /// input of the harness's own, the call with the harness's input attached to the
+    /// foreground window's thread, and a click on the focus window (only when that window
+    /// is the one under its centre, so the click reaches nothing else). Errs when the focus
+    /// window is not in front by then.
+    fn hold_foreground(&self) -> Result<isize, String> {
         let focus = sys::windows_of(self.pattern_pid.get(), PATTERN_FOCUS_CLASS)
             .into_iter()
             .find(|&h| sys::is_visible(h))
             .ok_or("the pattern's focus window is missing")?;
-        let [left, top, right, bottom] =
-            sys::window_rect(focus).ok_or("the pattern's focus window has no place")?;
+        let start = Instant::now();
+        for attempt in 0.. {
+            if sys::foreground_window() == focus {
+                return Ok(focus);
+            }
+            if start.elapsed() >= FOREGROUND_LIMIT {
+                break;
+            }
+            match attempt % 3 {
+                0 => {
+                    sys::take_foreground_after_input(focus);
+                }
+                1 => {
+                    sys::take_foreground_attached(focus);
+                }
+                _ => self.click_focus(focus),
+            }
+            sys::wait_for(FOREGROUND_TRY, || sys::foreground_window() == focus);
+        }
+        Err(format!(
+            "the pattern's focus window did not come in front within {:.1} s ({}); no key was \
+             pressed",
+            FOREGROUND_LIMIT.as_secs_f64(),
+            foreground_owner()
+        ))
+    }
+
+    /// A click on the middle of the pattern's focus window, the pointer put back after it;
+    /// nothing when another window is under that point (the click would reach it instead).
+    fn click_focus(&self, focus: isize) {
+        let Some([left, top, right, bottom]) = sys::window_rect(focus) else {
+            return;
+        };
+        let (x, y) = ((left + right) / 2, (top + bottom) / 2);
+        if sys::window_at(x, y) != focus {
+            return;
+        }
         let back = sys::cursor_pos();
-        sys::move_to((left + right) / 2, (top + bottom) / 2);
+        sys::move_to(x, y);
         std::thread::sleep(Duration::from_millis(20));
         sys::left_button(true);
         std::thread::sleep(Duration::from_millis(20));
         sys::left_button(false);
-        let taken = wait::until(Duration::from_secs(1), "the focus window in front", || {
-            sys::foreground_window() == focus
-        });
+        // The click is handled later, on Windows' input thread: the pointer stays until it
+        // has taken effect, so the click cannot land where the pointer goes back to.
+        sys::wait_for(FOREGROUND_TRY, || sys::foreground_window() == focus);
         if let Some((x, y)) = back {
             sys::move_to(x, y);
             std::thread::sleep(Duration::from_millis(20));
         }
-        taken.map_err(|e| format!("a window over a whole monitor has the foreground: {e}"))
     }
 
     /// Whether a window of the running pattern still shows over the whole virtual desktop:
@@ -1022,6 +1110,9 @@ fn e2e_cases(args: &Args) -> Result<bool, String> {
         Err(e) => {
             all_passed = false;
             println!("FAIL {name}: {e}");
+            // Another Facet started by the failure halts the run: every later case is
+            // refused before its key.
+            ctx.check_after_failure();
         }
     };
     for case in [

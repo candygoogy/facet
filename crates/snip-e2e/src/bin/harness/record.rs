@@ -587,6 +587,9 @@ pub(super) fn e2e_cases(ctx: &Ctx, pid: u32) -> (Vec<CaseResult>, Option<String>
         cases,
         |(name, case)| {
             let result = case(ctx, pid);
+            if result.is_err() {
+                ctx.check_after_failure();
+            }
             delete_clips(ctx);
             (name.to_owned(), result)
         },

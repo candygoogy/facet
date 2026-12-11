@@ -177,14 +177,80 @@ pub fn pattern_launch(extra: &[&str], unfocused: bool) -> PatternLaunch {
     }
 }
 
-/// Whether a window with the bounds `window` (left, top, right, bottom) covers the whole of
-/// one of `monitors`: what snip's game rule reads as a full-screen program in front, when
-/// that window has the foreground.
-pub fn covers_a_monitor(window: [i32; 4], monitors: &[snip_geometry::Rect]) -> bool {
-    let [left, top, right, bottom] = window;
-    monitors
+/// A running copy of the app ([`sys::CORE_IMAGES`]), as [`sys::core_processes`] read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreProcess {
+    /// Its process id.
+    pub pid: u32,
+    /// Its program file; `None` when it cannot be read (an elevated copy, say).
+    pub path: Option<String>,
+    /// When it started, UTC (`2026-12-11T14:44:14Z`); `None` when it cannot be read.
+    pub started: Option<String>,
+}
+
+/// `path` as the harness compares program files: no `\\?\` prefix, backslashes, lower case.
+fn comparable_path(path: &str) -> String {
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+/// The copies in `running` that are not the test's own (`own`, its program file): every one
+/// from another program file, the user's installed Facet say, and every one whose file
+/// cannot be read. Their keyboard hook would take the keys the harness presses.
+pub fn foreign_cores<'a>(running: &'a [CoreProcess], own: &str) -> Vec<&'a CoreProcess> {
+    let own = comparable_path(own);
+    running
         .iter()
-        .any(|m| left <= m.left && top <= m.top && right >= m.right && bottom >= m.bottom)
+        .filter(|p| p.path.as_deref().map(comparable_path) != Some(own.clone()))
+        .collect()
+}
+
+/// Why a run stops on the copies in `foreign` (see [`foreign_cores`]).
+pub fn foreign_core_message(foreign: &[&CoreProcess]) -> String {
+    let each: Vec<String> = foreign
+        .iter()
+        .map(|p| {
+            format!(
+                "{} (pid {}, started {})",
+                p.path
+                    .as_deref()
+                    .unwrap_or("a program file that cannot be read"),
+                p.pid,
+                p.started.as_deref().unwrap_or("at an unknown time")
+            )
+        })
+        .collect();
+    format!(
+        "another Facet runs: {}. Its keyboard hook would take the keys, so the run stopped \
+         here; quit it and run again",
+        each.join(", ")
+    )
+}
+
+/// A `FILETIME` (100 ns steps since 1601-01-01 UTC) as `yyyy-mm-ddThh:mm:ssZ`.
+pub fn filetime_utc(filetime: u64) -> String {
+    // 1601-01-01 to 1970-01-01.
+    const UNIX_FROM_1601_S: u64 = 11_644_473_600;
+    let secs = (filetime / 10_000_000).saturating_sub(UNIX_FROM_1601_S);
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Days to a civil date (Howard Hinnant's `civil_from_days`), for dates from 1970 on.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
 }
 
 /// How many lines of `log` hold every one of `parts`: how the harness counts snip's log
@@ -284,23 +350,40 @@ mod tests {
     }
 
     #[test]
-    fn only_a_window_over_a_whole_monitor_counts_as_full_screen() {
-        let r = |left, top, right, bottom| snip_geometry::Rect {
-            left,
-            top,
-            right,
-            bottom,
+    fn a_copy_from_another_program_file_is_foreign() {
+        let core = |pid, path: Option<&str>| CoreProcess {
+            pid,
+            path: path.map(str::to_owned),
+            started: None,
         };
-        let monitors = [r(0, 0, 3840, 2160), r(-1920, 0, 0, 1080)];
-        // The pattern's main window over the virtual desktop; a maximised window reaches
-        // past its monitor.
-        assert!(covers_a_monitor([-1920, 0, 3840, 2160], &monitors));
-        assert!(covers_a_monitor([-8, -8, 3848, 2168], &monitors[..1]));
-        // The pattern's focus window, an extra window, one a pixel short.
-        assert!(!covers_a_monitor([0, 0, 8, 8], &monitors));
-        assert!(!covers_a_monitor([384, 907, 998, 1339], &monitors));
-        assert!(!covers_a_monitor([0, 0, 3840, 2159], &monitors));
-        assert!(!covers_a_monitor([-1920, 0, 0, 1080], &[]));
+        let own = r"\\?\D:\Workspace\snip\target\release\facet.exe";
+        let running = [
+            core(1, Some(r"d:\workspace\snip\target\release\FACET.exe")),
+            core(
+                2,
+                Some(r"C:\Users\u\AppData\Local\Programs\Facet\facet.exe"),
+            ),
+            core(3, None),
+        ];
+        let foreign = foreign_cores(&running, own);
+        assert_eq!(foreign.iter().map(|p| p.pid).collect::<Vec<_>>(), [2, 3]);
+        assert!(foreign_cores(&running[..1], own).is_empty());
+        let why = foreign_core_message(&foreign[..1]);
+        assert!(why.contains(r"Programs\Facet\facet.exe (pid 2, started at an unknown time)"));
+    }
+
+    #[test]
+    fn filetimes_read_as_utc() {
+        // 1970-01-01, and 2026-12-11 14:44:14 UTC (Unix 1797000254).
+        assert_eq!(
+            filetime_utc(116_444_736_000_000_000),
+            "1970-01-01T00:00:00Z"
+        );
+        let t = (1_797_000_254 + 11_644_473_600) * 10_000_000;
+        assert_eq!(filetime_utc(t), "2026-12-11T14:44:14Z");
+        // 2024-02-29 (a leap day), Unix 1709164800.
+        let leap = (1_709_164_800 + 11_644_473_600) * 10_000_000;
+        assert_eq!(filetime_utc(leap), "2024-02-29T00:00:00Z");
     }
 
     #[test]
