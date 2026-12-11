@@ -1669,6 +1669,15 @@ fn fits(t: &ID3D11Texture2D, w: u32, h: u32) -> bool {
         && desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0
 }
 
+/// Makes the HDR converter's shaders and state on `device` ahead of the first HDR capture
+/// (start, display change), off the capture key's path: about 5 ms here and 0.6 MB that the
+/// first HDR capture would take anyway, for about 3 ms of CPU and 1.4 ms of graphics-card
+/// time off that capture. Call it on the thread that draws with `device` (the renderer's).
+/// True when the converter is ready.
+pub fn warm_hdr(device: &ID3D11Device) -> bool {
+    crate::hdr_gpu::warm(device)
+}
+
 /// Releases cached GPU HDR conversion buffers when idle so zero VRAM stays resident.
 pub fn trim_idle() {
     crate::hdr_gpu::trim_idle();

@@ -2356,17 +2356,30 @@ impl App {
         let _ = snip_win::full_screen_game_monitor();
         let check_ms = ms_since(started);
         let duplication = Instant::now();
-        let sessions = match (warm::enabled(), snip_win::monitors(), overlay.device()) {
-            (true, Ok(layout), Ok(device)) => WarmDuplication::make(&device, &layout).len(),
+        let (layout, device) = (snip_win::monitors(), overlay.device());
+        let sessions = match (warm::enabled(), &layout, &device) {
+            (true, Ok(layout), Ok(device)) => WarmDuplication::make(device, layout).len(),
             _ => 0,
         };
         let duplication_ms = ms_since(duplication);
+        // With an HDR monitor, the first HDR capture's converter (shaders, a context state),
+        // made here rather than on that capture's key path; kept as that capture would.
+        let hdr = Instant::now();
+        let hdr_converter = match (&layout, &device) {
+            (Ok(layout), Ok(device)) if layout.monitors().iter().any(|m| m.hdr) => {
+                Some(snip_capture::warm_hdr(device))
+            }
+            _ => None,
+        };
+        let hdr_ms = ms_since(hdr);
         let done = overlay.warm_up(WarmShow::from_env());
         info!(
             why,
             queries_ms = check_ms + done.queries_ms,
             duplication_ms,
             sessions,
+            hdr_converter,
+            hdr_ms,
             windows_ms = done.windows_ms,
             windows_shown = done.shown,
             how = ?done.how,

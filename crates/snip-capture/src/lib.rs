@@ -23,7 +23,7 @@ mod zones;
 pub use clean::forget_monitors;
 pub use freeze::{
     CleanPicture, DuplicationPointer, FreezeNote, FreezeTiming, Frozen, KEEP_WAIT_VAR, freeze,
-    freeze_quick, freeze_quick_with_defer, freeze_with, ms, sdr_white_level, trim_idle,
+    freeze_quick, freeze_quick_with_defer, freeze_with, ms, sdr_white_level, trim_idle, warm_hdr,
 };
 pub use hdr::scrgb_to_srgb8;
 pub use read::{
