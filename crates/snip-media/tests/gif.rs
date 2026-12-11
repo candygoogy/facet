@@ -386,6 +386,29 @@ fn estimate_is_near_the_result() {
     );
 }
 
+/// The estimate takes key frames, not every frame: on a clip with frames left out (key
+/// frames far apart) it stays near the GIF made, and a second one, on the device kept from
+/// the first, is the same.
+#[test]
+#[ignore = "media: decodes and encodes"]
+fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
+    let clip = make_clip_every("estimate-still", FULL_HD, 10, Pattern::Stripes, 10);
+    let range = None;
+    let o = opts(GifQuality::High, 640);
+    let estimate = estimate_gif_bytes(&clip.0, range, o, || false).unwrap();
+    let again = estimate_gif_bytes(&clip.0, range, o, || false).unwrap();
+    release_gif_device();
+    assert_eq!(again, estimate);
+    let (out, g) = export(&clip, range, o);
+    assert_eq!(g.delays.len(), 240);
+    let real = std::fs::metadata(&out.0).unwrap().len();
+    eprintln!("estimate {estimate} bytes, real {real} bytes");
+    assert!(
+        estimate.abs_diff(real) * 10 <= real,
+        "estimate {estimate} vs {real}"
+    );
+}
+
 #[test]
 #[ignore = "media: decodes and encodes"]
 fn cancel_leaves_no_file() {
