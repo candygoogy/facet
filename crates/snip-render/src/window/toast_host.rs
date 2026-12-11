@@ -13,7 +13,8 @@
 //! A newer toast on the same monitor takes the place of one still showing
 //! ([`Toast::show`] with the old one): the window stays where it is, at the opacity it
 //! has, with no second entrance; the content cross-fades over 83 ms on decelerate and the
-//! hold starts again ([`replaced`]). A capture drops the old one instead, at once.
+//! hold starts again ([`replaced`]), PrtScn's too. A capture that opens the overlay drops
+//! the old one instead, at once.
 //!
 //! Its life is a pure function of the time since it showed ([`toast_frame`]), or since a
 //! newer toast took its place ([`toast_frame_at`]). Its content is painted when it shows

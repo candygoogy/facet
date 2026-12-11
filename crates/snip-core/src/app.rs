@@ -1610,6 +1610,8 @@ struct Reading {
     /// The capture was pinned: its picture is saved as auto-save says and kept as the
     /// pin's PNG, never copied, with no sound, toast or card.
     pin: Option<PinId>,
+    /// PrtScn's, with no overlay ([`App::instant_delivery`]).
+    instant: bool,
 }
 
 /// How the picture of a [`Reading`] comes.
@@ -1820,6 +1822,9 @@ pub struct App {
     /// The pin the next [`App::deliver`] reads the picture back for (auto-save and the pin's
     /// PNG; no clipboard), set just before it.
     pin_delivery: Option<PinId>,
+    /// The next [`App::deliver`] is PrtScn's, with no overlay: a toast and a card still
+    /// showing stay for the new ones to take their places. Set just before it.
+    instant_delivery: bool,
     /// Pictures pinned from an editor, on their way back from the graphics card for the
     /// pin's PNG ([`App::poll_pin_flattens`]), with when each started.
     pin_flattens: Vec<(PinId, Flattening, Instant)>,
@@ -2057,6 +2062,7 @@ impl App {
             editors: Vec::new(),
             pins,
             pin_delivery: None,
+            instant_delivery: false,
             pin_flattens: Vec::new(),
             pin_saves: Vec::new(),
             next_pin_save: 0,
@@ -4240,9 +4246,12 @@ impl App {
         } else {
             None
         };
-        // The toast would sit over the capture bar, which takes the same place; a new
-        // capture's toast replaces it anyway. An open tray menu goes at once.
-        self.toast = None;
+        // The toast would sit over the capture bar, which takes the same place. Plain PrtScn
+        // opens no overlay ([`instant_region`]): the toast stays, left out of the capture,
+        // and the new one takes its place ([`App::show_toast`]). An open tray menu goes at once.
+        if start != Start::FullScreenNow {
+            self.toast = None;
+        }
         self.tray_menu = None;
         self.pin_menu = None;
         self.waiting.toast = None;
@@ -4368,6 +4377,7 @@ impl App {
                 );
             }
             log_freeze_notes(&frozen);
+            self.instant_delivery = true;
             self.deliver(Region::Rect(region), None, false, frozen, true, false);
             return;
         }
@@ -4901,6 +4911,7 @@ impl App {
             skip_hidden_scan,
             started: confirmed,
             pin: self.pin_delivery.take(),
+            instant: std::mem::take(&mut self.instant_delivery),
         });
         // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
         self.poll_reading(false);
@@ -5092,7 +5103,12 @@ impl App {
             r.bounds,
             ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
         ));
-        self.preview = None;
+        // After an overlay the old card goes; PrtScn's leaves it for the new card to take
+        // its place ([`App::show_card`]): a click on it meanwhile is for the old capture,
+        // which `on_preview` ignores.
+        if !r.instant {
+            self.preview = None;
+        }
         let format = self.settings.screenshots.format;
         let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
         // A saved PNG file stands for the kept capture: the clipboard's PNG (4 to 10 MB at
@@ -5274,8 +5290,8 @@ impl App {
     /// Has the corner card of the last capture show on a later turn of the loop, once the
     /// copy has answered and the overlay does not need the UI thread (`show_waiting`). A
     /// card still showing then gives it its place: "Save elsewhere"
-    /// coming to a capture's card does not enter again. A capture drops the card at once
-    /// before this (`on_read`, `withhold`).
+    /// coming to a capture's card does not enter again, nor does PrtScn's. A capture through
+    /// the overlay drops the card at once before this (`on_read`, `withhold`).
     fn show_preview(&mut self) {
         self.waiting.card = true;
     }
@@ -5500,8 +5516,8 @@ impl App {
 
     /// Shows the "copied" toast on the monitor that holds most of `area`, saying `says`
     /// ("saved" too when an auto-save is under way). One still showing gives it its place
-    /// (no second entrance; [`Toast::show`]); a capture drops it at once
-    /// before this (`capture`, `clear_for_menu_capture`).
+    /// (no second entrance; [`Toast::show`]); a capture that opens the overlay drops it at
+    /// once before this (`capture`, `clear_for_menu_capture`).
     fn show_toast(&mut self, area: Rect, says: ToastSays) {
         #[cfg(test)]
         if let ToastSays::Say(_, line) = says {

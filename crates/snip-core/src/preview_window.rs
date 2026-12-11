@@ -15,8 +15,8 @@
 //! A newer card takes the place of one still showing ([`Preview::show`] with the old one):
 //! the window stays where it is (its bottom edge, should its height change), at the opacity
 //! it has, with no second entrance; once the new picture is made the content cross-fades
-//! over 83 ms on decelerate, and the stay starts again. A capture drops the old card
-//! instead, at once. While it moves or has something to repaint,
+//! over 83 ms on decelerate, and the stay starts again (PrtScn's card too). A capture
+//! through the overlay drops the old card instead, at once. While it moves or has something to repaint,
 //! [`Preview::frame_waits`] gives the compositor clock's handle ([`transient::FrameClock`])
 //! for the owner's message loop to wait on, and [`Preview::on_frame`] makes the frame. It
 //! lives on the thread that made it, which must run a message loop.
