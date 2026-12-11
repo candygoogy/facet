@@ -462,6 +462,8 @@ pub(crate) struct ShowSteps {
     /// That wait ran out (or failed): the marks are still held back, and wait for the
     /// frame on the next turns ("overlay: the marks came late").
     pub(crate) unveil_pending: bool,
+    /// Of `paint_ms`, the parts of the frame that brings the marks ([`FirstParts`]).
+    pub(crate) parts: FirstParts,
     /// After it: the pointer's shape set, and the bars made ahead ([`State::prepare_bars`]).
     pub(crate) bars_ms: f64,
     /// From the show's start to the first visible frame presented.
@@ -476,6 +478,31 @@ pub(crate) struct ShowSteps {
     pub(crate) foreground_on_helper: bool,
     /// The whole show.
     pub(crate) total_ms: f64,
+}
+
+/// Where the first visible frame's paint (`paint_ms`, presents left out) goes, on the
+/// screen split between the entrance's start, the marks' frame and the commit that unveils
+/// them: which call meets the wait of about 1 ms for the graphics card or the compositor
+/// that lands in `paint_ms` or in `unveil_wait_ms` from one open to the next. In ms.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct FirstParts {
+    /// The entrance begun ([`State::begin_entrance`]), when the frame comes early.
+    pub(crate) entrance_ms: f64,
+    /// The marks' target made ready to paint into ([`Target::begin`]).
+    pub(crate) begin_ms: f64,
+    /// The marks drawn.
+    pub(crate) draw_ms: f64,
+    /// Their drawing ended ([`snip_render::Painter::finish`]).
+    pub(crate) finish_ms: f64,
+    /// The commit that brings them, with the dim's entrance.
+    pub(crate) commit_ms: f64,
+}
+
+impl FirstParts {
+    /// Adds `d` to the part `part` picks.
+    fn add(&mut self, part: fn(&mut FirstParts) -> &mut f64, d: Duration) {
+        *part(self) += d.as_secs_f64() * 1000.0;
+    }
 }
 
 /// The modifiers held with a key.
@@ -1987,6 +2014,8 @@ struct State {
     /// Of `presenting`, the waits for the graphics card before the marks came, for
     /// [`ShowSteps::unveil_wait_ms`].
     unveil_wait: Duration,
+    /// Of the first visible frame's paint, its parts ([`ShowSteps::parts`]).
+    first_parts: FirstParts,
     /// Waits for the graphics card to finish the frame that brings the marks, for at most
     /// [`paint::UNVEIL_WAIT`]: true when it has ([`frame_drawn`]; tests replace it).
     frame_drawn: fn(&mut Target) -> bool,
@@ -2308,6 +2337,7 @@ impl Overlay {
             presenting: Duration::ZERO,
             pictures_only: false,
             unveil_wait: Duration::ZERO,
+            first_parts: FirstParts::default(),
             frame_drawn,
             show_steps: None,
             first_frame: FirstFrame::from_env(),
@@ -4180,7 +4210,10 @@ impl State {
                 let outcome = self.first_outcome(cursor, mode);
                 if matches!(outcome, Outcome::None | Outcome::Redraw) {
                     let from = foreground_at;
+                    let entering = Instant::now();
                     self.begin_entrance(now)?;
+                    self.first_parts
+                        .add(|p| &mut p.entrance_ms, entering.elapsed());
                     self.first_visible_frame(outcome, true)?;
                     painted_at = Some((from, Instant::now()));
                 } else {
@@ -4300,6 +4333,7 @@ impl State {
                 present_ms: snip_capture::ms(present),
                 unveil_wait_ms: snip_capture::ms(self.unveil_wait),
                 unveil_pending: self.windows.iter().any(|w| w.veiled && w.unveil_tries > 0),
+                parts: self.first_parts,
                 bars_ms: snip_capture::ms(bars_at.elapsed()),
                 total_ms: snip_capture::ms(started.elapsed()),
                 first_frame_ms: ms(started, presented),
@@ -4318,6 +4352,11 @@ impl State {
                 present_ms = steps.present_ms,
                 unveil_wait_ms = steps.unveil_wait_ms,
                 unveil_pending = steps.unveil_pending,
+                entrance_ms = steps.parts.entrance_ms,
+                begin_ms = steps.parts.begin_ms,
+                draw_ms = steps.parts.draw_ms,
+                finish_ms = steps.parts.finish_ms,
+                commit_ms = steps.parts.commit_ms,
                 bars_ms = steps.bars_ms,
                 pointer_ms,
                 total_ms = steps.total_ms,
@@ -4378,6 +4417,7 @@ impl State {
     fn first_outcome(&mut self, cursor: Option<Point>, mode: Mode) -> Outcome {
         self.presenting = Duration::ZERO;
         self.unveil_wait = Duration::ZERO;
+        self.first_parts = FirstParts::default();
         // `Outcome::Redraw` needs no extra `redraw()`: the first frame's paint paints it.
         let mut outcome = Outcome::Redraw;
         if let (Some(p), Some(s)) = (cursor, self.session.as_mut()) {
