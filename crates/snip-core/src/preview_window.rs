@@ -24,7 +24,8 @@
 //!
 //! The picture is cut and scaled from the capture on a worker thread ([`cover`] reads every
 //! pixel of a 4K capture), so showing the card does not hold up the toast's animation; it
-//! appears a few frames into the entrance, while the card is still nearly transparent.
+//! appears a few frames into the entrance, while the card is still nearly transparent, and
+//! fades in over 83 ms on decelerate as a newer card's content does, should it come late.
 //!
 //! A screen recording's card ([`Preview::show_clip`]) is the same window with
 //! the recording layout; its picture is the helper's thumbnail, read from its PNG file and
@@ -45,8 +46,8 @@ use snip_render::contrast::accent_for_theme as accent_color_for_theme;
 use snip_render::{
     Appearing, Image, PREVIEW_BLEND, PreviewAction, PreviewLayout, PreviewLooks, PreviewNote,
     PreviewView, Renderer, Surface, TIP, Tooltip, cover, fit_clip_lines, paint_preview,
-    paint_preview_replacing, paint_tooltip, preview_announcement, preview_layout, preview_rect,
-    replace_progress, tallest_preview_rect, tooltip_above,
+    paint_preview_picture_in, paint_preview_replacing, paint_tooltip, preview_announcement,
+    preview_layout, preview_rect, replace_progress, tallest_preview_rect, tooltip_above,
 };
 use snip_win::announce::{self, Description, Urgency};
 use snip_win::{WinError, animations_enabled, is_dark_mode};
@@ -87,6 +88,8 @@ struct Inner {
     /// The picture on its way from the worker thread, then made into `thumb` at a frame.
     coming: Option<Receiver<Bitmap>>,
     arrived: Option<Bitmap>,
+    /// When the picture from the worker was made, while it fades in ([`PREVIEW_BLEND`]).
+    picture_since: Option<Instant>,
     /// The content must be painted again, at the next frame.
     stale: bool,
     /// Consecutive compositor ticks where painting was deferred waiting for the swap chain;
@@ -398,6 +401,7 @@ impl Preview {
                 thumb: image,
                 coming,
                 arrived: None,
+                picture_since: None,
                 stale: false,
                 deferred: 0,
                 layout,
@@ -522,6 +526,7 @@ impl Preview {
                 thumb: fresh.thumb,
                 coming: fresh.coming,
                 arrived: None,
+                picture_since: None,
                 stale: false,
                 deferred: 0,
                 layout: fresh.layout,
@@ -676,6 +681,7 @@ fn needs_frame(inner: &Inner) -> bool {
         || inner.stale
         || inner.coming.is_some()
         || inner.arrived.is_some()
+        || inner.picture_since.is_some()
         || inner.replacing.is_some()
         || inner.looks_moving
         || inner.tip.moving
@@ -877,6 +883,7 @@ fn paint_card(inner: &mut Inner) -> Result<(), WinError> {
         pressed,
         looks,
         replacing,
+        picture_since,
         animate,
         tip,
         ..
@@ -918,7 +925,10 @@ fn paint_card(inner: &mut Inner) -> Result<(), WinError> {
             let t = r.since.map_or(0.0, |s| replace_progress(s, now));
             paint_preview_replacing(&mut p, &from, r.dy, &view, t);
         }
-        None => paint_preview(&mut p, &view),
+        None => match picture_since {
+            Some(s) => paint_preview_picture_in(&mut p, &view, replace_progress(*s, now)),
+            None => paint_preview(&mut p, &view),
+        },
     }
     let scale = layout.scale_percent;
     if let Some((t, a)) = tip.motion.ghost(now) {
@@ -1239,6 +1249,10 @@ fn take_picture(inner: &mut Inner, renderer: Option<&Renderer>) {
     {
         match image_of(r, &b) {
             Ok(image) => {
+                // A newer card's cross-fade brings its picture in already.
+                if inner.animate && inner.replacing.is_none() && image.is_some() {
+                    inner.picture_since = Some(Instant::now());
+                }
                 inner.thumb = image;
                 inner.stale = true;
             }
@@ -1265,6 +1279,13 @@ fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<Pr
             if now.saturating_duration_since(since) >= PREVIEW_BLEND {
                 inner.replacing = None;
             }
+        }
+    }
+    // The picture fades in: painted at each frame, and once more at its end.
+    if let Some(since) = inner.picture_since {
+        inner.stale = true;
+        if now.saturating_duration_since(since) >= PREVIEW_BLEND {
+            inner.picture_since = None;
         }
     }
     if inner.looks_moving {
@@ -1522,6 +1543,7 @@ mod tests {
                 thumb: None,
                 coming: None,
                 arrived: None,
+                picture_since: None,
                 stale: false,
                 deferred: 0,
                 layout: preview_layout(rect, 100, &note),
@@ -1637,6 +1659,34 @@ mod tests {
         assert!(shared.hwnd.get().is_none(), "gone at once");
         assert!(!goes_through(hwnd));
         // SAFETY: as above.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    /// The picture made on the worker thread, coming in once the card shows, fades in over
+    /// [`PREVIEW_BLEND`] rather than appearing in one frame.
+    #[test]
+    fn a_late_picture_fades_in() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let (shared, _) = hidden_card(true);
+        let hwnd = shared.hwnd.get().unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut small = Bitmap::new(Size { w: 32, h: 18 });
+        small.bgra.fill(0x80);
+        tx.send(small).unwrap();
+        let mut inner = shared.inner.borrow_mut();
+        inner.coming = Some(rx);
+        assert_eq!(tick(&mut inner, hwnd, Some(&renderer)), None);
+        assert!(inner.thumb.is_some());
+        let since = inner.picture_since.expect("it fades in");
+        assert!(needs_frame(&inner));
+        inner.picture_since = since.checked_sub(PREVIEW_BLEND);
+        assert_eq!(tick(&mut inner, hwnd, Some(&renderer)), None);
+        assert_eq!(inner.picture_since, None, "in once the blend is over");
+        assert!(!needs_frame(&inner));
+        drop(inner);
+        drop(shared);
+        // SAFETY: our window, on this thread.
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 

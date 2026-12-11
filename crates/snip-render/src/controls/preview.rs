@@ -1234,6 +1234,37 @@ pub fn paint_preview_replacing(
     }
 }
 
+/// Paints the card of `view` as [`paint_preview`] does, its picture `t` of the way in (0.0
+/// to 1.0, from [`replace_progress`]): a picture that arrives once the card shows fades in
+/// as a newer card's content does, rather than appearing in one frame.
+pub fn paint_preview_picture_in(p: &mut Painter<'_>, view: &PreviewView<'_>, t: f32) {
+    paint_surface(p, view);
+    if let Some(image) = view.thumb {
+        p.opacity(t, |p| paint_thumb(p, view.layout, image));
+    }
+    paint_content(
+        p,
+        &PreviewView {
+            thumb: None,
+            ..*view
+        },
+    );
+}
+
+/// The card's picture filling its room, with rounded corners.
+fn paint_thumb(p: &mut Painter<'_>, l: &PreviewLayout, image: &Image) {
+    let control_radius = dip_to_px(CONTROL_RADIUS_DIP, l.scale_percent) as f32;
+    let media = RectF::from(l.media);
+    let size = image.size();
+    let src = Rect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(size.w).unwrap_or(0),
+        bottom: i32::try_from(size.h).unwrap_or(0),
+    };
+    p.clip_round_rect(media, control_radius, |p| p.bitmap(image, src, media));
+}
+
 /// The card's surface under its content.
 fn paint_surface(p: &mut Painter<'_>, view: &PreviewView<'_>) {
     let t = &card_theme(view.dark);
@@ -1263,14 +1294,7 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
     // The picture fills its room, with rounded corners and a hairline over its edge.
     let media = RectF::from(l.media);
     if let Some(image) = view.thumb {
-        let size = image.size();
-        let src = Rect {
-            left: 0,
-            top: 0,
-            right: i32::try_from(size.w).unwrap_or(0),
-            bottom: i32::try_from(size.h).unwrap_or(0),
-        };
-        p.clip_round_rect(media, control_radius, |p| p.bitmap(image, src, media));
+        paint_thumb(p, l, image);
     }
     if l.media.width() > 0 {
         p.stroke_round_rect(media.grow(-0.5), control_radius - 0.5, 1.0, t.media_stroke);
