@@ -481,8 +481,9 @@ impl State {
     }
 
     /// The zone the pointer at `p` lights, or none: the default level of the chain under it
-    /// ([`ZoneLevel::build`]), or the wheel's level. Nothing over the bars, with the menu
-    /// open or with Ctrl held, and then the wheel's level starts over.
+    /// ([`ZoneLevel::build`]), or the wheel's level. "Windows only" lights the top-level
+    /// window alone. Nothing over the bars, with the menu open or with Ctrl held, and then
+    /// the wheel's level starts over.
     fn zone_at(&mut self, p: Point) -> Option<Rect> {
         let s = self.session.as_ref()?;
         let shows =
@@ -545,8 +546,11 @@ impl State {
             );
             s.zones.occluders_for = Some((win_idx, id, bounds));
         }
-        src.request(id, bounds, parts);
-        match src.get(id) {
+        // "Windows only" asks for no tree: the top-level window is the one level.
+        if parts {
+            src.request(id, bounds, true);
+        }
+        match src.get(id).filter(|_| parts) {
             Some(tree) => tree.chain_into(p, &mut s.zones.raw_chain),
             None => {
                 s.zones.raw_chain.clear();

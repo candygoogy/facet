@@ -230,6 +230,15 @@ fn zone_wheel_steps_one_level_larger_and_back() {
 }
 
 #[test]
+fn zone_windows_only_lights_the_top_level_window_alone() {
+    let overlay = overlay_with_zones(false, RectangleZones::Windows);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(window()), "not the pane or the part");
+    assert!(overlay.state.borrow_mut().zone_wheel(-120));
+    assert_eq!(lit(&overlay), Some(window()), "no smaller level by wheel");
+}
+
+#[test]
 fn zones_off_light_nothing_and_a_click_takes_nothing() {
     let mut overlay = overlay_with_zones(false, RectangleZones::Off);
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
