@@ -658,6 +658,14 @@ impl TrayMenuWindow {
         Ok(window)
     }
 
+    /// Starts the menu's leave, unless it has started (as a picked row does): it fades out
+    /// over [`CLOSE`] and ends by itself in [`TrayMenuWindow::on_frame`].
+    pub fn leave(&self) {
+        if let Ok(mut inner) = self.shared.inner.try_borrow_mut() {
+            inner.leave();
+        }
+    }
+
     /// Whether the window is still there.
     pub fn is_open(&self) -> bool {
         self.shared.hwnd.get().is_some()
@@ -1248,5 +1256,73 @@ mod tests {
         // Animation effects off: at once.
         assert!(menu_frame(enter, t0, false, 8.0).done);
         assert!(menu_frame(leave, t0, false, 8.0).done);
+    }
+
+    /// A pin's menu, shown at rest, in a window that is made hidden and never shown, with
+    /// Animation effects off (each motion ends at its next frame).
+    fn hidden_menu(renderer: &Renderer, slot: &HostSlot) -> TrayMenuWindow {
+        let content = TrayMenuContent {
+            pin_opacity: Some(100),
+            ..Default::default()
+        };
+        let menu = tray_menu(content, 100);
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: menu.size.w as i32,
+            bottom: menu.size.h as i32,
+        };
+        let host = new_host(renderer, rect).unwrap();
+        let hwnd = host.hwnd();
+        let now = Instant::now();
+        let inner = Inner {
+            host: Some(host),
+            broken: false,
+            menu,
+            dark: false,
+            accent: [0; 4],
+            surface: Surface::System,
+            icons: None,
+            origin: Point { x: 0, y: 0 },
+            scale: 100,
+            slide: 0.0,
+            opacity: 1.0,
+            offset: 0.0,
+            placed: Placement { alpha: 255, y: 0 },
+            phase: Phase::Shown,
+            animate: false,
+            stale: false,
+            switch: (1.0, 1.0, now),
+            looks: Looks::new(false, row_pace),
+            active: false,
+            unactivated_foreground: None,
+            tracking: false,
+            described: Described::Menu,
+        };
+        TrayMenuWindow {
+            shared: Rc::new(Shared {
+                inner: RefCell::new(inner),
+                on_pick: Box::new(|_, _| {}),
+                slot: Rc::clone(slot),
+                hwnd: Cell::new(Some(hwnd)),
+                done: Cell::new(false),
+                a11y: None,
+            }),
+        }
+    }
+
+    /// Told to leave (a pin closing or hidden under it), the menu plays its leave and ends
+    /// at its last frame, its window back in the slot, rather than going at once.
+    #[test]
+    fn a_menu_told_to_leave_ends_with_its_leave() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let slot = HostSlot::default();
+        let menu = hidden_menu(&renderer, &slot);
+        assert!(menu.frame_waits().is_none(), "at rest");
+        menu.leave();
+        assert!(menu.is_open() && menu.frame_waits().is_some());
+        menu.on_frame(None);
+        assert!(!menu.is_open());
+        assert!(slot.borrow().is_some());
     }
 }

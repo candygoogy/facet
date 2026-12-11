@@ -5670,9 +5670,11 @@ impl App {
 
     /// Hides every pin (the tray menu's "Hide pins", the pin menu's "Hide all pins"): each
     /// fades out, keeping its place, until [`App::show_pins`] or a new pin. A pin's menu
-    /// goes with them.
+    /// leaves with them.
     pub fn hide_pins(&mut self) {
-        self.pin_menu = None;
+        if let Some((_, menu)) = &self.pin_menu {
+            menu.leave();
+        }
         self.pins.hide_all();
     }
 
@@ -6024,8 +6026,11 @@ impl App {
                 }
             }
             PinEvent::Closing(id) => {
-                if self.pin_menu.as_ref().is_some_and(|m| m.0 == id) {
-                    self.pin_menu = None;
+                // Its menu leaves as the pin fades (the frame loop drops it once gone).
+                if let Some((menu_id, menu)) = &self.pin_menu
+                    && *menu_id == id
+                {
+                    menu.leave();
                 }
             }
             PinEvent::HoverLeave(_)
