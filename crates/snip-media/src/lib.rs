@@ -34,7 +34,7 @@ pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUM
 pub use remux::{remux_to_plain, remux_unless};
 pub use source::{Source, SourceEvent};
 pub use timeline::*;
-pub use trim::{trim, trimmed_name};
+pub use trim::{TrimRoute, trim, trim_by, trimmed_name};
 pub use verify::{
     ClipReport, CodedFrame, clip_is_fragmented, coded_frames, counter_at, inspect, seek_landing,
     texture_counter, write_pattern_clip,

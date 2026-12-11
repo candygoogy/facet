@@ -321,3 +321,40 @@ fn trim_1080p_padded_surface_is_exact_to_the_frame() {
         "{r:?}"
     );
 }
+
+/// A cut off a key frame goes through the graphics card (decoder textures copied straight to
+/// the encoder) and gives the same frames at the same times as the way through memory.
+#[test]
+#[ignore = "media: encodes; run with --ignored"]
+fn graphics_card_trim_matches_the_memory_way() {
+    let src = counter_clip("trim-src-gpu", FRAMES);
+    let range = TrimRange {
+        first: 137,
+        last: 502,
+    };
+    let mut times = Vec::new();
+    for (gpu, want) in [(true, TrimRoute::Gpu), (false, TrimRoute::Memory)] {
+        let dst = Scratch::new(if gpu { "trim-dst-gpu" } else { "trim-dst-mem" });
+        let started = Instant::now();
+        let route = trim_by(&src.0, range, &dst.0, |_| true, gpu).unwrap();
+        eprintln!("{route:?} took {:?}", started.elapsed());
+        assert_eq!(route, want);
+        let r = inspect(&dst.0).unwrap();
+        assert_eq!(r.frames, 366, "{r:?}");
+        assert_eq!(r.first_counter, Some(137), "{r:?}");
+        assert_eq!(r.last_counter, Some(502), "{r:?}");
+        assert_eq!(r.counter_gaps, 0, "{r:?}");
+        assert_eq!(r.size, SIZE, "{r:?}");
+        assert!(
+            r.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0),
+            "{r:?}"
+        );
+        let coded: Vec<_> = coded_frames(&dst.0)
+            .unwrap()
+            .iter()
+            .map(|f| f.time)
+            .collect();
+        times.push((coded, r.duration));
+    }
+    assert_eq!(times[0], times[1]);
+}
