@@ -845,6 +845,9 @@ thread_local! {
     static MAILBOX: RefCell<Option<Mailbox>> = const { RefCell::new(None) };
     /// The settings writer of the App on this thread, for the hidden window's end of session.
     static SETTINGS_FLUSH: RefCell<Option<snip_settings::Flusher>> = const { RefCell::new(None) };
+    /// Where the picture of the capture whose block is on the clipboard goes for its PNG
+    /// ([`ClipFeed::handed`]), for the hidden window's end of session.
+    static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
     /// How many editors of the App on this thread have unsaved edits, as of its last turn,
     /// for the hidden window's WM_QUERYENDSESSION.
     static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
@@ -1504,6 +1507,16 @@ impl Stage {
         }
     }
 
+    /// The read back failed. When the clipboard already had the capture's block
+    /// (`handed`), the copy stands and its answer is still waited for (or came); otherwise
+    /// the capture is over.
+    fn read_failed(self, handed: bool) -> Stage {
+        match self {
+            Stage::Copying(_) | Stage::Answered(..) if handed => self,
+            _ => Stage::Idle,
+        }
+    }
+
     /// The clipboard's answer for capture `id`; `None` when this is not the copy waited for
     /// (an earlier capture's, answering after a new capture was confirmed).
     fn answer(self, id: u64, copied: bool) -> Option<Stage> {
@@ -1661,9 +1674,26 @@ struct ClipFeed {
     slot: Arc<Mutex<Option<snip_output::DibBlock>>>,
     /// Once the block is handed to the clipboard: where the picture goes for its PNG, and
     /// the clipboard's PNG.
-    handed: Option<(mpsc::SyncSender<Arc<Bitmap>>, snip_output::ClipPng)>,
+    handed: Option<(Rc<DuePicture>, snip_output::ClipPng)>,
     /// The clipboard's answer, when it came before the picture: the copy failed, and when.
     answer: Option<(bool, Instant)>,
+}
+
+/// Where a picture goes for the PNG of a block already on the clipboard. The session's end
+/// lets go of it ([`drop_due_picture`]): the clipboard then renders without waiting for a
+/// picture this thread can no longer send.
+type DuePicture = RefCell<Option<mpsc::SyncSender<Arc<Bitmap>>>>;
+
+/// Lets go of the picture the clipboard's PNG waits for, if any, so rendering the clipboard
+/// at the session's end does not wait for this (blocked) thread.
+fn drop_due_picture() {
+    let Some(due) = DUE_PICTURE.with(|cell| cell.take().upgrade()) else {
+        return;
+    };
+    let sender = due.try_borrow_mut().ok().and_then(|mut s| s.take());
+    if sender.is_some() {
+        info!("session end: the clipboard's PNG goes without the picture still on its way");
+    }
 }
 
 /// Writes a capture's CF_DIBV5 from the mapped read back, on the thread that copies it, and
@@ -1926,6 +1956,9 @@ pub struct App {
     /// The next [`App::deliver`] is PrtScn's, with no overlay: a toast and a card still
     /// showing stay for the new ones to take their places. Set just before it.
     instant_delivery: bool,
+    /// A wake message ([`Mailbox::waker`]) was handled on this turn of [`App::run`]: what it
+    /// woke the loop for may be done, so the loop looks again instead of waiting.
+    woken: bool,
     /// Pictures pinned from an editor, on their way back from the graphics card for the
     /// pin's PNG ([`App::poll_pin_flattens`]), with when each started.
     pin_flattens: Vec<(PinId, Flattening, Instant)>,
@@ -2165,6 +2198,7 @@ impl App {
             pins,
             pin_delivery: None,
             instant_delivery: false,
+            woken: false,
             pin_flattens: Vec::new(),
             pin_saves: Vec::new(),
             next_pin_save: 0,
@@ -2839,6 +2873,7 @@ impl App {
         let mut msg = MSG::default();
         let mut waits = Vec::new();
         while !self.quit {
+            self.woken = false;
             self.poll_reading(false);
             self.poll_pin_flattens();
             // Scan text's pixels, read back the same way, go to the recogniser.
@@ -2866,6 +2901,9 @@ impl App {
                 match read_poll_mode(elapsed, copying) {
                     ReadPoll::Yield => std::thread::yield_now(),
                     ReadPoll::Sleep(d) => std::thread::sleep(d),
+                    // A wake (the copy thread's, perhaps) was taken by `pump` after this
+                    // turn's look: a wait would not see it again, so look once more.
+                    ReadPoll::Wait(_) if self.woken => {}
                     ReadPoll::Wait(ms) => {
                         let waiting = crate::turn_watch::wait_begins();
                         // SAFETY: no handles; a plain wait for messages with a time limit. A
@@ -3303,6 +3341,7 @@ impl App {
     fn dispatch_message(&mut self, msg: &MSG) {
         let ours = msg.hwnd == self.hwnd;
         let wake = ours && msg.message == WM_SNIP_WAKE;
+        self.woken |= wake;
         if ours && msg.message == WM_TIMER && msg.wParam.0 == WARM_TIMER {
             self.on_warm_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == LAYOUT_TIMER {
@@ -5065,6 +5104,9 @@ impl App {
         skip_hidden_scan: bool,
     ) {
         let confirmed = Instant::now();
+        // Taken first: a return below must not leave them set for the next capture.
+        let pin = self.pin_delivery.take();
+        let instant = std::mem::take(&mut self.instant_delivery);
         // Confirmed before a pointer-free picture came in (a quick Enter in Full screen
         // mode, a fast drag): Snipping Tool never has the pointer in a capture, so the
         // read-back waits for it, no longer than the freeze would have.
@@ -5126,7 +5168,6 @@ impl App {
             },
         };
         drop(frozen);
-        let pin = self.pin_delivery.take();
         // A plain rectangle on its way to the clipboard: the clipboard's block is written
         // straight from the read back, ahead of the picture.
         // A small one is copied on this thread at once, with nothing to wake or tap.
@@ -5180,7 +5221,7 @@ impl App {
             skip_hidden_scan,
             started: confirmed,
             pin,
-            instant: std::mem::take(&mut self.instant_delivery),
+            instant,
             clip,
         });
         // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
@@ -5232,8 +5273,19 @@ impl App {
             }
             Err(e) => {
                 error!("capture: cannot read the selection back: {e}");
-                self.reading = None;
-                self.stage = Stage::Idle;
+                let handed = self
+                    .reading
+                    .take()
+                    .and_then(|r| r.clip)
+                    .is_some_and(|f| f.handed.is_some());
+                if handed {
+                    // The clipboard has the whole picture already (its block was written
+                    // before the read back failed), so the capture counts as copied: the
+                    // clipboard's answer plays the sound whether it came before or comes
+                    // after. With no picture there is no PNG, save, toast or card.
+                    error!("capture: on the clipboard without a PNG; not saved, no toast or card");
+                }
+                self.stage = self.stage.read_failed(handed);
                 self.waiting.timing = None;
             }
         }
@@ -5266,7 +5318,9 @@ impl App {
                 at: Instant::now(),
             });
         });
-        feed.handed = Some((picture, png));
+        let due = Rc::new(RefCell::new(Some(picture)));
+        DUE_PICTURE.set(Rc::downgrade(&due));
+        feed.handed = Some((due, png));
         self.stage = self.stage.read(id);
         if let Some(d) = self.waiting.timing.as_mut().filter(|d| d.capture == id) {
             d.read_ms = Some(ms_since(d.confirmed));
@@ -5397,8 +5451,10 @@ impl App {
         let answered = r.clip.as_ref().and_then(|f| f.answer);
         let clip_png = match handed {
             // The clipboard has its block already: the picture is for its PNG.
-            Some((picture, png)) => {
-                let _ = picture.send(Arc::clone(&bitmap));
+            Some((due, png)) => {
+                if let Some(picture) = due.borrow_mut().take() {
+                    let _ = picture.send(Arc::clone(&bitmap));
+                }
                 png
             }
             None => {
@@ -7925,7 +7981,9 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 // The session ends and the process may be ended without notice after this
-                // returns: render the clipboard now.
+                // returns: render the clipboard now, without the picture of a capture still
+                // being read back (this thread, which would send it, waits for the render).
+                drop_due_picture();
                 SYSTEM.with(|cell| {
                     if let Ok(slot) = cell.try_borrow()
                         && let Some(system) = slot.as_ref()
@@ -8840,6 +8898,23 @@ mod tests {
     }
 
     #[test]
+    fn a_read_back_failing_after_the_clipboard_had_the_block_still_takes_its_answer() {
+        // The block is on the clipboard: its answer, before or after the failure, counts
+        // (the sound plays as for any copy).
+        assert_eq!(Stage::Copying(7).read_failed(true), Stage::Copying(7));
+        assert_eq!(
+            Stage::Copying(7).read_failed(true).answer(7, true),
+            Some(Stage::Answered(7, true))
+        );
+        assert_eq!(
+            Stage::Answered(7, true).read_failed(true),
+            Stage::Answered(7, true)
+        );
+        // Nothing went to the clipboard: the capture is over.
+        assert_eq!(Stage::Reading(7).read_failed(false), Stage::Idle);
+    }
+
+    #[test]
     fn an_earlier_captures_answer_or_picture_changes_nothing() {
         // Capture 8 was confirmed while capture 7's copy was still with the clipboard.
         assert_eq!(Stage::Reading(8).answer(7, true), None);
@@ -9333,6 +9408,40 @@ mod tests {
         assert_eq!(written.screenshots.zones_hint_shown, 3);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wake from the copy thread that `pump` takes after the loop's look is not lost: the
+    /// loop sees it was woken and looks again instead of waiting up to 20 ms.
+    #[test]
+    fn a_wake_taken_by_pump_is_remembered() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-wake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.run_pending();
+        app.woken = false;
+        (app.mailbox.waker())();
+        assert!(app.pump());
+        assert!(app.woken);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The session's end lets go of the picture a clipboard PNG waits for while the capture
+    /// is still read back: the PNG worker stops waiting at once, so rendering the clipboard
+    /// (which this thread joins) cannot wait for this thread.
+    #[test]
+    fn the_session_end_lets_go_of_a_picture_still_due() {
+        let (picture, later) = mpsc::sync_channel::<Arc<Bitmap>>(1);
+        let due = Rc::new(RefCell::new(Some(picture)));
+        DUE_PICTURE.set(Rc::downgrade(&due));
+        drop_due_picture();
+        assert_eq!(later.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        // The reading still holds its feed; on_read then sends nothing.
+        assert!(due.borrow().is_none());
     }
 
     /// Windows may open the `ms-screenclip:` link for a press the keyboard hook

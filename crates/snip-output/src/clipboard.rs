@@ -316,12 +316,22 @@ enum PngSource {
     Later(Receiver<Arc<Bitmap>>),
 }
 
+/// How long a PNG waits for a picture still on its way ([`PngSource::Later`]). It comes a
+/// few milliseconds after the clipboard's block; the limit only keeps a render (a paste, or
+/// the session's end) from holding the clipboard open for ever when the UI thread that
+/// sends it is stuck. Past it the clipboard keeps its CF_DIBV5 without a PNG.
+const PICTURE_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(2)
+};
+
 impl PngSource {
-    /// The picture, waiting for it if it is still on its way.
+    /// The picture, waiting for it (at most [`PICTURE_WAIT`]) if it is still on its way.
     fn picture(self) -> Option<Arc<Bitmap>> {
         match self {
             PngSource::Ready(b) => Some(b),
-            PngSource::Later(rx) => rx.recv().ok(),
+            PngSource::Later(rx) => rx.recv_timeout(PICTURE_WAIT).ok(),
         }
     }
 }
@@ -1433,6 +1443,12 @@ mod tests {
         let pending = PendingPng::start(PngSource::Later(rx), ClipPng::default());
         drop(tx);
         assert!(pending.bytes().is_empty());
+        // Its sender is kept but never sends (the UI thread is stuck at the session's end):
+        // the wait gives up instead of holding the clipboard open for ever.
+        let (tx, rx) = mpsc::channel::<Arc<Bitmap>>();
+        let pending = PendingPng::start(PngSource::Later(rx), ClipPng::default());
+        assert!(pending.bytes().is_empty());
+        drop(tx);
     }
 
     #[test]
