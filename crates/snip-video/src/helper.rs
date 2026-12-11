@@ -1415,7 +1415,10 @@ impl App {
         let id = self.job_id;
         // The recorder is prepared on a worker on the media device (not the UI's) so WGC,
         // shader conversion, VideoProcessorBlt, and Media Foundation's hardware encoder MFT
-        // never share an immediate context with the UI thread's Direct2D renderer.
+        // never share an immediate context with the UI thread's Direct2D renderer. A clip
+        // window playing meanwhile decodes on the same device: measured headlessly
+        // (2026-12-11, 1080p60 recording beside a 1080p60 or 4K60 clip playing, 3 rounds)
+        // it drops no frame either way and submits as fast as on a device of its own.
         let prewarmed = self.prewarmed.take();
         let (tx, waker) = (self.tx.clone(), self.waker);
         let spawned = std::thread::Builder::new()
