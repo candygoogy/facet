@@ -4392,6 +4392,8 @@ impl App {
             .as_ref()
             .is_some_and(Overlay::hidden_scan_was_clear);
 
+        // A copy hands the foreground back once on the clipboard ([`App::on_copied`]).
+        let delivered_now = !matches!(result, OverlayResult::Copy(..));
         match result {
             OverlayResult::Cancelled => {}
             OverlayResult::Record(selection) => {
@@ -4445,6 +4447,11 @@ impl App {
             OverlayResult::TextCopied { text, at } => {
                 self.copy_extracted_text(&text, at);
             }
+        }
+        // The result delivered (a colour or text on the clipboard, a pin shown): the fade
+        // gives the foreground back now, never ahead of the clipboard.
+        if delivered_now && let Some(o) = &mut self.overlay {
+            o.hand_back_now();
         }
         // Defer synchronous TOML settings writes until after GPU readback / clipboard handoff.
         self.persist_overlay_choices(
@@ -5033,6 +5040,10 @@ impl App {
             return;
         };
         self.stage = stage;
+        // On the clipboard (or not, for good): the fade gives the foreground back now.
+        if let Some(o) = &mut self.overlay {
+            o.hand_back_now();
+        }
         if let Err(e) = &result {
             warn!("capture: not copied: {e}");
         }

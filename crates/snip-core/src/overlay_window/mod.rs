@@ -1894,6 +1894,9 @@ struct State {
     /// A confirm keeps the foreground on the fading overlay until it hides
     /// (`SNIP_KEEP_FG=1`, [`hand_back::keep_from_env`]).
     keep_foreground: bool,
+    /// A confirm's fade waits for Core to deliver its result before the foreground is
+    /// handed back ([`Overlay::hand_back_now`]).
+    hand_back_due: bool,
     /// Releases any active cursor clip rectangle ([`release_cursor_clip`]; tests replace it).
     free_clip: fn(),
     /// Called whenever an open session's [`Activation`] changes (`Unfocused` <-> `Focused`),
@@ -2214,6 +2217,7 @@ impl Overlay {
             restore_foreground: restore_foreground_window,
             hand_back: hand_back::hand_back,
             keep_foreground: hand_back::keep_from_env(),
+            hand_back_due: false,
             free_clip: release_cursor_clip,
             on_activation_change: None,
             place: place_window,

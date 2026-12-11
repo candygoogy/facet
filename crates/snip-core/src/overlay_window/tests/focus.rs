@@ -889,9 +889,10 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
     settle_frames(&mut overlay);
 }
 
-/// A confirmed screenshot gives the foreground back to the program it opened over at once,
-/// from the helper thread ([`hand_back`]), non-activating and click-through while it fades;
-/// with `SNIP_KEEP_FG=1` (`keep_foreground`) it only goes click-through and lets
+/// A confirmed screenshot changes nothing but click-through until Core has put it on the
+/// clipboard, exactly as with `SNIP_KEEP_FG=1`; then ([`Overlay::hand_back_now`]) it goes
+/// non-activating and gives the foreground back to the program it opened over from the
+/// helper thread ([`hand_back`]) while it fades. With `SNIP_KEEP_FG=1` (`keep_foreground`) it only goes click-through and lets
 /// `ShowWindow(SW_HIDE)` return the foreground when the fade ends, as before. When the
 /// helper skipped the hand-back (the foreground is still the overlay's at the fade's end),
 /// the hide gives it back itself.
@@ -960,8 +961,21 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             Some((OverlayResult::Copy(..), _))
         ));
         assert!(overlay.state.borrow().exit.is_some(), "keep={keep}: fading");
-        // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
-        let style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
+        // Before the clipboard: no hand-back work at all, as when the foreground is kept.
+        let style_of = || {
+            // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
+            unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) }
+        };
+        assert_ne!(style_of() & WS_EX_TRANSPARENT.0 as isize, 0, "keep={keep}");
+        assert_eq!(style_of() & WS_EX_NOACTIVATE.0 as isize, 0, "keep={keep}");
+        assert_eq!(
+            HANDED.take(),
+            None,
+            "keep={keep}: nothing before the clipboard"
+        );
+        // On the clipboard: Core says so.
+        overlay.hand_back_now();
+        let style = style_of();
         assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0, "keep={keep}");
         assert_eq!(
             style & WS_EX_NOACTIVATE.0 as isize != 0,
@@ -978,6 +992,9 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
                 "the confirm hands the foreground back to the program it opened over"
             );
         }
+        // Once only.
+        overlay.hand_back_now();
+        assert_eq!(HANDED.take(), None, "keep={keep}");
         assert_eq!(
             RESTORED.get(),
             0,

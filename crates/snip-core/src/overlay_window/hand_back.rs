@@ -1,7 +1,8 @@
-//! Giving the foreground back at a confirm (Copy, Pin, a colour or text copied), while the
-//! overlay still fades out: the Windows notification no longer waits for the fade (a
-//! full-screen window in front made Windows report "busy" for its 350 ms), and keys typed
-//! right after a capture reach the program underneath. `SetForegroundWindow` runs on a
+//! Giving the foreground back after a confirm (Copy, Pin, a colour or text copied), once
+//! Core has delivered the result ([`super::Overlay::hand_back_now`]: on the clipboard, never
+//! ahead of it) and while the overlay still fades out: the Windows notification no longer
+//! waits for the fade (a full-screen window in front made Windows report "busy" for its
+//! 350 ms), and keys typed right after a capture reach the program underneath. `SetForegroundWindow` runs on a
 //! helper thread, which waits for the other program's activation; the UI thread only
 //! answers its own windows' deactivation messages, so the fade's frames are not held up
 //! (on the UI thread the call stalled it for 4 to 5 ms, `b7143c8`). The process owns the
