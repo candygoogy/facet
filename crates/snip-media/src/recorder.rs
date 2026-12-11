@@ -52,11 +52,13 @@ pub const MIN_FREE_BYTES: u64 = 500 * 1024 * 1024;
 pub const THUMBNAIL_MAX: Size = Size { w: 728, h: 364 };
 /// How often free space is checked; the first check is this long after the start.
 const FREE_CHECK_EVERY: Duration = Duration::from_secs(1);
-/// How often the sound thread reads.
-const SOUND_STEP: Duration = Duration::from_millis(20);
-/// At Stop, the longest the sound thread waits past the stop time for the last packets (a
-/// capture thread empties WASAPI every 10 ms) before its final read; it reads as soon as
-/// every source's sound reaches the stop time ([`AudioCapture::caught_up`]).
+/// How often the sound thread reads. It reads [`READ_BEHIND`] late, so a longer step loses
+/// nothing; it also sets how often the record bar's microphone level changes.
+const SOUND_STEP: Duration = Duration::from_millis(40);
+/// At Stop, the longest the sound thread waits past the stop time for the last packets (the
+/// capture threads are hurried: they hand over at once, then every 5 ms) before its final
+/// read; it reads as soon as every source's sound reaches the stop time
+/// ([`AudioCapture::caught_up`]).
 const STOP_SETTLE: Ticks = TICKS_PER_SECOND / 10;
 /// At Stop, a source that has given no packet for this long is taken as idle (system sound
 /// gives none while nothing plays): its sound is all in.
@@ -393,6 +395,7 @@ fn sound_thread(
         // Wait for the last packets, until every source's sound reaches the stop time; an
         // earlier stop (the frame thread's) still counts.
         let waited_from = Instant::now();
+        capture.hurry();
         loop {
             let wait = at + STOP_SETTLE - audio::now();
             if wait <= 0 || capture.caught_up(at, STOP_QUIET) {
