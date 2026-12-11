@@ -927,3 +927,94 @@ fn ctrl_drag_drags_the_picture_out_and_a_plain_drag_moves_the_pin() {
             .any(|e| matches!(e, PinEvent::DragOut { .. }))
     );
 }
+
+/// A capture's overlay window, as the overlay makes it: a topmost tool popup, hidden.
+fn overlay_window() -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    // SAFETY: a hidden window of a system class, on this thread.
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            windows::core::w!("STATIC"),
+            windows::core::w!(""),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap()
+}
+
+/// The overlay's frozen picture leaves a pin's chrome out: lent to the overlay's window, the
+/// chrome rides above it however the overlay is raised (so it can fade out there instead
+/// of vanishing), and once the overlay has gone it is the pin's again, directly above it.
+#[test]
+fn a_pins_chrome_stays_above_the_overlay_until_it_goes() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GW_HWNDPREV, GW_OWNER, GetWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowPos,
+    };
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    // Animated: the fades are the compositor's.
+    let mut pins = PinManager::new(PinOptions {
+        show: false,
+        animate: Some(true),
+    });
+    let id = pins
+        .pin_bitmap(&renderer, &pattern(40, 30), Point { x: 10, y: 10 })
+        .unwrap();
+    let pin = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let chrome = HWND(pins.chrome_hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let overlay = overlay_window();
+    // SAFETY: plain queries of our windows.
+    let owner = |h: HWND| unsafe { GetWindow(h, GW_OWNER) }.ok();
+    // SAFETY: as above.
+    let above = |h: HWND| unsafe { GetWindow(h, GW_HWNDPREV) }.ok();
+    assert_eq!(owner(chrome), Some(pin));
+
+    pins.cover(&[(overlay.0 as isize, rect(0, 0, 100, 100))]);
+    assert!(pins.is_covered());
+    assert_eq!(owner(chrome), Some(overlay));
+    // The overlay shows on top of every topmost window, as its show places it.
+    // SAFETY: our window; plain values.
+    unsafe {
+        SetWindowPos(
+            overlay,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        above(overlay),
+        Some(chrome),
+        "the chrome rides above the overlay"
+    );
+    pins.fade_covered();
+    pins.reveal();
+    assert!(
+        pins.is_covered(),
+        "held until the overlay's windows are gone"
+    );
+
+    pins.uncover();
+    assert!(!pins.is_covered());
+    assert_eq!(owner(chrome), Some(pin));
+    assert_eq!(above(pin), Some(chrome), "directly above its pin again");
+    // SAFETY: our window, on this thread.
+    unsafe { DestroyWindow(overlay) }.unwrap();
+    assert!(!pins.take_failed());
+}

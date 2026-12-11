@@ -31,6 +31,32 @@ use windows::Win32::Foundation::HWND;
 
 use window::{Note, Notes, PinWindow};
 
+/// The environment variable that, set to `0` (`off`, `false`), leaves the pins' chromes
+/// under a capture's overlay, vanishing as it shows as before ([`PinManager::cover`]): for
+/// the screen session's comparison of the open's time with pins up. Read once; removed after.
+pub(crate) const PIN_COVER_VAR: &str = "SNIP_PIN_COVER";
+
+/// Whether a capture's overlay holds the pins' chromes ([`PIN_COVER_VAR`]).
+pub(crate) fn cover_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var(PIN_COVER_VAR).is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+        });
+        if off {
+            warn!("pin: the overlay leaves the pins' chromes under it ({PIN_COVER_VAR})");
+        }
+        !off
+    })
+}
+
+/// Whether `hwnd` is a pin's chrome window (which a capture's overlay may hold,
+/// [`PinManager::cover`]).
+pub(crate) fn is_chrome_window(hwnd: HWND) -> bool {
+    window::is_chrome_window(hwnd)
+}
+
 /// How many times in all the pins' hint ([`snip_render::PIN_HINT`]) shows; never again once a
 /// pin has been zoomed (`[screenshots] pin_hint_shown` counts them).
 pub const PIN_HINT_TIMES: u8 = 3;
@@ -231,6 +257,15 @@ pub struct PinManager {
     /// not come.
     closed: Option<ClosedPin>,
     next_id: u64,
+    /// The pins whose chrome a capture's overlay holds ([`PinManager::cover`]).
+    cover: Option<Cover>,
+}
+
+/// The chromes a capture's overlay holds: their pins' windows (which keep them for as long as
+/// they live, reused or not), and whether they fade back in already.
+struct Cover {
+    pins: Vec<HWND>,
+    back: bool,
 }
 
 impl Default for PinManager {
@@ -252,6 +287,7 @@ impl PinManager {
             hints_left: Rc::new(Cell::new(0)),
             closed: None,
             next_id: 1,
+            cover: None,
         }
     }
 
@@ -1102,6 +1138,115 @@ impl PinManager {
         }
     }
 
+    /// A capture's overlay is about to show over the pins: `owners` are its windows, each
+    /// with its monitor's bounds. The overlay's frozen picture leaves the pins' chromes out,
+    /// so each chrome's window is lent to the overlay window of the monitor under its pin's
+    /// middle (the first one otherwise), to stay above it and fade out there
+    /// ([`PinManager::fade_covered`]) rather than vanish as the overlay shows. Call it right
+    /// before the overlay's windows show: a window call per pin, none without pins.
+    pub fn cover(&mut self, owners: &[(isize, Rect)]) {
+        let Some(&(first, _)) = owners.first() else {
+            return;
+        };
+        let cover = self.cover.get_or_insert_with(|| Cover {
+            pins: Vec::new(),
+            back: false,
+        });
+        cover.back = false;
+        for p in &self.pins {
+            let s = &p.window.state;
+            if s.closing.get() {
+                continue;
+            }
+            let owner = if owners.len() == 1 {
+                first
+            } else {
+                let r = p.window.rect();
+                let middle = Point {
+                    x: r.left + r.width() as i32 / 2,
+                    y: r.top + r.height() as i32 / 2,
+                };
+                owners
+                    .iter()
+                    .find(|(_, bounds)| bounds.contains(middle))
+                    .map_or(first, |&(h, _)| h)
+            };
+            window::cover(s, HWND(owner as *mut core::ffi::c_void));
+            if s.covered.get() && !cover.pins.contains(&p.window.hwnd) {
+                cover.pins.push(p.window.hwnd);
+            }
+        }
+        if cover.pins.is_empty() {
+            self.cover = None;
+        }
+    }
+
+    /// The overlay shows ([`PinManager::cover`]): the chromes it holds fade out.
+    pub fn fade_covered(&mut self) {
+        if let Some(c) = self.cover.as_mut() {
+            c.back = false;
+        }
+        self.each_covered(|s| window::fade_cover(s, true));
+    }
+
+    /// The overlay closed and fades out: the chromes it holds fade back in over it. Once.
+    pub fn reveal(&mut self) {
+        if self.cover.as_ref().is_none_or(|c| c.back) {
+            return;
+        }
+        self.each_covered(|s| window::fade_cover(s, false));
+        if let Some(c) = self.cover.as_mut() {
+            c.back = true;
+        }
+    }
+
+    /// The overlay's windows are gone (or never showed): each chrome it held is its pin's
+    /// again, directly above it, fading back in if it does not yet.
+    pub fn uncover(&mut self) {
+        self.reveal();
+        let Some(cover) = self.cover.take() else {
+            return;
+        };
+        for p in self
+            .pins
+            .iter()
+            .map(|p| &p.window)
+            .chain(self.spare.as_ref())
+        {
+            if cover.pins.contains(&p.hwnd) {
+                window::uncover(p.hwnd, &p.state);
+            }
+        }
+    }
+
+    /// Whether a capture's overlay holds the chromes ([`PinManager::cover`]) until
+    /// [`PinManager::uncover`].
+    pub fn is_covered(&self) -> bool {
+        self.cover.is_some()
+    }
+
+    /// Calls `f` on each pin window whose chrome the overlay holds, the spare's included.
+    fn each_covered(&self, f: impl Fn(&window::PinState)) {
+        let Some(cover) = &self.cover else { return };
+        for w in self
+            .pins
+            .iter()
+            .map(|p| &p.window)
+            .chain(self.spare.as_ref())
+        {
+            if cover.pins.contains(&w.hwnd) && w.state.covered.get() {
+                f(&w.state);
+            }
+        }
+    }
+
+    /// The pin's chrome window, for tests that look at the Z order.
+    pub fn chrome_hwnd(&self, id: PinId) -> Option<isize> {
+        let p = self.find(id)?;
+        let chrome = p.window.state.chrome.borrow();
+        chrome.as_ref().map(|c| c.hwnd.0 as isize)
+    }
+
     /// What happened to the pins since the last call, oldest first; settles the closes
     /// that ended (a gone pin's window waits as the spare, or is destroyed).
     pub fn take_events(&mut self) -> Vec<PinEvent> {
@@ -1185,5 +1330,23 @@ fn pin_rect(at: Point, size: Size, zoom: f32) -> Rect {
         top: at.y,
         right: at.x + s.w as i32,
         bottom: at.y + s.h as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The overlay lets go of a pin's chrome before its window is destroyed, and of nothing
+    /// else it owns: it knows a chrome window by its class.
+    #[test]
+    fn a_chrome_window_is_known_by_its_class() {
+        let chrome = window::create_chrome_window().unwrap();
+        assert!(is_chrome_window(chrome));
+        // SAFETY: a plain query of the desktop window.
+        let desktop = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        assert!(!is_chrome_window(desktop));
+        // SAFETY: our window, on this thread.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(chrome) }.unwrap();
     }
 }

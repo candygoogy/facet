@@ -89,6 +89,7 @@ mod loupe;
 mod misclick;
 mod narrator;
 mod nudge;
+mod owned;
 mod paint;
 use paint::frame_drawn;
 mod picker;
@@ -2663,6 +2664,21 @@ impl Overlay {
         self.state.borrow().session.is_some()
     }
 
+    /// The windows a show over `layout` opens on, each with its monitor's bounds, for pins'
+    /// chromes to be lent to ([`crate::pin::PinManager::cover`]); none when the show makes
+    /// them first, or none are made yet.
+    pub(crate) fn windows_for(&self, layout: &Layout) -> Vec<(isize, Rect)> {
+        let state = self.state.borrow();
+        if state.windows_unfit(layout) != (false, false) {
+            return Vec::new();
+        }
+        state
+            .windows
+            .iter()
+            .map(|w| (w.hwnd.0 as isize, w.monitor.bounds))
+            .collect()
+    }
+
     /// Whether the overlay fades out after closing (see [`Overlay::end_exit`]).
     pub fn is_fading(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| s.exit.is_some())
@@ -3526,6 +3542,8 @@ impl State {
             drop(marks);
             drop(picture);
             self.uia.forget(hwnd);
+            // Pins' chromes it holds would go with it.
+            owned::release_owned(hwnd, crate::pin::is_chrome_window);
             // SAFETY: our own window, on its own thread; the state pointer is cleared first so
             // no message reaches the state while it is destroyed.
             unsafe {
@@ -3543,8 +3561,7 @@ impl State {
     /// (a renewal that failed half-way). Retired windows ([`Overlay::retired`]) not made
     /// again yet are used as they are: a capture never waits for windows to be made.
     fn needs_windows(&self, layout: &Layout) -> bool {
-        let stale = layout != &self.layout || self.built_on != self.renderer.generation();
-        let missing = self.windows.len() != self.layout.monitors().len();
+        let (stale, missing) = self.windows_unfit(layout);
         if missing && !stale {
             info!(
                 windows = self.windows.len(),
@@ -3559,6 +3576,14 @@ impl State {
             );
         }
         stale || missing
+    }
+
+    /// [`State::needs_windows`]' two reasons, without its log: the windows are stale, or
+    /// missing.
+    fn windows_unfit(&self, layout: &Layout) -> (bool, bool) {
+        let stale = layout != &self.layout || self.built_on != self.renderer.generation();
+        let missing = self.windows.len() != self.layout.monitors().len();
+        (stale, missing)
     }
 
     fn rebuild(&mut self, layout: Layout, ptr: isize) -> Result<(), WinError> {
