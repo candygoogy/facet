@@ -12,7 +12,7 @@ use super::*;
 
 use std::cell::Cell;
 
-use snip_media::{GIF_MAX_SECONDS, GifSizes, estimate_gif_sizes, export_gif};
+use snip_media::{GIF_MAX_SECONDS, GifSizes, estimate_gif_sizes, export_gif, release_gif_device};
 use snip_render::{
     GIF_WIDTHS, GifPanelState, gif_too_long_dialog, paint_gif_too_long_dialog, segment_glide,
 };
@@ -393,6 +393,8 @@ impl State {
         if let Some(g) = self.gif.panel.as_mut() {
             g.stop_estimate();
         }
+        // The device kept between the estimates and the export goes with the panel.
+        release_gif_device();
         self.gif.shown.set(false, now);
         self.gif.pressed = None;
         if self.focus.is_some_and(is_gif_control) {

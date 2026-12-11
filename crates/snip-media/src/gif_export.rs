@@ -40,13 +40,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer2, IMFDXGIBuffer, IMFSample, IMFSourceReader, MF_MT_FRAME_RATE, MF_MT_MAJOR_TYPE,
-    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    IMF2DBuffer2, IMFDXGIBuffer, IMFSample, IMFSourceReader, MF_LOW_LATENCY, MF_MT_FRAME_RATE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Video, MFVideoFormat_NV12,
+    MFCreateSourceReaderFromURL, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
@@ -119,6 +120,7 @@ pub fn export_gif(
             1,
             BufWriter::with_capacity(64 * 1024, file),
             &progress,
+            KeptDevice::take()?,
         )?;
         let file = done.sink.into_inner().map_err(|e| disk(e.into_error()))?;
         file.sync_all().map_err(disk)?;
@@ -134,17 +136,55 @@ pub fn export_gif(
     result
 }
 
-/// About how many bytes `export_gif` would write: every tenth GIF frame is made, and their
-/// size is scaled up to all the frames. `cancel` returning `true` stops it
-/// (`Err(Cancelled)`). Run it on a worker thread.
+/// About how many bytes `export_gif` would write: every tenth GIF frame is made, each from
+/// the key frame at or before its time (see [`sample`]), and their size is scaled up to all
+/// the frames. `cancel` returning `true` stops it (`Err(Cancelled)`). Run it on a worker
+/// thread.
 pub fn estimate_gif_bytes(
     src: &Path,
     range: Option<TrimRange>,
     opts: GifOptions,
     cancel: impl Fn() -> bool,
 ) -> Result<u64, MediaError> {
-    let done = encode(src, range, opts, ESTIMATE_EVERY, Vec::new(), &|_| !cancel())?;
+    let done = estimate(src, range, opts, &cancel)?;
     Ok(extrapolate(&done, done.frames as u64))
+}
+
+/// The sampled GIF of an estimate. A failure on a device kept from an earlier run (gone with
+/// a graphics reset) is tried once more on a new one.
+fn estimate(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: GifOptions,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Done<Vec<u8>>, MediaError> {
+    let progress = |_| !cancel();
+    let kept = KeptDevice::take()?;
+    let reused = kept.reused;
+    match encode(
+        src,
+        range,
+        opts,
+        ESTIMATE_EVERY,
+        Vec::new(),
+        &progress,
+        kept,
+    ) {
+        Err(e) if reused && !matches!(e, MediaError::Cancelled) => {
+            tracing::warn!("GIF: estimate failed on the kept device ({e}); on a new one");
+            let fresh = KeptDevice::new()?;
+            encode(
+                src,
+                range,
+                opts,
+                ESTIMATE_EVERY,
+                Vec::new(),
+                &progress,
+                fresh,
+            )
+        }
+        r => r,
+    }
 }
 
 /// The bytes of a GIF of `frames` frames, from the frames `done` made (one in
@@ -182,12 +222,72 @@ pub fn estimate_gif_sizes(
         width,
         max_seconds,
     };
-    let done = encode(src, range, opts, ESTIMATE_EVERY, Vec::new(), &|_| !cancel())?;
+    let done = estimate(src, range, opts, &cancel)?;
     let frames = done.frames as u64;
     Ok(GifSizes {
         high: extrapolate(&done, frames),
         low: extrapolate(&done, frames.div_ceil(2)),
     })
+}
+
+/// The graphics device of the last GIF run that went well, kept for the next (the estimate
+/// of each width, then the export) until [`release_gif_device`]: making one costs tens of
+/// milliseconds.
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+/// A device and a Media Foundation start, which keeps the device manager's runtime up while
+/// the device waits in [`KEPT`].
+struct Kept {
+    // Before `_mf`: fields drop in order, and Media Foundation shuts down last.
+    device: GraphicsDevice,
+    _mf: MfRuntime,
+}
+
+// SAFETY: the device is multithread-protected and the DXGI device manager is free-threaded;
+// only one run at a time holds a `Kept` (it is taken out of `KEPT`), and `MfRuntime` holds no
+// state of the thread that made it (`MFShutdown` may run on any thread).
+unsafe impl Send for Kept {}
+
+/// The device a GIF run uses: the kept one, else a new one.
+struct KeptDevice {
+    kept: Kept,
+    /// It was kept from an earlier run.
+    reused: bool,
+}
+
+impl KeptDevice {
+    fn take() -> Result<KeptDevice, MediaError> {
+        match KEPT.lock().ok().and_then(|mut k| k.take()) {
+            Some(kept) => Ok(KeptDevice { kept, reused: true }),
+            None => KeptDevice::new(),
+        }
+    }
+
+    fn new() -> Result<KeptDevice, MediaError> {
+        let mf = MfRuntime::start()?;
+        Ok(KeptDevice {
+            kept: Kept {
+                device: GraphicsDevice::new()?,
+                _mf: mf,
+            },
+            reused: false,
+        })
+    }
+
+    /// Kept for the next run (unless another run's device is kept already).
+    fn keep(self) {
+        if let Ok(mut k) = KEPT.lock()
+            && k.is_none()
+        {
+            *k = Some(self.kept);
+        }
+    }
+}
+
+/// Lets the device kept between GIF runs go (the GIF panel closed).
+pub fn release_gif_device() {
+    let kept = KEPT.lock().ok().and_then(|mut k| k.take());
+    drop(kept);
 }
 
 /// What `encode` made.
@@ -209,7 +309,9 @@ type BufferPool = Mutex<Vec<Vec<u8>>>;
 /// source picture shown by several GIF frames), delay.
 type Made = (usize, Option<gif::Frame<'static>>, u16);
 
-/// Makes the GIF into `sink`, writing GIF frames 0, `every`, 2 `every`, ….
+/// Makes the GIF into `sink` on `kept`'s device, writing GIF frames 0, `every`,
+/// 2 `every`, … (every one decoded with `every` 1, else sampled at key frames). The device is
+/// kept for the next run when this one went well.
 fn encode<W: Write + Send>(
     src: &Path,
     range: Option<TrimRange>,
@@ -217,15 +319,31 @@ fn encode<W: Write + Send>(
     every: usize,
     sink: W,
     progress: &dyn Fn(f32) -> bool,
+    kept: KeptDevice,
 ) -> Result<Done<W>, MediaError> {
     if let Some(r) = range
         && r.first > r.last
     {
         return Err(MediaError::Unsupported("empty GIF range"));
     }
+    // This thread's COM and Media Foundation start (the kept device's may be another's).
     let _mf = MfRuntime::start()?;
-    let device = GraphicsDevice::new()?;
-    let mut video = Video::open(src, &device)?;
+    let done = encode_on(src, range, opts, every, sink, progress, &kept.kept.device)?;
+    kept.keep();
+    Ok(done)
+}
+
+fn encode_on<W: Write + Send>(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: GifOptions,
+    every: usize,
+    sink: W,
+    progress: &dyn Fn(f32) -> bool,
+    device: &GraphicsDevice,
+) -> Result<Done<W>, MediaError> {
+    // An estimate seeks to each key frame it takes: the decoder hands each over at once.
+    let mut video = Video::open(src, device, every > 1)?;
     let size = gif_size(video.shown, opts.width);
     let w16 = u16::try_from(size.w).map_err(|_| MediaError::Unsupported("GIF too wide"))?;
     let h16 = u16::try_from(size.h).map_err(|_| MediaError::Unsupported("GIF too tall"))?;
@@ -278,15 +396,25 @@ fn encode<W: Write + Send>(
         drop(job_rx);
         let writer = s.spawn(move || write_frames(sink, w16, h16, done_rx, stop));
 
-        let decoded = decode(
-            &mut video,
-            &mut scaler,
-            &picks,
-            &delays,
-            every,
-            (&job_tx, &done_tx, &buf_pool),
-            progress,
-        );
+        let sending = (&job_tx, &done_tx, &*buf_pool);
+        let decoded = if every <= 1 {
+            decode(&mut video, &mut scaler, &picks, &delays, sending, progress)
+        } else {
+            let last = picks.last().copied().unwrap_or(first);
+            stored_pictures(src, fps, time_of(first, fps), last, progress).and_then(|stored| {
+                let s = &stored;
+                sample(
+                    &mut video,
+                    &mut scaler,
+                    &picks,
+                    &delays,
+                    every,
+                    s,
+                    sending,
+                    progress,
+                )
+            })
+        };
         drop((job_tx, done_tx));
         if decoded.is_err() {
             stop.store(true, Ordering::Relaxed);
@@ -329,7 +457,6 @@ fn decode(
     scaler: &mut Scaler,
     picks: &[u64],
     delays: &[u16],
-    every: usize,
     (jobs, made, buf_pool): (&SyncSender<Job>, &SyncSender<Made>, &BufferPool),
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<(usize, usize), MediaError> {
@@ -365,9 +492,6 @@ fn decode(
             break;
         };
         frames = k + 1;
-        if k % every != 0 {
-            continue;
-        }
         if last == Some(picture.time) {
             made.send((sent, None, delay)).map_err(|_| stopped())?;
         } else {
@@ -391,6 +515,183 @@ fn decode(
         jobs.send((seq, px, delay)).map_err(|_| stopped())?;
     }
     Ok((frames, sent))
+}
+
+/// For an estimate, `decode` without decoding every frame. The clip's pictures are listed
+/// first as the file stores them (`stored_pictures`: read, not decoded), which gives the
+/// GIF's frame count and, for GIF frames 0, `every`, 2 `every`, …, the picture each shows as
+/// `decode` finds it. Each of those is made from the key frame its picture is decoded from
+/// (a seek and one decode, as the trim strip's thumbnails are), and a key frame taken again
+/// is a repeat, as a picture shown by several GIF frames is in `decode`. Returns the GIF's
+/// frame count and how many were sent.
+#[allow(clippy::too_many_arguments)]
+fn sample(
+    video: &mut Video,
+    scaler: &mut Scaler,
+    picks: &[u64],
+    delays: &[u16],
+    every: usize,
+    stored: &[Stored],
+    (jobs, made, buf_pool): (&SyncSender<Job>, &SyncSender<Made>, &BufferPool),
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<(usize, usize), MediaError> {
+    let stopped = || MediaError::Encoder("the GIF encoder stopped".into());
+    let fps = video.fps;
+    let (Some(&last_pick), Some(last_stored)) = (picks.last(), stored.last()) else {
+        // Nothing listed: decode it all, as the export does.
+        return decode(
+            video,
+            scaler,
+            picks,
+            delays,
+            (jobs, made, buf_pool),
+            progress,
+        );
+    };
+    // The GIF's frames are the picks before the end of the clip's last picture (all of them
+    // when a picture comes after the last pick).
+    let frames = if nearest_frame(last_stored.time, fps) > last_pick {
+        picks.len()
+    } else {
+        let end = stored.iter().map(|p| p.end).max().unwrap_or(0);
+        picks.partition_point(|&p| p < frame_count(end, fps))
+    };
+    // The key frame last sent: the same again is a repeat.
+    let mut last: Option<Ticks> = None;
+    let mut in_flight = std::collections::VecDeque::with_capacity(RING);
+    let mut submitted = 0usize;
+    let mut sent = 0usize;
+    for k in (0..frames).step_by(every) {
+        if !progress(k as f32 / frames as f32) {
+            return Err(MediaError::Cancelled);
+        }
+        let (Some(&pick), Some(&delay)) = (picks.get(k), delays.get(k)) else {
+            break;
+        };
+        // The picture shown at `pick` (the first one before the clip's first), and its key
+        // frame.
+        let shown = stored
+            .partition_point(|p| nearest_frame(p.time, fps) <= pick)
+            .saturating_sub(1);
+        let key = stored[..=shown]
+            .iter()
+            .rev()
+            .find(|p| p.key)
+            .unwrap_or(&stored[0])
+            .time;
+        let picture = if last == Some(key) {
+            None
+        } else {
+            video.seek(key);
+            video.read()?
+        };
+        match picture {
+            Some(p) => {
+                let slot = submitted % RING;
+                scaler.submit(&p.sample, video, slot)?;
+                submitted += 1;
+                last = Some(key);
+                in_flight.push_back((slot, sent, delay));
+                while in_flight.len() >= RING {
+                    if let Some((slot, seq, delay)) = in_flight.pop_front() {
+                        let px = scaler.collect(slot, buf_pool)?;
+                        jobs.send((seq, px, delay)).map_err(|_| stopped())?;
+                    }
+                }
+            }
+            // The key frame sent last again (or none decoded): the picture before repeats.
+            None if last.is_some() => made.send((sent, None, delay)).map_err(|_| stopped())?,
+            None => return Err(MediaError::Unsupported("no frames to make a GIF of")),
+        }
+        sent += 1;
+    }
+    while let Some((slot, seq, delay)) = in_flight.pop_front() {
+        let px = scaler.collect(slot, buf_pool)?;
+        jobs.send((seq, px, delay)).map_err(|_| stopped())?;
+    }
+    Ok((frames, sent))
+}
+
+/// A picture as the file stores it.
+struct Stored {
+    time: Ticks,
+    end: Ticks,
+    /// Decoding can start at it.
+    key: bool,
+}
+
+/// The pictures of the clip at `path` from the key frame at or before `from` up to the first
+/// one numbered past `last` (or the end), read without decoding them, which costs little
+/// next to decoding.
+fn stored_pictures(
+    path: &Path,
+    fps: u8,
+    from: Ticks,
+    last: u64,
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<Vec<Stored>, MediaError> {
+    let url = HSTRING::from(path.as_os_str());
+    // SAFETY: plain Media Foundation calls on a reader this function owns.
+    let reader = unsafe {
+        let reader = MFCreateSourceReaderFromURL(&url, None)
+            .map_err(|e| MediaError::Disk(format!("{}: {e}", path.display())))?;
+        reader
+            .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
+            .map_err(mf("SetStreamSelection"))?;
+        reader
+            .SetStreamSelection(VIDEO, true)
+            .map_err(mf("SetStreamSelection"))?;
+        reader
+    };
+    if from > 0 {
+        seek_reader(&reader, from);
+    }
+    let mut stored = Vec::new();
+    loop {
+        if stored.len() % 64 == 0 && !progress(0.0) {
+            return Err(MediaError::Cancelled);
+        }
+        let (mut flags, mut time) = (0u32, 0i64);
+        let mut sample: Option<IMFSample> = None;
+        // SAFETY: every out pointer is valid for the call.
+        unsafe {
+            reader.ReadSample(
+                VIDEO,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut time),
+                Some(&mut sample),
+            )
+        }
+        .map_err(mf("ReadSample"))?;
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err(MediaError::Encoder("the source reader failed".into()));
+        }
+        if let Some(sample) = sample {
+            // SAFETY: plain getters on a live sample.
+            let (d, key) = unsafe {
+                (
+                    sample.GetSampleDuration().ok().filter(|&d| d > 0),
+                    sample
+                        .GetUINT32(&MFSampleExtension_CleanPoint)
+                        .is_ok_and(|k| k != 0),
+                )
+            };
+            stored.push(Stored {
+                time,
+                end: time + d.unwrap_or(frame_duration(fps)),
+                key,
+            });
+            if nearest_frame(time, fps) > last {
+                break;
+            }
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            break;
+        }
+    }
+    Ok(stored)
 }
 
 /// A quantising thread: BGRA to a palette frame, LZW-compressed.
@@ -597,7 +898,7 @@ pub fn strip_thumbnails(
     }
     let _mf = MfRuntime::start()?;
     let device = GraphicsDevice::new()?;
-    let mut video = Video::open(path, &device)?;
+    let mut video = Video::open(path, &device, false)?;
     let h = height.max(1);
     let w = (u64::from(h) * u64::from(video.shown.w) / u64::from(video.shown.h.max(1)))
         .clamp(1, 4096) as u32;
@@ -707,6 +1008,22 @@ pub fn strip_thumbnails(
     Ok(result)
 }
 
+/// Moves `reader` to the key frame at or before `t`; on failure it reads on from where it is.
+fn seek_reader(reader: &IMFSourceReader, t: Ticks) {
+    let mut at = PROPVARIANT::default();
+    // SAFETY: sets the tag and its matching member of a zeroed PROPVARIANT; the reader is
+    // live and the value outlives the call.
+    let r = unsafe {
+        let v = &mut *at.Anonymous.Anonymous;
+        v.vt = VT_I8;
+        v.Anonymous.hVal = t;
+        reader.SetCurrentPosition(&GUID::zeroed(), &at)
+    };
+    if let Err(e) = r {
+        tracing::warn!("GIF: seek failed ({e}); decoding from the start");
+    }
+}
+
 /// A decoded picture.
 struct Decoded {
     sample: IMFSample,
@@ -727,9 +1044,12 @@ struct Video {
 }
 
 impl Video {
-    fn open(path: &Path, device: &GraphicsDevice) -> Result<Video, MediaError> {
+    /// The clip at `path`, decoded on `device`; with `low_latency` each picture comes out
+    /// of the decoder as soon as it is decoded (no frames held back), for decoding that
+    /// seeks often.
+    fn open(path: &Path, device: &GraphicsDevice, low_latency: bool) -> Result<Video, MediaError> {
         let url = HSTRING::from(path.as_os_str());
-        let a = attributes(2)?;
+        let a = attributes(3)?;
         // SAFETY: plain Media Foundation calls on objects this function owns; the device
         // manager outlives the reader (the caller keeps `device` for the whole export).
         unsafe {
@@ -737,6 +1057,10 @@ impl Video {
                 .map_err(mf("MF_SOURCE_READER_D3D_MANAGER"))?;
             a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
                 .map_err(mf("MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS"))?;
+            if low_latency {
+                a.SetUINT32(&MF_LOW_LATENCY, 1)
+                    .map_err(mf("MF_LOW_LATENCY"))?;
+            }
             let reader = MFCreateSourceReaderFromURL(&url, &a)
                 .map_err(|e| MediaError::Disk(format!("{}: {e}", path.display())))?;
             reader
@@ -789,18 +1113,7 @@ impl Video {
     /// Moves to the key frame at or before `t`. On failure decoding goes on from the start
     /// (slower, same result).
     fn seek(&mut self, t: Ticks) {
-        let mut at = PROPVARIANT::default();
-        // SAFETY: sets the tag and its matching member of a zeroed PROPVARIANT; the reader is
-        // live and the value outlives the call.
-        let r = unsafe {
-            let v = &mut *at.Anonymous.Anonymous;
-            v.vt = VT_I8;
-            v.Anonymous.hVal = t;
-            self.reader.SetCurrentPosition(&GUID::zeroed(), &at)
-        };
-        if let Err(e) = r {
-            tracing::warn!("GIF: seek failed ({e}); decoding from the start");
-        }
+        seek_reader(&self.reader, t);
     }
 
     /// The next picture; `None` at the end.

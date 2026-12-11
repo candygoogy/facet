@@ -2415,6 +2415,9 @@ impl State {
         if let Some(p) = self.player.as_mut() {
             p.pause();
         }
+        if self.gif.panel.is_some() {
+            snip_media::release_gif_device();
+        }
     }
 
     /// A key: Esc closes the volume flyout; Tab and Shift+Tab move the keyboard focus;
