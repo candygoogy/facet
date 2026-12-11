@@ -294,7 +294,11 @@ fn frame_times() {
             let (_main, cx, _core) = open(cx, Open::Home);
             settle(cx, &mut Vec::new());
             for (ix, y) in [16.0, 50.0, 70.0, 90.0, 250.0].into_iter().enumerate() {
-                let (from, to) = if ix % 2 == 0 { (20.0, 640.0) } else { (640.0, 20.0) };
+                let (from, to) = if ix % 2 == 0 {
+                    (20.0, 640.0)
+                } else {
+                    (640.0, 20.0)
+                };
                 sweep(cx, (from, y), (to, y), 80, &mut home);
             }
             settle(cx, &mut home);
