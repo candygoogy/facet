@@ -12,7 +12,7 @@
 //! harness smooth --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                [--out <file>] [--only <name,...>] [--no-recorder] [--unfocused]
 //! harness rec-test --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
-//!                [--out <file>] [--seconds 120]
+//!                [--out <file>] [--seconds 120] [--countdown-runs N]
 //! harness demo   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                --out <folder> [--only <take,...>]
 //! harness soak   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
@@ -79,7 +79,7 @@ const USAGE: &str = "usage: harness e2e|bench|smooth|rec-test|soak|demo --snip <
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
                      [--grant-foreground] [--trigger keys|uri] [--region full] [--only <name,...>] [--no-recorder] \
-                     [--unfocused] [--seconds N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
+                     [--unfocused] [--seconds N] [--countdown-runs N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
 const PROBE_TOLERANCE: i16 = 8;
@@ -148,6 +148,9 @@ struct Args {
     unfocused: bool,
     /// `rec-test`: how long each recording lasts.
     seconds: u32,
+    /// `rec-test --countdown-runs N`: N short recordings with the countdown, each from a cold
+    /// helper, instead of the recording cases (0: the cases).
+    countdown_runs: u32,
     /// `soak`'s options.
     soak: soak::SoakArgs,
 }
@@ -193,6 +196,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         no_recorder: false,
         unfocused: false,
         seconds: rec_test::DEFAULT_SECONDS,
+        countdown_runs: 0,
         soak: soak::SoakArgs {
             interval_minutes: 10,
             ..Default::default()
@@ -236,6 +240,13 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                     .ok()
                     .filter(|&s| s >= 1)
                     .ok_or("--seconds takes a whole number from 1")?;
+            }
+            "--countdown-runs" => {
+                args.countdown_runs = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or("--countdown-runs takes a whole number from 1")?;
             }
             "--hours" => {
                 args.soak.hours = value

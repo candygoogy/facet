@@ -134,6 +134,16 @@ impl Log {
         })
     }
 
+    /// The lines holding every one of `parts` after the first `before` of them, oldest first.
+    pub(super) fn lines_after(&self, parts: &[&str], before: usize) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter(|l| parts.iter().all(|p| l.contains(p)))
+            .skip(before)
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Waits until more than `before` lines hold every one of `parts`; the newest of them.
     pub(super) fn wait_for_more(
         &self,

@@ -19,7 +19,8 @@ pub const DEFAULT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\target\s
 
 /// What `--help` prints.
 pub const USAGE: &str = "\
-usage: cargo xtask rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help]
+usage: cargo xtask rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>]
+                            [--help]
 
 Records Facet's animated test pattern and reads each clip back: the primary monitor full
 screen at 60 and at 30 frames a second, a 1920x1080 zone at 60, and a kill test (the
@@ -31,6 +32,11 @@ never recorded; the pattern plays a tone through the speakers. Takes the screen,
 and mouse; refuses to run while a facet.exe runs. Clips are deleted afterwards.
 
   --seconds N     how long each of the first three recordings lasts (default 120)
+  --countdown-runs N
+                  instead of the cases above: N recordings of 2 s with the 3-2-1
+                  countdown, each from a cold helper, printing each countdown's
+                  longest_gap_ms, longest_gap_at_ms and slow turn lines; Facet's logs
+                  stay in <dir>\\data\\logs
   --out <file>    the results (default stage-5-rec-<yyyymmdd-hhmm>.txt in
                   %SNIP_RESULTS_DIR%, or target\\results when it is not set)
   --dir <folder>  scratch folder for Facet's data and the clips, deleted afterwards
@@ -54,19 +60,19 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--help" | "-h" => o.help = true,
-            "--seconds" | "--out" | "--dir" => {
+            "--seconds" | "--countdown-runs" | "--out" | "--dir" => {
                 let value = it
                     .next()
                     .ok_or_else(|| format!("{flag} needs a value\n\n{USAGE}"))?;
                 match flag.as_str() {
                     "--dir" => o.dir = Some(value.clone()),
-                    "--seconds" => {
+                    "--seconds" | "--countdown-runs" => {
                         value
                             .parse::<u32>()
                             .ok()
                             .filter(|&s| s >= 1)
                             .ok_or_else(|| {
-                                format!("--seconds takes a whole number from 1\n\n{USAGE}")
+                                format!("{flag} takes a whole number from 1\n\n{USAGE}")
                             })?;
                         o.harness.extend([flag.clone(), value.clone()]);
                     }
@@ -122,6 +128,11 @@ mod tests {
         assert!(parse(&args(&["--seconds", "0"])).is_err());
         assert!(parse(&args(&["--seconds", "ten"])).is_err());
         assert!(parse(&args(&["--runs", "3"])).is_err());
+        assert_eq!(
+            parse(&args(&["--countdown-runs", "5"])).map(|o| o.harness),
+            Ok(args(&["--countdown-runs", "5"]))
+        );
+        assert!(parse(&args(&["--countdown-runs", "0"])).is_err());
         // `--help` builds nothing.
         assert!(parse(&args(&["--help"])).is_ok_and(|o| o.help));
         assert!(parse(&args(&["-h"])).is_ok_and(|o| o.help));

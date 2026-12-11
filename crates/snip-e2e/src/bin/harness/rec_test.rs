@@ -65,16 +65,28 @@ pub(super) fn rec_test(args: &Args) -> Result<bool, String> {
         snip_e2e::results_dir().join(result_name(y, mo, d, h, mi))
     });
     let mut lines = Vec::new();
+    let countdown = args.countdown_runs > 0;
     let result = run_then_clean(
         &mut lines,
         |lines| {
-            let r = runs(args, lines);
+            let r = if countdown {
+                countdown_runs(args, lines)
+            } else {
+                runs(args, lines)
+            };
             if let Err(e) = &r {
                 lines.push(format!("ERROR {e}"));
             }
             r
         },
-        || super::remove_scratch(&args.dir),
+        // The countdown runs keep Facet's logs (`<dir>\data\logs`) for reading.
+        || {
+            if countdown {
+                super::keep_only_logs(&args.dir);
+            } else {
+                super::remove_scratch(&args.dir);
+            }
+        },
     );
     let mut text = lines.join("\n");
     text.push('\n');
@@ -158,6 +170,101 @@ fn runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> {
     }
     ctx.stop_snip(snip);
     Ok(all_passed)
+}
+
+/// How long each countdown run records after its countdown.
+const COUNTDOWN_RUN_LENGTH: Duration = Duration::from_secs(2);
+/// The helper's line once its countdown hid: its frames and longest hole.
+const COUNTDOWN_GONE: &[&str] = &["countdown: gone"];
+/// The helper's line for a slow loop turn in the countdown's first second.
+const COUNTDOWN_SLOW: &[&str] = &["countdown: slow turn"];
+
+/// `--countdown-runs N`: N recordings of the full-screen pattern with the 3-2-1 countdown,
+/// each [`COUNTDOWN_RUN_LENGTH`] long, each from a cold helper (the last one is ended with
+/// its recording, so Core starts a new one ahead of the next). Prints for each the helper's
+/// `countdown: gone` fields and its `countdown: slow turn` lines; judges nothing. Whatever
+/// the switches of Facet's environment (`SNIP_PREPARE_DELAY_MS`), the helper inherits them.
+fn countdown_runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> {
+    say(lines, sys::header());
+    say(
+        lines,
+        format!(
+            "countdown runs={} seconds={} SNIP_PREPARE_DELAY_MS={}",
+            args.countdown_runs,
+            COUNTDOWN_RUN_LENGTH.as_secs(),
+            std::env::var("SNIP_PREPARE_DELAY_MS").unwrap_or_else(|_| "unset".to_owned()),
+        ),
+    );
+    let ctx = Ctx::new(args)?;
+    ctx.write_settings("rectangle", false)?;
+    let snip = ctx.start_snip()?;
+    let pid = snip.pid();
+    let mut all_ran = true;
+    let ran = run_until_halted(
+        &ctx.halt,
+        1..=args.countdown_runs,
+        |n| {
+            let run_lines = countdown_run(&ctx, pid, n)
+                .unwrap_or_else(|e| vec![format!("FAIL countdown run {n}: {e}")]);
+            record::delete_clips(&ctx);
+            all_ran &= !run_lines.iter().any(|l| l.starts_with("FAIL"));
+            for l in run_lines {
+                say(lines, l);
+            }
+        },
+        || record::close_left_overlay(pid),
+    );
+    if let Err((_, why)) = ran {
+        return Err(why);
+    }
+    ctx.stop_snip(snip);
+    say(
+        lines,
+        format!(
+            "Facet's logs of the run: {}",
+            args.dir.join("data").join("logs").display()
+        ),
+    );
+    Ok(all_ran)
+}
+
+/// One countdown run: the helper ended first (cold start), a short recording with the
+/// countdown, then the helper's countdown lines of this run.
+fn countdown_run(ctx: &Ctx, pid: u32, n: u32) -> Result<Vec<String>, String> {
+    if !record::end_test_helper(pid) {
+        return Err("the last run's helper could not be ended".to_owned());
+    }
+    let (gone_before, slow_before) = (
+        ctx.helper_log.count(COUNTDOWN_GONE),
+        ctx.helper_log.count(COUNTDOWN_SLOW),
+    );
+    let pattern = record::start_video_pattern(ctx, &[])?;
+    let zone = Zone::FullScreen;
+    let asked = Asked {
+        fps: 60,
+        countdown: true,
+        system_sound: false,
+    };
+    record::settings(ctx, zone, asked)?;
+    record::record(ctx, pid, zone, COUNTDOWN_RUN_LENGTH, pattern)?;
+    let gone = ctx.helper_log.lines_after(COUNTDOWN_GONE, gone_before);
+    let mut out = vec![match gone.first() {
+        Some(line) => {
+            let field = |key| field_u64(line, key).map_or("?".to_owned(), |v| v.to_string());
+            format!(
+                "countdown run {n}: frames={} longest_gap_ms={} longest_gap_at_ms={}",
+                field("frames"),
+                field("longest_gap_ms"),
+                field("longest_gap_at_ms")
+            )
+        }
+        None => format!("countdown run {n}: no \"countdown: gone\" line"),
+    }];
+    for line in ctx.helper_log.lines_after(COUNTDOWN_SLOW, slow_before) {
+        let at = line.find("countdown: slow turn").unwrap_or(0);
+        out.push(format!("  {}", &line[at..]));
+    }
+    Ok(out)
 }
 
 /// One recording of `case`, `length` long, judged against the recording targets. The dropped frames are
