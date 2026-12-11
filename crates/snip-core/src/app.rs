@@ -3330,11 +3330,19 @@ impl App {
             match r {
                 EditorRequest::Pin => self.pin_from_editor(i),
                 EditorRequest::OpenFolder => {
-                    if let Err(e) = self.screenshots_folder().and_then(|f| open_folder(&f)) {
-                        warn!("editor: cannot open the screenshots folder: {e}");
-                        if let Some(editor) = self.editors.get(i) {
-                            editor.folder_failed();
-                        }
+                    let hwnd = self.editors.get(i).map_or(0, Editor::hwnd);
+                    // Explorer starts on a thread; its failure comes back to the editor here.
+                    let mb = self.mailbox.clone();
+                    let failed = move |e: String| {
+                        mb.send(Event::Call(Box::new(move |app: &mut App| {
+                            app.editor_folder_failed(hwnd, &e);
+                        })));
+                    };
+                    if let Err(e) = self
+                        .screenshots_folder()
+                        .and_then(|f| open_folder(&f, failed))
+                    {
+                        self.editor_folder_failed(hwnd, &e);
                     }
                 }
                 EditorRequest::OpenSettings => {
@@ -3356,6 +3364,15 @@ impl App {
             info!("session end: no unsaved edits left");
         }
         END_BLOCK.set(block);
+    }
+
+    /// The screenshots folder the editor window `hwnd` asked for could not be opened
+    /// (`why`): logged, and the window says so if it is still open.
+    fn editor_folder_failed(&self, hwnd: isize, why: &str) {
+        warn!("editor: cannot open the screenshots folder: {why}");
+        if let Some(editor) = self.editors.iter().find(|e| e.hwnd() == hwnd) {
+            editor.folder_failed();
+        }
     }
 
     /// Asks each editor with unsaved edits to close (its unsaved question), one after the
@@ -7099,34 +7116,38 @@ fn select_in_explorer(file: &Path) {
     use std::os::windows::process::CommandExt;
     let mut command = std::process::Command::new("explorer.exe");
     command.raw_arg(format!("/select,\"{}\"", file.display()));
-    spawn_off_thread(command, "notification");
+    spawn_off_thread(command, |e| warn!("notification: {e}"));
 }
 
 /// Opens `folder` in Explorer; the user asked for it with a click. A folder that is not
-/// there fails: Explorer would open another one instead, saying nothing.
-fn open_folder(folder: &Path) -> Result<(), String> {
+/// there fails at once: Explorer would open another one instead, saying nothing. Explorer
+/// that cannot start fails later, through `failed`, from another thread.
+fn open_folder(folder: &Path, failed: impl FnOnce(String) + Send + 'static) -> Result<(), String> {
     if !folder.is_dir() {
         return Err(format!("{} is not a folder", folder.display()));
     }
     let mut command = std::process::Command::new("explorer.exe");
     command.arg(folder);
-    spawn_off_thread(command, "editor");
+    spawn_off_thread(command, failed);
     Ok(())
 }
 
 /// Starts `command` (Explorer, 5 to 30 ms to create the process) on a thread of its own, as
 /// [`crate::ui_helper::start_ui`] warms the helper, so the click's animation never waits for
-/// it; a failure is logged under `who`.
-fn spawn_off_thread(mut command: std::process::Command, who: &'static str) {
+/// it; `failed` hears why it did not start, on that thread.
+fn spawn_off_thread(
+    mut command: std::process::Command,
+    failed: impl FnOnce(String) + Send + 'static,
+) {
     let started = std::thread::Builder::new()
         .name("explorer-start".into())
         .spawn(move || {
             if let Err(e) = command.spawn() {
-                warn!("{who}: cannot start Explorer: {e}");
+                failed(format!("cannot start Explorer ({e})"));
             }
         });
     if let Err(e) = started {
-        warn!("{who}: cannot start Explorer: no thread ({e})");
+        warn!("cannot start Explorer: no thread ({e})");
     }
 }
 
@@ -7425,6 +7446,23 @@ fn pin_key(vk: u16, ctrl: bool, shift: bool) -> Option<PinAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that does not start is reported through the failure callback, from the
+    /// thread it was started on, so the editor can still say its folder failed.
+    #[test]
+    fn a_program_that_cannot_start_is_reported_back() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ui = std::thread::current().id();
+        let command = std::process::Command::new("facet-test-no-such-program.exe");
+        spawn_off_thread(command, move |e| {
+            tx.send((e, std::thread::current().id())).unwrap();
+        });
+        let (why, on) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the failure came back");
+        assert!(why.starts_with("cannot start Explorer"), "{why}");
+        assert_ne!(on, ui, "reported from the spawning thread, not this one");
+    }
 
     /// After Alt+PrtScn, the toast says the window was copied; over a window that hides
     /// itself from screenshots it names it, with the amber "!", instead.
