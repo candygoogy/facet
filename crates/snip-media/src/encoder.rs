@@ -8,7 +8,9 @@ use std::cell::Cell;
 use std::path::Path;
 
 use snip_geometry::Size;
-use windows::Win32::Foundation::{E_NOTIMPL, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, RECT};
+use windows::Win32::Foundation::{
+    E_NOTIMPL, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, HGLOBAL, RECT,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
@@ -27,8 +29,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
-    IMF2DBuffer, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
-    IMFSinkWriter, IMFSinkWriterEx, IMFTransform, IMFVideoSampleAllocatorEx,
+    IMF2DBuffer, IMFAttributes, IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType,
+    IMFSample, IMFSinkWriter, IMFSinkWriterEx, IMFTransform, IMFVideoSampleAllocatorEx,
     MF_E_SAMPLEALLOCATOR_EMPTY, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
@@ -36,16 +38,17 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
     MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS, MF_TRANSCODE_CONTAINERTYPE,
-    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFCreateVideoSampleAllocatorEx, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
-    MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_HARDWARE_URL_Attribute, MFTranscodeContainerType_FMPEG4, MFVideoFormat_H264,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT709, eAVEncH264VProfile_High,
+    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
+    MFCreateMFByteStreamOnStream, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFCreateVideoSampleAllocatorEx, MFMediaType_Audio,
+    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_HARDWARE_URL_Attribute, MFTranscodeContainerType_FMPEG4,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncH264VProfile_High,
 };
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{GUID, HSTRING, Interface};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
 use crate::timeline::{TICKS_PER_SECOND, Ticks, bitrate_bps, frame_duration, nearest_frame};
 use crate::{GraphicsDevice, MediaError, SourceFrame};
@@ -199,11 +202,58 @@ fn audio_type(subtype: &GUID, avg_bytes: u32) -> Result<IMFMediaType, MediaError
     }
 }
 
+/// Where a sink writer writes: a new file, or a byte stream (in memory: nothing on disk),
+/// for a writer that is set up but never begins writing ([`warm_writer`]).
+#[derive(Clone, Copy)]
+enum Output<'a> {
+    File(&'a Path),
+    Stream(&'a IMFByteStream),
+}
+
 /// A sink writer for a fragmented MP4 with an H.264 and an AAC stream. With `manager`, it may
 /// load a hardware encoder and takes GPU samples; without, only software encoders, in
 /// low-latency mode (no frames held back for look-ahead).
 fn sink_writer(
     path: &Path,
+    size: Size,
+    fps: u8,
+    manager: Option<&IMFDXGIDeviceManager>,
+) -> Result<(IMFSinkWriter, u32, u32), MediaError> {
+    sink_writer_into(Output::File(path), size, fps, manager)
+}
+
+/// The size and rate of the writer [`warm_writer`] makes.
+const WARM_SIZE: Size = Size { w: 1920, h: 1080 };
+const WARM_FPS: u8 = 60;
+
+/// Makes a writer as [`VideoWriter::create`]'s hardware one on `device`, into memory, up to
+/// its streams' types (it never begins writing), and lets it go at once: the sink writer,
+/// the MP4 sink, the AAC encoder and the graphics card's H.264 encoder with its driver are
+/// loaded and set up once ahead of a recording, so the recording's own writer finds them
+/// loaded (on this PC, provisionally, its writer then takes about 210 ms instead of 320).
+/// Nothing is written to disk. Whether the writer loaded the hardware encoder.
+pub(crate) fn warm_writer(device: &GraphicsDevice) -> Result<bool, MediaError> {
+    let _mf = MfRuntime::start()?;
+    // SAFETY: a stream on a block it allocates and frees itself when released.
+    let bytes = unsafe {
+        CreateStreamOnHGlobal(HGLOBAL::default(), true)
+            .and_then(|s| MFCreateMFByteStreamOnStream(&s))
+    }
+    .map_err(mf("warm writer's memory stream"))?;
+    let (w, video, _) = sink_writer_into(
+        Output::Stream(&bytes),
+        WARM_SIZE,
+        WARM_FPS,
+        Some(device.manager()),
+    )?;
+    let hardware = loaded_hardware_encoder(&w, video);
+    drop(w);
+    Ok(hardware)
+}
+
+/// [`sink_writer`] into `out`.
+fn sink_writer_into(
+    into: Output<'_>,
     size: Size,
     fps: u8,
     manager: Option<&IMFDXGIDeviceManager>,
@@ -227,8 +277,14 @@ fn sink_writer(
             }
             None => set(a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0))?,
         }
-        let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
-            .map_err(mf("MFCreateSinkWriterFromURL"))?;
+        let w = match into {
+            Output::File(path) => {
+                MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
+            }
+            // No URL: the container type comes from the attributes.
+            Output::Stream(bytes) => MFCreateSinkWriterFromURL(PCWSTR::null(), bytes, &a),
+        }
+        .map_err(mf("MFCreateSinkWriterFromURL"))?;
 
         let out = video_type(&MFVideoFormat_H264, size, fps)?;
         let set = |r: windows::core::Result<()>| r.map_err(mf("H.264 type"));
@@ -252,7 +308,9 @@ fn sink_writer(
         let pcm = audio_type(&MFAudioFormat_PCM, AUDIO_RATE * 2 * AUDIO_CHANNELS)?;
         w.SetInputMediaType(audio, &pcm, None)
             .map_err(mf("SetInputMediaType audio"))?;
-        w.BeginWriting().map_err(mf("BeginWriting"))?;
+        if let Output::File(_) = into {
+            w.BeginWriting().map_err(mf("BeginWriting"))?;
+        }
         Ok((w, video, audio))
     }
 }
