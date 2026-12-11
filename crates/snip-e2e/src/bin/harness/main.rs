@@ -1976,6 +1976,31 @@ fn canvas_middle(client: Rect, scale: u32) -> (i32, i32) {
     )
 }
 
+/// Where an editor whose client area is `client` (screen pixels) at `scale` shows a
+/// picture of `w` x `h` pixels at fit zoom: under the command row, [`EDITOR_MARGIN_DIP`]
+/// clear of the canvas's sides, never enlarged, centred. Drawing tools draw only on it (a
+/// press beside it draws nothing).
+fn editor_picture(client: Rect, scale: u32, (w, h): (i32, i32)) -> Rect {
+    let top = client.top + dip_to_px(snip_render::COMMAND_ROW_DIP, scale);
+    let (cw, ch) = (client.right - client.left, client.bottom - top);
+    let m = dip_to_px(EDITOR_MARGIN_DIP, scale);
+    let k = (f64::from(cw - 2 * m) / f64::from(w.max(1)))
+        .min(f64::from(ch - 2 * m) / f64::from(h.max(1)))
+        .min(1.0);
+    let (sw, sh) = (f64::from(w) * k, f64::from(h) * k);
+    let left = client.left + ((f64::from(cw) - sw) / 2.0).floor() as i32;
+    let top = top + ((f64::from(ch) - sh) / 2.0).floor() as i32;
+    Rect {
+        left,
+        top,
+        right: left + sw.floor() as i32,
+        bottom: top + sh.floor() as i32,
+    }
+}
+
+/// The editor's space round the picture at fit zoom (snip-core's `editor::MARGIN_DIP`).
+const EDITOR_MARGIN_DIP: f32 = 48.0;
+
 /// In editor `h` on a 400 x 300 picture: the Pen, a line across the middle, then More ->
 /// Save (over the file).
 fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
@@ -2786,6 +2811,32 @@ fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The smooth run's editor: a 2401 x 1401 capture at 150 % opens in a window of the
+    /// picture at 100 % (2545 x 1617 client pixels on a 4K work area), where it shows
+    /// whole, 144 pixels under the client's top. The old strokes began 60 pixels under the
+    /// 72-pixel command row: above the picture, where the pen draws nothing.
+    #[test]
+    fn the_editor_shows_its_picture_under_the_row_and_the_margin() {
+        let client = Rect {
+            left: 648,
+            top: 260,
+            right: 648 + 2545,
+            bottom: 260 + 1617,
+        };
+        let pic = editor_picture(client, 150, (2401, 1401));
+        assert_eq!(
+            (pic.left, pic.top, pic.right, pic.bottom),
+            (720, 404, 720 + 2401, 404 + 1401)
+        );
+        assert!(client.top + 72 + 60 < pic.top);
+        // A small picture is never enlarged, only centred.
+        let small = editor_picture(client, 150, (400, 300));
+        assert_eq!(
+            (small.right - small.left, small.bottom - small.top),
+            (400, 300)
+        );
+    }
 
     #[test]
     fn bench_region_full_or_selection_and_log_numbers() {
