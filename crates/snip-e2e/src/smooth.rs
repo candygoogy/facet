@@ -221,6 +221,14 @@ pub struct Pacing {
     pub stalled: usize,
     /// The frames closing them, once each, in order.
     pub stalled_at: Vec<usize>,
+    /// Late gaps after the first two left out by [`Pacing::excuse_untraced_stall`].
+    pub stalled_untraced: usize,
+    /// The frames closing them, once each, in order.
+    pub stalled_untraced_at: Vec<usize>,
+    /// Late gaps after the first two left out by [`Pacing::excuse_nothing_due`].
+    pub idle: usize,
+    /// The frames closing them, once each, in order.
+    pub idle_at: Vec<usize>,
 }
 
 impl Pacing {
@@ -342,6 +350,142 @@ impl Pacing {
         self.stalled += n;
         n
     }
+
+    /// Leaves out the late gaps after the first two that fell in a stall of the PC itself in
+    /// a scenario snip's frame trace does not cover (a pin's moves, which the compositor
+    /// makes; the editor), where [`Pacing::excuse_input_stall`] has no trace to read: one of
+    /// the harness's `SendInput` calls took over 1 ms (`stalls`, each call's start and
+    /// return in ms) from a refresh before the gap to its end ([`stall_span`]), and the gap
+    /// is no longer than that stall plus a refresh. A gap with no stall, or a longer one,
+    /// stays counted. Returns how many were left out.
+    pub fn excuse_untraced_stall(
+        &mut self,
+        times: &[f64],
+        stalls: &[(f64, f64)],
+        refresh: f64,
+    ) -> usize {
+        let in_stall = |i: usize| {
+            if i == 0 || i >= times.len() {
+                return false;
+            }
+            let (a, b) = (times[i - 1], times[i]);
+            stall_span(stalls, (a, b), refresh).is_some_and(|(s, e)| b - a <= e - s + refresh)
+        };
+        let n = move_out(
+            &mut self.late_after_at,
+            in_stall,
+            &mut self.stalled_untraced_at,
+        );
+        self.late_after -= n;
+        self.stalled_untraced += n;
+        n
+    }
+
+    /// Leaves out the late gaps after the first two in which snip had nothing to show
+    /// ([`nothing_due`] over `chains`, the gap from frame `i - 1` to frame `i` of `times`,
+    /// with the pointer's `crossings` of a window's edge, ms): its frame trace shows no
+    /// present between the last one before the gap and the one that ends it, and that one
+    /// came right as the pointer crossed. A highlight's glide that has landed presents
+    /// nothing until the pointer leaves the window. Returns how many were left out.
+    pub fn excuse_nothing_due(
+        &mut self,
+        times: &[f64],
+        crossings: &[f64],
+        chains: &[Vec<TracedFrame>],
+        refresh: f64,
+    ) -> usize {
+        let idle = |i: usize| {
+            i > 0
+                && i < times.len()
+                && nothing_due(chains, (times[i - 1], times[i]), crossings, refresh)
+        };
+        let n = move_out(&mut self.late_after_at, idle, &mut self.idle_at);
+        self.late_after -= n;
+        self.idle += n;
+        n
+    }
+}
+
+/// Moves the frames of `late` that `out` picks into `into` (once each, in order), and
+/// returns how many entries of `late` went.
+fn move_out(late: &mut Vec<usize>, out: impl Fn(usize) -> bool, into: &mut Vec<usize>) -> usize {
+    let before = late.len();
+    late.retain(|&i| {
+        if !out(i) {
+            return true;
+        }
+        if into.last() != Some(&i) {
+            into.push(i);
+        }
+        false
+    });
+    before - late.len()
+}
+
+/// The stall of the PC around the gap from `a` to `b` (ms), if any: from the start of the
+/// first of `stalls` (the harness's `SendInput` calls over 1 ms, each call's start and
+/// return) that returned at or after a refresh before `a` and began by `b`, to the return
+/// of the last such one. The calls come in bursts, each a few ms long.
+pub fn stall_span(stalls: &[(f64, f64)], (a, b): (f64, f64), refresh: f64) -> Option<(f64, f64)> {
+    stalls
+        .iter()
+        .filter(|&&(s, e)| e >= a - refresh && s <= b)
+        .fold(None, |span, &(s, e)| match span {
+            None => Some((s, e)),
+            Some((s0, e0)) => Some((f64::min(s0, s), f64::max(e0, e))),
+        })
+}
+
+/// How close to the pointer's crossing of a window's edge, ms, snip's present that ends a
+/// quiet spell must come for [`nothing_due`].
+pub const CROSSING_NEAR_MS: f64 = 2.0;
+
+/// Whether snip's frame trace shows that it had nothing to show across the late gap from
+/// `a` to `b` (ms, the recorder's frame times): on a swap chain with a traced frame within
+/// [`TRACE_NEAR`] refreshes of the gap, the first present after `a` (the one ending the
+/// gap) follows the chain's last present at or before `a` with none in between, came within
+/// [`CROSSING_NEAR_MS`] of one of `crossings` (the pointer crossing a window's edge, ms)
+/// that is later than that last present, and lies at most 1.5 refreshes before `b` (shown
+/// at the refresh after it). So no present was due while the picture stood still, and the
+/// one that ended it answered the pointer at once. Every chain that presented in the gap
+/// must show this, and at least one must; false without a trace near the gap.
+pub fn nothing_due(
+    chains: &[Vec<TracedFrame>],
+    (a, b): (f64, f64),
+    crossings: &[f64],
+    refresh: f64,
+) -> bool {
+    if !(refresh.is_finite() && refresh > 0.0 && b > a) {
+        return false;
+    }
+    let (near_from, near_to) = (a - TRACE_NEAR * refresh, b + TRACE_NEAR * refresh);
+    let mut idle = false;
+    for chain in chains {
+        if !chain.iter().any(|f| f.at >= near_from && f.at <= near_to) {
+            continue;
+        }
+        let mut at: Vec<f64> = chain
+            .iter()
+            .filter_map(|f| f.present.map(|p| p.1))
+            .collect();
+        at.sort_by(f64::total_cmp);
+        let next = at.partition_point(|&t| t <= a);
+        let Some(&close) = at.get(next).filter(|&&t| t <= b) else {
+            // This chain presented nothing in the gap.
+            continue;
+        };
+        let Some(&last) = next.checked_sub(1).and_then(|k| at.get(k)) else {
+            return false;
+        };
+        let answered = crossings
+            .iter()
+            .any(|&c| c > last && (close - c).abs() <= CROSSING_NEAR_MS);
+        if !answered || b - close > 1.5 * refresh {
+            return false;
+        }
+        idle = true;
+    }
+    idle
 }
 
 /// Whether snip's presents kept their pace across the gap from `a` to `b` (ms): on every
@@ -1774,6 +1918,78 @@ mod tests {
         assert_eq!(pacing(&stall, &chain(Some((10, 11)))), (0, false));
         // A stall and no trace near the gap: counted.
         assert_eq!(pacing(&stall, &[]), (0, false));
+    }
+
+    #[test]
+    fn a_late_frame_in_a_pc_stall_without_a_trace_is_not_counted_up_to_the_stall_s_length() {
+        let p = trace_period();
+        // Frames every refresh, frame 11 a refresh late (a gap of two).
+        let times: Vec<f64> = (0..=20u32)
+            .map(|j| f64::from(j) * p + 1.5 + if j >= 11 { p } else { 0.0 })
+            .collect();
+        let judged = |stalls: &[(f64, f64)]| {
+            let mut pc = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
+            assert_eq!(pc.late_after_at, vec![11]);
+            let n = pc.excuse_untraced_stall(&times, stalls, p);
+            (n, pc.passes(), pc.stalled_untraced_at)
+        };
+        let gap_start = times[10];
+        // A burst of two calls (2.9 and 3.0 ms) across the gap: not counted.
+        let burst = [
+            (gap_start + 0.4, gap_start + 3.3),
+            (gap_start + 4.2, gap_start + 7.2),
+        ];
+        assert_eq!(judged(&burst), (1, true, vec![11]));
+        // No stall: counted.
+        assert_eq!(judged(&[]), (0, false, vec![]));
+        // A stall long before the gap: counted.
+        assert_eq!(judged(&[(1.0, 3.0)]), (0, false, vec![]));
+        // A stall far shorter than the gap (0.5 ms plus a refresh < two refreshes): counted.
+        let short = [(gap_start + 1.0, gap_start + 1.5)];
+        assert_eq!(judged(&short), (0, false, vec![]));
+    }
+
+    #[test]
+    fn a_quiet_spell_snip_ended_as_the_pointer_left_a_window_is_not_counted() {
+        let p = trace_period();
+        // The recorder: frames every refresh to 40, then none until the exit's at 56 (a gap
+        // of four refreshes), then every refresh again.
+        let times: Vec<f64> = (0..=10u32)
+            .map(|j| f64::from(j) * p)
+            .chain((0..5u32).map(|j| 4.0 * p + 10.0 * p + f64::from(j) * p))
+            .collect();
+        let (a, b) = (times[10], times[11]);
+        // snip's presents: each a refresh before the frame showing it; none in the quiet.
+        let frames = |extra: Option<f64>| {
+            let mut at: Vec<f64> = times.iter().map(|t| t - p + 0.5).collect();
+            at.extend(extra);
+            at.sort_by(f64::total_cmp);
+            let chain: Vec<TracedFrame> = (0u32..)
+                .zip(at)
+                .map(|(j, at)| TracedFrame {
+                    at,
+                    present: Some((j, at)),
+                    shown: None,
+                })
+                .collect();
+            vec![chain]
+        };
+        let close = b - p + 0.5;
+        let judged = |chains: &[Vec<TracedFrame>], crossings: &[f64]| {
+            let mut pc = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
+            assert_eq!(pc.late_after_at, vec![11]);
+            let n = pc.excuse_nothing_due(&times, crossings, chains, p);
+            (n, pc.passes(), pc.idle_at)
+        };
+        // The pointer left 1.2 ms before snip's present that ended the quiet: not counted.
+        assert_eq!(judged(&frames(None), &[close - 1.2]), (1, true, vec![11]));
+        // It left 5 ms before: snip was slow to answer, counted.
+        assert_eq!(judged(&frames(None), &[close - 5.0]), (0, false, vec![]));
+        // snip presented in the quiet too (a frame was due and not shown): counted.
+        let inside = frames(Some(a + 2.0 * p));
+        assert_eq!(judged(&inside, &[close - 1.2]), (0, false, vec![]));
+        // No trace near the gap: counted.
+        assert_eq!(judged(&[], &[close - 1.2]), (0, false, vec![]));
     }
 
     #[test]
