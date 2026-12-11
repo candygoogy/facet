@@ -326,6 +326,14 @@ pub const FOCUS_BY_ACTIVATION_VAR: &str = "SNIP_FOCUS_BY_ACTIVATION";
 /// as the overlay is made. Removed after the user's screen check.
 pub const ENTRANCE_POINTER_VAR: &str = "SNIP_ENTRANCE_POINTER";
 
+/// The highlight's flight in Window mode and over Rectangle mode's zones paints each frame
+/// [`HOVER_LATCH_MARGIN`] before the compositor's next one ([`State::hover_latches`]). This
+/// environment variable set to `0` (`off`, `false`) paints them at their frame signal, as
+/// every other animation and drag does: the flights' frames were the only ones that missed
+/// refreshes mid-flight in `xtask smooth` (2026-12-11, `zones hover`, `window sweep`); read
+/// once, as the overlay is made. Removed after the user's screen check.
+pub const HOVER_LATCH_VAR: &str = "SNIP_HOVER_LATCH";
+
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
 /// that one when its frame is early, shows without activation, and
@@ -1484,6 +1492,9 @@ struct Session {
     highlight_timing: HighlightTiming,
     /// How many of those were painted whole (the change covered most of the monitor).
     highlight_whole: u32,
+    /// Frames of the highlight's flight held for the hover's late latch
+    /// ([`State::hover_latches`]); logged with the highlight's frames.
+    hover_latched: u32,
     /// What the highlight the last frame showed lit ([`Selection::hover_rect`]); `None`
     /// before the first frame.
     highlight_shown: Option<Option<Rect>>,
@@ -1977,6 +1988,8 @@ struct State {
     /// The entrance follows the pointer from the show, ahead of the activation's work
     /// ([`ENTRANCE_POINTER_VAR`]).
     entrance_pointer: bool,
+    /// The highlight's flight is late latched ([`HOVER_LATCH_VAR`]).
+    hover_latch: bool,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
     focus_now: fn() -> isize,
     /// Sets the keyboard focus on one of the overlay's windows (`SetFocus`; tests replace it).
@@ -2288,6 +2301,7 @@ impl Overlay {
             entrance_pointer: crate::warm::switch_on(
                 std::env::var(ENTRANCE_POINTER_VAR).ok().as_deref(),
             ),
+            hover_latch: crate::warm::switch_on(std::env::var(HOVER_LATCH_VAR).ok().as_deref()),
             focus_now,
             set_focus,
             input_waiting,
@@ -3977,6 +3991,7 @@ impl State {
             highlight: DragFrames::default(),
             highlight_timing: HighlightTiming::default(),
             highlight_whole: 0,
+            hover_latched: 0,
             highlight_shown: None,
             stage: if (animating || defer_entrance) && !picker {
                 Stage::Before
@@ -5606,7 +5621,8 @@ impl State {
         // frames miss refreshes (`xtask smooth` 2026-12-11: signal to paint 2.5 ms, a missed
         // refresh in 38 of 49 entrances). Not during the entrance either: the compositor,
         // fading the dim in, takes a frame earlier than 2 ms before its own.
-        self.hover_watch.as_ref().is_some_and(PointerWatch::moved)
+        self.hover_latch
+            && self.hover_watch.as_ref().is_some_and(PointerWatch::moved)
             && self.session.as_ref().is_some_and(|s| {
                 !matches!(s.stage, Stage::Entering { .. })
                     && s.press.is_none()
@@ -7772,6 +7788,12 @@ impl State {
                 w.latch = latch_window(w, clock, margin);
                 held_now |= w.latch.is_some();
             }
+        }
+        if held_now
+            && !self.drag_latches()
+            && let Some(s) = &mut self.session
+        {
+            s.hover_latched = s.hover_latched.saturating_add(1);
         }
         // Late-latched frames whose time has come: the timer fired (or the wait timed out).
         let now = Instant::now();

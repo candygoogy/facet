@@ -860,6 +860,44 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
     }
 }
 
+/// `SNIP_HOVER_LATCH=0`: the highlight's flight paints at its frame signals, as other
+/// animations do; nothing is held for the latch where it would be.
+#[test]
+fn hover_latch_switched_off_holds_no_flight_frame() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let windows = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(0, 0, 480, 720),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(480, 0, 960, 720),
+            title: "middle".to_owned(),
+        },
+    ];
+    overlay.show(frozen, windows, Mode::Window, true).unwrap();
+    overlay.state.borrow_mut().hover_latch = false;
+    marks_draw_the_highlight(&overlay);
+    POINTER.with(|p| p.set(Some(at(100, 100))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    overlay.state.borrow_mut().on_move(at(100, 100), false);
+    overlay.state.borrow_mut().paint().unwrap();
+    end_fades(&mut overlay);
+    let mut state = overlay.state.borrow_mut();
+    let shown = state.session.as_ref().unwrap().highlight_shown;
+    assert_eq!(shown, Some(Some(rect(0, 0, 480, 720))));
+    assert!(!state.hover_latches());
+    assert!(!state.latch_active());
+    assert!(state.latch_margin().is_none());
+    // The same moment with the switch on (the default) latches.
+    state.hover_latch = true;
+    assert_eq!(state.latch_margin(), Some(HOVER_LATCH_MARGIN));
+}
+
 #[test]
 fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     let bounds = rect(0, 0, 1280, 720);
