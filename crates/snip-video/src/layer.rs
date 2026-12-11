@@ -8,6 +8,7 @@
 //! through it (`WS_EX_TRANSPARENT`).
 
 use std::cell::Cell;
+use std::time::Instant;
 
 use snip_geometry::{Rect, Size};
 use snip_render::window::transient;
@@ -72,6 +73,9 @@ pub struct Layer {
     deferred: u8,
     /// Shows the window ([`transient::show`]; a test replaces it so nothing shows).
     pub(crate) show_window: fn(HWND),
+    /// How many times it has painted, for tests.
+    #[cfg(test)]
+    pub(crate) paints: u32,
 }
 
 impl Layer {
@@ -95,6 +99,8 @@ impl Layer {
             alpha: 0,
             deferred: 0,
             show_window: transient::show,
+            #[cfg(test)]
+            paints: 0,
         })
     }
 
@@ -154,6 +160,10 @@ impl Layer {
         };
         let _ = target.frame_ready();
         self.deferred = 0;
+        #[cfg(test)]
+        {
+            self.paints += 1;
+        }
         let painted = target.begin().and_then(|mut p| {
             p.clear([0, 0, 0, 0]);
             f(&mut p);
@@ -182,6 +192,10 @@ impl Layer {
             return Ok(false);
         }
         self.deferred = 0;
+        #[cfg(test)]
+        {
+            self.paints += 1;
+        }
         let painted = target.begin().and_then(|mut p| {
             p.clear([0, 0, 0, 0]);
             f(&mut p);
@@ -198,6 +212,24 @@ impl Layer {
             self.target = None;
         }
         presented.map(|()| true)
+    }
+
+    /// Takes the opacity of what it shows to `to` from `now` on the compositor, over `ms`
+    /// on decelerate from where it is (at once with `ms` 0), under the window's own
+    /// ([`Layer::set_opacity`]): no paint and no present ([`Target::fade_content`]).
+    pub fn fade_content(&mut self, to: f32, ms: u64, now: Instant) -> Result<(), WinError> {
+        match self.target.as_mut() {
+            Some(t) => t.fade_content(to, ms, now).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// The opacity [`Layer::fade_content`] gives what it shows at `now`: 1 until it is set.
+    pub fn content_opacity(&self, now: Instant) -> f32 {
+        self.target
+            .as_ref()
+            .and_then(|t| t.content_opacity(now))
+            .unwrap_or(1.0)
     }
 
     /// Sets the whole window's opacity, 0 to 1.
