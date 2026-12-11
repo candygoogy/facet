@@ -38,6 +38,8 @@ use crate::timeline::{
     nearest_frame, time_of, valid_trim,
 };
 
+mod smart;
+
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 /// The sound is read from this long before the cut, so the decoder has settled by then.
@@ -70,28 +72,69 @@ pub fn trim(
     dst: &Path,
     progress: impl Fn(f32) -> bool,
 ) -> Result<(), MediaError> {
+    trim_by(src, range, dst, progress, true).map(|_| ())
+}
+
+/// The way a trim went.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimRoute {
+    /// The range starts on a key frame: the video was copied as stored.
+    Copy,
+    /// Encoded again up to the next key frame, the rest copied as stored.
+    Smart,
+    /// Decoded and encoded again in whole.
+    Encoded,
+}
+
+/// [`trim`], telling which way it went. Without `smart` a cut off a key frame is encoded
+/// again in whole (tests compare the ways).
+#[doc(hidden)]
+pub fn trim_by(
+    src: &Path,
+    range: TrimRange,
+    dst: &Path,
+    progress: impl Fn(f32) -> bool,
+    smart: bool,
+) -> Result<TrimRoute, MediaError> {
     // Keep one Media Foundation session alive across the stream-copy probe and transcode so
     // a non-IDR fallback never pays an `MFShutdown` + `MFStartup` cycle.
     let _mf = MfRuntime::start()?;
     let temp = temporary_path(dst);
-    let mut result = if mp4_might_have_keyframe_at(src, range.first) {
+    let mut done = None;
+    if mp4_might_have_keyframe_at(src, range.first) {
         match try_stream_copy(src, range, &temp, &progress) {
-            Ok(true) => Ok(()),
-            Err(MediaError::Cancelled) => Err(MediaError::Cancelled),
+            Ok(true) => done = Some(Ok(TrimRoute::Copy)),
+            Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
             Ok(false) | Err(_) => {
                 let _ = std::fs::remove_file(&temp);
-                transcode_with_fallback(src, range, &temp, &progress)
             }
         }
-    } else {
-        transcode_with_fallback(src, range, &temp, &progress)
+    }
+    if done.is_none() && smart {
+        match smart::try_smart(src, range, &temp, &progress) {
+            Ok(true) => done = Some(Ok(TrimRoute::Smart)),
+            Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
+            Ok(false) => {
+                let _ = std::fs::remove_file(&temp);
+            }
+            Err(e) => {
+                tracing::warn!("trim: copying past the next key frame failed ({e})");
+                let _ = std::fs::remove_file(&temp);
+            }
+        }
+    }
+    let mut result = match done {
+        Some(r) => r,
+        None => transcode_with_fallback(src, range, &temp, &progress, true),
     };
-    result = result.and_then(|()| {
+    result = result.and_then(|route| {
         std::fs::OpenOptions::new()
             .write(true)
             .open(&temp)
             .and_then(|f| f.sync_all())
             .and_then(|()| std::fs::rename(&temp, dst))
+            .map(|()| route)
             .map_err(|e| MediaError::Disk(format!("cannot write {}: {e}", dst.display())))
     });
     if let Err(e) = &result {
@@ -103,21 +146,41 @@ pub fn trim(
     result
 }
 
+/// Encodes the range again, hardware encoder first, then Windows' software one. Without
+/// `sound` it writes the picture alone and takes a range of any length (the smart trim's
+/// head).
 fn transcode_with_fallback(
     src: &Path,
     range: TrimRange,
     temp: &Path,
     progress: &dyn Fn(f32) -> bool,
-) -> Result<(), MediaError> {
+    sound: bool,
+) -> Result<TrimRoute, MediaError> {
     let mut hardware_failed = false;
-    let mut r = encode(src, range, temp, progress, true, &mut hardware_failed);
+    let mut r = encode(
+        src,
+        range,
+        temp,
+        progress,
+        true,
+        sound,
+        &mut hardware_failed,
+    );
     if hardware_failed && let Err(MediaError::Encoder(e)) = &r {
         // The hardware encoder failed mid-way: once more with Windows' software one.
         tracing::warn!("trim: the hardware encoder failed ({e}); again in software");
         let _ = std::fs::remove_file(temp);
-        r = encode(src, range, temp, progress, false, &mut hardware_failed);
+        r = encode(
+            src,
+            range,
+            temp,
+            progress,
+            false,
+            sound,
+            &mut hardware_failed,
+        );
     }
-    r
+    r.map(|()| TrimRoute::Encoded)
 }
 
 /// Fast pure-Rust ISO BMFF (`stss` + `stts` + `mdhd`) check that skips `try_stream_copy`'s
@@ -416,27 +479,8 @@ fn try_stream_copy(
 ) -> Result<bool, MediaError> {
     let url = HSTRING::from(src.as_os_str());
     let reader = only_stream(&url, VIDEO)?;
-    // SAFETY: plain Media Foundation queries on `reader` owned by this function.
-    let (native, fps, duration) = unsafe {
-        let native = reader
-            .GetNativeMediaType(VIDEO, 0)
-            .map_err(mf("GetNativeMediaType video"))?;
-        if native.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_H264) {
-            return Ok(false);
-        }
-        let rate = native
-            .GetUINT64(&MF_MT_FRAME_RATE)
-            .map_err(mf("frame rate"))?;
-        let Some(fps) = fps_from_ratio((rate >> 32) as u32, rate as u32) else {
-            return Ok(false);
-        };
-        let duration = reader
-            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
-            .ok()
-            .and_then(|v| u64::try_from(&v).ok())
-            .and_then(|d| Ticks::try_from(d).ok())
-            .ok_or(MediaError::Unsupported("the clip has no duration"))?;
-        (native, fps, duration)
+    let Some((native, fps, duration)) = stored_h264(&reader)? else {
+        return Ok(false);
     };
     if !valid_trim(range, frame_count(duration, fps)) {
         return Ok(false);
@@ -449,16 +493,7 @@ fn try_stream_copy(
     let span = t1 - t0;
 
     seek(&reader, t0)?;
-    let read_next = |r: &IMFSourceReader| -> Result<Option<(Ticks, IMFSample)>, MediaError> {
-        loop {
-            match next(r, VIDEO)? {
-                Some((t, Some(s), _)) => return Ok(Some((t, s))),
-                Some((_, None, _)) => continue,
-                None => return Ok(None),
-            }
-        }
-    };
-    let Some((first_time, first_sample)) = read_next(&reader)? else {
+    let Some((first_time, first_sample)) = read_stored(&reader)? else {
         return Ok(false);
     };
     if nearest_frame(first_time, fps) != range.first || !is_idr_sample(&first_sample) {
@@ -471,7 +506,7 @@ fn try_stream_copy(
     // SAFETY: plain getter on a live sample.
     let first_dur = unsafe { first_sample.GetSampleDuration() }.unwrap_or(0);
     let mut cur = Some((0i64, first_sample, first_time + first_dur - t0));
-    let mut next_sample = read_next(&reader)?;
+    let mut next_sample = read_stored(&reader)?;
 
     while let Some((at, sample, end)) = cur.take() {
         let (following, continues) = match next_sample.take() {
@@ -505,7 +540,7 @@ fn try_stream_copy(
             // SAFETY: plain getter on a live sample.
             let d = unsafe { s.GetSampleDuration() }.unwrap_or(0);
             cur = Some((t - t0, s, t + d - t0));
-            next_sample = read_next(&reader)?;
+            next_sample = read_stored(&reader)?;
         }
     }
     if let Some(a) = &mut audio {
@@ -518,6 +553,44 @@ fn try_stream_copy(
         "trim: lossless IDR stream-copy completed"
     );
     Ok(true)
+}
+
+/// The stored video's type, frame rate and the clip's duration; `None` when it is not H.264
+/// at a frame rate the trim knows.
+fn stored_h264(reader: &IMFSourceReader) -> Result<Option<(IMFMediaType, u8, Ticks)>, MediaError> {
+    // SAFETY: plain Media Foundation queries on a live reader.
+    unsafe {
+        let native = reader
+            .GetNativeMediaType(VIDEO, 0)
+            .map_err(mf("GetNativeMediaType video"))?;
+        if native.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_H264) {
+            return Ok(None);
+        }
+        let rate = native
+            .GetUINT64(&MF_MT_FRAME_RATE)
+            .map_err(mf("frame rate"))?;
+        let Some(fps) = fps_from_ratio((rate >> 32) as u32, rate as u32) else {
+            return Ok(None);
+        };
+        let duration = reader
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|v| u64::try_from(&v).ok())
+            .and_then(|d| Ticks::try_from(d).ok())
+            .ok_or(MediaError::Unsupported("the clip has no duration"))?;
+        Ok(Some((native, fps, duration)))
+    }
+}
+
+/// The next stored (compressed) video sample and its time; `None` at the end.
+fn read_stored(r: &IMFSourceReader) -> Result<Option<(Ticks, IMFSample)>, MediaError> {
+    loop {
+        match next(r, VIDEO)? {
+            Some((t, Some(s), _)) => return Ok(Some((t, s))),
+            Some((_, None, _)) => continue,
+            None => return Ok(None),
+        }
+    }
 }
 
 /// True when compressed H.264 sample `s` is marked as a clean point and its first slice is
@@ -597,6 +670,7 @@ fn encode(
     out_path: &Path,
     progress: &dyn Fn(f32) -> bool,
     hardware: bool,
+    sound: bool,
     hardware_failed: &mut bool,
 ) -> Result<(), MediaError> {
     *hardware_failed = false;
@@ -632,7 +706,7 @@ fn encode(
             }
             let t0 = time_of(range.first, fps);
             let t1 = time_of(range.last.saturating_add(1), fps);
-            if t1 - t0 < TOO_SHORT {
+            if sound && t1 - t0 < TOO_SHORT {
                 let _ = meta_tx.send(Err(MediaError::TooShort));
                 return;
             }
@@ -721,7 +795,11 @@ fn encode(
             let t0 = time_of(range.first, fps);
             let t1 = time_of(range.last.saturating_add(1), fps);
             let span = t1 - t0;
-            let mut audio = AudioIn::open(&url, t0)?;
+            let mut audio = if sound {
+                AudioIn::open(&url, t0)?
+            } else {
+                None
+            };
 
             // Open the writer using the native display aperture in parallel with the decoder
             // seeking and producing the first frames. If frame 0 reports a different actual
