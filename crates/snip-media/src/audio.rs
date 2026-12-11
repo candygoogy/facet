@@ -31,7 +31,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread,
     GetThreadPriority, SetEvent, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
-    WaitForMultipleObjects, WaitForSingleObject,
+    WaitForMultipleObjects,
 };
 use windows::core::{PCWSTR, implement, w};
 
@@ -127,6 +127,15 @@ pub trait AudioStream: Send {
     fn take(&mut self, out: &mut Vec<Packet>) -> Result<(), Silent>;
     /// Returns a consumed packet's sample buffer for reuse on the capture thread.
     fn recycle(&mut self, _buf: Vec<f32>) {}
+    /// At Stop: hand over what the device holds now, and from then on at short intervals, so
+    /// the last packets do not wait for a slow poll.
+    fn hurry(&mut self) {}
+    /// Whether everything the device held when [`AudioStream::hurry`] was called has been
+    /// handed over (sent for [`AudioStream::take`]); true for a stream never hurried. Until
+    /// then a source that gave nothing for a while is not taken as quiet.
+    fn settled(&self) -> bool {
+        true
+    }
 }
 
 /// Result of opening a single audio capture stream.
@@ -324,6 +333,8 @@ pub struct AudioCapture {
     lost: bool,
     scratch: Vec<Packet>,
     mic_level: MicLevel,
+    /// [`AudioCapture::hurry`] was called: a source re-opened later is hurried too.
+    hurried: bool,
 }
 
 impl AudioCapture {
@@ -351,6 +362,7 @@ impl AudioCapture {
             lost: false,
             scratch: Vec::new(),
             mic_level: MicLevel::default(),
+            hurried: false,
         };
         a.set_enabled(system_sound, microphone);
         a
@@ -461,16 +473,41 @@ impl AudioCapture {
     /// Whether the sound up to clock time `at` is in, taking what the sources captured: each
     /// wanted source's packets reach `at`, or it has none open, or it has given nothing for
     /// `quiet` (system sound gives no packets while nothing plays).
+    /// A hurried source ([`AudioCapture::hurry`]) counts as quiet only once it has handed over
+    /// what it held at the hurry.
     pub fn caught_up(&mut self, at: Ticks, quiet: Ticks) -> bool {
+        // Asked before the packets are taken: a stream settled by then has sent them all.
+        let settled = self
+            .lanes
+            .each_ref()
+            .map(|l| l.stream.as_ref().is_none_or(|s| s.settled()));
         let now = self.endpoints.now();
         self.refresh(now);
         let target = self.frame_of(at);
-        self.lanes.iter().all(|l| {
+        self.lanes.iter().zip(settled).all(|(l, settled)| {
             !l.wanted
                 || l.stream.is_none()
                 || l.next.is_some_and(|n| n >= target)
-                || now.saturating_sub(l.heard_at) >= quiet
+                || (settled && now.saturating_sub(l.heard_at) >= quiet)
         })
+    }
+
+    /// At Stop, before waiting for [`AudioCapture::caught_up`]: every open source hands over
+    /// what it holds at once and then polls at short intervals ([`AudioStream::hurry`]).
+    pub fn hurry(&mut self) {
+        self.hurried = true;
+        for lane in &mut self.lanes {
+            if let Some(s) = lane.stream.as_mut() {
+                s.hurry();
+            }
+        }
+    }
+
+    /// Whether every open source has handed over what it held at [`AudioCapture::hurry`].
+    pub fn settled(&self) -> bool {
+        self.lanes
+            .iter()
+            .all(|l| l.stream.as_ref().is_none_or(|s| s.settled()))
     }
 
     /// Whether a wanted source was silent for a reason other than Off (drives "Your video
@@ -522,7 +559,7 @@ impl AudioCapture {
             }
             self.scratch = packets;
             // A pass that found no packet keeps the last peak (they come every 10 ms, the
-            // passes about every 20); a microphone without a stream is silent.
+            // passes about every 40); a microphone without a stream is silent.
             if self.lanes[i].source == Source::Microphone {
                 match peak {
                     Some(v) => self.mic_level.set(v),
@@ -535,6 +572,11 @@ impl AudioCapture {
             if gone || changed || retry {
                 tracing::info!(source = ?lane.source, gone, changed, "re-opening sound source");
                 lane.reopen(self.endpoints.as_mut(), now);
+                if self.hurried
+                    && let Some(s) = lane.stream.as_mut()
+                {
+                    s.hurry();
+                }
             }
         }
         self.note_lost();
@@ -587,8 +629,12 @@ pub fn now() -> Ticks {
 
 /// WASAPI buffer length (100 ns): room for the capture thread's polls.
 const BUFFER: i64 = 2_000_000;
-/// How often a polled capture thread empties WASAPI's buffer.
-const POLL: Duration = Duration::from_millis(10);
+/// How often a polled capture thread (system sound) empties WASAPI's buffer. The sound is
+/// read [`READ_BEHIND`] late and the buffer holds [`BUFFER`], so a long poll loses nothing;
+/// at Stop the thread is woken at once and polls every [`HURRY_POLL`].
+const POLL: Duration = Duration::from_millis(40);
+/// A hurried capture thread's poll ([`AudioStream::hurry`]).
+const HURRY_POLL: Duration = Duration::from_millis(5);
 /// Safety wake timeout on an event-driven WASAPI stream so device loss is still caught promptly.
 const EVENT_WAIT_MS: u32 = 100;
 /// Cap on recycled WASAPI packet buffer capacity (`f32` samples, ~64 KB) to avoid retaining
@@ -868,7 +914,16 @@ struct WasapiStream {
     recycle_tx: mpsc::SyncSender<Vec<f32>>,
     stop: Arc<AtomicBool>,
     stop_event: Arc<WinEvent>,
+    hurry: Arc<Hurry>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// A capture thread's hurry ([`AudioStream::hurry`]): the flag that shortens its poll, the
+/// event (auto-reset) that wakes it at once, and whether a drain begun after the hurry ended.
+struct Hurry {
+    on: AtomicBool,
+    wake: WinEvent,
+    settled: AtomicBool,
 }
 
 /// An in-flight [`WasapiStream`] open, allowing system sound and microphone devices to
@@ -880,6 +935,7 @@ struct PendingStream {
     recycle_tx: mpsc::SyncSender<Vec<f32>>,
     stop: Arc<AtomicBool>,
     stop_event: Arc<WinEvent>,
+    hurry: Arc<Hurry>,
     thread: JoinHandle<()>,
 }
 
@@ -892,6 +948,7 @@ impl PendingStream {
                 recycle_tx: self.recycle_tx,
                 stop: self.stop,
                 stop_event: self.stop_event,
+                hurry: self.hurry,
                 thread: Some(self.thread),
             }),
             Ok(Err(why)) => {
@@ -916,12 +973,26 @@ impl WasapiStream {
         let (recycle_tx, recycle_rx) = mpsc::sync_channel(PACKET_POOL_CAP);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_event = Arc::new(WinEvent::new(true).ok_or(Silent::NoDevice)?);
+        let hurry = Arc::new(Hurry {
+            on: AtomicBool::new(false),
+            wake: WinEvent::new(false).ok_or(Silent::NoDevice)?,
+            settled: AtomicBool::new(false),
+        });
         let stop_t = Arc::clone(&stop);
         let stop_event_t = Arc::clone(&stop_event);
+        let hurry_t = Arc::clone(&hurry);
         let thread = std::thread::Builder::new()
             .name("facet-audio".into())
             .spawn(move || {
-                capture_thread(source, &ready_tx, &tx, &recycle_rx, &stop_t, &stop_event_t)
+                let ends = Ends {
+                    ready: &ready_tx,
+                    tx: &tx,
+                    recycle: &recycle_rx,
+                    stop: &stop_t,
+                    stop_event: &stop_event_t,
+                    hurry: &hurry_t,
+                };
+                capture_thread(source, &ends);
             })
             .map_err(|_| Silent::NoDevice)?;
         Ok(PendingStream {
@@ -931,6 +1002,7 @@ impl WasapiStream {
             recycle_tx,
             stop,
             stop_event,
+            hurry,
             thread,
         })
     }
@@ -955,6 +1027,15 @@ impl AudioStream for WasapiStream {
 
     fn recycle(&mut self, buf: Vec<f32>) {
         let _ = self.recycle_tx.try_send(buf);
+    }
+
+    fn hurry(&mut self) {
+        self.hurry.on.store(true, Ordering::Release);
+        self.hurry.wake.set();
+    }
+
+    fn settled(&self) -> bool {
+        !self.hurry.on.load(Ordering::Acquire) || self.hurry.settled.load(Ordering::Acquire)
     }
 }
 
@@ -1012,8 +1093,8 @@ fn open_client(
     }
 
     // Event-driven capture on microphone endpoints eliminates 100 Hz timer polling; loopback
-    // render endpoints do not support `EVENTCALLBACK` in shared mode on Windows, so they use
-    // `WaitForSingleObject(stop_event, POLL)` (still waking in 0 ms on Stop/Drop).
+    // render endpoints do not support `EVENTCALLBACK` in shared mode on Windows, so they wait
+    // on the stop and hurry events for `POLL` (still waking in 0 ms on Stop/Drop or a hurry).
     let try_init =
         |use_event: bool| -> Result<(IAudioClient, Option<WinEvent>), windows::core::Error> {
             // SAFETY: no activation parameters; a blocked microphone fails with E_ACCESSDENIED.
@@ -1054,14 +1135,25 @@ fn open_client(
     Ok((client, capture, data_event))
 }
 
-fn capture_thread(
-    source: Source,
-    ready: &mpsc::Sender<Result<(), Silent>>,
-    tx: &mpsc::Sender<Msg>,
-    recycle: &mpsc::Receiver<Vec<f32>>,
-    stop: &AtomicBool,
-    stop_event: &WinEvent,
-) {
+/// What a capture thread shares with its [`WasapiStream`].
+struct Ends<'a> {
+    ready: &'a mpsc::Sender<Result<(), Silent>>,
+    tx: &'a mpsc::Sender<Msg>,
+    recycle: &'a mpsc::Receiver<Vec<f32>>,
+    stop: &'a AtomicBool,
+    stop_event: &'a WinEvent,
+    hurry: &'a Hurry,
+}
+
+fn capture_thread(source: Source, ends: &Ends<'_>) {
+    let Ends {
+        ready,
+        tx,
+        recycle,
+        stop,
+        stop_event,
+        hurry,
+    } = *ends;
     let _com = Com::mta();
     let _mmcss = MmcssGuard::enter(w!("Pro Audio"));
     let (client, capture, data_event) = match open_client(source) {
@@ -1072,21 +1164,33 @@ fn capture_thread(
         }
     };
     let _ = ready.send(Ok(()));
-    let poll_ms = u32::try_from(POLL.as_millis()).unwrap_or(10);
+    let poll_ms = u32::try_from(POLL.as_millis()).unwrap_or(40);
+    let hurry_ms = u32::try_from(HURRY_POLL.as_millis()).unwrap_or(5);
     while !stop.load(Ordering::Acquire) {
         if let Some(ev) = &data_event {
-            let handles = [stop_event.0, ev.0];
-            // SAFETY: both handles live until after `client.Stop()`.
+            let handles = [stop_event.0, ev.0, hurry.wake.0];
+            // SAFETY: all three handles live until after `client.Stop()`.
             let _ = unsafe { WaitForMultipleObjects(&handles, false, EVENT_WAIT_MS) };
         } else {
-            // SAFETY: `stop_event.0` lives across the call.
-            let _ = unsafe { WaitForSingleObject(stop_event.0, poll_ms) };
+            let wait = if hurry.on.load(Ordering::Acquire) {
+                hurry_ms
+            } else {
+                poll_ms
+            };
+            let handles = [stop_event.0, hurry.wake.0];
+            // SAFETY: both handles live across the call.
+            let _ = unsafe { WaitForMultipleObjects(&handles, false, wait) };
         }
         if stop.load(Ordering::Acquire) {
             break;
         }
+        let hurried = hurry.on.load(Ordering::Acquire);
         match drain(&capture, tx, recycle) {
-            Ok(true) => {}
+            Ok(true) => {
+                if hurried {
+                    hurry.settled.store(true, Ordering::Release);
+                }
+            }
             Ok(false) => break,
             Err(e) => {
                 tracing::warn!(?source, code = e.code().0, "sound capture stopped");
@@ -1183,6 +1287,8 @@ mod tests {
         feed: Mutex<VecDeque<Packet>>,
         mic_feed: Mutex<VecDeque<Packet>>,
         recycled: AtomicU32,
+        hurried: AtomicU32,
+        unsettled: AtomicBool,
     }
 
     struct Stub {
@@ -1210,6 +1316,14 @@ mod tests {
             if buf.capacity() > 0 {
                 self.script.recycled.fetch_add(1, Ordering::Relaxed);
             }
+        }
+
+        fn hurry(&mut self) {
+            self.script.hurried.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn settled(&self) -> bool {
+            !self.script.unsettled.load(Ordering::SeqCst)
         }
     }
 
@@ -1479,6 +1593,27 @@ mod tests {
         let s = a.read(at(5280));
         assert_eq!(s.len(), 5280 * 2);
         assert!(s.iter().all(|&v| v == 0.1));
+    }
+
+    #[test]
+    fn a_hurried_source_is_quiet_only_once_it_handed_over_what_it_held() {
+        let (e, script) = stub(Mic::Works);
+        let mut a = AudioCapture::open_with(e, true, false);
+        let quiet = TICKS_PER_SECOND / 20;
+        script.clock.store(at(48_000), Ordering::SeqCst);
+        a.hurry();
+        assert_eq!(script.hurried.load(Ordering::SeqCst), 1);
+        // Nothing came for a second, but the hurried thread has not drained yet.
+        script.unsettled.store(true, Ordering::SeqCst);
+        assert!(!a.settled());
+        assert!(!a.caught_up(at(48_000), quiet));
+        script.unsettled.store(false, Ordering::SeqCst);
+        assert!(a.settled());
+        assert!(a.caught_up(at(48_000), quiet));
+        // A source re-opened after the hurry is hurried too.
+        script.changed.store(true, Ordering::SeqCst);
+        a.caught_up(at(48_000), quiet);
+        assert_eq!(script.hurried.load(Ordering::SeqCst), 2);
     }
 
     #[test]
