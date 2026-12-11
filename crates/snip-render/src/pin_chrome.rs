@@ -1528,7 +1528,9 @@ impl PinChrome {
     /// Shows the ring's glow (`lit`: while the pin is hovered, has the focus or is dragged;
     /// never in High Contrast) or not, and the close button (`button`: while the pin is
     /// hovered) or not, fading between; while it is hovered its deeper shadow comes
-    /// [`HOVER_LIFT`] of the way in, so the pin rises a little under the pointer.
+    /// [`HOVER_LIFT`] of the way in, so the pin rises a little under the pointer. The
+    /// button's hover and press looks fade out with it, as they are (they lie under its
+    /// fade), and start dark when it comes back from nothing.
     pub fn show(&self, lit: bool, button: bool) -> Result<(), WinError> {
         let look = self.look.get();
         let fade = |f: &Fade, on: bool| {
@@ -1549,12 +1551,13 @@ impl PinChrome {
             self.lift_shadow()?;
         }
         let room = pin_close_button(self.pin.get(), self.scale.get(), self.small.get()).is_some();
-        fade(&self.button, button && room)?;
-        if !button {
+        let shown = button && room;
+        if shown && self.button.now() < 1e-3 {
+            // Unseen under the button's fade, which is at nothing.
             self.hot.set_now(0.0)?;
             self.pressed.set_now(0.0)?;
         }
-        Ok(())
+        fade(&self.button, shown)
     }
 
     /// The pin is picked up (`up`: a drag has begun) or put down: the deeper shadow fades in
@@ -1680,8 +1683,12 @@ impl PinChrome {
     }
 
     /// The close button is under the pointer (`hot`) and held (`pressed`): its looks blend
-    /// over [`motion::FASTER_MS`].
+    /// over [`motion::FASTER_MS`]. While the button leaves or is gone they stay as they are
+    /// and fade with it ([`PinChrome::show`]).
     pub fn button_state(&self, hot: bool, pressed: bool) -> Result<(), WinError> {
+        if self.button.target.get() == 0.0 {
+            return Ok(());
+        }
         let animate = self.look.get().animate;
         let target = |on: bool| if on { 1.0 } else { 0.0 };
         self.hot.to(
@@ -2207,6 +2214,70 @@ impl PinChrome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hidden window for the compositor's tests, never shown; destroyed with the thread.
+    fn hidden_window() -> isize {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        // SAFETY: a plain popup of the predefined STATIC class, without WS_VISIBLE.
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+        .0 as isize
+    }
+
+    /// The pointer leaves the pin through its lit close button: the red look fades out with
+    /// the button instead of going at once, and a button coming back from nothing starts
+    /// dark.
+    #[test]
+    fn the_close_buttons_hover_look_fades_with_it() {
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
+        let layer = renderer.for_pin_window(hidden_window()).unwrap();
+        let look = ChromeLook {
+            dark: false,
+            accent: [255, 0, 0, 255],
+            on_accent: [255, 255, 255, 255],
+            high_contrast: false,
+            animate: false,
+        };
+        let chrome = renderer
+            .pin_chrome(&layer, hidden_window(), 100, look)
+            .unwrap();
+        chrome.pin.set(Size { w: 400, h: 300 });
+        chrome.show(true, true).unwrap();
+        chrome.button_state(true, false).unwrap();
+        assert_eq!(chrome.hot.now(), 1.0);
+        chrome.look.set(ChromeLook {
+            animate: true,
+            ..look
+        });
+        chrome.show(true, false).unwrap();
+        chrome.button_state(false, false).unwrap();
+        assert!(
+            chrome.button.curve.borrow().is_some(),
+            "the button fades out"
+        );
+        assert_eq!((chrome.hot.now(), chrome.hot.target.get()), (1.0, 1.0));
+        chrome.look.set(look);
+        chrome.show(true, false).unwrap();
+        chrome.show(true, true).unwrap();
+        assert_eq!(chrome.hot.target.get(), 0.0, "back from nothing, dark");
+    }
 
     /// The close button of a pin of `pin` at `scale_percent`, small as it would be from the
     /// start.
