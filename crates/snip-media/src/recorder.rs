@@ -2541,6 +2541,31 @@ mod tests {
         );
     }
 
+    /// Too little room for a copy, enough for the index: the clip is finished in place.
+    #[test]
+    #[ignore = "media: needs the GPU encoder; run with --ignored"]
+    fn finishing_in_place_needs_room_only_for_the_index() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let clip = dir.join(format!("in-place-room-{}.mp4", std::process::id()));
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _gone = Gone(clip.clone());
+        let device = crate::GraphicsDevice::new().unwrap();
+        let size = Size { w: 640, h: 360 };
+        crate::write_pattern_clip(&clip, size, 30, 45, &device).unwrap();
+        let low = INDEX_MARGIN + 64 * 1024;
+        assert_eq!(remux_if_room(&clip, &move |_| low, &|| false), Remux::Done);
+        assert!(!crate::clip_is_fragmented(&clip).unwrap());
+    }
+
     #[test]
     fn the_remux_is_skipped_without_room_for_its_copy() {
         let dir = Path::new(concat!(
