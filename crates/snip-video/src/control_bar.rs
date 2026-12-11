@@ -695,6 +695,12 @@ impl ControlBar {
         })
     }
 
+    /// For tests: its windows never show.
+    #[cfg(test)]
+    pub(crate) fn keep_off_screen(&mut self) {
+        self.show_window = |_, _| {};
+    }
+
     /// It shows at once where the overlay's Start bar was, looking as it did (`start`), in
     /// the same place and at its width: its window shows the Start bar, still. As soon as
     /// that is on screen, the bar changes windows ([`ControlBar::frame`]): the record bar at

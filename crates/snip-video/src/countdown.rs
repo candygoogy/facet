@@ -82,6 +82,31 @@ fn leave_from(clock: Option<Clock>, shown: bool, now: Instant) -> Option<Countdo
     clock.at(now)
 }
 
+/// Paints the countdown off-screen as it looks in its first frames and at each digit, at
+/// `scale_percent` in theme `dark` with `accent`. Direct2D makes what the disc's shadow,
+/// its fade and its glyphs need the first time they are drawn (about 12 ms of a cold
+/// helper's first countdown frame, measured 2026-12-11); made here while the helper waits
+/// for its job, the countdown's first frame does not wait for it. Nothing is shown.
+pub fn warm(
+    renderer: &Renderer,
+    scale_percent: u32,
+    dark: bool,
+    accent: [u8; 4],
+) -> Result<(), WinError> {
+    let (window, centre) = countdown_place(Rect::default(), scale_percent);
+    let mut target = renderer.offscreen(window.size())?;
+    let backdrop = Backdrop::new(0.0);
+    // The first frame (fading in, scaled) and the three digits at rest with the hint.
+    for at in [8, 400, 1_400, 2_400] {
+        let f = countdown_frame(at, true);
+        let mut p = target.begin()?;
+        p.clear([0, 0, 0, 0]);
+        paint_countdown(&mut p, centre, scale_percent, &f, dark, accent, &backdrop);
+        p.finish()?;
+    }
+    Ok(())
+}
+
 /// The countdown's window.
 pub struct Countdown {
     layer: Layer,
@@ -182,6 +207,12 @@ impl Countdown {
     /// Whether it still works with `renderer`.
     pub fn usable_with(&self, renderer: &Renderer) -> bool {
         self.layer.usable_with(renderer)
+    }
+
+    /// For tests: its window never shows.
+    #[cfg(test)]
+    pub(crate) fn keep_off_screen(&mut self) {
+        self.layer.show_window = |_| {};
     }
 
     /// The count begins at `now`.
