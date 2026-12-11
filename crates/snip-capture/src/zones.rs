@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use snip_geometry::{Rect, WindowInfo, Zone, ZoneKind, ZoneTree};
+use snip_geometry::{Rect, WindowInfo, Zone, ZoneKind, ZoneScale, ZoneTree};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetParent, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -419,6 +419,12 @@ impl Entry {
     }
 }
 
+/// The level rules of the monitor holding most of `window`: the tree's levels are worked
+/// out once, as the zones arrive, at that monitor's scale.
+fn window_scale(window: Rect) -> ZoneScale {
+    ZoneScale::new(snip_win::scale_percent_of(window))
+}
+
 fn hwnd_of(id: u64) -> HWND {
     HWND(id as usize as *mut core::ffi::c_void)
 }
@@ -455,7 +461,7 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
             continue;
         }
         let zones = child_zones_in(hwnd_of(job.id), job.window);
-        let tree = ZoneTree::new(job.window, zones);
+        let tree = ZoneTree::at_scale(job.window, zones, window_scale(job.window));
         if !finish(done, &job, Stage::Children, Outcome::Tree(tree)) {
             return;
         }
@@ -492,7 +498,11 @@ fn parts_worker(
             Some(parts) => {
                 let mut zones = child_zones_in(hwnd, job.window);
                 zones.extend(parts);
-                Outcome::Tree(ZoneTree::new(job.window, zones))
+                Outcome::Tree(ZoneTree::at_scale(
+                    job.window,
+                    zones,
+                    window_scale(job.window),
+                ))
             }
             None => Outcome::Nothing,
         };

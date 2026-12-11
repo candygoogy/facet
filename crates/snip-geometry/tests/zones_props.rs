@@ -1,0 +1,141 @@
+//! Rectangle mode's zone levels: the floor, the near-duplicate rule and the default level hold
+//! for any chain and tree at any display scale.
+
+use proptest::prelude::*;
+use snip_geometry::{
+    DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, MIN_LEVEL_SIDE_DIP, Point, Rect, Zone,
+    ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
+};
+
+const SCALES: [u32; 8] = [100, 125, 150, 175, 200, 225, 250, 300];
+
+fn zone(rect: Rect, child: bool, control: u16) -> Zone {
+    Zone {
+        rect,
+        kind: if child {
+            ZoneKind::Child
+        } else {
+            ZoneKind::Part
+        },
+        depth: 0,
+        control: if child { 0 } else { control },
+    }
+}
+
+/// A window and up to ten levels, each inset from the one above by 0..40 px per edge.
+fn chain() -> impl Strategy<Value = Vec<Zone>> {
+    (
+        200i32..3000,
+        200i32..2000,
+        prop::collection::vec(
+            (
+                0i32..40,
+                0i32..40,
+                0i32..40,
+                0i32..40,
+                any::<bool>(),
+                49_990u16..50_045,
+            ),
+            0..10,
+        ),
+    )
+        .prop_map(|(w, h, insets)| {
+            let mut r = Rect {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let mut out = vec![Zone {
+                rect: r,
+                kind: ZoneKind::Window,
+                depth: 0,
+                control: 0,
+            }];
+            for (l, t, rr, b, child, control) in insets {
+                let next = Rect {
+                    left: r.left + l,
+                    top: r.top + t,
+                    right: r.right - rr,
+                    bottom: r.bottom - b,
+                };
+                if next.is_empty() {
+                    break;
+                }
+                r = next;
+                out.push(zone(r, child, control));
+            }
+            out
+        })
+}
+
+/// The level rules restated in DIP, as the spec gives them.
+fn at_least_dip(px: u32, dip: u32, scale: u32) -> bool {
+    u64::from(px) * 100 >= u64::from(dip) * u64::from(scale)
+}
+
+proptest! {
+    #[test]
+    fn built_levels_keep_the_window_pass_the_floor_are_never_near_and_pick_the_default(
+        input in chain(),
+        scale in prop::sample::select(&SCALES[..]),
+    ) {
+        let rules = ZoneScale::new(scale);
+        let mut levels = input.clone();
+        let mut level = ZoneLevel::default();
+        let picked = level.build(&mut levels, rules);
+
+        prop_assert_eq!(levels[0].rect, input[0].rect);
+        prop_assert_eq!(levels[0].kind, ZoneKind::Window);
+        for z in &levels[1..] {
+            prop_assert!(at_least_dip(z.rect.width(), MIN_LEVEL_SIDE_DIP, scale));
+            prop_assert!(at_least_dip(z.rect.height(), MIN_LEVEL_SIDE_DIP, scale));
+            prop_assert!(input.iter().any(|i| i.rect == z.rect), "a level keeps an input rect");
+        }
+        for pair in levels.windows(2) {
+            prop_assert!(!rules.near(&pair[0].rect, &pair[1].rect));
+        }
+        // The default is the smallest level worth a screenshot, else the window.
+        let default = levels.iter().rposition(|z| rules.worth_default(z)).unwrap_or(0);
+        prop_assert_eq!(picked, Some(levels[default]));
+        if default > 0 {
+            let r = levels[default].rect;
+            prop_assert!(at_least_dip(r.width().min(r.height()), DEFAULT_LEVEL_SIDE_DIP, scale));
+            prop_assert!(
+                u64::from(r.width()) * u64::from(r.height()) * 10_000
+                    >= DEFAULT_LEVEL_AREA_DIP2 * u64::from(scale) * u64::from(scale)
+            );
+        }
+        // Wheel down from the default reaches every smaller level, wheel up comes back.
+        let last = levels.len() - 1;
+        prop_assert_eq!(level.wheel(&levels, -32), Some(levels[last]));
+        prop_assert_eq!(level.wheel(&levels, i32::try_from(last - default).unwrap()), Some(levels[default]));
+        prop_assert_eq!(level.pick(&levels), Some(levels[default]));
+    }
+
+    #[test]
+    fn tree_chains_pass_the_floor_and_hold_no_near_levels(
+        zones in prop::collection::vec(
+            (0i32..900, 0i32..700, 1i32..400, 1i32..400, any::<bool>(), 50_000u16..50_041),
+            0..60,
+        ),
+        scale in prop::sample::select(&SCALES[..]),
+        points in prop::collection::vec((0i32..1000, 0i32..800), 1..8),
+    ) {
+        let window = Rect { left: 0, top: 0, right: 1000, bottom: 800 };
+        let rules = ZoneScale::new(scale);
+        let inner = zones.into_iter().map(|(x, y, w, h, child, control)| {
+            zone(Rect { left: x, top: y, right: x + w, bottom: y + h }, child, control)
+        });
+        let tree = ZoneTree::at_scale(window, inner, rules);
+        for (x, y) in points {
+            let chain = tree.chain(Point { x, y });
+            for z in chain.iter().skip(1) {
+                prop_assert!(rules.large_enough(&z.rect));
+            }
+            for pair in chain.windows(2) {
+                prop_assert!(!rules.near(&pair[0].rect, &pair[1].rect));
+            }
+        }
+    }
+}
