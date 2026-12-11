@@ -23,7 +23,7 @@
 //! with Media Foundation.
 
 use std::fs::{File, OpenOptions};
-use std::os::windows::fs::FileExt;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Instant;
 
@@ -55,6 +55,38 @@ impl std::fmt::Display for InPlace {
             }
         }
     }
+}
+
+/// `FILE_SHARE_READ`.
+const FILE_SHARE_READ: u32 = 0x1;
+
+/// Whether the file at `path` is a plain MP4 already (one `moov` without `mvex`, no `moof`),
+/// as a pass that ran while this caller waited for the remux lock leaves it.
+pub(crate) fn already_plain(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let Ok(tops) = scan(&f, len) else {
+        return false;
+    };
+    let mut moovs = tops.iter().filter(|t| t.kind == *b"moov");
+    let (Some(moov), None) = (moovs.next(), moovs.next()) else {
+        return false;
+    };
+    if tops.iter().any(|t| t.kind == *b"moof") {
+        return false;
+    }
+    read_box(&f, *moov)
+        .ok()
+        .and_then(|b| {
+            children(&b[moov.header_len()..])
+                .ok()
+                .map(|k| !k.iter().any(|c| c.kind == *b"mvex"))
+        })
+        .unwrap_or(false)
 }
 
 /// How far a test lets the pass go (the crash-order test stops it after each step).
@@ -98,9 +130,13 @@ fn finish_until(
     last: FinishStep,
 ) -> Result<(), InPlace> {
     let t0 = Instant::now();
+    // Shared for reading only: no other writer while the pass runs (a second pass waits
+    // for the remux lock, `remux::RemuxLock`; anything else holding the file for writing
+    // makes this open fail, and the pass refuses).
     let f = OpenOptions::new()
         .read(true)
         .write(true)
+        .share_mode(FILE_SHARE_READ)
         .open(path)
         .map_err(|e| InPlace::Refused(format!("cannot open: {e}")))?;
     let len = f
