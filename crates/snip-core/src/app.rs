@@ -1712,6 +1712,9 @@ fn preview_wanted(note: &PreviewNote, screenshots: &Screenshots) -> bool {
 /// in tests, [`App::run_pending`]).
 pub struct App {
     settings_path: PathBuf,
+    /// Writes Core's remembered choices into the settings file off this thread
+    /// ([`App::write_setting`]).
+    settings_writer: snip_settings::Writer,
     settings: Settings,
     /// The mode and Quick markup state the overlay last closed with.
     remembered: Option<(Mode, bool)>,
@@ -2000,6 +2003,7 @@ impl App {
                 settings.screenshots.last_tool,
             ),
             tool_due: None,
+            settings_writer: snip_settings::Writer::start(settings_path.clone()),
             settings_path,
             settings,
             remembered: None,
@@ -2659,7 +2663,7 @@ impl App {
         let was = self.settings.shortcuts.always_win_shift_s;
         if was != on {
             let value = if on { "true" } else { "false" };
-            self.write_setting("shortcuts", "always_win_shift_s", value, |s| {
+            self.write_setting("shortcuts", "always_win_shift_s", value, move |s| {
                 s.shortcuts.always_win_shift_s == on
             });
             self.reload_settings();
@@ -3042,6 +3046,8 @@ impl App {
         self.drain();
         self.poll_reading(false);
         self.poll_pin_flattens();
+        // The settings remembered so far are on disk.
+        self.settings_writer.flush();
     }
 
     /// Hands the keys back, finishes the saves under way and renders the clipboard's delayed
@@ -3066,6 +3072,8 @@ impl App {
             let _ = unsafe { KillTimer(Some(self.hwnd), TOOL_TIMER) };
             self.write_last_tool();
         }
+        // The choices remembered last are on disk before Core ends.
+        self.settings_writer.flush();
         self.preview = None;
         self.toast = None;
         self.reading = None;
@@ -3327,7 +3335,7 @@ impl App {
         }
         self.remember(|s| s.screenshots.last_tool = last);
         let value = format!("\"{}\"", last.as_str());
-        self.write_setting("screenshots", "last_tool", &value, |s| {
+        self.write_setting("screenshots", "last_tool", &value, move |s| {
             s.screenshots.last_tool == last
         });
     }
@@ -4556,7 +4564,8 @@ impl App {
         if delivered_now && let Some(o) = &mut self.overlay {
             o.hand_back_now();
         }
-        // Defer synchronous TOML settings writes until after GPU readback / clipboard handoff.
+        // The choices go to the settings file's writer thread, never in the way of the read
+        // back.
         self.persist_overlay_choices(
             choices,
             copy_on_click,
@@ -4611,14 +4620,14 @@ impl App {
         if mode_changed {
             self.remember(|s| s.screenshots.mode = name);
             let value = format!("\"{}\"", name.as_str());
-            self.write_setting("screenshots", "mode", &value, |s| {
+            self.write_setting("screenshots", "mode", &value, move |s| {
                 s.screenshots.mode == name
             });
         }
         if quick_changed {
             self.remember(|s| s.screenshots.quick_markup = quick_markup);
             let value = if quick_markup { "true" } else { "false" };
-            self.write_setting("screenshots", "quick_markup", value, |s| {
+            self.write_setting("screenshots", "quick_markup", value, move |s| {
                 s.screenshots.quick_markup == quick_markup
             });
         }
@@ -4631,7 +4640,7 @@ impl App {
             e.set_picker_options(on, format);
         }
         let value = if on { "true" } else { "false" };
-        self.write_setting("screenshots", "picker_copy_on_click", value, |s| {
+        self.write_setting("screenshots", "picker_copy_on_click", value, move |s| {
             s.screenshots.picker_copy_on_click == on
         });
     }
@@ -4644,16 +4653,19 @@ impl App {
         if self.settings.text.extractor_auto_copy != options.auto_copy {
             let on = options.auto_copy;
             self.remember(|s| s.text.extractor_auto_copy = on);
-            self.write_setting("text", "extractor_auto_copy", value(on), |s| {
+            self.write_setting("text", "extractor_auto_copy", value(on), move |s| {
                 s.text.extractor_auto_copy == on
             });
         }
         if self.settings.text.extractor_remove_line_breaks != options.remove_line_breaks {
             let on = options.remove_line_breaks;
             self.remember(|s| s.text.extractor_remove_line_breaks = on);
-            self.write_setting("text", "extractor_remove_line_breaks", value(on), |s| {
-                s.text.extractor_remove_line_breaks == on
-            });
+            self.write_setting(
+                "text",
+                "extractor_remove_line_breaks",
+                value(on),
+                move |s| s.text.extractor_remove_line_breaks == on,
+            );
         }
     }
 
@@ -4664,13 +4676,13 @@ impl App {
         let value = |on: bool| if on { "true" } else { "false" };
         if self.settings.recording.system_sound != system_sound {
             self.remember(|s| s.recording.system_sound = system_sound);
-            self.write_setting("recording", "system_sound", value(system_sound), |s| {
+            self.write_setting("recording", "system_sound", value(system_sound), move |s| {
                 s.recording.system_sound == system_sound
             });
         }
         if self.settings.recording.microphone != microphone {
             self.remember(|s| s.recording.microphone = microphone);
-            self.write_setting("recording", "microphone", value(microphone), |s| {
+            self.write_setting("recording", "microphone", value(microphone), move |s| {
                 s.recording.microphone == microphone
             });
         }
@@ -4688,7 +4700,7 @@ impl App {
             "screenshots",
             "magnifier_hint_shown",
             &times.to_string(),
-            |s| s.screenshots.magnifier_hint_shown == times,
+            move |s| s.screenshots.magnifier_hint_shown == times,
         );
     }
 
@@ -4700,9 +4712,12 @@ impl App {
             return;
         }
         self.remember(|s| s.screenshots.zones_hint_shown = times);
-        self.write_setting("screenshots", "zones_hint_shown", &times.to_string(), |s| {
-            s.screenshots.zones_hint_shown == times
-        });
+        self.write_setting(
+            "screenshots",
+            "zones_hint_shown",
+            &times.to_string(),
+            move |s| s.screenshots.zones_hint_shown == times,
+        );
     }
 
     /// A pin showed its hint "Ctrl + scroll to zoom", or a pin was zoomed: the count is remembered
@@ -4713,9 +4728,12 @@ impl App {
             return;
         }
         self.remember(|s| s.screenshots.pin_hint_shown = times);
-        self.write_setting("screenshots", "pin_hint_shown", &times.to_string(), |s| {
-            s.screenshots.pin_hint_shown == times
-        });
+        self.write_setting(
+            "screenshots",
+            "pin_hint_shown",
+            &times.to_string(),
+            move |s| s.screenshots.pin_hint_shown == times,
+        );
     }
 
     /// Makes `set`, a choice Core remembers itself (the overlay's mode, the last tool...), in
@@ -4730,32 +4748,21 @@ impl App {
 
     /// Writes `key = value` into the settings file's `[section]`, that one line, so the
     /// user's other lines and comments stay; only if the file then reads back with `ok`.
-    /// The shared atomic writer does it.
+    /// The shared atomic writer does it on the settings writer's thread: this returns at
+    /// once (a failure is logged there); a reload or Core's end waits for it.
     fn write_setting(
         &self,
         section: &'static str,
         key: &'static str,
         value: &str,
-        ok: impl Fn(&Settings) -> bool,
+        ok: impl Fn(&Settings) -> bool + Send + 'static,
     ) {
         let edit = snip_settings::Edit::Set {
             section,
             key,
             value: value.to_owned(),
         };
-        match snip_settings::write_values(&self.settings_path, &[edit], ok) {
-            Ok(_) => {}
-            Err(snip_settings::WriteError::Unreadable(_)) => warn!(
-                key,
-                "settings: not written: the file exists but cannot be read"
-            ),
-            Err(snip_settings::WriteError::WouldNotRead) => {
-                warn!(key, "settings: not written: the file would not read back");
-            }
-            Err(snip_settings::WriteError::Io(e)) => {
-                warn!(key, "settings: cannot write the setting: {e}");
-            }
-        }
+        self.settings_writer.write(edit, ok);
     }
 
     /// The colour picker's `colour` was copied, from its bar or by a click, at `at`: its
@@ -6438,6 +6445,8 @@ impl App {
     // ---------- Settings ----------
 
     fn reload_settings(&mut self) {
+        // Core's own choices still on their way would read back as undone.
+        self.settings_writer.flush();
         let new = match std::fs::read_to_string(&self.settings_path) {
             Ok(text) => snip_settings::parse(&text),
             Err(e) => {
@@ -6764,7 +6773,7 @@ impl App {
             "general",
             "paused",
             if paused { "true" } else { "false" },
-            |s| s.general.paused == paused,
+            move |s| s.general.paused == paused,
         );
         if let Some(tray) = self.tray.as_mut() {
             tray.set_paused(paused);
@@ -8862,6 +8871,7 @@ mod tests {
         let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
         app.remember_magnifier_hint(2);
         assert_eq!(app.settings.screenshots.magnifier_hint_shown, 2);
+        app.settings_writer.flush();
         let written = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.screenshots.magnifier_hint_shown, 2);
         drop(app);

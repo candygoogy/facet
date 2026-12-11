@@ -613,6 +613,7 @@ tray_icon = true
     };
     let mut app = sb.start(FakeTray::default().options());
     app.on_command(Command::Pause);
+    app.run_pending();
     assert!(paused_in_file(), "Pause is written into the settings file");
     drop(app);
 
@@ -625,6 +626,7 @@ tray_icon = true
     assert_eq!(app.captures_started(), 0);
     app.on_command(Command::Resume);
     assert!(!app.is_paused());
+    app.run_pending();
     assert!(!paused_in_file(), "Resume clears the key");
 }
 
