@@ -1,13 +1,53 @@
-//! The Win+Shift prefix's warm-up of the first frame ([`crate::prefix_warm`] says when).
+//! The Win+Shift prefix's warm-up of the first frame ([`crate::prefix_warm`] says when), and
+//! the raise of the hidden windows to the top of the Z order ahead of the show.
 
+use std::sync::OnceLock;
 use std::time::Instant;
+
+use windows::Win32::UI::WindowsAndMessaging::{
+    GW_HWNDPREV, GetWindow, HWND_TOPMOST, IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos,
+};
 
 use snip_geometry::Mode;
 use snip_render::{capture_bar, warm_marks};
 
 use super::{Overlay, State, SystemLook};
 
+/// The environment variable that, set to `0` (`off`, `false`), leaves the hidden windows where
+/// they are at the prefix ([`Overlay::raise_ahead`]): for the screen session's A/B of the
+/// open's time. Read once; removed after it.
+const RAISE_VAR: &str = "SNIP_PREFIX_RAISE";
+
+/// Whether the prefix raises the hidden windows ([`RAISE_VAR`]).
+pub(crate) fn raise_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(RAISE_VAR).ok().as_deref()))
+}
+
+/// Flags of a Z-order move that neither shows, moves, sizes nor activates.
+const Z_ONLY: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS =
+    windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(
+        SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0,
+    );
+
 impl Overlay {
+    /// At the capture key's prefix: the windows, hidden between captures, go to the top of
+    /// the topmost windows now (unseen: they stay hidden), so the show's own placement finds
+    /// them there and moves nothing in the Z order. Each window's place is kept for
+    /// [`Overlay::undo_raise_ahead`]. Nothing while the overlay is open or fading out. How
+    /// many windows it raised.
+    pub fn raise_ahead(&mut self) -> usize {
+        self.state.borrow_mut().raise_ahead()
+    }
+
+    /// No capture followed the prefix: the windows [`Overlay::raise_ahead`] raised and that
+    /// are still hidden go back under the window that was above each (when it is still
+    /// there). How many it put back.
+    pub fn undo_raise_ahead(&mut self) -> usize {
+        self.state.borrow_mut().undo_raise_ahead()
+    }
+
     /// Paints, off-screen and unseen, the marks layer's first frame of a capture on the
     /// monitor under the pointer (its capture bar as the last capture left it), so the
     /// capture the prefix leads to finds what an idle spell let go made again and the
@@ -19,6 +59,52 @@ impl Overlay {
 }
 
 impl State {
+    /// [`Overlay::raise_ahead`].
+    fn raise_ahead(&mut self) -> usize {
+        self.raised_ahead.clear();
+        if self.session.is_some() || self.exit.is_some() || self.test_mode {
+            return 0;
+        }
+        for w in &self.windows {
+            // SAFETY: plain queries of our window; none above gives an error.
+            let (shown, above) = unsafe {
+                (
+                    IsWindowVisible(w.hwnd).as_bool(),
+                    GetWindow(w.hwnd, GW_HWNDPREV).ok(),
+                )
+            };
+            if shown {
+                continue;
+            }
+            // SAFETY: our window, on this thread; plain values. It stays hidden.
+            if unsafe { SetWindowPos(w.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, Z_ONLY) }.is_ok() {
+                self.raised_ahead.push((w.hwnd, above));
+            }
+        }
+        self.raised_ahead.len()
+    }
+
+    /// [`Overlay::undo_raise_ahead`].
+    fn undo_raise_ahead(&mut self) -> usize {
+        let mut put_back = 0;
+        for (hwnd, above) in std::mem::take(&mut self.raised_ahead) {
+            // SAFETY: plain queries; a window gone since only gives false.
+            let still = unsafe {
+                IsWindow(Some(hwnd)).as_bool()
+                    && !IsWindowVisible(hwnd).as_bool()
+                    && above.is_some_and(|a| IsWindow(Some(a)).as_bool())
+            };
+            if !still || !self.windows.iter().any(|w| w.hwnd == hwnd) {
+                continue;
+            }
+            // SAFETY: our window, on this thread; plain values. It stays hidden.
+            if unsafe { SetWindowPos(hwnd, above, 0, 0, 0, 0, Z_ONLY) }.is_ok() {
+                put_back += 1;
+            }
+        }
+        put_back
+    }
+
     /// [`Overlay::prefix_warm`].
     fn prefix_warm(&mut self) -> Result<f64, &'static str> {
         let started = Instant::now();
