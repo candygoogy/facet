@@ -1,9 +1,10 @@
-//! Rectangle mode's zone levels: the floor and the near-duplicate rule hold for any chain
-//! and tree at any display scale.
+//! Rectangle mode's zone levels: the floor, the near-duplicate rule and the default level hold
+//! for any chain and tree at any display scale.
 
 use proptest::prelude::*;
 use snip_geometry::{
-    MIN_LEVEL_SIDE_DIP, Point, Rect, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
+    DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, MIN_LEVEL_SIDE_DIP, Point, Rect, Zone,
+    ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
 };
 
 const SCALES: [u32; 8] = [100, 125, 150, 175, 200, 225, 250, 300];
@@ -75,7 +76,7 @@ fn at_least_dip(px: u32, dip: u32, scale: u32) -> bool {
 
 proptest! {
     #[test]
-    fn built_levels_keep_the_window_pass_the_floor_and_are_never_near(
+    fn built_levels_keep_the_window_pass_the_floor_are_never_near_and_pick_the_default(
         input in chain(),
         scale in prop::sample::select(&SCALES[..]),
     ) {
@@ -94,7 +95,22 @@ proptest! {
         for pair in levels.windows(2) {
             prop_assert!(!rules.near(&pair[0].rect, &pair[1].rect));
         }
-        prop_assert_eq!(picked, levels.last().copied());
+        // The default is the smallest level worth a screenshot, else the window.
+        let default = levels.iter().rposition(|z| rules.worth_default(z)).unwrap_or(0);
+        prop_assert_eq!(picked, Some(levels[default]));
+        if default > 0 {
+            let r = levels[default].rect;
+            prop_assert!(at_least_dip(r.width().min(r.height()), DEFAULT_LEVEL_SIDE_DIP, scale));
+            prop_assert!(
+                u64::from(r.width()) * u64::from(r.height()) * 10_000
+                    >= DEFAULT_LEVEL_AREA_DIP2 * u64::from(scale) * u64::from(scale)
+            );
+        }
+        // Wheel down from the default reaches every smaller level, wheel up comes back.
+        let last = levels.len() - 1;
+        prop_assert_eq!(level.wheel(&levels, -32), Some(levels[last]));
+        prop_assert_eq!(level.wheel(&levels, i32::try_from(last - default).unwrap()), Some(levels[default]));
+        prop_assert_eq!(level.pick(&levels), Some(levels[default]));
     }
 
     #[test]

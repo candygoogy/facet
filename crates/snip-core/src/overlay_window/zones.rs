@@ -480,7 +480,7 @@ impl State {
         self.show_hint_runs(Cow::Owned(text), Some(bold), p, CRUMB_SHOWS);
     }
 
-    /// The zone the pointer at `p` lights, or none: the smallest level of the chain under it
+    /// The zone the pointer at `p` lights, or none: the default level of the chain under it
     /// ([`ZoneLevel::build`]), or the wheel's level. Nothing over the bars, with the menu
     /// open or with Ctrl held, and then the wheel's level starts over.
     fn zone_at(&mut self, p: Point) -> Option<Rect> {
