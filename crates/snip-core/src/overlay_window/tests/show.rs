@@ -231,7 +231,8 @@ fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {
 /// With `SNIP_FG_THREAD=1` the switch after an early frame goes to the helper thread: the
 /// watch leaves the overlay as it is until the answer, which finishes the switch on the UI
 /// thread (an older show's answer does nothing). A session that ended first gives the
-/// foreground back to the program it opened over.
+/// foreground back to the program it opened over; once the next session has shown, that
+/// answer does nothing and the watch no longer waits for it.
 #[test]
 fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
     thread_local! {
@@ -297,6 +298,33 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
         drop(state);
         settle_frames(&mut overlay);
     }
+    // Session 1's answer comes after session 2 has shown, here without the helper (it may
+    // be unfocused over a full-screen game): nothing is taken for session 1's window.
+    FG.set(GAME);
+    TAKEN.set(0);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let stale = HANDED.take().expect("handed to the helper");
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().fg_thread = false;
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let mut state = overlay.state.borrow_mut();
+    assert!(
+        state.foreground_pending.is_none(),
+        "the watch does not wait"
+    );
+    TAKEN.set(0);
+    state.on_foreground_done(stale, true);
+    assert_eq!(TAKEN.get(), 0, "session 1's late answer");
+    state.close();
+    drop(state);
+    settle_frames(&mut overlay);
 }
 
 /// The real foreground window as it may be under load: another one at every look.
