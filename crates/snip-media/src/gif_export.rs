@@ -112,16 +112,22 @@ pub fn export_gif(
     let temp = temporary_path(dst);
     let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
     let result = (|| {
-        let file = std::fs::File::create(&temp).map_err(disk)?;
-        let done = encode(
-            src,
-            range,
-            opts,
-            1,
-            BufWriter::with_capacity(64 * 1024, file),
-            &progress,
-            KeptDevice::take()?,
-        )?;
+        let write = |kept| {
+            let file = std::fs::File::create(&temp).map_err(disk)?;
+            let sink = BufWriter::with_capacity(64 * 1024, file);
+            encode(src, range, opts, 1, sink, &progress, kept)
+        };
+        let kept = KeptDevice::take()?;
+        let reused = kept.reused;
+        // A failure on a device kept from an earlier run (gone with a graphics reset) is
+        // tried once more on a new one; a cancel or a disk error is not.
+        let done = match write(kept) {
+            Err(e) if reused && !matches!(e, MediaError::Cancelled | MediaError::Disk(_)) => {
+                tracing::warn!("GIF: export failed on the kept device ({e}); on a new one");
+                write(KeptDevice::new()?)?
+            }
+            r => r?,
+        };
         let file = done.sink.into_inner().map_err(|e| disk(e.into_error()))?;
         file.sync_all().map_err(disk)?;
         drop(file);
@@ -233,7 +239,17 @@ pub fn estimate_gif_sizes(
 /// The graphics device of the last GIF run that went well, kept for the next (the estimate
 /// of each width, then the export) until [`release_gif_device`]: making one costs tens of
 /// milliseconds.
-static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+static KEPT: Mutex<Slot> = Mutex::new(Slot {
+    kept: None,
+    generation: 0,
+});
+
+/// What [`KEPT`] holds: the device, and how many times one was let go
+/// ([`release_gif_device`]); a run that started before the last release keeps nothing.
+struct Slot {
+    kept: Option<Kept>,
+    generation: u64,
+}
 
 /// A device and a Media Foundation start, which keeps the device manager's runtime up while
 /// the device waits in [`KEPT`].
@@ -253,12 +269,22 @@ struct KeptDevice {
     kept: Kept,
     /// It was kept from an earlier run.
     reused: bool,
+    /// [`Slot::generation`] when the run took it.
+    generation: u64,
 }
 
 impl KeptDevice {
     fn take() -> Result<KeptDevice, MediaError> {
-        match KEPT.lock().ok().and_then(|mut k| k.take()) {
-            Some(kept) => Ok(KeptDevice { kept, reused: true }),
+        let taken = KEPT
+            .lock()
+            .ok()
+            .and_then(|mut k| Some((k.kept.take()?, k.generation)));
+        match taken {
+            Some((kept, generation)) => Ok(KeptDevice {
+                kept,
+                reused: true,
+                generation,
+            }),
             None => KeptDevice::new(),
         }
     }
@@ -271,22 +297,28 @@ impl KeptDevice {
                 _mf: mf,
             },
             reused: false,
+            generation: KEPT.lock().map_or(u64::MAX, |k| k.generation),
         })
     }
 
-    /// Kept for the next run (unless another run's device is kept already).
+    /// Kept for the next run, unless another run's device is kept already or the kept
+    /// device was let go since this run took its own (a release wins over a late keep).
     fn keep(self) {
         if let Ok(mut k) = KEPT.lock()
-            && k.is_none()
+            && k.kept.is_none()
+            && k.generation == self.generation
         {
-            *k = Some(self.kept);
+            k.kept = Some(self.kept);
         }
     }
 }
 
 /// Lets the device kept between GIF runs go (the GIF panel closed).
 pub fn release_gif_device() {
-    let kept = KEPT.lock().ok().and_then(|mut k| k.take());
+    let kept = KEPT.lock().ok().and_then(|mut k| {
+        k.generation = k.generation.wrapping_add(1);
+        k.kept.take()
+    });
     drop(kept);
 }
 
@@ -1556,6 +1588,31 @@ fn gpu_surface(s: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn kept() -> bool {
+        KEPT.lock().unwrap().kept.is_some()
+    }
+
+    /// A run that ends after the panel let the device go (its estimate cancelled too late)
+    /// keeps nothing; a run started after the release keeps its device again.
+    #[test]
+    #[ignore = "media: makes a graphics device"]
+    fn a_release_wins_over_a_late_keep() {
+        release_gif_device();
+        let running = KeptDevice::take().unwrap();
+        release_gif_device();
+        running.keep();
+        assert!(!kept());
+        let next = KeptDevice::take().unwrap();
+        assert!(!next.reused);
+        next.keep();
+        assert!(kept());
+        let again = KeptDevice::take().unwrap();
+        assert!(again.reused);
+        release_gif_device();
+        again.keep();
+        assert!(!kept());
+    }
 
     #[test]
     fn exact_palette_round_trips_up_to_256_colours_and_bails_at_257() {
