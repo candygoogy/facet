@@ -1,8 +1,9 @@
 //! Zones in Rectangle mode: before any press, the window, child window or part under the
 //! pointer is lit in Window mode's highlight look ([`Selection::set_zone`]); a click takes
-//! it, a drag past [`MIN_DRAG_PX`] draws a rectangle as without it, the wheel steps one
-//! level larger or smaller. The zones come from a [`ZoneProvider`] whose workers gather them
-//! off this thread; a hover only hit tests what it has.
+//! it (the press may slip [`CLICK_SLOP_DIP`]), a drag past that draws a rectangle as
+//! without it, the wheel steps one level larger or smaller. The zones come from a
+//! [`ZoneProvider`] whose workers gather them off this thread; a hover only hit tests what
+//! it has.
 //!
 //! Each wheel step shows the chain under the pointer as a breadcrumb beside it ("Window ›
 //! Pane › List", the picked level semibold) for [`CRUMB_SHOWS`]; the first
@@ -44,6 +45,17 @@ pub(super) const WM_OVERLAY_ZONES: u32 = WM_APP + 0x47;
 
 /// One notch of a wheel (Windows' `WHEEL_DELTA`).
 const NOTCH: i32 = 120;
+
+/// How far a press on a zone may slip on either axis and still click it, in DIPs: a lit
+/// zone that ignored a click that slipped 2 DIP read as broken. A plain drag still starts
+/// at [`MIN_DRAG_PX`].
+pub(super) const CLICK_SLOP_DIP: u32 = 4;
+
+/// [`CLICK_SLOP_DIP`] in pixels on a monitor at `scale_percent`, rounded, never under
+/// [`MIN_DRAG_PX`].
+pub(super) fn click_slop_px(scale_percent: u32) -> u32 {
+    ((CLICK_SLOP_DIP * scale_percent + 50) / 100).max(MIN_DRAG_PX.unsigned_abs())
+}
 
 /// How long the breadcrumb stays after the wheel's last step.
 pub(super) const CRUMB_SHOWS: Duration = Duration::from_millis(1200);
@@ -152,6 +164,8 @@ pub(super) struct ZoneHover {
     level: ZoneLevel,
     /// Where the press that holds a lit zone went down (the pointer itself, never snapped).
     press_at: Option<Point>,
+    /// How far that press may slip and still click, in pixels ([`click_slop_px`]).
+    slop: u32,
     /// Parts of a wheel notch not yet a step.
     wheel_part: i32,
     /// The window under the pointer at the last hit test.
@@ -494,12 +508,13 @@ impl State {
         changed
     }
 
-    /// A press that holds a lit zone, with the pointer at `p`: once `p` is [`MIN_DRAG_PX`]
-    /// from where it went down on either axis, it is a drag. The zone goes, and the drag
-    /// starts where a press with no zone lit would have: with magnetic edges, from the
-    /// snapped start corner. True when the zone went. Every way the pointer reaches the
-    /// selection during a press (a move, a frame's catch-up, the release, a lost release)
-    /// passes here first.
+    /// A press that holds a lit zone, with the pointer at `p`: once `p` is the press's slop
+    /// ([`CLICK_SLOP_DIP`]) from where it went down on either axis, it is a drag. The zone
+    /// goes, and the drag starts where a press with no zone lit would have: with magnetic
+    /// edges, from the snapped start corner. True when the zone went. Every way the pointer
+    /// reaches the selection during a press (a move, a frame's catch-up, the release, a
+    /// lost release) passes here first. An unseen zone ([`State::press_zone`]) is let go
+    /// the same way, quietly.
     pub(super) fn let_go_zone(&mut self, p: Point) -> bool {
         let Some(s) = &mut self.session else {
             return false;
@@ -508,10 +523,8 @@ impl State {
             return false;
         }
         let at = s.zones.press_at;
-        let far = at.is_none_or(|at| {
-            at.x.abs_diff(p.x) >= MIN_DRAG_PX.unsigned_abs()
-                || at.y.abs_diff(p.y) >= MIN_DRAG_PX.unsigned_abs()
-        });
+        let slop = s.zones.slop.max(MIN_DRAG_PX.unsigned_abs());
+        let far = at.is_none_or(|at| at.x.abs_diff(p.x) >= slop || at.y.abs_diff(p.y) >= slop);
         // An unseen zone is let go as quietly as it was taken: nothing showed.
         if s.zones.unseen.is_some() {
             if far {
@@ -749,8 +762,11 @@ impl State {
     /// selection (Quick markup), the zone under the press is remembered unseen for the
     /// click instead ([`State::take_unseen_zone`]); otherwise the press is a plain one.
     pub(super) fn press_zone(&mut self, p: Point) {
+        let slop = click_slop_px(self.layout.nearest(p).scale_percent);
         let Some(s) = &mut self.session else { return };
         s.zones.unseen = None;
+        s.zones.slop = slop;
+        s.selection.set_zone_slop(slop);
         let lit = s.selection.zone().is_some();
         let unseen = !lit && self.zones_light == ZonesLight::Settled && s.keeps_selection();
         let zone = if unseen { self.zone_at(p) } else { None };

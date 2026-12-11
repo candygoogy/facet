@@ -7,7 +7,10 @@ use snip_capture::Wake;
 use snip_geometry::{Zone, ZoneKind, ZoneTree};
 use snip_settings::{RectangleZones, ZonesLight};
 
-use super::super::zones::{CRUMB_SHOWS, ZONES_HINT, ZONES_HINT_REST, ZONES_HINT_TIMES, breadcrumb};
+use super::super::zones::{
+    CLICK_SLOP_DIP, CRUMB_SHOWS, ZONES_HINT, ZONES_HINT_REST, ZONES_HINT_TIMES, breadcrumb,
+    click_slop_px,
+};
 use super::*;
 
 struct FakeZones {
@@ -203,15 +206,35 @@ fn zone_press_that_moves_less_than_the_drag_threshold_is_a_click() {
 }
 
 #[test]
+fn zone_press_slips_4_dip_and_still_clicks() {
+    assert_eq!(
+        [100, 125, 150, 200].map(click_slop_px),
+        [4, 5, 6, 8],
+        "4 DIP at each scale"
+    );
+    // At 100 %, 3 px on one axis was a drag before; it is a click now.
+    let overlay = overlay_with_zones(true, RectangleZones::Parts);
+    let slipped = at(ON_BUTTON.x + MIN_DRAG_PX, ON_BUTTON.y);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_move(slipped, true);
+    assert_eq!(lit(&overlay), Some(button()), "still lit while a click");
+    overlay.state.borrow_mut().on_up(slipped);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(region, Some(Region::Rect(button())));
+}
+
+#[test]
 fn zone_drag_past_the_threshold_draws_a_rectangle_from_the_press() {
     let overlay = overlay_with_zones(true, RectangleZones::Parts);
     let end = at(400, 400);
+    let slop = i32::try_from(CLICK_SLOP_DIP).unwrap();
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
     overlay.state.borrow_mut().on_down(ON_BUTTON);
     overlay
         .state
         .borrow_mut()
-        .on_move(at(ON_BUTTON.x + MIN_DRAG_PX, ON_BUTTON.y), true);
+        .on_move(at(ON_BUTTON.x + slop, ON_BUTTON.y), true);
     assert_eq!(lit(&overlay), None, "the zone goes once it is a drag");
     overlay.state.borrow_mut().on_move(end, true);
     overlay.state.borrow_mut().on_up(end);
