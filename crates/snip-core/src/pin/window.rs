@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -41,18 +41,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE,
-    GWLP_USERDATA, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
-    HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IsWindowVisible, KillTimer,
-    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SC_CLOSE, SET_WINDOW_POS_FLAGS,
-    SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    GWLP_USERDATA, GetClassNameW, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    HTCLIENT, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IsWindowVisible,
+    KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SC_CLOSE,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+    SetCursor, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SETFOCUS, WM_SETTINGCHANGE,
     WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -75,17 +76,25 @@ const TIMER_HIDDEN: usize = 5;
 /// Timer id: the chrome's fade back in after a capture's overlay has played; the chrome can
 /// let go of it ([`PinChrome::settle_cover`]).
 const TIMER_COVER: usize = 6;
+/// Timer id: after a give-back with the pin still hovered, its hover is checked against the
+/// window really under the pointer until it settles ([`settle_hover`]).
+pub(super) const TIMER_SETTLE: usize = 7;
+/// How often that check looks, and at most how many times: it stops as soon as the hover is
+/// settled, and at the latest after these, so the pin never wakes for nothing.
+const SETTLE_MS: u32 = 50;
+const SETTLE_TICKS: u8 = 8;
 /// [`PinState::diag_owed`]: the first mouse move, mouse leave and drag move since a give-back.
 const DIAG_MOVE: u8 = 1;
 const DIAG_LEAVE: u8 = 2;
 const DIAG_DRAG: u8 = 4;
 /// Every timer a pin window sets.
-const TIMERS: [usize; 5] = [
+const TIMERS: [usize; 6] = [
     TIMER_CLOSED,
     TIMER_HINT,
     TIMER_TIP,
     TIMER_HIDDEN,
     TIMER_COVER,
+    TIMER_SETTLE,
 ];
 /// The window class of a click-through pin's badge ([`sync_badge`]).
 const BADGE_CLASS: PCWSTR = w!("snip.pinbadge");
@@ -130,6 +139,13 @@ pub(super) struct PinState {
     /// The compositor's clock boosted while it is dragged ([`snip_render::ClockBoost`]).
     drag_boost: Cell<Option<snip_render::ClockBoost>>,
     hovered: Cell<bool>,
+    /// A `WM_MOUSELEAVE` is asked for ([`track_leave`]) and has not come yet. Forgotten at a
+    /// give-back, as whatever Windows tracked went with the overlay: the next move over the
+    /// pin asks again, from the window that really has the pointer.
+    tracked: Cell<bool>,
+    /// Looks left for the hover's check after a give-back ([`TIMER_SETTLE`]); 0 when it
+    /// does not run.
+    pub(super) settle_ticks: Cell<u8>,
     /// Wheel units gathered at 100 % (the zoom's detent, [`pin_zoom_wheel`]).
     zoom_held: Cell<i32>,
     /// Wheel units short of an opacity percent, kept for the next ([`pin_opacity_wheel`]).
@@ -257,6 +273,8 @@ impl PinWindow {
             grab: Cell::new(None),
             drag_boost: Cell::new(None),
             hovered: Cell::new(false),
+            tracked: Cell::new(false),
+            settle_ticks: Cell::new(0),
             zoom_held: Cell::new(0),
             opacity_rest: Cell::new(0),
             through: Cell::new(false),
@@ -296,6 +314,8 @@ impl PinWindow {
         s.opacity.set(100);
         s.grab.set(None);
         s.hovered.set(false);
+        s.tracked.set(false);
+        s.settle_ticks.set(0);
         s.zoom_held.set(0);
         s.opacity_rest.set(0);
         s.through.set(false);
@@ -1435,9 +1455,13 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
+            // Every move with no leave asked for asks for one, hovered or not: this window
+            // has the pointer now, so Windows tracks it here.
+            if !s.tracked.get() && !s.closing.get() {
+                track_leave(hwnd, s);
+            }
             if !s.hovered.get() && !s.closing.get() {
                 s.hovered.set(true);
-                track_leave(hwnd);
                 s.note(PinEvent::HoverEnter(id));
                 sync_chrome(s);
                 s.commit("its chrome");
@@ -1466,6 +1490,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE => {
+            s.tracked.set(false);
             leave(hwnd, s);
             diag_once(DIAG_LEAVE, "first_mouseleave", hwnd, s);
             Some(LRESULT(0))
@@ -1627,6 +1652,11 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             diag("cover_settle", &left, hwnd, s);
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == TIMER_SETTLE => {
+            let under = under_pointer(hwnd, s, cursor_pos());
+            settle_hover(hwnd, s, under);
+            Some(LRESULT(0))
+        }
         WM_TIMER if wp.0 == TIMER_CLOSED => {
             // SAFETY: our window's timer, on this thread.
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLOSED) };
@@ -1638,8 +1668,9 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
     }
 }
 
-/// Asks Windows for a `WM_MOUSELEAVE` once the pointer leaves the window.
-fn track_leave(hwnd: HWND) {
+/// Asks Windows for a `WM_MOUSELEAVE` once the pointer leaves the window (at once, when it
+/// is not the window under the pointer).
+fn track_leave(hwnd: HWND, s: &PinState) {
     let mut tme = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
         dwFlags: TME_LEAVE,
@@ -1647,7 +1678,7 @@ fn track_leave(hwnd: HWND) {
         dwHoverTime: 0,
     };
     // SAFETY: `tme` is a live local, filled in.
-    let _ = unsafe { TrackMouseEvent(&mut tme) };
+    s.tracked.set(unsafe { TrackMouseEvent(&mut tme) }.is_ok());
 }
 
 /// The pointer has left the pin: a hint goes, and a hovered pin's glow, button and lift
@@ -1664,9 +1695,12 @@ fn leave(hwnd: HWND, s: &PinState) {
 
 /// Something came between the pointer, now at `pointer` (on the virtual desktop; `None`
 /// when it cannot be read), and the pin: a capture's overlay, whose windows took the
-/// mouse. A press or drag cannot have outlived it: it ends, put down. A hover whose leave
-/// never came (the pointer was over the pin as the overlay covered it) ends now as a leave
-/// does, unless the pointer is over the pin, where the next leave is asked for again.
+/// mouse. A press or drag cannot have outlived it: it ends, put down. Whatever leave
+/// Windows tracked is forgotten. A hover still on is judged by the window really under the
+/// pointer, not the pin's rect (an overlay's window may still be over it): elsewhere, it
+/// ends now as a leave does; over the pin, it is checked again until settled
+/// ([`settle_hover`]), as the move Windows sends when the overlay's windows go usually
+/// asks for the leave first.
 pub(super) fn regain_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
     if s.grab.get().is_some() || s.button_down.get() || s.badge_down.get() {
         // SAFETY: plain query; our window only gives up a capture it holds.
@@ -1681,14 +1715,142 @@ pub(super) fn regain_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
             s.commit("its chrome");
         }
     }
-    if !s.hovered.get() {
+    s.tracked.set(false);
+    stop_settle(hwnd, s);
+    if !s.hovered.get() || s.closing.get() {
         return;
     }
-    if pointer.is_some_and(|p| window_rect(hwnd).contains(p)) {
-        track_leave(hwnd);
-    } else {
-        leave(hwnd, s);
+    let under = under_pointer(hwnd, s, pointer);
+    match hover_verdict(true, s.covered.get(), false, under) {
+        Settle::Leave => leave(hwnd, s),
+        Settle::Arm => start_settle(hwnd, s),
+        Settle::Done => {}
     }
+    diag(
+        "hover_check",
+        &format!("at=give_back under={under:?}"),
+        hwnd,
+        s,
+    );
+}
+
+/// What is under the pointer, for [`hover_verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Under {
+    /// One of the pin's windows: its own, its chrome's or its badge's.
+    Pin,
+    /// Any other window (another program's, an overlay's still shown, another pin), or none.
+    Other,
+    /// The pointer cannot be read (as on the secure desktop).
+    Unknown,
+}
+
+/// What the hover's check after a give-back does ([`hover_verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Settle {
+    /// Nothing more: not hovered, covered again (the next give-back checks), or hovered
+    /// with its leave asked for from the window that has the pointer.
+    Done,
+    /// The pointer is not over the pin: the hover ends as a leave does.
+    Leave,
+    /// Over the pin with no leave asked for since the give-back: one is asked for, and the
+    /// check looks again ([`TIMER_SETTLE`]). Windows posts the leave at once if the pin was
+    /// not the window under the pointer after all; it comes before the next look.
+    Arm,
+}
+
+/// The hover's check after a give-back: a pin `hovered` (and not closing), `covered` by a
+/// capture's overlay again or not, with a leave asked for since the give-back (`tracked`),
+/// and `under` the pointer.
+pub(super) fn hover_verdict(hovered: bool, covered: bool, tracked: bool, under: Under) -> Settle {
+    if !hovered || covered {
+        return Settle::Done;
+    }
+    match under {
+        Under::Pin if tracked => Settle::Done,
+        Under::Pin => Settle::Arm,
+        Under::Other | Under::Unknown => Settle::Leave,
+    }
+}
+
+/// The window under `pointer` (on the virtual desktop), as Windows hit-tests it for the
+/// mouse: the pin's own windows, or another.
+fn under_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) -> Under {
+    let Some(p) = pointer else {
+        return Under::Unknown;
+    };
+    // SAFETY: a plain query; it may ask our own windows on this thread where the point is.
+    let at = unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) };
+    let chrome = s.chrome.borrow();
+    let ours = !at.is_invalid()
+        && (at == hwnd
+            || chrome
+                .as_ref()
+                .is_some_and(|c| at == c.hwnd || c.badge.get() == Some(at)));
+    if ours { Under::Pin } else { Under::Other }
+}
+
+/// The pointer on the virtual desktop now; `None` when it cannot be read.
+fn cursor_pos() -> Option<Point> {
+    let mut at = POINT::default();
+    // SAFETY: `at` is a live local.
+    unsafe { GetCursorPos(&mut at) }
+        .is_ok()
+        .then_some(Point { x: at.x, y: at.y })
+}
+
+/// Starts the hover's check after a give-back ([`TIMER_SETTLE`]); without a timer, the
+/// leave is asked for at once instead.
+pub(super) fn start_settle(hwnd: HWND, s: &PinState) {
+    // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it. Set
+    // again, it is replaced.
+    if unsafe { SetTimer(Some(hwnd), TIMER_SETTLE, SETTLE_MS, None) } != 0 {
+        s.settle_ticks.set(SETTLE_TICKS);
+    } else {
+        s.settle_ticks.set(0);
+        track_leave(hwnd, s);
+    }
+}
+
+/// Stops the hover's check after a give-back, if it runs.
+fn stop_settle(hwnd: HWND, s: &PinState) {
+    if s.settle_ticks.replace(0) != 0 {
+        // SAFETY: our window's timer, on this thread.
+        let _ = unsafe { KillTimer(Some(hwnd), TIMER_SETTLE) };
+    }
+}
+
+/// One look of the hover's check after a give-back, with `under` under the pointer
+/// ([`hover_verdict`]): a hover with the pointer elsewhere ends as a leave does (its glow,
+/// button and lift fade out), one over the pin gets its leave asked for. The check stops
+/// once settled, or after [`SETTLE_TICKS`] looks at the latest. True once it has stopped.
+pub(super) fn settle_hover(hwnd: HWND, s: &PinState, under: Under) -> bool {
+    let tracked = s.tracked.get();
+    let verdict = hover_verdict(
+        s.hovered.get() && !s.closing.get(),
+        s.covered.get(),
+        tracked,
+        under,
+    );
+    match verdict {
+        Settle::Leave => leave(hwnd, s),
+        Settle::Arm => track_leave(hwnd, s),
+        Settle::Done => {}
+    }
+    let left = s.settle_ticks.get().saturating_sub(1);
+    let stopped = verdict != Settle::Arm || left == 0;
+    if stopped {
+        stop_settle(hwnd, s);
+    } else {
+        s.settle_ticks.set(left);
+    }
+    diag(
+        "hover_check",
+        &format!("at=tick under={under:?} tracked={tracked} verdict={verdict:?} stopped={stopped}"),
+        hwnd,
+        s,
+    );
+    stopped
 }
 
 /// The drag ends; the place it ended at is news, and a pin picked up is put down: its
