@@ -3758,14 +3758,7 @@ impl Marks {
             gap,
             offset: d.offset - period * look.step,
         };
-        if look.opacity < 1.0 {
-            // A tile per opacity would be made for the dashes: one layer instead.
-            p.opacity_within(line.grow(self.width), look.opacity, |p| {
-                p.stroke_rect_dashed(line, self.width, dashes, WHITE);
-            });
-        } else {
-            p.stroke_rect_dashed(line, self.width, dashes, WHITE);
-        }
+        p.stroke_rect_dashed_faded(line, self.width, dashes, WHITE, look.opacity);
     }
 
     /// The outline through `points`.
