@@ -8,7 +8,14 @@
 //! full-screen program, without the focus (as earlier runs did).
 //! `--gap-seconds N` leaves N idle seconds, with no input, before each key press, so each
 //! press comes after Core's idle trim (10 s after the last drawing) when it is on: the trim
-//! is on by default (`SNIP_IDLE_TRIM=0` turns it off for A/B comparison).
+//! is on by default (`SNIP_IDLE_TRIM=0` turns it off for A/B comparison). `--pause-s N` is
+//! the same option under another name.
+//! `--prefix-lead-ms N` holds Win+Shift N ms before the S (default 5, as every earlier run;
+//! real presses hold them about 80 to 500 ms, `cargo xtask uselog`), so work Facet does at
+//! the prefix shows. `--grant-foreground` has the pattern, in front, let Facet take the
+//! foreground right before each S: with injected keys alone the bench's opens were never
+//! activated inside the show, while most real opens are. The report counts which path each
+//! open took (`activation in_show= in_take_foreground=`).
 //!
 //! The numbers count only when the user starts it from their own terminal: the harness
 //! writes the priority header line and marks the results `provisional` unless it runs at
@@ -20,17 +27,19 @@ use std::path::{Path, PathBuf};
 use crate::e2e;
 
 const USAGE: &str = "usage: cargo xtask bench [--runs N] [--idle-minutes M] \
-                     [--tool snip|snipping-tool] [--unfocused] [--gap-seconds N] [--region full] \
-                     [--out <file>] [--dir <folder>]";
+                     [--tool snip|snipping-tool] [--unfocused] [--gap-seconds N|--pause-s N] \
+                     [--prefix-lead-ms N] [--grant-foreground] [--region full] [--out <file>] \
+                     [--dir <folder>]";
 
 /// `cargo xtask bench ...`.
 pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
     let mut extra: Vec<OsString> = Vec::new();
     let (mut out, mut dir, mut snipping_tool, mut gap) = (None, None, false, 0u32);
-    let mut full = false;
+    let (mut full, mut lead, mut grant) = (false, 5u32, false);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        if flag == "--unfocused" {
+        if flag == "--unfocused" || flag == "--grant-foreground" {
+            grant |= flag == "--grant-foreground";
             extra.push(flag.into());
             continue;
         }
@@ -38,12 +47,14 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
             .next()
             .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
         match flag.as_str() {
-            "--runs" | "--idle-minutes" | "--gap-seconds" => {
+            "--runs" | "--idle-minutes" | "--gap-seconds" | "--pause-s" | "--prefix-lead-ms" => {
                 let n = value
                     .parse::<u32>()
                     .map_err(|_| format!("{flag} takes a number"))?;
-                if flag == "--gap-seconds" {
-                    gap = n;
+                match flag.as_str() {
+                    "--gap-seconds" | "--pause-s" => gap = n,
+                    "--prefix-lead-ms" => lead = n,
+                    _ => {}
                 }
                 extra.extend([flag.into(), value.into()]);
             }
@@ -77,7 +88,14 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
             String::new()
         };
         let region = if full { "-full" } else { "" };
-        xtask::results_dir().join(format!("stage-1-bench{tool}{region}{gap}.txt"))
+        // Nor is a run with a longer prefix or the foreground granted.
+        let lead = if lead != 5 {
+            format!("-lead{lead}ms")
+        } else {
+            String::new()
+        };
+        let grant = if grant { "-grant" } else { "" };
+        xtask::results_dir().join(format!("stage-1-bench{tool}{region}{gap}{lead}{grant}.txt"))
     });
     extra.extend(["--out".into(), out.into_os_string()]);
     let dir = dir.unwrap_or_else(|| PathBuf::from(format!("{}-bench", e2e::DEFAULT_DIR)));

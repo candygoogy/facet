@@ -77,7 +77,8 @@ use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
 const USAGE: &str = "usage: harness e2e|bench|smooth|rec-test|soak|demo --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
-                     [--tool snip|snipping-tool] [--gap-seconds N] [--region full] [--only <name,...>] [--no-recorder] \
+                     [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
+                     [--grant-foreground] [--region full] [--only <name,...>] [--no-recorder] \
                      [--unfocused] [--seconds N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
@@ -126,6 +127,13 @@ struct Args {
     /// `bench`: seconds of idle, with no input, before each key press (0: the short pause
     /// the benchmark always had).
     gap_seconds: u32,
+    /// `bench`: how long Win+Shift are held before the S (`sys::DEFAULT_PREFIX_LEAD`, 5 ms,
+    /// unless `--prefix-lead-ms` says otherwise).
+    prefix_lead_ms: u32,
+    /// `bench --grant-foreground`: right before each S the pattern, which holds the
+    /// foreground, lets snip take it, so the overlay can be activated by its own show as in
+    /// most real opens (injected keys alone give snip no such right).
+    grant_foreground: bool,
     /// `bench --region full`: whole-screen captures (PrtScn) instead of a 400 x 300 one.
     full_screen: bool,
     snipping_tool: bool,
@@ -158,6 +166,8 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         runs: 100,
         idle_minutes: 60,
         gap_seconds: 0,
+        prefix_lead_ms: sys::DEFAULT_PREFIX_LEAD.as_millis() as u32,
+        grant_foreground: false,
         full_screen: false,
         snipping_tool: false,
         only: Vec::new(),
@@ -176,6 +186,10 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         }
         if flag == "--unfocused" {
             args.unfocused = true;
+            continue;
+        }
+        if flag == "--grant-foreground" {
+            args.grant_foreground = true;
             continue;
         }
         let switch = match flag.as_str() {
@@ -221,10 +235,18 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
             "--idle-minutes" => {
                 args.idle_minutes = value.parse().map_err(|_| "--idle-minutes takes a number")?;
             }
-            "--gap-seconds" => {
+            // `--pause-s` is the same idle before each press, under the name the audit used.
+            "--gap-seconds" | "--pause-s" => {
                 args.gap_seconds = value
                     .parse()
-                    .map_err(|_| "--gap-seconds takes a whole number of seconds")?;
+                    .map_err(|_| format!("{flag} takes a whole number of seconds"))?;
+            }
+            "--prefix-lead-ms" => {
+                args.prefix_lead_ms = value
+                    .parse()
+                    .ok()
+                    .filter(|&ms| ms <= 2000)
+                    .ok_or("--prefix-lead-ms takes a whole number of ms up to 2000")?;
             }
             "--region" => match value.as_str() {
                 "full" => args.full_screen = true,
@@ -2122,6 +2144,13 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
             "{exe} runs: its hook would take the key. Quit it first."
         ));
     }
+    if args.grant_foreground && (args.unfocused || args.snipping_tool || args.full_screen) {
+        return Err(
+            "--grant-foreground needs Facet opening focused over the pattern (no --unfocused, \
+             --tool snipping-tool or --region full)"
+                .to_owned(),
+        );
+    }
     let ctx = Ctx::new(args)?;
     if args.full_screen {
         if args.snipping_tool {
@@ -2159,6 +2188,13 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
     );
     let mut dda = Duplication::primary()?;
     let (mut overlay_ms, mut clipboard_ms, mut missed) = (Vec::new(), Vec::new(), 0u32);
+    // Where the open paid for the foreground switch, from snip's own step line.
+    let (mut show_windows_ms, mut take_fg_ms, mut refused) = (Vec::new(), Vec::new(), 0u32);
+    let lead = Duration::from_millis(u64::from(args.prefix_lead_ms));
+    let grant_to = snip
+        .as_ref()
+        .filter(|_| args.grant_foreground)
+        .map(Proc::pid);
     let p = primary.bounds;
     for run in 1..=args.runs {
         match &snip {
@@ -2187,9 +2223,18 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         std::thread::sleep(Duration::from_millis(50));
         dda.drain();
         ctx.ready_to_trigger()?;
-        let Some(t0) = sys::press_win_shift_s(&ctx.clock) else {
+        let steps_before = ctx.log.count(OVERLAY_SHOWN);
+        let mut granted = true;
+        let Some(t0) = sys::press_win_shift_s_with(&ctx.clock, lead, || {
+            if let Some(pid) = grant_to {
+                granted = grant_foreground(&ctx, pid);
+            }
+        }) else {
             return Err("the key press was refused".to_owned());
         };
+        if !granted {
+            refused += 1;
+        }
         let end = Instant::now() + Duration::from_secs(2);
         let mut shown = None;
         let mut frames = 0u32;
@@ -2237,9 +2282,29 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
             std::thread::yield_now();
         }
         let c = ready.map(|t2| ctx.clock.ms(t1, t2));
+        let steps = snip
+            .as_ref()
+            .and_then(|_| {
+                ctx.log
+                    .wait_for_more(OVERLAY_SHOWN, steps_before, Duration::from_secs(1))
+                    .ok()
+            })
+            .map(|l| {
+                (
+                    log_number(&l, "show_windows_ms"),
+                    log_number(&l, "take_foreground_ms"),
+                )
+            });
+        let (sw, tf) = steps.unwrap_or_default();
+        show_windows_ms.extend(sw);
+        take_fg_ms.extend(tf);
+        let show = |v: Option<f64>| v.map_or("none".to_owned(), |v| format!("{v:.2}"));
         println!(
-            "run={run} overlay_ms={o:.2} clipboard_ms={}",
-            c.map_or("timeout".to_owned(), |c| format!("{c:.2}"))
+            "run={run} overlay_ms={o:.2} clipboard_ms={} show_windows_ms={} take_foreground_ms={}{}",
+            c.map_or("timeout".to_owned(), |c| format!("{c:.2}")),
+            show(sw),
+            show(tf),
+            if granted { "" } else { " grant=refused" }
         );
         overlay_ms.push(o);
         if let Some(c) = c {
@@ -2257,10 +2322,12 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
     let mut lines = vec![
         header,
         format!(
-            "tool={tool} runs={} monitors={} gap_s={}",
+            "tool={tool} runs={} monitors={} gap_s={} prefix_lead_ms={} grant_foreground={}",
             args.runs,
             ctx.layout.monitors().len(),
-            args.gap_seconds
+            args.gap_seconds,
+            args.prefix_lead_ms,
+            args.grant_foreground
         ),
     ];
     let stat = |name: &str, v: &[f64]| match median_p95(v) {
@@ -2272,6 +2339,21 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         stat("key_to_overlay_ms", &overlay_ms)
     ));
     lines.push(stat("confirm_to_clipboard_ms", &clipboard_ms));
+    if snip.is_some() {
+        // Under injected keys snip may not take the foreground in its show: the switch is
+        // then paid in `take_foreground_ms` instead of `show_windows_ms` (the two trade
+        // places), unlike most real opens (`cargo xtask uselog`).
+        lines.push(stat("show_windows_ms", &show_windows_ms));
+        lines.push(stat("take_foreground_ms", &take_fg_ms));
+        let in_show = take_fg_ms
+            .iter()
+            .filter(|&&t| t < ACTIVATED_IN_SHOW_MS)
+            .count();
+        lines.push(format!(
+            "activation in_show={in_show} in_take_foreground={} grant_refused={refused}",
+            take_fg_ms.len() - in_show
+        ));
+    }
 
     // The idle hour needs no pattern; a still picture that long would mark an OLED.
     drop(pattern);
@@ -2290,6 +2372,19 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
     let mut text = lines.join("\n");
     text.push('\n');
     Ok((text, missed == 0))
+}
+
+/// A `take_foreground_ms` under this means snip found its overlay in front already: Windows
+/// activated it inside the show (as `cargo xtask uselog` splits real opens).
+const ACTIVATED_IN_SHOW_MS: f64 = 0.5;
+
+/// `bench --grant-foreground`: asks the pattern's focus window, in front, to let `pid` take
+/// the foreground. False when the window is missing or the call failed.
+fn grant_foreground(ctx: &Ctx, pid: u32) -> bool {
+    sys::windows_of(ctx.pattern_pid.get(), PATTERN_FOCUS_CLASS)
+        .into_iter()
+        .find(|&h| sys::is_visible(h))
+        .is_some_and(|h| sys::ask_grant_foreground(h, pid))
 }
 
 /// The line Core logs once a capture's toast and card have shown, with `read_ms` and
@@ -2514,6 +2609,29 @@ mod tests {
         assert!(parse(&["--gap-seconds", "-1"]).is_err());
         assert!(parse(&["--gap-seconds", "1.5"]).is_err());
         assert!(parse(&["--gap-seconds"]).is_err());
+    }
+
+    #[test]
+    fn bench_keeps_the_5_ms_prefix_unless_told_and_takes_the_real_use_options() {
+        let parse = |extra: &[&str]| {
+            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
+            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
+        };
+        let plain = parse(&[]).unwrap();
+        assert_eq!((plain.prefix_lead_ms, plain.grant_foreground), (5, false));
+        let real = parse(&[
+            "--prefix-lead-ms",
+            "160",
+            "--pause-s",
+            "600",
+            "--grant-foreground",
+        ])
+        .unwrap();
+        assert_eq!(real.prefix_lead_ms, 160);
+        assert_eq!(real.gap_seconds, 600);
+        assert!(real.grant_foreground);
+        assert!(parse(&["--prefix-lead-ms", "2001"]).is_err());
+        assert!(parse(&["--prefix-lead-ms", "-5"]).is_err());
     }
 
     #[test]

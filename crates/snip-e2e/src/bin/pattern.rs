@@ -37,7 +37,10 @@ use std::cell::{Cell, RefCell};
 
 use snip_e2e::demo::backdrop::{self, Canvas, DemoLayout};
 use snip_e2e::text_patch::{TextPatch, line_font, text_patch};
-use snip_e2e::{FULL_SCREEN_FOREGROUND, PATTERN_FOCUS_CLASS, PATTERN_READY_TITLE, pattern_pixel};
+use snip_e2e::{
+    FULL_SCREEN_FOREGROUND, PATTERN_FOCUS_CLASS, PATTERN_GRANT_FOREGROUND, PATTERN_READY_TITLE,
+    pattern_pixel,
+};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
@@ -54,12 +57,12 @@ use windows::Win32::UI::Controls::{
     TTTOOLINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    GetWindowRect, IDC_ARROW, LoadCursorW, MF_STRING, MSG, MSGF_MENU, PM_NOREMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowTextW, TPM_LEFTALIGN, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WINDOW_STYLE,
-    WM_APP, WM_DESTROY, WM_ENTERIDLE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DispatchMessageW, GetMessageW, GetWindowRect, IDC_ARROW, LoadCursorW, MF_STRING, MSG,
+    MSGF_MENU, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, TPM_LEFTALIGN, TPM_TOPALIGN,
+    TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_ENTERIDLE, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -472,6 +475,14 @@ unsafe extern "system" fn focus_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_OPEN_MENU => {
             open_menu(h);
             LRESULT(0)
+        }
+        // The harness, before a key press: this process holds the foreground, so it may
+        // hand the right to take it to the process in `wp`.
+        PATTERN_GRANT_FOREGROUND => {
+            // SAFETY: a plain call with a process id.
+            LRESULT(isize::from(
+                unsafe { AllowSetForegroundWindow(wp.0 as u32) }.is_ok(),
+            ))
         }
         // The menu's loop has nothing left to handle: the menu and the windows are painted.
         WM_ENTERIDLE if wp.0 == MSGF_MENU as usize => {

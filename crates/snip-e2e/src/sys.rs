@@ -51,8 +51,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
     GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE,
     HWND_TOPMOST, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WindowFromPoint,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SendMessageTimeoutW, SetCursorPos, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, w};
 
@@ -173,13 +174,38 @@ pub fn press_win_shift_r() -> bool {
     press_win_shift(&Qpc::new(), b'R').is_some()
 }
 
+/// How long Win+Shift are held before the letter by default: the 5 ms every benchmark
+/// before 2026-12-11 used, so old numbers stay comparable. Real presses hold them far
+/// longer (p10 79 ms, p50 164 ms in the user's logs of 2026-12-05 to 12-11).
+pub const DEFAULT_PREFIX_LEAD: Duration = Duration::from_millis(5);
+
 /// Presses Win+Shift and the letter `letter` (upper case, its virtual-key code).
 fn press_win_shift(clock: &Qpc, letter: u8) -> Option<i64> {
+    press_win_shift_with(clock, letter, DEFAULT_PREFIX_LEAD, || ())
+}
+
+/// [`press_win_shift_s`] holding Win+Shift `lead` before the S, and calling `before_letter`
+/// once that time is up, right before the S goes down.
+pub fn press_win_shift_s_with(
+    clock: &Qpc,
+    lead: Duration,
+    before_letter: impl FnOnce(),
+) -> Option<i64> {
+    press_win_shift_with(clock, b'S', lead, before_letter)
+}
+
+fn press_win_shift_with(
+    clock: &Qpc,
+    letter: u8,
+    lead: Duration,
+    before_letter: impl FnOnce(),
+) -> Option<i64> {
     let s = u16::from(letter);
     if !send(&[key(VK_LWIN.0, false), key(VK_LSHIFT.0, false)]) {
         return None;
     }
-    std::thread::sleep(Duration::from_millis(5));
+    std::thread::sleep(lead);
+    before_letter();
     let t0 = clock.now();
     let ok = send(&[key(s, false), key(s, true)]);
     std::thread::sleep(Duration::from_millis(5));
@@ -366,6 +392,27 @@ pub fn windows_of(pid: u32, class: &str) -> Vec<isize> {
     // SAFETY: `collect` matches WNDENUMPROC; `search` outlives the call.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut search as isize)) };
     search.found
+}
+
+/// Asks the window `hwnd` of `pattern.exe` (its focus window, in front) to let the process
+/// `pid` take the foreground ([`crate::PATTERN_GRANT_FOREGROUND`]). True when it did; the
+/// right lasts until the next input not meant for `pid` (`AllowSetForegroundWindow`).
+pub fn ask_grant_foreground(hwnd: isize, pid: u32) -> bool {
+    let mut result = 0usize;
+    // SAFETY: a plain call; the result is written to a live local. A vanished window makes
+    // it return 0.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            HWND(hwnd as *mut _),
+            crate::PATTERN_GRANT_FOREGROUND,
+            WPARAM(pid as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            200,
+            Some(&raw mut result),
+        )
+    };
+    sent.0 != 0 && result == 1
 }
 
 /// Whether window `hwnd` is visible.
