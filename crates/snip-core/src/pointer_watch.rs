@@ -20,6 +20,9 @@ pub(crate) const STILL_FOR: Duration = Duration::from_millis(50);
 pub(crate) struct PointerWatch {
     last: Point,
     since: Instant,
+    /// Whether the pointer moved during the watch: not when it began with a message at the
+    /// place the pointer already was (the one Windows sends as a window appears under it).
+    moved: bool,
 }
 
 /// What a look at the pointer found ([`PointerWatch::look`]).
@@ -39,7 +42,22 @@ impl PointerWatch {
         PointerWatch {
             last: p,
             since: now,
+            moved: true,
         }
+    }
+
+    /// A watch started by a move message to `p` at `now`, the pointer last seen at
+    /// `before`: no move when it is still there ([`PointerWatch::moved`]).
+    pub(crate) fn after(before: Option<Point>, p: Point, now: Instant) -> PointerWatch {
+        PointerWatch {
+            moved: before != Some(p),
+            ..PointerWatch::new(p, now)
+        }
+    }
+
+    /// Whether the pointer moved during the watch.
+    pub(crate) fn moved(&self) -> bool {
+        self.moved
     }
 
     /// A move message to `p` at `now`: a position other than the last seen restarts the
@@ -49,6 +67,7 @@ impl PointerWatch {
         if p != self.last {
             self.last = p;
             self.since = now;
+            self.moved = true;
         }
     }
 
@@ -60,6 +79,7 @@ impl PointerWatch {
             Some(p) if p != self.last => {
                 self.last = p;
                 self.since = now;
+                self.moved = true;
                 Look::Moved(p)
             }
             Some(_) if now.saturating_duration_since(self.since) >= STILL_FOR => Look::Done,
@@ -118,5 +138,18 @@ mod tests {
         let t0 = Instant::now();
         let mut w = PointerWatch::new(at(0, 0), t0);
         assert_eq!(w.look(None, t0), Look::Done);
+    }
+
+    #[test]
+    fn a_watch_begun_where_the_pointer_was_has_no_move_until_it_moves() {
+        let t0 = Instant::now();
+        let mut w = PointerWatch::after(Some(at(5, 5)), at(5, 5), t0);
+        assert!(!w.moved());
+        w.message(at(5, 5), t0 + ms(4));
+        assert!(!w.moved());
+        w.message(at(6, 5), t0 + ms(8));
+        assert!(w.moved());
+        assert!(PointerWatch::after(Some(at(5, 5)), at(9, 5), t0).moved());
+        assert!(PointerWatch::after(None, at(9, 5), t0).moved());
     }
 }

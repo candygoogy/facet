@@ -68,15 +68,15 @@ pub use controls::{
     RECORD_MORPH_MS, Readout, RecordAction, RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT,
     SelectionAnimations, SelectionMotion, Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP,
     TextMenuItem, TextTools, ToolbarKind, Tooltip, WordLines, WordRange, ZOOM_SLIDER_END,
-    access_keys, bar_appearing, bar_key_tips, capture_bar, cells_around, chip_tooltip,
-    color_picker_bar, color_picker_bar_for, command_row, command_row_dividers,
-    command_row_min_height, command_row_min_width, confirms_copy, conic_colour, crop_marks_reach,
-    crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow, flyout, flyout_offset,
-    flyout_opening, format_hex, format_rgb, glow_colour, hint_beside, hint_runs_width,
-    hint_text_width, lens, magnifier, markup_toolbar, markup_toolbar_with_pin, menu_keys,
-    paint_bar, paint_bar_with, paint_canvas, paint_chip, paint_chip_with, paint_command_row,
-    paint_crop, paint_flyout, paint_flyout_with, paint_key_tips, paint_magnifier,
-    paint_picture_edge, paint_text_layer, paint_text_layer_faded, paint_tooltip,
+    access_keys, appear_curves, appear_out_px, bar_appearing, bar_key_tips, capture_bar,
+    cells_around, chip_tooltip, color_picker_bar, color_picker_bar_for, command_row,
+    command_row_dividers, command_row_min_height, command_row_min_width, confirms_copy,
+    conic_colour, crop_marks_reach, crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow,
+    flyout, flyout_offset, flyout_opening, format_hex, format_rgb, glow_colour, hint_beside,
+    hint_runs_width, hint_text_width, lens, magnifier, markup_toolbar, markup_toolbar_with_pin,
+    menu_keys, paint_bar, paint_bar_with, paint_canvas, paint_chip, paint_chip_with,
+    paint_command_row, paint_crop, paint_flyout, paint_flyout_with, paint_key_tips,
+    paint_magnifier, paint_picture_edge, paint_text_layer, paint_text_layer_faded, paint_tooltip,
     paint_tooltip_tabular, paint_tooltip_with, place_qr_row, place_toolbar, position_text, qr_chip,
     quick_leave, selection_strip, text_menu, tooltip_above, tooltip_for,
 };
@@ -132,9 +132,9 @@ pub use flatten::{
 pub use overlay::{
     Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, MarkupView,
     OverlayView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts, dim_alpha, dim_bands,
-    footprint, motion_hash, paint_marks, paint_marks_parts, paint_overlay, paint_picture,
-    prepare_chips, prepare_flyout, prepare_overlay, prepare_overlay_with, prepare_toast,
-    scan_motion_hash, size_label_at, warm_marks, warm_up,
+    footprint, highlight_areas, motion_hash, paint_highlight, paint_marks, paint_marks_parts,
+    paint_overlay, paint_picture, prepare_chips, prepare_flyout, prepare_overlay,
+    prepare_overlay_with, prepare_toast, scan_motion_hash, size_label_at, warm_marks, warm_up,
 };
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 #[cfg(feature = "test-support")]
@@ -145,8 +145,8 @@ pub use pin_chrome::{
 };
 pub use pin_layer::PinLayer;
 pub use renderer::{
-    Backend, CompositorClock, Dot, DotOpacity, Image, Layers, MarksSet, PictureLayer, ReadBack,
-    Renderer, SwapSample, Target, pulse_opacity,
+    Backend, CompositorClock, Dot, DotOpacity, HighlightEntrance, Image, Layers, MarksSet,
+    PictureLayer, ReadBack, Renderer, SwapSample, Target, pulse_opacity,
 };
 
 /// Counts this thread's heap allocations, for unit tests that check a frame's work makes

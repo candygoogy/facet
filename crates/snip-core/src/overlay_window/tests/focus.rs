@@ -1156,3 +1156,56 @@ fn an_open_that_ends_at_once_gives_the_focus_back_to_the_program_it_opened_over(
         settle_frames(&mut overlay);
     }
 }
+
+thread_local! {
+    /// The window the test overlay is in front with, and the calls made to take or set
+    /// the focus.
+    static FRONT: Cell<isize> = const { Cell::new(0) };
+    static TAKES: Cell<u32> = const { Cell::new(0) };
+    static FOCUS_SETS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The helper's switch went through and the window is in front: its answer leaves the focus
+/// to the activation (no `SetFocus` on the UI thread) and the session has the focus; should
+/// the focus not come, the watch sets it. Without [`FOCUS_BY_ACTIVATION_VAR`] the answer
+/// takes it as before.
+#[test]
+fn the_helpers_answer_leaves_the_focus_to_the_activation() {
+    for by_activation in [true, false] {
+        let overlay = overlay_for_focus(Activation::Focused, false);
+        TAKES.set(0);
+        FOCUS_SETS.set(0);
+        let target = overlay.state.borrow().windows[0].hwnd;
+        FRONT.set(target.0 as isize);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.focus_by_activation = by_activation;
+            state.foreground = || FRONT.get();
+            state.take_foreground = |_| {
+                TAKES.set(TAKES.get() + 1);
+                true
+            };
+            state.set_focus = |_| FOCUS_SETS.set(FOCUS_SETS.get() + 1);
+            state.foreground_pending = Some(ForegroundPending {
+                generation: 7,
+                target,
+                shown_over: GAME,
+                since: Instant::now(),
+            });
+            state.on_foreground_done(7, true);
+            assert!(state.session.as_ref().unwrap().had_focus);
+        }
+        assert_eq!(
+            TAKES.get(),
+            u32::from(!by_activation),
+            "by activation: {by_activation}"
+        );
+        // The focus did not come (the test's `GetFocus` says none): the watch sets it.
+        overlay.state.borrow_mut().repair_focus();
+        assert_eq!(FOCUS_SETS.get(), 1);
+        // It came: nothing to do.
+        overlay.state.borrow_mut().focus_now = || FRONT.get();
+        overlay.state.borrow_mut().repair_focus();
+        assert_eq!(FOCUS_SETS.get(), 1);
+    }
+}

@@ -10,9 +10,12 @@ use snip_render::{
     LensView, MarkupView, Motion, OverlayView, Target, TextView, Tooltip, changed_parts, dim_bands,
     dim_for_theme, footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
 };
+use snip_render::{
+    HighlightEntrance, appear_curves, appear_out_px, highlight_areas, paint_highlight,
+};
 use snip_win::WinError;
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::extractor::{
     extraction_moving, extractor_view, notice_view, scan_glow_view, toast_view,
@@ -468,6 +471,13 @@ impl State {
                 now.saturating_duration_since(d.since) < PICKER_DIM_TIME + PICKER_BAND_MARGIN
             });
         let window_count = self.windows.len();
+        // The line coming in, on the compositor's highlight layers ([`super::Window::highlight`]):
+        // at the exit each keeps what it shows and fades with the marks.
+        let compositor_line = (!exiting && !picking && motion.marks.line_on_compositor)
+            .then(|| s.marks_motion.compositor_line())
+            .flatten();
+        let mut highlight_failed = false;
+        let scale = s.bar.scale_percent;
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.image.is_none() || !pick(w) {
                 continue;
@@ -841,6 +851,63 @@ impl State {
             // Coalesce any pending compositor property changes now that this window is
             // actually committing (deferred frames above left `commit_pending` untouched).
             let mut commit = std::mem::take(&mut w.commit_pending);
+            // The highlight layer follows the marks just presented (or already shown), in
+            // the same commit: it brings the line in when the marks leave it out, and goes
+            // when they take it back.
+            let wanted = if exiting {
+                w.highlight_shown
+            } else {
+                compositor_line.filter(|(r, _)| r.intersect(&origin).is_some())
+            };
+            if w.highlight_shown != wanted {
+                match wanted {
+                    Some((r, since)) => {
+                        let local = r.translate(-origin.left, -origin.top);
+                        let size = w.marks.target.size();
+                        match paint_highlight_layer(
+                            &self.renderer,
+                            w,
+                            local,
+                            size,
+                            (scale, dim, s.dark),
+                        ) {
+                            Ok(()) => {
+                                let (opacity, scale_x, scale_y) =
+                                    appear_curves(local, appear_out_px(scale));
+                                let entrance = HighlightEntrance {
+                                    centre: (
+                                        (local.left + local.right) as f32 / 2.0,
+                                        (local.top + local.bottom) as f32 / 2.0,
+                                    ),
+                                    opacity,
+                                    scale_x,
+                                    scale_y,
+                                    elapsed: Instant::now().saturating_duration_since(since),
+                                };
+                                w.stack.show_highlight(Some(&entrance))?;
+                                w.highlight_shown = wanted;
+                                // The highlight changed on screen, though the marks may not.
+                                highlight_painted = true;
+                            }
+                            Err(e) => {
+                                // The marks draw the line instead, from the next frame.
+                                warn!(
+                                    "overlay: the highlight layer failed, the marks draw the line: {e}"
+                                );
+                                highlight_failed = true;
+                                w.stack.hide_highlight()?;
+                                w.highlight_shown = None;
+                            }
+                        }
+                    }
+                    None => {
+                        w.stack.hide_highlight()?;
+                        w.highlight_shown = None;
+                        highlight_painted = true;
+                    }
+                }
+                commit = true;
+            }
             // The dim moves with the marks' frame just presented: committed right after it.
             if bands_due {
                 w.stack.set_bands(bands.as_ref())?;
@@ -908,6 +975,10 @@ impl State {
                         w.stack.fade_marks(&marks_curve)?;
                     } else {
                         w.stack.fade_marks(curve)?;
+                    }
+                    // A line on the highlight layer fades as the marks it stands in for.
+                    if w.highlight_shown.is_some() {
+                        w.stack.fade_highlight(curve)?;
                     }
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
@@ -998,6 +1069,12 @@ impl State {
                 if let Some(stretch) = stretch.filter(|_| latching) {
                     self.latch.margin.observe(stretch);
                 }
+            }
+        }
+        if highlight_failed {
+            s.marks_motion.set_compositor(false);
+            for w in &mut self.windows {
+                w.stale = true;
             }
         }
         if highlight_painted {
@@ -1295,4 +1372,41 @@ fn trace_kind(press: Press) -> TraceKind {
         Press::Markup => TraceKind::Markup,
         Press::Controls | Press::Swallowed | Press::Chip(_) => TraceKind::Other,
     }
+}
+
+/// Paints the line over `window` (window pixels) at its final look into `w`'s highlight
+/// layer, made the first time, in the parts it covers alone; the layer keeps no memory for
+/// the rest. `look` is the bar's scale, the dim and the theme.
+fn paint_highlight_layer(
+    renderer: &snip_render::Renderer,
+    w: &mut Window,
+    window: Rect,
+    size: snip_geometry::Size,
+    look: (u32, f32, bool),
+) -> Result<(), WinError> {
+    let (scale, dim, dark) = look;
+    if w.highlight.is_none() {
+        w.highlight = Some(renderer.highlight_target(&w.stack)?);
+    }
+    let Some(target) = w.highlight.as_mut() else {
+        return Ok(());
+    };
+    let bounds = Rect {
+        left: 0,
+        top: 0,
+        right: size.w as i32,
+        bottom: size.h as i32,
+    };
+    let areas: Vec<Rect> = highlight_areas(window, scale)
+        .into_iter()
+        .filter_map(|a| a.intersect(&bounds))
+        .filter(|a| !a.is_empty())
+        .collect();
+    for a in &areas {
+        let mut p = target.begin_area(*a)?;
+        p.clear([0, 0, 0, 0]);
+        paint_highlight(&mut p, window, scale, dim, dark);
+        p.finish()?;
+    }
+    target.trim_surface(&areas)
 }

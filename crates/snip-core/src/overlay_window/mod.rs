@@ -301,15 +301,18 @@ impl FirstFrame {
 /// never lost.
 pub const FG_THREAD_VAR: &str = "SNIP_FG_THREAD";
 
-/// During the entrance, a turn of the loop woken by a frame signal paints the overlay's
-/// animation frame (the highlight coming in, the bars' own) before the messages waiting,
-/// unless input waits ([`State::entrance_paints_first`]): those messages (the foreground
-/// switch's answer and the activation it brings, the bars' warm-up, zones coming in, the
-/// hidden-window scan, timers) only made that frame late, as they made a drag's frames late
-/// before [`paints_first`]. This environment variable set to `0` (`off`, `false`) handles
-/// them first as before; read once, as the overlay is made. Removed after the user's
-/// `xtask smooth` compares both.
-pub const ENTRANCE_FIRST_VAR: &str = "SNIP_ENTRANCE_FIRST";
+/// When the foreground helper's switch went through ([`FG_THREAD_VAR`]), its answer
+/// ([`State::on_foreground_done`]) no longer calls `SetFocus` on the UI thread: the window is
+/// in front, and the activation Windows sends it (`WM_ACTIVATE`, answered by
+/// `DefWindowProcW`) gives it the focus by itself. The answer's `SetFocus` ran that
+/// activation inside it, 6 to 8 ms on the UI thread right after the first frame (`xtask
+/// smooth` 2026-12-11: `WM_APP+0x48` 6.2 to 8.1 ms in the first gap, the activation's own
+/// messages 1.5 ms of it), where the activation by itself took 1.3 to 2.9 ms. Should the
+/// focus not have come by the watch's next look, the watch sets it
+/// ([`State::repair_focus`]). This environment variable set to `0` (`off`, `false`) calls
+/// `SetFocus` in the answer as before; read once, as the overlay is made. Removed after the
+/// user's screen check.
+pub const FOCUS_BY_ACTIVATION_VAR: &str = "SNIP_FOCUS_BY_ACTIVATION";
 
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
@@ -642,6 +645,14 @@ struct Window {
     /// When the compositor's fade of the dim (the entrance's, or the exit's) started on this
     /// window; `None` while none runs.
     fade: Option<Instant>,
+    /// The highlight layer's target ([`snip_render::Renderer::highlight_target`]), made the
+    /// first time a line comes in: painted once at its final look, the compositor fades it in
+    /// and closes it in by itself ([`snip_render::SelectionAnimations::set_compositor`]);
+    /// anything else the selection shows takes the line back into the marks where it got to.
+    highlight: Option<Target>,
+    /// The line the highlight layer shows now (the window, in virtual-screen pixels, and
+    /// when it began coming in); `None` while the layer shows nothing.
+    highlight_shown: Option<(Rect, Instant)>,
     /// The marks are held at 0 until a frame is presented while the window is shown: its
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
@@ -739,6 +750,8 @@ impl Window {
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
     fn forget_marks(&mut self) {
+        // The highlight layer is painted again too (a theme's change).
+        self.highlight_shown = None;
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
@@ -1938,8 +1951,12 @@ struct State {
     /// After an early first frame the foreground is taken on a helper thread
     /// ([`FG_THREAD_VAR`]).
     fg_thread: bool,
-    /// The entrance's frames go before the messages waiting ([`ENTRANCE_FIRST_VAR`]).
-    entrance_first: bool,
+    /// The helper's switch done, the activation gives the focus ([`FOCUS_BY_ACTIVATION_VAR`]).
+    focus_by_activation: bool,
+    /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
+    focus_now: fn() -> isize,
+    /// Sets the keyboard focus on one of the overlay's windows (`SetFocus`; tests replace it).
+    set_focus: fn(isize),
     /// Whether input (keys, buttons, moves, raw input) waits in this thread's queue (tests
     /// replace it).
     input_waiting: fn() -> bool,
@@ -2240,9 +2257,11 @@ impl Overlay {
             show_steps: None,
             first_frame: FirstFrame::from_env(),
             fg_thread: crate::warm::switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
-            entrance_first: crate::warm::switch_on(
-                std::env::var(ENTRANCE_FIRST_VAR).ok().as_deref(),
+            focus_by_activation: crate::warm::switch_on(
+                std::env::var(FOCUS_BY_ACTIVATION_VAR).ok().as_deref(),
             ),
+            focus_now,
+            set_focus,
             input_waiting,
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
             foreground_pending: None,
@@ -3139,6 +3158,22 @@ impl Overlay {
 /// Whether input (keys, buttons, moves, raw input) waits in this thread's queue: the high
 /// word of `GetQueueStatus` (the types in the queue now). The loop's waits use
 /// `MWMO_INPUTAVAILABLE`, so the "new input" state this call clears changes none of them.
+/// The window with the keyboard focus on this thread, 0 for none.
+fn focus_now() -> isize {
+    // SAFETY: a plain query of this thread's focus.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() }.0 as isize
+}
+
+/// Gives the keyboard focus to `hwnd`, a window of this thread.
+fn set_focus(hwnd: isize) {
+    // SAFETY: a plain call; a window of another thread or a gone one makes it fail harmlessly.
+    let _ = unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(HWND(
+            hwnd as *mut core::ffi::c_void,
+        )))
+    };
+}
+
 fn input_waiting() -> bool {
     // SAFETY: a plain query of this thread's queue.
     let status = unsafe { GetQueueStatus(QS_INPUT) };
@@ -3426,6 +3461,8 @@ impl State {
                 backdrop: Backdrop::new(DIM_DARK_CENTER),
                 stale: false,
                 fade: None,
+                highlight: None,
+                highlight_shown: None,
                 veiled: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
@@ -3887,7 +3924,13 @@ impl State {
             },
             animations: animating,
             motion: BarAnimations::new(animating),
-            marks_motion: SelectionAnimations::new(animating),
+            marks_motion: {
+                let mut m = SelectionAnimations::new(animating);
+                // A line coming in is the compositor's to bring in and hold: a still
+                // pointer asks for no frame meanwhile ([`Window::highlight`]).
+                m.set_compositor(true);
+                m
+            },
             marks_lead,
             last_marks_at: None,
             flyout_looks: FlyoutLooks::new(animating),
@@ -4641,6 +4684,24 @@ impl State {
             return;
         }
         self.focus_moved((self.foreground)(), true);
+        self.repair_focus();
+    }
+
+    /// A focused session whose window is in front but without the keyboard focus (the
+    /// activation that should have brought it did not, [`FOCUS_BY_ACTIVATION_VAR`]): the focus
+    /// goes to that window, as the helper's answer once did at once.
+    fn repair_focus(&mut self) {
+        let Some(s) = &self.session else { return };
+        if s.activation != Activation::Focused || !s.had_focus || self.foreground_pending.is_some()
+        {
+            return;
+        }
+        let front = (self.foreground)();
+        let ours = |h: isize| self.windows.iter().any(|w| w.hwnd.0 as isize == h);
+        if front != 0 && ours(front) && !ours((self.focus_now)()) {
+            info!("overlay: the focus had not come with the activation; set it");
+            (self.set_focus)(front);
+        }
     }
 
     /// The foreground window is `foreground` now (0 for none): [`watch_step`] says what the
@@ -4897,7 +4958,10 @@ impl State {
         {
             return;
         }
-        let had_focus = (self.take_foreground)(p.target.0 as isize);
+        // In front already: the activation on its way gives the focus ([`FOCUS_BY_ACTIVATION_VAR`]).
+        let in_front =
+            set && self.focus_by_activation && (self.foreground)() == p.target.0 as isize;
+        let had_focus = in_front || (self.take_foreground)(p.target.0 as isize);
         if had_focus {
             (self.free_clip)();
         }
@@ -5474,9 +5538,16 @@ impl State {
     /// area than ongoing spring ticks, so they must paint immediately with the full refresh
     /// interval of headroom rather than waiting until [`HOVER_LATCH_MARGIN`] before vblank.
     fn hover_latches(&self) -> bool {
-        self.hover_watch.is_some()
+        // Only once the pointer has moved: a frame held for a newer position of a still
+        // pointer (as when the overlay appears under it and the highlight comes in) gains
+        // nothing, and painting 2 ms before the compositor's frame made the entrance's
+        // frames miss refreshes (`xtask smooth` 2026-12-11: signal to paint 2.5 ms, a missed
+        // refresh in 38 of 49 entrances). Not during the entrance either: the compositor,
+        // fading the dim in, takes a frame earlier than 2 ms before its own.
+        self.hover_watch.as_ref().is_some_and(PointerWatch::moved)
             && self.session.as_ref().is_some_and(|s| {
-                s.press.is_none()
+                !matches!(s.stage, Stage::Entering { .. })
+                    && s.press.is_none()
                     && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
                     && !s.is_picker()
                     && s.highlight_shown == Some(s.selection.hover_rect())
@@ -6031,6 +6102,7 @@ impl State {
             }
         }
         self.move_at = Some(now);
+        let before = self.session.as_ref().and_then(|s| s.last_pointer);
         let read = (!button_down && self.hovering())
             .then(|| (self.pointer_now)())
             .flatten();
@@ -6041,7 +6113,7 @@ impl State {
         match (&mut self.hover_watch, watch) {
             (_, false) => self.hover_watch = None,
             (Some(watch), true) => watch.message(p, now),
-            (None, true) => self.hover_watch = Some(PointerWatch::new(p, now)),
+            (None, true) => self.hover_watch = Some(PointerWatch::after(before, p, now)),
         }
     }
 
@@ -6060,15 +6132,17 @@ impl State {
         self.hover_watch.is_some() && self.hovering()
     }
 
-    /// Whether the entrance's next frame goes before the messages waiting
-    /// ([`ENTRANCE_FIRST_VAR`]): the dim rises, a window needs a frame for an animation and
-    /// no input waits (input first, so its frame shows it, as at other times).
+    /// Whether the entrance's next frame goes before the messages waiting: the dim rises,
+    /// a window needs a frame for an animation and no input waits (input first, so its
+    /// frame shows it, as at other times). Those messages (the foreground switch's answer
+    /// and the activation it brings, the bars' warm-up, zones coming in, the hidden-window
+    /// scan, timers) only made that frame late, as they made a drag's frames late before
+    /// [`paints_first`] (`xtask smooth` 2026-12-11: entrances with a gap over 6.5 ms 34 and
+    /// 28 of 49 this way, 32 and 36 without).
     fn entrance_paints_first(&self) -> bool {
-        self.entrance_first
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }))
+        self.session
+            .as_ref()
+            .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }))
             && self.windows.iter().any(|w| w.stale && w.image.is_some())
             && !(self.input_waiting)()
     }

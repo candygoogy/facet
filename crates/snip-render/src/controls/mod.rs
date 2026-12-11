@@ -93,6 +93,7 @@ pub use magnifier::{
 };
 pub use marks_motion::{
     MARKS_FADE, MARKS_GROW, MarksGhost, SelectionAnimations, SelectionMotion, Spring,
+    appear_curves, appear_out_px,
 };
 pub use menu::{BarResponse, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{

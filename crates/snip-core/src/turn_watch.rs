@@ -66,6 +66,17 @@ impl Activity {
     pub(crate) fn message(&mut self, key: u32, time: Duration) {
         self.procs = self.procs.saturating_add(time);
         self.messages = self.messages.saturating_add(1);
+        self.kind(key, time);
+    }
+
+    /// Counts a message handled inside another (sent while it was handled, such as the
+    /// focus's and the input method's inside an activation) among the kinds only: its
+    /// time is in the outer one's already.
+    pub(crate) fn nested(&mut self, key: u32, time: Duration) {
+        self.kind(key, time);
+    }
+
+    fn kind(&mut self, key: u32, time: Duration) {
         let slot = match self.kinds.iter().position(|k| k.count > 0 && k.key == key) {
             Some(i) => i,
             None => match self.kinds.iter().position(|k| k.count == 0) {
@@ -181,19 +192,24 @@ pub(crate) fn drain_ends(began: Option<Instant>) {
     }
 }
 
-/// The overlay's window procedure is entered: when, for the outermost call while counting.
-pub(crate) fn proc_enters() -> Option<Instant> {
+/// The overlay's window procedure is entered: when, while counting, and whether this is
+/// the outermost call (not one sent while another is handled).
+pub(crate) fn proc_enters() -> Option<(Instant, bool)> {
     let depth = DEPTH.get();
     DEPTH.set(depth.saturating_add(1));
-    (depth == 0 && on()).then(Instant::now)
+    on().then(|| (Instant::now(), depth == 0))
 }
 
 /// The window procedure [`proc_enters`] entered returns, having handled `msg` with `wp`.
-pub(crate) fn proc_leaves(entered: Option<Instant>, msg: u32, wp: usize) {
+pub(crate) fn proc_leaves(entered: Option<(Instant, bool)>, msg: u32, wp: usize) {
     DEPTH.set(DEPTH.get().saturating_sub(1));
-    if let Some(e) = entered {
+    if let Some((e, outermost)) = entered {
         let time = e.elapsed();
-        add(|a| a.message(key(msg, wp), time));
+        if outermost {
+            add(|a| a.message(key(msg, wp), time));
+        } else {
+            add(|a| a.nested(key(msg, wp), time));
+        }
     }
 }
 
@@ -275,12 +291,22 @@ mod tests {
         start();
         let outer = proc_enters();
         let inner = proc_enters();
-        assert!(inner.is_none());
+        assert!(inner.is_some_and(|(_, outermost)| !outermost));
         proc_leaves(inner, WM_SETFOCUS, 0);
         proc_leaves(outer, WM_TIMER, 7);
         let a = peek();
+        // The nested message is among the kinds, its time in the outer one's alone.
         assert_eq!(a.messages, 1);
-        assert_eq!(name(a.kinds[0].key), "WM_TIMER#7");
+        assert_eq!(
+            a.procs,
+            a.kinds
+                .iter()
+                .find(|k| k.key != WM_SETFOCUS && k.count > 0)
+                .unwrap()
+                .time
+        );
+        assert!(a.kinds_text().contains("WM_TIMER#7*1"));
+        assert!(a.kinds_text().contains("WM_SETFOCUS*1"));
         reset();
         assert_eq!(peek(), Activity::ZERO);
         stop();

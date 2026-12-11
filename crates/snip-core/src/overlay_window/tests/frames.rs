@@ -763,10 +763,14 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
         },
     ];
     overlay.show(frozen, windows, Mode::Window, true).unwrap();
+    marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
     overlay.state.borrow_mut().paint().unwrap();
+    // Not while the dim rises: frames then go at their signal.
+    assert!(!overlay.state.borrow().hover_latches());
+    end_fades(&mut overlay);
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
@@ -831,10 +835,12 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     overlay
         .show(frozen, side_by_side, Mode::Window, true)
         .unwrap();
+    marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
     overlay.state.borrow_mut().paint().unwrap();
+    end_fades(&mut overlay);
     // Arm an active hover latch on window 0, as `on_frame` does when a frame signal arrives
     // during an ongoing hover-spring animation on the same window.
     {

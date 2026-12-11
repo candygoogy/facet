@@ -124,6 +124,15 @@ fn step_in(
     (s, asked)
 }
 
+/// The marks draw a highlight coming in frame by frame, as without its layer (the fallback
+/// when the layer fails), for tests of those frames.
+fn marks_draw_the_highlight(overlay: &Overlay) {
+    let mut state = overlay.state.borrow_mut();
+    if let Some(s) = state.session.as_mut() {
+        s.marks_motion.set_compositor(false);
+    }
+}
+
 fn region() -> Region {
     Region::Rect(AT)
 }
@@ -238,6 +247,9 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.take_foreground_on_helper = |_, _, _| false;
     // Nor the thread's real queue: no input waits unless a test says so.
     state.input_waiting = || false;
+    // Nor the thread's real focus.
+    state.focus_now = || 0;
+    state.set_focus = |_| {};
     state.restore_foreground = |_| {};
     state.hand_back = |_, _| {};
     state.free_clip = || {};

@@ -599,6 +599,81 @@ fn bands_around(monitor: Rect, hole: Option<Rect>) -> [Rect; 4] {
     ]
 }
 
+/// The line over the window under the pointer, `window`, at its final look, with its
+/// shadow, as the marks paint it once it has come in (at `scale_percent`, over a dim of
+/// `dim`, `dark` the theme's): for the compositor's highlight layer
+/// ([`crate::Layers::show_highlight`]), which brings it in by itself. Only inside
+/// [`highlight_areas`].
+pub fn paint_highlight(
+    p: &mut Painter<'_>,
+    window: Rect,
+    scale_percent: u32,
+    dim: f32,
+    dark: bool,
+) {
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    let marks = Marks {
+        width: px(OUTLINE_DIP).max(1.0),
+        halo: px(HALO_DIP).max(1.0),
+        dashes: OUTLINE_DASHES,
+    };
+    let shadow_opacity = if dim > 0.0 {
+        (dim / dim_for_theme(dark)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if shadow_opacity > 0.0 {
+        p.glow_around_rect(
+            window,
+            dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent),
+            &CUTOUT_SHADOW_STOPS,
+            DIM_RGB,
+            shadow_opacity,
+        );
+    }
+    let look = Outline {
+        gap: 0.0,
+        step: 0.0,
+        opacity: 1.0,
+    };
+    marks.outline(p, inset(RectF::from(window), marks.width / 2.0), look);
+}
+
+/// Where [`paint_highlight`] paints for `window`: four bands along its edges (its line, the
+/// line's dark edge and its shadow), or one rectangle when the window is too small to have
+/// an inside left; for painting and keeping only those parts of a surface.
+pub fn highlight_areas(window: Rect, scale_percent: u32) -> Vec<Rect> {
+    let out = marks_reach(scale_percent).max(dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent)) + 2;
+    let inner = marks_inner_reach(scale_percent) + 2;
+    let all = grow_px(window, out);
+    let hole = grow_px(window, -inner);
+    if hole.is_empty() {
+        return vec![all];
+    }
+    vec![
+        Rect {
+            bottom: hole.top,
+            ..all
+        },
+        Rect {
+            top: hole.bottom,
+            ..all
+        },
+        Rect {
+            top: hole.top,
+            bottom: hole.bottom,
+            right: hole.left,
+            ..all
+        },
+        Rect {
+            top: hole.top,
+            bottom: hole.bottom,
+            left: hole.right,
+            ..all
+        },
+    ]
+}
+
 /// The top layer of one monitor's overlay window, transparent but for what lies over the
 /// dim: the selection's marks, the size label, the Window-mode message and the bars (whose
 /// acrylic still shows the frozen picture dimmed by `view.dim` around the hole). The dim of
@@ -939,6 +1014,8 @@ fn paint_overlay_in(
             }
             marks.rect(p, inset(RectF::from(*r), marks.width / 2.0));
         }
+        // Coming in, the line is on the compositor's highlight layer ([`paint_highlight`]).
+        Shape::Window(_) if moving.line_on_compositor => {}
         // Pointing at a window: a solid line, flying with the light.
         Shape::Window(r) => {
             let fade = moving.line_fade.unwrap_or(1.0);
@@ -2667,6 +2744,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
             handles: *handles,
             line: *rect,
         },
+        Shape::Window(_) if moving.line_on_compositor => Mark::None,
         Shape::Window(rect) => Mark::Rect {
             rect: *rect,
             handles: false,
