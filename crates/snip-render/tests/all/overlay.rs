@@ -1892,7 +1892,10 @@ fn the_prefix_warm_up_paints_the_bars_first_frame_unseen_with_the_windows_backdr
     // The same frame as without the warm-up: nothing of the grey picture is kept.
     let cold = Backdrop::new(0.6);
     let v = view(&selection, &bar, &monitor, &cold, None);
-    assert_eq!(first.bgra, paint(&r, v.monitor, |p| paint_marks(p, &image, &v)).bgra);
+    assert_eq!(
+        first.bgra,
+        paint(&r, v.monitor, |p| paint_marks(p, &image, &v)).bgra
+    );
 }
 
 #[test]

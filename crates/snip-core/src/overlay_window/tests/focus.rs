@@ -892,7 +892,9 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
 /// A confirmed screenshot gives the foreground back to the program it opened over at once,
 /// from the helper thread ([`hand_back`]), non-activating and click-through while it fades;
 /// with `SNIP_KEEP_FG=1` (`keep_foreground`) it only goes click-through and lets
-/// `ShowWindow(SW_HIDE)` return the foreground when the fade ends, as before.
+/// `ShowWindow(SW_HIDE)` return the foreground when the fade ends, as before. When the
+/// helper skipped the hand-back (the foreground is still the overlay's at the fade's end),
+/// the hide gives it back itself.
 #[test]
 fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -903,6 +905,7 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
         static FG: Cell<isize> = const { Cell::new(0) };
         static RESTORED: Cell<isize> = const { Cell::new(0) };
         static HANDED: RefCell<Option<(isize, Vec<isize>)>> = const { RefCell::new(None) };
+        static HELPER_HANDS: Cell<bool> = const { Cell::new(true) };
     }
     fn current_fg() -> isize {
         FG.get()
@@ -916,10 +919,14 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
         FG.set(hwnd);
     }
     fn record_hand_back(target: isize, ours: Vec<isize>) {
+        if HELPER_HANDS.get() {
+            FG.set(target);
+        }
         HANDED.set(Some((target, ours)));
     }
 
-    for keep in [false, true] {
+    for (keep, helper_hands) in [(false, true), (false, false), (true, false)] {
+        HELPER_HANDS.set(helper_hands);
         let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
         {
             let mut state = overlay.state.borrow_mut();
@@ -977,9 +984,15 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             "keep={keep}: no synchronous SetForegroundWindow on the UI thread"
         );
 
-        // The fade's end gives nothing back a second time and clears the styles.
+        // The fade's end gives it back only if the helper did not (never a second time),
+        // and clears the styles.
         overlay.end_exit();
-        assert_eq!(RESTORED.get(), 0, "keep={keep}");
+        let skipped = !keep && !helper_hands;
+        assert_eq!(
+            RESTORED.get(),
+            if skipped { GAME } else { 0 },
+            "keep={keep} helper_hands={helper_hands}"
+        );
         assert_eq!(HANDED.take(), None, "keep={keep}");
         // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
         let hidden_style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };

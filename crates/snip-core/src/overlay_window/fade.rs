@@ -425,7 +425,7 @@ impl State {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, true, true);
             }
-            self.hand_back_if_ours(&mut session);
+            self.hand_back_if_ours(&session);
         } else {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, false, true);
@@ -464,9 +464,13 @@ impl State {
     /// A confirm's [`State::restore_foreground_if_ours`]: when this session took the focus
     /// and the foreground is still on one of the overlay's windows, the helper thread gives
     /// it back to `session.shown_over` ([`super::hand_back`]), checking that again first.
-    /// `shown_over` is cleared either way, so the hide never gives it back a second time.
-    fn hand_back_if_ours(&self, session: &mut Session) {
-        let target = std::mem::take(&mut session.shown_over);
+    /// `shown_over` stays: if the helper skipped it (a topmost or minimised window, no
+    /// foreground for a moment, no helper) or has not got to it yet, the foreground is
+    /// still the overlay's when it hides, and the hide gives it back
+    /// ([`State::restore_foreground_if_ours`]); once handed back, it is not ours and the
+    /// hide leaves it.
+    fn hand_back_if_ours(&self, session: &Session) {
+        let target = session.shown_over;
         if session.activation != Activation::Focused && !session.had_focus {
             return;
         }
