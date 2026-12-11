@@ -4114,7 +4114,10 @@ impl App {
             .is_some_and(|(shown, _)| *shown == id)
         {
             self.clip_card = None;
-            self.preview = None;
+            // A click: the card plays its leave and lets its window go by itself.
+            if !self.preview.as_ref().is_some_and(Preview::is_open) {
+                self.preview = None;
+            }
         }
         let click = match action {
             PreviewAction::Open => Click::Clip,
@@ -5627,9 +5630,10 @@ impl App {
             return;
         };
         last.preview_open = false;
-        // The capture's card has ended. A recording's card shown since (it took the card's
-        // place, as each card shows alone) stays.
-        if self.clip_card.is_none() {
+        // The capture's card has ended; a clicked one plays its leave and lets its window go
+        // by itself. A recording's card shown since (it took the card's place, as each card
+        // shows alone) stays.
+        if self.clip_card.is_none() && !self.preview.as_ref().is_some_and(Preview::is_open) {
             self.preview = None;
         }
         match action {

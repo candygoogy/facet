@@ -5,8 +5,9 @@
 //! keyboard focus.
 //! It rises 12 DIPs over 250 ms on decelerate while fading in over 167 ms, as the toast
 //! enters ([`snip_render::window::transient::CARD_MOTION`]), stays `seconds` and for as
-//! long as the pointer is over it, then fades out while dropping 8 DIPs over 167 ms. With
-//! Windows' "Animation effects" off it appears and goes at once.
+//! long as the pointer is over it, then fades out while dropping 8 DIPs over 167 ms. A click
+//! reports its action at once and plays the same leave, the pointer going through the card
+//! meanwhile ([`clicked`]). With Windows' "Animation effects" off it appears and goes at once.
 //!
 //! Its content is painted once when it shows, again when the picture arrives and on hover
 //! and press (its buttons blend over 83 ms, [`PreviewLooks`]), each time at the next frame;
@@ -128,6 +129,9 @@ struct Inner {
     voice: CardVoice,
     /// The icon button's tooltip.
     tip: CardTip,
+    /// The pointer goes through the window for its leave ([`leave_now`]); taken back when
+    /// the card lets the window go.
+    through: bool,
 }
 
 /// The tooltip of the icon button the pointer rests on (the recording card's folder): it
@@ -212,7 +216,8 @@ struct Shared {
     slot: HostSlot,
     /// The window, until the card ends.
     hwnd: Cell<Option<HWND>>,
-    /// The action has been reported, or the handle dropped: nothing more is reported.
+    /// The action has been reported, or the handle dropped: nothing more is reported. A
+    /// card clicked keeps its window for its leave meanwhile ([`clicked`]).
     done: Cell<bool>,
 }
 
@@ -243,9 +248,9 @@ impl Preview {
     /// primary monitor, for `seconds` plus the time the pointer is over it. `auto_save`
     /// tells whether auto-save was on for this capture.
     ///
-    /// `on_action` is called exactly once, on this thread, after the window is gone: with
-    /// the action of a click (the close button gives `Dismissed`), or with `Dismissed`
-    /// when the card timed out. "Mark up" and a click on the rest of the card
+    /// `on_action` is called exactly once, on this thread: with the action of a click (the
+    /// close button gives `Dismissed`) at once, the card then leaving, or with `Dismissed`
+    /// once the card has left after its stay. "Mark up" and a click on the rest of the card
     /// give `Open`. `renderer` makes the window's target; the
     /// card does not keep it ([`Preview::on_frame`] lends it again for the picture). The
     /// window is the one waiting in `slot`, or a new one; it goes back there when the card
@@ -421,6 +426,7 @@ impl Preview {
                 pacing: animate.then(FramePacing::default),
                 voice: CardVoice::default(),
                 tip: CardTip::new(animate),
+                through: false,
             }),
             on_action,
             slot: Rc::clone(slot),
@@ -544,6 +550,7 @@ impl Preview {
                 pacing: None,
                 voice: CardVoice::default(),
                 tip: CardTip::new(animate),
+                through: false,
             }),
             on_action,
             slot: Rc::clone(slot),
@@ -630,9 +637,8 @@ impl Preview {
     /// empty without one, then wait a short while); `None` when it is still. Wait on them
     /// with the message queue, then call [`Preview::on_frame`].
     pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
-        if self.shared.done.get() || self.shared.hwnd.get().is_none() {
-            return None;
-        }
+        // Reported but still attached: a clicked card's leave.
+        self.shared.hwnd.get()?;
         let inner = self.shared.inner.try_borrow().ok()?;
         needs_frame(&inner).then(transient::request_frame)
     }
@@ -645,7 +651,7 @@ impl Preview {
         let Some(hwnd) = self.shared.hwnd.get() else {
             return;
         };
-        if self.shared.done.get() || !transient::is_frame(signalled) {
+        if !transient::is_frame(signalled) {
             return;
         }
         let finished = {
@@ -808,11 +814,12 @@ fn release(shared: &Shared) -> Option<(Host, bool)> {
         let _ = KillTimer(Some(hwnd), TIMER_STAY);
         let _ = KillTimer(Some(hwnd), TIMER_TIP);
     }
-    let taken = shared
-        .inner
-        .try_borrow_mut()
-        .ok()
-        .and_then(|mut inner| inner.host.take().map(|h| (h, inner.broken)));
+    let taken = shared.inner.try_borrow_mut().ok().and_then(|mut inner| {
+        if std::mem::take(&mut inner.through) {
+            transient::set_click_through(hwnd, false);
+        }
+        inner.host.take().map(|h| (h, inner.broken))
+    });
     // SAFETY: our window, on this thread. The pointer, if set, came from `Rc::into_raw` in
     // `Preview::show`; clearing it first means it is taken back exactly once.
     unsafe {
@@ -954,8 +961,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         Rc::from_raw(raw)
     };
     let (result, finished) = handle(&shared, hwnd, msg, wp, lp);
-    if let Some(action) = finished {
-        finish(&shared, action);
+    match finished {
+        Some(action) if msg == WM_LBUTTONUP => clicked(&shared, action),
+        Some(action) => finish(&shared, action),
+        None => {}
     }
     match result {
         Some(r) => r,
@@ -1305,14 +1314,58 @@ fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<Pr
     ended
 }
 
-// Ends the card: hides the window (see [`detach`]), then reports `action`, once. No
-/// borrow of the state may be held.
+/// Ends the card: hides the window (see [`detach`]), then reports `action` unless an
+/// action was reported already (a clicked card's leave has ended). No borrow of the state
+/// may be held.
 fn finish(shared: &Shared, action: PreviewAction) {
+    let reported = shared.done.replace(true);
+    detach(shared);
+    if !reported {
+        (shared.on_action)(action);
+    }
+}
+
+/// A click ends the card with `action`: reported at once (the editor must not wait for the
+/// card), while the card plays its own leave ([`leave_now`]) and then lets its window go
+/// with nothing more reported ([`finish`]). At once without a leave. No borrow of the state
+/// may be held.
+fn clicked(shared: &Shared, action: PreviewAction) {
     if shared.done.replace(true) {
         return;
     }
-    detach(shared);
+    if !leave_now(shared) {
+        detach(shared);
+    }
     (shared.on_action)(action);
+}
+
+/// Starts the card's leave ([`CARD_MOTION`]) from where it is now, the pointer going through
+/// it from now on, so no hover brings it back; its stay and tooltip end. False, starting
+/// nothing, when it should go at once instead: Windows' "Animation effects" are off, or it
+/// has no window.
+fn leave_now(shared: &Shared) -> bool {
+    let Some(hwnd) = shared.hwnd.get() else {
+        return false;
+    };
+    let Ok(mut inner) = shared.inner.try_borrow_mut() else {
+        return false;
+    };
+    if !inner.animate {
+        return false;
+    }
+    // SAFETY: our window and its timer, on this thread.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_STAY) };
+    hide_tip(&mut inner, hwnd);
+    transient::click_through(hwnd);
+    inner.through = true;
+    if !matches!(inner.phase, Phase::Leaving { .. }) {
+        inner.phase = Phase::Leaving {
+            start: Instant::now(),
+            from_opacity: inner.opacity,
+            from_offset: inner.offset,
+        };
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1446,6 +1499,145 @@ mod tests {
         // SAFETY: plain query of our own window.
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
         assert!(got.borrow().is_empty(), "the old card reports nothing");
+    }
+
+    /// A card on a hidden window of its class, never shown, with no swap chain (it paints
+    /// nothing), its actions collected; at rest, or with `animate` false as with Windows'
+    /// "Animation effects" off. Destroy the window after.
+    fn hidden_card(animate: bool) -> (Rc<Shared>, Rc<RefCell<Vec<PreviewAction>>>) {
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 360,
+            bottom: 300,
+        };
+        let hwnd = transient::create_window(CLASS, NAME, Some(wndproc), rect, 0.0).unwrap();
+        let note = PreviewNote::None;
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&got);
+        let shared = Rc::new(Shared {
+            inner: RefCell::new(Inner {
+                host: None,
+                broken: false,
+                thumb: None,
+                coming: None,
+                arrived: None,
+                stale: false,
+                deferred: 0,
+                layout: preview_layout(rect, 100, &note),
+                note,
+                auto_save: false,
+                dark: false,
+                accent: [0; 4],
+                surface: snip_render::Surface::Solid,
+                origin: Point { x: 0, y: 0 },
+                scale: 100,
+                offset: 0.0,
+                opacity: 1.0,
+                placed: Placement { alpha: 255, y: 0 },
+                phase: Phase::Shown,
+                animate,
+                stay: Duration::from_secs(4),
+                hovered: true,
+                hover: None,
+                pressed: None,
+                looks: PreviewLooks::default(),
+                looks_moving: false,
+                replacing: None,
+                pacing: None,
+                voice: CardVoice::default(),
+                tip: CardTip::new(animate),
+                through: false,
+            }),
+            on_action: Box::new(move |a| sink.borrow_mut().push(a)),
+            slot: HostSlot::default(),
+            hwnd: Cell::new(Some(hwnd)),
+            done: Cell::new(false),
+        });
+        (shared, got)
+    }
+
+    /// Whether the pointer goes through `hwnd`.
+    fn goes_through(hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_TRANSPARENT};
+        // SAFETY: a plain query of our window.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        style & WS_EX_TRANSPARENT.0 as isize != 0
+    }
+
+    /// The card's phase as if it had begun `ago`.
+    fn began(shared: &Shared, ago: Duration) {
+        let mut inner = shared.inner.borrow_mut();
+        let start = Instant::now().checked_sub(ago).unwrap();
+        inner.phase = match inner.phase {
+            Phase::Entering {
+                from_opacity,
+                from_offset,
+                ..
+            } => Phase::Entering {
+                start,
+                from_opacity,
+                from_offset,
+            },
+            Phase::Leaving {
+                from_opacity,
+                from_offset,
+                ..
+            } => Phase::Leaving {
+                start,
+                from_opacity,
+                from_offset,
+            },
+            Phase::Shown => Phase::Shown,
+        };
+    }
+
+    /// A click on the card reports its action at once and the card then plays its own
+    /// leave, the pointer going through it; the leave's end lets the window go and reports
+    /// no second `Dismissed`. Without "Animation effects" it goes at once.
+    #[test]
+    fn a_click_reports_at_once_then_the_card_plays_its_leave() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let (shared, got) = hidden_card(true);
+        let hwnd = shared.hwnd.get().unwrap();
+        let preview = Preview {
+            shared: Rc::clone(&shared),
+        };
+        clicked(&shared, PreviewAction::Open);
+        assert_eq!(*got.borrow(), vec![PreviewAction::Open]);
+        assert!(matches!(
+            shared.inner.borrow().phase,
+            Phase::Leaving { from_opacity, .. } if from_opacity == 1.0
+        ));
+        assert!(goes_through(hwnd));
+        assert!(preview.is_open());
+        assert!(preview.frame_waits().is_some(), "its leave needs frames");
+        preview.on_frame(None, None);
+        assert!(preview.is_open(), "still leaving");
+        began(&shared, CARD_MOTION.leave);
+        preview.on_frame(None, None);
+        assert!(!preview.is_open());
+        assert!(
+            !goes_through(hwnd),
+            "takes the pointer again for the next card"
+        );
+        assert_eq!(
+            *got.borrow(),
+            vec![PreviewAction::Open],
+            "no second Dismissed"
+        );
+        drop(preview);
+        // SAFETY: our window, on this thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+
+        let (shared, got) = hidden_card(false);
+        let hwnd = shared.hwnd.get().unwrap();
+        clicked(&shared, PreviewAction::Dismissed);
+        assert_eq!(*got.borrow(), vec![PreviewAction::Dismissed]);
+        assert!(shared.hwnd.get().is_none(), "gone at once");
+        assert!(!goes_through(hwnd));
+        // SAFETY: as above.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
     #[test]
