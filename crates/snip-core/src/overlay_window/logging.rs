@@ -13,8 +13,8 @@ impl State {
     /// Logs whether the pointer can be seen: Windows' cursor flags (0 hidden, 1 showing,
     /// 2 suppressed), whether the shape shown is the one the overlay chose (`shape`, `None`
     /// when it set none), whether no shape is shown at all, and the monitor (layout index)
-    /// the pointer is on. `when` tells the moment: "shown" or "settled" (the entrance
-    /// animation over).
+    /// the pointer is on, and at "settled" how the bar's window reaches the screen (`present`).
+    /// `when` tells the moment: "shown" or "settled" (the entrance animation over).
     pub(super) fn log_pointer(&self, shape: Option<Shape>, when: &'static str) {
         let monitor = cursor_pos().and_then(|p| {
             self.layout
@@ -23,6 +23,14 @@ impl State {
                 .position(|m| m.bounds.contains(p))
         });
         let shape_name = shape.map(Shape::name);
+        // How the bar's window reaches the screen, once the entrance is over only: right after
+        // the first present Windows cannot tell yet, and the statistics call would sit between
+        // the first frame and the second.
+        let present = if when == "settled" {
+            self.presentation_mode()
+        } else {
+            None
+        };
         match snip_win::cursor_state() {
             Some(state) => {
                 let ours =
@@ -33,7 +41,7 @@ impl State {
                     ours,
                     shape = ?shape_name,
                     blank = state.handle == 0,
-                    present = ?self.presentation_mode(),
+                    present = ?present,
                     monitor = ?monitor,
                     "overlay pointer"
                 );

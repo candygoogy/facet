@@ -4265,6 +4265,7 @@ impl State {
             // stays, which may be none. Set ours now in case it already has.
             let shape = self.set_cursor();
             self.log_pointer(shape, "shown");
+            let pointer_ms = snip_capture::ms(bars_at.elapsed());
             // Now the windows show: made ahead, the menu's first frame and the toolbar's do
             // not wait for their backdrops. In live sessions defer this via a posted message
             // so Frame 1 and any immediate pointer input are never held up by bar warm-up.
@@ -4287,7 +4288,8 @@ impl State {
                 foreground_on_helper: fg_on_helper,
             };
             // Where the key-to-overlay time goes once the freeze is in (review C): the
-            // windows shown, the foreground taken, then the first visible frame.
+            // windows shown, the foreground taken, then the first visible frame; after it,
+            // `pointer_ms` of `bars_ms` the pointer's shape and its log line.
             info!(
                 setup_ms = steps.setup_ms,
                 show_windows_ms = steps.show_windows_ms,
@@ -4297,6 +4299,7 @@ impl State {
                 unveil_wait_ms = steps.unveil_wait_ms,
                 unveil_pending = steps.unveil_pending,
                 bars_ms = steps.bars_ms,
+                pointer_ms,
                 total_ms = steps.total_ms,
                 first_frame_ms = steps.first_frame_ms,
                 first_frame_early = steps.first_frame_early,
