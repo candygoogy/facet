@@ -6565,7 +6565,6 @@ impl App {
             return;
         }
         let old = std::mem::replace(&mut self.settings, new);
-        info!("settings: changes applied");
         // "Done" on the first-run page: the keys and the Windows settings, at once.
         let done_now = !self.first_run_done && self.settings.general.first_run_done;
         if done_now {
@@ -6625,6 +6624,8 @@ impl App {
                 self.show_user_step(always);
             }
         }
+        // Last, once the keys are in place: a test that waits for this line may press them.
+        info!("settings: changes applied");
     }
 
     /// Starts the workers of Rectangle mode's zones once, at launch or when the setting is
