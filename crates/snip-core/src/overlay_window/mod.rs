@@ -439,6 +439,12 @@ pub(crate) struct ShowSteps {
     pub(crate) first_frame_ms: f64,
     /// That frame was painted before the foreground switch ([`FirstFrame`]).
     pub(crate) first_frame_early: bool,
+    /// Windows activated the focus window inside the show's `SetWindowPos`: it was in front
+    /// when the switch began. Read so, not from `take_foreground_ms`, which is short too
+    /// when the switch only goes to the helper thread.
+    pub(crate) activated_in_show: bool,
+    /// The switch went to the helper thread ([`FG_THREAD_VAR`]).
+    pub(crate) foreground_on_helper: bool,
     /// The whole show.
     pub(crate) total_ms: f64,
 }
@@ -3944,8 +3950,10 @@ impl State {
         let mut first_outcome = None;
         // When the first visible frame's work began and when it was presented.
         let mut painted_at = None;
-        // When the foreground switch began.
+        // When the foreground switch began, and whether the show had activated the overlay
+        // and the switch went to the helper thread, for the log.
         let mut switch_at = showing;
+        let (mut activated_in_show, mut fg_on_helper) = (false, false);
         if !deferred_show {
             let mut shell_anim = shell_before.and_then(|_| {
                 snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
@@ -3995,11 +4003,13 @@ impl State {
                 }
             }
             switch_at = Instant::now();
+            activated_in_show = focus_window.is_some_and(|t| (self.foreground)() == t.0 as isize);
             // After an early frame the switch may go to the helper thread
             // ([`FG_THREAD_VAR`]); its answer finishes it ([`State::on_foreground_done`]).
             let on_helper = early
                 && self.fg_thread
                 && focus_window.is_some_and(|t| self.foreground_on_helper(t, previous_foreground));
+            fg_on_helper = on_helper;
             // Over a full-screen program the focus stays with it: taking it would minimise it.
             let had_focus = !on_helper
                 && focus_window
@@ -4101,6 +4111,8 @@ impl State {
                 total_ms: snip_capture::ms(started.elapsed()),
                 first_frame_ms: ms(started, presented),
                 first_frame_early: early,
+                activated_in_show,
+                foreground_on_helper: fg_on_helper,
             };
             // Where the key-to-overlay time goes once the freeze is in (review C): the
             // windows shown, the foreground taken, then the first visible frame.
@@ -4116,6 +4128,8 @@ impl State {
                 total_ms = steps.total_ms,
                 first_frame_ms = steps.first_frame_ms,
                 first_frame_early = steps.first_frame_early,
+                activated_in_show = steps.activated_in_show,
+                foreground_on_helper = steps.foreground_on_helper,
                 ?activation,
                 "overlay: shown, step by step"
             );

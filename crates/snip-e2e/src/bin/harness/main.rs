@@ -948,17 +948,50 @@ fn keep_scratch_value(v: Option<&std::ffi::OsStr>) -> bool {
     v.is_some_and(|s| !s.is_empty() && s != "0")
 }
 
-/// The bench's end: the captures go (`Screenshots`, `Recordings`), Facet's logs of the run
-/// stay in `dir`'s `data\logs` for reading afterwards; the next run with the same `--dir`
-/// starts by deleting them.
+/// The bench's end: everything in `dir` goes but Facet's logs of the run, which stay in
+/// `data\logs` for reading afterwards (the next run with the same `--dir` starts by deleting
+/// them). `SNIP_E2E_KEEP` keeps the whole folder, as for `e2e`.
 fn keep_only_logs(dir: &Path) {
-    for sub in ["Screenshots", "Recordings"] {
-        let _ = std::fs::remove_dir_all(dir.join(sub));
+    if keep_scratch_value(std::env::var_os("SNIP_E2E_KEEP").as_deref()) {
+        println!(
+            "harness: SNIP_E2E_KEEP is set: {} is kept whole",
+            dir.display()
+        );
+        return;
+    }
+    // Everything but `data\logs`: the captures, and `data\notifications` (their pictures).
+    let logs = dir.join("data").join("logs");
+    for top in list_entries(dir) {
+        if top.file_name().is_some_and(|n| n == "data") {
+            for entry in list_entries(&top) {
+                if entry != logs {
+                    remove_entry(&entry);
+                }
+            }
+        } else {
+            remove_entry(&top);
+        }
     }
     println!(
         "harness: Facet's logs of the run are in {}",
         dir.join("data").join("logs").display()
     );
+}
+
+/// The entries of folder `dir`; none when it cannot be read.
+fn list_entries(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+/// Deletes the file or folder `path`.
+fn remove_entry(path: &Path) {
+    let _ = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
 }
 
 fn remove_scratch(dir: &Path) {
@@ -2109,8 +2142,9 @@ fn differs(a: [u8; 4], b: [u8; 4]) -> bool {
 }
 
 /// Runs the benchmark; whatever happens, a panic included, the clipboard is emptied, the
-/// scratch folder deleted (unless `SNIP_E2E_KEEP` is set, as for `e2e`), and the pattern
-/// captures Snipping Tool saved in the Screenshots folder removed.
+/// scratch folder emptied but for Facet's logs of the run ([`keep_only_logs`]; all of it
+/// stays with `SNIP_E2E_KEEP`), and the pattern captures Snipping Tool saved in the
+/// Screenshots folder removed.
 fn bench(args: &Args) -> Result<bool, String> {
     let real_shots = snip_win::screenshots_folder().ok();
     let shots_before = real_shots.as_deref().map(list_files).unwrap_or_default();
@@ -2238,6 +2272,7 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
     let (mut overlay_ms, mut clipboard_ms, mut missed) = (Vec::new(), Vec::new(), 0u32);
     // Where the open paid for the foreground switch, from snip's own step line.
     let (mut show_windows_ms, mut take_fg_ms, mut refused) = (Vec::new(), Vec::new(), 0u32);
+    let mut paths = Vec::new();
     let (mut shown_ms, mut cold_warm_ms) = (Vec::new(), Vec::new());
     let lead = Duration::from_millis(u64::from(args.prefix_lead_ms));
     let grant_to = snip
@@ -2357,11 +2392,13 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
                 (
                     log_number(&l, "show_windows_ms"),
                     log_number(&l, "take_foreground_ms"),
+                    activation_path(&l),
                 )
             });
-        let (sw, tf) = steps.unwrap_or_default();
+        let (sw, tf, path) = steps.unwrap_or_default();
         show_windows_ms.extend(sw);
         take_fg_ms.extend(tf);
+        paths.extend(path);
         // Core's own view of the open: its time from the request, and whether the sessions
         // came from the prefix (`warm_sessions`) or the cold-open warm-up (`cold_*`).
         let captured = snip.as_ref().and_then(|_| {
@@ -2380,11 +2417,12 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         let show = |v: Option<f64>| v.map_or("none".to_owned(), |v| format!("{v:.2}"));
         println!(
             "run={run} overlay_ms={o:.2} clipboard_ms={} show_windows_ms={} take_foreground_ms={} \
-             shown_ms={} warm_sessions={} cold_sessions={} cold_warm_ms={} freeze_warm={} \
+             activated={} shown_ms={} warm_sessions={} cold_sessions={} cold_warm_ms={} freeze_warm={} \
              freeze_first_frame_ms={}{}",
             c.map_or("timeout".to_owned(), |c| format!("{c:.2}")),
             show(sw),
             show(tf),
+            path.map_or("none", ActivationPath::name),
             show(core_shown),
             field(&captured, "warm_sessions").map_or("none".to_owned(), |n| format!("{n}")),
             field(&captured, "cold_sessions").map_or("none".to_owned(), |n| format!("{n}")),
@@ -2445,13 +2483,12 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
         lines.push(stat("take_foreground_ms", &take_fg_ms));
         lines.push(stat("shown_ms", &shown_ms));
         lines.push(stat("cold_warm_ms", &cold_warm_ms));
-        let in_show = take_fg_ms
-            .iter()
-            .filter(|&&t| t < ACTIVATED_IN_SHOW_MS)
-            .count();
+        let count = |p: ActivationPath| paths.iter().filter(|&&q| q == p).count();
         lines.push(format!(
-            "activation in_show={in_show} in_take_foreground={} grant_refused={refused}",
-            take_fg_ms.len() - in_show
+            "activation in_show={} on_helper={} in_take_foreground={} grant_refused={refused}",
+            count(ActivationPath::InShow),
+            count(ActivationPath::OnHelper),
+            count(ActivationPath::InTakeForeground),
         ));
     }
 
@@ -2488,9 +2525,53 @@ fn log_word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..rest.find([' ', ',']).unwrap_or(rest.len())])
 }
 
-/// A `take_foreground_ms` under this means snip found its overlay in front already: Windows
-/// activated it inside the show (as `cargo xtask uselog` splits real opens).
+/// For a step line without `activated_in_show` (Facet before 2026-12-11): a
+/// `take_foreground_ms` under this means the overlay was in front already, activated inside
+/// the show (as `cargo xtask uselog` splits older real opens).
 const ACTIVATED_IN_SHOW_MS: f64 = 0.5;
+
+/// Where an open's foreground switch happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivationPath {
+    /// Windows activated the overlay inside the show's `SetWindowPos`.
+    InShow,
+    /// The switch went to the helper thread after the first frame.
+    OnHelper,
+    /// `take_foreground` on the UI thread did it.
+    InTakeForeground,
+}
+
+impl ActivationPath {
+    fn name(self) -> &'static str {
+        match self {
+            ActivationPath::InShow => "in_show",
+            ActivationPath::OnHelper => "on_helper",
+            ActivationPath::InTakeForeground => "in_take_foreground",
+        }
+    }
+}
+
+/// The path of the open in the step line `line` ("overlay: shown, step by step"): from its
+/// `activated_in_show` and `foreground_on_helper` fields, or for an older line without them
+/// from `take_foreground_ms` (a hand-off to the helper is short too, so newer lines are not
+/// read that way).
+fn activation_path(line: &str) -> Option<ActivationPath> {
+    match (
+        log_word(line, "activated_in_show"),
+        log_word(line, "foreground_on_helper"),
+    ) {
+        (Some("true"), _) => Some(ActivationPath::InShow),
+        (Some(_), Some("true")) => Some(ActivationPath::OnHelper),
+        (Some(_), _) => Some(ActivationPath::InTakeForeground),
+        (None, _) => log_number(line, "take_foreground_ms").map(|t| {
+            if t < ACTIVATED_IN_SHOW_MS {
+                ActivationPath::InShow
+            } else {
+                ActivationPath::InTakeForeground
+            }
+        }),
+    }
+}
 
 /// `bench --grant-foreground`: asks the pattern's focus window, in front, to let `pid` take
 /// the foreground. False when the window is missing or the call failed.
@@ -2746,6 +2827,55 @@ mod tests {
         assert!(real.grant_foreground);
         assert!(parse(&["--prefix-lead-ms", "2001"]).is_err());
         assert!(parse(&["--prefix-lead-ms", "-5"]).is_err());
+    }
+
+    #[test]
+    fn the_activation_path_comes_from_the_fields_and_from_the_time_only_in_old_lines() {
+        let path = |fields: &str| {
+            activation_path(&format!(
+                "INFO capture{{id=1}}: overlay: shown, step by step take_foreground_ms=0.05 {fields}"
+            ))
+        };
+        let new = |show: bool, helper: bool| {
+            path(&format!(
+                "activated_in_show={show} foreground_on_helper={helper} activation=Focused"
+            ))
+        };
+        // A quick hand-off to the helper is not an activation in the show.
+        assert_eq!(new(false, true), Some(ActivationPath::OnHelper));
+        assert_eq!(new(true, false), Some(ActivationPath::InShow));
+        assert_eq!(new(false, false), Some(ActivationPath::InTakeForeground));
+        assert_eq!(path("activation=Focused"), Some(ActivationPath::InShow));
+        assert_eq!(
+            activation_path("x take_foreground_ms=5.9 activation=Focused"),
+            Some(ActivationPath::InTakeForeground)
+        );
+    }
+
+    #[test]
+    fn bench_keeps_only_the_logs_of_its_run() {
+        // Under the workspace's `target`, not the system's temporary folder.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            r"..\..\target\snip-e2e-keep-{}",
+            std::process::id()
+        ));
+        for sub in [r"data\logs", r"data\notifications", "Screenshots"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join(r"data\logs\facet.log"), "x").unwrap();
+        std::fs::write(dir.join(r"data\settings.toml"), "x").unwrap();
+        keep_only_logs(&dir);
+        let mut left: Vec<_> = walk(&dir);
+        left.sort();
+        assert_eq!(left, [dir.join(r"data\logs\facet.log")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        list_entries(dir)
+            .into_iter()
+            .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
+            .collect()
     }
 
     #[test]
