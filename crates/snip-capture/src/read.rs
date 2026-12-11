@@ -280,10 +280,17 @@ impl LumaGrid {
 
 /// Asynchronous 1-byte/px luma readback from [`Frozen`] for magnetic edges
 /// ([`start_luma_read`]). Reuses a caller-supplied byte buffer so repeated sessions avoid
-/// page-faulting a fresh 8.3 MB allocation on the UI thread.
+/// page-faulting a fresh 8.3 MB allocation. A large one (from [`OFF_THREAD_MIN`] bytes of
+/// BGRA) is converted on the copy thread ([`snip_win::copy_off_thread`]): the thread that
+/// renders only maps and unmaps the staging textures. Dropping it while the copy thread
+/// converts stops that pass and waits for it (at most one band of rows) before unmapping.
 pub struct LumaReadback {
     bounds: Rect,
     parts: Vec<(Rect, Staged)>,
+    /// Parts mapped for the copy thread: they stay mapped until it is done with them.
+    mapped: Vec<(Rect, Mapped)>,
+    /// The copy thread converting `mapped` into luma, in the buffer it was handed.
+    copy: Option<CopyJob<Option<Vec<u8>>>>,
     out: Vec<u8>,
     initialized: bool,
 }
@@ -308,13 +315,16 @@ pub fn start_luma_read(
     Ok(LumaReadback {
         bounds,
         parts,
+        mapped: Vec::new(),
+        copy: None,
         out: reuse,
         initialized: false,
     })
 }
 
 impl LumaReadback {
-    /// Takes the luma grid once the GPU copy has finished, else `None` without waiting.
+    /// Takes the luma grid once the GPU copy (and, for a large one, the copy thread's pass)
+    /// has finished, else `None` without waiting.
     pub fn poll(&mut self) -> Result<Option<LumaGrid>, CaptureError> {
         self.step(false)
     }
@@ -324,25 +334,61 @@ impl LumaReadback {
         self.step(true)?.ok_or(CaptureError::Unsupported)
     }
 
-    /// Reclaims the internal byte buffer if this readback is cancelled before completion.
-    pub fn into_buffer(self) -> Vec<u8> {
-        self.out
+    /// Whether the copy thread is converting the pixels now.
+    pub fn copying(&self) -> bool {
+        self.copy.is_some()
+    }
+
+    /// Reclaims the internal byte buffer if this readback is cancelled before completion
+    /// (empty while the copy thread had it: that pass is stopped and its buffer let go).
+    pub fn into_buffer(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
     }
 
     fn step(&mut self, wait: bool) -> Result<Option<LumaGrid>, CaptureError> {
         let size = self.bounds.size();
+        if let Some(mut copy) = self.copy.take() {
+            let got = if wait {
+                copy.wait().flatten()
+            } else {
+                match copy.try_take() {
+                    Taken::Running => {
+                        self.copy = Some(copy);
+                        return Ok(None);
+                    }
+                    Taken::Done(luma) => luma,
+                    Taken::Lost => None,
+                }
+            };
+            // The copy thread is done with them.
+            self.mapped.clear();
+            return got
+                .map(|luma| Some(LumaGrid { size, luma }))
+                .ok_or(CaptureError::Unsupported);
+        }
+        if !wait && !self.initialized && byte_len(self.bounds) >= OFF_THREAD_MIN {
+            return self.hand_over();
+        }
         let len = (size.w as usize).saturating_mul(size.h as usize);
+        // Parts mapped for a copy thread that was not asked after all (a wait came first).
+        for (part, mapped) in std::mem::take(&mut self.mapped) {
+            self.fit(len);
+            paste_luma(
+                &mut self.out,
+                size,
+                self.bounds,
+                part,
+                mapped.data(),
+                mapped.pitch(),
+                &never,
+            );
+        }
         while let Some((part, staged)) = self.parts.last() {
             let (part, bounds, initialized, out) =
                 (*part, self.bounds, &mut self.initialized, &mut self.out);
             let Some(()) = staged.map_rows(wait, |data, pitch| {
-                if !*initialized {
-                    if out.len() != len {
-                        out.resize(len, 0);
-                    }
-                    *initialized = true;
-                }
-                paste_luma(out, size, bounds, part, data, pitch);
+                fit_luma(out, initialized, len);
+                paste_luma(out, size, bounds, part, data, pitch, &never);
             })?
             else {
                 return Ok(None);
@@ -357,11 +403,85 @@ impl LumaReadback {
         let luma = std::mem::take(&mut self.out);
         Ok(Some(LumaGrid { size, luma }))
     }
+
+    /// Sizes the buffer once, before the first part lands in it.
+    fn fit(&mut self, len: usize) {
+        fit_luma(&mut self.out, &mut self.initialized, len);
+    }
+
+    /// Maps every part the graphics card is done with; once all are, hands them and the
+    /// buffer to the copy thread. Never waits.
+    fn hand_over(&mut self) -> Result<Option<LumaGrid>, CaptureError> {
+        while let Some((_, staged)) = self.parts.last() {
+            let Some(mapped) = staged.map(false)? else {
+                return Ok(None);
+            };
+            if let Some((part, _)) = self.parts.pop() {
+                self.mapped.push((part, mapped));
+            }
+        }
+        let parts: Vec<(Rect, MappedRows)> =
+            self.mapped.iter().map(|(p, m)| (*p, m.rows())).collect();
+        let bounds = self.bounds;
+        let mut out = std::mem::take(&mut self.out);
+        self.copy = Some(copy_off_thread(
+            move |stop: &AtomicBool| {
+                let size = bounds.size();
+                let len = (size.w as usize).saturating_mul(size.h as usize);
+                let stopped = || stop.load(Ordering::Acquire);
+                if out.len() != len {
+                    out.resize(len, 0);
+                }
+                if parts.is_empty() {
+                    out.fill(0);
+                }
+                for (part, rows) in &parts {
+                    // SAFETY: the readback keeps every part mapped until this job has
+                    // ended: `step` unmaps them only once the job's result is in, and
+                    // dropping the readback stops the job and waits for it first.
+                    let data = unsafe { rows.data() };
+                    paste_luma(&mut out, size, bounds, *part, data, rows.pitch(), &stopped)?;
+                }
+                Some(out)
+            },
+            None,
+        ));
+        // The job may be done already (it ran here when the copy thread could not).
+        self.step(false)
+    }
+}
+
+impl Drop for LumaReadback {
+    fn drop(&mut self) {
+        // The copy thread first lets go of the mapped parts, then they unmap as they drop.
+        if let Some(copy) = self.copy.take() {
+            copy.stop();
+        }
+    }
+}
+
+/// Sizes `out` for `len` pixels the first time a part lands in it (`initialized`).
+fn fit_luma(out: &mut Vec<u8>, initialized: &mut bool, len: usize) {
+    if !*initialized {
+        if out.len() != len {
+            out.resize(len, 0);
+        }
+        *initialized = true;
+    }
 }
 
 /// Converts BGRA rows covering `part` (`pitch` bytes apart) directly into 1-byte/px BT.709
-/// luma inside `out` (sized for `bounds`).
-fn paste_luma(out: &mut [u8], size: Size, bounds: Rect, part: Rect, pixels: &[u8], pitch: usize) {
+/// luma inside `out` (sized for `bounds`). `None` once `stop` says so (looked at every
+/// [`BAND`] rows).
+fn paste_luma(
+    out: &mut [u8],
+    size: Size,
+    bounds: Rect,
+    part: Rect,
+    pixels: &[u8],
+    pitch: usize,
+    stop: &dyn Fn() -> bool,
+) -> Option<()> {
     let w = part.width() as usize;
     let row = w * 4;
     let stride = size.w as usize;
@@ -369,19 +489,27 @@ fn paste_luma(out: &mut [u8], size: Size, bounds: Rect, part: Rect, pixels: &[u8
         usize::try_from(part.left - bounds.left),
         usize::try_from(part.top - bounds.top),
     ) else {
-        return;
+        return Some(());
     };
     if w == 0 || pitch < row {
-        return;
+        return Some(());
     }
     if part == bounds && pitch == row && pixels.len() >= out.len() * 4 {
         let src = &pixels[..out.len() * 4];
-        for (d, s) in out.iter_mut().zip(src.as_chunks::<4>().0) {
-            *d = luma_bgra(*s);
+        for (dst, src) in out.chunks_mut(BAND * w).zip(src.chunks(BAND * row)) {
+            if stop() {
+                return None;
+            }
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                *d = luma_bgra(*s);
+            }
         }
-        return;
+        return Some(());
     }
     for i in 0..part.height() as usize {
+        if i % BAND == 0 && stop() {
+            return None;
+        }
         let start = (y0 + i) * stride + x;
         let (Some(src), Some(dst)) = (
             pixels.get(i * pitch..i * pitch + row),
@@ -393,6 +521,7 @@ fn paste_luma(out: &mut [u8], size: Size, bounds: Rect, part: Rect, pixels: &[u8
             *d = luma_bgra(*s);
         }
     }
+    Some(())
 }
 
 /// The pixels under `region`, opaque, in normal colours and 8 bits per channel (HDR monitors
@@ -710,7 +839,7 @@ mod tests {
         let mut out = vec![0u8; (size.w * size.h) as usize];
         for (part, pad) in [(rect(10, 20, 13, 23), 0), (rect(13, 20, 16, 23), 12)] {
             let (pixels, pitch) = frame(part, pad);
-            paste_luma(&mut out, size, bounds, part, &pixels, pitch);
+            paste_luma(&mut out, size, bounds, part, &pixels, pitch, &never);
         }
         let grid = LumaGrid { size, luma: out };
         for y in 0..size.h as i32 {

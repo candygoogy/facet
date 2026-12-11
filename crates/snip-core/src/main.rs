@@ -210,6 +210,10 @@ fn main() -> ExitCode {
     if let Some(kind) = crash_test {
         crash_test::arm(kind);
     }
+    // Full speed on hybrid processors on battery, also while no window shows (S2).
+    if let Err(e) = snip_win::opt_out_of_power_throttling() {
+        warn!("power throttling: cannot opt out ({e})");
+    }
     let mut options = Options::core();
     options.ran_before = ran_before;
     // A start after a crash shows nothing; the first-run page waits for the next start.
