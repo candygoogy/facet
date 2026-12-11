@@ -1940,6 +1940,9 @@ impl PinChrome {
                 visual: visual.clone(),
                 surface: surface.clone(),
                 drawing: None,
+                area: None,
+                origin: None,
+                trim: None,
             },
         )?;
         let mut p = target.begin()?;

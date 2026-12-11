@@ -18,8 +18,8 @@ use snip_render::{
     Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ColorFormat, ControlId, ControlState,
     DrawingView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, MarkupView, Motion,
     OverlayView, Renderer, START_OVER_HINT, TextView, Tooltip, WordLines, capture_bar,
-    changed_parts, color_picker_bar, flyout, footprint, hint_beside, lens, paint_marks,
-    paint_marks_parts, qr_chip, selection_strip, tooltip_for,
+    changed_parts, color_picker_bar, flyout, footprint, highlight_areas, hint_beside, lens,
+    paint_highlight, paint_marks, paint_marks_parts, qr_chip, selection_strip, tooltip_for,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -1846,4 +1846,70 @@ fn snapped_corner_bracket_fades_with_guides_fade() {
         px_half, px_none,
         "half fade bracket should still carry partial accent"
     );
+}
+
+/// The line over a window, handed to the compositor's highlight layer: the marks without it
+/// over the layer at its final look come out as the marks that draw it, and the layer paints
+/// nothing outside the parts it keeps.
+#[test]
+fn the_highlight_layer_under_the_marks_shows_the_line_the_marks_drew() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let size = Size { w: W, h: H };
+    let window = Rect {
+        left: 200,
+        top: 150,
+        right: 900,
+        bottom: 600,
+    };
+    let info = WindowInfo {
+        id: 1,
+        bounds: window,
+        title: "window".to_owned(),
+    };
+    let frame = Frame::new(Mode::Window, vec![info]).pointer(&[Pointer::Move(at(500, 400))]);
+    let drawn_m = frame.motion();
+    let mut away_m = frame.motion();
+    away_m.marks.line_on_compositor = true;
+    let paint = |m: &Motion| {
+        let mut t = r.offscreen(size).unwrap();
+        let mut p = t.begin().unwrap();
+        paint_marks(&mut p, &image, &frame.view(&backdrop, m));
+        p.finish().unwrap();
+        t.read_back().unwrap()
+    };
+    let drawn = paint(&drawn_m);
+    let without = paint(&away_m);
+    let scale = monitor().scale_percent;
+    let mut t = r.offscreen(size).unwrap();
+    let mut p = t.begin().unwrap();
+    paint_highlight(&mut p, window, scale, 0.6, true);
+    p.finish().unwrap();
+    let layer = t.read_back().unwrap();
+    let areas = highlight_areas(window, scale);
+    let mut worst = 0u8;
+    for y in 0..H {
+        for x in 0..W {
+            let (m, h, d) = (
+                without.pixel(x, y).unwrap(),
+                layer.pixel(x, y).unwrap(),
+                drawn.pixel(x, y).unwrap(),
+            );
+            let inside = areas.iter().any(|a| a.contains(at(x as i32, y as i32)));
+            assert!(
+                inside || h == [0, 0, 0, 0],
+                "painted outside its parts at {x},{y}"
+            );
+            // Premultiplied: the marks over the layer.
+            let over = |c: usize| {
+                let v = u32::from(m[c]) + u32::from(h[c]) * (255 - u32::from(m[3])) / 255;
+                v.min(255) as u8
+            };
+            for (c, drawn) in d.iter().enumerate() {
+                worst = worst.max(over(c).abs_diff(*drawn));
+            }
+        }
+    }
+    assert!(worst <= 2, "the composite differs by {worst}");
 }

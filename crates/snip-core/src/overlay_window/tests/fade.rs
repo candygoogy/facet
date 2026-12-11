@@ -89,13 +89,11 @@ fn an_exit_that_runs_to_its_end_clears_the_marks_before_the_windows_hide() {
     }
 }
 
-/// During the entrance a frame an animation needs goes before the messages waiting
-/// ([`ENTRANCE_FIRST_VAR`]), unless input waits; not once the dim has risen, nor with the
-/// switch off.
+/// During the entrance a frame an animation needs goes before the messages waiting, unless
+/// input waits; not once the dim has risen.
 #[test]
 fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
-    overlay.state.borrow_mut().entrance_first = true;
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
@@ -109,9 +107,6 @@ fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
     overlay.state.borrow_mut().input_waiting = || true;
     assert!(!overlay.entrance_paints_first());
     overlay.state.borrow_mut().input_waiting = || false;
-    overlay.state.borrow_mut().entrance_first = false;
-    assert!(!overlay.entrance_paints_first());
-    overlay.state.borrow_mut().entrance_first = true;
     end_fades(&mut overlay);
     stale(&mut overlay);
     assert!(!overlay.entrance_paints_first());
@@ -123,6 +118,8 @@ fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
 #[test]
 fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    // The marks draw the highlight frame by frame, so there are frames to count.
+    overlay.state.borrow_mut().entrance_compositor = false;
     let frozen = grey_frozen(&mut overlay, &layout);
     let window = WindowInfo {
         id: 1,
@@ -154,4 +151,42 @@ fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
     }
     end_fades(&mut overlay);
     assert!(!crate::turn_watch::on());
+}
+
+/// A highlight coming in under a still pointer is the compositor's
+/// ([`ENTRANCE_COMPOSITOR_VAR`]): one frame puts it on the highlight layer, then no frame is
+/// asked for while it fades and closes in; leaving the window hands the line back to the
+/// marks, and the layer shows nothing. Without the switch the marks draw it frame by frame.
+#[test]
+fn a_highlight_coming_in_under_a_still_pointer_asks_for_no_frames() {
+    let window = rect(100, 100, 700, 500);
+    for compositor in [true, false] {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+        overlay.state.borrow_mut().entrance_compositor = compositor;
+        let frozen = grey_frozen(&mut overlay, &layout);
+        let info = WindowInfo {
+            id: 1,
+            bounds: window,
+            title: "window".to_owned(),
+        };
+        overlay
+            .show(frozen, vec![info], Mode::Window, true)
+            .unwrap();
+        overlay.state.borrow_mut().on_move(at(300, 300), false);
+        let shown = |o: &Overlay| o.state.borrow().windows[0].highlight_shown.map(|(r, _)| r);
+        if compositor {
+            assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
+                shown(o) == Some(window)
+            }));
+            assert!(overlay.frame_waits().is_none(), "frames asked for");
+            overlay.state.borrow_mut().on_move(at(1000, 600), false);
+            assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
+                shown(o).is_none()
+            }));
+        } else {
+            turn(&mut overlay);
+            assert_eq!(shown(&overlay), None);
+            assert!(overlay.frame_waits().is_some());
+        }
+    }
 }

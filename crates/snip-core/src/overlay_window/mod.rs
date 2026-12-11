@@ -301,15 +301,25 @@ impl FirstFrame {
 /// never lost.
 pub const FG_THREAD_VAR: &str = "SNIP_FG_THREAD";
 
-/// During the entrance, a turn of the loop woken by a frame signal paints the overlay's
-/// animation frame (the highlight coming in, the bars' own) before the messages waiting,
-/// unless input waits ([`State::entrance_paints_first`]): those messages (the foreground
-/// switch's answer and the activation it brings, the bars' warm-up, zones coming in, the
-/// hidden-window scan, timers) only made that frame late, as they made a drag's frames late
-/// before [`paints_first`]. This environment variable set to `0` (`off`, `false`) handles
-/// them first as before; read once, as the overlay is made. Removed after the user's
+/// The line over the window under the pointer coming in (fading in over
+/// [`snip_render::MARKS_FADE`] while it closes in on the window) is the compositor's: painted
+/// once at its final look on each window's highlight layer, which fades it and scales it
+/// about the window's centre by itself, so a still pointer asks the UI thread for no frame
+/// meanwhile ([`snip_render::SelectionAnimations::set_compositor`]). Anything else the
+/// selection shows takes the line back into the marks from where it got to. This
+/// environment variable set to `0` (`off`, `false`) has the marks draw the entrance frame by
+/// frame as before; read once, as the overlay is made. Removed after the user's
 /// `xtask smooth` compares both.
-pub const ENTRANCE_FIRST_VAR: &str = "SNIP_ENTRANCE_FIRST";
+pub const ENTRANCE_COMPOSITOR_VAR: &str = "SNIP_ENTRANCE_COMPOSITOR";
+
+/// The overlay's windows have no input method context (`ImmAssociateContextEx` with none):
+/// they take no typed text, and the focus coming to them as they show no longer has the
+/// input method (Text Services) set itself up for them on the UI thread, which took 5 to 7
+/// ms right after the first frame (`xtask smooth` 2026-12-11: `WM_ACTIVATE` 6.6 ms and the
+/// foreground helper's answer 5.7 ms in the entrance's first gap). Keys still come as
+/// keys. This environment variable set to `0` (`off`, `false`) keeps Windows' default
+/// context; read once, as the windows are made. Removed after the user's screen check.
+pub const NO_IME_VAR: &str = "SNIP_OVERLAY_NO_IME";
 
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
@@ -636,6 +646,12 @@ struct Window {
     /// When the compositor's fade of the dim (the entrance's, or the exit's) started on this
     /// window; `None` while none runs.
     fade: Option<Instant>,
+    /// The highlight layer's target ([`snip_render::Renderer::highlight_target`]), made the
+    /// first time a line coming in goes to the compositor ([`ENTRANCE_COMPOSITOR_VAR`]).
+    highlight: Option<Target>,
+    /// The line the highlight layer shows now (the window, in virtual-screen pixels, and
+    /// when it began coming in); `None` while the layer shows nothing.
+    highlight_shown: Option<(Rect, Instant)>,
     /// The marks are held at 0 until a frame is presented while the window is shown: its
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
@@ -733,6 +749,8 @@ impl Window {
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
     fn forget_marks(&mut self) {
+        // The highlight layer is painted again too (a theme's change).
+        self.highlight_shown = None;
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
@@ -1932,8 +1950,8 @@ struct State {
     /// After an early first frame the foreground is taken on a helper thread
     /// ([`FG_THREAD_VAR`]).
     fg_thread: bool,
-    /// The entrance's frames go before the messages waiting ([`ENTRANCE_FIRST_VAR`]).
-    entrance_first: bool,
+    /// A line coming in is the compositor's to animate ([`ENTRANCE_COMPOSITOR_VAR`]).
+    entrance_compositor: bool,
     /// Whether input (keys, buttons, moves, raw input) waits in this thread's queue (tests
     /// replace it).
     input_waiting: fn() -> bool,
@@ -2234,10 +2252,10 @@ impl Overlay {
             show_steps: None,
             first_frame: FirstFrame::from_env(),
             fg_thread: crate::warm::switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
-            entrance_first: crate::warm::switch_on(
-                std::env::var(ENTRANCE_FIRST_VAR).ok().as_deref(),
-            ),
             input_waiting,
+            entrance_compositor: crate::warm::switch_on(
+                std::env::var(ENTRANCE_COMPOSITOR_VAR).ok().as_deref(),
+            ),
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
             foreground_pending: None,
             foreground_generation: 0,
@@ -3404,6 +3422,17 @@ impl State {
             info!(multiply = stack.multiplies(), picture = ?kind, "overlay layers");
             // SAFETY: `ptr` points to the state that owns this window (see `window_proc`).
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+            if crate::warm::switch_on(std::env::var(NO_IME_VAR).ok().as_deref()) {
+                // SAFETY: our own live window; a null context only takes the input method's
+                // away from it.
+                let _ = unsafe {
+                    windows::Win32::UI::Input::Ime::ImmAssociateContextEx(
+                        hwnd,
+                        windows::Win32::UI::Input::Ime::HIMC::default(),
+                        0,
+                    )
+                };
+            }
             self.windows.push(Window {
                 hwnd,
                 monitor,
@@ -3420,6 +3449,8 @@ impl State {
                 backdrop: Backdrop::new(DIM_DARK_CENTER),
                 stale: false,
                 fade: None,
+                highlight: None,
+                highlight_shown: None,
                 veiled: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
@@ -3881,7 +3912,11 @@ impl State {
             },
             animations: animating,
             motion: BarAnimations::new(animating),
-            marks_motion: SelectionAnimations::new(animating),
+            marks_motion: {
+                let mut m = SelectionAnimations::new(animating);
+                m.set_compositor(self.entrance_compositor);
+                m
+            },
             marks_lead,
             last_marks_at: None,
             flyout_looks: FlyoutLooks::new(animating),
@@ -5460,9 +5495,16 @@ impl State {
     /// area than ongoing spring ticks, so they must paint immediately with the full refresh
     /// interval of headroom rather than waiting until [`HOVER_LATCH_MARGIN`] before vblank.
     fn hover_latches(&self) -> bool {
-        self.hover_watch.is_some()
+        // Only once the pointer has moved: a frame held for a newer position of a still
+        // pointer (as when the overlay appears under it and the highlight comes in) gains
+        // nothing, and painting 2 ms before the compositor's frame made the entrance's
+        // frames miss refreshes (`xtask smooth` 2026-12-11: signal to paint 2.5 ms, a missed
+        // refresh in 38 of 49 entrances). Not during the entrance either: the compositor,
+        // fading the dim in, takes a frame earlier than 2 ms before its own.
+        self.hover_watch.as_ref().is_some_and(PointerWatch::moved)
             && self.session.as_ref().is_some_and(|s| {
-                s.press.is_none()
+                !matches!(s.stage, Stage::Entering { .. })
+                    && s.press.is_none()
                     && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
                     && !s.is_picker()
                     && s.highlight_shown == Some(s.selection.hover_rect())
@@ -6017,6 +6059,7 @@ impl State {
             }
         }
         self.move_at = Some(now);
+        let before = self.session.as_ref().and_then(|s| s.last_pointer);
         let read = (!button_down && self.hovering())
             .then(|| (self.pointer_now)())
             .flatten();
@@ -6027,7 +6070,7 @@ impl State {
         match (&mut self.hover_watch, watch) {
             (_, false) => self.hover_watch = None,
             (Some(watch), true) => watch.message(p, now),
-            (None, true) => self.hover_watch = Some(PointerWatch::new(p, now)),
+            (None, true) => self.hover_watch = Some(PointerWatch::after(before, p, now)),
         }
     }
 
@@ -6046,15 +6089,17 @@ impl State {
         self.hover_watch.is_some() && self.hovering()
     }
 
-    /// Whether the entrance's next frame goes before the messages waiting
-    /// ([`ENTRANCE_FIRST_VAR`]): the dim rises, a window needs a frame for an animation and
-    /// no input waits (input first, so its frame shows it, as at other times).
+    /// Whether the entrance's next frame goes before the messages waiting: the dim rises,
+    /// a window needs a frame for an animation and no input waits (input first, so its
+    /// frame shows it, as at other times). Those messages (the foreground switch's answer
+    /// and the activation it brings, the bars' warm-up, zones coming in, the hidden-window
+    /// scan, timers) only made that frame late, as they made a drag's frames late before
+    /// [`paints_first`] (`xtask smooth` 2026-12-11: entrances with a gap over 6.5 ms 34 and
+    /// 28 of 49 this way, 32 and 36 without).
     fn entrance_paints_first(&self) -> bool {
-        self.entrance_first
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }))
+        self.session
+            .as_ref()
+            .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }))
             && self.windows.iter().any(|w| w.stale && w.image.is_some())
             && !(self.input_waiting)()
     }

@@ -175,6 +175,9 @@ impl Renderer {
                 visual: layer.picture.clone(),
                 surface,
                 drawing: None,
+                area: None,
+                origin: None,
+                trim: None,
             },
         )
     }

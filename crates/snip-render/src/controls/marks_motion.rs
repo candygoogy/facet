@@ -19,7 +19,7 @@ use snip_geometry::design::motion as table;
 use snip_geometry::{Rect, RectF, Region, Selection, dip_to_px};
 
 use super::motion::{TOOLBAR_SLIDE, popup_slide};
-use crate::easing::decelerate;
+use crate::easing::{CubicCurve, CubicPiece, decelerate};
 
 /// How long a mark takes to fade in or out, linear; the handles' opacity as they grow, and
 /// the dashes closing back into the line when the selection is started over (decelerate).
@@ -238,6 +238,9 @@ pub struct SelectionMotion {
     /// from its last point to its first, and how far its inside has lit up, each 0.0 to
     /// 1.0; `None`: closed and lit.
     pub closing: Option<(f32, f32)>,
+    /// The line over the window under the pointer, coming in, is on the compositor's
+    /// highlight layer ([`SelectionAnimations::compositor_line`]): the marks leave it out.
+    pub line_on_compositor: bool,
 }
 
 impl SelectionMotion {
@@ -252,6 +255,7 @@ impl SelectionMotion {
         label_fade: None,
         ghost: None,
         closing: None,
+        line_on_compositor: false,
     };
 
     /// Everything but the line's place and the ghost, by their bits: what decides how the
@@ -273,6 +277,7 @@ impl SelectionMotion {
     /// Hashes everything into `h`, for a frame's key.
     pub fn hash_into(&self, h: &mut impl Hasher) {
         self.look().hash(h);
+        self.line_on_compositor.hash(h);
         self.label_fade.map(f32::to_bits).hash(h);
         self.line.map(|r| edges(r).map(f32::to_bits)).hash(h);
         self.light.hash(h);
@@ -314,6 +319,12 @@ pub struct SelectionAnimations {
     ghost: Option<(MarksGhost, Instant)>,
     /// When a freeform shape was closed.
     closed: Option<Instant>,
+    /// Whether a line coming in where there was none goes to the compositor
+    /// ([`SelectionAnimations::set_compositor`]).
+    compositor: bool,
+    /// The window the line came in over, while the compositor runs its entrance and holds
+    /// it there ([`SelectionAnimations::compositor_line`]).
+    on_compositor: Option<Rect>,
 }
 
 impl SelectionAnimations {
@@ -331,6 +342,29 @@ impl SelectionAnimations {
             label_in: None,
             ghost: None,
             closed: None,
+            compositor: false,
+            on_compositor: None,
+        }
+    }
+
+    /// With `on`, a line that comes in where there was none (fading in and closing in on
+    /// its window) is the compositor's to animate and hold: painted once at its final look
+    /// on the highlight layer, which fades and scales it by itself
+    /// ([`SelectionAnimations::compositor_line`]). Once the selection shows anything else,
+    /// the marks take the line back where it got to, as if they had drawn it all along.
+    pub fn set_compositor(&mut self, on: bool) {
+        self.compositor = on;
+        if !on {
+            self.on_compositor = None;
+        }
+    }
+
+    /// The window the line came in over and when, while the compositor animates and holds
+    /// it ([`SelectionAnimations::set_compositor`]).
+    pub fn compositor_line(&self) -> Option<(Rect, Instant)> {
+        match (self.on_compositor, self.truth, self.line_in) {
+            (Some(r), Truth::Hover(h), Some(since)) if r == h => Some((r, since)),
+            _ => None,
         }
     }
 
@@ -347,6 +381,9 @@ impl SelectionAnimations {
             return;
         }
         self.truth = to;
+        // Anything else to show: the marks take the line back from the compositor, from
+        // where its entrance got to (its spring and its fade run on the same clock).
+        self.on_compositor = None;
         if !self.enabled {
             return;
         }
@@ -391,6 +428,9 @@ impl SelectionAnimations {
                 self.line_in = Some(now);
                 self.appearing = true;
                 self.closing = None;
+                if self.compositor {
+                    self.on_compositor = Some(r);
+                }
             }
             // A resize or a nudge of the selection is never eased.
             (Truth::Selected(_), Truth::Selected(_)) => {}
@@ -424,6 +464,7 @@ impl SelectionAnimations {
             Some(ease(since, length, curve)).filter(|k| *k < 1.0)
         };
         match self.truth {
+            Truth::Hover(r) if self.on_compositor == Some(r) => m.line_on_compositor = true,
             Truth::Hover(_) => {
                 m.line = self
                     .line
@@ -470,12 +511,94 @@ impl SelectionAnimations {
 
     /// Whether anything still moves at `now`: keep painting until it is false.
     pub fn running(&self, now: Instant) -> bool {
-        self.motion(now) != SelectionMotion::SETTLED
+        let mut m = self.motion(now);
+        // The compositor runs the line's entrance by itself.
+        m.line_on_compositor = false;
+        m != SelectionMotion::SETTLED
     }
 }
 
 fn linear(t: f32) -> f32 {
     t.clamp(0.0, 1.0)
+}
+/// How far outside its window, in pixels at `scale_percent`, a line coming in starts.
+pub fn appear_out_px(scale_percent: u32) -> f32 {
+    dip_to_px(APPEAR_DIP, scale_percent) as f32
+}
+
+/// The compositor's curves for a line coming in over `window` (pixels), `out` pixels
+/// outside it at first: its opacity, linear from 0 to 1 over [`MARKS_FADE`]; and its scale
+/// about the window's centre across and down, which keep the line's outer edge where
+/// [`Spring`] puts it when the marks draw it (each edge on its own spring, the same path
+/// for all four as they start equally far out and at rest): `1 + 2·out·f(t)/size`,
+/// `f(t) = (1 + ω(1 − KICK)t)·e^(−ωt)` the share of the way still to go, in cubic pieces,
+/// then 1 once seated.
+pub fn appear_curves(window: Rect, out: f32) -> (CubicCurve, CubicCurve, CubicCurve) {
+    let fade = MARKS_FADE.as_secs_f64();
+    let opacity = CubicCurve {
+        pieces: vec![CubicPiece {
+            begin: 0.0,
+            constant: 0.0,
+            linear: (1.0 / fade) as f32,
+            quadratic: 0.0,
+            cubic: 0.0,
+        }],
+        duration: fade,
+        end: 1.0,
+    };
+    let w = f64::from(table::SPRING_PER_S);
+    let kick = f64::from(KICK);
+    let f = move |t: f64| (1.0 + w * (1.0 - kick) * t) * (-w * t).exp();
+    let df = move |t: f64| (w * (1.0 - kick) - w * (1.0 + w * (1.0 - kick) * t)) * (-w * t).exp();
+    // Seated as the marks' spring is: the edges within half a pixel, slower than half a
+    // pixel per 1/ω.
+    let out = f64::from(out.max(0.0));
+    let half = f64::from(SEATED_PX);
+    let seated = |t: f64| out * f(t) <= half && (out * df(t)).abs() <= half * w;
+    let mut end = 0.0;
+    while !seated(end) && end < 1.0 {
+        end += 0.001;
+    }
+    let scale = |size: u32| {
+        let k = 2.0 * out / f64::from(size.max(1));
+        hermite(end, 12, |t| 1.0 + k * f(t), |t| k * df(t))
+    };
+    (opacity, scale(window.width()), scale(window.height()))
+}
+
+/// `value` from 0 to `duration` seconds in `n` cubic pieces matching it and its slope
+/// `slope` at each piece's ends, then 1.
+fn hermite(
+    duration: f64,
+    n: usize,
+    value: impl Fn(f64) -> f64,
+    slope: impl Fn(f64) -> f64,
+) -> CubicCurve {
+    let n = n.max(1);
+    let h = duration / n as f64;
+    let pieces = if duration > 0.0 {
+        (0..n)
+            .map(|i| {
+                let t0 = i as f64 * h;
+                let (p0, p1) = (value(t0), value(t0 + h));
+                let (m0, m1) = (slope(t0), slope(t0 + h));
+                CubicPiece {
+                    begin: t0,
+                    constant: p0 as f32,
+                    linear: m0 as f32,
+                    quadratic: ((3.0 * (p1 - p0) / h - 2.0 * m0 - m1) / h) as f32,
+                    cubic: ((2.0 * (p0 - p1) / h + m0 + m1) / (h * h)) as f32,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    CubicCurve {
+        pieces,
+        duration,
+        end: 1.0,
+    }
 }
 
 #[cfg(test)]
@@ -755,5 +878,64 @@ mod tests {
         a.show(Truth::None, 100, now);
         assert_eq!(a.motion(now), SelectionMotion::SETTLED);
         assert!(!a.running(now));
+    }
+
+    #[test]
+    fn a_line_coming_in_is_the_compositors_and_handed_back_where_it_got_to() {
+        let now = Instant::now();
+        let ms = |n: u64| now + Duration::from_millis(n);
+        let mut on = SelectionAnimations::new(true);
+        on.set_compositor(true);
+        let mut off = SelectionAnimations::new(true);
+        for a in [&mut on, &mut off] {
+            a.show(Truth::Hover(LEFT), 150, now);
+        }
+        // Held on the compositor: no frame of the marks is asked for.
+        assert_eq!(on.compositor_line(), Some((LEFT, now)));
+        assert!(on.motion(ms(20)).line_on_compositor);
+        assert!(!on.running(ms(20)) && off.running(ms(20)));
+        // The pointer goes to another window mid-way: the marks take the line back and go on
+        // exactly as if they had drawn it from the start (its fade not restarted).
+        for a in [&mut on, &mut off] {
+            a.show(Truth::Hover(RIGHT), 150, ms(30));
+        }
+        assert_eq!(on.compositor_line(), None);
+        for t in [30, 34, 50, 90, 200] {
+            assert_eq!(on.motion(ms(t)), off.motion(ms(t)), "at {t} ms");
+        }
+        let fade = on.motion(ms(34)).line_fade.unwrap();
+        assert!((fade - 34.0 / 83.0).abs() < 0.01, "{fade}");
+    }
+
+    #[test]
+    fn the_compositors_scale_keeps_the_lines_outer_edge_where_the_spring_has_it() {
+        let now = Instant::now();
+        let out = appear_out_px(150);
+        let (opacity, sx, sy) = appear_curves(LEFT, out);
+        let mut spring = Spring::new(table::SPRING_PER_S, RectF::from(LEFT).grow(out), now);
+        spring.retarget(RectF::from(LEFT), now);
+        let (cx, cy) = (300.0, 200.0);
+        for t in (0..=120).step_by(4) {
+            let at = spring.at(now + Duration::from_millis(t));
+            let s = t as f64 / 1000.0;
+            let left = cx - (cx - 0.0) * sx.at(s);
+            let top = cy - (cy - 0.0) * sy.at(s);
+            // On the way within a twentieth of a pixel; the last half pixel snaps within a
+            // millisecond of the spring's seating.
+            let near = if t < 80 { 0.05 } else { 0.5 };
+            assert!(
+                (left - at.left).abs() < near,
+                "{t} ms: {left} against {}",
+                at.left
+            );
+            assert!(
+                (top - at.top).abs() < near,
+                "{t} ms: {top} against {}",
+                at.top
+            );
+            let fade = (s / MARKS_FADE.as_secs_f64()).min(1.0) as f32;
+            assert!((opacity.at(s) - fade).abs() < 1e-4, "{t} ms");
+        }
+        assert_eq!(sx.at(1.0), 1.0);
     }
 }

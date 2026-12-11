@@ -37,10 +37,12 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_HARD,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
     DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCompositionCreateDevice, DCompositionCreateDevice2,
-    IDCompositionClip, IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
-    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
+    IDCompositionAnimation, IDCompositionClip, IDCompositionDevice, IDCompositionEffect,
+    IDCompositionEffectGroup, IDCompositionScaleTransform, IDCompositionSurface,
+    IDCompositionTarget, IDCompositionVirtualSurface, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_PIXEL_GEOMETRY_FLAT,
@@ -647,6 +649,11 @@ impl Renderer {
                     .map_err(win("render: CreateEffectGroup"))
             };
             let (root, dim_group, marks) = (visual()?, visual()?, visual()?);
+            let highlight = visual()?;
+            let highlight_effect = effect()?;
+            let highlight_scale = device
+                .CreateScaleTransform()
+                .map_err(win("render: CreateScaleTransform"))?;
             let band_clips = [visual()?, visual()?, visual()?, visual()?];
             let bands = [visual()?, visual()?, visual()?, visual()?];
             let (dim_effect, marks_effect) = (effect()?, effect()?);
@@ -689,6 +696,18 @@ impl Renderer {
                 .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)
                 .and_then(|()| dim_group.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD))
                 .map_err(win("render: dim setup"))?;
+            // The highlight's layer: hidden (at 0) until shown; scaled about its centre while
+            // it closes in, by whole source pixels so its thin line stays crisp; its opacity
+            // multiplied in as it is composed where the device can.
+            let _ = highlight
+                .cast::<IDCompositionVisual2>()
+                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            highlight
+                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
+                .and_then(|()| highlight.SetTransform(&highlight_scale))
+                .map_err(win("render: highlight setup"))?;
+            set_opacity(&highlight, &highlight_effect, 0.0)
+                .map_err(win("render: highlight setup"))?;
             // A child goes in front of its parent's content; added with `insertAbove` false
             // and no reference, in front of the siblings added before (`AddVisual`).
             // Each band uses a clip parent (identity transform, monitor-pixel clip) over a
@@ -706,6 +725,7 @@ impl Renderer {
             }
             .and_then(|()| marks.SetContent(&marks_swap))
             .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
+            .and_then(|()| root.AddVisual(&highlight, false, None::<&IDCompositionVisual>))
             .and_then(|()| root.AddVisual(&marks, false, None::<&IDCompositionVisual>))
             .and_then(|()| target.SetRoot(&root))
             .and_then(|()| device.Commit())
@@ -727,6 +747,10 @@ impl Renderer {
                 dim_effect,
                 marks_effect,
                 multiply,
+                highlight,
+                highlight_effect,
+                highlight_scale,
+                window_size: size,
             };
             (layers, picture)
         };
@@ -747,12 +771,56 @@ impl Renderer {
                     visual: layers._root.clone(),
                     surface,
                     drawing: None,
+                    area: None,
+                    origin: None,
+                    trim: None,
                 });
                 t
             }
         };
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
+    }
+
+    /// The target that paints the highlight's layer of `layers` ([`Layers::show_highlight`]):
+    /// a virtual surface of the window's size, which keeps memory only for the parts
+    /// painted ([`Target::begin_area`], [`Target::trim_surface`]). Shows from the next
+    /// commit once [`Layers::show_highlight`] shows the layer.
+    pub fn highlight_target(&self, layers: &Layers) -> Result<Target, WinError> {
+        self.dev().check()?;
+        let size = layers.window_size;
+        // SAFETY: plain calls on live objects of one device.
+        let (virtual_surface, surface) = unsafe {
+            let v = layers
+                .device
+                .CreateVirtualSurface(
+                    size.w,
+                    size.h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )
+                .map_err(win("render: CreateVirtualSurface"))?;
+            let s: IDCompositionSurface = v.cast().map_err(win("render: IDCompositionSurface"))?;
+            layers
+                .highlight
+                .SetContent(&s)
+                .map_err(win("render: IDCompositionVisual::SetContent"))?;
+            (v, s)
+        };
+        let ctx = self.context()?;
+        self.surface_target(
+            ctx,
+            size,
+            SurfaceLayer {
+                device: layers.device.clone(),
+                visual: layers.highlight.clone(),
+                surface,
+                drawing: None,
+                area: None,
+                origin: None,
+                trim: Some(virtual_surface),
+            },
+        )
     }
 
     /// [`Renderer::for_paced_window`]'s target.
@@ -1227,6 +1295,15 @@ pub(crate) struct SurfaceLayer {
     /// the surface's pixels are in the DXGI surface it paints into (DirectComposition may
     /// keep several surfaces in one).
     pub(crate) drawing: Option<RectF>,
+    /// The part of the surface the next painting paints ([`Target::begin_area`]); `None`:
+    /// all of it.
+    pub(crate) area: Option<Rect>,
+    /// While a painting of a part is under way, where the surface's (0, 0) is in what the
+    /// context paints into.
+    pub(crate) origin: Option<(f32, f32)>,
+    /// A virtual surface, which keeps memory only for the parts painted, and lets go of the
+    /// others ([`Target::trim_surface`]).
+    pub(crate) trim: Option<IDCompositionVirtualSurface>,
 }
 
 impl SurfaceLayer {
@@ -1238,9 +1315,17 @@ impl SurfaceLayer {
         size: Size,
     ) -> Result<(), WinError> {
         let mut at = POINT::default();
+        let update = self.area.map(|r| RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        });
+        let update_ptr = update.as_ref().map(|r| r as *const RECT);
         // SAFETY: a live surface; no other surface of its device is being drawn (each is
-        // drawn only between a target's begin and its painter's end, on this thread).
-        let dxgi: IDXGISurface = match unsafe { self.surface.BeginDraw(None, &mut at) } {
+        // drawn only between a target's begin and its painter's end, on this thread). The
+        // update rectangle, if any, is a live local.
+        let dxgi: IDXGISurface = match unsafe { self.surface.BeginDraw(update_ptr, &mut at) } {
             Ok(s) => s,
             Err(e) => {
                 if is_loss(e.code().0) {
@@ -1264,7 +1349,20 @@ impl SurfaceLayer {
                 }
             }
         }
-        self.drawing = Some(surface_area(at, size));
+        match self.area {
+            Some(r) => {
+                let part = Size {
+                    w: r.width(),
+                    h: r.height(),
+                };
+                self.drawing = Some(surface_area(at, part));
+                self.origin = Some(((at.x - r.left) as f32, (at.y - r.top) as f32));
+            }
+            None => {
+                self.drawing = Some(surface_area(at, size));
+                self.origin = None;
+            }
+        }
         Ok(())
     }
 
@@ -1274,6 +1372,7 @@ impl SurfaceLayer {
         if self.drawing.take().is_none() {
             return Ok(());
         }
+        self.origin = None;
         // SAFETY: the context's drawing has ended; its target, the bitmap of the surface's
         // DXGI surface, is let go before the EndDraw that matches `begin_draw`'s BeginDraw.
         let ended = unsafe {
@@ -1393,6 +1492,30 @@ pub struct Layers {
     multiply: bool,
     /// How the marks were last set ([`Layers::marks_set`]).
     marks_set: Cell<MarksSet>,
+    /// Between the dim and the marks: what [`Renderer::highlight_target`] paints (the line
+    /// over the window under the pointer), its opacity and its scale about a centre, which
+    /// the compositor can animate by itself ([`Layers::show_highlight`]).
+    highlight: IDCompositionVisual,
+    highlight_effect: IDCompositionEffectGroup,
+    highlight_scale: IDCompositionScaleTransform,
+    /// The window's client size when the layers were made.
+    window_size: Size,
+}
+
+/// How the highlight's layer comes in ([`Layers::show_highlight`]): its opacity and its
+/// scale about `centre` (window pixels) follow the curves, `elapsed` into them already.
+#[derive(Debug, Clone)]
+pub struct HighlightEntrance {
+    /// The centre the layer is scaled about, in window pixels.
+    pub centre: (f32, f32),
+    /// Its opacity over time.
+    pub opacity: CubicCurve,
+    /// Its scale across over time.
+    pub scale_x: CubicCurve,
+    /// Its scale down over time.
+    pub scale_y: CubicCurve,
+    /// How far into the curves the compositor's current frame is.
+    pub elapsed: Duration,
 }
 
 /// How [`Layers`] last set the marks' opacity: held at a value, or following a curve.
@@ -1579,6 +1702,74 @@ impl Layers {
             animation.End(curve.duration, curve.end)?;
             effect.SetOpacity(&animation)?;
             visual.SetEffect(effect)
+        }
+    }
+
+    /// The highlight's layer shows from the next commit: at its final look, held (`None`),
+    /// or coming in on `entrance`'s curves, which the compositor runs by itself.
+    pub fn show_highlight(&self, entrance: Option<&HighlightEntrance>) -> Result<(), WinError> {
+        let Some(e) = entrance else {
+            // SAFETY: plain calls on live objects of one device.
+            return unsafe {
+                self.highlight_scale
+                    .SetScaleX2(1.0)
+                    .and_then(|()| self.highlight_scale.SetScaleY2(1.0))
+            }
+            .and_then(|()| set_opacity(&self.highlight, &self.highlight_effect, 1.0))
+            .map_err(win("render: Layers::show_highlight"));
+        };
+        let set = || -> windows::core::Result<()> {
+            // SAFETY: plain calls on live objects of one device; the animations are copied
+            // by the setters, so they may go after.
+            unsafe {
+                let scale_x = self.animation(&e.scale_x, e.elapsed)?;
+                let scale_y = self.animation(&e.scale_y, e.elapsed)?;
+                let opacity = self.animation(&e.opacity, e.elapsed)?;
+                self.highlight_scale.SetCenterX2(e.centre.0)?;
+                self.highlight_scale.SetCenterY2(e.centre.1)?;
+                self.highlight_scale.SetScaleX(&scale_x)?;
+                self.highlight_scale.SetScaleY(&scale_y)?;
+                self.highlight_effect.SetOpacity(&opacity)?;
+                self.highlight.SetEffect(&self.highlight_effect)
+            }
+        };
+        set().map_err(win("render: Layers::show_highlight"))
+    }
+
+    /// The highlight's opacity follows `curve`, as [`Layers::fade_marks`] the marks'.
+    pub fn fade_highlight(&self, curve: &CubicCurve) -> Result<(), WinError> {
+        self.fade(&self.highlight, &self.highlight_effect, curve, 0)
+            .map_err(win("render: Layers::fade_highlight"))
+    }
+
+    /// The highlight's layer shows nothing from the next commit (what was painted into it
+    /// stays).
+    pub fn hide_highlight(&self) -> Result<(), WinError> {
+        set_opacity(&self.highlight, &self.highlight_effect, 0.0)
+            .map_err(win("render: Layers::hide_highlight"))
+    }
+
+    /// An animation of `curve` begun `elapsed` before the compositor's current time.
+    fn animation(
+        &self,
+        curve: &CubicCurve,
+        elapsed: Duration,
+    ) -> windows::core::Result<IDCompositionAnimation> {
+        // SAFETY: plain calls on a live device and the animation it makes. The calls inside
+        // `animation` are the only unsafe ones.
+        unsafe {
+            let animation = self.device.CreateAnimation()?;
+            if let Ok(stats) = self.device.GetFrameStatistics()
+                && stats.timeFrequency > 0
+            {
+                let back = (elapsed.as_secs_f64() * stats.timeFrequency as f64) as i64;
+                let _ = animation.SetAbsoluteBeginTime(stats.currentTime - back);
+            }
+            for p in &curve.pieces {
+                animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
+            }
+            animation.End(curve.duration, curve.end)?;
+            Ok(animation)
         }
     }
 
@@ -1883,6 +2074,24 @@ impl Target {
     /// The painting ends with [`Painter::finish`], or when the painter is dropped; an error
     /// then is returned by the next [`Target::present`] or [`Target::read_back`].
     pub fn begin(&mut self) -> Result<Painter<'_>, WinError> {
+        if let Some(s) = &mut self.surface {
+            s.area = None;
+        }
+        self.begin_drawing()
+    }
+
+    /// For a target painting into a surface: starts painting `area` of it alone (in the
+    /// surface's pixels, inside it), the rest kept as it is; what is painted outside it is
+    /// left out. Painting is in the surface's pixels, as with [`Target::begin`]. For other
+    /// targets, as [`Target::begin`].
+    pub fn begin_area(&mut self, area: Rect) -> Result<Painter<'_>, WinError> {
+        if let Some(s) = &mut self.surface {
+            s.area = Some(area);
+        }
+        self.begin_drawing()
+    }
+
+    fn begin_drawing(&mut self) -> Result<Painter<'_>, WinError> {
         self.dev.check()?;
         self.pending = None;
         self.drawn = None;
@@ -1892,10 +2101,36 @@ impl Target {
         Ok(Painter::new(self))
     }
 
+    /// For a target painting into a virtual surface: lets go of the memory of every part
+    /// but `keep` (surface pixels); those parts show nothing until painted again. Does
+    /// nothing for other targets.
+    pub fn trim_surface(&self, keep: &[Rect]) -> Result<(), WinError> {
+        let Some(v) = self.surface.as_ref().and_then(|s| s.trim.as_ref()) else {
+            return Ok(());
+        };
+        let rects: Vec<RECT> = keep
+            .iter()
+            .map(|r| RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+            .collect();
+        // SAFETY: a live virtual surface, not being drawn; the rectangles are live.
+        unsafe { v.Trim(Some(&rects)) }.map_err(win("render: IDCompositionVirtualSurface::Trim"))
+    }
+
     /// While a painting into a surface is under way, where its pixels are in what the
     /// context paints into; `None` otherwise.
     pub(crate) fn surface_area(&self) -> Option<RectF> {
         self.surface.as_ref().and_then(|s| s.drawing)
+    }
+
+    /// While a painting of a part of a surface is under way ([`Target::begin_area`]), where
+    /// the surface's (0, 0) is in what the context paints into.
+    pub(crate) fn surface_origin(&self) -> Option<(f32, f32)> {
+        self.surface.as_ref().and_then(|s| s.origin)
     }
 
     /// Ends a painting into a surface, once the context's drawing has ended. Does nothing

@@ -1143,19 +1143,23 @@ impl<'a> Painter<'a> {
         // SAFETY: the context has a target bitmap; EndDraw follows in `end`.
         unsafe { target.res.ctx.BeginDraw() };
         let surface = target.surface_area();
+        let origin = target.surface_origin();
         let mut clips = ClipStack::default();
         let mut transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         if let Some(area) = surface {
+            // Where the surface's own (0, 0) is: the area's corner, unless only a part of
+            // the surface is painted ([`Target::begin_area`]).
+            let (ox, oy) = origin.unwrap_or((area.left, area.top));
             // A surface's pixels may lie anywhere in what the context paints into, among
             // other surfaces' (DirectComposition's atlas): painting is moved there and kept
             // to them, the clip as the outermost of [`Painter::clip`]'s.
-            transform[4] = area.left;
-            transform[5] = area.top;
+            transform[4] = ox;
+            transform[5] = oy;
             let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
             m.M11 = 1.0;
             m.M22 = 1.0;
-            m.M31 = area.left;
-            m.M32 = area.top;
+            m.M31 = ox;
+            m.M32 = oy;
             // SAFETY: between BeginDraw and EndDraw; the clip is popped in `end`.
             unsafe {
                 target

@@ -356,6 +356,12 @@ impl State {
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
         let hide_one = |w: &mut super::Window| {
+            // The highlight layer shows nothing and keeps no memory until the next line.
+            let _ = w.stack.hide_highlight();
+            w.highlight_shown = None;
+            if let Some(t) = &w.highlight {
+                let _ = t.trim_surface(&[]);
+            }
             w.image = None;
             w.backdrop.clear();
             w.stale = false;
