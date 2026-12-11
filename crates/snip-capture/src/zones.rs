@@ -601,7 +601,7 @@ mod tests {
                 // Half outside the window: clipped.
                 child(w!("BUTTON"), hwnd, WS_VISIBLE, [380, 280, 60, 60]);
                 let panel = child(w!("STATIC"), hwnd, WS_VISIBLE, [220, 100, 150, 100]);
-                child(w!("BUTTON"), panel, WS_VISIBLE, [10, 10, 60, 20]);
+                child(w!("BUTTON"), panel, WS_VISIBLE, [10, 10, 60, 40]);
                 // Half outside its panel: clipped to the panel.
                 child(w!("BUTTON"), panel, WS_VISIBLE, [120, 80, 60, 40]);
                 TestWindow { hwnd }
@@ -622,7 +622,7 @@ mod tests {
             at(10, 50, 200, 24),
             at(380, 280, 20, 20),
             at(220, 100, 150, 100),
-            at(230, 110, 60, 20),
+            at(230, 110, 60, 40),
             at(340, 180, 30, 20),
         ];
         want.sort_by_key(|r| (r.left, r.top));
@@ -699,7 +699,7 @@ mod tests {
         for want in [
             at(10, 10, 100, 30),
             at(10, 50, 200, 24),
-            at(230, 110, 60, 20),
+            at(230, 110, 60, 40),
             at(340, 180, 30, 20),
         ] {
             assert!(rects.contains(&want), "{want:?} not in {rects:?}");
@@ -866,7 +866,7 @@ mod tests {
         let rects: Vec<Rect> = chain.iter().map(|z| z.rect).collect();
         assert_eq!(
             rects,
-            vec![bounds, at(220, 100, 150, 100), at(230, 110, 60, 20)]
+            vec![bounds, at(220, 100, 150, 100), at(230, 110, 60, 40)]
         );
         // Facet's own windows get no UI Automation parts.
         assert!(chain.iter().all(|z| z.kind != ZoneKind::Part));
