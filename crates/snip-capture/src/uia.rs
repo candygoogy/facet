@@ -68,6 +68,20 @@ impl Client {
     /// earlier one it overlaps). `None` when the application does not answer, or not within
     /// [`DEADLINE`].
     pub(crate) fn snapshot(&self, hwnd: HWND, clip: Rect) -> Option<Vec<Zone>> {
+        let raw = self.raw_parts(hwnd)?;
+        Some(clip_parts_to_ancestors(clip, &raw))
+    }
+
+    /// The bounding rectangles of window `hwnd`'s parts as the application gives them (on
+    /// screen, tooltips left out; the window's own element is not among them), unclipped,
+    /// for [`crate::windows`] to find what a window with a clear margin shows. `None` as
+    /// for [`Client::snapshot`].
+    pub(crate) fn part_rects(&self, hwnd: HWND) -> Option<Vec<Rect>> {
+        Some(self.raw_parts(hwnd)?.iter().map(|p| p.rect).collect())
+    }
+
+    /// The parts of `hwnd` in pre-order with their parents, unclipped.
+    fn raw_parts(&self, hwnd: HWND) -> Option<Vec<RawPart>> {
         let start = Instant::now();
         // SAFETY: plain COM call on the thread that made the client; the handle is only
         // passed on, and a closed window makes the call fail.
@@ -120,7 +134,7 @@ impl Client {
                 push_cached_children(&elem, Some(idx), &mut stack);
             }
         }
-        Some(clip_parts_to_ancestors(clip, &raw))
+        Some(raw)
     }
 }
 
