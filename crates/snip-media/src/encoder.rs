@@ -50,6 +50,7 @@ use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
+use crate::deferred::Deferred;
 use crate::timeline::{TICKS_PER_SECOND, Ticks, bitrate_bps, frame_duration, nearest_frame};
 use crate::{GraphicsDevice, MediaError, SourceFrame};
 
@@ -229,14 +230,30 @@ fn sink_writer(
 const WARM_SIZE: Size = Size { w: 1920, h: 1080 };
 const WARM_FPS: u8 = 60;
 
-/// Makes a writer as [`VideoWriter::create`]'s hardware one on `device`, into memory, up to
-/// its streams' types (it never begins writing), and lets it go at once: the sink writer,
-/// the MP4 sink, the AAC encoder and the graphics card's H.264 encoder with its driver are
-/// loaded and set up once ahead of a recording, so the recording's own writer finds them
-/// loaded (on this PC, provisionally, its writer then takes about 210 ms instead of 320).
-/// Nothing is written to disk. Whether the writer loaded the hardware encoder.
-pub(crate) fn warm_writer(device: &GraphicsDevice) -> Result<bool, MediaError> {
-    let _mf = MfRuntime::start()?;
+/// Makes a writer as [`VideoWriter::create`]'s hardware one on `device`, ahead of a
+/// recording: the sink writer, the MP4 sink, the AAC encoder and the graphics card's H.264
+/// encoder with its driver are loaded and set up, so the recording's own writer finds them
+/// loaded. Nothing is written to disk. Whether the writer loaded the hardware encoder.
+///
+/// With `keep` (the size and rate the recording is expected at) and [`reuse_on`], the
+/// writer is kept, begun, over a stream that holds its few bytes in memory
+/// ([`Deferred`]), for the recording to take if its size and rate match ([`take_warm`]):
+/// its writer then exists already. Otherwise it is made at 1920 x 1080, up to its streams'
+/// types, and let go at once. With `keep`, nothing is made once a recording has made its
+/// writer.
+pub(crate) fn warm_writer(
+    device: &GraphicsDevice,
+    keep: Option<(Size, u8)>,
+) -> Result<bool, MediaError> {
+    let runtime = MfRuntime::start()?;
+    if let Some((size, fps)) = keep.filter(|_| reuse_on()) {
+        if matches!(*warm_slot(), WarmSlot::Closed) {
+            // A recording is making its writer already: warming now would only slow it.
+            tracing::info!("encoder: no warm-up, a recording's writer is made already");
+            return Ok(false);
+        }
+        return keep_warm_writer(device, even(size), fps, runtime);
+    }
     // SAFETY: a stream on a block it allocates and frees itself when released.
     let bytes = unsafe {
         CreateStreamOnHGlobal(HGLOBAL::default(), true)
@@ -252,6 +269,140 @@ pub(crate) fn warm_writer(device: &GraphicsDevice) -> Result<bool, MediaError> {
     let hardware = loaded_hardware_encoder(&w, video);
     drop(w);
     Ok(hardware)
+}
+
+/// `SNIP_ENCODER_REUSE=0` (read once): the warm-up's writer is let go at once and every
+/// recording makes its own, as before.
+fn reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SNIP_ENCODER_REUSE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A begun writer made ahead of a recording ([`warm_writer`] with `keep`), waiting for it.
+struct Warm {
+    writer: IMFSinkWriter,
+    video: u32,
+    audio: u32,
+    size: Size,
+    fps: u8,
+    /// The device its writer took GPU samples from (its raw pointer).
+    device: usize,
+    stream: Deferred,
+    // Last: Media Foundation shuts down after the writer is released.
+    _mf: MfRuntime,
+}
+
+// SAFETY: the sink writer is free-threaded and was made in the multithreaded COM apartment,
+// as the thread that takes it is (`MfRuntime`); it is moved, never shared.
+unsafe impl Send for Warm {}
+
+/// The process's writer made ahead: none yet, one waiting, or none any more (a recording
+/// has made its writer, so one made ahead after that is let go).
+enum WarmSlot {
+    Open,
+    Ready(Warm),
+    Closed,
+}
+
+static WARM: std::sync::Mutex<WarmSlot> = std::sync::Mutex::new(WarmSlot::Open);
+
+fn warm_slot() -> std::sync::MutexGuard<'static, WarmSlot> {
+    WARM.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`warm_writer`]'s kept writer: made, begun and left in [`WARM`] if it loaded the
+/// hardware encoder and no recording has made its writer yet.
+fn keep_warm_writer(
+    device: &GraphicsDevice,
+    size: Size,
+    fps: u8,
+    runtime: MfRuntime,
+) -> Result<bool, MediaError> {
+    if size.w == 0 || size.h == 0 || fps == 0 {
+        return Err(MediaError::Unsupported("empty video size or rate"));
+    }
+    let (stream, handle) = Deferred::new();
+    // SAFETY: wraps a live stream; the byte stream holds its own reference.
+    let bytes =
+        unsafe { MFCreateMFByteStreamOnStream(&stream) }.map_err(mf("warm writer's stream"))?;
+    let (w, video, audio) =
+        sink_writer_into(Output::Stream(&bytes), size, fps, Some(device.manager()))?;
+    let hardware = loaded_hardware_encoder(&w, video);
+    if !hardware {
+        return Ok(false);
+    }
+    // SAFETY: plain call on a live writer.
+    unsafe { w.BeginWriting() }.map_err(mf("BeginWriting"))?;
+    let warm = Warm {
+        writer: w,
+        video,
+        audio,
+        size,
+        fps,
+        device: device.device().as_raw() as usize,
+        stream: handle,
+        _mf: runtime,
+    };
+    let held = warm.stream.held();
+    let mut slot = warm_slot();
+    if matches!(*slot, WarmSlot::Open) {
+        *slot = WarmSlot::Ready(warm);
+        tracing::info!(
+            w = size.w,
+            h = size.h,
+            fps,
+            held,
+            "encoder: kept for the recording"
+        );
+    }
+    Ok(true)
+}
+
+/// The writer made ahead ([`keep_warm_writer`]) if it is for `size` and `fps` on `device`,
+/// its stream now writing the file at `path`; `None` otherwise (any writer made ahead goes).
+/// Either way no writer made ahead is kept after this.
+fn take_warm(
+    path: &Path,
+    size: Size,
+    fps: u8,
+    device: &GraphicsDevice,
+) -> Option<(IMFSinkWriter, u32, u32)> {
+    let taken = std::mem::replace(&mut *warm_slot(), WarmSlot::Closed);
+    let WarmSlot::Ready(warm) = taken else {
+        return None;
+    };
+    let fits =
+        warm.size == size && warm.fps == fps && warm.device == device.device().as_raw() as usize;
+    if !fits {
+        tracing::info!(
+            kept_w = warm.size.w,
+            kept_h = warm.size.h,
+            kept_fps = warm.fps,
+            w = size.w,
+            h = size.h,
+            fps,
+            "encoder: the one kept does not fit; a new one is made"
+        );
+        let_go(warm);
+        return None;
+    }
+    if let Err(e) = warm.stream.attach(path) {
+        tracing::warn!("encoder: the one kept cannot write the file ({e}); a new one is made");
+        let_go(warm);
+        return None;
+    }
+    Some((warm.writer.clone(), warm.video, warm.audio))
+}
+
+/// Lets a writer made ahead go on a thread of its own: releasing a begun hardware encoder
+/// should not hold up the recording's own writer, made meanwhile.
+fn let_go(warm: Warm) {
+    let spawned = std::thread::Builder::new()
+        .name("facet-rec-let-go".into())
+        .spawn(move || drop(warm));
+    // Without a thread, it went with the closure.
+    drop(spawned);
 }
 
 /// [`sink_writer`] into `out`.
@@ -712,6 +863,8 @@ pub struct VideoWriter {
     /// (its staging index, media time and slot), and the staging texture the next one takes.
     cpu_queued: Option<(usize, Ticks, i64)>,
     cpu_next: usize,
+    /// The writer is the one made ahead ([`warm_writer`] with `keep`).
+    reused: bool,
     // Last: Media Foundation shuts down after every object above is released.
     _mf: MfRuntime,
 }
@@ -771,17 +924,27 @@ impl VideoWriter {
             cpu_buffers: Vec::new(),
             cpu_queued: None,
             cpu_next: 0,
+            reused: false,
             _mf: mf,
         };
         if hardware {
-            let gpu = sink_writer(path, size, fps, Some(device.manager())).and_then(|w| {
-                if !loaded_hardware_encoder(&w.0, w.1) {
-                    return Err(MediaError::Unsupported("no hardware H.264 encoder"));
-                }
-                Ok((w, gpu_allocator(device, size, fps)?))
-            });
+            let kept = take_warm(path, size, fps, device);
+            let reused = kept.is_some();
+            let gpu = kept
+                .map_or_else(|| sink_writer(path, size, fps, Some(device.manager())), Ok)
+                .and_then(|w| {
+                    if !loaded_hardware_encoder(&w.0, w.1) {
+                        return Err(MediaError::Unsupported("no hardware H.264 encoder"));
+                    }
+                    Ok((w, gpu_allocator(device, size, fps)?))
+                });
             match gpu {
-                Ok((w, alloc)) => return Ok(make(w, EncoderKind::Hardware, Target::Gpu(alloc))),
+                Ok((w, alloc)) => {
+                    tracing::info!(reused, "encoder: hardware writer ready");
+                    let mut writer = make(w, EncoderKind::Hardware, Target::Gpu(alloc));
+                    writer.reused = reused;
+                    return Ok(writer);
+                }
                 Err(e) => {
                     tracing::warn!("hardware encoder unavailable ({e}); using the software one");
                     let _ = std::fs::remove_file(path);
@@ -817,6 +980,12 @@ impl VideoWriter {
     /// The encoder in use.
     pub fn kind(&self) -> EncoderKind {
         self.kind
+    }
+
+    /// Whether the writer is the one made ahead of the recording ([`crate::warm_encoder_for`]).
+    #[doc(hidden)]
+    pub fn reused(&self) -> bool {
+        self.reused
     }
 
     /// Frames dropped so far because the encoder was still busy with earlier ones.

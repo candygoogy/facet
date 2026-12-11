@@ -6,6 +6,7 @@
 
 pub mod audio;
 mod convert;
+mod deferred;
 mod device;
 mod encoder;
 mod finish;
@@ -26,6 +27,7 @@ mod verify;
 pub use convert::hdr_to_sdr;
 pub use device::{
     GraphicsDevice, MediaDevice, MediaError, SourceFrame, media_device, warm_encoder,
+    warm_encoder_for,
 };
 pub use encoder::{
     AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,

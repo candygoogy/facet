@@ -220,7 +220,20 @@ pub fn media_device() -> Result<Arc<MediaDevice>, MediaError> {
 /// loaded the hardware encoder (false on a PC without one, which records with the software
 /// one). Call on a worker thread, never on a single-threaded UI COM thread.
 pub fn warm_encoder(device: &GraphicsDevice) -> Result<bool, MediaError> {
-    crate::encoder::warm_writer(device)
+    crate::encoder::warm_writer(device, None)
+}
+
+/// [`warm_encoder`] for a recording expected at `size` (made even) and `fps`: the writer is
+/// kept, begun, for the recording's [`crate::VideoWriter::create`] to take when its size,
+/// rate and device match, so its writer exists already (off with `SNIP_ENCODER_REUSE=0`).
+/// It holds no file: the recording's is made when it takes the writer. One that does not
+/// match, or comes after a recording made its writer, is let go.
+pub fn warm_encoder_for(
+    device: &GraphicsDevice,
+    size: snip_geometry::Size,
+    fps: u8,
+) -> Result<bool, MediaError> {
+    crate::encoder::warm_writer(device, Some((size, fps)))
 }
 
 /// One frame from a source: BGRA8 sRGB at the video size.
