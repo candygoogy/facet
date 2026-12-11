@@ -195,6 +195,7 @@ impl MainWindow {
         match view {
             View::Home => {
                 this.home(window, cx);
+                Self::settings_ahead(window, cx);
             }
             View::Settings => {
                 let settings = this.settings(window, cx);
@@ -316,6 +317,25 @@ impl MainWindow {
         // every toggle, scroll, or status notification.
         self.settings = Some(settings.clone());
         settings
+    }
+
+    /// Makes Settings in a turn of its own once Home's first frame is on the screen (the
+    /// second frame has begun), so the first turn to Settings only animates: no settings
+    /// read, no model or view made inside the turn's first frame. Nothing if Settings was
+    /// made meanwhile.
+    fn settings_ahead(window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.weak_entity();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                window
+                    .spawn(cx, async move |cx| {
+                        let _ = me.update_in(cx, |this, window, cx| {
+                            this.settings(window, cx);
+                        });
+                    })
+                    .detach();
+            });
+        });
     }
 
     /// What a launch's `open` asks of this window: Home, or Settings (at its page, if
