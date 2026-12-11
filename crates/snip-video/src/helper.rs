@@ -34,8 +34,8 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP, WM_QUIT,
+    DispatchMessageW, GetCursorPos, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP, WM_QUIT,
 };
 
 use crate::clip_window::ClipWindow;
@@ -540,6 +540,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         // The media device and the encoder warming since the start,
         // during the 3-4 s `ahead` window while Core waits for the user to click Start.
         app.prewarmed = prewarm;
+        app.warm_due = countdown_warm();
     }
     // Deferred past `open_clip` so clip cold open does not contend with the leftover sweep.
     sweep_leftovers();
@@ -606,6 +607,19 @@ fn prepare_delay_of(value: Option<String>) -> Option<Duration> {
         .map(|ms| Duration::from_millis(ms.min(1500)))
 }
 
+/// `SNIP_COUNTDOWN_WARM=0` (read once): the countdown starts as before, for the screen's
+/// A/B: no warm-up while a helper started ahead waits ([`App::warm_ahead`]), and its first
+/// frame painted with the border's and the record bar's first ([`App::begin`]).
+fn countdown_warm() -> bool {
+    static WARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WARM.get_or_init(|| countdown_warm_of(std::env::var("SNIP_COUNTDOWN_WARM").ok()))
+}
+
+/// [`countdown_warm`] from the variable's value: on unless it is `0`.
+fn countdown_warm_of(value: Option<String>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
 /// A loop turn longer than this during the countdown's first [`SLOW_TURN_WINDOW`] is logged
 /// ([`App::trace_turn`]): three frames at 240 Hz.
 const SLOW_TURN: Duration = Duration::from_millis(12);
@@ -645,6 +659,8 @@ struct App {
     /// reset) is made out too.
     away: bool,
     count_start: Option<Instant>,
+    /// A recording helper's first turn has yet to warm the countdown ([`App::warm_ahead`]).
+    warm_due: bool,
     /// The slow turns logged for this countdown ([`App::trace_turn`]).
     slow_turns: u8,
     /// The last frame's time in the countdown's, the border's and the record bar's frame,
@@ -716,6 +732,7 @@ impl App {
             finishing_since: None,
             away: false,
             count_start: None,
+            warm_due: false,
             slow_turns: 0,
             frame_parts: [0.0; 3],
             ticks: 0,
@@ -755,12 +772,18 @@ impl App {
             } else {
                 Vec::new()
             };
-            let timeout = loop_wait_ms(animating, || {
-                (
-                    self.next_due().map(|t| t.saturating_duration_since(now)),
-                    self.quiet(now),
-                )
-            });
+            // The first turn of a helper that warms does not wait: a job already there is
+            // begun at once, otherwise the warm-up comes before the wait for it.
+            let timeout = if self.warm_due {
+                0
+            } else {
+                loop_wait_ms(animating, || {
+                    (
+                        self.next_due().map(|t| t.saturating_duration_since(now)),
+                        self.quiet(now),
+                    )
+                })
+            };
             // SAFETY: the handles live through the call (the frame clock's, never closed).
             let woke: WAIT_EVENT = unsafe {
                 MsgWaitForMultipleObjectsEx(
@@ -781,6 +804,7 @@ impl App {
             self.framed = false;
             self.frame_parts = [0.0; 3];
             self.drain();
+            self.warm_ahead();
             let drained = Instant::now();
             self.turn();
             let turned = Instant::now();
@@ -803,6 +827,36 @@ impl App {
             }
         }
         self.leave_now();
+    }
+
+    /// Once, in a recording helper's first turn, unless a job came with it: paints the
+    /// countdown off-screen at the scale of the monitor under the pointer
+    /// ([`crate::countdown::warm`]), while Core waits for the user to click Start, so the
+    /// countdown's first frame does not make what Direct2D makes the first time. A helper
+    /// whose job is there at once (started for it) skips it: the countdown is not held up.
+    fn warm_ahead(&mut self) {
+        if !std::mem::take(&mut self.warm_due) || self.job.is_some() {
+            return;
+        }
+        let t = Instant::now();
+        let mut p = windows::Win32::Foundation::POINT::default();
+        // SAFETY: `p` is a live local the call fills in.
+        let _ = unsafe { GetCursorPos(&mut p) };
+        let spot = Rect {
+            left: p.x,
+            top: p.y,
+            right: p.x + 1,
+            bottom: p.y + 1,
+        };
+        let scale = follow::screen_of(spot).map_or(100, |s| s.scale_percent);
+        let (dark, accent) = (self.look.dark, self.look.accent);
+        let r = crate::countdown::warm(&self.renderer, scale, dark, accent);
+        info!(
+            ms = t.elapsed().as_secs_f64() * 1000.0,
+            scale,
+            ok = r.is_ok(),
+            "countdown: warmed ahead"
+        );
     }
 
     /// Logs a loop turn of the countdown's first [`SLOW_TURN_WINDOW`] that took over
@@ -1377,6 +1431,9 @@ impl App {
     fn begin(&mut self, now: Instant) -> Option<Cmd> {
         let job = self.job.clone()?;
         self.away = false;
+        // The count begins once the border and the record bar have had their first frame
+        // ([`App::start_count`]).
+        let late_count = job.countdown && countdown_warm();
         if job.quiet_game {
             self.geo = geo_of(&job);
             self.follow = None;
@@ -1439,7 +1496,9 @@ impl App {
                 if job.countdown {
                     match Countdown::new(&self.renderer, g.zone, scale, self.look.animate) {
                         Ok(mut c) => {
-                            c.start(now);
+                            if !late_count {
+                                c.start(now);
+                            }
                             self.countdown = Some(c);
                         }
                         Err(e) => warn!("no countdown: {e}"),
@@ -1514,10 +1573,31 @@ impl App {
                 Some(Cmd::Failed(StopReason::EncoderFailed))
             }
         };
-        if (!quiet_game || self.game_hud.is_some()) && follow_up.is_none() {
+        let framing = (!quiet_game || self.game_hud.is_some()) && follow_up.is_none();
+        if framing {
             self.frame();
         }
+        if late_count {
+            self.start_count(framing);
+        }
         follow_up
+    }
+
+    /// The count begins now, after the border's and the record bar's first frames (made
+    /// first in the same turn, their windows new): the countdown's first frame, painted
+    /// with `paint`, comes last in the turn, so nothing after it holds its next frame up
+    /// (2026-12-11: they held it up 22-28 ms on a cold helper). The seconds Core hears
+    /// count from here too.
+    fn start_count(&mut self, paint: bool) {
+        let Some(c) = &mut self.countdown else {
+            return;
+        };
+        let now = Instant::now();
+        c.start(now);
+        self.count_start = Some(now);
+        if paint && self.frame_countdown(now) {
+            self.recover(now);
+        }
     }
 
     /// The prepare of job `job` came back. Only the job counting down now takes it, and
@@ -1921,26 +2001,7 @@ impl App {
         let mut failed = false;
         self.frame_parts = [0.0; 3];
         let part = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
-        if let Some(c) = &mut self.countdown
-            && c.needs_frame(now)
-        {
-            match c.frame(now, self.look.dark, self.look.accent) {
-                Ok(true) if !self.cold_start_logged => {
-                    self.cold_start_logged = true;
-                    info!(
-                        process_ms = process_age_ms(),
-                        since_main_ms = self.main_started.elapsed().as_millis() as u64,
-                        "countdown: \"3\" shown (cold start)"
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("countdown: {e}");
-                    failed = true;
-                }
-            }
-            self.frame_parts[0] = part(now);
-        }
+        failed |= self.frame_countdown(now);
         let t = Instant::now();
         if let Some(b) = &mut self.border
             && b.needs_frame(now)
@@ -2004,6 +2065,35 @@ impl App {
         if failed {
             self.recover(now);
         }
+    }
+
+    /// The countdown's frame at `now`, should it need one; true when its paint failed.
+    fn frame_countdown(&mut self, now: Instant) -> bool {
+        let Some(c) = &mut self.countdown else {
+            return false;
+        };
+        if !c.needs_frame(now) {
+            return false;
+        }
+        let t = Instant::now();
+        let failed = match c.frame(now, self.look.dark, self.look.accent) {
+            Ok(true) if !self.cold_start_logged => {
+                self.cold_start_logged = true;
+                info!(
+                    process_ms = process_age_ms(),
+                    since_main_ms = self.main_started.elapsed().as_millis() as u64,
+                    "countdown: \"3\" shown (cold start)"
+                );
+                false
+            }
+            Ok(_) => false,
+            Err(e) => {
+                warn!("countdown: {e}");
+                true
+            }
+        };
+        self.frame_parts[0] = t.elapsed().as_secs_f64() * 1000.0;
+        failed
     }
 
     /// After a failed paint: a new device if it was lost, and new windows on it.
@@ -2540,5 +2630,104 @@ mod tests {
         // `needs_frame` become true (e.g. first-show prime or hover), never on idle wakes.
         assert!(!should_run_frame(false, msg_woke, 0, None, false));
         assert!(should_run_frame(false, msg_woke, 0, None, true));
+    }
+
+    #[test]
+    fn the_countdown_warm_switch_is_on_unless_zero() {
+        assert!(countdown_warm_of(None));
+        assert!(countdown_warm_of(Some("1".into())));
+        assert!(!countdown_warm_of(Some("0".into())));
+        assert!(!countdown_warm_of(Some(" 0 ".into())));
+    }
+
+    /// By hand, one cold process a run, release build (`SNIP_TEST_WARM=1` for a warmed
+    /// one): what the countdown's, the border's and the record bar's windows and first
+    /// frames cost on a cold helper's device, after [`crate::countdown::warm`] or not.
+    /// 2026-12-11, 5 interleaved rounds, medians (provisional, agent priority): the
+    /// countdown's first frame 13.2 ms cold, 3.5 ms warmed (the warm-up 12.2 ms); the bar's
+    /// window 4.2 / 2.9 ms. Nothing shows.
+    #[test]
+    #[ignore = "timing, by hand"]
+    fn first_frames_cost() {
+        let warm = std::env::var("SNIP_TEST_WARM").is_ok_and(|v| v == "1");
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let renderer = GraphicsDevice::new()
+            .map_err(|e| e.to_string())
+            .and_then(|g| Renderer::with_device(g.device()).map_err(|e| e.to_string()))
+            .expect("renderer");
+        let zone = Rect {
+            left: 400,
+            top: 300,
+            right: 1680,
+            bottom: 1020,
+        };
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let area = Rect {
+            bottom: 1392,
+            ..monitor
+        };
+        let (scale, dark, accent) = (150, true, [215, 120, 0, 255]);
+        let t = Instant::now();
+        if warm {
+            crate::countdown::warm(&renderer, scale, dark, accent).expect("warm");
+        }
+        let warm_ms = ms(t);
+        let t = Instant::now();
+        let border = Border::new(&renderer, zone, monitor, scale, true).expect("border");
+        let border_new = ms(t);
+        let t = Instant::now();
+        let mut c = Countdown::new(&renderer, zone, scale, true).expect("countdown");
+        c.keep_off_screen();
+        let countdown_new = ms(t);
+        let state = RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: rec_mic(snip_ipc::MicState::Off),
+        };
+        let look = Look {
+            dark,
+            accent,
+            animate: true,
+        };
+        let t = Instant::now();
+        let mut bar = ControlBar::new(&renderer, zone, area, scale, state, look).expect("bar");
+        bar.keep_off_screen();
+        let bar_new = ms(t);
+        let t0 = Instant::now();
+        bar.enter_counting_after(Duration::ZERO, t0);
+        let t = Instant::now();
+        bar.frame(&renderer, t0, 0, 0.0).expect("bar frame");
+        let bar_1 = ms(t);
+        c.start(t0);
+        let t = Instant::now();
+        c.frame(t0 + Duration::from_millis(8), dark, accent)
+            .expect("countdown frame");
+        let countdown_1 = ms(t);
+        let t = Instant::now();
+        c.frame(t0 + Duration::from_millis(12), dark, accent)
+            .expect("countdown frame");
+        let countdown_2 = ms(t);
+        drop(border);
+        println!(
+            "first_frames warm={warm} warm_ms={warm_ms:.2} border_new={border_new:.2} \
+             countdown_new={countdown_new:.2} bar_new={bar_new:.2} bar_1={bar_1:.2} \
+             countdown_1={countdown_1:.2} countdown_2={countdown_2:.2}"
+        );
+    }
+
+    #[test]
+    fn the_countdown_warms_off_screen() {
+        let Ok(renderer) = Renderer::new(Backend::Software) else {
+            panic!("no software renderer");
+        };
+        for scale in [100, 150, 250] {
+            assert!(crate::countdown::warm(&renderer, scale, true, [215, 120, 0, 255]).is_ok());
+        }
     }
 }
