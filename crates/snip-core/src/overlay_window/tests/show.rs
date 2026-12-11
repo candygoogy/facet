@@ -224,11 +224,9 @@ fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {
     assert!(activates(true, false));
     assert!(!activates(false, true));
     assert!(!activates(false, false));
-    assert!(switch_on(Some(" 1 ")) && switch_on(Some("On")) && switch_on(Some("true")));
-    assert!(!switch_on(None) && !switch_on(Some("0")) && !switch_on(Some("off")));
 }
 
-/// With `SNIP_FG_THREAD=1` the switch after an early frame goes to the helper thread: the
+/// The switch after an early frame goes to the helper thread (unless `SNIP_FG_THREAD=0`): the
 /// watch leaves the overlay as it is until the answer, which finishes the switch on the UI
 /// thread (an older show's answer does nothing). A session that ended first gives the
 /// foreground back to the program it opened over; once the next session has shown, that

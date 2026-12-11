@@ -292,19 +292,14 @@ impl FirstFrame {
     }
 }
 
-/// The environment variable that takes the foreground after an early first frame on a
-/// helper thread (`1`, `on` or `true`; off by default) so the UI thread keeps painting
-/// during the switch ([`snip_win::take_foreground_on_helper`]); read once, as the overlay
-/// is made.
+/// After an early first frame the foreground is taken on a helper thread, so the UI
+/// thread keeps painting during the switch ([`snip_win::take_foreground_on_helper`]): the
+/// user's `xtask smooth` of 2026-12-11 had fewer late entrance frames this way (30 of 49
+/// entrances with a gap over 6.5 ms against 35). This environment variable set to `0`
+/// (`off`, `false`) takes it on the UI thread as before; read once, as the overlay is made.
+/// The switch is removed after the user's hands-on check that Esc right after an open is
+/// never lost.
 pub const FG_THREAD_VAR: &str = "SNIP_FG_THREAD";
-
-/// Whether a switch variable's value (`None` when unset) says `1`, `on` or `true`.
-fn switch_on(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    })
-}
 
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
@@ -423,9 +418,9 @@ pub(crate) struct ShowSteps {
     pub(crate) setup_ms: f64,
     /// Showing the windows (`SetWindowPos`).
     pub(crate) show_windows_ms: f64,
-    /// Taking the foreground and the focus ([`snip_win::take_foreground`]). With
-    /// [`FG_THREAD_VAR`] only handing it to the helper thread; the switch itself is logged
-    /// as "overlay: foreground taken on the helper thread".
+    /// Taking the foreground and the focus ([`snip_win::take_foreground`]). After an early
+    /// frame only handing it to the helper thread ([`FG_THREAD_VAR`]); the switch itself is
+    /// logged as "overlay: foreground taken on the helper thread".
     pub(crate) take_foreground_ms: f64,
     /// Painting the first visible frame (with the selection placed at the pointer), its
     /// presents left out.
@@ -2219,7 +2214,7 @@ impl Overlay {
             frame_drawn,
             show_steps: None,
             first_frame: FirstFrame::from_env(),
-            fg_thread: switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
+            fg_thread: crate::warm::switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
             foreground_pending: None,
             foreground_generation: 0,
