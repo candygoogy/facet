@@ -1782,6 +1782,35 @@ impl PinChrome {
         Ok(None)
     }
 
+    /// The chrome's state for a `diag:` log line: the cover fade (`none`, or its opacity now
+    /// and target), each part's opacity now, the hover, lift and click-through flags, and its
+    /// layout. Cheap: a few reads, one string.
+    pub fn diag(&self) -> String {
+        let cover = match self.cover.borrow().as_ref() {
+            Some(f) => format!("{:.2}->{:.2}", f.now(), f.target.get()),
+            None => "none".to_owned(),
+        };
+        let p = self.pin.get();
+        format!(
+            "cover={cover} badge={:.2} rest={:.2} up={:.2} glow={:.2} lift={:.2} button={:.2} \
+             c_hovered={} c_lifted={} c_through={} small={} pin={}x{} margin={} scale={}",
+            self.badge.now(),
+            self.rest_fade.now(),
+            self.up_fade.now(),
+            self.glow_fade.now(),
+            self.lift_fade.now(),
+            self.button.now(),
+            self.hovered.get(),
+            self.lifted.get(),
+            self.through.get(),
+            self.small.get(),
+            p.w,
+            p.h,
+            self.margin.get(),
+            self.scale.get(),
+        )
+    }
+
     /// Makes what [`PinChrome::cover`] fades, at rest (fully shown), ahead of an overlay
     /// that may come (at the capture key's prefix), so its fade-out only plays.
     pub fn prepare_cover(&self) -> Result<(), WinError> {

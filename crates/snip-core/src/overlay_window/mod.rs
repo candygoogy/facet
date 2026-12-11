@@ -3888,6 +3888,7 @@ impl State {
         }
         self.await_clean(&mut frozen);
         for w in &mut self.windows {
+            w.diag_line("forget", "show");
             w.forget_frames();
             w.fade = None;
             let texture = frozen
@@ -4682,6 +4683,7 @@ impl State {
                 Ok(image) => {
                     w.image = Some(image);
                     w.backdrop.clear();
+                    w.diag_line("forget", "swap_clean");
                     w.forget_frames();
                     replaced = true;
                 }
@@ -4828,6 +4830,7 @@ impl State {
                 w.commit_pending = true;
             }
             w.backdrop.set_dim(base_dim);
+            w.diag_line("forget", "theme");
             w.forget_marks();
         }
         self.redraw();

@@ -483,6 +483,13 @@ impl State {
             .flatten();
         // The line held there that went, leaving there with the light's cover.
         let leaving_line = s.marks_motion.compositor_leave();
+        // For the `diag:` lines of the zone outline ([`super::logging::diag_zone`]): what
+        // the pointer lights, and the line the marks draw.
+        let diag_hover = selection.hover_rect();
+        let diag_marks = motion
+            .marks
+            .line
+            .filter(|_| !motion.marks.line_on_compositor);
         let mut highlight_failed = false;
         let scale = s.bar.scale_percent;
         for (index, w) in self.windows.iter_mut().enumerate() {
@@ -894,6 +901,16 @@ impl State {
                 && w.highlight_shown == wanted
                 && let Some((r, _)) = wanted
             {
+                super::logging::diag_zone(
+                    "repaint",
+                    if exiting { "exit" } else { "forgotten" },
+                    "highlight",
+                    Some(origin),
+                    Some(r),
+                    Some(r),
+                    diag_hover,
+                    diag_marks,
+                );
                 let local = r.translate(-origin.left, -origin.top);
                 let size = w.marks.target.size();
                 if let Err(e) =
@@ -907,6 +924,24 @@ impl State {
                 commit = true;
             }
             if w.highlight_shown != wanted {
+                let leaves =
+                    leaving_line.filter(|l| w.highlight_shown == Some((l.rect, l.came_in)));
+                let (event, reason) = match (w.highlight_shown, wanted) {
+                    (None, _) => ("show", "hover"),
+                    (Some(_), Some(_)) => ("move", "hover"),
+                    (Some(_), None) if leaves.is_some() => ("fade_out", "leave"),
+                    (Some(_), None) => ("hide", "taken_back"),
+                };
+                super::logging::diag_zone(
+                    event,
+                    reason,
+                    "highlight",
+                    Some(origin),
+                    w.highlight_shown.map(|(r, _)| r),
+                    wanted.map(|(r, _)| r),
+                    diag_hover,
+                    diag_marks,
+                );
                 match wanted {
                     Some((r, since)) => {
                         let local = r.translate(-origin.left, -origin.top);
@@ -1054,6 +1089,20 @@ impl State {
                         let leave = line_leave(came_in, Instant::now());
                         w.stack.fade_highlight(&leave, Duration::ZERO)?;
                     }
+                    super::logging::diag_zone(
+                        "exit",
+                        if painted_dim {
+                            "fade_with_dim"
+                        } else {
+                            "marks_leave"
+                        },
+                        "highlight+marks",
+                        Some(origin),
+                        w.highlight_shown.map(|(r, _)| r),
+                        None,
+                        diag_hover,
+                        diag_marks,
+                    );
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
@@ -1168,6 +1217,22 @@ impl State {
                 s.last_marks_at = Some(at);
             }
             if let Some(h) = highlight_now {
+                if s.highlight_shown != Some(h) {
+                    super::logging::diag_zone(
+                        "lit",
+                        "hover",
+                        if motion.marks.line_on_compositor {
+                            "highlight"
+                        } else {
+                            "marks"
+                        },
+                        None,
+                        s.highlight_shown.flatten(),
+                        h,
+                        diag_hover,
+                        diag_marks,
+                    );
+                }
                 s.highlight_shown = Some(h);
             }
         }
