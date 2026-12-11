@@ -294,28 +294,6 @@ impl FirstFrame {
     }
 }
 
-/// After an early first frame the foreground is taken on a helper thread, so the UI
-/// thread keeps painting during the switch ([`snip_win::take_foreground_on_helper`]): the
-/// user's `xtask smooth` of 2026-12-11 had fewer late entrance frames this way (30 of 49
-/// entrances with a gap over 6.5 ms against 35). This environment variable set to `0`
-/// (`off`, `false`) takes it on the UI thread as before; read once, as the overlay is made.
-/// The switch is removed after the user's hands-on check that Esc right after an open is
-/// never lost.
-pub const FG_THREAD_VAR: &str = "SNIP_FG_THREAD";
-
-/// When the foreground helper's switch went through ([`FG_THREAD_VAR`]), its answer
-/// ([`State::on_foreground_done`]) no longer calls `SetFocus` on the UI thread: the window is
-/// in front, and the activation Windows sends it (`WM_ACTIVATE`, answered by
-/// `DefWindowProcW`) gives it the focus by itself. The answer's `SetFocus` ran that
-/// activation inside it, 6 to 8 ms on the UI thread right after the first frame (`xtask
-/// smooth` 2026-12-11: `WM_APP+0x48` 6.2 to 8.1 ms in the first gap, the activation's own
-/// messages 1.5 ms of it), where the activation by itself took 1.3 to 2.9 ms. Should the
-/// focus not have come by the watch's next look, the watch sets it
-/// ([`State::repair_focus`]). This environment variable set to `0` (`off`, `false`) calls
-/// `SetFocus` in the answer as before; read once, as the overlay is made. Removed after the
-/// user's screen check.
-pub const FOCUS_BY_ACTIVATION_VAR: &str = "SNIP_FOCUS_BY_ACTIVATION";
-
 // During the entrance, a pointer that moves as the overlay opens is followed on the
 // compositor's clock from the show on ([`State::watch_from_show`]), not only after a first
 // move message, whose turn of the loop handles the activation and the overlay's own posted
@@ -367,8 +345,8 @@ fn arm_shell_check(s: &mut Session, target: HWND) -> bool {
     }
 }
 
-/// A foreground switch handed to the helper thread ([`FG_THREAD_VAR`]), until its
-/// [`WM_OVERLAY_FOREGROUND`] comes back.
+/// A foreground switch handed to the helper thread ([`State::foreground_on_helper`]),
+/// until its [`WM_OVERLAY_FOREGROUND`] comes back.
 #[derive(Debug, Clone, Copy)]
 struct ForegroundPending {
     /// Sent back as the message's `wparam`: an older show's answer is told apart.
@@ -449,8 +427,8 @@ pub(crate) struct ShowSteps {
     /// Showing the windows (`SetWindowPos`).
     pub(crate) show_windows_ms: f64,
     /// Taking the foreground and the focus ([`snip_win::take_foreground`]). After an early
-    /// frame only handing it to the helper thread ([`FG_THREAD_VAR`]); the switch itself is
-    /// logged as "overlay: foreground taken on the helper thread".
+    /// frame only handing it to the helper thread ([`State::foreground_on_helper`]); the
+    /// switch itself is logged as "overlay: foreground taken on the helper thread".
     pub(crate) take_foreground_ms: f64,
     /// Painting the first visible frame (with the selection placed at the pointer), its
     /// presents left out.
@@ -475,7 +453,7 @@ pub(crate) struct ShowSteps {
     /// when the switch began. Read so, not from `take_foreground_ms`, which is short too
     /// when the switch only goes to the helper thread.
     pub(crate) activated_in_show: bool,
-    /// The switch went to the helper thread ([`FG_THREAD_VAR`]).
+    /// The switch went to the helper thread ([`State::foreground_on_helper`]).
     pub(crate) foreground_on_helper: bool,
     /// The whole show.
     pub(crate) total_ms: f64,
@@ -595,8 +573,8 @@ const WM_OVERLAY_HIDDEN: u32 = WM_APP + 0x44;
 /// Posted to the first window after Frame 1 so bar shadow/backdrop warm-up and deferred
 /// magnetic window-rect collection run off the hotkey-to-overlay critical path.
 const WM_OVERLAY_PREPARE_BARS: u32 = WM_APP + 0x46;
-/// Posted to the focus window by the foreground helper thread ([`FG_THREAD_VAR`]): the
-/// switch is done ([`State::on_foreground_done`]).
+/// Posted to the focus window by the foreground helper thread
+/// ([`State::foreground_on_helper`]): the switch is done ([`State::on_foreground_done`]).
 const WM_OVERLAY_FOREGROUND: u32 = WM_APP + 0x48;
 
 /// Job sent to the persistent background hidden-window scanner thread.
@@ -1999,9 +1977,6 @@ struct State {
     /// Gives the foreground back to a window from a helper thread at a confirm, if it is
     /// still on one of the overlay's windows ([`hand_back::hand_back`]; tests replace it).
     hand_back: fn(isize, Vec<isize>),
-    /// A confirm keeps the foreground on the fading overlay until it hides
-    /// (`SNIP_KEEP_FG=1`, [`hand_back::keep_from_env`]).
-    keep_foreground: bool,
     /// A confirm's fade waits for Core to deliver its result before the foreground is
     /// handed back ([`Overlay::hand_back_now`]).
     hand_back_due: bool,
@@ -2041,11 +2016,6 @@ struct State {
     show_steps: Option<ShowSteps>,
     /// When a focused open paints its first visible frame ([`FIRST_FRAME_VAR`]).
     first_frame: FirstFrame,
-    /// After an early first frame the foreground is taken on a helper thread
-    /// ([`FG_THREAD_VAR`]).
-    fg_thread: bool,
-    /// The helper's switch done, the activation gives the focus ([`FOCUS_BY_ACTIVATION_VAR`]).
-    focus_by_activation: bool,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
     focus_now: fn() -> isize,
     /// Sets the keyboard focus on one of the overlay's windows (`SetFocus`; tests replace it).
@@ -2352,7 +2322,6 @@ impl Overlay {
             take_foreground: snip_win::take_foreground,
             restore_foreground: restore_foreground_window,
             hand_back: hand_back::hand_back,
-            keep_foreground: hand_back::keep_from_env(),
             hand_back_due: false,
             hand_back_shrink: hand_back::shrink_from_env(),
             free_clip: release_cursor_clip,
@@ -2367,10 +2336,6 @@ impl Overlay {
             frame_drawn,
             show_steps: None,
             first_frame: FirstFrame::from_env(),
-            fg_thread: crate::warm::switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
-            focus_by_activation: crate::warm::switch_on(
-                std::env::var(FOCUS_BY_ACTIVATION_VAR).ok().as_deref(),
-            ),
             focus_now,
             set_focus,
             input_waiting,
@@ -3765,9 +3730,7 @@ impl State {
         // until a Windows broadcast invalidates it.
         let look = SystemLook::query();
         self.system_look = Some(look);
-        if !self.keep_foreground {
-            hand_back::start();
-        }
+        hand_back::start();
         drop(snip_win::raise_priority());
         if let Some(p) = self.renderer.gpu_priority() {
             let _ = self.renderer.set_gpu_priority(p);
@@ -4302,10 +4265,9 @@ impl State {
             }
             switch_at = Instant::now();
             activated_in_show = focus_window.is_some_and(|t| (self.foreground)() == t.0 as isize);
-            // After an early frame the switch may go to the helper thread
-            // ([`FG_THREAD_VAR`]); its answer finishes it ([`State::on_foreground_done`]).
+            // After an early frame the switch goes to the helper thread; its answer finishes it
+            // ([`State::on_foreground_done`]).
             let on_helper = early
-                && self.fg_thread
                 && focus_window.is_some_and(|t| self.foreground_on_helper(t, previous_foreground));
             fg_on_helper = on_helper;
             // Over a full-screen program the focus stays with it: taking it would minimise it.
@@ -4909,7 +4871,7 @@ impl State {
     }
 
     /// A focused session whose window is in front but without the keyboard focus (the
-    /// activation that should have brought it did not, [`FOCUS_BY_ACTIVATION_VAR`]): the focus
+    /// activation that should have brought it did not, [`State::on_foreground_done`]): the focus
     /// goes to that window, as the helper's answer once did at once.
     fn repair_focus(&mut self) {
         let Some(s) = &self.session else { return };
@@ -4937,7 +4899,7 @@ impl State {
         else {
             return;
         };
-        // The helper thread is taking the foreground ([`FG_THREAD_VAR`]): its answer decides.
+        // The helper thread is taking the foreground: its answer decides.
         if self
             .foreground_pending
             .is_some_and(|p| p.since.elapsed() < FOREGROUND_HELPER_WAIT)
@@ -5126,7 +5088,9 @@ impl State {
         }
     }
 
-    /// Hands the foreground switch for `target` to the helper thread ([`FG_THREAD_VAR`]).
+    /// Hands the foreground switch for `target` to the helper thread, so the UI thread keeps
+    /// painting during it ([`snip_win::take_foreground_on_helper`]; fewer late entrance frames
+    /// in `xtask smooth`, Esc right after an open kept: hands-on check 2026-12-11).
     /// False when it could not be handed over: the caller switches as before.
     fn foreground_on_helper(&mut self, target: HWND, shown_over: isize) -> bool {
         self.foreground_generation = self.foreground_generation.wrapping_add(1);
@@ -5179,9 +5143,9 @@ impl State {
         {
             return;
         }
-        // In front already: the activation on its way gives the focus ([`FOCUS_BY_ACTIVATION_VAR`]).
-        let in_front =
-            set && self.focus_by_activation && (self.foreground)() == p.target.0 as isize;
+        // In front already: the activation on its way gives the focus, no `SetFocus` here
+        // (6 to 8 ms off the UI thread after the first frame; hands-on check 2026-12-11).
+        let in_front = set && (self.foreground)() == p.target.0 as isize;
         let had_focus = in_front || (self.take_foreground)(p.target.0 as isize);
         if had_focus {
             (self.free_clip)();

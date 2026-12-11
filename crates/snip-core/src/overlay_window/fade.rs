@@ -70,8 +70,8 @@ impl Overlay {
     /// The result of a confirm whose fade keeps the foreground is delivered (on the
     /// clipboard, or a pin shown): the fading windows go non-activating and a helper
     /// thread gives the foreground back to the program the overlay opened over
-    /// ([`super::hand_back`]), while the fade plays. Nothing when no such fade runs, it
-    /// was done already, or `SNIP_KEEP_FG=1`.
+    /// ([`super::hand_back`]), while the fade plays. Nothing when no such fade runs or it
+    /// was done already.
     pub fn hand_back_now(&mut self) {
         self.state.borrow_mut().hand_back_now();
     }
@@ -484,8 +484,7 @@ impl State {
         // natively): nothing more happens before the result is on the clipboard. Then Core
         // calls [`Overlay::hand_back_now`], which gives the foreground back from a helper
         // thread while the fade plays (handed back at confirm, the switch cost the clipboard
-        // about 4 ms). With `SNIP_KEEP_FG=1`, `shown_over` is cleared instead, so
-        // `ShowWindow(SW_HIDE)` returns the foreground when the fade ends.
+        // about 4 ms).
         if restore_now {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, true, true);
@@ -495,12 +494,8 @@ impl State {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, false, true);
             }
-            if self.keep_foreground {
-                session.shown_over = 0;
-            } else {
-                // `shown_over` stays: the hide gives the foreground back if no hand-back did.
-                self.hand_back_due = true;
-            }
+            // `shown_over` stays: the hide gives the foreground back if no hand-back did.
+            self.hand_back_due = true;
         }
         let now = Instant::now();
         let from = super::session_dim_opacity(&session, now);

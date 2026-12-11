@@ -6,10 +6,8 @@
 //! helper thread, which waits for the other program's activation; the UI thread only
 //! answers its own windows' deactivation messages, so the fade's frames are not held up
 //! (on the UI thread the call stalled it for 4 to 5 ms, `b7143c8`). The process owns the
-//! foreground window, so any of its threads may set it.
-//!
-//! On by default; `SNIP_KEEP_FG=1` keeps the foreground on the fading overlay until it
-//! hides, as before (for the on-screen A/B).
+//! foreground window, so any of its threads may set it. Ctrl+V right after a capture
+//! works with it (hands-on check 2026-12-11).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,16 +26,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::fade;
-
-/// The environment variable that keeps the foreground on the fading overlay: `1`, `on`
-/// or `true`.
-const KEEP_VAR: &str = "SNIP_KEEP_FG";
-
-/// Whether the fading overlay keeps the foreground until it hides ([`KEEP_VAR`]); read once.
-pub(super) fn keep_from_env() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| keeps(std::env::var(KEEP_VAR).ok().as_deref()))
-}
 
 /// The environment variable that keeps the fading windows at their monitor's size at the
 /// hand-back: `0`, `off` or `false` (for the on-screen A/B of [`shrink_from_env`]).
@@ -89,14 +77,6 @@ pub(super) fn make_strip(stack: &snip_render::Layers, monitor: Rect) -> Option<H
         return None;
     }
     Some(hwnd)
-}
-
-/// Off unless the variable says on.
-fn keeps(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    })
 }
 
 /// Counts the overlay's hides: a hand-back asked for before the windows hid is dropped,
@@ -226,18 +206,4 @@ const SETTLE: Duration = Duration::from_millis(50);
 
 fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_hand_back_is_on_unless_the_switch_keeps_the_foreground() {
-        assert!(!keeps(None));
-        assert!(!keeps(Some("0")));
-        assert!(keeps(Some("1")));
-        assert!(keeps(Some(" on ")));
-        assert!(keeps(Some("TRUE")));
-    }
 }

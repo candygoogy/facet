@@ -3849,16 +3849,10 @@ impl App {
                 Ok(c) => self.on_command(c),
                 Err(e) => warn!("command line: {e}"),
             },
-            Event::Tray(command) => {
-                if command == TrayCommand::New {
-                    clear_tray_overflow();
-                }
-                self.on_tray(command);
-            }
+            Event::Tray(command) => self.on_tray(command),
             Event::TrayMenu(command) => {
                 if matches!(command, TrayCommand::New | TrayCommand::TextExtractor) {
                     self.clear_for_menu_capture();
-                    clear_tray_overflow();
                 }
                 self.on_tray(command);
             }
@@ -8104,39 +8098,6 @@ fn pin_key(vk: u16, ctrl: bool, shift: bool) -> Option<PinAction> {
         (0x5D, _) => PinAction::Menu,
         _ => return None,
     })
-}
-
-/// `SNIP_TRAY_OVERFLOW_CLEAR=1`: a capture started from the tray icon first clears the
-/// taskbar's overflow of hidden icons off the screen when the icon was clicked in it (on
-/// trial; read once).
-const TRAY_OVERFLOW_CLEAR_VAR: &str = "SNIP_TRAY_OVERFLOW_CLEAR";
-
-/// Before a capture started from the tray icon: the overflow of hidden icons, which the
-/// icon may sit in, is how the capture was asked for, not part of the picture (as the tray
-/// menu itself is not). Logs whether it showed; clears it with the trial switch on
-/// ([`snip_win::clear_overflow_flyout`]). Keys never come this way: a shortcut pressed with
-/// the flyout open captures it, as Snipping Tool's does.
-fn clear_tray_overflow() {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var(TRAY_OVERFLOW_CLEAR_VAR).is_ok_and(|v| v == "1"));
-    let Some(flyout) = snip_win::overflow_flyout() else {
-        return;
-    };
-    if !on {
-        info!(
-            cleared = false,
-            "tray capture: the overflow of hidden icons shows"
-        );
-        return;
-    }
-    let done = snip_win::clear_overflow_flyout(flyout, std::time::Duration::from_millis(300));
-    info!(
-        cleared = true,
-        sent_escape = done.sent_escape,
-        gone = done.gone,
-        waited_ms = std::time::Duration::from_micros(done.waited_us).as_secs_f64() * 1000.0,
-        "tray capture: the overflow of hidden icons shows"
-    );
 }
 
 #[cfg(test)]
