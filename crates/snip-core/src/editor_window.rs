@@ -559,6 +559,10 @@ struct State {
     /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
     /// re-hash `shown_now()` until the swap chain's next frame signal.
     schedule_pending: bool,
+    /// A frame took the display's signal (its wait, or [`Target::frame_ready`]) and found
+    /// nothing to present (a crop handle or a pan pressed, a move that changed nothing). No
+    /// other signal comes before a present, so the next change paints at once.
+    frame_in_hand: bool,
     /// The message being handled is the wheel's ([`State::driven`]).
     wheeled: bool,
     /// A burst of wheel messages (zoom or scroll) goes on: the picture is drawn with
@@ -604,6 +608,10 @@ struct State {
     /// For tests: what [`State::schedule`] last found changed (`None`: everything).
     #[cfg(test)]
     scheduled: Option<Vec<Rect>>,
+    /// For tests: the window rectangles the last frame painted and presented (`None`:
+    /// everything).
+    #[cfg(test)]
+    presented: Option<Vec<Rect>>,
     backdrop: snip_render::Backdrop,
     /// A message's toast under the command row ([`bar_toast`]), as the overlay's beside its
     /// bars, while it shows.
@@ -920,6 +928,7 @@ impl Editor {
             crop_diag: None,
             diag_via: crate::diag::Via::Other,
             schedule_pending: false,
+            frame_in_hand: false,
             wheeled: false,
             wheeling: false,
             ink: None,
@@ -945,6 +954,8 @@ impl Editor {
             fail_flatten: false,
             #[cfg(test)]
             scheduled: None,
+            #[cfg(test)]
+            presented: None,
             backdrop: snip_render::Backdrop::new(0.0),
             toast: None,
             copied: CopiedCheck::default(),
@@ -4717,8 +4728,10 @@ impl State {
         let driven = self.driven();
         // During a paced drag or wheel burst on a shown window, `presents_now` always defers
         // to the swap chain's next frame signal: coalesce `shown_now()` diffing to once per
-        // frame in `paint_now` instead of running on every 1-8 kHz mouse move.
-        if driven && self.show && self.last.is_some() {
+        // frame in `paint_now` instead of running on every 1-8 kHz mouse move. With the
+        // signal in hand already, no other comes: this change paints now.
+        let in_hand = self.frame_in_hand;
+        if driven && self.show && self.last.is_some() && !in_hand {
             self.schedule_pending = true;
             self.deferred = true;
             return;
@@ -4729,9 +4742,11 @@ impl State {
             return;
         }
         let target = &mut self.target;
-        if presents_now(self.show, driven, || {
+        // In hand, any signal over is taken too, so it does not count for a later frame.
+        if presents_now(self.show, driven && !in_hand, || {
             target.as_mut().is_some_and(Target::frame_ready)
-        }) {
+        }) || in_hand
+        {
             self.diag_via = crate::diag::Via::Direct;
             self.paint_logged();
         } else {
@@ -4953,6 +4968,8 @@ impl State {
         if std::mem::take(&mut self.schedule_pending) {
             self.collect_changes();
             if !self.whole && self.parts.is_empty() {
+                // The signal this frame came on was taken: kept for the next change.
+                self.frame_in_hand = true;
                 return Ok(());
             }
         }
@@ -4969,6 +4986,18 @@ impl State {
             return Ok(());
         };
         let parts = (!self.whole && target.can_present_parts()).then(|| merge(&self.parts));
+        // Parts all off the window present nothing (a last frame asked for with none): the
+        // signal stays in hand as above.
+        let size = target.size();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: size.w as i32,
+            bottom: size.h as i32,
+        };
+        self.frame_in_hand = parts
+            .as_ref()
+            .is_some_and(|p| p.iter().all(|r| r.intersect(&bounds).is_none()));
         let now = Instant::now();
         if let Some(k) = &mut self.picker {
             k.motion.update(&k.bar, None, now);
@@ -5007,6 +5036,10 @@ impl State {
         }
         let painted = self.paint_into(&mut target, parts.as_deref());
         (self.zoom, self.pan) = landed;
+        #[cfg(test)]
+        {
+            self.presented = parts.clone();
+        }
         let presented = painted.and_then(|()| match &parts {
             Some(p) => target.present_parts(p),
             None => target.present(),
@@ -7779,6 +7812,106 @@ mod tests {
         s.paint_now().unwrap();
         assert!(bands.iter().all(|b| !s.parts.contains(b)), "{:?}", s.parts);
         assert_eq!(s.crop_painted(Some(Instant::now())), Some((c, None)));
+    }
+
+    /// A crop handle dragged on a shown window, its frames on the display's signal as on
+    /// screen (one signal, taken by a frame's wait, back once a frame is presented). The
+    /// press changes nothing, so its frame presents nothing and keeps the signal: each move
+    /// after still paints, and what its frame repaints holds all that changed. Each
+    /// frame's parts painted over the frame before (as the swap chain keeps the rest) give
+    /// the canvas the whole window painted gives: marks and dim where the crop is, none
+    /// where it was.
+    #[test]
+    fn each_move_of_a_crop_drag_shows_the_crop_where_it_is_and_clears_where_it_was() {
+        // "Animation effects" off: the crop tool is in at once, so its frames are the drag's.
+        let e = animated_editor_with_text(false);
+        let (mut screen, corner, mine) = {
+            let mut s = e.state.borrow_mut();
+            s.start_crop();
+            // Painted whole, and what it shows kept to compare the next frames with.
+            s.schedule();
+            assert!(!s.whole && s.last.is_some());
+            let size = Size {
+                w: s.client.w,
+                h: s.client.h,
+            };
+            let mut screen = s.renderer.offscreen(size).unwrap();
+            s.paint_into(&mut screen, None).unwrap();
+            s.show = true;
+            let c = s.crop_on_screen().unwrap();
+            let mine = s.target.as_ref().and_then(Target::frame_waitable);
+            (
+                screen,
+                Point {
+                    x: c.right - 1,
+                    y: c.bottom - 1,
+                },
+                mine,
+            )
+        };
+        assert!(mine.is_some());
+        let mut signal = true;
+        // After a message: what it presented (`Some(None)`: the whole window), at once or
+        // at the frame it asked for.
+        let mut settle = |e: &Editor| {
+            let taken = |e: &Editor| {
+                let mut s = e.state.borrow_mut();
+                match s.presented.replace(Vec::new()) {
+                    Some(p) if p.is_empty() => None,
+                    p => Some(p),
+                }
+            };
+            let mut shown = taken(e);
+            if e.state.borrow().deferred {
+                assert!(signal, "a frame waits for a signal that never comes");
+                signal = false;
+                e.on_frame(mine);
+                shown = taken(e).or(shown);
+            }
+            signal |= shown.is_some();
+            shown
+        };
+        e.state.borrow_mut().presented = Some(Vec::new());
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, corner);
+        assert!(
+            e.state.borrow().crop_drag.is_some(),
+            "the corner's handle held"
+        );
+        assert_eq!(settle(&e), None, "the press shows nothing new");
+        let canvas = e.state.borrow().canvas();
+        for k in 1..=5 {
+            let before = e.state.borrow().crop_on_screen().unwrap();
+            let to = Point {
+                x: corner.x - 37 * k,
+                y: corner.y - 23 * k,
+            };
+            send(&e, WM_MOUSEMOVE, MK_LBUTTON, to);
+            let parts = settle(&e).unwrap_or_else(|| panic!("move {k}: nothing presented"));
+            let s = e.state.borrow();
+            let now = s.crop_on_screen().unwrap();
+            assert_ne!(now, before, "move {k}: the crop follows the pointer");
+            s.paint_into(&mut screen, parts.as_deref()).unwrap();
+            let size = screen.size();
+            let mut whole = s.renderer.offscreen(size).unwrap();
+            s.paint_into(&mut whole, None).unwrap();
+            let (got, want) = (screen.read_back().unwrap(), whole.read_back().unwrap());
+            // The picture's high-quality scaling may differ by a step or two in a part;
+            // marks or dim left behind differ by far more.
+            let w = size.w as i32;
+            let stale = (canvas.top..canvas.bottom)
+                .flat_map(|y| (canvas.left..canvas.right).map(move |x| (x, y)))
+                .find(|&(x, y)| {
+                    let at = ((y * w + x) * 4) as usize;
+                    let (a, b) = (&got.bgra[at..at + 4], &want.bgra[at..at + 4]);
+                    a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 8)
+                });
+            assert_eq!(
+                stale, None,
+                "move {k}, crop {before:?} -> {now:?}, parts {parts:?}"
+            );
+        }
+        send(&e, WM_LBUTTONUP, 0, corner);
+        e.state.borrow_mut().show = false;
     }
 
     /// Provisional timing (agent priority, a shared machine) of one frame of the crop
