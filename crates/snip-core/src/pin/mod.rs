@@ -1404,14 +1404,15 @@ mod tests {
 
     /// The pointer was over a pin, pressing it, as a capture's overlay covered it, so the pin
     /// never heard it leave: when the overlay gives the chrome back, the hover ends as a
-    /// leave does with the pointer elsewhere, and the press with it, so the pin is neither
-    /// left lifted nor dragged by the next move; with the pointer still over it, it stays
-    /// hovered.
+    /// leave does with another window under the pointer, and the press with it, so the pin
+    /// is neither left lifted nor dragged by the next move. With the pin under the pointer it
+    /// stays hovered and is checked until settled; either way the check stops, so the pin
+    /// wakes no more.
     #[test]
     fn the_give_back_ends_a_hover_and_press_the_overlay_cut_short() {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, SendMessageW, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+            CreateWindowExW, DestroyWindow, KillTimer, SendMessageW, WM_LBUTTONDOWN, WM_MOUSEMOVE,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         };
         snip_win::set_dpi_awareness().unwrap();
@@ -1466,11 +1467,58 @@ mod tests {
         send(WM_MOUSEMOVE, 200, 150);
         assert_eq!(pins.rect(id), at, "the press ended: the move drags nothing");
 
-        // Still over the pin: it stays hovered.
-        pins.cover(&owners);
-        pins.uncover_at(Some(Point { x: 310, y: 210 }));
-        assert_eq!(leaves(&mut pins), 0);
+        // The check after a give-back that found the pin under the pointer.
+        let s = Rc::clone(&pins.find(id).unwrap().window.state);
+        let settles = |under: window::Under| {
+            window::start_settle(pin, &s);
+            let looks = (0..8)
+                .position(|_| window::settle_hover(pin, &s, under))
+                .map(|i| i + 1);
+            // SAFETY: our window's timer, on this thread: none left to kill.
+            let left = unsafe { KillTimer(Some(pin), window::TIMER_SETTLE) }.is_ok();
+            (looks, s.settle_ticks.get(), left)
+        };
+        let (looks, ticks, left) = settles(window::Under::Pin);
+        assert!(
+            looks.is_some_and(|n| n <= 2),
+            "settled over the pin: {looks:?}"
+        );
+        assert_eq!((ticks, left), (0, false), "the check stopped");
+        assert_eq!(
+            leaves(&mut pins),
+            0,
+            "still under the pointer: still hovered"
+        );
+        // The pointer turns out to be elsewhere (an overlay's window still over the pin).
+        assert_eq!(settles(window::Under::Other), (Some(1), 0, false));
+        assert_eq!(leaves(&mut pins), 1, "the hover ends as a leave does");
         // SAFETY: our window, on this thread.
         unsafe { DestroyWindow(overlay) }.unwrap();
+    }
+
+    /// The hover's check after a give-back: a hover with the pointer elsewhere (or unknown)
+    /// ends; over the pin, a leave is asked for once and then it is settled; nothing while
+    /// not hovered or covered again.
+    #[test]
+    fn the_hover_check_trusts_the_window_under_the_pointer() {
+        use window::{Settle, Under, hover_verdict};
+        for under in [Under::Pin, Under::Other, Under::Unknown] {
+            for tracked in [false, true] {
+                assert_eq!(hover_verdict(false, false, tracked, under), Settle::Done);
+                assert_eq!(hover_verdict(true, true, tracked, under), Settle::Done);
+            }
+        }
+        assert_eq!(hover_verdict(true, false, false, Under::Pin), Settle::Arm);
+        assert_eq!(hover_verdict(true, false, true, Under::Pin), Settle::Done);
+        for tracked in [false, true] {
+            assert_eq!(
+                hover_verdict(true, false, tracked, Under::Other),
+                Settle::Leave
+            );
+            assert_eq!(
+                hover_verdict(true, false, tracked, Under::Unknown),
+                Settle::Leave
+            );
+        }
     }
 }
