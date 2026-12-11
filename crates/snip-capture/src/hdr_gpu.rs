@@ -369,7 +369,8 @@ fn source_view(gpu: &Gpu<'_>, src: &ID3D11Texture2D) -> Option<ID3D11ShaderResou
 /// isolated from the caller's state (see the module notes). With `wait`, the graphics card
 /// has finished when this returns; otherwise the draw is only sent (`Flush`), as the SDR
 /// copy in `freeze::keep`. Returns `None` if GPU conversion is unavailable (caller falls back
-/// to CPU [`crate::hdr::HalfToSrgb8`]).
+/// to CPU [`crate::hdr::HalfToSrgb8`]) or this thread does not own the context
+/// ([`Gpu::owns_context`]: the D3D lock does not protect the owner's Direct2D drawing).
 pub(crate) fn convert_hdr_to_sdr(
     gpu: &Gpu<'_>,
     src: &ID3D11Texture2D,
@@ -378,7 +379,7 @@ pub(crate) fn convert_hdr_to_sdr(
     sdr_white_nits: f32,
     wait: bool,
 ) -> Option<ID3D11Texture2D> {
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || !gpu.owns_context {
         return None;
     }
     let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
@@ -534,6 +535,7 @@ mod tests {
         let gpu = Gpu {
             device: &dev,
             context: &ctx,
+            owns_context: true,
         };
         let (w, h) = (64u32, 16u32);
         let mut half_bytes = Vec::with_capacity((w * h * 8) as usize);
@@ -658,6 +660,7 @@ mod tests {
         let gpu = Gpu {
             device: &dev,
             context: &ctx,
+            owns_context: true,
         };
         let desc = |format, bind: u32| D3D11_TEXTURE2D_DESC {
             Width: 32,
@@ -745,5 +748,74 @@ mod tests {
             ps.is_none(),
             "the converter's pixel shader must not stay bound"
         );
+    }
+
+    /// Off the context's own thread (the clean worker) an HDR frame is only copied, and the
+    /// owner converts the copy to the same pixels as a conversion on its own thread.
+    #[test]
+    fn worker_copies_hdr_and_the_owner_converts_it() {
+        let Some((dev, ctx)) = hardware_device() else {
+            return;
+        };
+        let owner = Gpu {
+            device: &dev,
+            context: &ctx,
+            owns_context: true,
+        };
+        let worker = Gpu {
+            owns_context: false,
+            ..owner
+        };
+        let (w, h) = (16u32, 4u32);
+        let half: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v = i as f32 / 16.0;
+                [v, v * 0.5, 2.0, 1.0]
+            })
+            .flat_map(|c| f32_to_half_bits(c).to_le_bytes())
+            .collect();
+        let src = owner
+            .texture(
+                w,
+                h,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                Use::Shown,
+                Some(&half),
+            )
+            .unwrap();
+
+        let shot = crate::freeze::keep_half_float(&worker, &src, w, h, 200.0, true).unwrap();
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc` is a valid out pointer.
+        unsafe { shot.texture().GetDesc(&mut desc) };
+        assert_eq!(
+            desc.Format, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            "the worker only copies"
+        );
+
+        let finished = crate::freeze::finish_shot(&owner, shot).unwrap();
+        let direct = crate::freeze::keep_half_float(&owner, &src, w, h, 200.0, true).unwrap();
+        let area = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        let read = |t: &ID3D11Texture2D| {
+            owner
+                .stage(t, &area, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .unwrap()
+                .unwrap()
+                .map_rows(true, |data, pitch| {
+                    (0..h as usize)
+                        .flat_map(|y| data[y * pitch..y * pitch + (w * 4) as usize].to_vec())
+                        .collect::<Vec<u8>>()
+                })
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read(finished.texture()), read(direct.texture()));
     }
 }
