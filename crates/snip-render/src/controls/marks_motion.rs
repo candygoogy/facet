@@ -39,12 +39,20 @@ const KICK: f32 = 0.5;
 /// A spring is seated once every edge is this close to its target, in pixels, and moves
 /// less than this far in `1 / ω` seconds.
 const SEATED_PX: f32 = 0.5;
+/// How far past its target each moving edge of a [`Spring`] aims, in pixels: it stops on
+/// the target, which it reaches still moving at some `ω × LAND_PX` a second (about 0.8
+/// pixel a refresh at 240 Hz). Drawn on whole pixels, an edge that eased all the way in took its
+/// last 1-pixel step some 6 refreshes (25 ms) after the one before, a tick into place; aimed
+/// 4 pixels past, its last steps come at most 2 refreshes apart. The path is the same but
+/// for the last few pixels, which it covers some 40 ms sooner.
+const LAND_PX: f32 = 4.0;
 
 /// Four edges of a rectangle, each on its own critically damped spring of natural frequency
 /// `ω` ([`table::SPRING_PER_S`]), worked out in closed form at any moment: the same path at
 /// 60, 144 or 240 frames a second. On a new target each edge gets a push towards it of
 /// `ω × distance ÷ 2`, added to the speed it has, so a turn in flight keeps its speed; its
 /// speed towards the target is then capped at `ω × distance`, so it never passes the target.
+/// Each edge aims [`LAND_PX`] past its target and stops on it, so it lands at a steady pace.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
     omega: f32,
@@ -54,6 +62,8 @@ pub struct Spring {
     speed: [f32; 4],
     /// Where each edge goes.
     to: [f32; 4],
+    /// Where each edge aims: [`LAND_PX`] past `to` on its way, `to` for an edge that stays.
+    aim: [f32; 4],
     since: Instant,
 }
 
@@ -66,6 +76,7 @@ impl Spring {
             from: edges,
             speed: [0.0; 4],
             to: edges,
+            aim: edges,
             since: now,
         }
     }
@@ -86,11 +97,18 @@ impl Spring {
             if v * d < 0.0 {
                 v = 0.0;
             }
+            let aim = if d == 0.0 {
+                to[i]
+            } else {
+                to[i] + LAND_PX.copysign(d)
+            };
+            let d = aim - x;
             let most = self.omega * d.abs();
             v += KICK * self.omega * d;
             v = if d >= 0.0 { v.min(most) } else { v.max(-most) };
             self.from[i] = x;
             self.speed[i] = v;
+            self.aim[i] = aim;
         }
         self.to = to;
         self.since = now;
@@ -117,15 +135,21 @@ impl Spring {
         })
     }
 
-    /// Edge `i`'s place and speed at `now`.
+    /// Edge `i`'s place and speed at `now`: at rest on its target once it got there.
     fn edge(&self, i: usize, now: Instant) -> (f32, f32) {
         let t = now.saturating_duration_since(self.since).as_secs_f32();
         let w = self.omega;
-        let c1 = self.from[i] - self.to[i];
+        let (to, aim) = (self.to[i], self.aim[i]);
+        let c1 = self.from[i] - aim;
         let c2 = self.speed[i] + w * c1;
         let e = (-w * t).exp();
-        let x = self.to[i] + (c1 + c2 * t) * e;
+        let x = aim + (c1 + c2 * t) * e;
         let v = (c2 - w * (c1 + c2 * t)) * e;
+        // It nears its aim without passing it, so it reaches its target once and stops there,
+        // from half a pixel before: where it is drawn on whole pixels already.
+        if aim != to && (x - to) * (aim - to).signum() >= -SEATED_PX {
+            return (to, 0.0);
+        }
         (x, v)
     }
 }
@@ -530,9 +554,9 @@ pub fn appear_out_px(scale_percent: u32) -> f32 {
 /// outside it at first: its opacity, linear from 0 to 1 over [`MARKS_FADE`]; and its scale
 /// about the window's centre across and down, which keep the line's outer edge where
 /// [`Spring`] puts it when the marks draw it (each edge on its own spring, the same path
-/// for all four as they start equally far out and at rest): `1 + 2·out·f(t)/size`,
-/// `f(t) = (1 + ω(1 − KICK)t)·e^(−ωt)` the share of the way still to go, in cubic pieces,
-/// then 1 once seated.
+/// for all four as they start equally far out and at rest, aiming [`LAND_PX`] past the
+/// window): `1 + 2·r(t)/size`, `r(t) = (out + LAND_PX)·f(t) − LAND_PX` the pixels still to
+/// go, `f(t) = (1 + ω(1 − KICK)t)·e^(−ωt)`, in cubic pieces, then 1 once on the window.
 pub fn appear_curves(window: Rect, out: f32) -> (CubicCurve, CubicCurve, CubicCurve) {
     let fade = MARKS_FADE.as_secs_f64();
     let opacity = CubicCurve {
@@ -550,18 +574,33 @@ pub fn appear_curves(window: Rect, out: f32) -> (CubicCurve, CubicCurve, CubicCu
     let kick = f64::from(KICK);
     let f = move |t: f64| (1.0 + w * (1.0 - kick) * t) * (-w * t).exp();
     let df = move |t: f64| (w * (1.0 - kick) - w * (1.0 + w * (1.0 - kick) * t)) * (-w * t).exp();
-    // Seated as the marks' spring is: the edges within half a pixel, slower than half a
-    // pixel per 1/ω.
     let out = f64::from(out.max(0.0));
-    let half = f64::from(SEATED_PX);
-    let seated = |t: f64| out * f(t) <= half && (out * df(t)).abs() <= half * w;
+    let land = f64::from(LAND_PX);
+    let reach = out + land;
+    // On the window when what is left of the way to its aim is `LAND_PX` (the marks' spring,
+    // drawn on whole pixels, stops half a pixel sooner): `f` falls from 1 to 0, so halve the
+    // bracket.
     let mut end = 0.0;
-    while !seated(end) && end < 1.0 {
-        end += 0.001;
+    if out > 0.0 {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..40 {
+            let mid = (lo + hi) / 2.0;
+            if reach * f(mid) > land {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        end = hi;
     }
     let scale = |size: u32| {
-        let k = 2.0 * out / f64::from(size.max(1));
-        hermite(end, 12, |t| 1.0 + k * f(t), |t| k * df(t))
+        let k = 2.0 / f64::from(size.max(1));
+        hermite(
+            end,
+            12,
+            |t| 1.0 + k * (reach * f(t) - land).max(0.0),
+            |t| k * reach * df(t),
+        )
     };
     (opacity, scale(window.width()), scale(window.height()))
 }
@@ -640,7 +679,8 @@ mod tests {
             let got = share_after(Duration::from_secs_f64(frames * 2.5 / 240.0)) * 100.0;
             assert!((got - percent).abs() < 0.6, "{frames} refreshes: {got} %");
         }
-        // 95 % of the way after 85 ms; within a pixel of a 1000-pixel jump after 180 ms.
+        // 95 % of the way after 85 ms; on the target of a 1000-pixel jump after 144 ms, aimed
+        // past it (eased all the way in, it crept within a pixel of it after 180).
         let at95 = (0..800u64)
             .map(|ms| Duration::from_micros(ms * 250))
             .find(|t| share_after(*t) >= 0.95)
@@ -649,12 +689,12 @@ mod tests {
             (83.5..87.5).contains(&(at95.as_secs_f32() * 1000.0)),
             "{at95:?}"
         );
-        let within_px = (0..1200u64)
+        let on = (0..1200u64)
             .map(|ms| Duration::from_micros(ms * 250))
-            .find(|t| share_after(*t) * 1000.0 >= 999.0)
+            .find(|t| share_after(*t) >= 1.0)
             .unwrap_or_default();
-        let ms = within_px.as_secs_f32() * 1000.0;
-        assert!((177.5..182.5).contains(&ms), "{ms} ms");
+        let ms = on.as_secs_f32() * 1000.0;
+        assert!((142.0..146.0).contains(&ms), "{ms} ms");
     }
 
     #[test]
@@ -852,6 +892,66 @@ mod tests {
     }
 
     #[test]
+    fn a_glide_lands_on_whole_pixels_without_a_late_last_step() {
+        // The refreshes (240 Hz) at which the line, drawn on whole pixels, shows somewhere
+        // new, until it rests: `None` paints it on its window.
+        fn steps(a: &SelectionAnimations, window: Rect, from: Instant) -> Vec<u32> {
+            let mut shown = None;
+            let mut steps = Vec::new();
+            for n in 0..240u32 {
+                let now = from + FRAME * n;
+                let at = a.motion(now).line.unwrap_or(RectF::from(window));
+                if shown != Some(at) {
+                    steps.push(n);
+                    shown = Some(at);
+                }
+                if !a.running(now) {
+                    return steps;
+                }
+            }
+            panic!("still moving after a second: {steps:?}");
+        }
+        let now = Instant::now();
+        let far = Rect {
+            left: 2900,
+            top: 40,
+            right: 3500,
+            bottom: 1400,
+        };
+        let near = Rect {
+            left: 2,
+            top: 0,
+            right: 603,
+            bottom: 400,
+        };
+        for (to, phase) in [(RIGHT, 0), (far, 1), (near, 2), (RIGHT, 3)] {
+            let mut a = SelectionAnimations::new(true);
+            a.show(Truth::Hover(LEFT), 150, now);
+            // Off the refreshes' beat by a quarter of one at a time.
+            let moved = now + Duration::from_secs(1) + FRAME * phase / 4;
+            a.show(Truth::Hover(to), 150, moved);
+            let steps = steps(&a, to, moved);
+            let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
+            // Its last two steps come at most two refreshes apart, and it rests with its
+            // last one: no frame after it.
+            assert!(
+                gaps.len() >= 2 && gaps[gaps.len() - 2..].iter().all(|g| *g <= 2),
+                "to {to:?}: steps at {steps:?}"
+            );
+            assert!(
+                !a.running(moved + FRAME * steps[steps.len() - 1]),
+                "{steps:?}"
+            );
+        }
+        // A line coming in where there was none (by the marks: no compositor) lands the same.
+        let mut a = SelectionAnimations::new(true);
+        a.show(Truth::Hover(LEFT), 150, now);
+        let steps = steps(&a, LEFT, now);
+        let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps[gaps.len() - 2..].iter().all(|g| *g <= 2), "{steps:?}");
+    }
+
+    #[test]
     fn a_mid_flight_reversal_turns_towards_the_new_target_immediately() {
         let now = Instant::now();
         let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 100.0, 100.0), now);
@@ -920,9 +1020,9 @@ mod tests {
             let s = t as f64 / 1000.0;
             let left = cx - (cx - 0.0) * sx.at(s);
             let top = cy - (cy - 0.0) * sy.at(s);
-            // On the way within a twentieth of a pixel; the last half pixel snaps within a
-            // millisecond of the spring's seating.
-            let near = if t < 80 { 0.05 } else { 0.5 };
+            // On the way within a twentieth of a pixel; the marks' spring stops on the window
+            // half a pixel early, where the line is drawn on whole pixels already.
+            let near = if at == RectF::from(LEFT) { 0.5 } else { 0.05 };
             assert!(
                 (left - at.left).abs() < near,
                 "{t} ms: {left} against {}",
