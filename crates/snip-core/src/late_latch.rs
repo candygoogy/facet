@@ -295,7 +295,7 @@ impl Margin {
 /// The high resolution waitable timer a late-latched frame waits for, in the loop's wait
 /// with the messages and the frame signals (`CreateWaitableTimerExW` with
 /// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803 and later; a plain timer wakes
-/// up to a millisecond or more late).
+/// up to a millisecond or more late). The overlay's lens keeps one too, for its moments.
 pub(crate) struct LatchTimer {
     handle: HANDLE,
     /// When it fires, while it is armed.
@@ -321,7 +321,7 @@ impl LatchTimer {
                 armed: None,
             }),
             Err(e) => {
-                warn!("overlay: no late latching: CreateWaitableTimerExW: {e}");
+                warn!("overlay: no high resolution timer: CreateWaitableTimerExW: {e}");
                 None
             }
         }
@@ -333,12 +333,12 @@ impl LatchTimer {
     }
 
     /// When it fires, while it is armed.
-    #[cfg(test)]
-    fn armed(&self) -> Option<Instant> {
+    pub(crate) fn armed(&self) -> Option<Instant> {
         self.armed
     }
 
-    /// Fires once at `at` (at once if that is past), instead of when it was armed for.
+    /// Fires once at `at` (at once if that is past), instead of when it was armed for;
+    /// not armed if Windows refuses.
     pub(crate) fn arm(&mut self, at: Instant) {
         if self.armed == Some(at) {
             return;

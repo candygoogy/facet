@@ -59,7 +59,7 @@ use snip_win::{
 use snip_win::{legacy, notification};
 use tracing::{debug, error, info, info_span, warn};
 use windows::Win32::Foundation::{
-    HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    HANDLE, HWND, LPARAM, LRESULT, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -75,7 +75,7 @@ use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockR
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -2899,13 +2899,16 @@ impl App {
                     ReadPoll::Wait(_) if self.woken => {}
                     ReadPoll::Wait(ms) => {
                         let waiting = crate::turn_watch::wait_begins();
-                        // SAFETY: no handles; a plain wait for messages with a time limit. A
-                        // wake posted since the last look is still queued and ends it at once.
-                        let _ = unsafe {
-                            MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-                        };
+                        // A wake posted since the last look is still queued and ends it at
+                        // once.
+                        let _ = self.wait_messages(ms);
                         crate::turn_watch::wait_ends(waiting);
                     }
+                }
+                // The lens's moment, if it came meanwhile: a look, no wait (a wait above
+                // took it already).
+                if self.lens_clock_set() {
+                    let _ = self.wait_messages(0);
                 }
                 continue;
             }
@@ -2920,10 +2923,7 @@ impl App {
             // until the next capture); a message may wake it before.
             if let Some(leave_at) = self.toast.as_ref().and_then(Toast::hold_ends_at) {
                 let ms = snip_render::window::hold_wait_ms(leave_at, Instant::now());
-                // SAFETY: no handles; a plain wait for messages with a time limit.
-                let wait = unsafe {
-                    MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-                };
+                let wait = self.wait_messages(ms);
                 if wait == WAIT_TIMEOUT {
                     let late = Instant::now().saturating_duration_since(leave_at);
                     if late > TOAST_LATE {
@@ -2933,6 +2933,16 @@ impl App {
                         );
                     }
                 }
+                if !self.pump() {
+                    break;
+                }
+                continue;
+            }
+            if self.lens_clock_set() {
+                // The overlay's lens has a moment coming: the wait ends at it, on time.
+                let waiting = crate::turn_watch::wait_begins();
+                let _ = self.wait_messages(INFINITE);
+                crate::turn_watch::wait_ends(waiting);
                 if !self.pump() {
                     break;
                 }
@@ -2948,6 +2958,38 @@ impl App {
             self.handle_message(&msg);
         }
         self.shutdown();
+    }
+
+    /// Whether the overlay's lens clock is set ([`Overlay::lens_clock`]): a wait of the
+    /// loop with nothing animating waits on it too ([`App::wait_messages`]).
+    fn lens_clock_set(&self) -> bool {
+        self.overlay
+            .as_ref()
+            .is_some_and(|o| o.lens_clock().is_some())
+    }
+
+    /// Waits up to `ms` (`INFINITE`: no limit) for a message, or for the overlay's lens
+    /// clock while it is set; when the clock ends the wait, the lens's moment comes now
+    /// ([`Overlay::on_lens_clock`]). What ended the wait.
+    fn wait_messages(&mut self, ms: u32) -> WAIT_EVENT {
+        let clock = self.overlay.as_ref().and_then(Overlay::lens_clock);
+        // SAFETY: the clock's handle is the overlay's, open while it lives, and nothing
+        // runs during the wait to close it; with none, a plain wait for messages.
+        let wait = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                clock.as_ref().map(std::slice::from_ref),
+                ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        if clock.is_some()
+            && wait == WAIT_OBJECT_0
+            && let Some(overlay) = self.overlay.as_mut()
+        {
+            overlay.on_lens_clock();
+        }
+        wait
     }
 
     /// Populates `waits` with the unique handles to wait on for the next animation frame of
