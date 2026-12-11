@@ -674,10 +674,14 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     assert_eq!(morph(cx), 0.0);
     assert_eq!(window_size(cx), View::Home.design_size());
     assert!(!cx.update(|_, cx| main.read(cx).turning()));
-    // Drain callbacks queued while the turn was finishing, draw at rest, and confirm idle.
+    // Drain callbacks queued while the turn was finishing (and the window's one-time making
+    // of Settings ahead, two frames long), draw at rest, and confirm idle.
     cx.update(|window, cx| {
-        let _ = window.simulate_next_frame(cx);
+        for _ in 0..4 {
+            let _ = window.simulate_next_frame(cx);
+        }
     });
+    cx.run_until_parked();
     draw(cx);
     assert_eq!(
         cx.update(|window, cx| window.simulate_next_frame(cx)),
@@ -750,4 +754,29 @@ fn home_scene_stops_ticking_while_settings_is_shown(cx: &mut TestAppContext) {
         cx.update(|_, cx| home.read(cx).scene_ticking(cx)),
         "scene resumes when Home returns"
     );
+}
+
+/// Settings is made ahead, in a turn of its own once Home's first frame is on the screen, so
+/// the first turn to it only animates; it then shows as a second turn would.
+#[gpui::test]
+fn settings_is_made_once_homes_first_frame_is_shown(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "ahead", Open::Home);
+    let next_frame = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+    };
+    let made =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| main.read(cx).settings_view().is_some());
+    assert!(!made(cx), "not inside the first frame");
+    next_frame(cx);
+    assert!(!made(cx), "not before the first frame is presented");
+    next_frame(cx);
+    assert!(made(cx), "made once the second frame has begun");
+
+    click(cx, home::SETTINGS_SELECTOR.into());
+    settle(cx);
+    assert_eq!(view(cx, &main), View::Settings);
+    assert!(present(cx, nav_selector(Page::General)));
 }
