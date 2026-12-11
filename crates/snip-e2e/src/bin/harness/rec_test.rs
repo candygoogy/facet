@@ -157,6 +157,9 @@ fn runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> {
                 None => kill_case(&ctx, pid)
                     .unwrap_or_else(|e| (vec![format!("FAIL {}: {e}", kill_name())], false)),
             };
+            if !passed {
+                ctx.check_after_failure();
+            }
             record::delete_clips(&ctx);
             all_passed &= passed;
             for l in case_lines {
@@ -206,8 +209,12 @@ fn countdown_runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> 
         |n| {
             let run_lines = countdown_run(&ctx, pid, n)
                 .unwrap_or_else(|e| vec![format!("FAIL countdown run {n}: {e}")]);
+            let failed = run_lines.iter().any(|l| l.starts_with("FAIL"));
+            if failed {
+                ctx.check_after_failure();
+            }
             record::delete_clips(&ctx);
-            all_ran &= !run_lines.iter().any(|l| l.starts_with("FAIL"));
+            all_ran &= !failed;
             for l in run_lines {
                 say(lines, l);
             }

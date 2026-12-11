@@ -2509,6 +2509,13 @@ fn run_all(args: &Args, scenarios: &[Scenario]) -> Result<(String, bool), String
         eprintln!("harness: {}", sc.name());
         if let Err(e) = run.scenario(sc, &mut out) {
             out.error = Some(e);
+            ctx.check_after_failure();
+        }
+        if ctx.halt.is_set() {
+            // Another Facet runs: no key, Esc included, may follow.
+            fatal = Some(ctx.halt.why());
+            outcomes.push(out);
+            break;
         }
         match close_overlay(pid, &geo) {
             Ok(Some(how)) => out.notes.push(format!("closed with {how}")),

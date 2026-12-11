@@ -165,6 +165,10 @@ fn active(args: &Args, out: &Path) -> Result<bool, String> {
                 failed += 1;
                 println!("FAIL cycle {k}: {e}");
                 notes.push(format!("cycle {k} (minute {}): {e}", k * interval));
+                ctx.check_after_failure();
+                if ctx.halt.is_set() {
+                    break;
+                }
                 record::close_left_overlay(pid);
                 drop_saved_files(&ctx);
             }
@@ -172,7 +176,7 @@ fn active(args: &Args, out: &Path) -> Result<bool, String> {
         k += 1;
     }
     if ctx.halt.is_set() {
-        notes.push("the run halted: a pattern was kept on the screen".to_owned());
+        notes.push(format!("the run halted: {}", ctx.halt.why()));
         flags.stop.store(true, Ordering::SeqCst);
     }
     let sampled = sampler
