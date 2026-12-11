@@ -496,6 +496,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         }
     };
     link::init(core_pipe);
+    let _ = prepare_delay();
     // A recording helper warms the recorder's device on its own thread first, so it is
     // made at the same time as the UI renderer's below; the encoder warms once the renderer
     // is there, so loading its DLLs does not hold up the helper's ready time.
@@ -588,6 +589,29 @@ fn spawn_prewarm_thread(
     spawned.ok().map(|_| rx)
 }
 
+/// `SNIP_PREPARE_DELAY_MS=<ms>` (up to 1500, read once): a recording with a countdown starts
+/// its prepare that much later, so a screen run tells whether the countdown's early hole
+/// moves with the prepare (the capture's or the encoder's start) or stays with the windows'
+/// first frames. A diagnostic for that one session, removed after it.
+fn prepare_delay() -> Option<Duration> {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| prepare_delay_of(std::env::var("SNIP_PREPARE_DELAY_MS").ok()))
+}
+
+/// [`prepare_delay`] from the variable's value: whole ms above 0, at most 1500.
+fn prepare_delay_of(value: Option<String>) -> Option<Duration> {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(ms.min(1500)))
+}
+
+/// A loop turn longer than this during the countdown's first [`SLOW_TURN_WINDOW`] is logged
+/// ([`App::trace_turn`]): three frames at 240 Hz.
+const SLOW_TURN: Duration = Duration::from_millis(12);
+const SLOW_TURN_WINDOW: Duration = Duration::from_millis(1000);
+const SLOW_TURNS_LOGGED: u8 = 6;
+
 /// How long the pre-warm waits for the UI renderer before it warms the encoder anyway.
 const PREWARM_UI_WAIT: Duration = Duration::from_secs(1);
 
@@ -621,6 +645,11 @@ struct App {
     /// reset) is made out too.
     away: bool,
     count_start: Option<Instant>,
+    /// The slow turns logged for this countdown ([`App::trace_turn`]).
+    slow_turns: u8,
+    /// The last frame's time in the countdown's, the border's and the record bar's frame,
+    /// in ms ([`App::trace_turn`]).
+    frame_parts: [f64; 3],
     ticks: u8,
     workers: usize,
     tx: Sender<Event>,
@@ -687,6 +716,8 @@ impl App {
             finishing_since: None,
             away: false,
             count_start: None,
+            slow_turns: 0,
+            frame_parts: [0.0; 3],
             ticks: 0,
             workers: 0,
             tx,
@@ -717,6 +748,7 @@ impl App {
     fn run(&mut self) {
         loop {
             let now = Instant::now();
+            let turn_started = now;
             let animating = self.needs_frame(now);
             let handles: Vec<HANDLE> = if animating {
                 transient::request_frame()
@@ -741,23 +773,70 @@ impl App {
             let signalled = usize::try_from(woke.0)
                 .ok()
                 .and_then(|i| handles.get(i).copied());
+            let woke_at = Instant::now();
             if !self.pump() {
                 break;
             }
+            let pumped = Instant::now();
             self.framed = false;
+            self.frame_parts = [0.0; 3];
             self.drain();
+            let drained = Instant::now();
             self.turn();
-            let now_needs = !animating && self.needs_frame(Instant::now());
+            let turned = Instant::now();
+            let now_needs = !animating && self.needs_frame(turned);
             if !self.framed
                 && should_run_frame(animating, woke, handles.len(), signalled, now_needs)
             {
                 self.frame();
             }
+            self.trace_turn([
+                turn_started,
+                woke_at,
+                pumped,
+                drained,
+                turned,
+                Instant::now(),
+            ]);
             if self.should_exit() {
                 break;
             }
         }
         self.leave_now();
+    }
+
+    /// Logs a loop turn of the countdown's first [`SLOW_TURN_WINDOW`] that took over
+    /// [`SLOW_TURN`] (`marks`: its start, then the end of its wait, pump, drain, turn and
+    /// frame), at most [`SLOW_TURNS_LOGGED`] a countdown: whether a hole in the countdown's
+    /// animation went to the wait for the compositor's frame (the compositor itself held up)
+    /// or to the helper's own work, and to which window's frame.
+    fn trace_turn(&mut self, marks: [Instant; 6]) {
+        let (Some(start), Some(_)) = (self.count_start, &self.countdown) else {
+            return;
+        };
+        let [t0, woke, pumped, drained, turned, framed] = marks;
+        let since_start = framed.saturating_duration_since(start);
+        if framed - t0 < SLOW_TURN
+            || since_start > SLOW_TURN_WINDOW
+            || self.slow_turns >= SLOW_TURNS_LOGGED
+        {
+            return;
+        }
+        self.slow_turns += 1;
+        let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64() * 1000.0;
+        let [countdown_ms, border_ms, bar_ms] = self.frame_parts;
+        info!(
+            since_start_ms = since_start.as_millis() as u64,
+            wait_ms = ms(t0, woke),
+            pump_ms = ms(woke, pumped),
+            drain_ms = ms(pumped, drained),
+            turn_ms = ms(drained, turned),
+            frame_ms = ms(turned, framed),
+            countdown_ms,
+            border_ms,
+            bar_ms,
+            "countdown: slow turn"
+        );
     }
 
     /// Windows' theme or accent changed (heard by the bar's or a layer's window): the
@@ -1393,6 +1472,7 @@ impl App {
         }
         let quiet_game = job.quiet_game;
         self.count_start = job.countdown.then_some(now);
+        self.slow_turns = 0;
         self.ticks = 0;
         self.job_id += 1;
         let id = self.job_id;
@@ -1404,9 +1484,13 @@ impl App {
         // it drops no frame either way and submits as fast as on a device of its own.
         let prewarmed = self.prewarmed.take();
         let (tx, waker) = (self.tx.clone(), self.waker);
+        let hold = prepare_delay().filter(|_| job.countdown);
         let spawned = std::thread::Builder::new()
             .name("facet-video-prepare".into())
             .spawn(move || {
+                if let Some(hold) = hold {
+                    std::thread::sleep(hold);
+                }
                 let t0 = Instant::now();
                 let ready = prewarmed.and_then(|rx| rx.recv().ok()).and_then(Result::ok);
                 let r = ready.map_or_else(media_device, Ok).and_then(|media| {
@@ -1835,6 +1919,8 @@ impl App {
         self.framed = true;
         let now = Instant::now();
         let mut failed = false;
+        self.frame_parts = [0.0; 3];
+        let part = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
         if let Some(c) = &mut self.countdown
             && c.needs_frame(now)
         {
@@ -1853,7 +1939,9 @@ impl App {
                     failed = true;
                 }
             }
+            self.frame_parts[0] = part(now);
         }
+        let t = Instant::now();
         if let Some(b) = &mut self.border
             && b.needs_frame(now)
             && let Err(e) = b.frame(now, self.look.accent)
@@ -1861,6 +1949,7 @@ impl App {
             warn!("border: {e}");
             failed = true;
         }
+        self.frame_parts[1] = part(t);
         let elapsed = match self.session.state() {
             RecState::Recording { elapsed_ms, .. } | RecState::Paused { elapsed_ms, .. } => {
                 *elapsed_ms
@@ -1871,6 +1960,7 @@ impl App {
             Rec::Running(r) => r.mic_level().peak(),
             _ => 0.0,
         };
+        let t = Instant::now();
         if let Some(b) = &mut self.bar
             && b.needs_frame(now)
             && let Err(e) = b.frame(&self.renderer, now, elapsed, mic_peak)
@@ -1878,6 +1968,7 @@ impl App {
             warn!("record bar: {e}");
             failed = true;
         }
+        self.frame_parts[2] = part(t);
         if let Some(h) = &mut self.game_hud
             && h.needs_frame(now)
             && let Err(e) = h.frame(now, self.look.dark)
@@ -2399,6 +2490,21 @@ mod tests {
         assert_eq!(
             reason_of(&MediaError::NoMediaFeatures),
             StopReason::NoMediaFeatures
+        );
+    }
+
+    #[test]
+    fn the_prepare_delay_switch_takes_whole_ms_up_to_one_and_a_half_seconds() {
+        assert_eq!(prepare_delay_of(None), None);
+        assert_eq!(prepare_delay_of(Some("0".into())), None);
+        assert_eq!(prepare_delay_of(Some("x".into())), None);
+        assert_eq!(
+            prepare_delay_of(Some("600".into())),
+            Some(Duration::from_millis(600))
+        );
+        assert_eq!(
+            prepare_delay_of(Some("9000".into())),
+            Some(Duration::from_millis(1500))
         );
     }
 
