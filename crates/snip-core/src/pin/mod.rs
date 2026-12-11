@@ -1032,9 +1032,9 @@ impl PinManager {
     /// The picture's pixels on the graphics card stay the only full copy.
     /// Returns what was asked of the pin while it waited for it
     /// ([`PinManager::wait_for_png`]), to be done now.
-    pub fn set_png(&mut self, id: PinId, png: Vec<u8>) -> Option<PinRequest> {
+    pub fn set_png(&mut self, id: PinId, png: Arc<Vec<u8>>) -> Option<PinRequest> {
         let p = self.pins.iter_mut().find(|p| p.id == id)?;
-        p.png = Some(Arc::new(png));
+        p.png = Some(png);
         p.waiting.take()
     }
 

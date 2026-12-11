@@ -16,6 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
+use snip_output::ClipPng;
 use snip_render::{
     MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PreviewNote, SAVE_ELSEWHERE, preview_lines, thumbnail,
 };
@@ -231,7 +232,7 @@ enum Held {
     /// the picture comes back if no PNG could be made.
     Encoding(JoinHandle<Result<Vec<u8>, Arc<Bitmap>>>),
     /// A PNG of the picture.
-    Png(Vec<u8>),
+    Png(Arc<Vec<u8>>),
     /// The PNG file the picture was saved to: no second PNG is made.
     File(PathBuf),
     /// Only while it changes form, or when no form decodes any more.
@@ -247,6 +248,9 @@ pub(crate) struct Kept {
     /// The corner card may show for it (not a game's instant capture): the card stands in
     /// for a notification Windows refused.
     pub(crate) corner_card: bool,
+    /// The clipboard's PNG of the picture, once made: an older capture holds it instead of
+    /// encoding its picture again ([`Kept::let_go`]).
+    clip_png: ClipPng,
 }
 
 impl Kept {
@@ -261,7 +265,15 @@ impl Kept {
             picture: Held::Whole(picture),
             saved,
             corner_card,
+            clip_png: ClipPng::default(),
         }
+    }
+
+    /// The same, taking the clipboard's PNG of the picture when it is made
+    /// ([`snip_output::copy_image_then`]).
+    pub(crate) fn with_clip_png(mut self, png: ClipPng) -> Kept {
+        self.clip_png = png;
+        self
     }
 
     /// The picture, decoded again when only its PNG is kept (waiting for that PNG if it is
@@ -270,7 +282,7 @@ impl Kept {
     pub(crate) fn picture(&mut self) -> Option<Arc<Bitmap>> {
         self.picture = match std::mem::replace(&mut self.picture, Held::Lost) {
             Held::Encoding(thread) => match thread.join() {
-                Ok(Ok(png)) => Held::Png(png),
+                Ok(Ok(png)) => Held::Png(Arc::new(png)),
                 Ok(Err(whole)) => Held::Whole(whole),
                 Err(_) => Held::Lost,
             },
@@ -301,12 +313,18 @@ impl Kept {
         let Held::Whole(whole) = &self.picture else {
             return;
         };
+        let clip_png = std::mem::take(&mut self.clip_png);
         if let Some(file) = self
             .saved
             .as_ref()
             .filter(|f| snip_output::format_of(f) == Some(snip_settings::ImageFormat::Png))
         {
             self.picture = Held::File(file.clone());
+            return;
+        }
+        // The clipboard's PNG is the same encode: no second one.
+        if let Some(png) = clip_png.get() {
+            self.picture = Held::Png(png);
             return;
         }
         let source = Arc::clone(whole);
@@ -332,6 +350,12 @@ impl Kept {
     #[cfg(test)]
     fn holds_whole(&self) -> bool {
         matches!(self.picture, Held::Whole(_))
+    }
+
+    /// Whether it holds exactly the PNG `png` (tests).
+    #[cfg(test)]
+    fn holds_png(&self, png: &Arc<Vec<u8>>) -> bool {
+        matches!(&self.picture, Held::Png(p) if Arc::ptr_eq(p, png))
     }
 }
 
@@ -1004,6 +1028,34 @@ mod tests {
         // A second click opens it again.
         assert!(*kept.get_mut(1).unwrap().picture().unwrap() == *unsaved);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C3 (b): an older capture with no saved PNG takes the clipboard's PNG of its picture
+    /// instead of encoding it a second time.
+    #[test]
+    fn an_older_capture_holds_the_clipboards_png_without_encoding_again() {
+        let size = Size { w: 21, h: 13 };
+        let mut b = Bitmap::new(size);
+        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [i as u8, 40, 200, 0xff];
+        }
+        let picture = Arc::new(b);
+        let png = Arc::new(snip_output::encode::encode_png_fast(&picture, || false).unwrap());
+        let mut kept = KeptCaptures::default();
+        kept.keep(
+            Kept::new(1, Arc::clone(&picture), None, true)
+                .with_clip_png(ClipPng::made(Arc::clone(&png))),
+        );
+        kept.keep(Kept::new(2, Arc::new(Bitmap::new(size)), None, true));
+        let older = kept.get_mut(1).unwrap();
+        // The same bytes, at once: no encoding thread was started.
+        assert!(older.holds_png(&png));
+        assert_eq!(
+            Arc::strong_count(&picture),
+            1,
+            "the whole picture is let go"
+        );
+        assert!(*older.picture().unwrap() == *picture);
     }
 
     #[test]

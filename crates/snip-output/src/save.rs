@@ -53,14 +53,29 @@ pub enum SaveOutcome {
 /// gives [`SaveOutcome::NeedsOtherFolder`] with its kind ([`SaveFailure::of`] for a file
 /// error, `Other` for encoding), and no temporary file is left behind.
 pub fn auto_save(b: &Bitmap, folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
-    match save(b, folder, name, format) {
+    save_encoded(&encode_for_file(b, format), folder, name, format)
+}
+
+/// The bytes [`auto_save`] writes for `b` in `format`: [`encode_png`], or JPEG at the
+/// saved files' quality. Empty if `b` cannot be encoded.
+pub fn encode_for_file(b: &Bitmap, format: ImageFormat) -> Vec<u8> {
+    match format {
+        ImageFormat::Png => encode_png(b),
+        ImageFormat::Jpg => encode_jpg(b, JPG_QUALITY),
+    }
+}
+
+/// [`auto_save`] of a picture already encoded by [`encode_for_file`] as `format`, so the
+/// same bytes can serve elsewhere (a pin's PNG) without a second encode.
+pub fn save_encoded(bytes: &[u8], folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
+    match save(bytes, folder, name, format) {
         Ok(path) => SaveOutcome::Saved(path),
         Err((kind, reason)) => SaveOutcome::NeedsOtherFolder { reason, kind },
     }
 }
 
 fn save(
-    b: &Bitmap,
+    bytes: &[u8],
     folder: &Path,
     name: &str,
     format: ImageFormat,
@@ -69,10 +84,6 @@ fn save(
         let reason = format!("cannot create the folder {}: {e}", folder.display());
         (SaveFailure::of(&e), reason)
     })?;
-    let bytes = match format {
-        ImageFormat::Png => encode_png(b),
-        ImageFormat::Jpg => encode_jpg(b, JPG_QUALITY),
-    };
     if bytes.is_empty() {
         return Err((
             SaveFailure::Other,
@@ -81,7 +92,7 @@ fn save(
     }
     let target = folder.join(name);
     let temp = temporary_path(folder, name);
-    let written = write_new(&temp, &bytes).and_then(|()| std::fs::rename(&temp, &target));
+    let written = write_new(&temp, bytes).and_then(|()| std::fs::rename(&temp, &target));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&temp);
         let reason = format!("cannot write {}: {e}", target.display());

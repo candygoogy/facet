@@ -67,15 +67,46 @@ const WM_SNIP_REQUEST: u32 = WM_APP + 1;
 /// Returns once the bitmap is placed; the PNG is encoded in the background. A busy clipboard
 /// is retried 5 times, 20 ms apart, then [`ClipError::Busy`] is returned.
 pub fn copy_image(b: Arc<Bitmap>) -> Result<(), ClipError> {
-    send(Content::Image(b))
+    send(Content::Image(b, ClipPng::default()))
 }
 
 /// [`copy_image`] without waiting: hands `b` to the clipboard's thread and returns at once.
 /// `done` gets the result as [`copy_image`] would return it, exactly once, on the clipboard's
 /// thread right after the bitmap is placed (or on this thread if `b` cannot be handed over).
 /// Copies are placed in the order they were asked for.
-pub fn copy_image_then(b: Arc<Bitmap>, done: impl FnOnce(Result<(), ClipError>) + Send + 'static) {
-    hand_over(Content::Image(b), Reply(Some(Box::new(done))));
+///
+/// The returned [`ClipPng`] gets the clipboard's PNG of `b` once its background encode is
+/// done, so it can serve elsewhere without a second encode.
+pub fn copy_image_then(
+    b: Arc<Bitmap>,
+    done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
+) -> ClipPng {
+    let png = ClipPng::default();
+    hand_over(Content::Image(b, png.clone()), Reply(Some(Box::new(done))));
+    png
+}
+
+/// The PNG the clipboard makes of a copied picture (`encode_png_fast`), once made. Stays
+/// empty when the encode was stopped (a newer copy replaced it first) or failed.
+#[derive(Clone, Default)]
+pub struct ClipPng(Arc<OnceLock<Arc<Vec<u8>>>>);
+
+impl ClipPng {
+    /// One already holding `png`.
+    pub fn made(png: Arc<Vec<u8>>) -> ClipPng {
+        let made = ClipPng::default();
+        made.set(&png);
+        made
+    }
+
+    /// The PNG, if the clipboard's encode has finished.
+    pub fn get(&self) -> Option<Arc<Vec<u8>>> {
+        self.0.get().cloned()
+    }
+
+    fn set(&self, png: &Arc<Vec<u8>>) {
+        let _ = self.0.set(Arc::clone(png));
+    }
 }
 
 /// Puts `s` on the clipboard as Unicode text, replacing what was there. Retries as
@@ -238,7 +269,8 @@ pub(crate) fn drop_effect_format() -> u32 {
 
 /// What a copy puts on the clipboard.
 enum Content {
-    Image(Arc<Bitmap>),
+    /// The picture, and where its PNG goes once made.
+    Image(Arc<Bitmap>, ClipPng),
     Text(String),
     Files(Vec<PathBuf>),
 }
@@ -302,15 +334,17 @@ struct PendingPng {
 enum PngJob {
     /// Encoding on its own thread, which holds the picture until the PNG is made and then
     /// Being encoded on the shared PNG worker thread; the worker drops the bitmap once done.
-    Encoding(mpsc::Receiver<Option<Vec<u8>>>),
+    Encoding(mpsc::Receiver<Option<Arc<Vec<u8>>>>),
     /// The worker could not be started: the picture is kept and encoded on request.
-    NotStarted(Arc<Bitmap>),
+    NotStarted(Arc<Bitmap>, ClipPng),
 }
 
 struct PngWork {
     source: Arc<Bitmap>,
     stop: Arc<AtomicBool>,
-    reply: mpsc::SyncSender<Option<Vec<u8>>>,
+    /// Gets the PNG too, for the copy's owner ([`copy_image_then`]).
+    shared: ClipPng,
+    reply: mpsc::SyncSender<Option<Arc<Vec<u8>>>>,
 }
 
 /// Persistent lazy worker for delayed clipboard PNG encoding, eliminating per-copy OS thread
@@ -327,6 +361,7 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                         let PngWork {
                             source,
                             stop,
+                            shared,
                             reply,
                         } = job;
                         let png = if stop.load(Ordering::Relaxed) {
@@ -340,8 +375,12 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                             }))
                             .ok()
                             .flatten()
+                            .map(Arc::new)
                         };
                         drop(source);
+                        if let Some(png) = &png {
+                            shared.set(png);
+                        }
                         let _ = reply.send(png);
                     }
                 })
@@ -352,8 +391,8 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
 }
 
 impl PendingPng {
-    /// Starts encoding `b` in the background.
-    fn start(b: Arc<Bitmap>) -> PendingPng {
+    /// Starts encoding `b` in the background; `shared` gets the PNG too once made.
+    fn start(b: Arc<Bitmap>, shared: ClipPng) -> PendingPng {
         let stop = Arc::new(AtomicBool::new(false));
         let (reply, rx) = mpsc::sync_channel(1);
         let job = match png_worker() {
@@ -362,6 +401,7 @@ impl PendingPng {
                     .send(PngWork {
                         source: Arc::clone(&b),
                         stop: Arc::clone(&stop),
+                        shared: shared.clone(),
                         reply,
                     })
                     .is_ok() =>
@@ -369,7 +409,7 @@ impl PendingPng {
                 drop(b);
                 PngJob::Encoding(rx)
             }
-            _ => PngJob::NotStarted(b),
+            _ => PngJob::NotStarted(b, shared),
         };
         PendingPng {
             stop,
@@ -378,10 +418,16 @@ impl PendingPng {
     }
 
     /// The PNG, waiting for its encoder; empty if it could not be made.
-    fn bytes(mut self) -> Vec<u8> {
+    fn bytes(mut self) -> Arc<Vec<u8>> {
         let png = match self.job.take() {
             Some(PngJob::Encoding(rx)) => rx.recv().ok().flatten(),
-            Some(PngJob::NotStarted(b)) => encode_png_fast(&b, || false),
+            Some(PngJob::NotStarted(b, shared)) => {
+                let png = encode_png_fast(&b, || false).map(Arc::new);
+                if let Some(png) = &png {
+                    shared.set(png);
+                }
+                png
+            }
             None => None,
         };
         png.unwrap_or_default()
@@ -631,7 +677,7 @@ fn place(hwnd: HWND, content: Content) -> Result<(), ClipError> {
     // system-wide clipboard lock is held only for the fast metadata swap, and an allocation
     // failure never wipes what the user already had on the clipboard.
     match content {
-        Content::Image(b) => {
+        Content::Image(b, shared) => {
             if !is_valid(&b) {
                 return Err(
                     WinError::new("copy_image: empty or malformed bitmap", E_INVALIDARG.0).into(),
@@ -650,7 +696,7 @@ fn place(hwnd: HWND, content: Content) -> Result<(), ClipError> {
             // programs see the bitmap immediately; `WM_RENDERFORMAT` runs on this same thread's
             // message loop after `place` returns.
             drop(open);
-            PENDING.set(Some(PendingPng::start(b)));
+            PENDING.set(Some(PendingPng::start(b, shared)));
         }
         Content::Text(s) => {
             let bytes = s
@@ -1153,24 +1199,28 @@ mod tests {
         let b = Arc::new(crate::encode::tests::pattern(64, 48));
         let expected = decode_png(&crate::encode::encode_png(&b));
         let picture = Arc::downgrade(&b);
-        let pending = PendingPng::start(b);
+        let shared = ClipPng::default();
+        let pending = PendingPng::start(b, shared.clone());
         // Nobody asked for the PNG yet; the picture goes as soon as the encoder is done.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while picture.strong_count() > 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(picture.strong_count(), 0, "the full picture is still kept");
-        assert_eq!(decode_png(&pending.bytes()), expected);
+        let png = pending.bytes();
+        assert_eq!(decode_png(&png), expected);
+        // The copy's owner gets the very same bytes, not a second encode.
+        assert!(shared.get().is_some_and(|s| Arc::ptr_eq(&s, &png)));
     }
 
     #[test]
     fn a_replaced_png_tells_its_encoder_to_stop() {
         let b = Arc::new(crate::encode::tests::pattern(16, 16));
-        let older = PendingPng::start(Arc::clone(&b));
+        let older = PendingPng::start(Arc::clone(&b), ClipPng::default());
         let stop = Arc::clone(&older.stop);
         // As `place` does for a newer copy (and WM_DESTROYCLIPBOARD for an emptied clipboard).
         let slot = Cell::new(Some(older));
-        slot.set(Some(PendingPng::start(Arc::clone(&b))));
+        slot.set(Some(PendingPng::start(Arc::clone(&b), ClipPng::default())));
         assert!(stop.load(Ordering::Relaxed), "the older encode goes on");
         let newer = slot.take().unwrap();
         assert!(!newer.stop.load(Ordering::Relaxed));
