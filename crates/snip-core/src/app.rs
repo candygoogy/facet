@@ -5032,9 +5032,13 @@ impl App {
         let pin = self.pin_delivery.take();
         // A plain rectangle on its way to the clipboard: the clipboard's block is written
         // straight from the read back, ahead of the picture.
+        // A small one is copied on this thread at once, with nothing to wake or tap.
         let clip = match &mut coming {
             Coming::Read(rb)
-                if drawing.is_none() && pin.is_none() && matches!(region, Region::Rect(_)) =>
+                if rb.off_thread()
+                    && drawing.is_none()
+                    && pin.is_none()
+                    && matches!(region, Region::Rect(_)) =>
             {
                 let slot = Arc::new(Mutex::new(None));
                 rb.tap(Box::new(ClipTap {
@@ -5051,7 +5055,9 @@ impl App {
             _ => None,
         };
         // The loop sleeps while the copy thread copies, until it is done (`App::run`).
-        if let Coming::Read(rb) = &mut coming {
+        if let Coming::Read(rb) = &mut coming
+            && rb.off_thread()
+        {
             rb.wake_with(self.mailbox.waker());
         }
         let id = self.next_capture;

@@ -234,7 +234,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // After the overlay's warm-up (in `App::start_with`), on a thread of its own.
+    // After the overlay's warm-up (in `App::start_with`), on a thread of its own, which then
+    // starts the copy threads.
     preload_uia();
     // Tried again in the background while it cannot listen.
     let server = keep_ipc(Arc::new(app.handle()));
@@ -485,7 +486,8 @@ const UIA_DLL: PCWSTR = w!("uiautomationcore.dll");
 /// Core's start; but a UI Automation client (Narrator, Voice Access) asks an overlay window
 /// for its tree as soon as it appears, and the DLL must be there by then, not load on the
 /// overlay's thread before its first frame. Never waits and never fails the start: a
-/// failure is logged, and the DLL then loads at its first use as before.
+/// failure is logged, and the DLL then loads at its first use as before. The same thread
+/// then starts the copy threads ([`snip_win::start_copy_threads`]).
 fn preload_uia() {
     let spawned = std::thread::Builder::new()
         .name("facet-uia-preload".into())
@@ -498,6 +500,15 @@ fn preload_uia() {
                 ),
                 Err(e) => warn!("UI Automation not preloaded: {e}"),
             }
+            // Started inside the first large copy, these threads cost it about 45 ms (a
+            // fresh thread is slow to start with the graphics drivers loaded); idle, they
+            // wait for work at no cost.
+            let started = Instant::now();
+            snip_win::start_copy_threads();
+            info!(
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                "copy threads started"
+            );
         });
     if let Err(e) = spawned {
         warn!("UI Automation not preloaded: no thread ({e})");
