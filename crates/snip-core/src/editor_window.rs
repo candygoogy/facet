@@ -7725,13 +7725,16 @@ mod tests {
         use ControlId::*;
         use std::time::{Duration, Instant};
         let e = animated_editor(true);
+        // Read the entrance at a moment no later than its start: the slide lands within
+        // its 83 ms fade now, which a loaded machine can pass before `paint_now` returns.
+        let opened = Instant::now();
         click(&e, ColorPick);
         {
             let mut s = e.state.borrow_mut();
             s.paint_now().unwrap();
             let now = Instant::now();
             let k = s.picker.as_ref().unwrap();
-            let entering = k.motion.motion(now).bar_entrance;
+            let entering = k.motion.motion(opened).bar_entrance;
             assert!(entering.is_some_and(|e| e.slide < 1.0), "{entering:?}");
             let later = now + Duration::from_millis(367);
             assert_eq!(k.motion.motion(later).bar_entrance, None);
