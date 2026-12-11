@@ -89,8 +89,9 @@ pub use system::{
     high_contrast_colors, invalidate_monitors_cache, is_dark_mode, is_full_screen_app, monitors,
     mouse_hover_time, ocr_languages, open_address, opt_out_of_power_throttling, print_to_console,
     process_created_unix_us, raise_priority, recordings_folder, recordings_path,
-    screenshots_folder, set_dpi_awareness, show_in_folder, take_foreground, theme_accent_colors,
-    transparency_effects_enabled, try_foreground, videos_folder, with_mta,
+    screenshots_folder, set_dpi_awareness, show_in_folder, take_foreground,
+    take_foreground_on_helper, theme_accent_colors, transparency_effects_enabled, try_foreground,
+    videos_folder, with_mta,
 };
 pub use tray::{Tray, TrayCommand, app_icon_bitmap, pale_icon_pixels};
 
