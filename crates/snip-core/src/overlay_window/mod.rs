@@ -292,11 +292,6 @@ impl FirstFrame {
     }
 }
 
-/// The environment variable that activates a focused open's window inside its show
-/// (`1`, `on` or `true`), the order before 2026-12-11, for an on-screen A/B
-/// ([`show_flags`]); read once, as the overlay is made.
-pub const SHOW_ACTIVATE_VAR: &str = "SNIP_SHOW_ACTIVATE";
-
 /// The environment variable that takes the foreground after an early first frame on a
 /// helper thread (`1`, `on` or `true`; off by default) so the UI thread keeps painting
 /// during the switch ([`snip_win::take_foreground_on_helper`]); read once, as the overlay
@@ -312,13 +307,14 @@ fn switch_on(value: Option<&str>) -> bool {
 }
 
 /// How a show places one window. Only the focused open's own window, when its first frame
-/// is not early ([`FirstFrame`]) or [`SHOW_ACTIVATE_VAR`] asks for it, is activated inside
-/// the show; every other window, and that one when its frame is early, shows without
-/// activation, and [`snip_win::take_foreground`] after the first frame does the switch. In
-/// real use Windows mostly lets the show activate the window, which put the switch (and the
-/// program in front letting go) before the early frame.
-fn show_flags(focus: bool, early: bool, show_activate: bool) -> SET_WINDOW_POS_FLAGS {
-    if focus && (!early || show_activate) {
+/// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
+/// that one when its frame is early, shows without activation, and
+/// [`snip_win::take_foreground`] after the first frame does the switch. Activated in the
+/// show, Windows mostly made the switch (and the program in front letting go) there, before
+/// the early frame: the user's screen session of 2026-12-11 measured key to overlay p50
+/// 6.0 / 7.1 ms this way against 7.2 / 8.1 ms activated in the show.
+fn show_flags(focus: bool, early: bool) -> SET_WINDOW_POS_FLAGS {
+    if focus && !early {
         SWP_SHOWWINDOW
     } else {
         SWP_SHOWWINDOW | SWP_NOACTIVATE
@@ -1925,8 +1921,6 @@ struct State {
     show_steps: Option<ShowSteps>,
     /// When a focused open paints its first visible frame ([`FIRST_FRAME_VAR`]).
     first_frame: FirstFrame,
-    /// A focused open's window is activated inside its show ([`SHOW_ACTIVATE_VAR`]).
-    show_activate: bool,
     /// After an early first frame the foreground is taken on a helper thread
     /// ([`FG_THREAD_VAR`]).
     fg_thread: bool,
@@ -2225,7 +2219,6 @@ impl Overlay {
             frame_drawn,
             show_steps: None,
             first_frame: FirstFrame::from_env(),
-            show_activate: switch_on(std::env::var(SHOW_ACTIVATE_VAR).ok().as_deref()),
             fg_thread: switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
             foreground_pending: None,
@@ -3962,7 +3955,7 @@ impl State {
                 set_ex_style(w.hwnd, unfocused, false);
                 let b = w.monitor.bounds;
                 let focus = !unfocused && Some(w.hwnd) == focus_window;
-                let mut show_flags = show_flags(focus, early, self.show_activate);
+                let mut show_flags = show_flags(focus, early);
                 if w.placed == Some(b) {
                     show_flags |= SWP_NOMOVE | SWP_NOSIZE;
                 }
