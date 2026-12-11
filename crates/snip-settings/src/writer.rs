@@ -3,12 +3,13 @@
 //! the clipboard. Edits are written in the order given, at once; the edits that arrive while
 //! a write is under way are written together next, a later value of a key replacing an
 //! earlier one. [`Writer::flush`] waits until every edit given is on disk; dropping the
-//! writer does the same.
+//! writer does the same. A [`Flusher`] waits for it from elsewhere, for at most a given time
+//! (the session's end).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Settings;
 use crate::write::{Edit, WriteError, write_values};
@@ -29,6 +30,8 @@ struct State {
     busy: bool,
     /// The writer is dropped: the thread writes what is left and ends.
     closing: bool,
+    /// The thread has ended (or never started): nothing more gets written.
+    ended: bool,
 }
 
 struct Shared {
@@ -39,6 +42,52 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until every edit given so far is written (or has failed), the thread has
+    /// ended, or `cap` has passed. Whether everything given was written.
+    fn wait_written(&self, cap: Option<Duration>) -> bool {
+        let deadline = cap.map(|c| Instant::now() + c);
+        let mut state = self.lock();
+        loop {
+            let pending = state.busy || !state.queue.is_empty();
+            if !pending || state.ended {
+                return !pending;
+            }
+            let wait = match deadline {
+                Some(d) => match d.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => left,
+                    _ => return false,
+                },
+                None => Duration::from_secs(1),
+            };
+            state = self
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Marks the writer thread ended when it returns or unwinds.
+struct Ended<'a>(&'a Shared);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.lock().ended = true;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Waits for a [`Writer`]'s edits from anywhere, without owning it.
+#[derive(Clone)]
+pub struct Flusher(Arc<Shared>);
+
+impl Flusher {
+    /// Waits until every edit given so far is written, for at most `cap`. Whether all were.
+    pub fn flush_within(&self, cap: Duration) -> bool {
+        self.0.wait_written(Some(cap))
     }
 }
 
@@ -61,12 +110,16 @@ impl Writer {
             let (shared, path) = (Arc::clone(&shared), path.clone());
             std::thread::Builder::new()
                 .name("snip-settings-write".into())
-                .spawn(move || run(&shared, &path))
+                .spawn(move || {
+                    let _ended = Ended(&shared);
+                    run(&shared, &path);
+                })
         };
         let thread = match thread {
             Ok(t) => Some(t),
             Err(e) => {
                 tracing::warn!("settings: no writer thread ({e}); writing on the caller's");
+                shared.lock().ended = true;
                 None
             }
         };
@@ -99,18 +152,12 @@ impl Writer {
 
     /// Waits until every edit given so far is written (or has failed).
     pub fn flush(&self) {
-        let Some(thread) = &self.thread else {
-            return;
-        };
-        let mut state = self.shared.lock();
-        while (state.busy || !state.queue.is_empty()) && !thread.is_finished() {
-            state = self
-                .shared
-                .changed
-                .wait_timeout(state, Duration::from_millis(50))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+        self.shared.wait_written(None);
+    }
+
+    /// A handle that waits for this writer's edits ([`Flusher::flush_within`]).
+    pub fn flusher(&self) -> Flusher {
+        Flusher(Arc::clone(&self.shared))
     }
 }
 

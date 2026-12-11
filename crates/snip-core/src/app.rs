@@ -843,6 +843,8 @@ thread_local! {
     /// The mailbox of the App on this thread, for the hidden window's session, power and
     /// display notices.
     static MAILBOX: RefCell<Option<Mailbox>> = const { RefCell::new(None) };
+    /// The settings writer of the App on this thread, for the hidden window's end of session.
+    static SETTINGS_FLUSH: RefCell<Option<snip_settings::Flusher>> = const { RefCell::new(None) };
     /// How many editors of the App on this thread have unsaved edits, as of its last turn,
     /// for the hidden window's WM_QUERYENDSESSION.
     static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
@@ -2194,6 +2196,7 @@ impl App {
         app.schedule_idle_trim();
         SYSTEM.set(Some(Rc::clone(&app.system)));
         MAILBOX.set(Some(app.mailbox.clone()));
+        SETTINGS_FLUSH.set(Some(app.settings_writer.flusher()));
         // Lock, unlock and disconnect notices for the hidden window (WM_WTSSESSION_CHANGE);
         // power and display broadcasts reach it anyway.
         // SAFETY: our own window, on this thread; unregistered before it is destroyed.
@@ -3217,6 +3220,7 @@ impl App {
         self.system.borrow_mut().exit();
         SYSTEM.set(None);
         MAILBOX.set(None);
+        SETTINGS_FLUSH.set(None);
     }
 
     fn dispatch_message(&mut self, msg: &MSG) {
@@ -7706,6 +7710,28 @@ unsafe fn session_display_state(lp: LPARAM) -> Option<u32> {
     Some(unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() })
 }
 
+/// The longest the session's end waits for the settings file's writer; a write takes
+/// milliseconds.
+const SESSION_END_SETTINGS_WAIT: Duration = Duration::from_millis(500);
+
+/// The session ends (WM_ENDSESSION) and Windows may end the process once the message
+/// returns: Core's choices still on their way to the settings file are written first,
+/// waiting at most [`SESSION_END_SETTINGS_WAIT`]. Whether nothing was left unwritten.
+fn flush_settings_for_session_end() -> bool {
+    SETTINGS_FLUSH.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return false;
+        };
+        let all = slot
+            .as_ref()
+            .is_none_or(|f| f.flush_within(SESSION_END_SETTINGS_WAIT));
+        if !all {
+            warn!("session end: a setting may not be written in time");
+        }
+        all
+    })
+}
+
 unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // Handled by the loop; inside a modal loop the events wait in the channel.
@@ -7802,6 +7828,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         system.exit();
                     }
                 });
+                flush_settings_for_session_end();
             }
             LRESULT(0)
         }
@@ -9179,6 +9206,25 @@ mod tests {
         app.settings_writer.flush();
         let written = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.screenshots.magnifier_hint_shown, 2);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The session's end (WM_ENDSESSION's handler) writes a choice still on its way to the
+    /// settings file before it returns, as Core's own end does.
+    #[test]
+    fn the_session_end_writes_pending_settings() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-session-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let path = dir.join("settings.toml");
+        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        app.remember_zones_hint(3);
+        assert!(flush_settings_for_session_end());
+        let written = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.screenshots.zones_hint_shown, 3);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

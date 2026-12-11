@@ -20,4 +20,4 @@ pub use schema::{
 };
 pub use shortcut::{Key, Shortcut, ShortcutError};
 pub use write::{Edit, WriteError, edits_between, write_values};
-pub use writer::Writer;
+pub use writer::{Flusher, Writer};
