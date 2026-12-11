@@ -107,6 +107,7 @@ mod toolbar_keys;
 mod tooltips;
 mod zones;
 use access_keys::{AccessKeys, is_alt};
+pub(crate) use prefix::raise_enabled as prefix_raise_enabled;
 pub(crate) use zones::ZoneProvider;
 use zones::{WM_OVERLAY_ZONES, ZoneHover};
 
@@ -1999,6 +2000,9 @@ struct State {
     cursor_fresh: Cell<bool>,
     /// When the compositor's fades under way are over: [`FADE_TIMER`] ends them then.
     fade_end: Option<Instant>,
+    /// The hidden windows raised at the capture key's prefix, each with the window that was
+    /// above it, to put back if no capture follows ([`Overlay::raise_ahead`]).
+    raised_ahead: Vec<(HWND, Option<HWND>)>,
     /// How many layers have been painted: for tests, which count the frames a fade costs.
     paints: u64,
     /// Tests: the windows are never shown.
@@ -2255,6 +2259,7 @@ impl Overlay {
             cursor_set: Cell::new(None),
             cursor_fresh: Cell::new(false),
             fade_end: None,
+            raised_ahead: Vec::new(),
             paints: 0,
             test_mode: false,
             animations_override: None,
@@ -3744,6 +3749,8 @@ impl State {
     ) -> Result<(), WinError> {
         let started = Instant::now();
         self.show_steps = None;
+        // A capture followed the prefix: its raise stays ([`Overlay::raise_ahead`]).
+        self.raised_ahead.clear();
         // An earlier session's switch still on the helper thread is not this one's: its
         // answer is dropped, and the watch does not wait for it.
         self.foreground_pending = None;

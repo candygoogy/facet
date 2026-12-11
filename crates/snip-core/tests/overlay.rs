@@ -143,6 +143,74 @@ fn rebuild_after_layout_change() {
     assert_eq!(overlay.window_size(0), Some(Size { w: 1024, h: 768 }));
 }
 
+/// At the capture key's prefix the hidden windows go to the top of the Z order, still
+/// hidden, so the show moves nothing there; if no capture follows they go back under the
+/// window that was above them. Nothing is shown.
+#[test]
+fn the_prefix_raises_the_hidden_windows_and_puts_them_back() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GW_HWNDPREV, GetWindow, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    snip_win::set_dpi_awareness().unwrap();
+    let mut overlay = Overlay::prepare(&layout(Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    }))
+    .unwrap();
+    let window = HWND(overlay.window_handles()[0] as *mut _);
+    // Another topmost window, hidden, above it.
+    // SAFETY: a hidden window of a system class, on this thread.
+    let other = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            windows::core::w!("STATIC"),
+            windows::core::w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: our window; plain values.
+    unsafe { SetWindowPos(other, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) }.unwrap();
+    // SAFETY: a plain query of our window.
+    let above = || unsafe { GetWindow(window, GW_HWNDPREV) }.ok();
+    // Whether `other` is anywhere above the window.
+    let under_other = || {
+        let mut w = above();
+        while let Some(h) = w {
+            if h == other {
+                return true;
+            }
+            // SAFETY: a plain query; none above gives an error.
+            w = unsafe { GetWindow(h, GW_HWNDPREV) }.ok();
+        }
+        false
+    };
+    assert!(under_other());
+
+    assert_eq!(overlay.raise_ahead(), 1);
+    assert!(!under_other(), "over the other topmost window");
+    // SAFETY: a plain query of our window.
+    let shown = unsafe { IsWindowVisible(window) }.as_bool();
+    assert!(!shown, "and still hidden");
+    assert_eq!(overlay.undo_raise_ahead(), 1);
+    assert!(under_other(), "back under the other topmost window");
+    assert_eq!(overlay.undo_raise_ahead(), 0, "once");
+    // SAFETY: our window, on this thread.
+    unsafe { DestroyWindow(other) }.unwrap();
+}
+
 #[test]
 #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
 fn show_takes_keyboard_focus_and_escape_closes() {

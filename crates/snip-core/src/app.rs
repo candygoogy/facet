@@ -2226,6 +2226,14 @@ impl App {
             if self.pins.lent_ahead() {
                 self.pins.uncover();
             }
+            // And the overlay's hidden windows go back where they were.
+            if let Some(o) = self
+                .overlay
+                .as_mut()
+                .filter(|o| !o.is_open() && !o.is_fading())
+            {
+                o.undo_raise_ahead();
+            }
             return;
         }
         let env_enabled = warm::enabled();
@@ -2272,6 +2280,22 @@ impl App {
                 }
                 Err(why) => debug!(why, "warm-up: first frame not painted at the prefix"),
             }
+        }
+        // The overlay's hidden windows to the top now, so its show moves nothing in the Z
+        // order (not with `SNIP_PREFIX_RAISE=0`); first, so the pins' chromes lent next ride
+        // above them.
+        if ready
+            && crate::overlay_window::prefix_raise_enabled()
+            && let Some(o) = self
+                .overlay
+                .as_mut()
+                .filter(|o| !o.is_open() && !o.is_fading())
+        {
+            let raised = o.raise_ahead();
+            debug!(
+                raised,
+                "warm-up: the overlay's hidden windows raised at the prefix"
+            );
         }
         // The pins' chromes lent to the overlay's hidden windows now, off the open's path.
         if ready
