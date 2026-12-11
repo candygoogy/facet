@@ -1507,6 +1507,16 @@ impl Stage {
         }
     }
 
+    /// The read back failed. When the clipboard already had the capture's block
+    /// (`handed`), the copy stands and its answer is still waited for (or came); otherwise
+    /// the capture is over.
+    fn read_failed(self, handed: bool) -> Stage {
+        match self {
+            Stage::Copying(_) | Stage::Answered(..) if handed => self,
+            _ => Stage::Idle,
+        }
+    }
+
     /// The clipboard's answer for capture `id`; `None` when this is not the copy waited for
     /// (an earlier capture's, answering after a new capture was confirmed).
     fn answer(self, id: u64, copied: bool) -> Option<Stage> {
@@ -5167,8 +5177,19 @@ impl App {
             }
             Err(e) => {
                 error!("capture: cannot read the selection back: {e}");
-                self.reading = None;
-                self.stage = Stage::Idle;
+                let handed = self
+                    .reading
+                    .take()
+                    .and_then(|r| r.clip)
+                    .is_some_and(|f| f.handed.is_some());
+                if handed {
+                    // The clipboard has the whole picture already (its block was written
+                    // before the read back failed), so the capture counts as copied: the
+                    // clipboard's answer plays the sound whether it came before or comes
+                    // after. With no picture there is no PNG, save, toast or card.
+                    error!("capture: on the clipboard without a PNG; not saved, no toast or card");
+                }
+                self.stage = self.stage.read_failed(handed);
                 self.waiting.timing = None;
             }
         }
@@ -8772,6 +8793,23 @@ mod tests {
         // the picture leaves the answer as it is.
         assert_eq!(Stage::Answered(7, false).read(7), Stage::Answered(7, false));
         assert_eq!(copying.read(7), Stage::Copying(7));
+    }
+
+    #[test]
+    fn a_read_back_failing_after_the_clipboard_had_the_block_still_takes_its_answer() {
+        // The block is on the clipboard: its answer, before or after the failure, counts
+        // (the sound plays as for any copy).
+        assert_eq!(Stage::Copying(7).read_failed(true), Stage::Copying(7));
+        assert_eq!(
+            Stage::Copying(7).read_failed(true).answer(7, true),
+            Some(Stage::Answered(7, true))
+        );
+        assert_eq!(
+            Stage::Answered(7, true).read_failed(true),
+            Stage::Answered(7, true)
+        );
+        // Nothing went to the clipboard: the capture is over.
+        assert_eq!(Stage::Reading(7).read_failed(false), Stage::Idle);
     }
 
     #[test]
