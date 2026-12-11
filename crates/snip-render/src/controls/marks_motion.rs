@@ -827,6 +827,23 @@ impl CropMotion {
     pub fn running(&self, now: Instant) -> bool {
         self.look(now).is_some()
     }
+
+    /// Its state for a `diag:` log line: animations on, coming on or going, whether it
+    /// plays (not settled at once), and how long its longest part takes.
+    pub fn diag(&self) -> String {
+        let ms = if self.on {
+            CROP_DIM_IN.max(MARKS_GROW).max(MARKS_FADE)
+        } else {
+            CLOSE.max(MARKS_FADE)
+        };
+        format!(
+            "motion_enabled={} motion_on={} motion_plays={} motion_ms={}",
+            self.enabled,
+            self.on,
+            self.since.is_some(),
+            ms.as_millis()
+        )
+    }
 }
 
 /// A line the compositor held leaving there ([`SelectionAnimations::compositor_leave`]).

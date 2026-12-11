@@ -1180,7 +1180,7 @@ impl PinManager {
                     .find(|(_, bounds)| bounds.contains(middle))
                     .map_or(first, |&(h, _)| h)
             };
-            window::cover(s, HWND(owner as *mut core::ffi::c_void));
+            window::cover(p.window.hwnd, s, HWND(owner as *mut core::ffi::c_void));
             if s.covered.get() && !cover.pins.contains(&p.window.hwnd) {
                 cover.pins.push(p.window.hwnd);
             }
@@ -1207,10 +1207,11 @@ impl PinManager {
             return;
         };
         cover.ahead = true;
-        self.each_covered(|_, s| {
+        self.each_covered(|hwnd, s| {
             if let Some(Err(e)) = s.chrome.borrow().as_ref().map(|c| c.layer.prepare_cover()) {
                 s.failed("its frame's fade", &e);
             }
+            window::diag("lend_prefix", "", hwnd, s);
         });
     }
 

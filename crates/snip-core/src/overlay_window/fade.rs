@@ -401,6 +401,7 @@ impl State {
         let place = self.place;
         let hide_one = |w: &mut super::Window| {
             // The highlight layer shows nothing and keeps no memory until the next line.
+            w.diag_line("hidden", "overlay_hide");
             let _ = w.stack.hide_highlight();
             let _ = w.stack.show_light_cover(None);
             w.highlight_shown = None;

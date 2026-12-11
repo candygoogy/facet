@@ -2,10 +2,11 @@
 
 use std::time::Duration;
 
+use snip_geometry::Rect;
 use tracing::info;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
-use super::{LateLatch, Shape, State, cursor_pos, system_cursor};
+use super::{LateLatch, Shape, State, Window, cursor_pos, system_cursor};
 use crate::compositor_stats::CompositorSample;
 use crate::frame_pacing::{DragFrames, FadeFrames, FadeGap, HighlightTiming};
 
@@ -270,6 +271,56 @@ pub(super) fn log_highlight(
             delay_us_max = t.delay_us_max,
             hover_latched,
             "overlay highlight"
+        );
+    }
+}
+
+/// A `diag:` line for a zone outline (Window mode's line, Rectangle mode's zones): `event`
+/// (`show`, `move`, `fade_out`, `hide`, `repaint`, `failed`, `exit`, `lit`, `forget`,
+/// `hidden`) for `reason`, on `layer` (`highlight`: the compositor's layer of the window over
+/// `monitor`; `marks`: the marks layer; `session`: what the frames lit), from the line `from`
+/// to `to`, with what the pointer lights (`hover`) and the line the marks draw (`marks`).
+/// At events only.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn diag_zone(
+    event: &str,
+    reason: &str,
+    layer: &str,
+    monitor: Option<Rect>,
+    from: Option<Rect>,
+    to: Option<Rect>,
+    hover: Option<Rect>,
+    marks: Option<snip_geometry::RectF>,
+) {
+    use crate::diag::{R, RF};
+    let r = |r: Option<Rect>| r.map_or("none".to_owned(), |r| R(r).to_string());
+    info!(
+        "diag: zone {event} reason={reason} layer={layer} monitor={} from={} to={} hover={} \
+         marks_line={}",
+        r(monitor),
+        r(from),
+        r(to),
+        r(hover),
+        marks.map_or("none".to_owned(), |m| RF(m).to_string())
+    );
+}
+
+impl Window {
+    /// [`diag_zone`] for this window's highlight layer as `event` happens to it for
+    /// `reason`, logged only while the layer shows a line (or is to repaint one).
+    pub(super) fn diag_line(&self, event: &str, reason: &str) {
+        if self.highlight_shown.is_none() && !self.highlight_repaint {
+            return;
+        }
+        diag_zone(
+            event,
+            reason,
+            "highlight",
+            Some(self.monitor.bounds),
+            self.highlight_shown.map(|(r, _)| r),
+            None,
+            None,
+            None,
         );
     }
 }
