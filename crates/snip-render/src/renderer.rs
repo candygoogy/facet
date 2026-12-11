@@ -783,6 +783,7 @@ impl Renderer {
                 highlight,
                 highlight_effect,
                 highlight_scale,
+                highlight_set: Cell::new(MarksSet::Held(0.0)),
                 window_size: size,
                 picture_content,
                 dim_set: RefCell::new(DimSet::Held(1.0)),
@@ -1554,6 +1555,8 @@ pub struct Layers {
     highlight: IDCompositionVisual,
     highlight_effect: IDCompositionEffectGroup,
     highlight_scale: IDCompositionScaleTransform,
+    /// How the highlight's opacity was last set ([`Layers::highlight_set`]).
+    highlight_set: Cell<MarksSet>,
     /// The window's client size when the layers were made.
     window_size: Size,
     /// The root's content: the picture's surface or swap chain, which the edge strip
@@ -1609,13 +1612,28 @@ pub struct HighlightEntrance {
     pub elapsed: Duration,
 }
 
-/// How [`Layers`] last set the marks' opacity: held at a value, or following a curve.
+/// How [`Layers`] last set the opacity of the marks (or of the highlight's layer, which
+/// stands in for their line): held at a value, or following a curve.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MarksSet {
     /// Held at this opacity ([`Layers::set_marks`]).
     Held(f32),
-    /// Following a curve ([`Layers::fade_marks`]).
-    Fading,
+    /// Following a curve ([`Layers::fade_marks`]) that ends at `to` after `seconds`.
+    Fading {
+        /// Where it ends.
+        to: f32,
+        /// How long it takes.
+        seconds: f64,
+    },
+}
+
+impl MarksSet {
+    fn of(curve: &CubicCurve) -> MarksSet {
+        MarksSet::Fading {
+            to: curve.end,
+            seconds: curve.duration,
+        }
+    }
 }
 
 impl Layers {
@@ -1970,7 +1988,7 @@ impl Layers {
     pub fn fade_marks(&self, curve: &CubicCurve) -> Result<(), WinError> {
         self.fade(&self.marks, &self.marks_effect, curve, 0)
             .map_err(win("render: Layers::fade_marks"))?;
-        self.marks_set.set(MarksSet::Fading);
+        self.marks_set.set(MarksSet::of(curve));
         Ok(())
     }
 
@@ -2013,13 +2031,15 @@ impl Layers {
     pub fn show_highlight(&self, entrance: Option<&HighlightEntrance>) -> Result<(), WinError> {
         let Some(e) = entrance else {
             // SAFETY: plain calls on live objects of one device.
-            return unsafe {
+            unsafe {
                 self.highlight_scale
                     .SetScaleX2(1.0)
                     .and_then(|()| self.highlight_scale.SetScaleY2(1.0))
             }
             .and_then(|()| set_opacity(&self.highlight, &self.highlight_effect, 1.0))
-            .map_err(win("render: Layers::show_highlight"));
+            .map_err(win("render: Layers::show_highlight"))?;
+            self.highlight_set.set(MarksSet::Held(1.0));
+            return Ok(());
         };
         let set = || -> windows::core::Result<()> {
             // SAFETY: plain calls on live objects of one device; the animations are copied
@@ -2036,21 +2056,44 @@ impl Layers {
                 self.highlight.SetEffect(&self.highlight_effect)
             }
         };
-        set().map_err(win("render: Layers::show_highlight"))
+        set().map_err(win("render: Layers::show_highlight"))?;
+        self.highlight_set.set(MarksSet::of(&e.opacity));
+        Ok(())
     }
 
-    /// The highlight's opacity follows `curve`, as [`Layers::fade_marks`] the marks'.
-    pub fn fade_highlight(&self, curve: &CubicCurve) -> Result<(), WinError> {
-        self.fade(&self.highlight, &self.highlight_effect, curve, 0)
-            .map(|_| ())
-            .map_err(win("render: Layers::fade_highlight"))
+    /// The highlight's opacity follows `curve`, begun `elapsed` before the compositor's
+    /// current time, which runs it by itself; it holds at the curve's end.
+    pub fn fade_highlight(&self, curve: &CubicCurve, elapsed: Duration) -> Result<(), WinError> {
+        if curve.duration <= 0.0 {
+            set_opacity(&self.highlight, &self.highlight_effect, curve.end)
+                .map_err(win("render: Layers::fade_highlight"))?;
+            self.highlight_set.set(MarksSet::Held(curve.end));
+            return Ok(());
+        }
+        // SAFETY: plain calls on live objects of one device; the animation is copied by
+        // SetOpacity, so it may go after.
+        unsafe {
+            self.animation(curve, elapsed)
+                .and_then(|a| self.highlight_effect.SetOpacity(&a))
+                .and_then(|()| self.highlight.SetEffect(&self.highlight_effect))
+        }
+        .map_err(win("render: Layers::fade_highlight"))?;
+        self.highlight_set.set(MarksSet::of(curve));
+        Ok(())
     }
 
     /// The highlight's layer shows nothing from the next commit (what was painted into it
     /// stays).
     pub fn hide_highlight(&self) -> Result<(), WinError> {
         set_opacity(&self.highlight, &self.highlight_effect, 0.0)
-            .map_err(win("render: Layers::hide_highlight"))
+            .map_err(win("render: Layers::hide_highlight"))?;
+        self.highlight_set.set(MarksSet::Held(0.0));
+        Ok(())
+    }
+
+    /// How the highlight's opacity was last set: held, or the curve it follows.
+    pub fn highlight_set(&self) -> MarksSet {
+        self.highlight_set.get()
     }
 
     /// An animation of `curve` begun `elapsed` before the compositor's current time.

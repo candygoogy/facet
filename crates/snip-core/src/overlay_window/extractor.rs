@@ -340,8 +340,8 @@ pub(super) fn shows_at(released: Instant, done: Instant) -> Instant {
 }
 
 /// The extractor's part of a frame of session `s` at `now` ([`ExtractorView`]), its words
-/// in `text`; `None` for other sessions. At the exit (`exiting`), only what fades out with
-/// the dim: the glow and the lines.
+/// in `text`; `None` for other sessions. At the exit (`exiting`), only what the marks layer
+/// keeps as it fades out: the glow and the lines.
 pub(super) fn extractor_view<'a>(
     s: &Session,
     text: &'a TextActions,

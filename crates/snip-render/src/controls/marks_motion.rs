@@ -431,6 +431,9 @@ pub struct SelectionAnimations {
     /// The window the line came in over, while the compositor runs its entrance and holds
     /// it there ([`SelectionAnimations::compositor_line`]).
     on_compositor: Option<Rect>,
+    /// The line held on the compositor that went, leaving there
+    /// ([`SelectionAnimations::compositor_leave`]).
+    left_compositor: Option<LineLeave>,
     /// Whether the light comes in and goes with the line's fade
     /// ([`SelectionAnimations::set_light_fade`]).
     fade_light: bool,
@@ -455,6 +458,7 @@ impl SelectionAnimations {
             closed: None,
             compositor: false,
             on_compositor: None,
+            left_compositor: None,
             fade_light: true,
             light_run: None,
         }
@@ -472,8 +476,10 @@ impl SelectionAnimations {
     /// With `on`, a line that comes in where there was none (fading in and closing in on
     /// its window) is the compositor's to animate and hold: painted once at its final look
     /// on the highlight layer, which fades and scales it by itself
-    /// ([`SelectionAnimations::compositor_line`]). Once the selection shows anything else,
-    /// the marks take the line back where it got to, as if they had drawn it all along.
+    /// ([`SelectionAnimations::compositor_line`]). A line held there that goes with nothing
+    /// else to show leaves there ([`SelectionAnimations::compositor_leave`]); once the
+    /// selection shows anything else, the marks take the line back where it got to, as if
+    /// they had drawn it all along.
     pub fn set_compositor(&mut self, on: bool) {
         self.compositor = on;
         if !on {
@@ -496,6 +502,13 @@ impl SelectionAnimations {
         self.show(Truth::of(selection), scale_percent, now);
     }
 
+    /// The line held on the compositor that went with nothing else to show: where it was,
+    /// when it came in and when it went. The compositor fades it out where it is, with the
+    /// light's cover, on the same clock ([`line_leave`]); the marks draw no ghost of it.
+    pub fn compositor_leave(&self) -> Option<LineLeave> {
+        self.left_compositor
+    }
+
     /// The selection shows `to` from `now`.
     fn show(&mut self, to: Truth, scale_percent: u32, now: Instant) {
         let from = self.truth;
@@ -503,16 +516,28 @@ impl SelectionAnimations {
             return;
         }
         self.truth = to;
-        // Anything else to show: the marks take the line back from the compositor, from
-        // where its entrance got to (its spring and its fade run on the same clock).
-        self.on_compositor = None;
+        // What goes fades where it is.
+        let goes = matches!(to, Truth::None | Truth::Drag(_) | Truth::Drawing);
+        // A line the compositor holds that goes leaves there; anything else to show: the
+        // marks take the line back from the compositor, from where its entrance got to (its
+        // spring and its fade run on the same clock).
+        let held = self.on_compositor.take();
+        if let (Truth::Hover(r), Some(came_in)) = (from, self.line_in)
+            && goes
+            && held == Some(r)
+        {
+            self.left_compositor = Some(LineLeave {
+                rect: r,
+                came_in,
+                since: now,
+            });
+        }
         if !self.enabled {
             return;
         }
         self.fade_the_light(from, to, now);
-        // What goes fades where it is.
-        let goes = matches!(to, Truth::None | Truth::Drag(_) | Truth::Drawing);
         match from {
+            Truth::Hover(r) if goes && held == Some(r) => {}
             Truth::Hover(r) if goes => {
                 let at = self.line.map_or(RectF::from(r), |s| on_pixels(s.at(now)));
                 self.ghost = Some((MarksGhost::Line(at), now));
@@ -551,7 +576,10 @@ impl SelectionAnimations {
                 self.line_in = Some(now);
                 self.appearing = true;
                 self.closing = None;
-                if self.compositor {
+                // The compositor's layer holds one line: while one leaves there, the marks
+                // bring this one in.
+                let leaving = self.left_compositor.is_some_and(|l| l.running(now));
+                if self.compositor && !leaving {
                     self.on_compositor = Some(r);
                 }
             }
@@ -800,6 +828,64 @@ impl CropMotion {
         self.look(now).is_some()
     }
 }
+
+/// A line the compositor held leaving there ([`SelectionAnimations::compositor_leave`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineLeave {
+    /// The window it was over, in virtual-desktop pixels.
+    pub rect: Rect,
+    /// When it began to come in.
+    pub came_in: Instant,
+    /// When it went.
+    pub since: Instant,
+}
+
+impl LineLeave {
+    /// Its fade out ([`line_leave`]).
+    pub fn curve(&self) -> CubicCurve {
+        line_leave(self.came_in, self.since)
+    }
+
+    /// Whether it still fades at `now`.
+    pub fn running(&self, now: Instant) -> bool {
+        now < self.since + MARKS_FADE.mul_f32(line_opacity(self.came_in, self.since))
+    }
+}
+
+/// The opacity of a line on the compositor that `came_in` at `now`, linear from 0 to 1 over
+/// [`MARKS_FADE`] ([`appear_curves`]).
+fn line_opacity(came_in: Instant, now: Instant) -> f32 {
+    (now.saturating_duration_since(came_in).as_secs_f32() / MARKS_FADE.as_secs_f32()).min(1.0)
+}
+
+/// A line on the compositor that `came_in` leaving at `now`, as the marks' line goes (a
+/// [`MarksGhost::Line`]): its opacity linear from where its entrance got to down to 0, at
+/// the rate of [`MARKS_FADE`] for the whole way.
+pub fn line_leave(came_in: Instant, now: Instant) -> CubicCurve {
+    leave_from(line_opacity(came_in, now))
+}
+
+/// The marks leaving as marks that go fade where they are ([`MarksGhost`]): their opacity
+/// linear from 1 to 0 over [`MARKS_FADE`], for the compositor to run.
+pub fn marks_leave() -> CubicCurve {
+    leave_from(1.0)
+}
+
+/// Opacity linear from `from` down to 0, at the rate of [`MARKS_FADE`] for the whole way.
+fn leave_from(from: f32) -> CubicCurve {
+    CubicCurve {
+        pieces: vec![CubicPiece {
+            begin: 0.0,
+            constant: from,
+            linear: -1.0 / MARKS_FADE.as_secs_f32(),
+            quadratic: 0.0,
+            cubic: 0.0,
+        }],
+        duration: MARKS_FADE.as_secs_f64() * f64::from(from),
+        end: 0.0,
+    }
+}
+
 /// How far outside its window, in pixels at `scale_percent`, a line coming in starts.
 pub fn appear_out_px(scale_percent: u32) -> f32 {
     dip_to_px(APPEAR_DIP, scale_percent) as f32

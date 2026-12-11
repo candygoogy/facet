@@ -11,7 +11,8 @@ use snip_render::{
     dim_for_theme, footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
 };
 use snip_render::{
-    HighlightEntrance, appear_curves, appear_out_px, highlight_areas, paint_highlight,
+    HighlightEntrance, appear_curves, appear_out_px, highlight_areas, line_leave, marks_leave,
+    paint_highlight,
 };
 use snip_win::WinError;
 
@@ -326,7 +327,7 @@ impl State {
             )
         };
         // The Text extractor's glow turns on while it is held after the overlay closed;
-        // once the fade starts it stands still and fades out with the dim, with no frames.
+        // once the fade starts it stands still and leaves with the marks, with no frames.
         let moving = moving || ((!exiting || held) && extraction_moving(s, now));
         // The fade each window starts once it has presented both layers.
         let curve = match (exit, s.stage) {
@@ -480,6 +481,8 @@ impl State {
         let compositor_line = (!exiting && !picking && motion.marks.line_on_compositor)
             .then(|| s.marks_motion.compositor_line())
             .flatten();
+        // The line held there that went, leaving there with the light's cover.
+        let leaving_line = s.marks_motion.compositor_leave();
         let mut highlight_failed = false;
         let scale = s.bar.scale_percent;
         for (index, w) in self.windows.iter_mut().enumerate() {
@@ -530,7 +533,7 @@ impl State {
             );
             let picture_due = !w.picture_shown && (!pictures_only || w.picture.is_surface());
             // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
-            // flyout) and fades out on the compositor with the dim: no frames of ours. Not
+            // flyout) and the compositor fades it out: no frames of ours. Not
             // while the Text extractor's glow holds the windows: its "Text copied" toast
             // comes in at once over its bar, which fades out meanwhile ([`QUICK_LEAVE`]),
             // so they cross-fade instead of stacking.
@@ -927,7 +930,14 @@ impl State {
                         }
                     }
                     None => {
-                        w.stack.hide_highlight()?;
+                        // The line it shows went: it fades out where it is, on the clock of
+                        // the light's cover; taken back by the marks, it goes at once.
+                        match leaving_line
+                            .filter(|l| w.highlight_shown == Some((l.rect, l.came_in)))
+                        {
+                            Some(l) => w.stack.fade_highlight(&l.curve(), l.since.elapsed())?,
+                            None => w.stack.hide_highlight()?,
+                        }
                         w.highlight_shown = None;
                         highlight_painted = true;
                     }
@@ -1012,18 +1022,19 @@ impl State {
                     } else {
                         w.stack.fade_dim(curve)?;
                     }
-                    // At the exit the marks fade with the dim, from where it had got (or
-                    // from 1.0 when closing the colour picker whose dim was already faded
-                    // out); at the entrance they are there already.
-                    if picking {
-                        let marks_curve = exit_curve(1.0);
-                        w.stack.fade_marks(&marks_curve)?;
-                    } else {
+                    // The marks, and a line on the highlight layer, leave as marks that go
+                    // fade where they are: on the dim's long faint tail a thin bright line
+                    // stayed in sight over a screen that already looked undimmed. A dim
+                    // painted into the marks fades as the dim. At the entrance they are
+                    // there already.
+                    if painted_dim {
                         w.stack.fade_marks(curve)?;
+                    } else {
+                        w.stack.fade_marks(&marks_leave())?;
                     }
-                    // A line on the highlight layer fades as the marks it stands in for.
-                    if w.highlight_shown.is_some() {
-                        w.stack.fade_highlight(curve)?;
+                    if let Some((_, came_in)) = w.highlight_shown {
+                        let leave = line_leave(came_in, Instant::now());
+                        w.stack.fade_highlight(&leave, Duration::ZERO)?;
                     }
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
