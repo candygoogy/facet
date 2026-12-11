@@ -890,14 +890,12 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
 }
 
 /// A confirmed screenshot changes nothing but click-through until Core has put it on the
-/// clipboard, exactly as with `SNIP_KEEP_FG=1`; then ([`Overlay::hand_back_now`]) it goes
-/// non-activating and gives the foreground back to the program it opened over from the
-/// helper thread ([`hand_back`]) while it fades. With `SNIP_KEEP_FG=1` (`keep_foreground`) it only goes click-through and lets
-/// `ShowWindow(SW_HIDE)` return the foreground when the fade ends, as before. When the
-/// helper skipped the hand-back (the foreground is still the overlay's at the fade's end),
-/// the hide gives it back itself.
+/// clipboard; then ([`Overlay::hand_back_now`]) it goes non-activating and gives the
+/// foreground back to the program it opened over from the helper thread ([`hand_back`])
+/// while it fades. When the helper skipped the hand-back (the foreground is still the
+/// overlay's at the fade's end), the hide gives it back itself.
 #[test]
-fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
+fn screenshot_confirm_hands_the_foreground_back_while_fading() {
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
@@ -931,7 +929,8 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
         HANDED.set(Some((target, ours)));
     }
 
-    for (keep, helper_hands) in [(false, true), (false, false), (true, false)] {
+    for helper_hands in [true, false] {
+        let case = format!("helper_hands={helper_hands}");
         HELPER_HANDS.set(helper_hands);
         let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
         {
@@ -940,7 +939,6 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             state.take_foreground = take_fg_ok;
             state.restore_foreground = record_restore;
             state.hand_back = record_hand_back;
-            state.keep_foreground = keep;
             state.hand_back_shrink = true;
             state.place = record_resize;
         }
@@ -969,93 +967,74 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             overlay.take_result(),
             Some((OverlayResult::Copy(..), _))
         ));
-        assert!(overlay.state.borrow().exit.is_some(), "keep={keep}: fading");
+        assert!(overlay.state.borrow().exit.is_some(), "{case}: fading");
         // Before the clipboard: no hand-back work at all, as when the foreground is kept.
         let style_of = || {
             // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
             unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) }
         };
-        assert_ne!(style_of() & WS_EX_TRANSPARENT.0 as isize, 0, "keep={keep}");
-        assert_eq!(style_of() & WS_EX_NOACTIVATE.0 as isize, 0, "keep={keep}");
-        assert_eq!(
-            HANDED.take(),
-            None,
-            "keep={keep}: nothing before the clipboard"
-        );
-        assert_eq!(RESIZED.take(), vec![], "keep={keep}: nor a resize");
+        assert_ne!(style_of() & WS_EX_TRANSPARENT.0 as isize, 0, "{case}");
+        assert_eq!(style_of() & WS_EX_NOACTIVATE.0 as isize, 0, "{case}");
+        assert_eq!(HANDED.take(), None, "{case}: nothing before the clipboard");
+        assert_eq!(RESIZED.take(), vec![], "{case}: nor a resize");
         // On the clipboard: Core says so. The window is a pixel shorter, so Windows no
         // longer takes it for a full-screen program, before the foreground goes back.
         // The edge strip shows the row it gives up first, its dim on the window's.
         overlay.hand_back_now();
         let strip = overlay.state.borrow().windows[0].strip.unwrap();
-        let shrunk = if keep {
-            vec![]
-        } else {
-            vec![
-                (strip.0 as isize, rect(0, 719, 1280, 720)),
-                (overlay_hwnd.0 as isize, rect(0, 0, 1280, 719)),
-            ]
-        };
-        assert_eq!(RESIZED.take(), shrunk, "keep={keep}");
+        let shrunk = vec![
+            (strip.0 as isize, rect(0, 719, 1280, 720)),
+            (overlay_hwnd.0 as isize, rect(0, 0, 1280, 719)),
+        ];
+        assert_eq!(RESIZED.take(), shrunk, "{case}");
         {
             let st = overlay.state.borrow();
             let w = &st.windows[0];
-            assert_eq!(w.strip_shown, !keep, "keep={keep}");
-            if keep {
-                assert_eq!(w.stack.strip_dim(), None);
-            } else {
-                assert!(
-                    matches!(w.stack.dim_set(), snip_render::DimSet::Fading { .. }),
-                    "the dim fades out"
-                );
-                assert_eq!(w.stack.strip_dim(), Some(w.stack.dim_set()));
-            }
+            assert!(w.strip_shown, "{case}");
+            assert!(
+                matches!(w.stack.dim_set(), snip_render::DimSet::Fading { .. }),
+                "the dim fades out"
+            );
+            assert_eq!(w.stack.strip_dim(), Some(w.stack.dim_set()));
         }
         let style = style_of();
-        assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0, "keep={keep}");
-        assert_eq!(
-            style & WS_EX_NOACTIVATE.0 as isize != 0,
-            !keep,
-            "keep={keep}: non-activating only while handing back"
+        assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0, "{case}");
+        assert_ne!(
+            style & WS_EX_NOACTIVATE.0 as isize,
+            0,
+            "{case}: non-activating while handing back"
         );
-        let handed = HANDED.take();
-        if keep {
-            assert_eq!(handed, None, "a kept foreground is not handed back");
-        } else {
-            assert_eq!(
-                handed,
-                Some((GAME, vec![overlay_hwnd.0 as isize])),
-                "the confirm hands the foreground back to the program it opened over"
-            );
-        }
+        assert_eq!(
+            HANDED.take(),
+            Some((GAME, vec![overlay_hwnd.0 as isize])),
+            "the confirm hands the foreground back to the program it opened over"
+        );
         // Once only.
         overlay.hand_back_now();
-        assert_eq!(HANDED.take(), None, "keep={keep}");
+        assert_eq!(HANDED.take(), None, "{case}");
         assert_eq!(
             RESTORED.get(),
             0,
-            "keep={keep}: no synchronous SetForegroundWindow on the UI thread"
+            "{case}: no synchronous SetForegroundWindow on the UI thread"
         );
 
         // The fade's end gives it back only if the helper did not (never a second time),
         // and clears the styles.
         overlay.end_exit();
-        let skipped = !keep && !helper_hands;
         assert_eq!(
             RESTORED.get(),
-            if skipped { GAME } else { 0 },
-            "keep={keep} helper_hands={helper_hands}"
+            if helper_hands { 0 } else { GAME },
+            "{case}"
         );
-        assert_eq!(HANDED.take(), None, "keep={keep}");
+        assert_eq!(HANDED.take(), None, "{case}");
         // The strip goes with the hide; the window is whole again once hidden, off the next
         // show's way.
         assert!(!overlay.state.borrow().windows[0].strip_shown);
-        let whole = if keep {
-            vec![]
-        } else {
-            vec![(overlay_hwnd.0 as isize, bounds)]
-        };
-        assert_eq!(RESIZED.take(), whole, "keep={keep}");
+        assert_eq!(
+            RESIZED.take(),
+            vec![(overlay_hwnd.0 as isize, bounds)],
+            "{case}"
+        );
         // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
         let hidden_style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
         assert_eq!(hidden_style & WS_EX_TRANSPARENT.0 as isize, 0);
@@ -1212,45 +1191,37 @@ thread_local! {
 
 /// The helper's switch went through and the window is in front: its answer leaves the focus
 /// to the activation (no `SetFocus` on the UI thread) and the session has the focus; should
-/// the focus not come, the watch sets it. Without [`FOCUS_BY_ACTIVATION_VAR`] the answer
-/// takes it as before.
+/// the focus not come, the watch sets it.
 #[test]
 fn the_helpers_answer_leaves_the_focus_to_the_activation() {
-    for by_activation in [true, false] {
-        let overlay = overlay_for_focus(Activation::Focused, false);
-        TAKES.set(0);
-        FOCUS_SETS.set(0);
-        let target = overlay.state.borrow().windows[0].hwnd;
-        FRONT.set(target.0 as isize);
-        {
-            let mut state = overlay.state.borrow_mut();
-            state.focus_by_activation = by_activation;
-            state.foreground = || FRONT.get();
-            state.take_foreground = |_| {
-                TAKES.set(TAKES.get() + 1);
-                true
-            };
-            state.set_focus = |_| FOCUS_SETS.set(FOCUS_SETS.get() + 1);
-            state.foreground_pending = Some(ForegroundPending {
-                generation: 7,
-                target,
-                shown_over: GAME,
-                since: Instant::now(),
-            });
-            state.on_foreground_done(7, true);
-            assert!(state.session.as_ref().unwrap().had_focus);
-        }
-        assert_eq!(
-            TAKES.get(),
-            u32::from(!by_activation),
-            "by activation: {by_activation}"
-        );
-        // The focus did not come (the test's `GetFocus` says none): the watch sets it.
-        overlay.state.borrow_mut().repair_focus();
-        assert_eq!(FOCUS_SETS.get(), 1);
-        // It came: nothing to do.
-        overlay.state.borrow_mut().focus_now = || FRONT.get();
-        overlay.state.borrow_mut().repair_focus();
-        assert_eq!(FOCUS_SETS.get(), 1);
+    let overlay = overlay_for_focus(Activation::Focused, false);
+    TAKES.set(0);
+    FOCUS_SETS.set(0);
+    let target = overlay.state.borrow().windows[0].hwnd;
+    FRONT.set(target.0 as isize);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FRONT.get();
+        state.take_foreground = |_| {
+            TAKES.set(TAKES.get() + 1);
+            true
+        };
+        state.set_focus = |_| FOCUS_SETS.set(FOCUS_SETS.get() + 1);
+        state.foreground_pending = Some(ForegroundPending {
+            generation: 7,
+            target,
+            shown_over: GAME,
+            since: Instant::now(),
+        });
+        state.on_foreground_done(7, true);
+        assert!(state.session.as_ref().unwrap().had_focus);
     }
+    assert_eq!(TAKES.get(), 0, "not taken on the UI thread");
+    // The focus did not come (the test's `GetFocus` says none): the watch sets it.
+    overlay.state.borrow_mut().repair_focus();
+    assert_eq!(FOCUS_SETS.get(), 1);
+    // It came: nothing to do.
+    overlay.state.borrow_mut().focus_now = || FRONT.get();
+    overlay.state.borrow_mut().repair_focus();
+    assert_eq!(FOCUS_SETS.get(), 1);
 }
