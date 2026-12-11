@@ -16,6 +16,7 @@ mod backdrop;
 pub mod contrast;
 mod controls;
 mod draw;
+mod drr;
 mod easing;
 mod flatten;
 mod overlay;
@@ -118,6 +119,7 @@ pub use draw::{
     Backing, PaintList, ViewTransform, paint_document, paint_document_list, paint_list,
     paint_selection_frame,
 };
+pub use drr::{ClockBoost, disable_vblank_virtualization};
 pub use easing::{
     CubicCurve, CubicPiece, accelerate, accelerate_curve, cubic_bezier, decelerate,
     decelerate_inverse, move_curve, open, open_curve, open_inverse, snipping_dim,

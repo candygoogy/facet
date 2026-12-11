@@ -68,6 +68,8 @@ pub(crate) trait ZoneProvider {
     fn poll(&mut self) -> bool;
     /// The best tree of window `id` so far.
     fn get(&self, id: u64) -> Option<&ZoneTree>;
+    /// Core is idle: what the last session gathered may go.
+    fn trim_idle(&mut self) {}
 }
 
 impl ZoneProvider for ZoneSource {
@@ -94,6 +96,9 @@ impl ZoneProvider for ZoneSource {
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         ZoneSource::get(self, id)
+    }
+    fn trim_idle(&mut self) {
+        ZoneSource::trim_idle(self);
     }
 }
 

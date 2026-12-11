@@ -262,12 +262,26 @@ impl ZoneSource {
     }
 
     /// Ends the session: the workers skip what is still queued, and nothing more wakes the
-    /// overlay. What it gathered is freed when the next session begins, not here: the
-    /// session ends as the overlay closes (a capture on its way to the clipboard), where
-    /// freeing every window's tree would only add to the wait.
+    /// overlay. What it gathered is freed by [`ZoneSource::trim_idle`] or when the next
+    /// session begins, not here: the session ends as the overlay closes (a capture on its
+    /// way to the clipboard), where freeing every window's tree would only add to the wait.
     pub fn end_session(&mut self) {
         self.session.fetch_add(1, Ordering::Relaxed);
         self.wake = None;
+    }
+
+    /// Frees what the last session gathered (every hovered window's tree, the window list)
+    /// and its memory: for Core's idle trim, off any capture's path. Does nothing while a
+    /// session is open.
+    pub fn trim_idle(&mut self) {
+        if self.wake.is_some() {
+            return;
+        }
+        self.cache = HashMap::new();
+        self.windows = None;
+        self.windows_asked = false;
+        *self.desktop.get_mut() = HashMap::new();
+        while self.done.try_recv().is_ok() {}
     }
 
     /// Asks for the zones of top-level window `id` (its `HWND`, as
@@ -781,6 +795,34 @@ mod tests {
         // Asked again in the new session.
         source.request(1, a, false);
         assert_eq!(children_jobs.try_recv().map(|j| j.id).ok(), Some(1));
+    }
+
+    /// The idle trim frees the last session's trees, and leaves an open session's alone.
+    #[test]
+    fn zone_trees_go_on_the_idle_trim_but_not_during_a_session() {
+        let (children, _children_jobs) = channel();
+        let (parts, _parts_jobs) = channel();
+        let (_done_tx, done) = channel();
+        let mut source = ZoneSource {
+            children,
+            parts,
+            done,
+            session: Arc::new(AtomicU64::new(0)),
+            wake: None,
+            cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
+            desktop: RefCell::new(HashMap::new()),
+        };
+        source.begin_session(Arc::new(|| {}));
+        let a = rect(0, 0, 400, 300);
+        source.request(1, a, false);
+        source.trim_idle();
+        assert!(source.get(1).is_some(), "kept while the session is open");
+        source.end_session();
+        source.trim_idle();
+        assert!(source.get(1).is_none(), "freed by the idle trim");
+        assert_eq!(source.cache.capacity(), 0, "its memory given back");
     }
 
     #[test]

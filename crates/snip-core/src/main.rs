@@ -214,6 +214,12 @@ fn main() -> ExitCode {
     if let Err(e) = snip_win::opt_out_of_power_throttling() {
         warn!("power throttling: cannot opt out ({e})");
     }
+    // Before any swap chain: on a Dynamic Refresh Rate display (60/120 Hz) a drag's frames
+    // follow the boosted clock (`snip_render::ClockBoost`) instead of a steady 60 Hz. The
+    // vblank guard measures the refreshes it sees, so it follows the rate either way; on
+    // other displays nothing changes.
+    let unvirtualized = snip_render::disable_vblank_virtualization();
+    info!(unvirtualized, "vblank virtualization");
     let mut options = Options::core();
     options.ran_before = ran_before;
     // A start after a crash shows nothing; the first-run page waits for the next start.

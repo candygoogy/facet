@@ -32,7 +32,7 @@ use snip_geometry::{Point, Rect};
 use snip_win::{WinError, animations_enabled, is_dark_mode};
 use tracing::info;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, KillTimer, SetTimer, WM_TIMER};
+use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
 use windows::core::{PCWSTR, w};
 
 use super::transient::{self, Frame, Host, HostSlot, Phase, Placement, TOAST_MOTION};
@@ -48,17 +48,13 @@ use crate::{
 /// as in the approved motion clip, which starts the leave 1.75 s after the entrance. Other
 /// kinds hold their own time ([`ToastKind::hold`]).
 pub const HOLD: Duration = ToastKind::Done.hold();
-/// Timer id: the end of the hold. It only wakes the owner's loop.
-const TIMER_HOLD: usize = 1;
-/// How long after the hold's end the owner's loop wakes by itself if the timer did not:
-/// late enough that the timer, when it works, always comes first.
-pub const TIMER_GRACE: Duration = Duration::from_millis(30);
-
-/// How long the owner's loop may sleep at `now` before the hold ending at `leave_at` (plus
-/// [`TIMER_GRACE`]) needs a frame, in whole milliseconds, at least 1.
+/// How long the owner's loop sleeps at `now` before the hold ending at `leave_at` needs a
+/// frame: its timed wait is the hold's timer (a `WM_TIMER` is low priority and came over
+/// 30 ms late in 13 of 43 toasts). Whole milliseconds rounded up, so it wakes at the leave,
+/// not before; at least 1.
 pub fn hold_wait_ms(leave_at: Instant, now: Instant) -> u32 {
-    let left = (leave_at + TIMER_GRACE).saturating_duration_since(now);
-    u32::try_from(left.as_millis().saturating_add(1)).unwrap_or(u32::MAX)
+    let left = leave_at.saturating_duration_since(now);
+    u32::try_from(left.as_micros().div_ceil(1000).max(1)).unwrap_or(u32::MAX)
 }
 /// The window class.
 const CLASS: PCWSTR = w!("snip.toast");
@@ -464,11 +460,7 @@ impl Toast {
         let shown = Instant::now();
         toast.enter = Phase::enter(&TOAST_MOTION, shown);
         toast.placed_at = shown;
-        let entrance = entrance_time(animate);
-        toast.leave_at = shown + entrance + hold;
-        let ms = u32::try_from((entrance + hold).as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: our window, on this thread.
-        unsafe { SetTimer(Some(hwnd), TIMER_HOLD, ms, None) };
+        toast.leave_at = shown + entrance_time(animate) + hold;
         Ok(toast)
     }
 
@@ -523,7 +515,6 @@ impl Toast {
         let Some(host) = self.host.as_mut() else {
             return Err(WinError::new("toast: no window", -1));
         };
-        let hwnd = host.hwnd();
         self.surface = host.place(
             placed.translate(0, at.y - placed.top),
             f32::from(at.alpha) / 255.0,
@@ -540,16 +531,12 @@ impl Toast {
             let _ = target.frame_ready();
         }
         self.paint()?;
-        let ms =
-            u32::try_from(leave_at.saturating_duration_since(now).as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: our window, on this thread; the same timer id replaces the old one's.
-        unsafe { SetTimer(Some(hwnd), TIMER_HOLD, ms.max(1), None) };
         Ok(())
     }
 
-    /// While the toast shows, when its hold ends. The loop waits no longer than this (plus
-    /// [`TIMER_GRACE`]) even if the hold's timer never wakes it: a toast taken
-    /// over the Start menu stayed until the next capture, the loop asleep with no message.
+    /// While the toast shows, when its hold ends: the owner's loop waits until then
+    /// ([`hold_wait_ms`]), with no message to wake it (a toast taken over the Start menu
+    /// once stayed until the next capture, the loop asleep).
     pub fn hold_ends_at(&self) -> Option<Instant> {
         self.host.as_ref().map(|_| self.leave_at)
     }
@@ -680,11 +667,6 @@ impl Toast {
     /// Closes the window: it hides and goes back to its slot for the next toast.
     fn close(&mut self) {
         if let Some(host) = self.host.take() {
-            // SAFETY: our window and its timer, on this thread; a handle is used only on
-            // its own thread because `Toast` is neither Send nor Sync.
-            unsafe {
-                let _ = KillTimer(Some(host.hwnd()), TIMER_HOLD);
-            }
             host.put_back(&self.slot, self.broken);
         }
     }
@@ -699,13 +681,6 @@ impl Drop for Toast {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if let Some(r) = transient::frame_message(hwnd, msg) {
         return r;
-    }
-    if msg == WM_TIMER && wp.0 == TIMER_HOLD {
-        // The hold is over: once is enough. The owner's loop sees the leave and asks
-        // for frames.
-        // SAFETY: our window and timer.
-        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOLD) };
-        return LRESULT(0);
     }
     // SAFETY: the default handling, with the message's own arguments.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -733,12 +708,17 @@ mod tests {
     };
 
     #[test]
-    fn the_loop_wakes_by_itself_just_after_the_hold() {
+    fn the_loop_wakes_by_itself_at_the_hold_end() {
         let t0 = Instant::now();
         let leave_at = t0 + ms(1500);
-        assert_eq!(hold_wait_ms(leave_at, t0), 1531);
-        assert_eq!(hold_wait_ms(leave_at, leave_at), 31);
-        // Past it: the loop wakes at once and the frame is due.
+        assert_eq!(hold_wait_ms(leave_at, t0), 1500);
+        // A part of a millisecond left rounds up: never a wake just before the leave.
+        assert_eq!(
+            hold_wait_ms(leave_at, leave_at - Duration::from_micros(200)),
+            1
+        );
+        // At or past it: the loop wakes at once and the frame is due.
+        assert_eq!(hold_wait_ms(leave_at, leave_at), 1);
         assert_eq!(hold_wait_ms(leave_at, leave_at + ms(500)), 1);
     }
 

@@ -38,9 +38,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_HARD,
-    DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCompositionCreateDevice, IDCompositionClip,
-    IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup, IDCompositionSurface,
-    IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
+    DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCompositionCreateDevice, DCompositionCreateDevice2,
+    IDCompositionClip, IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
+    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_PIXEL_GEOMETRY_FLAT,
@@ -636,8 +636,7 @@ impl Renderer {
         let marks_swap = composition_swap_chain(d3d, &dxgi, size, paced)?;
         // SAFETY: live devices and swap chains; `hwnd` was checked by GetClientRect.
         let (layers, picture) = unsafe {
-            let device: IDCompositionDevice =
-                DCompositionCreateDevice(&dxgi).map_err(win("render: DCompositionCreateDevice"))?;
+            let device = composition_device(&dxgi)?;
             let target = device
                 .CreateTargetForHwnd(hwnd, true)
                 .map_err(win("render: CreateTargetForHwnd"))?;
@@ -769,8 +768,7 @@ impl Renderer {
             let swap = composition_swap_chain(d3d, &dxgi, size, flags)?;
             // SAFETY: live devices and swap chain; `hwnd` was checked by GetClientRect.
             let composition = unsafe {
-                let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)
-                    .map_err(win("render: DCompositionCreateDevice"))?;
+                let comp = composition_device(&dxgi)?;
                 let target = comp
                     .CreateTargetForHwnd(hwnd, true)
                     .map_err(win("render: CreateTargetForHwnd"))?;
@@ -1300,6 +1298,23 @@ fn client_size(hwnd: HWND) -> Result<Size, WinError> {
         w: u32::try_from(rc.right - rc.left).unwrap_or(0),
         h: u32::try_from(rc.bottom - rc.top).unwrap_or(0),
     }))
+}
+
+/// A DirectComposition device drawing its surfaces with `dxgi`, asked for as a version 1
+/// device but made by `DCompositionCreateDevice2`: its objects are version 2 ones underneath,
+/// so a visual casts to `IDCompositionVisual2` and takes the multiply opacity mode (a device
+/// from `DCompositionCreateDevice` refuses the cast). Nothing else changes.
+pub(crate) fn composition_device(dxgi: &IDXGIDevice) -> Result<IDCompositionDevice, WinError> {
+    // `SNIP_DCOMP_MULTIPLY=0`, read once: the version 1 device as before (no multiply mode),
+    // to compare the fades side by side.
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("SNIP_DCOMP_MULTIPLY").is_some_and(|v| v == "0")) {
+        // SAFETY: a live DXGI device; the call only makes the composition device.
+        return unsafe { DCompositionCreateDevice(dxgi) }
+            .map_err(win("render: DCompositionCreateDevice"));
+    }
+    // SAFETY: a live DXGI device; the call only makes the composition device.
+    unsafe { DCompositionCreateDevice2(dxgi) }.map_err(win("render: DCompositionCreateDevice2"))
 }
 
 /// A swap chain for a DirectComposition visual: premultiplied alpha, flip-sequential (the

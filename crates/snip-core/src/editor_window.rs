@@ -463,6 +463,8 @@ struct State {
     pan_drag: Option<(Point, PointF)>,
     /// A mouse press is under way (the capture is ours when the window shows).
     pressing: bool,
+    /// The compositor's clock boosted while a press drags ([`snip_render::ClockBoost`]).
+    press_boost: Option<snip_render::ClockBoost>,
     /// We are letting go of the capture ourselves: its WM_CAPTURECHANGED is no loss.
     releasing: bool,
     /// The colour picker's colour, `[b, g, r, a]`; alpha 0 before the first pick since it
@@ -860,6 +862,7 @@ impl Editor {
             crop_drag: None,
             pan_drag: None,
             pressing: false,
+            press_boost: None,
             releasing: false,
             picked: [0; 4],
             picker: None,
@@ -1940,11 +1943,15 @@ impl State {
         if self.show {
             // SAFETY: our window, on its thread.
             unsafe { SetCapture(self.hwnd) };
+            if self.press_boost.is_none() {
+                self.press_boost = snip_render::ClockBoost::start();
+            }
         }
     }
 
     fn release(&mut self) {
         self.pressing = false;
+        self.press_boost = None;
         if self.show {
             self.releasing = true;
             // SAFETY: plain call; it sends WM_CAPTURECHANGED, which `releasing` marks ours.
@@ -1960,6 +1967,7 @@ impl State {
             return;
         }
         self.pressing = false;
+        self.press_boost = None;
         if let Some(id) = self.scan.chip_press.take() {
             self.chip_look(id, ControlState::Normal);
         }

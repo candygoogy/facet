@@ -1432,6 +1432,8 @@ struct Session {
     /// monitor rect if known); `None` on the normal desktop. Used to mark recordings started
     /// over that monitor with `quiet_game = true`.
     full_screen_app: Option<Option<Rect>>,
+    /// The compositor's clock boosted while the session lasts ([`State::boost_clock`]).
+    clock_boost: Option<snip_render::ClockBoost>,
 }
 
 /// The overlay's active interaction mode. Mutually exclusive by construction so
@@ -2910,11 +2912,15 @@ impl Overlay {
         self.push_frame_waits(&mut waits).then_some(waits)
     }
 
-    /// Releases pooled backdrop surfaces kept across warm captures once the renderer goes idle.
+    /// Releases pooled backdrop surfaces kept across warm captures, and the last session's
+    /// zones, once the renderer goes idle.
     pub fn trim_idle(&self) {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
         for w in &state.windows {
             w.backdrop.trim_idle();
+        }
+        if let Some(zones) = state.zone_source.as_mut() {
+            zones.trim_idle();
         }
     }
 
@@ -3747,6 +3753,7 @@ impl State {
             last_pointer: cursor,
             windows_deferred,
             full_screen_app,
+            clock_boost: None,
         });
         // The dim waits to rise, or is there at once when it does not. The marks (the
         // capture bar) are there at once, as Snipping Tool's bar: they do not
@@ -4030,6 +4037,7 @@ impl State {
                 self.start_slow_pointer();
             }
             self.scan_hidden();
+            self.boost_clock();
         } else {
             log_open_diag();
         }
@@ -5150,6 +5158,18 @@ impl State {
             self.schedule_prepare_bars();
             self.start_slow_pointer();
             self.scan_hidden();
+            self.boost_clock();
+        }
+    }
+
+    /// The session boosts the compositor's clock until it is gone, its exit included
+    /// ([`snip_render::ClockBoost`]: Dynamic Refresh Rate displays); asked once the first
+    /// frame is up, off its path (about 0.1 ms).
+    fn boost_clock(&mut self) {
+        if let Some(s) = self.session.as_mut()
+            && s.clock_boost.is_none()
+        {
+            s.clock_boost = snip_render::ClockBoost::start();
         }
     }
 

@@ -568,6 +568,55 @@ fn a_layered_windows_picture_is_a_surface_unless_the_swap_chain_is_asked_for() {
     assert_eq!(kinds, [true, false]);
 }
 
+/// The overlay's dim and marks fade in DirectComposition's multiply mode (no off-screen
+/// pass): their device is a version 2 one, so the `IDCompositionVisual2` cast succeeds.
+#[test]
+fn layers_fade_in_multiply_mode() {
+    use snip_render::{DIM_DARK_CENTER, PictureLayer};
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::w;
+        let r = Renderer::new(Backend::Software).unwrap();
+        // SAFETY: a plain hidden popup of the predefined STATIC class, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!("snip-render test"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let (picture, marks, layers) = r
+            .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER, PictureLayer::Surface)
+            .unwrap();
+        let multiplies = layers.multiplies();
+        drop((picture, marks, layers));
+        // SAFETY: the window was created above on this thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        tx.send(multiplies).unwrap();
+    });
+    let multiplies = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the layers were made");
+    assert!(
+        multiplies,
+        "the dim and marks visuals take the multiply mode"
+    );
+}
+
 /// Studio Vignette layers set bands, switch cached dark/light surfaces, resize the
 /// monitor transform, and clear bands cleanly on a hidden window.
 #[test]

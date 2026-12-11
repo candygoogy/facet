@@ -20,9 +20,8 @@ use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_MULTIPLY,
-    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionEffect,
-    IDCompositionEffectGroup, IDCompositionScaleTransform, IDCompositionTarget,
-    IDCompositionVisual, IDCompositionVisual2,
+    IDCompositionAnimation, IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
+    IDCompositionScaleTransform, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -32,7 +31,9 @@ use windows::core::Interface;
 
 use crate::easing::{CubicCurve, accelerate_curve, open_curve};
 use crate::pin_chrome::decelerate_curve;
-use crate::renderer::{Renderer, SurfaceLayer, Target, begin_time, is_loss, set_opacity, win};
+use crate::renderer::{
+    Renderer, SurfaceLayer, Target, begin_time, composition_device, is_loss, set_opacity, win,
+};
 
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
 const CLOSE_SCALE: f32 = 0.96;
@@ -97,8 +98,7 @@ impl Renderer {
         let dxgi: IDXGIDevice = self.dev().d3d.cast().map_err(win("render: IDXGIDevice"))?;
         // SAFETY: plain calls on live objects of one device, on this thread.
         unsafe {
-            let device: IDCompositionDevice =
-                DCompositionCreateDevice(&dxgi).map_err(win("render: DCompositionCreateDevice"))?;
+            let device = composition_device(&dxgi)?;
             let target = device
                 .CreateTargetForHwnd(hwnd, true)
                 .map_err(win("render: CreateTargetForHwnd"))?;
@@ -262,12 +262,10 @@ impl PinLayer {
         let effect = || unsafe { self.device.CreateEffectGroup() };
         let made = (|| Ok::<_, windows::core::Error>((effect()?, effect()?, effect()?)))()
             .map_err(win("render: PinLayer::set_frame"))?;
-        // Each opacity multiplies the content under it without an off-screen surface, as
-        // the picture's does (the children take the mode).
-        let _ = root
-            .cast::<IDCompositionVisual2>()
-            // SAFETY: a plain call on a live visual.
-            .and_then(|v| unsafe { v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY) });
+        // The frame keeps the layer opacity mode, not the picture's multiply: its parts
+        // overlap (the ring over the badge's depth, the glow and lift round it, the shadows
+        // under), and multiply would let what lies under show through a see-through pin's
+        // ring and through the whole frame as it fades.
         let frame = Frame {
             root: (root.clone(), made.0),
             shadow: (shadow.clone(), made.1),

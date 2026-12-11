@@ -121,6 +121,9 @@ use crate::window_copy::{WINDOW_COPY_WAIT, WindowCopyWatch};
 /// anyway, so an animation always ends. Displays take frames at 60 Hz or faster, so this is
 /// only reached when a swap chain stops signalling.
 const FRAME_WAIT_LIMIT_MS: u32 = 50;
+/// A toast whose leave the loop's timed wait reached later than this is logged: a stall, not
+/// the wait's usual few milliseconds.
+const TOAST_LATE: Duration = Duration::from_millis(250);
 
 /// When set, the settings file, the journal and the logs live in this folder instead of
 /// `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet`.
@@ -2677,18 +2680,22 @@ impl App {
                 }
                 continue;
             }
-            // A toast holds: its timer wakes the loop at the hold's end, and if it does not,
-            // the loop wakes by itself just after (it once stayed until the next capture).
+            // A toast holds: the loop's timed wait ends at the hold's end (it once stayed
+            // until the next capture); a message may wake it before.
             if let Some(leave_at) = self.toast.as_ref().and_then(Toast::hold_ends_at) {
                 let ms = snip_render::window::hold_wait_ms(leave_at, Instant::now());
                 // SAFETY: no handles; a plain wait for messages with a time limit.
                 let wait = unsafe {
                     MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
                 };
-                if wait == WAIT_TIMEOUT
-                    && Instant::now() > leave_at + snip_render::window::TIMER_GRACE
-                {
-                    warn!("transient: the toast's hold timer did not wake the loop; it leaves now");
+                if wait == WAIT_TIMEOUT {
+                    let late = Instant::now().saturating_duration_since(leave_at);
+                    if late > TOAST_LATE {
+                        warn!(
+                            late_ms = late.as_millis(),
+                            "transient: the toast leaves late"
+                        );
+                    }
                 }
                 if !self.pump() {
                     break;
@@ -7050,12 +7057,9 @@ pub(crate) fn local_now() -> LocalTime {
 /// in the recordings folder ([`snip_ipc::clip_path_allowed`]): no quote can be in it.
 fn select_in_explorer(file: &Path) {
     use std::os::windows::process::CommandExt;
-    let spawned = std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{}\"", file.display()))
-        .spawn();
-    if let Err(e) = spawned {
-        warn!("notification: cannot open Explorer: {e}");
-    }
+    let mut command = std::process::Command::new("explorer.exe");
+    command.raw_arg(format!("/select,\"{}\"", file.display()));
+    spawn_off_thread(command, "notification");
 }
 
 /// Opens `folder` in Explorer; the user asked for it with a click. A folder that is not
@@ -7064,11 +7068,26 @@ fn open_folder(folder: &Path) -> Result<(), String> {
     if !folder.is_dir() {
         return Err(format!("{} is not a folder", folder.display()));
     }
-    std::process::Command::new("explorer.exe")
-        .arg(folder)
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("cannot start Explorer ({e})"))
+    let mut command = std::process::Command::new("explorer.exe");
+    command.arg(folder);
+    spawn_off_thread(command, "editor");
+    Ok(())
+}
+
+/// Starts `command` (Explorer, 5 to 30 ms to create the process) on a thread of its own, as
+/// [`crate::ui_helper::start_ui`] warms the helper, so the click's animation never waits for
+/// it; a failure is logged under `who`.
+fn spawn_off_thread(mut command: std::process::Command, who: &'static str) {
+    let started = std::thread::Builder::new()
+        .name("explorer-start".into())
+        .spawn(move || {
+            if let Err(e) = command.spawn() {
+                warn!("{who}: cannot start Explorer: {e}");
+            }
+        });
+    if let Err(e) = started {
+        warn!("{who}: cannot start Explorer: no thread ({e})");
+    }
 }
 
 fn create_core_window() -> Result<HWND, WinError> {
