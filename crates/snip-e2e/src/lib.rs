@@ -137,6 +137,11 @@ pub const PATTERN_READY_TITLE: &str = "snip-e2e-pattern ready";
 /// full-screen program is in front and snip's overlay opens focused, as in real use.
 pub const PATTERN_FOCUS_CLASS: &str = "snip-e2e-pattern-focus";
 
+/// A message to `pattern.exe`'s focus window, which holds the foreground: it calls
+/// `AllowSetForegroundWindow` with the process id in `wParam` and returns 1 when that
+/// worked (`bench --grant-foreground`). `WM_APP + 2`.
+pub const PATTERN_GRANT_FOREGROUND: u32 = 0x8000 + 2;
+
 /// The `pattern.exe` flag that gives the foreground to its main window, which covers every
 /// monitor: snip then opens its overlay as over a full-screen program, without the focus.
 pub const FULL_SCREEN_FOREGROUND: &str = "--full-screen-foreground";
