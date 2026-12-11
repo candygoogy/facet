@@ -1,7 +1,13 @@
-//! An opt-in trace of each frame the overlay presents while a pointer button is held on
-//! it (a drag of the selection, a markup stroke, a press on a control), to tell why one is
-//! shown a refresh late: when its frame signal came against the display's refreshes, when
-//! it was painted and presented, and which refresh showed it.
+//! An opt-in trace of each frame the overlay presents (a drag of the selection, a markup
+//! stroke, a press on a control, and with no button held: the bars' hover blends, the
+//! colour picker's moves, the highlight, the animations), to tell why one is shown a
+//! refresh late: when its frame signal came against the display's refreshes, when it was
+//! painted and presented, and which refresh showed it.
+//!
+//! Frames with no button held are traced since 2026-12-11: the single late frames of
+//! `cargo xtask smooth`'s hover bar and picker scenarios had no trace to tell the
+//! overlay's lateness from the compositor's (the drags' were the compositor's, on the PC's
+//! 4 s input stalls).
 //!
 //! Off unless the environment variable [`TRACE_VAR`] names a file when snip starts (read
 //! once). Off, it costs one look at a flag per frame and per turn of the loop. On, the
@@ -33,9 +39,10 @@
 //!   [`COMPOSITOR_VAR`] is `1` as well (one more call per frame); otherwise empty.
 //! - `kind`: what the held button does ([`TraceKind`]): `select` (a drag of the selection:
 //!   a new one, a resize, a move), `markup` (a quick markup tool, its toolbar or flyout:
-//!   pen, highlighter, shapes, blur and pixelate) or `other` (the capture bar, a QR chip, a
-//!   press that only closed a menu). After the older files' columns, so their readers, which
-//!   had no such column and traced drags of the selection alone, keep working.
+//!   pen, highlighter, shapes, blur and pixelate), `other` (the capture bar, a QR chip, a
+//!   press that only closed a menu) or `free` (no button held). After the older files'
+//!   columns, so their readers, which had no such column and traced drags of the selection
+//!   alone, keep working; a reader that does not know `free` leaves those rows out.
 //! - `marks_begun_qpc`, `marks_painted_qpc`: when the marks layer's drawing had begun (its
 //!   buffer acquired) and was finished (drawn and flushed), before its present; empty when
 //!   that layer drew nothing. With `paint_start_qpc` and `present_done_qpc` they tell a slow
@@ -123,6 +130,9 @@ pub(crate) enum TraceKind {
     Markup,
     /// Any other press: the capture bar, a QR chip, one that only closed a menu.
     Other,
+    /// No button held: a hover blend, a move of the colour picker, the highlight, an
+    /// animation.
+    Free,
 }
 
 impl TraceKind {
@@ -132,6 +142,7 @@ impl TraceKind {
             TraceKind::Select => "select",
             TraceKind::Markup => "markup",
             TraceKind::Other => "other",
+            TraceKind::Free => "free",
         }
     }
 }
@@ -332,9 +343,15 @@ mod tests {
             ..TraceRow::default()
         }
         .write_line(&mut through);
+        TraceRow {
+            kind: TraceKind::Free,
+            ..TraceRow::default()
+        }
+        .write_line(&mut through);
         assert_eq!(
             through,
-            "0,0,,,5,0,,0,,,,,,,,,select,,\n0,0,,,,0,,0,,,,,,,,,select,,\n0,0,,,,0,,0,,,,,,,,,other,,\n"
+            "0,0,,,5,0,,0,,,,,,,,,select,,\n0,0,,,,0,,0,,,,,,,,,select,,\n0,0,,,,0,,0,,,,,,,,,other,,\n\
+             0,0,,,,0,,0,,,,,,,,,free,,\n"
         );
         // Off by default: unset or empty names no file.
         assert_eq!(trace_path(None), None);

@@ -27,9 +27,10 @@
 //!   counted;
 //! - so is one snip's own frame trace shows on time. The harness starts snip with
 //!   `SNIP_FRAME_TRACE` naming a file in its scratch folder, so snip writes a line per frame
-//!   its overlay presents while a button is held on it (a drag of the selection, a markup
-//!   stroke, a press on a control: snip-core's `frame_trace`), and reads it after the run; its
-//!   times are QueryPerformanceCounter ticks, the recording's clock. Where every swap chain
+//!   its overlay presents (a drag of the selection, a markup stroke, a press on a control,
+//!   and since 2026-12-11 with no button held too: snip-core's `frame_trace`), and reads it
+//!   after the run; its times are QueryPerformanceCounter ticks, the recording's clock.
+//!   Where every swap chain
 //!   with a traced frame near the late gap shows, from its frame statistics, that across
 //!   the gap (from one refresh before it to one after) each of snip's presents was shown
 //!   exactly as many refreshes after the one before as their present times lie apart
@@ -37,8 +38,8 @@
 //!   the late-frame limit: 1 at 1000 moves a second, 2 at 125), the late frame is the
 //!   recorder's alone (`snip_e2e::smooth::snip_on_time`). Every kind of frame of a window
 //!   vouches alike: they share its swap chain. Where the trace has no frame near it
-//!   (animations with no button held, the windows of other programs or snip's own toast
-//!   and card, which present nothing while they move) or cannot be
+//!   (the windows of other programs, a pin's moves, or snip's own toast and card, which
+//!   present nothing while they move) or cannot be
 //!   trusted there (a refresh count that jumped, a present not traced or not known to be
 //!   shown, a refresh interval over 10 % off), the frame counts.
 //! - A late frame in a stall of the PC itself is not counted either when the trace shows
@@ -645,6 +646,29 @@ fn send_input_note(clock: &Qpc, origin: i64, played: &Played) -> String {
     )
 }
 
+/// Puts on `out` what `played`'s moves met: the report's `SendInput` line, and the calls
+/// over [`STALL_MS`] for the judge ([`an::Pacing::excuse_input_stall`]). With `paced`, the
+/// picture follows the pointer (an edge, the colour picker's magnifier, a pin), and the
+/// moves themselves are kept: the input's own pace sets the late-frame limit there
+/// ([`an::input_refreshes`]). The bar's hover blends are animations, judged at the
+/// display's pace whatever the moves did. Without these, the PC's input stalls (bursts
+/// every ~4 s on the PC this was built on) left single late frames in the hover, picker
+/// and pin scenarios unexplained in the report.
+fn note_input(clock: &Qpc, out: &mut Outcome, played: &Played, paced: bool) {
+    if paced {
+        out.moves = played.moves.iter().map(|m| m.0).collect();
+    }
+    out.notes.push(send_input_note(clock, out.origin, played));
+    let slow = clock.ticks(STALL_MS);
+    out.stalls = played
+        .called
+        .iter()
+        .zip(&played.moves)
+        .filter(|(c, m)| m.0 - **c > slow)
+        .map(|(&c, m)| (c, m.0))
+        .collect();
+}
+
 /// Puts the pointer at `at` and lets the picture settle.
 fn place(at: (i32, i32), settle_ms: u64) {
     sys::move_to(at.0, at.1);
@@ -1023,17 +1047,7 @@ impl Run<'_> {
             .filter(|(s, e)| e > s)
             .map(|&(s, e)| (played.moves[s].0, played.moves[e - 1].0))
             .collect();
-        out.moves = played.moves.iter().map(|m| m.0).collect();
-        out.notes
-            .push(send_input_note(&self.ctx.clock, out.origin, &played));
-        let slow = self.ctx.clock.ticks(STALL_MS);
-        out.stalls = played
-            .called
-            .iter()
-            .zip(&played.moves)
-            .filter(|(c, m)| m.0 - **c > slow)
-            .map(|(&c, m)| (c, m.0))
-            .collect();
+        note_input(&self.ctx.clock, out, &played, true);
         let injected = played.moves[s..e].iter().map(|m| (m.0, m.1)).collect();
         // The hold that follows the first segment.
         let seg_end = played.moves.get(e.wrapping_sub(1)).map_or(0, |m| m.0);
@@ -1190,7 +1204,10 @@ impl Run<'_> {
                 Step::Hold(60.0),
                 Step::Up,
             ];
-            play(&self.ctx.clock, c, &steps, sc.rate);
+            let played = play(&self.ctx.clock, c, &steps, sc.rate);
+            let ended = self.end(out, 400);
+            note_input(&self.ctx.clock, out, &played, true);
+            return ended;
         } else {
             // As a hand turns a notched wheel: in, then out again.
             for notches in [1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1] {
@@ -1331,8 +1348,9 @@ impl Run<'_> {
                 let (a, b) = ((r.left - geo.px(40.0), y), (r.right + geo.px(40.0), y));
                 place(a, 250);
                 self.begin(out, job(ctx, geo, None))?;
-                play(clock, a, &[Step::Move(b, speed)], sc.rate);
+                let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
+                note_input(clock, out, &played, false);
             }
             Kind::ModeMenu => {
                 open_overlay(ctx, pid, geo)?;
@@ -1645,8 +1663,9 @@ impl Run<'_> {
                 let b = (geo.p.right - m, y);
                 place(a, 300);
                 self.begin(out, job(ctx, geo, None))?;
-                play(clock, a, &[Step::Move(b, speed)], sc.rate);
+                let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
+                note_input(clock, out, &played, true);
             }
             Kind::PinDrag | Kind::PinZoom => {
                 let result = self.pin_moves(out, sc);
@@ -1894,12 +1913,17 @@ fn grid_period(series: &[Series], refresh: f64) -> f64 {
 const CONTEXT_LINES: usize = 12;
 
 /// One line per frame that closes a late gap or comes after a missed refresh, with the
-/// frames around it.
+/// frames around it. A late frame that counts says too whether a `SendInput` call stalled
+/// in its gap, and what snip's frame trace (`chains`) shows there: its presents and the
+/// refresh each was shown at ([`an::trace_context`]), so the report alone tells snip's
+/// lateness from the compositor's.
 fn context_lines(
     s: &Series,
     pacing: &Pacing,
     grid: &Grid,
     edges: Option<&[Option<i32>]>,
+    chains: &[Vec<TracedFrame>],
+    refresh: f64,
 ) -> Vec<String> {
     let mut at: Vec<usize> = pacing
         .late_at
@@ -1931,8 +1955,26 @@ fn context_lines(
                 ""
             };
             let ctx = an::frame_context(&s.times, &s.merged, &s.changed, edges, i);
+            let mut counted = String::new();
+            if pacing.late_after_at.contains(&i) && i > 0 {
+                let (a, b) = (s.times[i - 1], s.times[i]);
+                if let Some(&(st, e)) = s
+                    .stalls
+                    .iter()
+                    .find(|&&(st, e)| e >= a - refresh && st <= b)
+                {
+                    let _ = write!(
+                        counted,
+                        "; in a SendInput stall ({:.1} ms at {st:.1})",
+                        e - st
+                    );
+                }
+                if let Some(trace) = an::trace_context(chains, (a, b), refresh) {
+                    let _ = write!(counted, "; Facet's presents {trace}");
+                }
+            }
             format!(
-                "{what} at {:.1} ms: {ctx}; grid: {grid_says}{trace_says}",
+                "{what} at {:.1} ms: {ctx}; grid: {grid_says}{trace_says}{counted}",
                 s.times[i]
             )
         })
@@ -2168,7 +2210,14 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
             pacing.input_paced
         ));
     }
-    details.extend(context_lines(s, &pacing, &grid, edges.as_deref()));
+    details.extend(context_lines(
+        s,
+        &pacing,
+        &grid,
+        edges.as_deref(),
+        &chains,
+        refresh,
+    ));
     if let Some(d) = &o.drag {
         details.push(drag_detail(d));
     }
@@ -2577,16 +2626,18 @@ fn attach_trace(file: &Path, clock: &Qpc, outcomes: &mut [Outcome]) -> String {
     line
 }
 
-/// The frames of `sessions`, all and by kind: "120 frames (select 100, markup 20, other 0)".
+/// The frames of `sessions`, all and by kind: "120 frames (select 100, markup 20, other 0,
+/// free 0)".
 fn trace_counts(sessions: &[TraceSession]) -> String {
     let rows = || sessions.iter().flat_map(|s| &s.rows);
     let of = |k: TraceKind| rows().filter(|r| r.kind == k).count();
     format!(
-        "{} frames (select {}, markup {}, other {})",
+        "{} frames (select {}, markup {}, other {}, free {})",
         rows().count(),
         of(TraceKind::Select),
         of(TraceKind::Markup),
-        of(TraceKind::Other)
+        of(TraceKind::Other),
+        of(TraceKind::Free)
     )
 }
 
@@ -2707,9 +2758,10 @@ fn report(
          Facet's presents shown exactly as many refreshes after the one before as their \
          present times lie apart (rounded, at least 1), none further apart than the input \
          allows (k below), on every swap chain with a traced frame within 8 intervals of it \
-         (recorder only, Facet's frames on time); so is one in a stall of the PC itself (one          of the harness's SendInput calls took over 1 ms from an interval before the gap to          its end) where the trace shows Facet's presents across it no further apart than the          input allows plus half an interval. The trace covers the overlay's frames while \
-         a button is held on it (drags of the selection, markup strokes, presses on \
-         controls); where it has no frame near a gap, or its statistics there are not to be \
+         (recorder only, Facet's frames on time); so is one in a stall of the PC itself (one          of the harness's SendInput calls took over 1 ms from an interval before the gap to          its end) where the trace shows Facet's presents across it no further apart than the          input allows plus half an interval. The trace covers every frame the overlay \
+         presents (drags of the selection, markup strokes, presses on controls, and with \
+         no button held: hover blends, the colour picker's moves, the highlight), not a \
+         pin's moves, which the compositor makes; where it has no frame near a gap, or its statistics there are not to be \
          trusted (a refresh count that jumped, a present not traced or not known shown, its \
          refresh interval over 10 % off), the late frame counts. Window \
          sweeps: latency only, every highlight change shown before the next. A frame is late \
@@ -3032,7 +3084,7 @@ mod tests {
         let grid = s.grid(r);
         assert_eq!((pacing.late(), grid.missed), (2, 1));
         let edges: Vec<Option<i32>> = (0..n as i32).map(|k| Some(800 + 2 * k)).collect();
-        let lines = context_lines(&s, &pacing, &grid, Some(&edges));
+        let lines = context_lines(&s, &pacing, &grid, Some(&edges), &[], r);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(
             lines[0],
@@ -3049,6 +3101,21 @@ mod tests {
         let mut judged = pacing.clone();
         assert_eq!(judged.excuse_jitter(&grid), 1);
         assert_eq!(judged.late(), 1);
+        // The one that counts names the SendInput call that stalled in its gap.
+        let b = s.times[judged.late_after_at[0]];
+        let stalled = Series {
+            stalls: vec![(b - 3.0, b - 0.5)],
+            ..s
+        };
+        let lines = context_lines(&stalled, &judged, &grid, None, &[], r);
+        assert!(
+            lines[0].ends_with("(not counted)")
+                && lines[1].ends_with(&format!(
+                    "; grid: 1 missed; in a SendInput stall (2.5 ms at {:.1})",
+                    b - 3.0
+                )),
+            "{lines:?}"
+        );
     }
     #[test]
     fn the_recording_s_first_frame_is_the_reference_not_a_change() {

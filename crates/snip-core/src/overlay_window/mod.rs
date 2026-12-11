@@ -1482,7 +1482,7 @@ struct Session {
     pacing: Option<FadeFrames>,
     /// The frames of the drag of the selection under way, logged when it ends.
     drag: Option<DragFrames>,
-    /// The frame trace of this session's presses, while it is on ([`frame_trace`]).
+    /// The frame trace of this session's frames, while it is on ([`frame_trace`]).
     trace: Option<FrameTrace>,
     /// Window mode, and Rectangle mode's zones: the frames that showed a new highlight (the
     /// window or zone under the pointer changed, no button held), with what each cost;
