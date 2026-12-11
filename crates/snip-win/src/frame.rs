@@ -1,14 +1,17 @@
 //! Moving and sizing a window by its client area, in physical pixels: what a window that
 //! grows or shrinks over a few frames needs (GPUI sizes a window but cannot move it in the
-//! same step), kept within its monitor's work area.
+//! same step), kept within its monitor's work area; and the first show of a window made
+//! hidden.
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SetWindowPos,
+    GetClientRect, GetWindowRect, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SetWindowPos, ShowWindow,
 };
 
 /// A window's client area on the screen, in physical pixels.
@@ -142,4 +145,34 @@ pub fn set_client_rect(hwnd: isize, rect: ClientRect) -> bool {
         )
     }
     .is_ok()
+}
+
+/// The primary monitor's display scale (1.0 is 96 DPI), the one GPUI centres a new window
+/// on; 1.0 when Windows cannot tell.
+pub fn primary_scale() -> f32 {
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    // SAFETY: plain queries; both pointers are live locals.
+    let read = unsafe {
+        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+    };
+    if read.is_ok() && dpi_x > 0 {
+        dpi_x as f32 / 96.0
+    } else {
+        1.0
+    }
+}
+
+/// Shows `hwnd`, made hidden and never shown yet, for the first time, its client area at
+/// `rect`, activated. DWM plays Windows' open animation only for a window's first show (a
+/// later show, after a hide, or an uncloak comes on the screen in one frame), so a window
+/// that must not be seen before its first frame is made hidden and shown here, not shown
+/// cloaked. True when it was placed.
+pub fn show_first_time(hwnd: isize, rect: ClientRect) -> bool {
+    let placed = set_client_rect(hwnd, rect);
+    // SAFETY: a plain call; a stale handle only makes it fail.
+    unsafe {
+        let _ = ShowWindow(handle(hwnd), SW_SHOWNORMAL);
+    }
+    placed
 }
