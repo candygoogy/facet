@@ -45,6 +45,6 @@ pub use source::{Source, SourceEvent};
 pub use timeline::*;
 pub use trim::{TrimRoute, trim, trim_by, trimmed_name};
 pub use verify::{
-    ClipReport, CodedFrame, clip_is_fragmented, coded_frames, counter_at, inspect, seek_landing,
-    texture_counter, write_pattern_clip,
+    ClipReport, CodedFrame, FrameMarks, clip_is_fragmented, coded_frames, counter_at, inspect,
+    seek_landing, texture_counter, write_pattern_clip,
 };

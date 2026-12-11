@@ -2,15 +2,19 @@
 //! tested offscreen: dropped frames read from the pattern's frame counter, the pass marks of
 //! the recording targets, the kill test's mark, the result lines and the result file's name.
 //!
-//! Dropped frames: the pattern's counter advances once per pattern frame; a recording at
-//! `record_fps` sees one number every `step` ([`counter_step`], from the rate the pattern
-//! really ran at, so not always a whole number). Over the counters the clip shows,
-//! `span = last - first`, the clip should hold `span / step + 1` frames; it holds
-//! `span - counter_gaps + 1` different ones (an unreadable counter counts as missing, a
-//! repeated frame as nothing new). What is short is dropped.
+//! Dropped frames: the pattern's counter advances once per pattern frame. Between the first
+//! frame showing the first counter and the first showing the last, the clip spans `slots`
+//! frame slots of the recording's rate and `span + 1` counters (`span = last - first`). It
+//! should show a new picture in every slot when the pattern is faster than the recording,
+//! and every counter when it is slower: `min(slots, span + 1)` different pictures. It holds
+//! `span + 1 - counter_gaps` different ones (an unreadable counter counts as missing, a
+//! repeated frame as nothing new). What is short is dropped. Read from the clip's own times,
+//! the count does not depend on the rate the pattern ran at, which variable refresh moves
+//! during a run (a rate measured outside the clip once made a 30 a second clip with a new
+//! picture in every slot look 2 % short).
 
 use snip_geometry::Size;
-use snip_media::{ClipReport, TICKS_PER_SECOND};
+use snip_media::{ClipReport, TICKS_PER_SECOND, Ticks};
 
 /// Sound and picture may be this far apart.
 pub const MAX_OFFSET_MS: f32 = 40.0;
@@ -88,16 +92,6 @@ pub fn expected_size(case: RecCase, primary: Size) -> Size {
     }
 }
 
-/// How many pattern frames go by per recorded frame: the pattern's rate (as it really ran:
-/// about 53 a second at full screen under variable refresh, not the nominal 60) over the
-/// recording's, at least 1. A recording faster than the pattern sees every number.
-pub fn counter_step(pattern_fps: f64, record_fps: u32) -> f64 {
-    if record_fps == 0 {
-        return 1.0;
-    }
-    (pattern_fps / f64::from(record_fps)).max(1.0)
-}
-
 /// The frames a clip should hold and those it lacks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dropped {
@@ -117,14 +111,23 @@ impl Dropped {
     }
 }
 
-/// The clip's dropped frames, from its counters (see the module's notes); `None` when no
-/// counter could be read, or the last is before the first.
-pub fn dropped_frames(r: &ClipReport, step: f64) -> Option<Dropped> {
+/// The span the count covers: the times of the first frame showing the first counter and of
+/// the first showing the last, and the frame slots at `fps` between them (both counted).
+fn counted_span(r: &ClipReport, fps: u8) -> Option<(Ticks, Ticks, u64)> {
     let (first, last) = (r.first_counter?, r.last_counter?);
-    let span = last.checked_sub(first)?;
-    let step = step.max(1.0);
-    // A hair over the quotient, so a whole one does not round down by a float's error.
-    let expected = (span as f64 / step + 1e-9).floor() as u64 + 1;
+    let at = |n: u64| r.marks.0.iter().find(|m| m.1 == Some(n)).map(|m| m.0);
+    let (t0, t1) = (at(first)?, at(last)?);
+    let per_slot = TICKS_PER_SECOND / i64::from(fps.max(1));
+    let slots = u64::try_from(((t1 - t0).max(0) + per_slot / 2) / per_slot).ok()? + 1;
+    Some((t0, t1, slots))
+}
+
+/// The clip's dropped frames at `fps` frames a second, from its counters and times (see the
+/// module's notes); `None` when no counter could be read, or the last is before the first.
+pub fn dropped_frames(r: &ClipReport, fps: u8) -> Option<Dropped> {
+    let span = r.last_counter?.checked_sub(r.first_counter?)?;
+    let (_, _, slots) = counted_span(r, fps)?;
+    let expected = slots.min(span + 1);
     let different = (span + 1).saturating_sub(r.counter_gaps);
     Some(Dropped {
         expected,
@@ -132,11 +135,68 @@ pub fn dropped_frames(r: &ClipReport, step: f64) -> Option<Dropped> {
     })
 }
 
+/// When the dropped frames of [`dropped_frames`] happened, in clip time: the frames after
+/// which counters are missing when every counter is due (the pattern no faster than the
+/// recording), else those that show no new counter or come over a slot and a half after the
+/// frame before. Each with the time since the frame before: a slot's length points at the
+/// sampling grid, a longer one at a frame that came late.
+pub fn drop_times(r: &ClipReport, fps: u8) -> Vec<(Ticks, Ticks)> {
+    let (Some(first), Some(last)) = (r.first_counter, r.last_counter) else {
+        return Vec::new();
+    };
+    let Some((t0, t1, slots)) = counted_span(r, fps) else {
+        return Vec::new();
+    };
+    let every_counter = last.saturating_sub(first) < slots;
+    let per_slot = TICKS_PER_SECOND / i64::from(fps.max(1));
+    let mut prev: Option<(Ticks, u64)> = None;
+    let mut out = Vec::new();
+    for &(t, c) in r.marks.0.iter().filter(|m| (t0..=t1).contains(&m.0)) {
+        let Some(c) = c else { continue };
+        if let Some((pt, pc)) = prev {
+            let dropped = if every_counter {
+                c > pc + 1
+            } else {
+                c <= pc || 2 * (t - pt) > 3 * per_slot
+            };
+            if dropped {
+                out.push((t, t - pt));
+            }
+        }
+        prev = Some((t, c));
+    }
+    out
+}
+
+/// The most drop times one line lists.
+const DROP_TIMES_SHOWN: usize = 12;
+
+/// [`drop_times`] on one line, in seconds, the clip's duration at the end ("none" when
+/// there are none): enough to tell drops at the start, the stop or in between.
+pub fn drop_times_line(r: &ClipReport, fps: u8) -> String {
+    let times = drop_times(r, fps);
+    let mut line = if times.is_empty() {
+        "none".to_owned()
+    } else {
+        times
+            .iter()
+            .take(DROP_TIMES_SHOWN)
+            .map(|&(t, after)| format!("{:.3} s (+{:.1} ms)", seconds(t), seconds(after) * 1e3))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if times.len() > DROP_TIMES_SHOWN {
+        line.push_str(&format!(" and {} more", times.len() - DROP_TIMES_SHOWN));
+    }
+    line.push_str(&format!(" (clip {:.3} s)", seconds(r.duration)));
+    line
+}
+
 /// Why the clip of `case` fails the recording targets, empty when it passes: dropped frames under the
 /// case's mark, sound and picture at most [`MAX_OFFSET_MS`] apart (no tone paired with a
 /// stripe fails: nothing was checked), the clip rewritten as a plain MP4 at Stop, and its
 /// picture `size` ([`expected_size`]).
-pub fn judge(case: RecCase, r: &ClipReport, step: f64, size: Size) -> Vec<String> {
+pub fn judge(case: RecCase, r: &ClipReport, size: Size) -> Vec<String> {
     let mut why = Vec::new();
     if r.size != size {
         why.push(format!(
@@ -144,7 +204,7 @@ pub fn judge(case: RecCase, r: &ClipReport, step: f64, size: Size) -> Vec<String
             r.size.w, r.size.h, size.w, size.h
         ));
     }
-    match dropped_frames(r, step) {
+    match dropped_frames(r, case.fps()) {
         Some(d) if d.percent() < case.max_dropped_percent() => {}
         Some(d) => why.push(format!(
             "dropped {:.2} %, not under {} %",
@@ -278,100 +338,175 @@ pub fn result_name(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snip_media::FrameMarks;
 
     const UHD: Size = Size { w: 3840, h: 2160 };
 
-    /// A clean 4K clip of `frames` frames, counters from 100 by `step`.
-    fn clip(frames: u64, step: u64) -> ClipReport {
+    /// A clean 4K clip at `fps` showing `counters`, one frame a slot.
+    fn clip_of(fps: u8, counters: &[u64]) -> ClipReport {
+        let per_slot = TICKS_PER_SECOND / i64::from(fps);
+        let (mut counter_gaps, mut repeated) = (0, 0);
+        for w in counters.windows(2) {
+            match w[1].cmp(&w[0]) {
+                std::cmp::Ordering::Greater => counter_gaps += w[1] - w[0] - 1,
+                std::cmp::Ordering::Equal => repeated += 1,
+                std::cmp::Ordering::Less => counter_gaps += 1,
+            }
+        }
         ClipReport {
-            duration: (frames as i64) * TICKS_PER_SECOND / 60,
-            frames,
-            size: Size { w: 3840, h: 2160 },
-            counter_gaps: (frames - 1) * (step - 1),
-            repeated: 0,
-            first_counter: Some(100),
-            last_counter: Some(100 + (frames - 1) * step),
+            duration: counters.len() as i64 * per_slot,
+            frames: counters.len() as u64,
+            size: UHD,
+            counter_gaps,
+            repeated,
+            first_counter: counters.first().copied(),
+            last_counter: counters.last().copied(),
             has_audio: true,
             worst_av_offset_ms: Some(12.5),
             coloured_pixels: 0,
             fragmented: false,
+            marks: FrameMarks(
+                (0i64..)
+                    .zip(counters)
+                    .map(|(n, &c)| (n * per_slot, Some(c)))
+                    .collect(),
+            ),
         }
     }
 
-    #[test]
-    fn steps_follow_the_rates() {
-        assert_eq!(counter_step(60.0, 60), 1.0);
-        assert_eq!(counter_step(60.0, 30), 2.0);
-        assert_eq!(counter_step(72.0, 60), 1.2);
-        assert_eq!(counter_step(52.8, 60), 1.0);
-        assert_eq!(counter_step(60.0, 0), 1.0);
+    /// A clean 4K clip of `frames` frames at 60 a second, counters from 100 by `step`.
+    fn clip(frames: u64, step: u64) -> ClipReport {
+        let counters: Vec<u64> = (0..frames).map(|n| 100 + n * step).collect();
+        clip_of(60, &counters)
+    }
+
+    /// `n` counters from 1000 at `per_frame` pattern frames a recorded frame.
+    fn counters_at(n: u64, per_frame: f64) -> Vec<u64> {
+        (0..n)
+            .map(|i| 1000 + (i as f64 * per_frame) as u64)
+            .collect()
+    }
+
+    /// The times of `dropped_frames`'s drops as frame numbers at `fps`.
+    fn drops_at(r: &ClipReport, fps: u8) -> Vec<i64> {
+        let per_slot = TICKS_PER_SECOND / i64::from(fps);
+        drop_times(r, fps)
+            .iter()
+            .map(|&(t, after)| {
+                assert!(after > 0);
+                t / per_slot
+            })
+            .collect()
     }
 
     #[test]
     fn dropped_frames_count_what_the_counters_lack() {
         assert_eq!(
-            dropped_frames(&clip(1000, 1), 1.0),
+            dropped_frames(&clip(1000, 1), 60),
             Some(Dropped {
                 expected: 1000,
                 dropped: 0
             })
         );
-        // At 30 a second the clip sees every other number: nothing is dropped.
+        // 0, 1, 1, 3, 4 at 60, the pattern at 60: 1 repeated, 2 dropped.
+        let r = clip_of(60, &[0, 1, 1, 3, 4]);
         assert_eq!(
-            dropped_frames(&clip(1000, 2), 2.0).map(|d| d.dropped),
-            Some(0)
-        );
-        // 0, 2, 4, 8, 10 at step 2: 6 was dropped.
-        let mut r = clip(5, 2);
-        (r.first_counter, r.last_counter, r.counter_gaps) = (Some(0), Some(10), 6);
-        assert_eq!(
-            dropped_frames(&r, 2.0),
+            dropped_frames(&r, 60),
             Some(Dropped {
-                expected: 6,
+                expected: 5,
                 dropped: 1
             })
         );
-        // Five numbers missing at 60: five dropped.
-        let mut r = clip(995, 1);
-        (r.last_counter, r.counter_gaps) = (Some(1099), 5);
-        assert_eq!(dropped_frames(&r, 1.0).map(|d| d.dropped), Some(5));
+        assert_eq!(drops_at(&r, 60), [3]);
+        // A pattern slower than the recording repeats numbers: nothing dropped, unless one is
+        // missing.
+        let mut slow = counters_at(600, 52.0 / 60.0);
+        assert_eq!(
+            dropped_frames(&clip_of(60, &slow), 60).map(|d| d.dropped),
+            Some(0)
+        );
+        // Three new numbers in a row from frame 300 on, the middle one shown a frame late.
+        let k = (300..)
+            .find(|&k| slow[k - 1] + 2 == slow[k + 1])
+            .unwrap_or(300);
+        slow[k] = slow[k + 1];
+        let r = clip_of(60, &slow);
+        assert_eq!(dropped_frames(&r, 60).map(|d| d.dropped), Some(1));
+        assert_eq!(drops_at(&r, 60), [k as i64]);
         // No counter read: nothing to say.
         let mut r = clip(10, 1);
         r.first_counter = None;
-        assert_eq!(dropped_frames(&r, 1.0), None);
+        assert_eq!(dropped_frames(&r, 60), None);
+    }
+
+    /// Session 19's full screen at 30: 121 frames, a new counter in each, counters 33..240
+    /// with the pattern at 51.75 a second during the clip. Counted at the 50.8 measured
+    /// outside the clip, it was 2 of 123 dropped; nothing is.
+    #[test]
+    fn a_new_picture_in_every_slot_drops_nothing_whatever_the_pattern_rate() {
+        let counters: Vec<u64> = (0..121).map(|n| 33 + n * 207 / 120).collect();
+        let r = clip_of(30, &counters);
+        assert_eq!((r.counter_gaps, r.repeated), (87, 0));
+        assert_eq!(
+            dropped_frames(&r, 30),
+            Some(Dropped {
+                expected: 121,
+                dropped: 0
+            })
+        );
+        assert!(judge(RecCase::Full30, &r, UHD).is_empty());
+        assert!(drop_times(&r, 30).is_empty());
+    }
+
+    #[test]
+    fn at_30_a_repeated_picture_or_an_empty_slot_is_dropped() {
+        let mut counters = counters_at(240, 52.0 / 30.0);
+        counters[100] = counters[99];
+        let r = clip_of(30, &counters);
+        assert_eq!(dropped_frames(&r, 30).map(|d| d.dropped), Some(1));
+        assert_eq!(drops_at(&r, 30), [100]);
+        // Slot 150 empty: the frame of slot 151 comes two slots after 149's.
+        let mut counters = counters_at(240, 52.0 / 30.0);
+        counters.remove(150);
+        let mut r = clip_of(30, &counters);
+        for m in &mut r.marks.0[150..] {
+            m.0 += TICKS_PER_SECOND / 30;
+        }
+        assert_eq!(dropped_frames(&r, 30).map(|d| d.dropped), Some(1));
+        assert_eq!(drops_at(&r, 30), [151]);
     }
 
     #[test]
     fn spec_marks_pass_and_fail() {
-        assert!(judge(RecCase::Full60, &clip(1000, 1), 1.0, UHD).is_empty());
-        assert!(judge(RecCase::Full30, &clip(1000, 2), 2.0, UHD).is_empty());
-        // 9 dropped of 1000 passes at 4K 60, fails the zone's 0.1 %.
-        let mut r = clip(991, 1);
-        (r.last_counter, r.counter_gaps) = (Some(1099), 9);
-        assert!(judge(RecCase::Full60, &r, 1.0, UHD).is_empty());
-        assert_eq!(judge(RecCase::Zone60, &r, 1.0, UHD).len(), 1);
-        // 1 dropped of 1000 is 0.1 %: not under it.
-        let mut r = clip(999, 1);
-        (r.last_counter, r.counter_gaps) = (Some(1099), 1);
-        assert_eq!(judge(RecCase::Zone60, &r, 1.0, UHD).len(), 1);
-        // 10 of 1000 is 1 %: not under it.
-        let mut r = clip(990, 1);
-        (r.last_counter, r.counter_gaps) = (Some(1099), 10);
-        assert_eq!(judge(RecCase::Full60, &r, 1.0, UHD).len(), 1);
+        assert!(judge(RecCase::Full60, &clip(1000, 1), UHD).is_empty());
+        assert!(judge(RecCase::Full30, &clip_of(30, &counters_at(1000, 2.0)), UHD).is_empty());
+        // 1100 frames at 60 of a pattern at 60, `missing` numbers shown a frame late (the
+        // frame before repeated).
+        let short = |missing: u64| {
+            let late = |n: u64| n % 50 == 25 && n / 50 < missing;
+            let counters: Vec<u64> = (0..1100).map(|n| 100 + n - u64::from(late(n))).collect();
+            clip_of(60, &counters)
+        };
+        // 9 dropped of 1100 passes at 4K 60, fails the zone's 0.1 %.
+        assert_eq!(dropped_frames(&short(9), 60).map(|d| d.dropped), Some(9));
+        assert!(judge(RecCase::Full60, &short(9), UHD).is_empty());
+        assert_eq!(judge(RecCase::Zone60, &short(9), UHD).len(), 1);
+        // 11 of 1100 is 1 %: not under it.
+        assert_eq!(judge(RecCase::Full60, &short(11), UHD).len(), 1);
     }
 
     #[test]
     fn sound_must_be_checked_and_in_step() {
         let mut r = clip(600, 1);
         r.worst_av_offset_ms = Some(-40.0);
-        assert!(judge(RecCase::Full60, &r, 1.0, UHD).is_empty());
+        assert!(judge(RecCase::Full60, &r, UHD).is_empty());
         r.worst_av_offset_ms = Some(40.5);
-        assert_eq!(judge(RecCase::Full60, &r, 1.0, UHD).len(), 1);
+        assert_eq!(judge(RecCase::Full60, &r, UHD).len(), 1);
         // No tone paired: nothing was checked, which fails.
         r.worst_av_offset_ms = None;
-        assert_eq!(judge(RecCase::Full60, &r, 1.0, UHD).len(), 1);
+        assert_eq!(judge(RecCase::Full60, &r, UHD).len(), 1);
         r.has_audio = false;
-        assert_eq!(judge(RecCase::Full60, &r, 1.0, UHD).len(), 2);
+        assert_eq!(judge(RecCase::Full60, &r, UHD).len(), 2);
     }
 
     #[test]
@@ -383,10 +518,10 @@ mod tests {
         assert_eq!(expected_size(RecCase::Full30, UHD), UHD);
         let zone = expected_size(RecCase::Zone60, UHD);
         assert_eq!(zone, Size { w: 1920, h: 1080 });
-        assert_eq!(judge(RecCase::Zone60, &clip(1000, 1), 1.0, zone).len(), 1);
+        assert_eq!(judge(RecCase::Zone60, &clip(1000, 1), zone).len(), 1);
         let mut r = clip(1000, 1);
         r.size = zone;
-        assert!(judge(RecCase::Zone60, &r, 1.0, zone).is_empty());
+        assert!(judge(RecCase::Zone60, &r, zone).is_empty());
     }
 
     #[test]
@@ -400,7 +535,7 @@ mod tests {
     fn a_clip_left_fragmented_after_stop_fails() {
         let mut r = clip(600, 1);
         r.fragmented = true;
-        assert_eq!(judge(RecCase::Full60, &r, 1.0, UHD).len(), 1);
+        assert_eq!(judge(RecCase::Full60, &r, UHD).len(), 1);
     }
 
     #[test]
@@ -434,6 +569,11 @@ mod tests {
             "FAIL (a; b) zone: dropped ?, remux ?"
         );
         assert!(describe(&clip(10, 1)).contains("offset +12.5 ms"));
+        assert_eq!(drop_times_line(&clip(10, 1), 60), "none (clip 0.167 s)");
+        assert_eq!(
+            drop_times_line(&clip_of(60, &[0, 1, 1, 3, 4]), 60),
+            "0.050 s (+16.7 ms) (clip 0.083 s)"
+        );
     }
 
     #[test]
