@@ -53,7 +53,7 @@ use crate::controls::paint::{
     ShadowDip, glyph, label_rect, paint_label, paint_label_panel, shadow_layers,
 };
 use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
-use crate::easing::{CubicCurve, CubicPiece, accelerate_curve, decelerate, open_curve};
+use crate::easing::{CubicCurve, CubicPiece, decelerate, linear_curve, open_curve};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
 use crate::pin_layer::{PinLayer, compositor_animation};
 use crate::renderer::{Renderer, SurfaceLayer, win};
@@ -819,14 +819,14 @@ pub(crate) fn label_at(
     Point { x, y: y - shadow }
 }
 
-/// How a fade eases.
+/// How a fade eases. An opacity never leaves on accelerate (the rule of
+/// `controls/motion.rs`: it would hang near full, then drop); only the close's shrink does
+/// ([`PinLayer::fade_out`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ease {
     /// Fluent's decelerate: what enters.
     In,
-    /// Fluent's accelerate: what leaves.
-    Out,
-    /// Even: tooltips and hints.
+    /// Even: what leaves, tooltips and hints.
     Linear,
 }
 
@@ -897,7 +897,6 @@ impl Fade {
         let seconds = ms as f64 / 1000.0 * f64::from((to - from).abs());
         let unit = match ease {
             Ease::In => decelerate_curve(seconds),
-            Ease::Out => accelerate_curve(seconds),
             Ease::Linear => linear_curve(seconds),
         };
         self.play(device, unit.lerp(from, to))
@@ -949,22 +948,6 @@ pub(crate) fn decelerate_curve(seconds: f64) -> CubicCurve {
         .collect();
     CubicCurve {
         pieces,
-        duration: seconds,
-        end: 1.0,
-    }
-}
-
-/// From 0 to 1 evenly over `seconds`.
-fn linear_curve(seconds: f64) -> CubicCurve {
-    let seconds = seconds.max(1e-3);
-    CubicCurve {
-        pieces: vec![CubicPiece {
-            begin: 0.0,
-            constant: 0.0,
-            linear: (1.0 / seconds) as f32,
-            quadratic: 0.0,
-            cubic: 0.0,
-        }],
         duration: seconds,
         end: 1.0,
     }
@@ -1552,7 +1535,13 @@ impl PinChrome {
             if on {
                 f.to(&self.device, 1.0, motion::FASTER_MS, Ease::In, look.animate)
             } else {
-                f.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, look.animate)
+                f.to(
+                    &self.device,
+                    0.0,
+                    motion::FAST_MS,
+                    Ease::Linear,
+                    look.animate,
+                )
             }
         };
         fade(&self.glow_fade, lit && !look.high_contrast)?;
@@ -1569,8 +1558,8 @@ impl PinChrome {
     }
 
     /// The pin is picked up (`up`: a drag has begun) or put down: the deeper shadow fades in
-    /// over [`motion::FAST_MS`] on decelerate, or back (to the hover's lift, or out) on
-    /// accelerate.
+    /// over [`motion::FAST_MS`] on decelerate, or back (to the hover's lift, or out)
+    /// evenly.
     pub fn lifted(&self, up: bool) -> Result<(), WinError> {
         self.lifted.set(up);
         self.lift_shadow()
@@ -1578,7 +1567,7 @@ impl PinChrome {
 
     /// The deeper shadow to where the pin's state puts it: whole while dragged,
     /// [`HOVER_LIFT`] while hovered, else none; rising over [`motion::FAST_MS`] on
-    /// decelerate, settling on accelerate.
+    /// decelerate, settling evenly.
     fn lift_shadow(&self) -> Result<(), WinError> {
         let animate = self.look.get().animate;
         let to = if self.lifted.get() {
@@ -1591,7 +1580,7 @@ impl PinChrome {
         let ease = if to > self.up_fade.now() {
             Ease::In
         } else {
-            Ease::Out
+            Ease::Linear
         };
         self.up_fade
             .to(&self.device, to, motion::FAST_MS, ease, animate)
@@ -1727,19 +1716,19 @@ impl PinChrome {
     }
 
     /// The pin closes: the button, label and hint fade out with it, over
-    /// [`motion::FAST_MS`] on accelerate, as the frame does ([`PinLayer::fade_out`]); at
+    /// [`motion::FAST_MS`] evenly, as the frame does ([`PinLayer::fade_out`]); at
     /// once with animations off.
     pub fn close(&self) -> Result<(), WinError> {
         let animate = self.look.get().animate;
         for f in [&self.button, &self.label, &self.hint] {
-            f.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)?;
+            f.to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)?;
         }
         Ok(())
     }
 
     /// A capture's overlay comes over the pin (`covered`): the whole chrome, which the
-    /// overlay's frozen picture leaves out, fades out over [`motion::FAST_MS`] on
-    /// accelerate, as when the pin closes; or the overlay goes: it fades back in over the
+    /// overlay's frozen picture leaves out, fades out over [`motion::FAST_MS`] evenly,
+    /// as when the pin closes; or the overlay goes: it fades back in over the
     /// same on decelerate. From where it is, should it turn halfway; at once with
     /// animations off. Shown from the next commit.
     pub fn cover(&self, covered: bool) -> Result<(), WinError> {
@@ -1752,7 +1741,7 @@ impl PinChrome {
             return Ok(());
         };
         if covered {
-            fade.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)
+            fade.to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)
         } else {
             fade.to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)
         }
