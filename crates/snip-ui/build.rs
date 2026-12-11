@@ -6,17 +6,26 @@
 use std::error::Error;
 use std::path::Path;
 
-/// DLLs facet-ui.exe needs only sometimes, loaded at first use, all from
-/// GPUI or the standard library: UI Automation once a client asks a window for its tree,
+/// DLLs facet-ui.exe loads at first use instead of before `main`, all from GPUI or the
+/// standard library: UI Automation once a client asks a window for its tree,
 /// `TaskDialogIndirect` (comctl32 version 6, picked by the activation context as before),
-/// `GetUserProfileDirectoryW`, `timeBeginPeriod` while a timed wait runs, and ICU's
-/// `u_strlen` for a jump list.
+/// `GetUserProfileDirectoryW`, `timeBeginPeriod` while a timed wait runs, ICU's `u_strlen`
+/// for a jump list; and the graphics stack, the shell, DWM and IME, which a launch that only
+/// hands its window to the copy already running (the Start menu's `facet-ui.exe home`)
+/// never calls. The first copy loads them a moment later, as GPUI starts.
 const DELAY_LOAD: &[&str] = &[
     "uiautomationcore.dll",
     "comctl32.dll",
     "userenv.dll",
     "winmm.dll",
     "icuuc.dll",
+    "d3d11.dll",
+    "dxgi.dll",
+    "dcomp.dll",
+    "dwrite.dll",
+    "dwmapi.dll",
+    "shell32.dll",
+    "imm32.dll",
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

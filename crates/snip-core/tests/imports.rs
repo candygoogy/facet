@@ -1,5 +1,5 @@
 //! Which DLLs `facet.exe` loads at start, read from its PE32+ import tables:
-//! the occasional DLLs listed in `build.rs`'s `DELAY_LOAD` load only at first use,
+//! the DLLs listed in `build.rs`'s `DELAY_LOAD` load only at first use,
 //! and networking or runtime shader-compiler DLLs are never imported at all.
 
 #![allow(clippy::unwrap_used)]
@@ -54,7 +54,21 @@ fn occasional_dlls_are_delay_loaded_and_forbidden_dlls_are_absent() {
     let (eager, delayed) = imports(&image);
     assert!(!eager.is_empty(), "expected eager imports in facet.exe");
 
-    for dll in ["uiautomationcore.dll", "winmm.dll"] {
+    // The occasional ones, and everything a launch that only forwards to the running Core
+    // never calls (the graphics stack, DWM, the shell, session notices, MMCSS).
+    for dll in [
+        "uiautomationcore.dll",
+        "winmm.dll",
+        "d3d11.dll",
+        "dxgi.dll",
+        "d2d1.dll",
+        "dcomp.dll",
+        "dwrite.dll",
+        "dwmapi.dll",
+        "shell32.dll",
+        "wtsapi32.dll",
+        "avrt.dll",
+    ] {
         assert!(
             !eager.iter().any(|d| d == dll) && delayed.iter().any(|d| d == dll),
             "{dll}: eager {eager:?}, delayed {delayed:?}"

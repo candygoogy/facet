@@ -11,11 +11,26 @@
 use std::error::Error;
 use std::path::Path;
 
-/// DLLs facet.exe needs only sometimes, loaded at first use: UI
-/// Automation once a client such as Narrator asks a window for its tree or a corner card
-/// asks whether one listens, `PlaySoundW` once a capture plays its sound. `avrt.dll` stays loaded at start: the
-/// overlay's warm-up joins MMCSS anyway, so its first opening finds it ready.
-const DELAY_LOAD: &[&str] = &["uiautomationcore.dll", "winmm.dll"];
+/// DLLs facet.exe loads at first use instead of before `main`: UI Automation once a client
+/// such as Narrator asks a window for its tree or a corner card asks whether one listens,
+/// `PlaySoundW` once a capture plays its sound; and everything a launch that only hands its
+/// command to the running Core (`ms-screenclip:`, `facet.exe capture`, the Start menu) never
+/// calls: Direct3D, DXGI, Direct2D, DirectComposition, DirectWrite, DWM, the shell, the
+/// session notices and MMCSS. Core's own start calls each of those (the overlay's warm-up,
+/// the tray, `WTSRegisterSessionNotification`), so no key press pays for a load.
+const DELAY_LOAD: &[&str] = &[
+    "uiautomationcore.dll",
+    "winmm.dll",
+    "d3d11.dll",
+    "dxgi.dll",
+    "d2d1.dll",
+    "dcomp.dll",
+    "dwrite.dll",
+    "dwmapi.dll",
+    "shell32.dll",
+    "wtsapi32.dll",
+    "avrt.dll",
+];
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=snip.manifest");
