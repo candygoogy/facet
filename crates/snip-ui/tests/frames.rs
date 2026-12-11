@@ -163,9 +163,13 @@ fn open(
     (view, cx, server)
 }
 
+/// A frame's time, and whether an animation asked for it (a frame drawn only because input
+/// came in may have had nothing to redraw in the program).
+type Frame = (Duration, bool);
+
 /// One refresh: the clock moves on, then a frame is drawn if one was asked for (or `input`
 /// came in), its time pushed to `out`.
-fn tick(cx: &mut VisualTestContext, input: bool, out: &mut Vec<Duration>) {
+fn tick(cx: &mut VisualTestContext, input: bool, out: &mut Vec<Frame>) {
     cx.executor().advance_clock(FRAME);
     cx.run_until_parked();
     let took = cx.update(|window, cx| {
@@ -175,13 +179,13 @@ fn tick(cx: &mut VisualTestContext, input: bool, out: &mut Vec<Duration>) {
         }
         let start = Instant::now();
         window.draw(cx).clear(cx);
-        Some(start.elapsed())
+        Some((start.elapsed(), asked > 0))
     });
     out.extend(took);
 }
 
 /// Refreshes until nothing has asked for a frame for a while.
-fn settle(cx: &mut VisualTestContext, out: &mut Vec<Duration>) {
+fn settle(cx: &mut VisualTestContext, out: &mut Vec<Frame>) {
     for _ in 0..120 {
         tick(cx, false, out);
     }
@@ -194,7 +198,7 @@ fn sweep(
     from: (f32, f32),
     to: (f32, f32),
     steps: usize,
-    out: &mut Vec<Duration>,
+    out: &mut Vec<Frame>,
 ) {
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
@@ -206,6 +210,14 @@ fn sweep(
         tick(cx, true, out);
         tick(cx, false, out);
     }
+}
+
+/// Prints the figures of all frames, then of those an animation asked for.
+fn report_frames(name: &str, frames: &[Frame]) {
+    let mut all: Vec<Duration> = frames.iter().map(|f| f.0).collect();
+    report(name, &mut all);
+    let mut animated: Vec<Duration> = frames.iter().filter(|f| f.1).map(|f| f.0).collect();
+    report(&format!("{name}_animated"), &mut animated);
 }
 
 fn report(name: &str, frames: &mut [Duration]) {
@@ -278,18 +290,20 @@ fn frame_times() {
             }
         });
         with_app(|cx| {
-            // Across Home with its scene marching, then back.
+            // Across Home's title bar and controls, then over its scene, back and forth.
             let (_main, cx, _core) = open(cx, Open::Home);
             settle(cx, &mut Vec::new());
-            sweep(cx, (20.0, 250.0), (640.0, 250.0), 125, &mut home);
-            sweep(cx, (640.0, 120.0), (20.0, 120.0), 125, &mut home);
+            for (ix, y) in [16.0, 50.0, 70.0, 90.0, 250.0].into_iter().enumerate() {
+                let (from, to) = if ix % 2 == 0 { (20.0, 640.0) } else { (640.0, 20.0) };
+                sweep(cx, (from, y), (to, y), 80, &mut home);
+            }
             settle(cx, &mut home);
         });
     }
-    report("settings_hover", &mut hover);
-    report("settings_scroll", &mut scroll);
-    report("turn", &mut turn);
-    report("home_hover", &mut home);
+    report_frames("settings_hover", &hover);
+    report_frames("settings_scroll", &scroll);
+    report_frames("turn", &turn);
+    report_frames("home_hover", &home);
 }
 
 /// U6: the first turn to Settings in a window (Settings made then, unless made ahead), from
