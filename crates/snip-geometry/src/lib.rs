@@ -31,7 +31,7 @@ pub use selection::{
     Handle, MIN_DRAG_PX, Mode, Outcome, Pointer, Region, SelKey, Selection, WindowInfo,
 };
 pub use zones::{
-    MIN_ZONE_AREA_PX, MIN_ZONE_SIDE_PX, NEAR_RECT_PX, OccludeScratch, RawPart, Zone, ZoneKind,
-    ZoneLevel, ZoneTree, clip_parts_to_ancestors, collapse_chain, occlude_rect_at, occlude_rects,
-    rects_near, zone_large_enough,
+    MIN_LEVEL_SIDE_DIP, MIN_ZONE_AREA_PX, MIN_ZONE_SIDE_PX, NEAR_LEVEL_DIP, NEAR_LEVEL_PERCENT,
+    NEAR_RECT_PX, OccludeScratch, RawPart, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
+    clip_parts_to_ancestors, occlude_rect_at, occlude_rects, zone_large_enough,
 };
