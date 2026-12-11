@@ -29,18 +29,18 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
-    IMF2DBuffer, IMFAttributes, IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType,
-    IMFSample, IMFSinkWriter, IMFSinkWriterEx, IMFTransform, IMFVideoSampleAllocatorEx,
-    MF_E_SAMPLEALLOCATOR_EMPTY, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
-    MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS, MF_TRANSCODE_CONTAINERTYPE,
-    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
-    MFCreateMFByteStreamOnStream, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFCreateVideoSampleAllocatorEx, MFMediaType_Audio,
+    IMF2DBuffer, IMFAttributes, IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
+    IMFMediaType, IMFSample, IMFSinkWriter, IMFSinkWriterEx, IMFTransform,
+    IMFVideoSampleAllocatorEx, MF_E_SAMPLEALLOCATOR_EMPTY, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_BINDFLAGS,
+    MF_SINK_WRITER_D3D_MANAGER, MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS,
+    MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFCreateVideoSampleAllocatorEx, MFMediaType_Audio,
     MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown, MFStartup,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_HARDWARE_URL_Attribute, MFTranscodeContainerType_FMPEG4,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
@@ -77,6 +77,9 @@ const AAC_BYTES_PER_SECOND: u32 = 192_000 / 8;
 const GPU_SAMPLES: u32 = 10;
 /// Frames queued to the software encoder (in low-latency mode) before new ones are dropped.
 const CPU_QUEUE: u64 = 8;
+/// Read-back buffers the software encoder's frames reuse: those in the encoder, the frame
+/// waiting for its duration and the one being filled.
+const CPU_BUFFERS: usize = CPU_QUEUE as usize + 2;
 /// Longest block of silence `finish` writes at once.
 const SILENCE_BLOCK: usize = AUDIO_RATE as usize;
 
@@ -644,6 +647,37 @@ fn sample_texture(s: &IMFSample) -> Result<ID3D11Texture2D, MediaError> {
     }
 }
 
+/// A memory buffer of `len` bytes from `pool` that nothing else holds any more (the encoder
+/// let its sample go), or a new one, kept in `pool` while it has fewer than [`CPU_BUFFERS`].
+fn reusable_buffer(
+    pool: &mut Vec<IMFMediaBuffer>,
+    len: u32,
+) -> windows::core::Result<IMFMediaBuffer> {
+    if let Some(b) = pool.iter().find(|b| sole_reference(b)) {
+        return Ok(b.clone());
+    }
+    // SAFETY: plain Media Foundation allocation of `len` bytes.
+    let b = unsafe { MFCreateMemoryBuffer(len) }?;
+    if pool.len() < CPU_BUFFERS {
+        pool.push(b.clone());
+    }
+    Ok(b)
+}
+
+/// Whether `buf` has no reference but this one: no sample, and so neither the sink writer
+/// nor the encoder, holds it. COM reference counts are atomic, and with only this reference
+/// nobody else can take a new one.
+fn sole_reference(buf: &IMFMediaBuffer) -> bool {
+    // SAFETY: `buf` is a live COM interface; `AddRef` followed at once by `Release` leaves
+    // the count unchanged and returns what remains.
+    unsafe {
+        let raw = buf.as_raw();
+        let vtbl = &buf.vtable().base__;
+        (vtbl.AddRef)(raw);
+        (vtbl.Release)(raw) == 1
+    }
+}
+
 /// Writes one recording: H.264 video and an AAC sound track into a fragmented MP4.
 ///
 /// The sound track is always there: write sound (silence when both sources are off) as the
@@ -668,6 +702,9 @@ pub struct VideoWriter {
     dropped_busy: u64,
     /// Cached contiguous byte length of the GPU NV12 sample pool's buffers (invariant for `size`).
     gpu_nv12_len: Option<u32>,
+    /// Software encoder: read-back buffers, reused once no sample holds them
+    /// ([`reusable_buffer`]), so a 4K frame does not allocate 12 MB.
+    cpu_buffers: Vec<IMFMediaBuffer>,
     // Last: Media Foundation shuts down after every object above is released.
     _mf: MfRuntime,
 }
@@ -723,6 +760,7 @@ impl VideoWriter {
             audio_end: 0,
             dropped_busy: 0,
             gpu_nv12_len: None,
+            cpu_buffers: Vec::new(),
             _mf: mf,
         };
         if hardware {
@@ -997,7 +1035,7 @@ impl VideoWriter {
                             windows::Win32::Foundation::E_UNEXPECTED,
                         ))
                     } else {
-                        MFCreateMemoryBuffer(bytes as u32).and_then(|buf| {
+                        reusable_buffer(&mut self.cpu_buffers, bytes as u32).and_then(|buf| {
                             let mut p = std::ptr::null_mut();
                             buf.Lock(&mut p, None, None)?;
                             let src = m.pData as *const u8;
