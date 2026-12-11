@@ -41,7 +41,7 @@ pub use capture_exclusion::{
 pub use clipboard_watch::{
     active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture, listen_to_clipboard,
 };
-pub use cloak::{cloak_window, show_uncovered, uncover_window, wait_for_composition};
+pub use cloak::{cloak_window, wait_for_composition};
 pub use copier::{
     CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split, start_copy_threads,
 };
@@ -54,7 +54,9 @@ pub use error::WinError;
 pub use footprint::{
     Footprint, PRINT_SCREEN, STARTUP, SystemSetting, registry_footprint, snapshot,
 };
-pub use frame::{ClientRect, client_rect, fit_work_area, set_client_rect};
+pub use frame::{
+    ClientRect, client_rect, fit_work_area, primary_scale, set_client_rect, show_first_time,
+};
 pub use hidden_window::{
     HiddenWindow, Hides, Shown, foreground_hides, hidden_window_over, hidden_window_over_any,
     hiding_over,
