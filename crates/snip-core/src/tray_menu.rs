@@ -433,6 +433,9 @@ struct Shared {
 /// [`TrayMenuWindow::frame_waits`] gives `Some`, call [`TrayMenuWindow::on_frame`].
 pub struct TrayMenuWindow {
     shared: Rc<Shared>,
+    /// The menu this one opened over, finishing its leave under it
+    /// ([`TrayMenuWindow::over`]).
+    under: RefCell<Option<Box<TrayMenuWindow>>>,
 }
 
 /// Makes a hidden menu window at `rect` that may take the foreground.
@@ -601,7 +604,10 @@ impl TrayMenuWindow {
         // SAFETY: our window, on this thread; `raw` stays valid until `detach` (or
         // WM_NCDESTROY) takes it back.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
-        let window = TrayMenuWindow { shared };
+        let window = TrayMenuWindow {
+            shared,
+            under: RefCell::new(None),
+        };
         if let Ok(mut inner) = window.shared.inner.try_borrow_mut() {
             // On error, dropping `window` hides the window and destroys it.
             paint(&mut inner)?;
@@ -666,9 +672,18 @@ impl TrayMenuWindow {
         }
     }
 
-    /// Whether the window is still there.
+    /// Opened over `old`, the menu that showed until now (a right-click again while it
+    /// showed): `old` plays its leave under this one, rather than going at once, and ends by
+    /// itself in [`TrayMenuWindow::on_frame`].
+    pub(crate) fn over(&self, old: TrayMenuWindow) {
+        old.leave();
+        self.under.replace(Some(Box::new(old)));
+    }
+
+    /// Whether the window is still there, or the one it opened over still leaves.
     pub fn is_open(&self) -> bool {
         self.shared.hwnd.get().is_some()
+            || self.under.borrow().as_ref().is_some_and(|m| m.is_open())
     }
 
     /// The shortcuts were paused or resumed (from anywhere): the switch and the keys follow.
@@ -682,9 +697,18 @@ impl TrayMenuWindow {
         }
     }
 
-    /// While the menu moves or has something to repaint, the handles to wait on for its
-    /// next frame; `None` when it is still.
+    /// While the menu, or the one it opened over, moves or has something to repaint, the
+    /// handles to wait on for its next frame; `None` when it is still.
     pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+        let under = self.under.borrow().as_ref().and_then(|m| m.frame_waits());
+        match (self.own_frame_waits(), under) {
+            (None, None) => None,
+            (own, under) => Some(own.into_iter().chain(under).flatten().collect()),
+        }
+    }
+
+    /// [`TrayMenuWindow::frame_waits`] for this menu alone.
+    fn own_frame_waits(&self) -> Option<Vec<HANDLE>> {
         if self.shared.done.get() || self.shared.hwnd.get().is_none() {
             return None;
         }
@@ -694,8 +718,15 @@ impl TrayMenuWindow {
 
     /// Makes the next frame when `signalled` is the frame clock's handle from
     /// [`TrayMenuWindow::frame_waits`], or `None` (the wait timed out). Ends the menu once
-    /// its leave is over.
+    /// its leave is over, and the one it opened over once that one's is.
     pub fn on_frame(&self, signalled: Option<HANDLE>) {
+        let under_gone = self.under.borrow().as_ref().map(|m| {
+            m.on_frame(signalled);
+            !m.is_open()
+        });
+        if under_gone == Some(true) {
+            self.under.replace(None);
+        }
         let Some(hwnd) = self.shared.hwnd.get() else {
             return;
         };
@@ -1308,6 +1339,7 @@ mod tests {
                 done: Cell::new(false),
                 a11y: None,
             }),
+            under: RefCell::new(None),
         }
     }
 
@@ -1323,6 +1355,23 @@ mod tests {
         assert!(menu.is_open() && menu.frame_waits().is_some());
         menu.on_frame(None);
         assert!(!menu.is_open());
+        assert!(slot.borrow().is_some());
+    }
+
+    /// Opened over a menu still showing (a right-click again), the new menu lets the old
+    /// one play its leave under it: the old ends at its last frame, the new stays.
+    #[test]
+    fn a_menu_opened_over_another_lets_it_leave() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let slot = HostSlot::default();
+        let old = hidden_menu(&renderer, &slot);
+        let new = hidden_menu(&renderer, &slot);
+        new.over(old);
+        assert!(new.under.borrow().as_ref().is_some_and(|m| m.is_open()));
+        assert!(new.frame_waits().is_some(), "the old one leaves");
+        new.on_frame(None);
+        assert!(new.under.borrow().is_none(), "gone at its last frame");
+        assert!(new.is_open() && new.frame_waits().is_none());
         assert!(slot.borrow().is_some());
     }
 }

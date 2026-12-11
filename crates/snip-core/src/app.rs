@@ -6043,7 +6043,8 @@ impl App {
 
     /// Opens pin `id`'s menu at `at` (the pointer, or its corner from the keyboard).
     fn open_pin_menu(&mut self, id: PinId, at: Point) {
-        self.pin_menu = None;
+        // A menu still showing leaves under the new one ([`TrayMenuWindow::over`]).
+        let old = self.pin_menu.take().map(|(_, menu)| menu);
         let Some(renderer) = self.renderer.clone() else {
             return;
         };
@@ -6068,7 +6069,12 @@ impl App {
             },
         );
         match opened {
-            Ok(menu) => self.pin_menu = Some((id, menu)),
+            Ok(menu) => {
+                if let Some(old) = old {
+                    menu.over(old);
+                }
+                self.pin_menu = Some((id, menu));
+            }
             Err(e) => warn!("pin: cannot open its menu: {e}"),
         }
     }
@@ -6646,7 +6652,8 @@ impl App {
 
     /// Opens snip's menu for a right click at `at` on the tray icon at `icon`.
     fn open_tray_menu(&mut self, at: Point, icon: Option<Rect>) {
-        self.tray_menu = None;
+        // A menu still showing leaves under the new one ([`TrayMenuWindow::over`]).
+        let old = self.tray_menu.take();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -6716,6 +6723,9 @@ impl App {
         );
         match opened {
             Ok(menu) => {
+                if let Some(old) = old {
+                    menu.over(old);
+                }
                 self.tray_menu = Some(menu);
                 // Open Facet and Settings are a click away: the windows helper starts now
                 // if it does not run, so it is ready by then (it leaves by itself if not).
