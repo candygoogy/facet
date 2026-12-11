@@ -121,6 +121,9 @@ use crate::window_copy::{WINDOW_COPY_WAIT, WindowCopyWatch};
 /// anyway, so an animation always ends. Displays take frames at 60 Hz or faster, so this is
 /// only reached when a swap chain stops signalling.
 const FRAME_WAIT_LIMIT_MS: u32 = 50;
+/// A toast whose leave the loop's timed wait reached later than this is logged: a stall, not
+/// the wait's usual few milliseconds.
+const TOAST_LATE: Duration = Duration::from_millis(250);
 
 /// When set, the settings file, the journal and the logs live in this folder instead of
 /// `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet`.
@@ -2677,18 +2680,22 @@ impl App {
                 }
                 continue;
             }
-            // A toast holds: its timer wakes the loop at the hold's end, and if it does not,
-            // the loop wakes by itself just after (it once stayed until the next capture).
+            // A toast holds: the loop's timed wait ends at the hold's end (it once stayed
+            // until the next capture); a message may wake it before.
             if let Some(leave_at) = self.toast.as_ref().and_then(Toast::hold_ends_at) {
                 let ms = snip_render::window::hold_wait_ms(leave_at, Instant::now());
                 // SAFETY: no handles; a plain wait for messages with a time limit.
                 let wait = unsafe {
                     MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
                 };
-                if wait == WAIT_TIMEOUT
-                    && Instant::now() > leave_at + snip_render::window::TIMER_GRACE
-                {
-                    warn!("transient: the toast's hold timer did not wake the loop; it leaves now");
+                if wait == WAIT_TIMEOUT {
+                    let late = Instant::now().saturating_duration_since(leave_at);
+                    if late > TOAST_LATE {
+                        warn!(
+                            late_ms = late.as_millis(),
+                            "transient: the toast leaves late"
+                        );
+                    }
                 }
                 if !self.pump() {
                     break;
