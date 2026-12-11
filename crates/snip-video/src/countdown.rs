@@ -114,13 +114,20 @@ struct Trace {
     last: Option<(u8, bool, bool)>,
     previous: Option<Instant>,
     longest_gap_ms: u64,
+    /// When the longest gap ended, in ms since the countdown started: lines it up with the
+    /// prepare's own lines (`recording prepared`) in the same log.
+    longest_gap_at_ms: u64,
 }
 
 impl Trace {
     fn painted(&mut self, f: &CountdownFrame, since_start: u64, now: Instant) {
         self.frames += 1;
         if let Some(p) = self.previous {
-            self.longest_gap_ms = self.longest_gap_ms.max(ms(p, now));
+            let gap = ms(p, now);
+            if gap > self.longest_gap_ms {
+                self.longest_gap_ms = gap;
+                self.longest_gap_at_ms = since_start;
+            }
         }
         self.previous = Some(now);
         let part = (f.number, f.dot > 0.0, f.opacity < 1.0 && f.dot > 0.0);
@@ -141,6 +148,7 @@ impl Trace {
         info!(
             frames = self.frames,
             longest_gap_ms = self.longest_gap_ms,
+            longest_gap_at_ms = self.longest_gap_at_ms,
             "countdown: gone"
         );
     }
