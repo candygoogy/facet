@@ -5,12 +5,12 @@
 //! build instead), then runs the end-to-end cases.
 //!
 //! The optimised build is the shipped one: the three programs are built exactly as
-//! `installer/build.ps1` builds them (its flags, [`shipped_rustflags`], its three packages in
-//! one invocation, into `target\crt-static`), so every bench and smoothness number comes from
-//! the binary users install. The harness and `pattern.exe` are built after them, in a
-//! second invocation, so `snip-e2e`'s features never reach the programs. Every overlay opens
-//! focused, as in real use, and a case fails if one does not; `--unfocused` has every
-//! overlay open as over a full-screen program, without the focus. It takes over the screen,
+//! `installer/build.ps1` builds them (its flags, [`shipped_rustflags`], its invocations,
+//! [`SHIPPED_INVOCATIONS`], into `target\crt-static`), so every bench and smoothness number
+//! comes from the binary users install. The harness and `pattern.exe` are built after them,
+//! in an invocation of their own, so `snip-e2e`'s features never reach the programs. Every
+//! overlay opens focused, as in real use, and a case fails if one does not; `--unfocused` has
+//! every overlay open as over a full-screen program, without the focus. It takes over the screen,
 //! the keyboard and the clipboard for about a minute: run it only when nobody uses the PC.
 
 use std::ffi::OsString;
@@ -28,9 +28,13 @@ pub struct Programs {
     pub harness: PathBuf,
 }
 
-/// The packages of the shipped programs, as `installer/build.ps1` builds them: Core, the
-/// windows helper and the recording helper, in one invocation.
+/// The packages of the shipped programs: Core, the windows helper and the recording helper.
 const SHIPPED: &[&str] = &["snip-core", "snip-ui", "snip-video"];
+
+/// The shipped programs' cargo invocations, as `installer/build.ps1` makes them: cargo
+/// unifies features across the packages of one invocation, so the windows helper (GPUI)
+/// builds on its own and none of GPUI's features reach Core or the recording helper.
+const SHIPPED_INVOCATIONS: &[&[&str]] = &[&["snip-core", "snip-video"], &["snip-ui"]];
 
 /// The installer's release flags (`installer/build.ps1`): the C runtime linked in, local
 /// paths remapped, line-table debug info kept for the PDBs, deterministic link. Keep the two
@@ -109,7 +113,9 @@ pub fn build(cargo: &OsString, root: &Path, release: bool) -> Result<Programs, S
         let dir = root.join("target").join("crt-static");
         let dir_arg = dir.to_string_lossy().into_owned();
         let flags = shipped_rustflags(root, &cargo_home());
-        run_build(cargo, root, &release_args(&dir_arg, SHIPPED), Some(&flags))?;
+        for packages in SHIPPED_INVOCATIONS {
+            run_build(cargo, root, &release_args(&dir_arg, packages), Some(&flags))?;
+        }
         run_build(
             cargo,
             root,
@@ -218,8 +224,24 @@ mod tests {
         }
         // The encoded variable is the one cargo reads.
         assert!(script.contains("CARGO_ENCODED_RUSTFLAGS"));
+        // The same invocations, written as the installer's list.
+        let groups: Vec<String> = SHIPPED_INVOCATIONS
+            .iter()
+            .map(|g| {
+                let quoted: Vec<String> = g.iter().map(|p| format!("'{p}'")).collect();
+                format!("@({})", quoted.join(", "))
+            })
+            .collect();
+        let invocations = format!("$invocations = @({})", groups.join(", "));
+        assert!(
+            script.contains(&invocations),
+            "{invocations} is not in build.ps1"
+        );
+        let mut built: Vec<&str> = SHIPPED_INVOCATIONS.concat();
+        built.sort_unstable();
+        assert_eq!(built, SHIPPED, "every program built once");
         assert_eq!(
-            release_args("t", SHIPPED),
+            release_args("t", SHIPPED_INVOCATIONS[0]),
             [
                 "build",
                 "--release",
@@ -228,8 +250,6 @@ mod tests {
                 "t",
                 "-p",
                 "snip-core",
-                "-p",
-                "snip-ui",
                 "-p",
                 "snip-video"
             ]

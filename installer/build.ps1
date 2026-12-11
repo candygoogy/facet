@@ -100,6 +100,8 @@ $programs = @(
     @{ Crate = 'snip-ui'; Exe = 'facet-ui.exe' },
     @{ Crate = 'snip-video'; Exe = 'facet-video.exe' }
 )
+# How they are built: GPUI's windows helper on its own (see the release build below).
+$invocations = @(@('snip-core', 'snip-video'), @('snip-ui'))
 
 Push-Location -LiteralPath $root
 $oldRustFlags = $env:RUSTFLAGS
@@ -151,9 +153,15 @@ try {
         $env:CARGO_ENCODED_RUSTFLAGS = $null
         $env:RUSTFLAGS = $rustFlags -join ' '
     }
-    $build = @('build', '--release', '--locked', '--target-dir', $releaseDir)
-    foreach ($p in $programs) { $build += @('-p', $p.Crate) }
-    Invoke-Cargo -Heavy -Arguments $build
+    # Two invocations sharing the target folder: cargo unifies features across the packages
+    # of one invocation, so building facet-ui.exe with the others would compile GPUI's
+    # features of shared crates (serde_json's preserve_order, ...) into facet.exe and
+    # facet-video.exe. Core and the recording helper link no GPUI and build together.
+    foreach ($group in $invocations) {
+        $build = @('build', '--release', '--locked', '--target-dir', $releaseDir)
+        foreach ($crate in $group) { $build += @('-p', $crate) }
+        Invoke-Cargo -Heavy -Arguments $build
+    }
     $env:RUSTFLAGS = $oldRustFlags
     $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedRustFlags
 
@@ -168,10 +176,13 @@ try {
 
     # The licence list the About page opens: every crate compiled into the programs, as
     # "name vX.Y.Z | licence", once each; the workspace's own crates (path in brackets) left out.
-    $tree = @('tree', '--locked', '-e', 'normal', '--prefix', 'none', '--format', '{p} | {l}')
-    foreach ($p in $programs) { $tree += @('-p', $p.Crate) }
-    $crates = & cargo @tree
-    if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
+    # Per invocation, as they are built (see above), then merged.
+    $crates = foreach ($group in $invocations) {
+        $tree = @('tree', '--locked', '-e', 'normal', '--prefix', 'none', '--format', '{p} | {l}')
+        foreach ($crate in $group) { $tree += @('-p', $crate) }
+        & cargo @tree
+        if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
+    }
     $crates = @($crates |
         ForEach-Object { ($_ -replace '\s*\(\*\)\s*$', '').Trim() } |
         Where-Object { $_ -and $_ -notmatch '\([A-Za-z]:\\' } |
