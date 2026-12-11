@@ -156,6 +156,14 @@ fn assert_clean_two_seconds(r: &ClipReport, fragmented: bool) {
     );
     assert_eq!(r.coloured_pixels, 0, "{r:?}");
     assert_eq!(r.fragmented, fragmented, "{r:?}");
+    // Each frame's time goes with its counter: frame n at time_of(n).
+    assert_eq!(r.marks.0.len(), 120, "{r:?}");
+    let off = r
+        .marks
+        .0
+        .iter()
+        .find(|&&(t, c)| c != Some(nearest_frame(t, FPS)));
+    assert_eq!(off, None, "{r:?}");
 }
 
 /// Key frames every `KEY_EVERY` frames, each an IDR picture, and no other frame marked as one.

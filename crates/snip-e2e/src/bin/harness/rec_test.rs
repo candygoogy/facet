@@ -29,8 +29,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use snip_e2e::rec_check::{
-    RecCase, counter_step, describe, dropped_frames, expected_size, field_u64, judge, judge_kill,
-    pattern_rate_refusal, result_line, result_name, verdict,
+    RecCase, describe, drop_times_line, dropped_frames, expected_size, field_u64, judge,
+    judge_kill, pattern_rate_refusal, result_line, result_name, verdict,
 };
 use snip_e2e::rec_guard::{run_then_clean, run_until_halted};
 use snip_e2e::sys;
@@ -272,10 +272,11 @@ fn countdown_run(ctx: &Ctx, pid: u32, n: u32) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// One recording of `case`, `length` long, judged against the recording targets. The dropped frames are
-/// counted at the rate the pattern really ran (its log's measured refresh over `per_frame`
-/// refreshes a frame): with variable refresh the full-screen pattern runs the 240 Hz display
-/// at about 211 Hz, so about 53 frames a second, not its nominal `pattern_fps`.
+/// One recording of `case`, `length` long, judged against the recording targets. The dropped
+/// frames are counted from the clip's own counters and times (`rec_check`); the rate the
+/// pattern ran at (its log's measured refresh over `per_frame` refreshes a frame: with
+/// variable refresh the full-screen pattern runs the 240 Hz display at about 211 Hz, so about
+/// 53 frames a second, not its nominal `pattern_fps`) is printed alongside.
 fn one_case(
     ctx: &Ctx,
     pid: u32,
@@ -312,22 +313,22 @@ fn one_case(
         .ok()
         .and_then(|text| measured_refresh(&text));
     let ran_fps = measured.map_or(f64::from(pattern_fps), |hz| hz / f64::from(per_frame));
-    let step = counter_step(ran_fps, u32::from(case.fps()));
     let p = ctx.primary().bounds;
     let primary = Size {
         w: p.right.abs_diff(p.left),
         h: p.bottom.abs_diff(p.top),
     };
-    let why = judge(case, &r, step, expected_size(case, primary));
+    let why = judge(case, &r, expected_size(case, primary));
     let helper = |key| field_u64(&made.saved_line, key).map_or("?".to_owned(), |n| n.to_string());
     let lines = vec![
         result_line(
             case.name(),
             &why,
-            dropped_frames(&r, step),
+            dropped_frames(&r, case.fps()),
             field_u64(&made.saved_line, "remux_ms"),
         ),
         format!("  clip: {}", describe(&r)),
+        format!("  drops at: {}", drop_times_line(&r, case.fps())),
         match measured {
             Some(hz) => format!(
                 "  pattern: {ran_fps:.1} frames a second (the display measured at {hz:.1} Hz)"

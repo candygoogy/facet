@@ -52,6 +52,19 @@ pub struct ClipReport {
     pub coloured_pixels: u64,
     /// Whether the file is a fragmented MP4.
     pub fragmented: bool,
+    /// Each frame's time and counter, in stored order.
+    pub marks: FrameMarks,
+}
+
+/// Each decoded frame's presentation time and counter (`None`: unreadable). Its `Debug`
+/// prints only the count, so a failed assertion on a [`ClipReport`] stays short.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FrameMarks(pub Vec<(Ticks, Option<u64>)>);
+
+impl std::fmt::Debug for FrameMarks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FrameMarks({} frames)", self.0.len())
+    }
 }
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -226,6 +239,14 @@ pub fn inspect(path: &Path) -> Result<ClipReport, MediaError> {
         worst_av_offset_ms,
         coloured_pixels: video.coloured,
         fragmented,
+        marks: FrameMarks(
+            video
+                .stripes
+                .iter()
+                .zip(&video.counters)
+                .map(|(&(t, _), &c)| (t, c))
+                .collect(),
+        ),
     })
 }
 
