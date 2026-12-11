@@ -77,8 +77,9 @@ pub use restart::{
 };
 pub use save_failure::SaveFailure;
 pub use shell_surface::{
-    ClientAreaAnimationGuard, ShellSurface, send_escape_to_shell, shell_surface_of,
-    shortcut_modifiers_held, suppress_client_area_animation,
+    ClientAreaAnimationGuard, OverflowClear, ShellSurface, clear_overflow_flyout, overflow_flyout,
+    send_escape_to_shell, shell_surface_of, shortcut_modifiers_held,
+    suppress_client_area_animation,
 };
 pub use sound::play_capture_sound;
 pub use system::{
