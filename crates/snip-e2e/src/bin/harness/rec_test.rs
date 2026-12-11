@@ -185,17 +185,15 @@ const COUNTDOWN_SLOW: &[&str] = &["countdown: slow turn"];
 /// `--countdown-runs N`: N recordings of the full-screen pattern with the 3-2-1 countdown,
 /// each [`COUNTDOWN_RUN_LENGTH`] long, each from a cold helper (the last one is ended with
 /// its recording, so Core starts a new one ahead of the next). Prints for each the helper's
-/// `countdown: gone` fields and its `countdown: slow turn` lines; judges nothing. Whatever
-/// the switches of Facet's environment (`SNIP_PREPARE_DELAY_MS`), the helper inherits them.
+/// `countdown: gone` fields and its `countdown: slow turn` lines; judges nothing.
 fn countdown_runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> {
     say(lines, sys::header());
     say(
         lines,
         format!(
-            "countdown runs={} seconds={} SNIP_PREPARE_DELAY_MS={}",
+            "countdown runs={} seconds={}",
             args.countdown_runs,
             COUNTDOWN_RUN_LENGTH.as_secs(),
-            std::env::var("SNIP_PREPARE_DELAY_MS").unwrap_or_else(|_| "unset".to_owned()),
         ),
     );
     let ctx = Ctx::new(args)?;
