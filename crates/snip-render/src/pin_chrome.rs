@@ -1744,21 +1744,30 @@ impl PinChrome {
     /// animations off. Shown from the next commit.
     pub fn cover(&self, covered: bool) -> Result<(), WinError> {
         let animate = self.look.get().animate;
-        let mut cover = self.cover.borrow_mut();
-        let fade = match cover.as_mut() {
-            Some(f) => f,
-            None if !covered => return Ok(()),
-            None => {
-                let f = Fade::new(&self.device, self.cover_root.clone())?;
-                f.set_now(1.0)?;
-                cover.insert(f)
-            }
+        if covered {
+            self.prepare_cover()?;
+        }
+        let cover = self.cover.borrow();
+        let Some(fade) = cover.as_ref() else {
+            return Ok(());
         };
         if covered {
             fade.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)
         } else {
             fade.to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)
         }
+    }
+
+    /// Makes what [`PinChrome::cover`] fades, at rest (fully shown), ahead of an overlay
+    /// that may come (at the capture key's prefix), so its fade-out only plays.
+    pub fn prepare_cover(&self) -> Result<(), WinError> {
+        let mut cover = self.cover.borrow_mut();
+        if cover.is_none() {
+            let f = Fade::new(&self.device, self.cover_root.clone())?;
+            f.set_now(1.0)?;
+            *cover = Some(f);
+        }
+        Ok(())
     }
 
     /// Shows `text` in the label under the pin, kept on its monitor (`monitor`, in the

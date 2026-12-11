@@ -28,6 +28,9 @@ use snip_render::{Image, PIN_HINT, PIN_THROUGH_TIP, Renderer, paint_capture};
 use snip_win::WinError;
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+};
 
 use window::{Note, Notes, PinWindow};
 
@@ -266,6 +269,8 @@ pub struct PinManager {
 struct Cover {
     pins: Vec<HWND>,
     back: bool,
+    /// Lent at the capture key's prefix, no overlay shown yet ([`PinManager::lend_ahead`]).
+    ahead: bool,
 }
 
 impl Default for PinManager {
@@ -1151,8 +1156,10 @@ impl PinManager {
         let cover = self.cover.get_or_insert_with(|| Cover {
             pins: Vec::new(),
             back: false,
+            ahead: false,
         });
         cover.back = false;
+        cover.ahead = false;
         for p in &self.pins {
             let s = &p.window.state;
             if s.closing.get() {
@@ -1179,6 +1186,48 @@ impl PinManager {
         if cover.pins.is_empty() {
             self.cover = None;
         }
+    }
+
+    /// The capture key's prefix is held (Win+Shift, 51 to 500 ms before S in real use): what
+    /// [`PinManager::cover`] does as the overlay shows is done now, while its windows (which
+    /// live hidden between captures) are not shown: the chromes are lent to them, the
+    /// windows raised (hidden) to the top of the topmost windows with the chromes above, and
+    /// each chrome's fade made. The open then finds them all in place: a check per pin.
+    /// Undone by [`PinManager::uncover`] when no capture follows ([`PinManager::lent_ahead`]).
+    pub fn lend_ahead(&mut self, owners: &[(isize, Rect)]) {
+        if self.cover.as_ref().is_some_and(|c| !c.ahead) {
+            return;
+        }
+        self.cover(owners);
+        let Some(cover) = self.cover.as_mut() else {
+            return;
+        };
+        cover.ahead = true;
+        for &(owner, _) in owners {
+            // SAFETY: a window of this thread; plain values. A hidden window stays hidden.
+            let _ = unsafe {
+                SetWindowPos(
+                    HWND(owner as *mut core::ffi::c_void),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+        }
+        self.each_covered(|s| {
+            if let Some(Err(e)) = s.chrome.borrow().as_ref().map(|c| c.layer.prepare_cover()) {
+                s.failed("its frame's fade", &e);
+            }
+        });
+    }
+
+    /// Whether the chromes were lent at the prefix and no overlay has shown since
+    /// ([`PinManager::lend_ahead`]).
+    pub fn lent_ahead(&self) -> bool {
+        self.cover.as_ref().is_some_and(|c| c.ahead)
     }
 
     /// The overlay shows ([`PinManager::cover`]): the chromes it holds fade out.

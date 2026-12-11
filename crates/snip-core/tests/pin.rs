@@ -1014,6 +1014,24 @@ fn a_pins_chrome_stays_above_the_overlay_until_it_goes() {
     assert!(!pins.is_covered());
     assert_eq!(owner(chrome), Some(pin));
     assert_eq!(above(pin), Some(chrome), "directly above its pin again");
+
+    // At the capture key's prefix, ahead: lent, and the hidden overlay raised with it.
+    let owners = [(overlay.0 as isize, rect(0, 0, 100, 100))];
+    pins.lend_ahead(&owners);
+    assert!(pins.lent_ahead());
+    assert_eq!(owner(chrome), Some(overlay));
+    assert_eq!(above(overlay), Some(chrome));
+    // The capture follows: its open finds the chrome lent.
+    pins.cover(&owners);
+    assert!(pins.is_covered() && !pins.lent_ahead());
+    assert_eq!(owner(chrome), Some(overlay));
+    pins.uncover();
+    // No capture follows (Win+Shift starts other shortcuts too): undone.
+    pins.lend_ahead(&owners);
+    pins.uncover();
+    assert!(!pins.is_covered());
+    assert_eq!(owner(chrome), Some(pin));
+    assert_eq!(above(pin), Some(chrome));
     // SAFETY: our window, on this thread.
     unsafe { DestroyWindow(overlay) }.unwrap();
     assert!(!pins.take_failed());

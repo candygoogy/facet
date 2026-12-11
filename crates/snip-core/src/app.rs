@@ -2222,6 +2222,10 @@ impl App {
     fn on_prefix(&mut self, held: bool) {
         if !held {
             self.drop_warm(DropReason::Released);
+            // No capture followed: the pins' chromes lent ahead are theirs again.
+            if self.pins.lent_ahead() {
+                self.pins.uncover();
+            }
             return;
         }
         let env_enabled = warm::enabled();
@@ -2268,6 +2272,17 @@ impl App {
                 }
                 Err(why) => debug!(why, "warm-up: first frame not painted at the prefix"),
             }
+        }
+        // The pins' chromes lent to the overlay's hidden windows now, off the open's path.
+        if ready
+            && self.pins.count() > 0
+            && crate::pin::cover_on()
+            && let Some(o) = self
+                .overlay
+                .as_ref()
+                .filter(|o| !o.is_open() && !o.is_fading())
+        {
+            self.pins.lend_ahead(&o.windows_for(&o.layout()));
         }
         self.warm_fs_check = if allowed && let Some(c) = check {
             Some((Instant::now(), fg_now, c))
@@ -5884,7 +5899,7 @@ impl App {
     fn serve_pins(&mut self) {
         // The overlay that holds the pins' chromes closed: they fade back in over its exit,
         // and are the pins' again once its windows are gone.
-        if self.pins.is_covered() {
+        if self.pins.is_covered() && !self.pins.lent_ahead() {
             let (open, fading) = self
                 .overlay
                 .as_ref()
