@@ -34,7 +34,11 @@ corner and edge, move body, extractor drag (a large rectangle on the Text extrac
 overlay, Win+Shift+T; each slow and fast), region drag and extractor drag after still
 (slow, after the overlay stood still for 6 s; `--only still`), extractor drag during
 no-text card (slow, started as the card a first drag left slides in), esc exit, confirm
-toast card, second capture, zones hover (Rectangle mode's zones over the pattern's windows),
+toast card, second capture, zones hover (Rectangle mode's zones over the pattern's windows,
+with `zones_light = \"always\"`), zones settle (fast and slow, 125 moves/s, the default
+`\"settled\"`: a 1500 px/s approach that stops on a window, or ends creeping at 125 px/s;
+nothing may light while it travels, and the zone must light 130 ms after the last move, or
+110 ms after it reads slow, within one refresh plus 3 ms),
 picker move (the colour picker opened by Win+Shift+C), pin drag (a pin made with Ctrl+T,
 dragged by its body), editor pen (a pen stroke across the picture of an editor opened from
 the card, its ink's tip followed as the overlay's pen stroke's is), freeform large (slow and fast), entrance moving (Window mode opened

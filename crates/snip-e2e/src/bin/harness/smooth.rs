@@ -68,6 +68,18 @@
 //! two frame signals. `--no-recorder` runs the drag scenarios with no recorder at all, so
 //! these numbers show what the recorder's own load does to them.
 //!
+//! Zones in Rectangle mode light only once the pointer settles (`[screenshots] zones_light =
+//! "settled"`, the default; snip-core's `zones.rs`). The `zones hover` sweeps run with
+//! `"always"`, so they stay comparable with runs from before that setting. The `zones
+//! settle` scenarios keep the default, at an office mouse's 125 moves a second: `fast`
+//! travels at 1500 px/s and stops on one of the pattern's windows, `slow` travels there at
+//! 1500 px/s and then creeps on at 125 px/s. Nothing may light while the pointer travels
+//! fast; the first changed frame after it settles is the light, due the lens's rest dwell
+//! (130 ms) after the last move, or its slow dwell (110 ms) after the pointer first reads
+//! slow by the lens's measure (path over the last 32 ms under 250 DIP/s,
+//! [`slowed_at`]). The delay passes within one refresh plus [`SETTLE_TOL_MS`] either way;
+//! the light's own frames are judged as any burst's.
+//!
 //! Every overlay opens focused, as in real use: the pattern's small focus window holds the
 //! foreground (see the harness's `main.rs`), so snip does not take the pattern for a
 //! full-screen program. The report shows how each scenario's overlays opened (snip's
@@ -108,6 +120,22 @@ const OFFICE_RATE: f64 = 125.0;
 const SETUP_SPEED: f64 = 8000.0;
 /// How long the overlay stays still after opening before the `after still` drags press.
 const STILL_BEFORE_MS: u64 = 6000;
+/// The `zones settle` scenarios' travel: well over the 1200 px/s below which a zone could
+/// light (snip-core's `loupe::FAST_DIP_S`, 800 DIP/s, at 150 %).
+const SETTLE_FAST: f64 = 1500.0;
+/// The `zones settle slow` creep, 1 px per move at 125 moves a second: under the 375 px/s
+/// that read slow at 150 % (snip-core's `loupe::SLOW_DIP_S`, 250 DIP/s).
+const SETTLE_SLOW: f64 = 125.0;
+/// How far the creep goes, in ms: past the lens's slow span and its dwell.
+const SETTLE_CREEP_MS: f64 = 400.0;
+/// snip-core's `loupe` constants the light's delay is judged by: the slow speed (DIP/s),
+/// the span it is measured over, the dwell under it and the dwell at rest (ms).
+const ZONES_SLOW_DIP_S: f64 = 250.0;
+const ZONES_SLOW_SPAN_MS: f64 = 32.0;
+const ZONES_DWELL_MS: f64 = 110.0;
+const ZONES_REST_MS: f64 = 130.0;
+/// What the light's delay may be off by beyond one refresh, either way (ms).
+const SETTLE_TOL_MS: f64 = 3.0;
 /// The line snip logs once the Text extractor's scan is in, `words=false` when it found none.
 const EXTRACTED: &[&str] = &["overlay: text extractor's scan done"];
 /// How long the Text extractor's glow shows at least after a release; its "no text" card
@@ -159,8 +187,13 @@ enum Kind {
     SecondCapture,
     Freeform,
     WindowSweep,
-    /// Rectangle mode's zones: the pointer, no button held, across the pattern's windows.
+    /// Rectangle mode's zones: the pointer, no button held, across the pattern's windows
+    /// (`zones_light = "always"`).
     ZonesHover,
+    /// Rectangle mode's zones lit where the pointer settles (`zones_light = "settled"`):
+    /// a fast approach that stops on one of the pattern's windows, or one that ends in a
+    /// creep.
+    ZonesSettle,
     /// The colour picker opened by its key (Win+Shift+C), the pointer across the screen.
     PickerMove,
     /// A pin (Ctrl+T on a selection) dragged by its body.
@@ -199,6 +232,7 @@ impl Kind {
             Kind::Freeform => "freeform large",
             Kind::WindowSweep => "window sweep",
             Kind::ZonesHover => "zones hover",
+            Kind::ZonesSettle => "zones settle",
             Kind::PickerMove => "picker move",
             Kind::PinDrag => "pin drag",
             Kind::PinZoom => "pin zoom",
@@ -244,10 +278,19 @@ impl Kind {
                 | Kind::Freeform
                 | Kind::WindowSweep
                 | Kind::ZonesHover
+                | Kind::ZonesSettle
                 | Kind::PickerMove
                 | Kind::PinDrag
                 | Kind::EditorPen
         )
+    }
+
+    /// When Rectangle mode's zones light (`[screenshots] zones_light`).
+    fn zones_light(self) -> &'static str {
+        match self {
+            Kind::ZonesHover => "always",
+            _ => "settled",
+        }
     }
 
     /// Whether the scenario measures a drag of the selection or of a markup tool, which
@@ -299,7 +342,7 @@ impl Scenario {
     }
 }
 
-/// Every scenario, in the order they run (grouped by mode, so the settings change twice).
+/// Every scenario, in the order they run (grouped by mode, so the settings change seldom).
 fn all_scenarios() -> Vec<Scenario> {
     let mut v = Vec::new();
     let one = |kind| Scenario {
@@ -387,6 +430,13 @@ fn all_scenarios() -> Vec<Scenario> {
     v.push(one(Kind::SecondCapture));
     // Rectangle mode's newer parts: zones, the picker's key, pins, the editor's pen.
     both(&mut v, Kind::ZonesHover);
+    for speed in [SETTLE_FAST, SETTLE_SLOW] {
+        v.push(Scenario {
+            kind: Kind::ZonesSettle,
+            speed,
+            rate: OFFICE_RATE,
+        });
+    }
     both(&mut v, Kind::PickerMove);
     both(&mut v, Kind::PinDrag);
     v.push(one(Kind::PinZoom));
@@ -684,7 +734,7 @@ fn click(at: (i32, i32)) {
 
 // ---------- snip ----------
 
-fn write_settings(ctx: &Ctx, mode: Mode) -> Result<(), String> {
+fn write_settings(ctx: &Ctx, mode: Mode, zones_light: &str) -> Result<(), String> {
     let mode = match mode {
         Mode::Rectangle => "rectangle",
         Mode::Window => "window",
@@ -697,7 +747,8 @@ fn write_settings(ctx: &Ctx, mode: Mode) -> Result<(), String> {
         "[general]\nstart_at_sign_in = false\n\
          [shortcuts]\ntake_print_screen = false\ntake_record_key = false\n\
          [screenshots]\nmode = \"{mode}\"\nquick_markup = true\nauto_save = false\n\
-         folder = '{}'\npreview_seconds = 4\nsound = false\nstart_tool = \"select\"\n",
+         folder = '{}'\npreview_seconds = 4\nsound = false\nstart_tool = \"select\"\n\
+         zones_light = \"{zones_light}\"\n",
         ctx.shots.display()
     );
     let path = ctx.data.join("settings.toml");
@@ -817,6 +868,16 @@ enum Judge {
         strip_x: u32,
         /// Whether the edge is read again on a row below the probe row ([`BESIDE_DIP`]).
         beside: bool,
+    },
+    /// Late frames inside bursts, no changed frame while the pointer travels fast, and the
+    /// zone's light the lens's dwell after the pointer settles ([`settle`]).
+    Settle {
+        /// Every move, with its time.
+        moves: Vec<(i64, i32, i32)>,
+        /// The last move of the fast approach.
+        fast_end: usize,
+        /// Whether a creep follows it (the slow dwell), or the pointer stops (the rest's).
+        creep: bool,
     },
     /// Late frames inside bursts, and the latency of the Window-mode highlight.
     Windows {
@@ -1715,6 +1776,41 @@ impl Run<'_> {
                 play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
             }
+            Kind::ZonesSettle => {
+                // From where the overlay opened (nothing lights before the first move) to
+                // the middle of one of the pattern's windows at 1500 px/s, stopping there or
+                // creeping its last 50 px at 125 px/s. The row through it is watched too: a
+                // small part's light may cross no other.
+                let part = *geo
+                    .parts
+                    .get(geo.parts.len() / 2)
+                    .ok_or("pattern.exe --windows shows no extra window")?;
+                open_overlay(ctx, pid, geo)?;
+                let stop = ((part.left + part.right) / 2, (part.top + part.bottom) / 2);
+                let creep = speed < SETTLE_FAST;
+                let creep_px = if creep {
+                    (SETTLE_SLOW * SETTLE_CREEP_MS / 1000.0).round() as i32
+                } else {
+                    0
+                };
+                let mut steps = vec![Step::Move((stop.0 - creep_px, stop.1), SETTLE_FAST)];
+                if creep {
+                    steps.push(Step::Move(stop, SETTLE_SLOW));
+                }
+                let mut watched = job(ctx, geo, None);
+                watched
+                    .strips
+                    .push(Strip::row(0, stop.1 as u32, geo.p.width()));
+                self.begin(out, watched)?;
+                let played = play(clock, geo.park, &steps, sc.rate);
+                self.end(out, 450)?;
+                note_input(clock, out, &played, false);
+                out.judge = Judge::Settle {
+                    fast_end: played.segments[0].1.saturating_sub(1),
+                    moves: played.moves,
+                    creep,
+                };
+            }
             Kind::PickerMove => {
                 // The picker's magnifier and value follow the pointer along a row.
                 open_with(ctx, pid, geo, sys::press_win_shift_c)?;
@@ -2075,7 +2171,7 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
     pacing.excuse_input_stall(times, windows, &s.moves, &s.stalls, &chains, refresh);
     // The edge each frame's probe row shows, where the scenario reads one.
     let edges: Option<Vec<Option<i32>>> = match &o.judge {
-        Judge::Bursts => None,
+        Judge::Bursts | Judge::Settle { .. } => None,
         Judge::Edge { strip_x, .. } | Judge::Windows { strip_x, .. } => Some(
             frames
                 .iter()
@@ -2086,6 +2182,54 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
 
     match &o.judge {
         Judge::Bursts => {}
+        Judge::Settle {
+            moves,
+            fast_end,
+            creep,
+        } => {
+            let moves: Vec<(f64, i32, i32)> =
+                moves.iter().map(|&(t, x, y)| (ms(t), x, y)).collect();
+            let slow_px = ZONES_SLOW_DIP_S * f64::from(geo.scale) / 100.0;
+            let fast = (
+                moves.first().map_or(0.0, |m| m.0),
+                moves.get(*fast_end).map_or(0.0, |m| m.0),
+            );
+            let settled = if *creep {
+                slowed_at(&moves, ZONES_SLOW_SPAN_MS, slow_px).map(|t| {
+                    details.push(format!(
+                        "the pointer read slow {:.1} ms after its creep began",
+                        t - fast.1
+                    ));
+                    (t, ZONES_DWELL_MS, "reading slow")
+                })
+            } else {
+                moves.last().map(|m| (m.0, ZONES_REST_MS, "last move"))
+            };
+            let (lit_fast, light) = settle(times, &s.changed, fast);
+            if lit_fast > 0 {
+                reasons.push(format!(
+                    "{lit_fast} frames changed while the pointer travelled at {SETTLE_FAST} px/s"
+                ));
+            }
+            let tol = refresh + SETTLE_TOL_MS;
+            match (settled, light) {
+                (None, _) => reasons.push("the pointer never read slow".to_owned()),
+                (Some(_), None) => reasons.push("no zone lit after the pointer settled".to_owned()),
+                (Some((at, expected, what)), Some(lit)) => {
+                    let delay = lit - at;
+                    details.push(format!(
+                        "zone lit {delay:.1} ms after the pointer's {what} (expected \
+                         {expected:.0} ms +/- {tol:.1})"
+                    ));
+                    if (delay - expected).abs() > tol {
+                        reasons.push(format!(
+                            "zone lit {delay:.1} ms after the pointer's {what}, not \
+                             {expected:.0} +/- {tol:.1} ms"
+                        ));
+                    }
+                }
+            }
+        }
         Judge::Edge {
             injected,
             hold,
@@ -2295,6 +2439,50 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
         reasons,
         details,
     }
+}
+
+/// When the pointer moving through `moves` (ms, x, y) first reads slow by the lens's own
+/// measure (snip-core's `loupe::Pace`): at a move with its path over the `span` ms before
+/// it under `limit` px/s, the step across the span's start counted for its part inside.
+/// Only once the moves have lasted `span`. `None` if it never does.
+fn slowed_at(moves: &[(f64, i32, i32)], span: f64, limit: f64) -> Option<f64> {
+    let t0 = moves.first()?.0;
+    (1..moves.len())
+        .map(|i| {
+            let cutoff = moves[i].0 - span;
+            let path: f64 = (1..=i)
+                .rev()
+                .map(|j| (moves[j - 1], moves[j]))
+                .take_while(|(_, b)| b.0 > cutoff)
+                .map(|(a, b)| {
+                    let step = f64::from(b.1 - a.1).hypot(f64::from(b.2 - a.2));
+                    let inside = if a.0 >= cutoff {
+                        1.0
+                    } else {
+                        (b.0 - cutoff) / (b.0 - a.0)
+                    };
+                    step * inside
+                })
+                .sum();
+            (moves[i].0, path * 1000.0 / span)
+        })
+        .find(|&(t, speed)| t - t0 >= span && speed < limit)
+        .map(|(t, _)| t)
+}
+
+/// The frames of a `zones settle` scenario (present times in ms, and whether each changed
+/// the picture): how many changed while the pointer travelled fast (`fast`, ms), and when
+/// the first change from the travel's start on came, the light.
+fn settle(times: &[f64], changed: &[bool], fast: (f64, f64)) -> (usize, Option<f64>) {
+    let changes = || {
+        times
+            .iter()
+            .zip(changed)
+            .filter(|(_, c)| **c)
+            .map(|(t, _)| *t)
+    };
+    let lit_fast = changes().filter(|t| (fast.0..=fast.1).contains(t)).count();
+    (lit_fast, changes().find(|t| *t >= fast.0))
 }
 
 /// What the report says about the frames from `from` to `to` (ms) whose probe row showed an
@@ -2522,8 +2710,9 @@ fn run_all(args: &Args, scenarios: &[Scenario]) -> Result<(String, bool), String
         );
     }
     let ctx = Ctx::new(args)?;
-    let mut mode = scenarios[0].kind.mode();
-    write_settings(&ctx, mode)?;
+    let setup = |k: Kind| (k.mode(), k.zones_light());
+    let mut current = setup(scenarios[0].kind);
+    write_settings(&ctx, current.0, current.1)?;
     let pattern = ctx.start_pattern(&["--windows"])?;
     // snip's own trace of each drag frame, for the cross-check of late frames. The folder
     // is new for each run (`Ctx::new`), so the file holds this run's sessions alone.
@@ -2556,10 +2745,10 @@ fn run_all(args: &Args, scenarios: &[Scenario]) -> Result<(String, bool), String
     let mut outcomes = Vec::new();
     let mut fatal = None;
     for &sc in scenarios {
-        if sc.kind.mode() != mode {
-            mode = sc.kind.mode();
+        if setup(sc.kind) != current {
+            current = setup(sc.kind);
             wait_idle(pid, false);
-            write_settings(&ctx, mode)?;
+            write_settings(&ctx, current.0, current.1)?;
         }
         if sc.kind != Kind::SecondCapture {
             wait_idle(pid, false);
@@ -3091,7 +3280,7 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len(), "{names:?}");
-        assert_eq!(all.len(), 51);
+        assert_eq!(all.len(), 53);
         // The entrance with a moving pointer: Window mode, an office mouse's rate.
         let moving = chosen(&["entrance-moving".to_owned()], false);
         assert_eq!(moving.len(), 1);
@@ -3112,6 +3301,8 @@ mod tests {
             [
                 "zones hover slow",
                 "zones hover fast",
+                "zones settle fast 125",
+                "zones settle slow 125",
                 "picker move slow",
                 "picker move fast",
                 "pin drag slow",
@@ -3172,11 +3363,38 @@ mod tests {
             ]
         );
         let office = chosen(&["125".to_owned()], false);
-        assert_eq!(office.len(), 4);
+        assert_eq!(office.len(), 6);
         assert!(office.iter().all(|s| s.rate == OFFICE_RATE));
         assert_eq!(chosen(&["second-drag".to_owned()], false).len(), 2);
         assert!(drags.iter().all(|s| s.kind.drags()));
         assert!(chosen(&["entrance".to_owned()], true).is_empty());
+    }
+
+    /// A 125 Hz mouse at 1500 px/s, then creeping at 125 px/s: it reads slow at the creep's
+    /// fourth move, once the 32 ms span holds no travel; a light 110 ms later is the one
+    /// change after the travel, none during it.
+    #[test]
+    fn the_settle_judge_finds_the_slowing_and_the_light() {
+        let mut moves: Vec<(f64, i32, i32)> =
+            (0..20).map(|i| (8.0 * f64::from(i), 12 * i, 0)).collect();
+        let fast_end = moves[19].0;
+        moves.extend((1..=50).map(|i| (fast_end + 8.0 * f64::from(i), 228 + i, 0)));
+        // 250 DIP/s at 150 %.
+        let slowed = slowed_at(&moves, 32.0, 375.0);
+        assert_eq!(slowed, Some(fast_end + 32.0));
+        assert_eq!(slowed_at(&moves[..20], 32.0, 375.0), None);
+        let lit = fast_end + 32.0 + 110.0 + 2.5;
+        let times: Vec<f64> = (0..120).map(|k| -20.0 + 4.0 * f64::from(k) + 0.5).collect();
+        let changed: Vec<bool> = times.iter().map(|&t| t >= lit && t < lit + 100.0).collect();
+        let first = times.iter().copied().find(|&t| t >= lit);
+        assert_eq!(settle(&times, &changed, (0.0, fast_end)), (0, first));
+        // A frame lit during the travel is counted, and is the first change.
+        let mut early = changed.clone();
+        early[10] = true;
+        assert_eq!(
+            settle(&times, &early, (0.0, fast_end)),
+            (1, Some(times[10]))
+        );
     }
 
     #[test]
