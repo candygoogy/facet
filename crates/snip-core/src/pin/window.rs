@@ -35,8 +35,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
@@ -546,8 +546,9 @@ fn commit_cover(hwnd: HWND, s: &PinState, done: Option<Result<Option<Duration>, 
 }
 
 /// The overlay has gone: the chrome's window is the pin's again, put back directly above it
-/// in the Z order (where the overlay had taken it), with the badge's window over it as before.
-pub(super) fn uncover(hwnd: HWND, s: &PinState) {
+/// in the Z order (where the overlay had taken it), with the badge's window over it as before,
+/// and the pin takes the pointer, at `pointer`, again ([`regain_pointer`]).
+pub(super) fn uncover(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
     if !s.covered.replace(false) {
         return;
     }
@@ -590,6 +591,7 @@ pub(super) fn uncover(hwnd: HWND, s: &PinState) {
     }
     drop(chrome);
     sync_badge(hwnd, s);
+    regain_pointer(hwnd, s, pointer);
 }
 
 /// Whether `msg` asks the window to close the way Windows closes windows: Alt+F4 (which
@@ -1413,14 +1415,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         WM_MOUSEMOVE => {
             if !s.hovered.get() && !s.closing.get() {
                 s.hovered.set(true);
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: `tme` is a live local, filled in.
-                let _ = unsafe { TrackMouseEvent(&mut tme) };
+                track_leave(hwnd);
                 s.note(PinEvent::HoverEnter(id));
                 sync_chrome(s);
                 s.commit("its chrome");
@@ -1448,13 +1443,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE => {
-            cancel_hint(hwnd, s, true);
-            s.button_hot.set(false);
-            if s.hovered.replace(false) {
-                s.note(PinEvent::HoverLeave(id));
-                sync_chrome(s);
-                s.commit("its chrome");
-            }
+            leave(hwnd, s);
             Some(LRESULT(0))
         }
         WM_LBUTTONDBLCLK => {
@@ -1620,6 +1609,59 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         _ => None,
+    }
+}
+
+/// Asks Windows for a `WM_MOUSELEAVE` once the pointer leaves the window.
+fn track_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `tme` is a live local, filled in.
+    let _ = unsafe { TrackMouseEvent(&mut tme) };
+}
+
+/// The pointer has left the pin: a hint goes, and a hovered pin's glow, button and lift
+/// fade out as they leave.
+fn leave(hwnd: HWND, s: &PinState) {
+    cancel_hint(hwnd, s, true);
+    s.button_hot.set(false);
+    if s.hovered.replace(false) {
+        s.note(PinEvent::HoverLeave(s.id.get()));
+        sync_chrome(s);
+        s.commit("its chrome");
+    }
+}
+
+/// Something came between the pointer, now at `pointer` (on the virtual desktop; `None`
+/// when it cannot be read), and the pin: a capture's overlay, whose windows took the
+/// mouse. A press or drag cannot have outlived it: it ends, put down. A hover whose leave
+/// never came (the pointer was over the pin as the overlay covered it) ends now as a leave
+/// does, unless the pointer is over the pin, where the next leave is asked for again.
+pub(super) fn regain_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
+    if s.grab.get().is_some() || s.button_down.get() || s.badge_down.get() {
+        // SAFETY: plain query; our window only gives up a capture it holds.
+        if unsafe { GetCapture() } == hwnd {
+            // SAFETY: releasing the mouse is harmless when this window does not hold it.
+            let _ = unsafe { ReleaseCapture() };
+        }
+        end_drag(hwnd, s);
+        s.badge_down.set(false);
+        if s.button_down.replace(false) {
+            sync_chrome(s);
+            s.commit("its chrome");
+        }
+    }
+    if !s.hovered.get() {
+        return;
+    }
+    if pointer.is_some_and(|p| window_rect(hwnd).contains(p)) {
+        track_leave(hwnd);
+    } else {
+        leave(hwnd, s);
     }
 }
 
