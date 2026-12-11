@@ -27,7 +27,7 @@ pub use freeze::{
 };
 pub use hdr::scrgb_to_srgb8;
 pub use read::{
-    LumaGrid, LumaReadback, Picture, Readback, is_all_black, read_region, start_luma_read,
+    LumaGrid, LumaReadback, Picture, Readback, Tap, is_all_black, read_region, start_luma_read,
     start_read,
 };
 pub use uia::{DEADLINE as PARTS_DEADLINE, MAX_ELEMENTS as MAX_PARTS, MIN_PART_PX};

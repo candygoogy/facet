@@ -1610,6 +1610,47 @@ struct Reading {
     /// The capture was pinned: its picture is saved as auto-save says and kept as the
     /// pin's PNG, never copied, with no sound, toast or card.
     pin: Option<PinId>,
+    /// The clipboard's block, written straight from the read back ([`ClipTap`]), which the
+    /// clipboard gets before the picture is in.
+    clip: Option<ClipFeed>,
+}
+
+/// A capture's way to the clipboard ahead of its picture: the copy writes the clipboard's
+/// CF_DIBV5 straight from the mapped read back ([`ClipTap`]), then copies the picture. The
+/// block goes to the clipboard on the first turn it is in ([`App::feed_clipboard`]); the
+/// picture follows for the PNG, the save, the card and the notification.
+struct ClipFeed {
+    /// Where the copy leaves the written block.
+    slot: Arc<Mutex<Option<snip_output::DibBlock>>>,
+    /// Once the block is handed to the clipboard: where the picture goes for its PNG, and
+    /// the clipboard's PNG.
+    handed: Option<(mpsc::SyncSender<Arc<Bitmap>>, snip_output::ClipPng)>,
+    /// The clipboard's answer, when it came before the picture: the copy failed, and when.
+    answer: Option<(bool, Instant)>,
+}
+
+/// Writes a capture's CF_DIBV5 from the mapped read back, on the thread that copies it, and
+/// leaves it in its [`ClipFeed`]'s slot.
+struct ClipTap {
+    block: Option<snip_output::DibBlock>,
+    slot: Arc<Mutex<Option<snip_output::DibBlock>>>,
+}
+
+impl snip_capture::Tap for ClipTap {
+    fn rows(&mut self, size: snip_geometry::Size) -> Option<&mut [u8]> {
+        match snip_output::DibBlock::new(size) {
+            Ok(block) => self.block = Some(block),
+            // The picture then goes to the clipboard as it did before.
+            Err(e) => warn!("capture: no block for the clipboard: {e}"),
+        }
+        self.block.as_mut().map(snip_output::DibBlock::pixels_mut)
+    }
+
+    fn done(self: Box<Self>, written: bool) {
+        if written && let Some(block) = self.block {
+            *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(block);
+        }
+    }
 }
 
 /// How the picture of a [`Reading`] comes.
@@ -2964,7 +3005,8 @@ impl App {
         next_show(
             self.waiting.toast.is_some(),
             self.waiting.card,
-            self.stage.holds_windows(),
+            // The clipboard may answer before the picture is in ([`ClipFeed`]).
+            self.stage.holds_windows() || self.reading.is_some(),
             busy,
         )
     }
@@ -4859,7 +4901,7 @@ impl App {
             }
             _ => None,
         };
-        let (coming, drawing) = match flattened {
+        let (mut coming, drawing) = match flattened {
             Some((work, objects, started)) => (
                 Coming::Flattened {
                     work,
@@ -4877,6 +4919,26 @@ impl App {
             },
         };
         drop(frozen);
+        let pin = self.pin_delivery.take();
+        // A plain rectangle on its way to the clipboard: the clipboard's block is written
+        // straight from the read back, ahead of the picture.
+        let clip = match &mut coming {
+            Coming::Read(rb)
+                if drawing.is_none() && pin.is_none() && matches!(region, Region::Rect(_)) =>
+            {
+                let slot = Arc::new(Mutex::new(None));
+                rb.tap(Box::new(ClipTap {
+                    block: None,
+                    slot: Arc::clone(&slot),
+                }));
+                Some(ClipFeed {
+                    slot,
+                    handed: None,
+                    answer: None,
+                })
+            }
+            _ => None,
+        };
         let id = self.next_capture;
         self.next_capture += 1;
         self.stage = Stage::Reading(id);
@@ -4898,7 +4960,8 @@ impl App {
             corner_card,
             skip_hidden_scan,
             started: confirmed,
-            pin: self.pin_delivery.take(),
+            pin,
+            clip,
         });
         // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
         self.poll_reading(false);
@@ -4907,6 +4970,7 @@ impl App {
     /// Takes the picture being read back once the graphics card has copied it, without
     /// waiting; with `wait`, or past [`READ_LIMIT`], waits for it.
     fn poll_reading(&mut self, wait: bool) {
+        self.feed_clipboard();
         let Some(r) = self.reading.as_mut() else {
             return;
         };
@@ -4940,6 +5004,8 @@ impl App {
         match result {
             Ok(None) => {}
             Ok(Some(picture)) => {
+                // Written with the picture, on this turn: it still goes first.
+                self.feed_clipboard();
                 if let Some(r) = self.reading.take() {
                     self.on_read(r, picture);
                 }
@@ -4950,6 +5016,40 @@ impl App {
                 self.stage = Stage::Idle;
                 self.waiting.timing = None;
             }
+        }
+    }
+
+    /// Hands the clipboard's block of the capture being read back to the clipboard, once the
+    /// copy has written it ([`ClipFeed`]); the picture for its PNG follows in `on_read`.
+    fn feed_clipboard(&mut self) {
+        let Some(r) = self.reading.as_mut() else {
+            return;
+        };
+        let Some(feed) = r.clip.as_mut().filter(|f| f.handed.is_none()) else {
+            return;
+        };
+        let Some(block) = feed
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let id = r.id;
+        let (picture, later) = mpsc::sync_channel(1);
+        let mb = self.mailbox.clone();
+        let png = snip_output::copy_dib_then(block, later, move |result| {
+            mb.send(Event::Copied {
+                capture: id,
+                result,
+                at: Instant::now(),
+            });
+        });
+        feed.handed = Some((picture, png));
+        self.stage = self.stage.read(id);
+        if let Some(d) = self.waiting.timing.as_mut().filter(|d| d.capture == id) {
+            d.read_ms = Some(ms_since(d.confirmed));
         }
     }
 
@@ -5043,7 +5143,7 @@ impl App {
         self.forget_finished_capture();
     }
 
-    fn on_read(&mut self, r: Reading, picture: Picture) {
+    fn on_read(&mut self, mut r: Reading, picture: Picture) {
         let Picture {
             bitmap,
             all_black: black,
@@ -5059,7 +5159,8 @@ impl App {
             None => bitmap,
         };
         if let Some(d) = self.waiting.timing.as_mut().filter(|d| d.capture == r.id) {
-            d.read_ms = Some(ms_since(d.confirmed));
+            // Set already when the clipboard's block went first.
+            d.read_ms.get_or_insert_with(|| ms_since(d.confirmed));
         }
         if let Some(pin) = r.pin {
             self.on_pin_read(&r, pin, bitmap);
@@ -5071,14 +5172,25 @@ impl App {
         let id = r.id;
         let bitmap = Arc::new(bitmap);
         self.stage = self.stage.read(id);
-        let mb = self.mailbox.clone();
-        let clip_png = snip_output::copy_image_then(Arc::clone(&bitmap), move |result| {
-            mb.send(Event::Copied {
-                capture: id,
-                result,
-                at: Instant::now(),
-            });
-        });
+        let handed = r.clip.as_mut().and_then(|f| f.handed.take());
+        let answered = r.clip.as_ref().and_then(|f| f.answer);
+        let clip_png = match handed {
+            // The clipboard has its block already: the picture is for its PNG.
+            Some((picture, png)) => {
+                let _ = picture.send(Arc::clone(&bitmap));
+                png
+            }
+            None => {
+                let mb = self.mailbox.clone();
+                snip_output::copy_image_then(Arc::clone(&bitmap), move |result| {
+                    mb.send(Event::Copied {
+                        capture: id,
+                        result,
+                        at: Instant::now(),
+                    });
+                })
+            }
+        };
         // Where an auto-save goes, known before the toast says whether it saves.
         let plan = file_plan(r.save_as, self.settings.screenshots.auto_save, || {
             self.screenshots_folder()
@@ -5098,6 +5210,14 @@ impl App {
         let png_file = matches!(plan, FilePlan::AutoInto(_)) && format == ImageFormat::Png;
         if self.notifier.is_some() && !png_file {
             last.clip_png = clip_png;
+        }
+        // The clipboard answered before the picture was in: as `on_copied` does then.
+        if let Some((copy_failed, at)) = answered {
+            last.copy_failed = copy_failed;
+            last.copied_at = Some(at);
+            if !toast_wanted(copy_failed, &self.settings.screenshots) {
+                self.waiting.toast = None;
+            }
         }
         self.last = Some(last);
         let ask_where = matches!(plan, FilePlan::AskWhere);
@@ -5154,7 +5274,13 @@ impl App {
             .last
             .as_ref()
             .filter(|l| l.id == capture)
-            .map(|l| l.bitmap.size);
+            .map(|l| l.bitmap.size)
+            .or_else(|| {
+                self.reading
+                    .as_ref()
+                    .filter(|r| r.id == capture)
+                    .map(|r| r.bounds.size())
+            });
         let timing = self
             .waiting
             .timing
@@ -5182,6 +5308,14 @@ impl App {
         if let Some(last) = self.last.as_mut().filter(|l| l.id == capture) {
             last.copy_failed = copy_failed;
             last.copied_at = Some(at);
+        } else if let Some(feed) = self
+            .reading
+            .as_mut()
+            .filter(|r| r.id == capture)
+            .and_then(|r| r.clip.as_mut())
+        {
+            // Its block went ahead of the picture, which is not in yet (`on_read` takes it).
+            feed.answer = Some((copy_failed, at));
         }
     }
 
@@ -8390,6 +8524,10 @@ mod tests {
         assert_eq!(copying.answer(7, false), Some(Stage::Answered(7, false)));
         // Answers come once: a second one finds nothing waiting.
         assert_eq!(Stage::Answered(7, true).answer(7, true), None);
+        // The clipboard's block went ahead and was answered before the picture came in:
+        // the picture leaves the answer as it is.
+        assert_eq!(Stage::Answered(7, false).read(7), Stage::Answered(7, false));
+        assert_eq!(copying.read(7), Stage::Copying(7));
     }
 
     #[test]

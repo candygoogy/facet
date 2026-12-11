@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use snip_capture::{Frozen, Picture, read_region, start_luma_read, start_read};
+use snip_capture::{Frozen, Picture, Tap, read_region, start_luma_read, start_read};
 use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Rect, Region};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -170,6 +170,88 @@ fn a_large_selection_is_copied_on_the_copy_thread() {
     }
     drop(cut_short);
     assert_eq!(read(&frozen).0, picture);
+}
+
+/// Keeps the rows a read back writes and hands them over when told they are done.
+struct Rows {
+    rows: Vec<u8>,
+    done: std::sync::mpsc::Sender<Option<Vec<u8>>>,
+}
+
+impl Tap for Rows {
+    fn rows(&mut self, size: snip_geometry::Size) -> Option<&mut [u8]> {
+        // Not zeroed: what no monitor covers must be written as zero by the read back.
+        self.rows = vec![0xEE; size.w as usize * size.h as usize * 4];
+        Some(&mut self.rows)
+    }
+
+    fn done(self: Box<Self>, written: bool) {
+        let _ = self.done.send(written.then_some(self.rows));
+    }
+}
+
+/// A tap gets the picture's own pixels bottom-up, transparent black in the gap below the
+/// second monitor, before the picture is in, on the copy thread. A small selection's tap
+/// (copied on this thread) and a freeform's write nothing.
+#[test]
+fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
+    let monitor = |id, bounds| Monitor {
+        id: MonitorId(id),
+        bounds,
+        scale_percent: 100,
+        hdr: false,
+    };
+    let layout = Layout::new(vec![
+        monitor(1, rect(0, 0, 1024, 768)),
+        monitor(2, rect(1024, 0, 1600, 512)),
+    ])
+    .unwrap();
+    let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    for (region, written) in [
+        (rect(0, 0, 1600, 768), true),
+        (rect(1000, 500, 1100, 520), false),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut readback = start_read(&frozen, &Region::Rect(region)).unwrap();
+        readback.tap(Box::new(Rows {
+            rows: Vec::new(),
+            done: tx,
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let picture = loop {
+            if let Some(picture) = readback.poll().unwrap() {
+                break picture;
+            }
+            assert!(Instant::now() < deadline, "the readback never became ready");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let rows = rx.try_recv().unwrap();
+        assert_eq!(rows.is_some(), written, "{region:?}");
+        let Some(rows) = rows else {
+            continue;
+        };
+        let stride = region.width() as usize * 4;
+        let flipped: Vec<u8> = picture
+            .bitmap
+            .bgra
+            .chunks_exact(stride)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        assert!(rows == flipped, "the rows of {region:?} differ");
+    }
+    let mut f = snip_geometry::FreeformPath::new();
+    for (x, y) in [(0, 0), (20, 0), (0, 20)] {
+        f.push(snip_geometry::Point { x, y });
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut readback = start_read(&frozen, &Region::Path(f.close().unwrap())).unwrap();
+    readback.tap(Box::new(Rows {
+        rows: Vec::new(),
+        done: tx,
+    }));
+    assert_eq!(rx.try_recv(), Ok(None));
 }
 
 /// Magnetic edges' luma of a desktop over `OFF_THREAD_MIN` bytes is converted on the copy
