@@ -545,6 +545,8 @@ struct State {
     /// While the pen or the highlighter draws on a shown window: the pointer's path taken
     /// so far, so a fast stroke gets every position, not only the move messages'.
     ink: Option<InkTrail>,
+    /// The stroke under way's frames, for its log line ([`InkFrames`]).
+    ink_frames: InkFrames,
     auto: AutoCopy,
     auto_copy: bool,
     /// The automatic copy's picture on its way back from the graphics card, taken without
@@ -897,6 +899,7 @@ impl Editor {
             wheeled: false,
             wheeling: false,
             ink: None,
+            ink_frames: InkFrames::default(),
             auto: AutoCopy::default(),
             auto_copy: options.auto_copy,
             copy_back: None,
@@ -2077,6 +2080,7 @@ impl State {
                 time: snip_win::message_time(),
             })
         });
+        self.ink_frames = InkFrames::default();
         match route {
             Route::ToTool(e) => self.auto.note(e),
             Route::ToToolbar(id) => {
@@ -2272,7 +2276,9 @@ impl State {
             // The stroke first takes the path up to where it ends.
             self.add_ink(p, mods);
         }
-        self.ink = None;
+        if self.ink.take().is_some() {
+            self.ink_frames.log();
+        }
         let at = self.picture_at(p);
         let route = self
             .markup
@@ -2295,13 +2301,21 @@ impl State {
     /// Adds to the stroke the pointer's positions up to the move message's `p` (window
     /// pixels), oldest first ([`InkTrail::take`]).
     fn add_ink(&mut self, p: Point, mods: Mods) {
-        let origin = self.to_screen(Point { x: 0, y: 0 });
         let m = MovePoint {
             at: self.to_screen(p),
             time: snip_win::message_time(),
         };
-        let Some(ink) = &mut self.ink else { return };
-        for q in ink.take(m, false, snip_win::move_history) {
+        self.take_ink(m, false, mods);
+    }
+
+    /// Adds to the stroke the pointer's positions up to `m` (screen pixels), a move
+    /// message's (`ahead` false) or where the pointer is at a frame ([`InkTrail::take`]);
+    /// how many.
+    fn take_ink(&mut self, m: MovePoint, ahead: bool, mods: Mods) -> usize {
+        let origin = self.to_screen(Point { x: 0, y: 0 });
+        let Some(ink) = &mut self.ink else { return 0 };
+        let points = ink.take(m, ahead, snip_win::move_history);
+        for &q in &points {
             let q = Point {
                 x: q.x - origin.x,
                 y: q.y - origin.y,
@@ -2314,6 +2328,33 @@ impl State {
                 self.auto.note(e);
             }
         }
+        points.len()
+    }
+
+    /// At a stroke's frame: the stroke takes the pointer's path up to where the pointer is
+    /// now, as the overlay's does (its `State::catch_up_pointer`), not only up to the last
+    /// move message handled. Only while the system's history answers ([`InkTrail::reads`]):
+    /// a point read now without it would come before the moves still queued. Whether it
+    /// added any.
+    fn catch_up_ink(&mut self) -> bool {
+        if !ink_catch_up() || !self.markup.inking() || !self.ink.as_ref().is_some_and(|i| i.reads) {
+            return false;
+        }
+        let mut pt = POINT::default();
+        // SAFETY: `pt` is a live local.
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+            return false;
+        }
+        let mods = Mods {
+            shift: key_down(VK_SHIFT.0),
+        };
+        let m = MovePoint {
+            at: Point { x: pt.x, y: pt.y },
+            time: 0,
+        };
+        let added = self.take_ink(m, true, mods);
+        self.ink_frames.caught(added);
+        added > 0
     }
 
     /// `p` (window pixels) in screen pixels.
@@ -4799,6 +4840,12 @@ impl State {
     /// Paints what waits ([`State::parts`], or everything) and presents it.
     fn paint_now(&mut self) -> Result<(), WinError> {
         self.deferred = false;
+        if self.ink.is_some() {
+            self.ink_frames.frames += 1;
+            if self.catch_up_ink() {
+                self.schedule_pending = true;
+            }
+        }
         if std::mem::take(&mut self.schedule_pending) {
             self.collect_changes();
             if !self.whole && self.parts.is_empty() {
@@ -5586,6 +5633,56 @@ fn merge(parts: &[Rect]) -> Vec<Rect> {
         return vec![all];
     }
     out
+}
+
+/// The environment variable that turns the stroke's catch-up at its frames off
+/// ([`State::catch_up_ink`]): `0`, `off` or `false`. On otherwise; read once.
+const INK_CATCH_UP_VAR: &str = "SNIP_EDITOR_INK_CATCHUP";
+
+fn ink_catch_up() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::warm::switch_on(std::env::var(INK_CATCH_UP_VAR).ok().as_deref());
+        if !on {
+            warn!("editor: the stroke's catch-up at its frames is off ({INK_CATCH_UP_VAR})");
+        }
+        on
+    })
+}
+
+/// A pen or highlighter stroke's frames in an editor, logged when it ends (`editor
+/// stroke`): how many, and at how many the catch-up ([`State::catch_up_ink`]) found the
+/// pointer past the last move message handled, with how many points it added. Many
+/// points caught up means the messages came late to the frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InkFrames {
+    frames: u32,
+    caught_frames: u32,
+    caught_points: u32,
+}
+
+impl InkFrames {
+    fn caught(&mut self, points: usize) {
+        if points > 0 {
+            self.caught_frames += 1;
+            self.caught_points = self
+                .caught_points
+                .saturating_add(u32::try_from(points).unwrap_or(u32::MAX));
+        }
+    }
+
+    fn log(&self) {
+        if self.frames == 0 {
+            return;
+        }
+        info!(
+            frames = self.frames,
+            caught_frames = self.caught_frames,
+            caught_points = self.caught_points,
+            catch_up = ink_catch_up(),
+            "editor stroke"
+        );
+    }
 }
 
 #[cfg(test)]
