@@ -39,7 +39,7 @@ use snip_capture::{
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
-use snip_output::{Kind, LocalTime, SaveOutcome, auto_save, file_name, unique_path};
+use snip_output::{Kind, LocalTime, SaveOutcome, file_name, unique_path};
 use snip_render::window::Toast;
 use snip_render::window::transient::{HostSlot, primary_work_area};
 use snip_render::{
@@ -958,6 +958,10 @@ struct SaveJob {
     bitmap: Arc<Bitmap>,
     target: SaveTarget,
     format: ImageFormat,
+    /// A pinned capture's pin, saved as PNG: it takes the file's bytes as its own PNG as
+    /// soon as they are encoded, before the file is written, instead of encoding the same
+    /// picture again (C3, [`App::pin_png_made`]).
+    pin: Option<PinId>,
 }
 
 /// The worker thread that encodes and saves, one picture after the other.
@@ -973,7 +977,13 @@ impl SaveWorker {
             .name("snip-save".into())
             .spawn(move || {
                 for job in rx {
-                    let outcome = save(&job);
+                    let outcome = save(&job, |pin, png| {
+                        // Its drag image too, as the pin's own encode makes it.
+                        let thumb = snip_output::drag_thumbnail(&job.bitmap);
+                        mailbox.send(Event::Call(Box::new(move |app: &mut App| {
+                            app.pin_png_made(pin, png, thumb);
+                        })));
+                    });
                     mailbox.send(Event::Saved {
                         capture: job.capture,
                         outcome,
@@ -998,7 +1008,13 @@ impl Drop for SaveWorker {
     }
 }
 
-fn save(job: &SaveJob) -> SaveOutcome {
+/// Encodes `job`'s picture once, hands those bytes to `to_pin` when the job carries a pin
+/// (before the file is written), then writes the file.
+fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>)) -> SaveOutcome {
+    let bytes = Arc::new(snip_output::encode_for_file(&job.bitmap, job.format));
+    if let Some(pin) = job.pin {
+        to_pin(pin, Arc::clone(&bytes));
+    }
     let path = match &job.target {
         SaveTarget::Auto { folder, name } => unique_path(folder, name, Path::exists),
         SaveTarget::Exact(path) => path.clone(),
@@ -1009,7 +1025,26 @@ fn save(job: &SaveJob) -> SaveOutcome {
             kind: SaveFailure::Other,
         };
     };
-    auto_save(&job.bitmap, folder, &name.to_string_lossy(), job.format)
+    snip_output::save_encoded(&bytes, folder, &name.to_string_lossy(), job.format)
+}
+
+/// The auto-save of pinned capture `capture`, into `folder` as `name`: a PNG save makes
+/// the pin's PNG too ([`SaveJob::pin`]); for a JPEG one the pin encodes its own.
+fn pinned_save_job(
+    capture: u64,
+    bitmap: Arc<Bitmap>,
+    folder: PathBuf,
+    name: String,
+    format: ImageFormat,
+    pin: PinId,
+) -> SaveJob {
+    SaveJob {
+        capture,
+        bitmap,
+        target: SaveTarget::Auto { folder, name },
+        format,
+        pin: (format == ImageFormat::Png).then_some(pin),
+    }
 }
 
 /// The last capture, while its preview shows or its save runs.
@@ -1038,6 +1073,9 @@ struct LastCapture {
     /// When the picture reached the clipboard, for the notification's log; taken by the
     /// first notification.
     copied_at: Option<Instant>,
+    /// The clipboard's PNG of the picture, once made, for its kept capture (C3): only while
+    /// Windows notifications may keep it.
+    clip_png: snip_output::ClipPng,
 }
 
 /// What becomes of a delivered capture's file (read with "clipboard first"). The overlay delivers a capture on release with Quick markup off, and on Copy or
@@ -1121,6 +1159,7 @@ impl LastCapture {
             corner_card,
             editors_waiting: Vec::new(),
             copied_at: None,
+            clip_png: snip_output::ClipPng::default(),
         }
     }
 
@@ -4863,7 +4902,7 @@ impl App {
         let bitmap = Arc::new(bitmap);
         self.stage = self.stage.read(id);
         let mb = self.mailbox.clone();
-        snip_output::copy_image_then(Arc::clone(&bitmap), move |result| {
+        let clip_png = snip_output::copy_image_then(Arc::clone(&bitmap), move |result| {
             mb.send(Event::Copied {
                 capture: id,
                 result,
@@ -4882,9 +4921,15 @@ impl App {
             ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
         ));
         self.preview = None;
-        let last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
-        self.last = Some(last);
         let format = self.settings.screenshots.format;
+        let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
+        // A saved PNG file stands for the kept capture: the clipboard's PNG (4 to 10 MB at
+        // 4K) is held only when no such file is coming.
+        let png_file = matches!(plan, FilePlan::AutoInto(_)) && format == ImageFormat::Png;
+        if self.notifier.is_some() && !png_file {
+            last.clip_png = clip_png;
+        }
+        self.last = Some(last);
         let ask_where = matches!(plan, FilePlan::AskWhere);
         match plan {
             FilePlan::Nothing | FilePlan::AskWhere => {}
@@ -4993,6 +5038,7 @@ impl App {
             bitmap,
             target,
             format,
+            pin: None,
         };
         let sent = self
             .saver
@@ -5135,12 +5181,15 @@ impl App {
         if !preview_wanted(&note, &self.settings.screenshots) {
             return false;
         }
-        let gone = self.kept.keep(Kept::new(
-            last.id,
-            Arc::clone(&last.bitmap),
-            last.saved.clone(),
-            last.corner_card,
-        ));
+        let gone = self.kept.keep(
+            Kept::new(
+                last.id,
+                Arc::clone(&last.bitmap),
+                last.saved.clone(),
+                last.corner_card,
+            )
+            .with_clip_png(last.clip_png.clone()),
+        );
         if let Some(gone) = gone {
             notifier.withdraw(gone);
         }
@@ -5652,6 +5701,8 @@ impl App {
         let plan = file_plan(false, self.settings.screenshots.auto_save, || {
             self.screenshots_folder()
         });
+        // A PNG auto-save hands its bytes to the pin: no encode of its own.
+        let mut png_from_save = false;
         match plan {
             FilePlan::AutoInto(folder) => {
                 let format = self.settings.screenshots.format;
@@ -5659,17 +5710,14 @@ impl App {
                 if self.saver.is_none() {
                     self.saver = SaveWorker::start(self.mailbox.clone());
                 }
-                let job = SaveJob {
-                    capture: id,
-                    bitmap: Arc::clone(&bitmap),
-                    target: SaveTarget::Auto { folder, name },
-                    format,
-                };
+                let job = pinned_save_job(id, Arc::clone(&bitmap), folder, name, format, pin);
+                let shares = job.pin.is_some();
                 let sent = self
                     .saver
                     .as_ref()
                     .and_then(|s| s.jobs.as_ref())
                     .is_some_and(|jobs| jobs.send(job).is_ok());
+                png_from_save = sent && shares;
                 if !sent {
                     warn!("capture: pinned, not saved: the saving thread cannot start");
                 }
@@ -5681,7 +5729,9 @@ impl App {
         if let Some(area) = self.pins.rect(pin) {
             self.say_pinned(area);
         }
-        self.encode_pin_png(pin, bitmap);
+        if !png_from_save {
+            self.encode_pin_png(pin, bitmap);
+        }
     }
 
     /// A pin was made at `area` from a capture: the top toast says "Pinned to screen" on its
@@ -6019,6 +6069,7 @@ impl App {
             bitmap,
             target,
             format,
+            pin: None,
         };
         let sent = self
             .saver
@@ -6163,19 +6214,24 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("snip-pin-png".into())
             .spawn(move || {
-                let png = snip_output::encode_png(&bitmap);
+                let png = Arc::new(snip_output::encode_png(&bitmap));
                 // Its drag image, here too: a drag out only writes the file.
                 let thumb = snip_output::drag_thumbnail(&bitmap);
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
-                    app.pins.set_thumb(pin, thumb);
-                    // What was asked of the pin while it waited is done now.
-                    if let Some(request) = app.pins.set_png(pin, png) {
-                        app.pin_request(pin, request);
-                    }
+                    app.pin_png_made(pin, png, thumb);
                 })));
             });
         if let Err(e) = spawned {
             warn!("pin: cannot encode its picture: {e}");
+        }
+    }
+
+    /// The pin's PNG and drag image are made (by its own encode, or by the auto-save of
+    /// its capture): what was asked of the pin while it waited is done now.
+    fn pin_png_made(&mut self, pin: PinId, png: Arc<Vec<u8>>, thumb: Bitmap) {
+        self.pins.set_thumb(pin, thumb);
+        if let Some(request) = self.pins.set_png(pin, png) {
+            self.pin_request(pin, request);
         }
     }
 
@@ -8697,14 +8753,15 @@ mod tests {
                 name: file_name(Kind::Screenshot, when, "png"),
             },
             format: ImageFormat::Png,
+            pin: None,
         };
         let saved = |outcome: SaveOutcome| match outcome {
             SaveOutcome::Saved(path) => path,
             other => panic!("not saved: {other:?}"),
         };
-        let first = saved(save(&job([255, 0, 0, 255])));
+        let first = saved(save(&job([255, 0, 0, 255]), |_, _| {}));
         let before = std::fs::read(&first).unwrap();
-        let second = saved(save(&job([0, 0, 255, 255])));
+        let second = saved(save(&job([0, 0, 255, 255]), |_, _| {}));
         assert_eq!(
             second.file_name().unwrap(),
             "Screenshot 2026-10-25 023000 (2).png"
@@ -8720,6 +8777,38 @@ mod tests {
             "Screen Recording 2026-10-25 023000 (2).mp4"
         );
         assert_eq!(std::fs::read(&clip).unwrap(), b"first clip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C3 (a): a pinned capture's PNG auto-save hands the pin the very bytes it writes,
+    /// once, so the pin encodes nothing of its own; a JPEG save hands it nothing (the pin
+    /// then encodes its PNG itself).
+    #[test]
+    fn a_pinned_png_save_gives_the_pin_its_bytes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-pin-png-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let picture = Arc::new(filled(5, 3, [10, 200, 30, 255]));
+        let pin = PinId(4);
+        let job = |format| {
+            let name = file_name(Kind::Screenshot, local_now(), extension(format));
+            pinned_save_job(9, Arc::clone(&picture), dir.clone(), name, format, pin)
+        };
+        let mut given = Vec::new();
+        let outcome = save(&job(ImageFormat::Png), |to, png| given.push((to, png)));
+        let SaveOutcome::Saved(path) = outcome else {
+            panic!("not saved: {outcome:?}");
+        };
+        assert_eq!(given.len(), 1, "one PNG, handed over once");
+        assert_eq!(given[0].0, pin);
+        assert_eq!(*given[0].1, std::fs::read(&path).unwrap());
+        let jpg = job(ImageFormat::Jpg);
+        assert_eq!(jpg.pin, None);
+        assert!(matches!(
+            save(&jpg, |_, _| panic!("a JPEG is no pin's PNG")),
+            SaveOutcome::Saved(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

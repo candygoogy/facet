@@ -5,6 +5,8 @@
 // A test program: unwrapping is how it reports failure.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Arc;
+
 use snip_core::{PinEvent, PinManager, PinOptions};
 use snip_geometry::{Bitmap, Point, Rect, Size};
 use snip_render::{Backend, Renderer};
@@ -176,7 +178,7 @@ fn a_device_loss_rebuilds_pins_from_their_png() {
     let waiting = pins
         .pin_bitmap(&renderer, &picture, Point { x: 300, y: 60 })
         .unwrap();
-    pins.set_png(kept, snip_output::encode_png(&picture));
+    pins.set_png(kept, Arc::new(snip_output::encode_png(&picture)));
     pins.set_zoom(kept, 2.0);
     pins.set_opacity(kept, 60);
     let before = pins.rect(kept);
@@ -239,7 +241,7 @@ fn a_device_loss_does_not_revive_a_closing_pin() {
         .pin_bitmap(&renderer, &picture, Point { x: 100, y: 0 })
         .unwrap();
     for id in [kept, closing] {
-        pins.set_png(id, snip_output::encode_png(&picture));
+        pins.set_png(id, Arc::new(snip_output::encode_png(&picture)));
     }
     pins.take_events();
     pins.close(closing);
@@ -268,11 +270,14 @@ fn a_request_before_the_png_waits_for_it() {
     assert!(pins.wait_for_png(id, PinRequest::Copy));
     assert!(pins.wait_for_png(id, PinRequest::SaveAs));
     assert_eq!(
-        pins.set_png(id, snip_output::encode_png(&picture)),
+        pins.set_png(id, Arc::new(snip_output::encode_png(&picture))),
         Some(PinRequest::SaveAs)
     );
     // Done once.
-    assert_eq!(pins.set_png(id, snip_output::encode_png(&picture)), None);
+    assert_eq!(
+        pins.set_png(id, Arc::new(snip_output::encode_png(&picture))),
+        None
+    );
 
     pins.close(id);
     assert!(!pins.wait_for_png(id, PinRequest::Edit));
@@ -582,7 +587,7 @@ fn a_closed_pin_comes_back_as_it_was() {
     let id = pins
         .pin_bitmap(&renderer, &picture, Point { x: 50, y: 60 })
         .unwrap();
-    pins.set_png(id, snip_output::encode_png(&picture));
+    pins.set_png(id, Arc::new(snip_output::encode_png(&picture)));
     pins.set_zoom(id, 2.0);
     pins.set_opacity(id, 60);
     let before = pins.rect(id).unwrap();
