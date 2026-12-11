@@ -4921,12 +4921,15 @@ impl App {
             ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
         ));
         self.preview = None;
+        let format = self.settings.screenshots.format;
         let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
-        if self.notifier.is_some() {
+        // A saved PNG file stands for the kept capture: the clipboard's PNG (4 to 10 MB at
+        // 4K) is held only when no such file is coming.
+        let png_file = matches!(plan, FilePlan::AutoInto(_)) && format == ImageFormat::Png;
+        if self.notifier.is_some() && !png_file {
             last.clip_png = clip_png;
         }
         self.last = Some(last);
-        let format = self.settings.screenshots.format;
         let ask_where = matches!(plan, FilePlan::AskWhere);
         match plan {
             FilePlan::Nothing | FilePlan::AskWhere => {}
