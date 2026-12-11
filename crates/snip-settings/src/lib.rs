@@ -9,6 +9,7 @@ mod paths;
 mod schema;
 mod shortcut;
 mod write;
+mod writer;
 
 pub use paths::{data_dir, legacy_data_dir, legacy_settings_dir, settings_file};
 pub use schema::{
@@ -19,3 +20,4 @@ pub use schema::{
 };
 pub use shortcut::{Key, Shortcut, ShortcutError};
 pub use write::{Edit, WriteError, edits_between, write_values};
+pub use writer::Writer;
