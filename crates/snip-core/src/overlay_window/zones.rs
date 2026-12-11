@@ -169,6 +169,10 @@ pub(super) struct ZoneHover {
     /// A press with nothing lit, where a click leaves a standing selection: the zone under
     /// it, never shown; a release before the press is a drag takes it.
     unseen: Option<Rect>,
+    /// Where the pointer was as the overlay opened, until it first leaves it: with
+    /// [`ZonesLight::Settled`] nothing lights before that. `None` once it has moved (or
+    /// when not known).
+    opened_at: Option<Point>,
 }
 
 /// Room made at the session's start in [`ZoneHover`]'s buffers: levels of a chain, windows
@@ -178,6 +182,14 @@ const OCCLUDERS_ROOM: usize = 64;
 const OCCLUDE_CACHE_ROOM: usize = 128;
 
 impl ZoneHover {
+    /// A session's hover, the pointer at `at` as the overlay opens.
+    pub(super) fn opened(at: Option<Point>) -> ZoneHover {
+        ZoneHover {
+            opened_at: at,
+            ..ZoneHover::default()
+        }
+    }
+
     /// Makes room in the hover's buffers once, as the session begins (after the first
     /// frame), so the first hover frames allocate nothing either.
     fn reserve(&mut self) {
@@ -362,7 +374,7 @@ impl State {
         if s.selection.windows().is_empty() {
             src.request_windows();
         }
-        self.refresh_zone();
+        self.zones_came();
     }
 
     /// The session ends: the provider drops what it gathered.
@@ -376,15 +388,31 @@ impl State {
         s.zones.invalidate_occlude_cache();
     }
 
-    /// A worker finished something ([`WM_OVERLAY_ZONES`]): the hover is tested again.
+    /// A worker finished something ([`WM_OVERLAY_ZONES`]): the hover is tested again
+    /// ([`State::zones_came`]).
     pub(super) fn take_zones(&mut self) {
         let changed = self.zone_source.as_mut().is_some_and(|src| src.poll());
         if changed {
             if let Some(s) = &mut self.session {
                 s.zones.invalidate_occlude_cache();
             }
-            self.refresh_zone();
+            self.zones_came();
         }
+    }
+
+    /// Zones came in, the provider's or the window list: with [`ZonesLight::Settled`],
+    /// nothing changes under a lit zone (its chain stays too; the next move picks with what
+    /// came in), and only a pointer that has settled gets its first light by them. With
+    /// [`ZonesLight::Always`], the hover is tested again.
+    fn zones_came(&mut self) {
+        let lit = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.selection.zone().is_some());
+        if self.zones_light == ZonesLight::Settled && lit {
+            return;
+        }
+        self.refresh_zone();
     }
 
     /// Lights the zone under `p` with no button held, or none; true when that changed what
@@ -415,6 +443,14 @@ impl State {
         };
         if !s.zones.began {
             return false;
+        }
+        // Nothing lights before the pointer's first move in the capture (a move message at
+        // the place it opened at is none).
+        if let Some(at) = s.zones.opened_at {
+            if at == p {
+                return false;
+            }
+            s.zones.opened_at = None;
         }
         s.zones.pace.sample(p, scale, now);
         let settled = s.zones.pace.shown();
@@ -689,13 +725,21 @@ impl State {
         s.zones.level.pick(&s.zones.chain).map(|z| z.rect)
     }
 
-    /// Tests the hover again where the pointer last was (a tree came in, Ctrl went down or
-    /// up), and paints when that changed what shows.
+    /// Tests the hover again where the pointer last was, with no move (zones came in,
+    /// Ctrl went down or up), and paints when that changed what shows. With
+    /// [`ZonesLight::Settled`] the pace takes no sample: a zone lights only where the
+    /// pointer has settled since it moved, and one that may not show goes.
     pub(super) fn refresh_zone(&mut self) {
-        let Some(p) = self.session.as_ref().and_then(|s| s.last_pointer) else {
-            return;
+        let Some(s) = &self.session else { return };
+        let Some(p) = s.last_pointer else { return };
+        let changed = if self.zones_light == ZonesLight::Always || s.press.is_some() {
+            self.hover_zone(p)
+        } else {
+            let settled = s.zones.opened_at.is_none() && s.zones.pace.shown();
+            let zone = self.settled_zone(p, settled);
+            self.light_zone(zone, p, Instant::now())
         };
-        if self.hover_zone(p) {
+        if changed {
             self.redraw();
         }
     }

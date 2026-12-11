@@ -15,6 +15,8 @@ struct FakeZones {
     trees: HashMap<u64, ZoneTree>,
     /// The shell's desktop windows among `windows`.
     desktop: Vec<u64>,
+    /// A tree a worker delivers at the next poll.
+    later: Option<(u64, ZoneTree)>,
 }
 
 impl ZoneProvider for FakeZones {
@@ -29,7 +31,10 @@ impl ZoneProvider for FakeZones {
     }
     fn request(&mut self, _id: u64, _window: Rect, _parts: bool) {}
     fn poll(&mut self) -> bool {
-        false
+        self.later
+            .take()
+            .map(|(id, tree)| self.trees.insert(id, tree))
+            .is_some()
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         self.trees.get(&id)
@@ -67,9 +72,18 @@ fn overlay_with(quick_markup: bool, setting: RectangleZones, magnetic: bool) -> 
 }
 
 /// [`overlay_with_zones`] with parts, zones lighting once the pointer settles (the
-/// default).
+/// default), opened with the pointer nowhere known.
 fn settled_overlay(quick_markup: bool) -> Overlay {
-    overlay_lit(
+    settled_overlay_at(quick_markup, || None)
+}
+
+/// [`settled_overlay`], opened with the pointer where `pointer` says.
+fn settled_overlay_at(quick_markup: bool, pointer: fn() -> Option<Point>) -> Overlay {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.state.borrow_mut().pointer_now = pointer;
+    zones_shown(
+        overlay,
+        layout,
         quick_markup,
         RectangleZones::Parts,
         false,
@@ -83,42 +97,24 @@ fn overlay_lit(
     magnetic: bool,
     light: ZonesLight,
 ) -> Overlay {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    zones_shown(overlay, layout, quick_markup, setting, magnetic, light)
+}
+
+fn zones_shown(
+    mut overlay: Overlay,
+    layout: Layout,
+    quick_markup: bool,
+    setting: RectangleZones,
+    magnetic: bool,
+    light: ZonesLight,
+) -> Overlay {
     overlay.set_magnetic_edges(magnetic);
     overlay.set_zones_light(light);
-    let zone = |rect, kind, control| Zone {
-        rect,
-        kind,
-        depth: 0,
-        control,
-    };
-    let tree = ZoneTree::new(
-        window(),
-        [
-            zone(pane(), ZoneKind::Child, 0),
-            // UIA_ButtonControlTypeId.
-            zone(button(), ZoneKind::Part, 50_000),
-        ],
-    );
     {
         let mut state = overlay.state.borrow_mut();
         state.rectangle_zones = setting;
-        state.zone_source = Some(Box::new(FakeZones {
-            windows: vec![
-                WindowInfo {
-                    id: 77,
-                    bounds: window(),
-                    title: "App".into(),
-                },
-                WindowInfo {
-                    id: DESKTOP,
-                    bounds: rect(0, 0, 1280, 720),
-                    title: "Program Manager".into(),
-                },
-            ],
-            trees: HashMap::from([(77, tree)]),
-            desktop: vec![DESKTOP],
-        }));
+        state.zone_source = Some(Box::new(app_zones(app_tree(true), None)));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
@@ -126,6 +122,46 @@ fn overlay_lit(
         .unwrap();
     settle_frames(&mut overlay);
     overlay
+}
+
+/// The app's tree: the window, the pane, and the button when `button`.
+fn app_tree(button: bool) -> ZoneTree {
+    let zone = |rect, kind, control| Zone {
+        rect,
+        kind,
+        depth: 0,
+        control,
+    };
+    let pane = zone(pane(), ZoneKind::Child, 0);
+    // UIA_ButtonControlTypeId.
+    let part = zone(self::button(), ZoneKind::Part, 50_000);
+    if button {
+        ZoneTree::new(window(), [pane, part])
+    } else {
+        ZoneTree::new(window(), [pane])
+    }
+}
+
+/// The stand-in's zones: the app (window 77) with `tree`, over the shell's desktop, and
+/// `later` delivered at the next poll.
+fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
+    FakeZones {
+        windows: vec![
+            WindowInfo {
+                id: 77,
+                bounds: window(),
+                title: "App".into(),
+            },
+            WindowInfo {
+                id: DESKTOP,
+                bounds: rect(0, 0, 1280, 720),
+                title: "Program Manager".into(),
+            },
+        ],
+        trees: HashMap::from([(77, tree)]),
+        desktop: vec![DESKTOP],
+        later: later.map(|t| (77, t)),
+    }
 }
 
 /// What the highlight lights.
@@ -413,6 +449,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             ],
             trees: HashMap::from([(99, front_tree), (77, back_tree)]),
             desktop: vec![DESKTOP],
+            later: None,
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -484,6 +521,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             ],
             trees: HashMap::from([(99, front_tree), (77, back_tree)]),
             desktop: vec![DESKTOP],
+            later: None,
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -584,6 +622,37 @@ fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_s
     plain.state.borrow_mut().on_move(ON_BUTTON, false);
     click_at(&mut plain, ON_BUTTON);
     assert!(plain.take_result().is_none());
+}
+
+#[test]
+fn zone_settled_changes_nothing_under_a_resting_pointer() {
+    let after = |o: &Overlay, ms: u64| {
+        o.state
+            .borrow_mut()
+            .on_loupe_timer(Instant::now() + Duration::from_millis(ms));
+    };
+    // Opened with the pointer on the button: nothing lights until it moves, a move message
+    // where it opened included.
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    // From here on the moves' own positions count, not a read of the pointer.
+    overlay.state.borrow_mut().pointer_now = || None;
+    after(&overlay, 1000);
+    assert_eq!(lit(&overlay), None, "nothing at the open");
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    after(&overlay, 1000);
+    assert_eq!(lit(&overlay), None, "no move yet");
+    // The button's part still on its way: the pane lights once the pointer rests.
+    overlay.state.borrow_mut().zone_source =
+        Some(Box::new(app_zones(app_tree(false), Some(app_tree(true)))));
+    overlay.state.borrow_mut().on_move(at(251, 230), false);
+    after(&overlay, 1000);
+    assert_eq!(lit(&overlay), Some(pane()));
+    // The part comes in under the resting pointer: nothing changes; the next move picks
+    // with it.
+    overlay.state.borrow_mut().take_zones();
+    assert_eq!(lit(&overlay), Some(pane()), "nothing changes at rest");
+    overlay.state.borrow_mut().on_move(at(252, 230), false);
+    assert_eq!(lit(&overlay), Some(button()));
 }
 
 /// The cost of one hover move over zones, as the move handler pays it (the clock read

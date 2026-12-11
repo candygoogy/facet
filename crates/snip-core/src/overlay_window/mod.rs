@@ -4035,7 +4035,7 @@ impl State {
             access: AccessKeys::default(),
             lens: LensMotion::new(self.lens_zoom, animating),
             magnetic,
-            zones: ZoneHover::default(),
+            zones: ZoneHover::opened(cursor),
             loupe_pace: loupe::Pace::default(),
             ctrl: loupe::CtrlHold::opened(ctrl_at_open, Instant::now()),
             nudged_until: None,
