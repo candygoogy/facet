@@ -3598,6 +3598,9 @@ impl State {
     ) -> Result<(), WinError> {
         let started = Instant::now();
         self.show_steps = None;
+        // An earlier session's switch still on the helper thread is not this one's: its
+        // answer is dropped, and the watch does not wait for it.
+        self.foreground_pending = None;
         let full_screen_app = self.full_screen_next.take();
         // Opened by the colour picker's key: no dim, no entrance; the picker replaces the
         // capture bar before the first frame.
@@ -4825,6 +4828,15 @@ impl State {
             );
             return;
         }
+        // Only a focused session takes the foreground: over a full-screen program it would
+        // minimise it.
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.activation != Activation::Focused)
+        {
+            return;
+        }
         let had_focus = (self.take_foreground)(p.target.0 as isize);
         if had_focus {
             (self.free_clip)();
@@ -4832,7 +4844,7 @@ impl State {
         let test_mode = self.test_mode;
         if let Some(s) = self.session.as_mut() {
             s.had_focus |= had_focus;
-            if !had_focus && !test_mode && s.activation == Activation::Focused {
+            if !had_focus && !test_mode {
                 arm_shell_check(s, p.target);
             }
         }
