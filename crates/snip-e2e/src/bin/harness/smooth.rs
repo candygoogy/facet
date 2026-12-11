@@ -46,7 +46,15 @@
 //!   snip presenting across it at the input's pace (`Pacing::excuse_input_stall`): a stall
 //!   is one of the harness's `SendInput` calls taking over 1 ms. On the PC this was built on
 //!   such calls came in bursts every ~4 s (2026-11-29), with the compositor skipping a
-//!   refresh at the same moment; each move counts as sent when its call returned.
+//!   refresh at the same moment; each move counts as sent when its call returned. Where
+//!   the trace covers nothing (a pin's moves, the editor: `Kind::traced`), such a late
+//!   frame is not counted when the gap is no longer than the stall plus a refresh
+//!   (`Pacing::excuse_untraced_stall`), and is listed "(not counted: PC stall, no trace)".
+//! - In the zones sweeps, a late frame is not counted when the trace shows snip presenting
+//!   nothing between its last present before the gap and the one ending it, and that one
+//!   came within 2 ms of the pointer crossing a window's edge (`Pacing::excuse_nothing_due`):
+//!   the highlight's glide had landed and nothing changed until the pointer left. Listed
+//!   "(not counted: nothing to show)".
 //!
 //! A gap closed by a frame that merged N presents (Desktop Duplication's
 //! `AccumulatedFrames`) counts as N gaps of a Nth each: Windows showed every one of those
@@ -77,8 +85,10 @@
 //! fast; the first changed frame after it settles is the light, due the lens's rest dwell
 //! (130 ms) after the last move, or its slow dwell (110 ms) after the pointer first reads
 //! slow by the lens's measure (path over the last 32 ms under 250 DIP/s,
-//! [`slowed_at`]). The delay passes within one refresh plus [`SETTLE_TOL_MS`] either way;
-//! the light's own frames are judged as any burst's.
+//! [`slowed_at`]). The delay passes from the dwell to two refreshes plus [`SETTLE_TOL_MS`]
+//! after it ([`settle_window`]): the dwell's timer fires at its deadline, and the display
+//! path (present, composition, scan-out, up to a refresh's wait) follows; the report gives
+//! the excess over the dwell. The light's own frames are judged as any burst's.
 //!
 //! Every overlay opens focused, as in real use: the pattern's small focus window holds the
 //! foreground (see the harness's `main.rs`), so snip does not take the pattern for a
@@ -134,7 +144,7 @@ const ZONES_SLOW_DIP_S: f64 = 250.0;
 const ZONES_SLOW_SPAN_MS: f64 = 32.0;
 const ZONES_DWELL_MS: f64 = 110.0;
 const ZONES_REST_MS: f64 = 130.0;
-/// What the light's delay may be off by beyond one refresh, either way (ms).
+/// What the light's delay may exceed the dwell by beyond two refreshes (ms).
 const SETTLE_TOL_MS: f64 = 3.0;
 /// The line snip logs once the Text extractor's scan is in, `words=false` when it found none.
 const EXTRACTED: &[&str] = &["overlay: text extractor's scan done"];
@@ -314,6 +324,14 @@ impl Kind {
                 | Kind::RegionSecondDrag
                 | Kind::Freeform
         )
+    }
+
+    /// Whether snip's frame trace covers what the scenario measures: not a pin's moves
+    /// (the compositor's) nor the editor's frames, which only the overlay traces. Late
+    /// frames in a stall of the PC are judged without the trace there
+    /// ([`an::Pacing::excuse_untraced_stall`]).
+    fn traced(self) -> bool {
+        !matches!(self, Kind::PinDrag | Kind::PinZoom | Kind::EditorPen)
     }
 }
 
@@ -719,6 +737,23 @@ fn note_input(clock: &Qpc, out: &mut Outcome, played: &Played, paced: bool) {
         .collect();
 }
 
+/// When the pointer, moving along a row from x `start` through the windows `parts`,
+/// crossed the edge of one: the time of each of `moves` (time, x, y) where the window
+/// under it changed.
+fn crossings(parts: &[Rect], start: i32, moves: &[(i64, i32, i32)]) -> Vec<i64> {
+    let under = |x: i32| parts.iter().position(|r| x >= r.left && x < r.right);
+    let mut last = under(start);
+    let mut out = Vec::new();
+    for &(t, x, _) in moves {
+        let now = under(x);
+        if now != last {
+            out.push(t);
+            last = now;
+        }
+    }
+    out
+}
+
 /// Puts the pointer at `at` and lets the picture settle.
 fn place(at: (i32, i32), settle_ms: u64) {
     sys::move_to(at.0, at.1);
@@ -901,6 +936,10 @@ struct Outcome {
     moves: Vec<i64>,
     /// The moves' `SendInput` calls over [`STALL_MS`]: when each began and returned (ticks).
     stalls: Vec<(i64, i64)>,
+    /// When the pointer crossed the edge of one of the pattern's windows (ticks; the zones
+    /// sweeps): a highlight that has landed shows nothing new until then
+    /// ([`an::Pacing::excuse_nothing_due`]).
+    crossings: Vec<i64>,
     judge: Judge,
     notes: Vec<String>,
     error: Option<String>,
@@ -928,6 +967,7 @@ impl Outcome {
             motion: Vec::new(),
             moves: Vec::new(),
             stalls: Vec::new(),
+            crossings: Vec::new(),
             judge: Judge::Bursts,
             notes: Vec::new(),
             error: None,
@@ -1773,8 +1813,9 @@ impl Run<'_> {
                 let b = (last.right + geo.px(60.0), y);
                 place(a, 300);
                 self.begin(out, job(ctx, geo, None))?;
-                play(clock, a, &[Step::Move(b, speed)], sc.rate);
+                let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
+                out.crossings = crossings(&geo.parts, a.0, &played.moves);
             }
             Kind::ZonesSettle => {
                 // From where the overlay opened (nothing lights before the first move) to
@@ -1989,6 +2030,8 @@ struct Series {
     moves: Vec<f64>,
     /// The harness's `SendInput` calls over [`STALL_MS`]: start and return, ms.
     stalls: Vec<(f64, f64)>,
+    /// When the pointer crossed a window's edge, ms (zones sweeps; empty for the others).
+    crossings: Vec<f64>,
     quiet: f64,
 }
 
@@ -2029,6 +2072,7 @@ impl Series {
             windows,
             moves: o.moves.iter().map(|&q| ms(q)).collect(),
             stalls: o.stalls.iter().map(|&(a, b)| (ms(a), ms(b))).collect(),
+            crossings: o.crossings.iter().map(|&q| ms(q)).collect(),
             quiet,
         }
     }
@@ -2104,11 +2148,24 @@ fn context_lines(
                 format!("{missed} missed")
             };
             let trace_says = if pacing.on_time_at.contains(&i) {
-                "; recorder only, Facet's frames on time (not counted)"
+                "; recorder only, Facet's frames on time (not counted)".to_owned()
             } else if pacing.stalled_at.contains(&i) {
                 "; in a stall of the PC (SendInput over 1 ms), Facet kept its pace (not counted)"
+                    .to_owned()
+            } else if pacing.stalled_untraced_at.contains(&i) {
+                let (st, e) = an::stall_span(&s.stalls, (s.times[i - 1], s.times[i]), refresh)
+                    .unwrap_or_default();
+                format!(
+                    "; in a SendInput stall ({:.1} ms from {st:.1}) (not counted: PC stall, no \
+                     trace)",
+                    e - st
+                )
+            } else if pacing.idle_at.contains(&i) {
+                "; Facet presented nothing until the pointer crossed a window's edge (not \
+                 counted: nothing to show)"
+                    .to_owned()
             } else {
-                ""
+                String::new()
             };
             let ctx = an::frame_context(&s.times, &s.merged, &s.changed, edges, i);
             let mut counted = String::new();
@@ -2169,6 +2226,13 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
     pacing.excuse_confirmed_on_time(times, windows, &s.moves, &chains, refresh);
     // And one in a stall of the PC itself (the harness's input stalled), snip on its pace.
     pacing.excuse_input_stall(times, windows, &s.moves, &s.stalls, &chains, refresh);
+    // Where the trace covers nothing (pins, the editor): a late frame no longer than the
+    // PC's stall it lies in plus a refresh.
+    if !o.scenario.kind.traced() {
+        pacing.excuse_untraced_stall(times, &s.stalls, refresh);
+    }
+    // And a quiet spell of the zones' highlight: landed, nothing due until the pointer left.
+    pacing.excuse_nothing_due(times, &s.crossings, &chains, refresh);
     // The edge each frame's probe row shows, where the scenario reads one.
     let edges: Option<Vec<Option<i32>>> = match &o.judge {
         Judge::Bursts | Judge::Settle { .. } => None,
@@ -2211,20 +2275,22 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
                     "{lit_fast} frames changed while the pointer travelled at {SETTLE_FAST} px/s"
                 ));
             }
-            let tol = refresh + SETTLE_TOL_MS;
             match (settled, light) {
                 (None, _) => reasons.push("the pointer never read slow".to_owned()),
                 (Some(_), None) => reasons.push("no zone lit after the pointer settled".to_owned()),
-                (Some((at, expected, what)), Some(lit)) => {
+                (Some((at, dwell, what)), Some(lit)) => {
                     let delay = lit - at;
+                    let (lo, hi) = settle_window(dwell, refresh);
                     details.push(format!(
-                        "zone lit {delay:.1} ms after the pointer's {what} (expected \
-                         {expected:.0} ms +/- {tol:.1})"
+                        "zone lit {delay:.1} ms after the pointer's {what}, {:+.1} ms over the \
+                         {dwell:.0} ms dwell (expected {lo:.1} to {hi:.1})",
+                        delay - dwell
                     ));
-                    if (delay - expected).abs() > tol {
+                    if !(lo..=hi).contains(&delay) {
                         reasons.push(format!(
-                            "zone lit {delay:.1} ms after the pointer's {what}, not \
-                             {expected:.0} +/- {tol:.1} ms"
+                            "zone lit {delay:.1} ms after the pointer's {what} ({:+.1} ms over \
+                             the dwell), not {lo:.1} to {hi:.1} ms",
+                            delay - dwell
                         ));
                     }
                 }
@@ -2342,8 +2408,26 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
     }
     if pacing.stalled > 0 {
         details.push(format!(
-            "{} late frames fell in a stall of the PC (one of the harness's SendInput calls              took over 1 ms) while Facet's frame trace shows it presenting at its pace: not              counted",
+            "{} late frames fell in a stall of the PC (one of the harness's SendInput calls \
+             took over 1 ms) while Facet's frame trace shows it presenting at its pace: not \
+             counted",
             pacing.stalled
+        ));
+    }
+    if pacing.stalled_untraced > 0 {
+        details.push(format!(
+            "{} late frames fell in a stall of the PC (SendInput calls over 1 ms), no longer \
+             than the stall plus an interval, where Facet's frame trace does not reach: not \
+             counted",
+            pacing.stalled_untraced
+        ));
+    }
+    if pacing.idle > 0 {
+        details.push(format!(
+            "{} late frames ended a spell in which Facet's frame trace shows nothing due, its \
+             next present within {:.0} ms of the pointer crossing a window's edge: not counted",
+            pacing.idle,
+            an::CROSSING_NEAR_MS
         ));
     }
     if !o.trace.is_empty() {
@@ -2468,6 +2552,14 @@ fn slowed_at(moves: &[(f64, i32, i32)], span: f64, limit: f64) -> Option<f64> {
         })
         .find(|&(t, speed)| t - t0 >= span && speed < limit)
         .map(|(t, _)| t)
+}
+
+/// When the zone's light may show, ms after the pointer settled, for a lens `dwell` (ms)
+/// at `refresh` (ms): from the dwell to two refreshes plus [`SETTLE_TOL_MS`] after it. The
+/// timer fires at the deadline; the frame it paints then waits for a refresh, the
+/// compositor and scan-out (at 240 Hz: 130 to 141.3 ms at rest, 110 to 121.3 ms slow).
+fn settle_window(dwell: f64, refresh: f64) -> (f64, f64) {
+    (dwell, dwell + 2.0 * refresh + SETTLE_TOL_MS)
 }
 
 /// The frames of a `zones settle` scenario (present times in ms, and whether each changed
@@ -3014,7 +3106,15 @@ fn report(
          Facet's presents shown exactly as many refreshes after the one before as their \
          present times lie apart (rounded, at least 1), none further apart than the input \
          allows (k below), on every swap chain with a traced frame within 8 intervals of it \
-         (recorder only, Facet's frames on time); so is one in a stall of the PC itself (one          of the harness's SendInput calls took over 1 ms from an interval before the gap to          its end) where the trace shows Facet's presents across it no further apart than the          input allows plus half an interval. The trace covers every frame the overlay \
+         (recorder only, Facet's frames on time); so is one in a stall of the PC itself (one \
+         of the harness's SendInput calls took over 1 ms from an interval before the gap to \
+         its end) where the trace shows Facet's presents across it no further apart than the \
+         input allows plus half an interval, or, in the pin and editor scenarios the trace \
+         does not cover, where the gap is no longer than the stall (first call's start to \
+         last call's return) plus an interval (PC stall, no trace); so is one in the zones \
+         sweeps where the trace shows no present between the last one before the gap and \
+         the one ending it, that one within 2 ms of the pointer crossing a window's edge \
+         (nothing to show: the highlight had landed). The trace covers every frame the overlay \
          presents (drags of the selection, markup strokes, presses on controls, and with \
          no button held: hover blends, the colour picker's moves, the highlight), not a \
          pin's moves, which the compositor makes; where it has no frame near a gap, or its statistics there are not to be \
@@ -3395,6 +3495,17 @@ mod tests {
             settle(&times, &early, (0.0, fast_end)),
             (1, Some(times[10]))
         );
+        // The light's window at 240 Hz: the screen's 139.5 and 118.6 ms pass; before the
+        // dwell, or past two refreshes and 3 ms after it, fails.
+        let r = 1000.0 / 240.0;
+        let ok = |delay: f64, dwell: f64| {
+            let (lo, hi) = settle_window(dwell, r);
+            (lo..=hi).contains(&delay)
+        };
+        assert!(ok(139.5, ZONES_REST_MS) && ok(118.6, ZONES_DWELL_MS));
+        assert!(ok(130.0, ZONES_REST_MS) && ok(141.3, ZONES_REST_MS));
+        assert!(!ok(129.0, ZONES_REST_MS) && !ok(141.5, ZONES_REST_MS));
+        assert!(!ok(108.0, ZONES_DWELL_MS) && !ok(121.5, ZONES_DWELL_MS));
     }
 
     #[test]
@@ -3417,6 +3528,7 @@ mod tests {
             windows: vec![(0.0, 1e9)],
             moves: Vec::new(),
             stalls: Vec::new(),
+            crossings: Vec::new(),
             quiet: 50.0,
             times,
         };
