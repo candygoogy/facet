@@ -610,11 +610,11 @@ impl State {
                     }
                 };
                 let painting = Instant::now();
-                // Every frame while a button is held on the overlay, whatever it drags.
-                if trace_on && let Some(press) = s.press {
+                // Every frame, whatever a held button drags, and with none held.
+                if trace_on {
                     traced = Some(TraceRow {
                         paint_start_qpc: vblank_guard::qpc_now(),
-                        kind: trace_kind(press),
+                        kind: s.press.map_or(TraceKind::Free, trace_kind),
                         ..TraceRow::default()
                     });
                 }
@@ -1021,7 +1021,7 @@ impl State {
                 }
                 crate::turn_watch::reset();
             }
-            // A drag of the selection's frame, and any frame traced (while a button is held).
+            // A drag of the selection's frame, and any frame traced.
             let drag = drag_frame.zip(s.drag.as_mut());
             // During any drag the vblank guard acts on (a selection's or a markup stroke's:
             // [`State::frame_driven`]), its clock learns from each frame presented.

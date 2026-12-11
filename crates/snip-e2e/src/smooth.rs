@@ -1188,6 +1188,9 @@ pub enum TraceKind {
     Markup,
     /// Any other press on the overlay: the capture bar, a QR chip.
     Other,
+    /// No button held: a hover blend, a move of the colour picker, the highlight, an
+    /// animation (traced since 2026-12-11).
+    Free,
 }
 
 impl TraceKind {
@@ -1197,6 +1200,7 @@ impl TraceKind {
             "select" => Some(TraceKind::Select),
             "markup" => Some(TraceKind::Markup),
             "other" => Some(TraceKind::Other),
+            "free" => Some(TraceKind::Free),
             _ => None,
         }
     }
@@ -1479,16 +1483,7 @@ fn chain_on_time(chain: &[TracedFrame], (a, b): (f64, f64), refresh: f64, steps:
     if hi < lo {
         return false;
     }
-    // The refresh each present was shown at, by its number; `None` where samples disagree.
-    let mut shown_at: std::collections::HashMap<u32, Option<i64>> =
-        std::collections::HashMap::new();
-    for s in chain.iter().filter_map(|f| f.shown) {
-        let r = i64::from(s.present_refresh_count);
-        let known = shown_at.entry(s.present_count).or_insert(Some(r));
-        if *known != Some(r) {
-            *known = None;
-        }
-    }
+    let shown_at = shown_refreshes(chain);
     // The traced presents in the swap chain's order: number, when it returned, and the
     // refresh it was shown at if known.
     let mut presents: Vec<(u32, f64, Option<i64>)> = chain
@@ -1517,6 +1512,67 @@ fn chain_on_time(chain: &[TracedFrame], (a, b): (f64, f64), refresh: f64, steps:
         let d = (((at1 - at0) / period).round() as i64).max(1);
         id1.wrapping_sub(id0) == 1 && d <= steps && r1 - r0 == d
     })
+}
+
+/// The refresh each present of `chain` was shown at, by its number, as its samples say;
+/// `None` where two samples disagree.
+fn shown_refreshes(chain: &[TracedFrame]) -> std::collections::HashMap<u32, Option<i64>> {
+    let mut shown_at = std::collections::HashMap::new();
+    for s in chain.iter().filter_map(|f| f.shown) {
+        let r = i64::from(s.present_refresh_count);
+        let known = shown_at.entry(s.present_count).or_insert(Some(r));
+        if *known != Some(r) {
+            *known = None;
+        }
+    }
+    shown_at
+}
+
+/// How far around a gap [`trace_context`] lists snip's presents, in refreshes: the one
+/// before and the one after, not the next.
+const CONTEXT_SPAN: f64 = 1.5;
+
+/// What snip's frame trace shows around the gap from `a` to `b` (ms), for the report's line
+/// on a late frame that counts: on each swap chain with a present from [`CONTEXT_SPAN`]
+/// refreshes before `a` to as many after `b`, those presents as `time rN`, when the present returned and
+/// the refresh it was shown at, counted from the first one shown (`r?`: no sample says).
+/// A present missing, or two a refresh apart shown two apart, tells snip's lateness from
+/// the compositor's. `None` when no chain has a present there.
+pub fn trace_context(
+    chains: &[Vec<TracedFrame>],
+    (a, b): (f64, f64),
+    refresh: f64,
+) -> Option<String> {
+    let (from, to) = (a - CONTEXT_SPAN * refresh, b + CONTEXT_SPAN * refresh);
+    let mut parts = Vec::new();
+    for (k, chain) in chains.iter().enumerate() {
+        let shown_at = shown_refreshes(chain);
+        let mut presents: Vec<(u32, f64)> = chain
+            .iter()
+            .filter_map(|f| f.present)
+            .filter(|p| p.1 >= from && p.1 <= to)
+            .collect();
+        presents.sort_by_key(|p| p.0);
+        presents.dedup_by_key(|p| p.0);
+        if presents.is_empty() {
+            continue;
+        }
+        let refreshes: Vec<Option<i64>> = presents
+            .iter()
+            .map(|p| shown_at.get(&p.0).copied().flatten())
+            .collect();
+        let base = refreshes.iter().flatten().min().copied();
+        let list: Vec<String> = presents
+            .iter()
+            .zip(&refreshes)
+            .map(|(p, r)| match (r, base) {
+                (Some(r), Some(base)) => format!("{:.1} r{}", p.1, r - base),
+                _ => format!("{:.1} r?", p.1),
+            })
+            .collect();
+        parts.push(format!("chain {k}: {}", list.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// The positions a pointer passes moving at a steady `speed` (pixels per second) from `a`
@@ -1648,6 +1704,37 @@ mod tests {
     }
 
     #[test]
+    fn a_counted_late_frame_lists_snips_presents_around_it_and_the_refresh_each_showed_on() {
+        let p = trace_period();
+        // Frame 11's present shown a refresh late, as the synthetic trace makes it.
+        let chains = trace_chains(Drag {
+            late: Some(11),
+            ..Drag::default()
+        });
+        let at = |j: u32| {
+            chains[0][j as usize]
+                .present
+                .map(|x| x.1)
+                .unwrap_or_default()
+        };
+        let line = trace_context(&chains, (at(10), at(11)), p).unwrap_or_default();
+        // Frames 9 to 12, one present a refresh: frame 11's was never sampled shown (frame
+        // 12's overtook it), and frame 12's came two refreshes after frame 10's.
+        assert_eq!(
+            line,
+            format!(
+                "chain 0: {:.1} r0, {:.1} r1, {:.1} r?, {:.1} r3",
+                at(9),
+                at(10),
+                at(11),
+                at(12)
+            )
+        );
+        // Nothing traced near the gap: nothing to say.
+        assert_eq!(trace_context(&chains, (900.0, 905.0), p), None);
+    }
+
+    #[test]
     fn a_late_frame_in_a_stall_of_the_pc_is_not_counted_when_snip_kept_its_pace() {
         let p = trace_period();
         // Presents 1 ms after each refresh; `hole` leaves out the presents in that range.
@@ -1758,6 +1845,11 @@ mod tests {
         let mixed = with_kind(&old, |j| if j < 12 { "select" } else { "markup" });
         assert_eq!(chains_of(&mixed).len(), 1);
         assert!(snip_on_time(&chains_of(&mixed), gap, p, 1));
+        // Frames with no button held (a hover blend, the picker's moves) vouch alike.
+        let free = with_kind(&old, |j| if j < 12 { "free" } else { "select" });
+        assert_eq!(frame_trace(&free)[0].rows.len(), rows.len());
+        assert_eq!(chains_of(&free), chains_of(&old));
+        assert!(snip_on_time(&chains_of(&free), gap, p, 1));
         // A kind this reader does not know is left out: its gap is not vouched for.
         let unknown = with_kind(&old, |j| if j == 11 { "card" } else { "select" });
         assert_eq!(frame_trace(&unknown)[0].rows.len(), rows.len() - 1);
