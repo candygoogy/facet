@@ -80,6 +80,7 @@ pub(super) fn try_smart(
             let tail = Tail {
                 reader: &reader,
                 key: (key_time, key_sample),
+                head_frames: key - range.first,
                 last: range.last,
                 fps,
             };
@@ -94,6 +95,8 @@ struct Tail<'a> {
     reader: &'a IMFSourceReader,
     /// The key frame, already read: its time and sample.
     key: (Ticks, IMFSample),
+    /// Frames the head must have before it.
+    head_frames: u64,
     last: u64,
     fps: u8,
 }
@@ -151,11 +154,15 @@ fn join(
 
     let mut cur = following()?;
     let mut before = Ticks::MIN;
+    let mut written = 0u64;
     while let Some((at, sample)) = cur.take() {
-        if at <= before {
+        // In order, the head from the cut on and whole up to the key frame.
+        let whole_head = at != key_at || written == tail.head_frames;
+        if at <= before || (written == 0 && at != 0) || !whole_head {
             return Ok(false);
         }
         before = at;
+        written += 1;
         // SAFETY: plain getter on a live sample.
         let own = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
         let next = following()?;
