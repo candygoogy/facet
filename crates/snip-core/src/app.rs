@@ -4228,6 +4228,40 @@ impl App {
         let freeze_started = Instant::now();
         let warm_sessions = warm.as_ref().map_or(0, WarmDuplication::len);
         let defer_clean = should_defer_clean(check.as_ref());
+        // Without the prefix's sessions, after a quiet spell: the sessions are made now,
+        // after everything that changes the screen went (the last overlay, the toast, the
+        // menus), and the first frame is painted ahead while they wait for the compositor's
+        // first frame; the freeze then takes it from them ([`prefix_warm::cold_open_overlaps`]).
+        let overlap = prefix_warm::cold_open_overlaps(
+            prefix_warm::cold_enabled() && prefix_warm::enabled() && warm::enabled(),
+            warm.is_some(),
+            check.is_some(),
+            check
+                .as_ref()
+                .is_some_and(FullScreenCheck::is_full_screen_app),
+        ) && self.prefix_warm.on_prefix(Instant::now());
+        let mut cold_warm_ms = None;
+        let warm = if overlap {
+            let made = snip_win::monitors()
+                .ok()
+                .zip(overlay.device().ok())
+                .map(|(layout, device)| WarmDuplication::make(&device, &layout))
+                .filter(|w| !w.is_empty());
+            if made.is_some() {
+                cold_warm_ms = overlay
+                    .prefix_warm()
+                    .map_err(|why| debug!(why, "warm-up: first frame not painted at the freeze"))
+                    .ok();
+            }
+            made
+        } else {
+            warm
+        };
+        let cold_sessions = if overlap {
+            warm.as_ref().map_or(0, WarmDuplication::len)
+        } else {
+            0
+        };
         let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, defer_clean) {
             Ok(f) => f,
             Err(e) => {
@@ -4348,6 +4382,8 @@ impl App {
                 before_freeze_ms,
                 freeze_ms,
                 warm_sessions,
+                cold_sessions,
+                cold_warm_ms,
                 quns = quns.as_str(),
                 covers_monitor,
                 pointer_hidden,

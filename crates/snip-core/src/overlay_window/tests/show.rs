@@ -211,24 +211,22 @@ fn the_first_frame_goes_before_the_foreground_switch_unless_asked_otherwise() {
 
 /// A focused open whose first frame comes early shows its window without activation, as
 /// every other window, so the foreground switch comes after that frame; a frame after the
-/// switch, or `SNIP_SHOW_ACTIVATE=1`, activates it inside the show as before.
+/// switch (a shell surface in front, a deferred show, `SNIP_FIRST_FRAME=after`) activates
+/// it inside the show as before.
 #[test]
 fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {
-    let activates = |focus, early, show_activate| {
-        let flags = show_flags(focus, early, show_activate);
+    let activates = |focus, early| {
+        let flags = show_flags(focus, early);
         assert!(has(flags, SWP_SHOWWINDOW));
         !has(flags, SWP_NOACTIVATE)
     };
-    assert!(!activates(true, true, false));
-    assert!(activates(true, true, true));
-    assert!(activates(true, false, false));
-    assert!(!activates(false, true, true));
-    assert!(!activates(false, false, false));
-    assert!(switch_on(Some(" 1 ")) && switch_on(Some("On")) && switch_on(Some("true")));
-    assert!(!switch_on(None) && !switch_on(Some("0")) && !switch_on(Some("off")));
+    assert!(!activates(true, true));
+    assert!(activates(true, false));
+    assert!(!activates(false, true));
+    assert!(!activates(false, false));
 }
 
-/// With `SNIP_FG_THREAD=1` the switch after an early frame goes to the helper thread: the
+/// The switch after an early frame goes to the helper thread (unless `SNIP_FG_THREAD=0`): the
 /// watch leaves the overlay as it is until the answer, which finishes the switch on the UI
 /// thread (an older show's answer does nothing). A session that ended first gives the
 /// foreground back to the program it opened over; once the next session has shown, that
