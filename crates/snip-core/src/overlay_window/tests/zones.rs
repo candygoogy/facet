@@ -703,8 +703,9 @@ fn zone_settled_changes_nothing_under_a_resting_pointer() {
 
 /// The cost of one hover move over zones, as the move handler pays it (the clock read
 /// included): a zigzag across the window, the pane and the button, many rounds, the median
-/// printed; zones lighting under every move, then settled with the pointer travelling
-/// (500 DIP/s and more) and settled with it slow (125 DIP/s, lit once settled). Moves are
+/// printed, and a crawl over the pane's and the button's edge at 125 DIP/s; each with zones
+/// lighting under every move and settled (the zigzag travels, the crawl lights once
+/// settled). Moves are
 /// 8 ms apart on the pace's clock. A release build only: `cargo nextest run --release -p
 /// snip-core -E 'test(zones_bench_hover_per_move)' --run-ignored only --no-capture`.
 #[test]
@@ -723,19 +724,20 @@ fn zones_bench_hover_per_move() {
         })
         .collect();
     let runs = [
-        ("always", ZonesLight::Always, &zigzag),
-        ("settled, travelling", ZonesLight::Settled, &zigzag),
-        ("settled, slow", ZonesLight::Settled, &crawl),
+        ("always, zigzag", ZonesLight::Always, &zigzag),
+        ("settled, zigzag (travelling)", ZonesLight::Settled, &zigzag),
+        ("always, crawl", ZonesLight::Always, &crawl),
+        ("settled, crawl (slow, lit)", ZonesLight::Settled, &crawl),
     ];
     let reps = 25;
-    let mut medians = [Vec::new(), Vec::new(), Vec::new()];
+    let mut medians = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let overlays: Vec<Overlay> = runs
         .iter()
         .map(|(_, light, _)| overlay_lit(false, RectangleZones::Parts, false, *light))
         .collect();
     let t0 = Instant::now();
     let mut tick = 0u64;
-    // Interleaved rounds, so a busy moment of the PC falls on all three alike.
+    // Interleaved rounds, so a busy moment of the PC falls on all of them alike.
     for _ in 0..41 {
         for (k, (_, _, path)) in runs.iter().enumerate() {
             let mut state = overlays[k].state.borrow_mut();
