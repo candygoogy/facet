@@ -801,12 +801,12 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
         },
     ];
     overlay.show(frozen, windows, Mode::Window, true).unwrap();
-    overlay.state.borrow_mut().hover_latch = HoverLatch::Always;
     marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
     overlay.state.borrow_mut().paint().unwrap();
+    overlay.state.borrow_mut().hover_watch = Some(leaving_watch());
     // Not while the dim rises: frames then go at their signal.
     assert!(!overlay.state.borrow().hover_latches());
     end_fades(&mut overlay);
@@ -854,9 +854,9 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
     }
 }
 
-/// By default (`SNIP_HOVER_LATCH` unset) a frame of the highlight's flight is held for the
-/// late latch only while the pointer, at its speed, may leave the lit window before the
-/// refresh after next: the frame that may show the new target. `0` holds none, `1` all.
+/// A frame of the highlight's flight is held for the late latch only while the pointer, at
+/// its speed, may leave the lit window before the refresh after next: the frame that may
+/// show the new target.
 #[test]
 fn hover_latch_holds_only_frames_the_pointer_may_change_the_target_before() {
     use crate::pointer_watch::PointerWatch;
@@ -885,7 +885,6 @@ fn hover_latch_holds_only_frames_the_pointer_may_change_the_target_before() {
     let mut state = overlay.state.borrow_mut();
     let shown = state.session.as_ref().unwrap().highlight_shown;
     assert_eq!(shown, Some(Some(rect(0, 0, 480, 720))));
-    assert_eq!(state.hover_latch, HoverLatch::Ahead);
     // The pointer heads for the window's right edge at 4000 px a second, 40 px from it.
     let t0 = Instant::now();
     let mut fast = PointerWatch::new(at(400, 100), t0);
@@ -893,16 +892,60 @@ fn hover_latch_holds_only_frames_the_pointer_may_change_the_target_before() {
     // At 500 px a second it stays in the window for the next refreshes.
     let mut slow = PointerWatch::new(at(400, 100), t0);
     slow.message(at(405, 100), t0 + Duration::from_millis(10));
-    let latches = |state: &mut State, watch: PointerWatch, how: HoverLatch| {
+    let latches = |state: &mut State, watch: PointerWatch| {
         state.hover_watch = Some(watch);
-        state.hover_latch = how;
         state.latch_margin() == Some(HOVER_LATCH_MARGIN)
     };
-    assert!(latches(&mut state, fast, HoverLatch::Ahead));
-    assert!(!latches(&mut state, slow, HoverLatch::Ahead));
+    assert!(latches(&mut state, fast));
+    assert!(!latches(&mut state, slow));
     assert!(!state.latch_active());
-    assert!(latches(&mut state, slow, HoverLatch::Always));
-    assert!(!latches(&mut state, fast, HoverLatch::Never));
+}
+
+/// A bar's blend (a button the pointer crosses) shows time, not the pointer: while one
+/// runs, no frame is held for the hover latch; `SNIP_HOVER_UNLATCH_BARS=0` holds them as
+/// before.
+#[test]
+fn hover_latch_holds_no_frame_while_the_bars_animate() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let windows = vec![WindowInfo {
+        id: 1,
+        bounds: rect(0, 0, 480, 720),
+        title: "left".to_owned(),
+    }];
+    overlay.show(frozen, windows, Mode::Window, true).unwrap();
+    marks_draw_the_highlight(&overlay);
+    POINTER.with(|p| p.set(Some(at(100, 100))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    overlay.state.borrow_mut().on_move(at(100, 100), false);
+    overlay.state.borrow_mut().paint().unwrap();
+    end_fades(&mut overlay);
+    let mut state = overlay.state.borrow_mut();
+    state.hover_watch = Some(leaving_watch());
+    assert!(state.hover_latches());
+    {
+        let s = state.session.as_mut().unwrap();
+        let now = Instant::now();
+        s.motion.update(&s.bar, None, now);
+        s.bar.controls[0].state = ControlState::Hovered;
+        s.motion.update(&s.bar, None, now);
+        assert!(s.motion.running(now));
+    }
+    assert!(!state.hover_latches());
+    assert!(state.latch_margin().is_none());
+    state.hover_unlatch_bars = false;
+    assert!(state.hover_latches());
+}
+
+/// A pointer watch that leaves any window of these tests within [`HOVER_AHEAD`]: at 1000 px
+/// going right at 100 000 px a second. Its speed span starts ahead of the clock, so later
+/// moves keep that speed.
+fn leaving_watch() -> crate::pointer_watch::PointerWatch {
+    let t0 = Instant::now();
+    let mut watch = crate::pointer_watch::PointerWatch::new(at(0, 100), t0);
+    watch.message(at(1000, 100), t0 + Duration::from_millis(10));
+    watch
 }
 
 #[test]
@@ -925,13 +968,13 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     overlay
         .show(frozen, side_by_side, Mode::Window, true)
         .unwrap();
-    overlay.state.borrow_mut().hover_latch = HoverLatch::Always;
     marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
     overlay.state.borrow_mut().paint().unwrap();
     end_fades(&mut overlay);
+    overlay.state.borrow_mut().hover_watch = Some(leaving_watch());
     // Arm an active hover latch on window 0, as `on_frame` does when a frame signal arrives
     // during an ongoing hover-spring animation on the same window.
     {

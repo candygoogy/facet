@@ -244,14 +244,13 @@ pub(super) fn log_drag(drag: Option<DragFrames>, latch: &LateLatch) {
 /// others, by what had taken the signal); `by_clock` caught by reading the pointer at a
 /// compositor frame while it moved ([`State::watch_pointer`]), `by_message` by a move
 /// message; `delay_us_*` from the handling of the move (the message, or the clock's look)
-/// to the present call. Last, which frames of the flight between highlights are late
-/// latched (`hover_latch`: `never`, `ahead`, `always`, [`super::HOVER_LATCH_VAR`]) and how
-/// many of its frames were held for it (`hover_latched`).
+/// to the present call. Last, how many frames of the flight between highlights were held
+/// for the late latch (`hover_latched`).
 pub(super) fn log_highlight(
     frames: &DragFrames,
     whole: u32,
     timing: &HighlightTiming,
-    (hover_latch, hover_latched): (&str, u32),
+    hover_latched: u32,
 ) {
     if let Some(s) = frames.summary() {
         let t = timing.summary();
@@ -269,7 +268,6 @@ pub(super) fn log_highlight(
             delay_us_p50 = t.delay_us_p50,
             delay_us_p95 = t.delay_us_p95,
             delay_us_max = t.delay_us_max,
-            hover_latch,
             hover_latched,
             "overlay highlight"
         );

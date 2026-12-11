@@ -325,55 +325,20 @@ pub const FOCUS_BY_ACTIVATION_VAR: &str = "SNIP_FOCUS_BY_ACTIVATION";
 // on the screen (`xtask smooth`, `entrance moving`, 2026-12-11) 3 of 3 runs without a late
 // frame, against 2 of 3 before.
 
-/// Which frames of the highlight's flight (Window mode, Rectangle mode's zones) are late
-/// latched, painted [`HOVER_LATCH_MARGIN`] before the compositor's next frame
-/// ([`State::hover_latches`]): unset, only those the pointer may change the highlight's target
-/// before ([`HoverLatch::Ahead`]); `1` (`on`, `true`, `always`) every one; `0` (`off`,
-/// `false`) none. The user's screen session 7 (2026-12-11): every frame latched missed
-/// refreshes mid-flight (`zones hover`, `window sweep`: 1 to 8 late frames), none latched
-/// showed a new target 1 to 2 ms later (the frame slot was taken by a flight's frame when
-/// the pointer crossed). Read once, as the overlay is made. Removed after the user's screen
-/// check.
-pub const HOVER_LATCH_VAR: &str = "SNIP_HOVER_LATCH";
-
-/// How far ahead the pointer is looked for a new highlight target ([`HoverLatch::Ahead`]):
+/// How far ahead the pointer is looked for a new highlight target ([`State::hover_latches`]):
 /// up to the latched frame (one refresh, 4.2 ms at 240 Hz) and as far again for the
 /// pointer's changes of speed; 1.4 refreshes at 144 Hz.
 const HOVER_AHEAD: Duration = Duration::from_millis(10);
 
-/// Which frames of the highlight's flight are late latched ([`HOVER_LATCH_VAR`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HoverLatch {
-    /// None: each paints at its frame signal, as other animations do.
-    Never,
-    /// Those after which the pointer, at the speed it has, may leave the lit window or zone
-    /// within [`HOVER_AHEAD`]: the frame slot stays free until shortly before the refresh,
-    /// so a new target the pointer reaches meanwhile shows at that refresh. The others paint
-    /// at their frame signal.
-    Ahead,
-    /// Every one.
-    Always,
-}
-
-impl HoverLatch {
-    /// From [`HOVER_LATCH_VAR`]'s value.
-    fn parse(value: Option<&str>) -> HoverLatch {
-        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("0" | "off" | "false" | "never") => HoverLatch::Never,
-            Some("1" | "on" | "true" | "always") => HoverLatch::Always,
-            _ => HoverLatch::Ahead,
-        }
-    }
-
-    /// For the log.
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            HoverLatch::Never => "never",
-            HoverLatch::Ahead => "ahead",
-            HoverLatch::Always => "always",
-        }
-    }
-}
+/// While the bars animate (a button's hover or press blend, a morph, a fade), the hover
+/// latch holds no frame: those frames show time, not the pointer, so holding them for a
+/// newer pointer gains nothing, and the latched ones missed refreshes (`xtask smooth
+/// --only hover-bar`, 2026-12-11: a latched blend frame presented 2 ms late and shown a
+/// refresh late, or none presented for a refresh; 112 of the scenario's 226 frames were
+/// held). They paint at their frame signal, as every other animation does. This
+/// environment variable set to `0` (`off`, `false`) latches them as before; read once, as
+/// the overlay is made. Removed after the user's screen check.
+pub const HOVER_LATCH_BARS_VAR: &str = "SNIP_HOVER_UNLATCH_BARS";
 
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
@@ -2044,8 +2009,8 @@ struct State {
     fg_thread: bool,
     /// The helper's switch done, the activation gives the focus ([`FOCUS_BY_ACTIVATION_VAR`]).
     focus_by_activation: bool,
-    /// The highlight's flight is late latched ([`HOVER_LATCH_VAR`]).
-    hover_latch: HoverLatch,
+    /// The hover latch holds no frame while the bars animate ([`HOVER_LATCH_BARS_VAR`]).
+    hover_unlatch_bars: bool,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
     focus_now: fn() -> isize,
     /// Sets the keyboard focus on one of the overlay's windows (`SetFocus`; tests replace it).
@@ -2362,7 +2327,9 @@ impl Overlay {
             focus_by_activation: crate::warm::switch_on(
                 std::env::var(FOCUS_BY_ACTIVATION_VAR).ok().as_deref(),
             ),
-            hover_latch: HoverLatch::parse(std::env::var(HOVER_LATCH_VAR).ok().as_deref()),
+            hover_unlatch_bars: crate::warm::switch_on(
+                std::env::var(HOVER_LATCH_BARS_VAR).ok().as_deref(),
+            ),
             focus_now,
             set_focus,
             input_waiting,
@@ -5684,6 +5651,10 @@ impl State {
     /// first Window-mode highlight has been shown): highlight switches repaint a larger dirty
     /// area than ongoing spring ticks, so they must paint immediately with the full refresh
     /// interval of headroom rather than waiting until [`HOVER_LATCH_MARGIN`] before vblank.
+    /// Only frames after which the pointer may change the target within [`HOVER_AHEAD`]
+    /// ([`target_may_change`]): on the screen (session 10, 2026-12-11) that had no late frame
+    /// mid-flight, as latching none, and a faster window sweep; latching every one was worst.
+    /// Nor while the bars animate ([`HOVER_LATCH_BARS_VAR`]): their frames go at the signal.
     fn hover_latches(&self) -> bool {
         // Only once the pointer has moved: a frame held for a newer position of a still
         // pointer (as when the overlay appears under it and the highlight comes in) gains
@@ -5694,16 +5665,15 @@ impl State {
         let Some(watch) = self.hover_watch.as_ref().filter(|w| w.moved()) else {
             return false;
         };
-        self.hover_latch != HoverLatch::Never
-            && self.session.as_ref().is_some_and(|s| {
-                !matches!(s.stage, Stage::Entering { .. })
-                    && s.press.is_none()
-                    && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
-                    && !s.is_picker()
-                    && s.highlight_shown == Some(s.selection.hover_rect())
-                    && (self.hover_latch == HoverLatch::Always
-                        || target_may_change(s.selection.hover_rect(), watch))
-            })
+        self.session.as_ref().is_some_and(|s| {
+            !matches!(s.stage, Stage::Entering { .. })
+                && s.press.is_none()
+                && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
+                && !s.is_picker()
+                && s.highlight_shown == Some(s.selection.hover_rect())
+                && target_may_change(s.selection.hover_rect(), watch)
+                && !(self.hover_unlatch_bars && s.motion.running(Instant::now()))
+        })
     }
 
     /// Whether `Window::latch` may currently hold a frame until its timer fires.
