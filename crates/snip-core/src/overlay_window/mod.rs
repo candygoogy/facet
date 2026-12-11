@@ -83,6 +83,7 @@ mod cursor_trap;
 mod extractor;
 mod fade;
 mod hand_back;
+mod hug;
 mod keyboard;
 mod logging;
 mod loupe;
@@ -1594,6 +1595,9 @@ struct Session {
     /// (`mode != Mode::Window && !magnetic_edges`) and will be snapshotted lazily if the user
     /// switches to Window mode.
     windows_deferred: bool,
+    /// The answer of Window mode's look at what frameless popups show, while it runs
+    /// ([`Overlay::hug_later`]).
+    hug: Option<std::sync::mpsc::Receiver<snip_capture::Hugged>>,
     /// `Some(monitor)` when the overlay opened over a full-screen app/game (with the app's
     /// monitor rect if known); `None` on the normal desktop. Used to mark recordings started
     /// over that monitor with `quiet_game = true`.
@@ -2761,6 +2765,24 @@ impl Overlay {
             .iter()
             .map(|w| (w.hwnd.0 as isize, w.monitor.bounds))
             .collect()
+    }
+
+    /// Makes the windows for `layout` now when a show over it would make them first (another
+    /// layout, a device lost since, windows missing: [`State::needs_windows`]), so what is
+    /// lent to them ahead of the show ([`Overlay::windows_for`]) is lent to the windows that
+    /// show. Nothing while the overlay is open.
+    pub(crate) fn ready_windows(&mut self, layout: &Layout) -> Result<(), WinError> {
+        let ptr = self.state_ptr();
+        let mut state = self.state.borrow_mut();
+        let (stale, missing) = state.windows_unfit(layout);
+        if state.session.is_some() || !(stale || missing) {
+            return Ok(());
+        }
+        info!(
+            stale,
+            missing, "overlay: windows made again ahead of the show, for what is lent to them"
+        );
+        state.rebuild(layout.clone(), ptr)
     }
 
     /// Whether the overlay fades out after closing (see [`Overlay::end_exit`]).
@@ -4075,6 +4097,7 @@ impl State {
             cursor_trap: (activation == Activation::Unfocused).then(cursor_trap::CursorTrap::new),
             last_pointer: cursor,
             windows_deferred,
+            hug: None,
             full_screen_app,
             clock_boost: None,
         });
@@ -5989,6 +6012,10 @@ impl State {
             WM_OVERLAY_ZONES => {
                 self.entrance_pointer_first();
                 self.take_zones();
+                return Some(LRESULT(0));
+            }
+            hug::WM_OVERLAY_HUGGED => {
+                self.take_hug();
                 return Some(LRESULT(0));
             }
             WM_OVERLAY_FOREGROUND => {

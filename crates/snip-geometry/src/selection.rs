@@ -243,6 +243,33 @@ impl Selection {
         &self.windows
     }
 
+    /// Narrows the windows named in `narrowed` (by id) to what they show, as a look that
+    /// ended after the selection opened found it. In Window mode with nothing selected, the
+    /// window under the pointer is looked for again. True when what the selection draws
+    /// changed.
+    pub fn narrow_windows(&mut self, narrowed: &[(u64, Rect)]) -> bool {
+        let hovered = self.hover_window().map(|w| w.bounds);
+        let mut any = false;
+        for w in &mut self.windows {
+            if let Some(&(_, shown)) = narrowed.iter().find(|(id, _)| *id == w.id)
+                && w.bounds != shown
+            {
+                w.bounds = shown;
+                any = true;
+            }
+        }
+        if !any || self.mode != Mode::Window || !matches!(self.phase, Phase::Idle) {
+            return false;
+        }
+        let before = self.hover;
+        self.hover = self.pointer.and_then(|p| self.window_at(p));
+        let changed = self.hover != before || self.hover_window().map(|w| w.bounds) != hovered;
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
     /// Whether the drag under way counts: a rectangle or freeform shape drawn past the
     /// minimum size (a release now would select it), or a handle of the selection moved at
     /// least [`MIN_DRAG_PX`] either way. A click, or a smaller drag, does not count. The
@@ -1154,6 +1181,40 @@ mod tests {
         assert_eq!(s.on_pointer(Pointer::Move(p(601, 600))), Outcome::None);
         s.on_pointer(Pointer::Move(p(10, 10)));
         assert_eq!(s.hover_window().map(|w| w.title.as_str()), Some("A"));
+    }
+
+    /// A flyout's clear margin narrowed away after the selection opened: the pointer in the
+    /// margin finds the window under it; over the flyout's panel, the panel's bounds.
+    #[test]
+    fn windows_narrowed_later_are_hovered_by_what_they_show() {
+        let wins = vec![
+            WindowInfo {
+                id: 7,
+                bounds: r(100, 100, 600, 600),
+                title: "Flyout".into(),
+            },
+            WindowInfo {
+                id: 2,
+                bounds: r(0, 0, 3840, 2160),
+                title: "B".into(),
+            },
+        ];
+        let mut s = Selection::new(Mode::Window, one_monitor(), wins, HANDLE);
+        s.on_pointer(Pointer::Move(p(150, 150)));
+        assert_eq!(s.hover_window().map(|w| w.id), Some(7));
+        let revision = s.revision();
+        assert!(s.narrow_windows(&[(7, r(200, 200, 500, 500))]));
+        assert!(s.revision() > revision);
+        assert_eq!(s.hover_window().map(|w| w.id), Some(2), "in the margin");
+        s.on_pointer(Pointer::Move(p(300, 300)));
+        assert_eq!(
+            s.hover_window().map(|w| w.bounds),
+            Some(r(200, 200, 500, 500))
+        );
+        assert!(
+            !s.narrow_windows(&[(7, r(200, 200, 500, 500))]),
+            "nothing new"
+        );
     }
 
     #[test]

@@ -1015,16 +1015,42 @@ fn a_pins_chrome_stays_above_the_overlay_until_it_goes() {
     assert_eq!(owner(chrome), Some(pin));
     assert_eq!(above(pin), Some(chrome), "directly above its pin again");
 
-    // At the capture key's prefix, ahead: lent, and the hidden overlay raised with it.
+    // At the capture key's prefix the overlay's hidden windows go to the top
+    // (`Overlay::raise_ahead`), then the chromes are lent ahead: each stays where it is,
+    // directly above its pin, not above every topmost window while the prefix is held.
+    let raise = |h: HWND| {
+        // SAFETY: our window; plain values. A hidden window stays hidden.
+        unsafe {
+            SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .unwrap();
+    };
+    raise(overlay);
     let owners = [(overlay.0 as isize, rect(0, 0, 100, 100))];
     pins.lend_ahead(&owners);
     assert!(pins.lent_ahead());
     assert_eq!(owner(chrome), Some(overlay));
-    assert_eq!(above(overlay), Some(chrome));
-    // The capture follows: its open finds the chrome lent.
+    assert_eq!(above(pin), Some(chrome), "left where it was");
+    assert_ne!(above(overlay), Some(chrome));
+    // The capture follows: its open finds the chrome lent, and the show, raising the
+    // overlay already at the top, takes the chrome above it.
     pins.cover(&owners);
     assert!(pins.is_covered() && !pins.lent_ahead());
     assert_eq!(owner(chrome), Some(overlay));
+    raise(overlay);
+    assert_eq!(
+        above(overlay),
+        Some(chrome),
+        "above the overlay as it shows"
+    );
     pins.uncover();
     // No capture follows (Win+Shift starts other shortcuts too): undone.
     pins.lend_ahead(&owners);
@@ -1032,6 +1058,12 @@ fn a_pins_chrome_stays_above_the_overlay_until_it_goes() {
     assert!(!pins.is_covered());
     assert_eq!(owner(chrome), Some(pin));
     assert_eq!(above(pin), Some(chrome));
+    // The overlay's windows could not be made for the capture (nothing to lend to): the
+    // chromes lent ahead are their pins' again.
+    pins.lend_ahead(&owners);
+    pins.cover(&[]);
+    assert!(!pins.is_covered());
+    assert_eq!(owner(chrome), Some(pin));
     // SAFETY: our window, on this thread.
     unsafe { DestroyWindow(overlay) }.unwrap();
     assert!(!pins.take_failed());

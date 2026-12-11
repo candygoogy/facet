@@ -660,3 +660,88 @@ fn priorities_taken_at_the_prefix_go_to_the_show_or_back() {
     settle_frames(&mut overlay);
     assert_eq!(overlay.state.borrow().renderer.gpu_priority(), before);
 }
+
+/// After a monitor or device change the windows are made again ahead of the show
+/// ([`Overlay::ready_windows`]), so what Core lends before it (the pins' chromes, the toast,
+/// the card) goes to the windows that show, which the show then keeps.
+#[test]
+fn windows_made_ahead_for_a_new_layout_are_the_ones_that_show() {
+    let (mut overlay, _) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let new = Layout::new(vec![Monitor {
+        id: MonitorId(1),
+        bounds: rect(0, 0, 800, 600),
+        scale_percent: 100,
+        hdr: false,
+    }])
+    .unwrap();
+    assert!(
+        overlay.windows_for(&new).is_empty(),
+        "the old windows don't fit"
+    );
+    overlay.ready_windows(&new).unwrap();
+    let owners = overlay.windows_for(&new);
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[0].1, rect(0, 0, 800, 600));
+    let frozen = grey_frozen(&mut overlay, &new);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    assert!(overlay.is_open());
+    assert_eq!(
+        overlay.windows_for(&new),
+        owners,
+        "not made again by the show"
+    );
+    overlay.state.borrow_mut().close();
+}
+
+/// Window mode's look at what frameless popups show ends after the show (off the open's
+/// path): the popup it narrows is narrowed in the selection, and the pointer in its clear
+/// margin now finds the window under it.
+#[test]
+fn popups_narrowed_after_the_show_are_hovered_by_what_they_show() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let windows = vec![
+        WindowInfo {
+            id: 7,
+            bounds: rect(100, 100, 600, 600),
+            title: "Flyout".into(),
+        },
+        WindowInfo {
+            id: 8,
+            bounds: rect(0, 0, 1280, 720),
+            title: "Under".into(),
+        },
+    ];
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay.show(frozen, windows, Mode::Window, false).unwrap();
+    let hovered = |o: &Overlay| {
+        let state = o.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        s.selection.hover_window().map(|w| w.id)
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut state = overlay.state.borrow_mut();
+        let s = state.session.as_mut().unwrap();
+        s.selection
+            .on_pointer(Pointer::Move(Point { x: 150, y: 150 }));
+        s.hug = Some(rx);
+    }
+    assert_eq!(hovered(&overlay), Some(7));
+    tx.send(snip_capture::Hugged(vec![(7, rect(200, 200, 500, 500))]))
+        .unwrap();
+    overlay.state.borrow_mut().take_hug();
+    assert_eq!(hovered(&overlay), Some(8), "the pointer is in the margin");
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .hug
+            .is_none()
+    );
+    overlay.state.borrow_mut().close();
+}

@@ -28,9 +28,6 @@ use snip_render::{Image, PIN_HINT, PIN_THROUGH_TIP, Renderer, paint_capture};
 use snip_win::WinError;
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-};
 
 use window::{Note, Notes, PinWindow};
 
@@ -1148,9 +1145,14 @@ impl PinManager {
     /// so each chrome's window is lent to the overlay window of the monitor under its pin's
     /// middle (the first one otherwise), to stay above it and fade out there
     /// ([`PinManager::fade_covered`]) rather than vanish as the overlay shows. Call it right
-    /// before the overlay's windows show: a window call per pin, none without pins.
+    /// before the overlay's windows show: a window call per pin, none without pins. Without
+    /// `owners` nothing is lent, and chromes lent ahead ([`PinManager::lend_ahead`]) are
+    /// their pins' again.
     pub fn cover(&mut self, owners: &[(isize, Rect)]) {
         let Some(&(first, _)) = owners.first() else {
+            if self.lent_ahead() {
+                self.uncover();
+            }
             return;
         };
         let cover = self.cover.get_or_insert_with(|| Cover {
@@ -1190,9 +1192,11 @@ impl PinManager {
 
     /// The capture key's prefix is held (Win+Shift, 51 to 500 ms before S in real use): what
     /// [`PinManager::cover`] does as the overlay shows is done now, while its windows (which
-    /// live hidden between captures) are not shown: the chromes are lent to them, the
-    /// windows raised (hidden) to the top of the topmost windows with the chromes above, and
-    /// each chrome's fade made. The open then finds them all in place: a check per pin.
+    /// live hidden between captures) are not shown: the chromes are lent to them and each
+    /// chrome's fade made. The chromes stay where they are in the Z order (raising their new
+    /// owners now would take them above every topmost window for as long as the prefix is
+    /// held, over other pins and always-on-top windows); the show, which raises the overlay's
+    /// windows, takes them above it. The open then finds them lent: a check per pin.
     /// Undone by [`PinManager::uncover`] when no capture follows ([`PinManager::lent_ahead`]).
     pub fn lend_ahead(&mut self, owners: &[(isize, Rect)]) {
         if self.cover.as_ref().is_some_and(|c| !c.ahead) {
@@ -1203,20 +1207,6 @@ impl PinManager {
             return;
         };
         cover.ahead = true;
-        for &(owner, _) in owners {
-            // SAFETY: a window of this thread; plain values. A hidden window stays hidden.
-            let _ = unsafe {
-                SetWindowPos(
-                    HWND(owner as *mut core::ffi::c_void),
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-            };
-        }
         self.each_covered(|s| {
             if let Some(Err(e)) = s.chrome.borrow().as_ref().map(|c| c.layer.prepare_cover()) {
                 s.failed("its frame's fade", &e);
