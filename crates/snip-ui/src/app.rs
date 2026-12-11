@@ -13,7 +13,10 @@
 //!
 //! A new window stays cloaked until its first frame has been presented, then comes on the
 //! screen with Windows' open animation over that frame: no empty Mica window is ever seen
-//! (`SNIP_UI_SHOW_EARLY=1` shows it at once, as before 2026-12-11).
+//! (`SNIP_UI_SHOW_EARLY=1` shows it at once, as before 2026-12-11). It is hidden and
+//! uncloaked, and shown one compositor pass later, once DWM has taken the uncloak in: shown
+//! at once, it came on the screen without the animation (`SNIP_UI_REVEAL_WAIT=0` does that
+//! again, for an A/B).
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -50,6 +53,10 @@ pub const WARM_LINGER: Duration = Duration::from_secs(15);
 /// How long a new window held back for its first frame waits for it at most before it
 /// comes on the screen anyway (a frame that never comes must not leave it invisible).
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(250);
+/// How long such a window, hidden and uncloaked, waits at most for DWM's compositor pass
+/// before it is shown (a pass comes 4 to 17 ms later; one that does not come, nothing else
+/// changing on the screen, must not leave it hidden): two refreshes at 60 Hz.
+const SETTLE_CAP: Duration = Duration::from_millis(34);
 /// The variable that replaces [`LINGER`], in milliseconds.
 const LINGER_VAR: &str = "SNIP_UI_LINGER_MS";
 
@@ -289,6 +296,13 @@ fn warm_starts_headless() -> bool {
 /// frame (the behaviour before 2026-12-11), for an A/B of the open.
 fn shows_early() -> bool {
     std::env::var("SNIP_UI_SHOW_EARLY").is_ok_and(|v| v.trim() == "1")
+}
+
+/// `SNIP_UI_REVEAL_WAIT=0`: a window held back for its first frame is shown right after its
+/// uncloak, without waiting for DWM to take it in (the open of 2026-12-11, no animation), for
+/// an A/B of the open animation.
+fn reveal_waits() -> bool {
+    std::env::var("SNIP_UI_REVEAL_WAIT").map_or(true, |v| v.trim() != "0")
 }
 
 /// `SNIP_UI_LINGER_MS`, else [`LINGER`].
@@ -710,15 +724,32 @@ fn open_window(
                 // (no window handle) and if DWM refuses, the window shows as it is made.
                 if !early && hwnd(window).is_some_and(snip_win::cloak_window) {
                     shown.set(false);
-                    reveal_after_first_frame(window, cx, Rc::clone(&shown), |hwnd| {
-                        if let Some(hwnd) = hwnd {
-                            snip_win::reveal_window(hwnd);
-                            snip_win::bring_to_front(hwnd);
-                        }
-                        if measure::close_after().is_some() {
-                            out(&format!("revealed_unix_us={}", measure::unix_us()));
-                        }
+                    let settle: Option<Box<dyn FnOnce() + Send>> = reveal_waits().then(|| {
+                        Box::new(|| {
+                            snip_win::wait_for_composition();
+                        }) as Box<dyn FnOnce() + Send>
                     });
+                    let reveal = Reveal {
+                        uncover: Box::new(|hwnd| {
+                            if let Some(hwnd) = hwnd {
+                                snip_win::uncover_window(hwnd);
+                            }
+                            if measure::close_after().is_some() {
+                                out(&format!("uncovered_unix_us={}", measure::unix_us()));
+                            }
+                        }),
+                        settle,
+                        show: Box::new(|hwnd| {
+                            if let Some(hwnd) = hwnd {
+                                snip_win::show_uncovered(hwnd);
+                                snip_win::bring_to_front(hwnd);
+                            }
+                            if measure::close_after().is_some() {
+                                out(&format!("revealed_unix_us={}", measure::unix_us()));
+                            }
+                        }),
+                    };
+                    reveal_after_first_frame(window, cx, Rc::clone(&shown), reveal);
                 }
                 // Dark and light mode through GPUI too, for when the colour watch is missing.
                 window
@@ -774,38 +805,90 @@ fn open_window(
     })
 }
 
-/// Runs `reveal` (with the window's handle, outside any update of the program, since showing
-/// and activating a window sends it messages at once) right after the window's first frame
-/// has been presented, or [`FIRST_FRAME_WAIT`] after now if no frame comes; once, and sets
-/// `shown` then.
+/// How a window held back for its first frame comes on the screen, in three steps, each
+/// given the window's handle (none on GPUI's test platform).
+struct Reveal {
+    /// On the UI thread: hides the window and lifts its cloak (it stays off the screen).
+    uncover: Step,
+    /// Off the UI thread, between the two: waits until DWM has taken the uncover in (one
+    /// compositor pass). None: no wait.
+    settle: Option<Box<dyn FnOnce() + Send>>,
+    /// On the UI thread, last: shows and activates the window, unless it closed meanwhile.
+    show: Step,
+}
+
+/// A step of a [`Reveal`] on the UI thread, given the window's handle.
+type Step = Box<dyn FnOnce(Option<isize>)>;
+
+/// Runs `reveal` (outside any update of the program, since showing and activating a window
+/// sends it messages at once) right after the window's first frame has been presented, or
+/// [`FIRST_FRAME_WAIT`] after now if no frame comes; once, and sets `shown` as it shows.
 fn reveal_after_first_frame(
     window: &mut Window,
     cx: &mut App,
     shown: Rc<Cell<bool>>,
-    reveal: impl FnOnce(Option<isize>) + 'static,
+    reveal: Reveal,
 ) {
-    type Reveal = Box<dyn FnOnce(Option<isize>)>;
-    let pending: Rc<Cell<Option<Reveal>>> = Rc::new(Cell::new(Some(Box::new(reveal))));
-    let fire = Rc::new(move |cx: &mut AsyncWindowContext| {
-        let Some(reveal) = pending.take() else {
-            return;
-        };
-        shown.set(true);
-        let handle = cx.update(|window, _| hwnd(window)).ok().flatten();
-        reveal(handle);
-    });
-    let on_frame = Rc::clone(&fire);
+    let pending = Rc::new(Cell::new(Some(reveal)));
+    let (on_frame, on_frame_shown) = (Rc::clone(&pending), Rc::clone(&shown));
     // Next-frame callbacks run as the frame starts; the frame is drawn and presented in the
     // same turn right after, so the task spawned here runs once it is presented.
     window.on_next_frame(move |window, cx| {
-        window.spawn(cx, async move |cx| on_frame(cx)).detach();
+        window
+            .spawn(cx, async move |cx| {
+                run_reveal(&on_frame, on_frame_shown, cx).await;
+            })
+            .detach();
     });
     window
         .spawn(cx, async move |cx| {
             cx.background_executor().timer(FIRST_FRAME_WAIT).await;
-            fire(cx);
+            run_reveal(&pending, shown, cx).await;
         })
         .detach();
+}
+
+/// The steps of the [`Reveal`] in `pending`, if it has not run yet.
+async fn run_reveal(
+    pending: &Cell<Option<Reveal>>,
+    shown: Rc<Cell<bool>>,
+    cx: &mut AsyncWindowContext,
+) {
+    let Some(reveal) = pending.take() else {
+        return;
+    };
+    let handle = cx.update(|window, _| hwnd(window)).ok().flatten();
+    (reveal.uncover)(handle);
+    let show = Rc::new(Cell::new(Some(reveal.show)));
+    if let Some(settle) = reveal.settle {
+        // Shown anyway once the cap runs out; whichever comes first shows it.
+        let (capped, capped_shown) = (Rc::clone(&show), Rc::clone(&shown));
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(SETTLE_CAP).await;
+            show_revealed(&capped, &capped_shown, handle, cx);
+        })
+        .detach();
+        cx.background_executor()
+            .spawn(async move { settle() })
+            .await;
+    }
+    show_revealed(&show, &shown, handle, cx);
+}
+
+/// The [`Reveal`]'s last step, once, unless the window closed meanwhile.
+fn show_revealed(
+    show: &Cell<Option<Step>>,
+    shown: &Cell<bool>,
+    handle: Option<isize>,
+    cx: &mut AsyncWindowContext,
+) {
+    if cx.update(|_, _| ()).is_err() {
+        return;
+    }
+    if let Some(show) = show.take() {
+        shown.set(true);
+        show(handle);
+    }
 }
 
 /// The `HWND` of a GPUI window (none on GPUI's test platform).
@@ -986,36 +1069,56 @@ mod tests {
         assert_eq!(state(cx), (true, false, false), "kept for the window");
     }
 
-    /// Holds `window` back as a new window is ([`reveal_after_first_frame`]), counting the
-    /// reveals; the window's `shown` flag beside.
+    /// Holds `window` back as a new window is ([`reveal_after_first_frame`]), logging its
+    /// reveal's steps (one compositor pass waited when `wait`); the window's `shown` flag
+    /// beside.
     fn hold(
         cx: &mut TestAppContext,
         window: gpui::WindowHandle<Blank>,
-    ) -> (Rc<Cell<usize>>, Rc<Cell<bool>>) {
-        let reveals = Rc::new(Cell::new(0));
+        wait: bool,
+    ) -> (Arc<std::sync::Mutex<Vec<&'static str>>>, Rc<Cell<bool>>) {
+        let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let shown = Rc::new(Cell::new(false));
-        let (count, flag) = (Rc::clone(&reveals), Rc::clone(&shown));
+        let log = |step: &'static str| {
+            let steps = Arc::clone(&steps);
+            move || steps.lock().unwrap().push(step)
+        };
+        let (uncover, settle, show) = (log("uncover"), log("settle"), log("show"));
+        let flag = Rc::clone(&shown);
+        let reveal = Reveal {
+            uncover: Box::new(move |_| uncover()),
+            settle: wait.then(|| Box::new(settle) as Box<dyn FnOnce() + Send>),
+            show: Box::new(move |_| show()),
+        };
         window
             .update(cx, |_, window, cx| {
-                reveal_after_first_frame(window, cx, flag, move |_| count.set(count.get() + 1));
+                reveal_after_first_frame(window, cx, flag, reveal);
             })
             .unwrap();
-        (reveals, shown)
+        (steps, shown)
+    }
+
+    fn steps_of(steps: &std::sync::Mutex<Vec<&'static str>>) -> Vec<&'static str> {
+        steps.lock().unwrap().clone()
     }
 
     #[gpui::test]
     fn a_new_window_shows_only_after_its_first_frame(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Blank);
-        let (reveals, shown) = hold(cx, window);
+        let (steps, shown) = hold(cx, window, false);
         cx.run_until_parked();
-        assert_eq!(reveals.get(), 0, "no frame yet: still held back");
+        assert!(steps_of(&steps).is_empty(), "no frame yet: still held back");
         assert!(!shown.get());
 
         window
             .update(cx, |_, window, cx| window.simulate_next_frame(cx))
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(reveals.get(), 1, "shown once its first frame is out");
+        assert_eq!(
+            steps_of(&steps),
+            ["uncover", "show"],
+            "shown once its first frame is out"
+        );
         assert!(shown.get());
 
         cx.executor().advance_clock(FIRST_FRAME_WAIT);
@@ -1023,20 +1126,45 @@ mod tests {
             .update(cx, |_, window, cx| window.simulate_next_frame(cx))
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(reveals.get(), 1, "and only once");
+        assert_eq!(steps_of(&steps), ["uncover", "show"], "and only once");
+    }
+
+    /// Windows' open animation plays only for a show DWM sees after the uncloak: the show
+    /// waits for the compositor pass.
+    #[gpui::test]
+    fn a_held_back_window_is_shown_only_after_dwm_took_the_uncloak_in(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Blank);
+        let (steps, shown) = hold(cx, window, true);
+        window
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(steps_of(&steps), ["uncover", "settle", "show"]);
+        assert!(shown.get());
+        cx.executor().advance_clock(SETTLE_CAP);
+        cx.run_until_parked();
+        assert_eq!(
+            steps_of(&steps),
+            ["uncover", "settle", "show"],
+            "the cap shows nothing again"
+        );
     }
 
     #[gpui::test]
     fn a_window_whose_first_frame_never_comes_shows_anyway(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Blank);
-        let (reveals, shown) = hold(cx, window);
+        let (steps, shown) = hold(cx, window, false);
         cx.executor()
             .advance_clock(FIRST_FRAME_WAIT - Duration::from_millis(1));
         cx.run_until_parked();
-        assert_eq!(reveals.get(), 0);
+        assert!(steps_of(&steps).is_empty());
         cx.executor().advance_clock(Duration::from_millis(1));
         cx.run_until_parked();
-        assert_eq!(reveals.get(), 1, "the wait ran out: it shows");
+        assert_eq!(
+            steps_of(&steps),
+            ["uncover", "show"],
+            "the wait ran out: it shows"
+        );
         assert!(shown.get());
     }
 
