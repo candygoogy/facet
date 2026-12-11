@@ -48,20 +48,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR,
-    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, PostMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
-    WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WindowFromPoint,
+    GetCursorPos, GetForegroundWindow, GetQueueStatus, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, MA_NOACTIVATE, PostMessageW, QS_INPUT, RegisterClassExW, SET_WINDOW_POS_FLAGS,
+    SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -300,6 +300,16 @@ impl FirstFrame {
 /// The switch is removed after the user's hands-on check that Esc right after an open is
 /// never lost.
 pub const FG_THREAD_VAR: &str = "SNIP_FG_THREAD";
+
+/// During the entrance, a turn of the loop woken by a frame signal paints the overlay's
+/// animation frame (the highlight coming in, the bars' own) before the messages waiting,
+/// unless input waits ([`State::entrance_paints_first`]): those messages (the foreground
+/// switch's answer and the activation it brings, the bars' warm-up, zones coming in, the
+/// hidden-window scan, timers) only made that frame late, as they made a drag's frames late
+/// before [`paints_first`]. This environment variable set to `0` (`off`, `false`) handles
+/// them first as before; read once, as the overlay is made. Removed after the user's
+/// `xtask smooth` compares both.
+pub const ENTRANCE_FIRST_VAR: &str = "SNIP_ENTRANCE_FIRST";
 
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
@@ -1922,6 +1932,11 @@ struct State {
     /// After an early first frame the foreground is taken on a helper thread
     /// ([`FG_THREAD_VAR`]).
     fg_thread: bool,
+    /// The entrance's frames go before the messages waiting ([`ENTRANCE_FIRST_VAR`]).
+    entrance_first: bool,
+    /// Whether input (keys, buttons, moves, raw input) waits in this thread's queue (tests
+    /// replace it).
+    input_waiting: fn() -> bool,
     /// Hands a foreground switch to the helper thread
     /// ([`snip_win::take_foreground_on_helper`]; tests replace it).
     take_foreground_on_helper: fn(isize, u32, usize) -> bool,
@@ -2219,6 +2234,10 @@ impl Overlay {
             show_steps: None,
             first_frame: FirstFrame::from_env(),
             fg_thread: crate::warm::switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
+            entrance_first: crate::warm::switch_on(
+                std::env::var(ENTRANCE_FIRST_VAR).ok().as_deref(),
+            ),
+            input_waiting,
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
             foreground_pending: None,
             foreground_generation: 0,
@@ -3101,6 +3120,23 @@ impl Overlay {
     pub(crate) fn watching(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| s.watching())
     }
+
+    /// Whether a turn of the loop woken by a frame signal paints the entrance's frame
+    /// before the messages waiting ([`State::entrance_paints_first`]).
+    pub(crate) fn entrance_paints_first(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.entrance_paints_first())
+    }
+}
+
+/// Whether input (keys, buttons, moves, raw input) waits in this thread's queue: the high
+/// word of `GetQueueStatus` (the types in the queue now). The loop's waits use
+/// `MWMO_INPUTAVAILABLE`, so the "new input" state this call clears changes none of them.
+fn input_waiting() -> bool {
+    // SAFETY: a plain query of this thread's queue.
+    let status = unsafe { GetQueueStatus(QS_INPUT) };
+    status >> 16 != 0
 }
 
 /// Whether a turn of the loop paints its frame before the messages waiting: when a handle
@@ -6008,6 +6044,19 @@ impl State {
     /// Whether the pointer is read at the compositor's next frame ([`State::watch_pointer`]).
     fn watching(&self) -> bool {
         self.hover_watch.is_some() && self.hovering()
+    }
+
+    /// Whether the entrance's next frame goes before the messages waiting
+    /// ([`ENTRANCE_FIRST_VAR`]): the dim rises, a window needs a frame for an animation and
+    /// no input waits (input first, so its frame shows it, as at other times).
+    fn entrance_paints_first(&self) -> bool {
+        self.entrance_first
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }))
+            && self.windows.iter().any(|w| w.stale && w.image.is_some())
+            && !(self.input_waiting)()
     }
 
     /// At a compositor frame while the pointer moves in Window mode: reads where it is and,

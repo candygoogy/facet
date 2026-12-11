@@ -2821,7 +2821,7 @@ impl App {
             signalled.is_some(),
             self.overlay
                 .as_ref()
-                .is_some_and(|o| o.catches_up() || o.watching()),
+                .is_some_and(|o| o.catches_up() || o.watching() || o.entrance_paints_first()),
         );
         if first && let Some(overlay) = self.overlay.as_mut() {
             let turn = FrameTurn {
