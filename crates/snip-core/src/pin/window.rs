@@ -112,6 +112,8 @@ pub(super) struct PinState {
     pub(super) opacity: Cell<u8>,
     /// While the main button drags it.
     grab: Cell<Option<Drag>>,
+    /// The compositor's clock boosted while it is dragged ([`snip_render::ClockBoost`]).
+    drag_boost: Cell<Option<snip_render::ClockBoost>>,
     hovered: Cell<bool>,
     /// Wheel units gathered at 100 % (the zoom's detent, [`pin_zoom_wheel`]).
     zoom_held: Cell<i32>,
@@ -232,6 +234,7 @@ impl PinWindow {
             zoom: Cell::new(1.0),
             opacity: Cell::new(100),
             grab: Cell::new(None),
+            drag_boost: Cell::new(None),
             hovered: Cell::new(false),
             zoom_held: Cell::new(0),
             opacity_rest: Cell::new(0),
@@ -1497,6 +1500,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
 /// The drag ends; the place it ended at is news, and a pin picked up is put down: its
 /// shadow settles and the arrow comes back.
 fn end_drag(hwnd: HWND, s: &PinState) {
+    s.drag_boost.take();
     let Some(drag) = s.grab.take() else { return };
     if s.closing.get() {
         return;
@@ -1613,6 +1617,7 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
         }
         drag.lifted = true;
         s.grab.set(Some(drag));
+        s.drag_boost.set(snip_render::ClockBoost::start());
         set_cursor(IDC_SIZEALL);
         lift(s, true);
         s.commit("its lift");
