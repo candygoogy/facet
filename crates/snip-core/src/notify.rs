@@ -239,6 +239,55 @@ enum Held {
     Lost,
 }
 
+/// A kept capture's picture, as [`Kept::picture`] gives it.
+pub(crate) enum Picture {
+    /// The picture itself.
+    Whole(Arc<Bitmap>),
+    /// Only its PNG is kept: decoded on any thread.
+    Decode(Decode),
+}
+
+impl Picture {
+    /// The picture, decoded on this thread if need be.
+    pub(crate) fn get(self) -> Option<Arc<Bitmap>> {
+        match self {
+            Picture::Whole(p) => Some(p),
+            Picture::Decode(d) => d.run(),
+        }
+    }
+}
+
+/// A kept capture's PNG, to decode on any thread ([`Decode::run`]).
+pub(crate) struct Decode {
+    capture: u64,
+    from: Source,
+}
+
+enum Source {
+    Png(Arc<Vec<u8>>),
+    File(PathBuf),
+}
+
+impl Decode {
+    /// The picture decoded. `None` (logged) when it no longer decodes (its saved file was
+    /// deleted or changed into something else).
+    pub(crate) fn run(self) -> Option<Arc<Bitmap>> {
+        let decoded = match &self.from {
+            Source::Png(png) => snip_output::encode::decode_png(png),
+            Source::File(path) => std::fs::read(path)
+                .ok()
+                .and_then(|b| snip_output::encode::decode_png(&b)),
+        };
+        if decoded.is_none() {
+            warn!(
+                capture = self.capture,
+                "notification: its picture no longer decodes"
+            );
+        }
+        decoded.map(Arc::new)
+    }
+}
+
 /// A capture a click on its notification can still open.
 pub(crate) struct Kept {
     pub(crate) id: u64,
@@ -276,10 +325,10 @@ impl Kept {
         self
     }
 
-    /// The picture, decoded again when only its PNG is kept (waiting for that PNG if it is
-    /// still being made). `None` when it no longer decodes (its saved file was deleted or
-    /// changed into something else).
-    pub(crate) fn picture(&mut self) -> Option<Arc<Bitmap>> {
+    /// The picture, whole, or its PNG to decode again ([`Decode::run`], off Core's thread)
+    /// when only that is kept (waiting for the PNG if it is still being made). `None` when
+    /// none is left.
+    pub(crate) fn picture(&mut self) -> Option<Picture> {
         self.picture = match std::mem::replace(&mut self.picture, Held::Lost) {
             Held::Encoding(thread) => match thread.join() {
                 Ok(Ok(png)) => Held::Png(Arc::new(png)),
@@ -288,21 +337,22 @@ impl Kept {
             },
             other => other,
         };
-        let decoded = match &self.picture {
-            Held::Whole(p) => return Some(Arc::clone(p)),
-            Held::Png(png) => snip_output::encode::decode_png(png),
-            Held::File(path) => std::fs::read(path)
-                .ok()
-                .and_then(|b| snip_output::encode::decode_png(&b)),
-            Held::Encoding(_) | Held::Lost => None,
+        let from = match &self.picture {
+            Held::Whole(p) => return Some(Picture::Whole(Arc::clone(p))),
+            Held::Png(png) => Source::Png(Arc::clone(png)),
+            Held::File(path) => Source::File(path.clone()),
+            Held::Encoding(_) | Held::Lost => {
+                warn!(
+                    capture = self.id,
+                    "notification: its picture no longer decodes"
+                );
+                return None;
+            }
         };
-        if decoded.is_none() {
-            warn!(
-                capture = self.id,
-                "notification: its picture no longer decodes"
-            );
-        }
-        decoded.map(Arc::new)
+        Some(Picture::Decode(Decode {
+            capture: self.id,
+            from,
+        }))
     }
 
     /// Lets the whole picture go now that a newer capture is kept: the saved PNG file
@@ -1018,15 +1068,16 @@ mod tests {
         kept.keep(Kept::new(3, picture(9), None, true));
         assert!(!kept.get(2).unwrap().holds_whole());
 
-        let opened = kept.get_mut(1).unwrap().picture().unwrap();
+        let opened = kept.get_mut(1).unwrap().picture().unwrap().get().unwrap();
         assert!(*opened == *unsaved);
         // The PNG is made: nothing but this test holds the whole picture any more.
         assert_eq!(Arc::strong_count(&unsaved), 1);
-        let opened = kept.get_mut(2).unwrap().picture().unwrap();
+        let opened = kept.get_mut(2).unwrap().picture().unwrap().get().unwrap();
         assert!(*opened == *saved);
         assert_eq!(Arc::strong_count(&saved), 1);
         // A second click opens it again.
-        assert!(*kept.get_mut(1).unwrap().picture().unwrap() == *unsaved);
+        let again = kept.get_mut(1).unwrap().picture().unwrap().get().unwrap();
+        assert!(*again == *unsaved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1055,7 +1106,7 @@ mod tests {
             1,
             "the whole picture is let go"
         );
-        assert!(*older.picture().unwrap() == *picture);
+        assert!(*older.picture().unwrap().get().unwrap() == *picture);
     }
 
     #[test]

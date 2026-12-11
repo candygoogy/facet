@@ -5206,7 +5206,12 @@ impl App {
     fn queue_save(&mut self, capture: u64, target: SaveTarget, format: ImageFormat) {
         let bitmap = match self.last.as_ref().filter(|l| l.id == capture) {
             Some(last) => Arc::clone(&last.bitmap),
-            None => match self.kept.get_mut(capture).and_then(Kept::picture) {
+            None => match self
+                .kept
+                .get_mut(capture)
+                .and_then(Kept::picture)
+                .and_then(crate::notify::Picture::get)
+            {
                 Some(picture) => picture,
                 None => return,
             },
@@ -5492,14 +5497,44 @@ impl App {
                     return;
                 };
                 let file = kept.saved.clone();
-                // Windows shows its notifications on the primary monitor.
-                let near = primary_work_area().ok().map(|(r, _)| r);
-                if let Err(e) = self.open_editor(picture, file, near) {
-                    warn!("notification: cannot open the editor: {e}");
+                match picture {
+                    crate::notify::Picture::Whole(picture) => {
+                        self.open_notified_editor(picture, file);
+                    }
+                    // Only its PNG is kept: decoded off this thread, the editor opens when
+                    // it is.
+                    crate::notify::Picture::Decode(decode) => {
+                        let mb = self.mailbox.clone();
+                        let spawned = std::thread::Builder::new()
+                            .name("snip-notify-decode".into())
+                            .spawn(move || {
+                                let started = Instant::now();
+                                let Some(picture) = decode.run() else {
+                                    return;
+                                };
+                                let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                info!(capture, decode_ms, "notification: picture decoded");
+                                mb.send(Event::Call(Box::new(move |app: &mut App| {
+                                    app.open_notified_editor(picture, file);
+                                })));
+                            });
+                        if let Err(e) = spawned {
+                            warn!("notification: cannot decode the picture: {e}");
+                        }
+                    }
                 }
             }
             PreviewAction::SaveElsewhere => self.save_elsewhere(capture),
             PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
+        }
+    }
+
+    /// Opens an editor on a notification's `picture` (saved as `file` if it was), near the
+    /// notification: Windows shows those on the primary monitor.
+    fn open_notified_editor(&mut self, picture: Arc<Bitmap>, file: Option<PathBuf>) {
+        let near = primary_work_area().ok().map(|(r, _)| r);
+        if let Err(e) = self.open_editor(picture, file, near) {
+            warn!("notification: cannot open the editor: {e}");
         }
     }
 
