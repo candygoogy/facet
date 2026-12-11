@@ -719,17 +719,19 @@ impl Renderer {
                     .and_then(|()| dim_group.AddVisual(clip, false, None::<&IDCompositionVisual>))
                     .map_err(win("render: AddVisual"))?;
             }
-            match &picture {
-                Picture::Swap(swap) => root.SetContent(swap),
-                Picture::Surface(surface, _) => root.SetContent(surface),
+            let picture_content: windows::core::IUnknown = match &picture {
+                Picture::Swap(swap) => swap.cast(),
+                Picture::Surface(surface, _) => surface.cast(),
             }
-            .and_then(|()| marks.SetContent(&marks_swap))
-            .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
-            .and_then(|()| root.AddVisual(&highlight, false, None::<&IDCompositionVisual>))
-            .and_then(|()| root.AddVisual(&marks, false, None::<&IDCompositionVisual>))
-            .and_then(|()| target.SetRoot(&root))
-            .and_then(|()| device.Commit())
-            .map_err(win("render: DirectComposition setup"))?;
+            .map_err(win("render: the picture's content"))?;
+            root.SetContent(&picture_content)
+                .and_then(|()| marks.SetContent(&marks_swap))
+                .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
+                .and_then(|()| root.AddVisual(&highlight, false, None::<&IDCompositionVisual>))
+                .and_then(|()| root.AddVisual(&marks, false, None::<&IDCompositionVisual>))
+                .and_then(|()| target.SetRoot(&root))
+                .and_then(|()| device.Commit())
+                .map_err(win("render: DirectComposition setup"))?;
             let layers = Layers {
                 device,
                 _target: target,
@@ -751,6 +753,9 @@ impl Renderer {
                 highlight_effect,
                 highlight_scale,
                 window_size: size,
+                picture_content,
+                dim_set: RefCell::new(DimSet::Held(1.0)),
+                strip: RefCell::new(None),
             };
             (layers, picture)
         };
@@ -1500,6 +1505,41 @@ pub struct Layers {
     highlight_scale: IDCompositionScaleTransform,
     /// The window's client size when the layers were made.
     window_size: Size,
+    /// The root's content: the picture's surface or swap chain, which the edge strip
+    /// shows too.
+    picture_content: windows::core::IUnknown,
+    /// How the dim's opacity was last set, for the edge strip to follow.
+    dim_set: RefCell<DimSet>,
+    /// The edge strip, once made ([`Layers::make_strip`]).
+    strip: RefCell<Option<Strip>>,
+}
+
+/// How the dim's opacity was last set ([`Layers::dim_set`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DimSet {
+    /// Held at this opacity.
+    Held(f32),
+    /// Following `curve` from `begin` (the compositor's clock; `None`: from the first frame
+    /// that took the commit).
+    Fading {
+        /// The curve.
+        curve: CubicCurve,
+        /// When it began.
+        begin: Option<i64>,
+    },
+}
+
+/// A second window's view of the bottom row of a [`Layers`] window: the picture and the
+/// dim as they are there, for a window one row tall over that row ([`Layers::make_strip`]).
+struct Strip {
+    _target: IDCompositionTarget,
+    _root: IDCompositionVisual,
+    dim: IDCompositionVisual,
+    dim_effect: IDCompositionEffectGroup,
+    band_clips: [IDCompositionVisual; 4],
+    bands: [IDCompositionVisual; 4],
+    /// What its dim was last set to ([`Layers::mirror_strip`]).
+    mirrored: Option<DimSet>,
 }
 
 /// How the highlight's layer comes in ([`Layers::show_highlight`]): its opacity and its
@@ -1631,7 +1671,10 @@ impl Layers {
 
     /// The dim shows at `opacity` (0.0 to 1.0), held there, from the next commit.
     pub fn set_dim(&self, opacity: f32) -> Result<(), WinError> {
-        set_opacity(&self.dim, &self.dim_effect, opacity).map_err(win("render: Layers::set_dim"))
+        set_opacity(&self.dim, &self.dim_effect, opacity)
+            .map_err(win("render: Layers::set_dim"))?;
+        *self.dim_set.borrow_mut() = DimSet::Held(opacity);
+        Ok(())
     }
 
     /// The marks show at `opacity` (0.0 to 1.0), held there, from the next commit.
@@ -1651,8 +1694,11 @@ impl Layers {
     /// it shows later samples the curve that far in), then holds at its end. Nothing needs
     /// painting meanwhile. From the next commit.
     pub fn fade_dim(&self, curve: &CubicCurve) -> Result<(), WinError> {
-        self.fade(&self.dim, &self.dim_effect, curve, 0)
-            .map_err(win("render: Layers::fade_dim"))
+        let begin = self
+            .fade(&self.dim, &self.dim_effect, curve, 0)
+            .map_err(win("render: Layers::fade_dim"))?;
+        self.note_dim_fade(curve, begin);
+        Ok(())
     }
 
     /// As [`Layers::fade_dim`], the curve begun `frames_ago` compositor frames before now:
@@ -1661,8 +1707,144 @@ impl Layers {
     /// capture bar's first frame, as Snipping Tool's does, not a refresh or two after it
     /// (the curve's first steps are too faint to change a pixel).
     pub fn fade_dim_begun(&self, curve: &CubicCurve, frames_ago: u32) -> Result<(), WinError> {
-        self.fade(&self.dim, &self.dim_effect, curve, frames_ago)
-            .map_err(win("render: Layers::fade_dim_begun"))
+        let begin = self
+            .fade(&self.dim, &self.dim_effect, curve, frames_ago)
+            .map_err(win("render: Layers::fade_dim_begun"))?;
+        self.note_dim_fade(curve, begin);
+        Ok(())
+    }
+
+    fn note_dim_fade(&self, curve: &CubicCurve, begin: Option<i64>) {
+        *self.dim_set.borrow_mut() = DimSet::Fading {
+            curve: curve.clone(),
+            begin,
+        };
+    }
+
+    /// How the dim's opacity was last set: held, or the curve it follows and when it began.
+    pub fn dim_set(&self) -> DimSet {
+        self.dim_set.borrow().clone()
+    }
+
+    /// Makes, ahead and unseen, the edge strip: `hwnd`, a window one row of pixels tall
+    /// over this window's bottom row, shows that row as this window does (the picture, and
+    /// the dim once [`Layers::mirror_strip`] sets it). For a window that must stop
+    /// covering its monitor without its look changing: made a row shorter, the strip
+    /// shows the row it gave up. `hwnd` should have `WS_EX_NOREDIRECTIONBITMAP`.
+    pub fn make_strip(&self, hwnd: isize) -> Result<(), WinError> {
+        let make = || -> windows::core::Result<Strip> {
+            // SAFETY: plain calls on live objects of one device; `hwnd` is the caller's
+            // live window.
+            unsafe {
+                let target = self
+                    .device
+                    .CreateTargetForHwnd(HWND(hwnd as *mut c_void), true)?;
+                let visual = || self.device.CreateVisual();
+                let (root, dim) = (visual()?, visual()?);
+                let dim_effect = self.device.CreateEffectGroup()?;
+                let band_clips = [visual()?, visual()?, visual()?, visual()?];
+                let bands = [visual()?, visual()?, visual()?, visual()?];
+                if self.multiply {
+                    dim.cast::<IDCompositionVisual2>()?
+                        .SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY)?;
+                }
+                dim.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                dim.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+                for (clip, band) in band_clips.iter().zip(&bands) {
+                    clip.AddVisual(band, false, None::<&IDCompositionVisual>)?;
+                    dim.AddVisual(clip, false, None::<&IDCompositionVisual>)?;
+                }
+                // The window's bottom row at the strip's top.
+                root.SetOffsetY2(1.0 - self.window_size.h as f32)?;
+                root.SetContent(&self.picture_content)?;
+                root.AddVisual(&dim, false, None::<&IDCompositionVisual>)?;
+                target.SetRoot(&root)?;
+                self.device.Commit()?;
+                Ok(Strip {
+                    _target: target,
+                    _root: root,
+                    dim,
+                    dim_effect,
+                    band_clips,
+                    bands,
+                    mirrored: None,
+                })
+            }
+        };
+        let strip = make().map_err(win("render: Layers::make_strip"))?;
+        *self.strip.borrow_mut() = Some(strip);
+        Ok(())
+    }
+
+    /// The edge strip's dim shows what this window's dim shows now: the same bands, theme
+    /// and stretch, and its opacity held where it is or on the same curve from the same
+    /// moment, so the two fade as one. Committed at once. False without a strip.
+    pub fn mirror_strip(&self) -> Result<bool, WinError> {
+        let mut strip = self.strip.borrow_mut();
+        let Some(s) = strip.as_mut() else {
+            return Ok(false);
+        };
+        let surface = self.active_surface();
+        let monitor = self.monitor_size.get();
+        let shown = self.shown.get();
+        let dim_set = self.dim_set();
+        let mirror = || -> windows::core::Result<()> {
+            // SAFETY: plain calls on live objects of one device.
+            unsafe {
+                for ((clip, band), want) in s.band_clips.iter().zip(&s.bands).zip(shown) {
+                    match want {
+                        None => {
+                            band.SetContent(None::<&windows::core::IUnknown>)?;
+                            clip.SetClip(None::<&IDCompositionClip>)?;
+                        }
+                        Some(r) => {
+                            set_vignette_transform(band, monitor)?;
+                            band.SetContent(surface)?;
+                            clip.SetClip2(&D2D_RECT_F {
+                                left: r.left as f32,
+                                top: r.top as f32,
+                                right: r.right as f32,
+                                bottom: r.bottom as f32,
+                            })?;
+                        }
+                    }
+                }
+                match &dim_set {
+                    DimSet::Held(opacity) => set_opacity(&s.dim, &s.dim_effect, *opacity)?,
+                    DimSet::Fading { curve, begin } => {
+                        let animation = self.device.CreateAnimation()?;
+                        if let Some(begin) = begin {
+                            let _ = animation.SetAbsoluteBeginTime(*begin);
+                        }
+                        for p in &curve.pieces {
+                            animation.AddCubic(
+                                p.begin,
+                                p.constant,
+                                p.linear,
+                                p.quadratic,
+                                p.cubic,
+                            )?;
+                        }
+                        animation.End(curve.duration, curve.end)?;
+                        s.dim_effect.SetOpacity(&animation)?;
+                        s.dim.SetEffect(&s.dim_effect)?;
+                    }
+                }
+                self.device.Commit()
+            }
+        };
+        mirror().map_err(win("render: Layers::mirror_strip"))?;
+        s.mirrored = Some(dim_set);
+        Ok(true)
+    }
+
+    /// What the edge strip's dim was last set to ([`Layers::mirror_strip`]); `None` without
+    /// a strip or before.
+    pub fn strip_dim(&self) -> Option<DimSet> {
+        self.strip
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.mirrored.clone())
     }
 
     /// The marks' opacity follows `curve`, as [`Layers::fade_dim`] the dim's.
@@ -1679,13 +1861,14 @@ impl Layers {
         effect: &IDCompositionEffectGroup,
         curve: &CubicCurve,
         frames_ago: u32,
-    ) -> windows::core::Result<()> {
+    ) -> windows::core::Result<Option<i64>> {
         // SAFETY: plain calls on live objects of one device; the animation is copied by
         // SetOpacity, so it may go after.
         unsafe {
             let animation = self.device.CreateAnimation()?;
             // Without a begin time, the curve would start at the first frame that takes the
             // commit, a frame or so later than the caller's clock.
+            let mut began = None;
             if let Ok(stats) = self.device.GetFrameStatistics() {
                 let rate = stats.currentCompositionRate;
                 let begin = begin_time(
@@ -1694,14 +1877,15 @@ impl Layers {
                     (rate.Numerator, rate.Denominator),
                     frames_ago,
                 );
-                let _ = animation.SetAbsoluteBeginTime(begin);
+                began = animation.SetAbsoluteBeginTime(begin).ok().map(|()| begin);
             }
             for p in &curve.pieces {
                 animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
             }
             animation.End(curve.duration, curve.end)?;
             effect.SetOpacity(&animation)?;
-            visual.SetEffect(effect)
+            visual.SetEffect(effect)?;
+            Ok(began)
         }
     }
 
@@ -1739,6 +1923,7 @@ impl Layers {
     /// The highlight's opacity follows `curve`, as [`Layers::fade_marks`] the marks'.
     pub fn fade_highlight(&self, curve: &CubicCurve) -> Result<(), WinError> {
         self.fade(&self.highlight, &self.highlight_effect, curve, 0)
+            .map(|_| ())
             .map_err(win("render: Layers::fade_highlight"))
     }
 

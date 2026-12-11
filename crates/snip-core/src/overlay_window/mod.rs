@@ -699,6 +699,12 @@ struct Window {
     /// Last bounds applied to `hwnd` so subsequent `SetWindowPos` calls pass
     /// `SWP_NOMOVE | SWP_NOSIZE` when the window's geometry has not changed.
     placed: Option<Rect>,
+    /// A window one row tall over this one's bottom row, made ahead and hidden: shown at
+    /// the hand-back, when this one is made a row shorter, it shows that row as before
+    /// ([`snip_render::Layers::make_strip`]). `None` when it could not be made.
+    strip: Option<HWND>,
+    /// The strip is shown.
+    strip_shown: bool,
 }
 
 /// A late-latched frame of a drag, waiting for its time.
@@ -1917,6 +1923,9 @@ struct State {
     /// A confirm's fade waits for Core to deliver its result before the foreground is
     /// handed back ([`Overlay::hand_back_now`]).
     hand_back_due: bool,
+    /// The hand-back makes the fading windows a pixel shorter, so Windows no longer holds
+    /// the notification back for them (`SNIP_HANDBACK_SHRINK=0` does not, for the A/B).
+    hand_back_shrink: bool,
     /// Releases any active cursor clip rectangle ([`release_cursor_clip`]; tests replace it).
     free_clip: fn(),
     /// Called whenever an open session's [`Activation`] changes (`Unfocused` <-> `Focused`),
@@ -2245,6 +2254,7 @@ impl Overlay {
             hand_back: hand_back::hand_back,
             keep_foreground: hand_back::keep_from_env(),
             hand_back_due: false,
+            hand_back_shrink: hand_back::shrink_from_env(),
             free_clip: release_cursor_clip,
             on_activation_change: None,
             place: place_window,
@@ -3443,6 +3453,7 @@ impl State {
                 }
             };
             info!(multiply = stack.multiplies(), picture = ?kind, "overlay layers");
+            let strip = hand_back::make_strip(&stack, b);
             // SAFETY: `ptr` points to the state that owns this window (see `window_proc`).
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
             self.windows.push(Window {
@@ -3479,6 +3490,8 @@ impl State {
                 guard_look: None,
                 commit_pending: false,
                 placed: Some(b),
+                strip,
+                strip_shown: false,
             });
         }
         self.built_on = self.renderer.generation();
@@ -3520,9 +3533,15 @@ impl State {
                 picture,
                 marks,
                 stack,
+                strip,
                 ..
             } = w;
             drop(stack);
+            if let Some(strip) = strip {
+                // SAFETY: our own window, on its own thread; its composition target went
+                // with `stack`.
+                let _ = unsafe { DestroyWindow(strip) };
+            }
             drop(marks);
             drop(picture);
             self.uia.forget(hwnd);

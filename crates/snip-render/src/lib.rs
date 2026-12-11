@@ -145,7 +145,7 @@ pub use pin_chrome::{
 };
 pub use pin_layer::PinLayer;
 pub use renderer::{
-    Backend, CompositorClock, Dot, DotOpacity, HighlightEntrance, Image, Layers, MarksSet,
+    Backend, CompositorClock, DimSet, Dot, DotOpacity, HighlightEntrance, Image, Layers, MarksSet,
     PictureLayer, ReadBack, Renderer, SwapSample, Target, pulse_opacity,
 };
 

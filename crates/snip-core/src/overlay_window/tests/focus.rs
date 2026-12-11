@@ -907,6 +907,11 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
         static RESTORED: Cell<isize> = const { Cell::new(0) };
         static HANDED: RefCell<Option<(isize, Vec<isize>)>> = const { RefCell::new(None) };
         static HELPER_HANDS: Cell<bool> = const { Cell::new(true) };
+        static RESIZED: RefCell<Vec<(isize, Rect)>> = const { RefCell::new(Vec::new()) };
+    }
+    fn record_resize(hwnd: HWND, at: Rect, _flags: SET_WINDOW_POS_FLAGS) -> bool {
+        RESIZED.with(|r| r.borrow_mut().push((hwnd.0 as isize, at)));
+        true
     }
     fn current_fg() -> isize {
         FG.get()
@@ -936,6 +941,8 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             state.restore_foreground = record_restore;
             state.hand_back = record_hand_back;
             state.keep_foreground = keep;
+            state.hand_back_shrink = true;
+            state.place = record_resize;
         }
         FG.set(GAME);
         RESTORED.set(0);
@@ -952,6 +959,8 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             .unwrap();
         settle_frames(&mut overlay);
         let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
+        let bounds = rect(0, 0, 1280, 720);
+        RESIZED.take();
 
         overlay.state.borrow_mut().on_down(at(100, 100));
         overlay.state.borrow_mut().on_move(at(500, 400), true);
@@ -973,8 +982,35 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             None,
             "keep={keep}: nothing before the clipboard"
         );
-        // On the clipboard: Core says so.
+        assert_eq!(RESIZED.take(), vec![], "keep={keep}: nor a resize");
+        // On the clipboard: Core says so. The window is a pixel shorter, so Windows no
+        // longer takes it for a full-screen program, before the foreground goes back.
+        // The edge strip shows the row it gives up first, its dim on the window's.
         overlay.hand_back_now();
+        let strip = overlay.state.borrow().windows[0].strip.unwrap();
+        let shrunk = if keep {
+            vec![]
+        } else {
+            vec![
+                (strip.0 as isize, rect(0, 719, 1280, 720)),
+                (overlay_hwnd.0 as isize, rect(0, 0, 1280, 719)),
+            ]
+        };
+        assert_eq!(RESIZED.take(), shrunk, "keep={keep}");
+        {
+            let st = overlay.state.borrow();
+            let w = &st.windows[0];
+            assert_eq!(w.strip_shown, !keep, "keep={keep}");
+            if keep {
+                assert_eq!(w.stack.strip_dim(), None);
+            } else {
+                assert!(
+                    matches!(w.stack.dim_set(), snip_render::DimSet::Fading { .. }),
+                    "the dim fades out"
+                );
+                assert_eq!(w.stack.strip_dim(), Some(w.stack.dim_set()));
+            }
+        }
         let style = style_of();
         assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0, "keep={keep}");
         assert_eq!(
@@ -1011,6 +1047,15 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             "keep={keep} helper_hands={helper_hands}"
         );
         assert_eq!(HANDED.take(), None, "keep={keep}");
+        // The strip goes with the hide; the window is whole again once hidden, off the next
+        // show's way.
+        assert!(!overlay.state.borrow().windows[0].strip_shown);
+        let whole = if keep {
+            vec![]
+        } else {
+            vec![(overlay_hwnd.0 as isize, bounds)]
+        };
+        assert_eq!(RESIZED.take(), whole, "keep={keep}");
         // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
         let hidden_style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
         assert_eq!(hidden_style & WS_EX_TRANSPARENT.0 as isize, 0);
