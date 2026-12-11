@@ -4729,10 +4729,21 @@ impl State {
                 }
             }
             if now.crop != last.crop {
-                // The dim outside the crop changes over the whole picture.
-                let r = grow(outer_px(self.shown()), crop_marks_reach(self.scale));
-                under.push(r);
-                self.parts.push(r);
+                let reach = crop_marks_reach(self.scale);
+                match (now.crop, last.crop) {
+                    // A crop moved: its marks and the dim between where it was and is.
+                    (Some(a), Some(b)) => {
+                        let bands = crop_bands(a, b, reach);
+                        under.extend(bands);
+                        self.parts.extend(bands);
+                    }
+                    // The crop tool on or off: the dim over the whole picture.
+                    _ => {
+                        let r = grow(outer_px(self.shown()), reach);
+                        under.push(r);
+                        self.parts.push(r);
+                    }
+                }
             }
         } else {
             self.whole = true;
@@ -4987,9 +4998,20 @@ impl State {
             self.deferred = true;
         }
         // The canvas while a zoom glides or the crop tool's marks and dim come or go, and
-        // once more where they land.
+        // once more where they land. Round a crop of the whole picture with the view
+        // still, no dim shows: its marks only.
         if gliding || self.crop_motion.running(now) {
-            self.parts.push(self.canvas());
+            match self.crop_painted(Some(now)) {
+                Some((c, _))
+                    if !gliding
+                        && self.crop.or(self.crop_gone) == Some(self.full())
+                        && self.markup.doc.crop().is_none() =>
+                {
+                    self.parts
+                        .extend(crop_bands(c, c, crop_marks_reach(self.scale)));
+                }
+                _ => self.parts.push(self.canvas()),
+            }
             self.deferred = true;
         }
         // And for the bar that went, while it fades out and slides up.
@@ -5654,6 +5676,29 @@ fn cached_system_cursor(shape: PCWSTR) -> Option<HCURSOR> {
 /// [`snip_output::copy_image_then`].
 fn copy_image_now(b: Arc<Bitmap>, done: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
     snip_output::copy_image_then(b, done);
+}
+
+/// What to repaint round a crop rectangle that moves from `a` to `b` (window pixels), its
+/// marks reaching `reach` either way: four bands along its edges, from where each edge was
+/// to where it is, that hold both rectangles' marks and the dim that changes between them.
+/// They only touch, so [`merge`] keeps them apart (one that shrank to nothing is dropped).
+fn crop_bands(a: Rect, b: Rect, reach: i32) -> [Rect; 4] {
+    let span = |p: i32, q: i32| (p.min(q) - reach, p.max(q) + reach);
+    let (left, right) = (span(a.left, b.left), span(a.right, b.right));
+    let (top, bottom) = (span(a.top, b.top), span(a.bottom, b.bottom));
+    let across = |(t, b): (i32, i32)| Rect {
+        left: left.0,
+        top: t,
+        right: right.1,
+        bottom: b,
+    };
+    let down = |(l, r): (i32, i32)| Rect {
+        left: l,
+        top: top.1,
+        right: r,
+        bottom: bottom.0,
+    };
+    [across(top), across(bottom), down(left), down(right)]
 }
 
 /// `parts` with overlapping ones joined, at most eight (more are one bounding box).
@@ -7603,6 +7648,180 @@ mod tests {
         assert_eq!(s.crop_painted(Some(start)).map(|(_, l)| l), Some(None));
         s.end_crop(false);
         assert_eq!(s.crop_painted(Some(start)), None);
+    }
+
+    /// The crop tool's marks come in on the display's frames, each repainting round the
+    /// marks only (the view stays and no dim shows round a crop of the whole picture),
+    /// and once landed no more frames are asked for and they show in full.
+    #[test]
+    fn a_crop_motion_paints_round_its_marks_on_the_display_s_frames_until_it_lands() {
+        let e = animated_editor_with_text(true);
+        let mut s = e.state.borrow_mut();
+        s.paint_now().unwrap();
+        s.start_crop();
+        s.paint_now().unwrap();
+        assert!(s.crop_motion.running(Instant::now()));
+        assert!(s.deferred, "its next frame waits for the display");
+        let c = s.crop_on_screen().unwrap();
+        let bands = crop_bands(c, c, crop_marks_reach(s.scale));
+        assert!(bands.iter().all(|b| s.parts.contains(b)), "{:?}", s.parts);
+        assert!(!s.parts.contains(&s.canvas()), "not the whole canvas");
+        // Landed: the frame painted then shows the marks in full and asks for no other.
+        s.crop_motion = CropMotion::new(true);
+        s.crop_motion
+            .set(true, Instant::now() - Duration::from_secs(1));
+        s.paint_now().unwrap();
+        assert!(bands.iter().all(|b| !s.parts.contains(b)), "{:?}", s.parts);
+        assert_eq!(s.crop_painted(Some(Instant::now())), Some((c, None)));
+    }
+
+    /// Provisional timing (agent priority, a shared machine) of one frame of the crop
+    /// tool's motion, a crop drag and the view's glide on a 4K picture in a window of about
+    /// 4K: a frame's painting on the CPU, and the card's time a frame over twenty. Run with
+    /// `--run-ignored only --no-capture` in release; nothing is asserted.
+    #[test]
+    #[ignore = "timing only: prints numbers"]
+    fn time_a_crop_motion_frame() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        };
+        snip_win::set_dpi_awareness().unwrap();
+        let e = Editor::open_with(
+            pattern(3840, 2160),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                animations: Some(true),
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        let hwnd = e.state.borrow().hwnd;
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY: our own window, on its thread, with the state free.
+        unsafe { SetWindowPos(hwnd, None, 0, 0, 3840, 2100, flags) }.unwrap();
+        let mut s = e.state.borrow_mut();
+        let kept = rect(400, 300, 3000, 1800);
+        let ago = Duration::from_millis(40);
+        // Each case sets the state its frames paint, mid-motion.
+        type Case = (&'static str, fn(&mut State, Rect, Duration));
+        let cases: [Case; 6] = [
+            ("at rest, canvas repainted", |s, _, _| {
+                s.crop = None;
+                s.crop_gone = None;
+                s.crop_motion = CropMotion::new(true);
+                s.markup.doc.set_crop(None);
+                s.fit();
+            }),
+            ("crop comes in", |s, _, ago| {
+                s.markup.doc.set_crop(None);
+                s.crop = Some(s.full());
+                s.fit();
+                s.crop_motion = CropMotion::new(true);
+                s.crop_motion.set(true, Instant::now() - ago);
+            }),
+            ("crop comes in round an earlier crop", |s, kept, ago| {
+                s.markup.doc.set_crop(Some(kept));
+                s.crop = Some(kept);
+                s.fit();
+                s.crop_motion = CropMotion::new(true);
+                s.crop_motion.set(true, Instant::now() - ago);
+            }),
+            ("crop goes (applied)", |s, kept, ago| {
+                s.markup.doc.set_crop(Some(kept));
+                s.crop = None;
+                s.crop_gone = Some(kept);
+                s.fit();
+                s.crop_motion = CropMotion::new(true);
+                s.crop_motion
+                    .set(true, Instant::now() - Duration::from_secs(1));
+                s.crop_motion.set(false, Instant::now() - ago);
+            }),
+            ("crop dragged", |s, kept, _| {
+                s.markup.doc.set_crop(None);
+                s.crop_gone = None;
+                s.crop_motion = CropMotion::new(true);
+                let moved = Rect {
+                    right: kept.right - 7,
+                    bottom: kept.bottom - 5,
+                    ..kept
+                };
+                s.crop = Some(if s.crop == Some(kept) { moved } else { kept });
+                s.fit();
+                s.collect_changes();
+            }),
+            ("view glides", |s, _, ago| {
+                s.markup.doc.set_crop(None);
+                s.crop = None;
+                s.crop_gone = None;
+                s.crop_motion = CropMotion::new(true);
+                s.fit();
+                let from = (
+                    Zoom {
+                        factor: s.zoom.factor * 0.8,
+                    },
+                    PointF { x: 40.0, y: 30.0 },
+                );
+                s.zoom_glide = Some(ZoomGlide {
+                    from,
+                    since: Instant::now() - ago,
+                });
+            }),
+        ];
+        let mut times = vec![(Vec::new(), Vec::new()); cases.len()];
+        for _round in 0..15 {
+            for (i, (_, set)) in cases.iter().enumerate() {
+                set(&mut s, kept, ago);
+                // The frame before computes the parts the next ones paint.
+                s.paint_now().unwrap();
+                assert!(
+                    s.target
+                        .as_ref()
+                        .unwrap()
+                        .wait_for_gpu(Duration::from_secs(1))
+                );
+                set(&mut s, kept, ago);
+                if s.parts.is_empty() {
+                    let c = s.canvas();
+                    s.parts.push(c);
+                }
+                let parts = merge(&s.parts);
+                let landed = (s.zoom, s.pan);
+                if s.zoom_gliding(Instant::now()) {
+                    (s.zoom, s.pan) = s.shown_view_at(Instant::now());
+                }
+                // Twenty frames back to back, then the card's time for them: its own work
+                // per frame, not the wait for it to wake.
+                let mut t = s.target.take().unwrap();
+                let batch = Instant::now();
+                for _frame in 0..20 {
+                    let started = Instant::now();
+                    s.paint_into(&mut t, Some(&parts)).unwrap();
+                    times[i].0.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                assert!(t.wait_for_gpu(Duration::from_secs(5)));
+                times[i]
+                    .1
+                    .push(batch.elapsed().as_secs_f64() * 1000.0 / 20.0);
+                s.target = Some(t);
+                (s.zoom, s.pan) = landed;
+            }
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        println!("client {:?} at {} %", s.client, s.scale);
+        for ((name, _), (cpu, all)) in cases.iter().zip(&mut times) {
+            println!(
+                "{name}: CPU {:.3} ms (median of {}), card {:.3} ms a frame (median of {})",
+                median(cpu),
+                cpu.len(),
+                median(all),
+                all.len()
+            );
+        }
     }
 
     /// A Ctrl+wheel while a zoom glides starts from the zoom shown then, not from where

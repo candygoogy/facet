@@ -1281,8 +1281,21 @@ impl<'a> Painter<'a> {
     /// Dashes and gaps are rounded to whole pixels; for crisp dashes, `r` lies `width / 2`
     /// inside whole pixels.
     pub fn stroke_rect_dashed(&mut self, r: RectF, width: f32, dashes: Dashes, bgra: [u8; 4]) {
+        self.stroke_rect_dashed_faded(r, width, dashes, bgra, 1.0);
+    }
+
+    /// [`Painter::stroke_rect_dashed`] at `opacity` (0.0 to 1.0), through the cached
+    /// tile's own opacity: no layer and no tile per opacity while the outline fades.
+    pub(crate) fn stroke_rect_dashed_faded(
+        &mut self,
+        r: RectF,
+        width: f32,
+        dashes: Dashes,
+        bgra: [u8; 4],
+        opacity: f32,
+    ) {
         let o = r.grow(width / 2.0);
-        if width <= 0.0 || !self.visible(o) {
+        if width <= 0.0 || opacity <= 0.0 || !self.visible(o) {
             return;
         }
         let px = |v: f32| (v * width).round().max(0.0) as u32;
@@ -1344,11 +1357,13 @@ impl<'a> Painter<'a> {
             at.M31 = x;
             at.M32 = y;
             let res = &self.target.res;
-            // SAFETY: a plain value into a live brush of this device; drawing as in
-            // `fill_rect`.
+            // SAFETY: plain values into a live brush of this device; drawing as in
+            // `fill_rect`. The tiles are shared, so their opacity goes back to 1 after.
             unsafe {
                 brush.SetTransform(&at);
+                brush.SetOpacity(opacity.min(1.0));
                 res.ctx.FillRectangle(&rect(band), brush);
+                brush.SetOpacity(1.0);
             }
         }
     }
