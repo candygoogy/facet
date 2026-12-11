@@ -14,7 +14,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
@@ -31,6 +31,17 @@ const KEEP_VAR: &str = "SNIP_KEEP_FG";
 pub(super) fn keep_from_env() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     *KEEP.get_or_init(|| keeps(std::env::var(KEEP_VAR).ok().as_deref()))
+}
+
+/// The environment variable that keeps the fading windows at their monitor's size at the
+/// hand-back: `0`, `off` or `false` (for the on-screen A/B of [`shrink_from_env`]).
+const SHRINK_VAR: &str = "SNIP_HANDBACK_SHRINK";
+
+/// Whether the hand-back makes the fading windows a pixel shorter ([`SHRINK_VAR`]); read
+/// once. On by default.
+pub(super) fn shrink_from_env() -> bool {
+    static SHRINK: OnceLock<bool> = OnceLock::new();
+    *SHRINK.get_or_init(|| crate::warm::switch_on(std::env::var(SHRINK_VAR).ok().as_deref()))
 }
 
 /// Off unless the variable says on.
@@ -137,17 +148,34 @@ fn run(job: &Job) {
         }
         let started = Instant::now();
         let set = SetForegroundWindow(target).as_bool();
-        let ours = GetForegroundWindow() == target;
+        let set_ms = ms_since(started);
+        let handed = GetForegroundWindow() == target;
+        // Set from another thread, the switch may end only once the program's own thread
+        // has taken it: for the log, when it did (up to `SETTLE`), and what Windows then
+        // says of notifications (5 = `QUNS_ACCEPTS_NOTIFICATIONS`).
+        let mut handed_after_ms = handed.then_some(0.0);
+        while handed_after_ms.is_none() && started.elapsed() < SETTLE {
+            std::thread::sleep(Duration::from_millis(1));
+            if GetForegroundWindow() == target {
+                handed_after_ms = Some(ms_since(started));
+            }
+        }
+        let quns = snip_win::notification::user_notification_state();
         info!(
             waited_ms,
-            set_ms = ms_since(started),
+            set_ms,
             after_confirm_ms = ms_since(job.asked),
             set,
-            handed = ours,
+            handed,
+            handed_after_ms,
+            quns,
             "overlay: foreground handed back"
         );
     }
 }
+
+/// How long the helper watches for the switch to end, for the log.
+const SETTLE: Duration = Duration::from_millis(50);
 
 fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3

@@ -3,13 +3,16 @@
 
 use std::time::{Duration, Instant};
 
-use snip_geometry::Region;
+use snip_geometry::{Rect, Region};
 use snip_render::{CubicCurve, snipping_dim, snipping_dim_curve};
 use snip_win::WinError;
 
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SW_HIDE, SetTimer, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SetTimer, ShowWindow,
+};
 
 use super::logging::{log_fade, log_highlight};
 use super::{
@@ -31,6 +34,20 @@ const RECORD_HANDOFF_MAX: Duration = Duration::from_millis(320);
 /// place during the 220 ms pill morph (~15 ms IPC + 195 ms delay = ~210 ms, landing right as
 /// the morph settles and finishing its 36 ms fade right as `end_hold` clears the overlay pill).
 const RECORD_BAR_REVEAL_DELAY_MS: u32 = 195;
+
+/// How the hand-back makes a fading window a pixel shorter, and the hide makes it whole
+/// again: the size only, nothing else changes.
+const RESIZE_FLAGS: SET_WINDOW_POS_FLAGS =
+    SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOZORDER.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0);
+
+/// `monitor` without its bottom row of pixels: a window of that size no longer covers its
+/// monitor, so Windows stops taking it for a full-screen program (`QUNS_BUSY`).
+pub(super) fn short_of(monitor: Rect) -> Rect {
+    Rect {
+        bottom: (monitor.bottom - 1).max(monitor.top + 1),
+        ..monitor
+    }
+}
 
 /// The longest the clearing of the marks at the exit's end waits for the graphics card
 /// ([`State::clear_marks`]).
@@ -355,6 +372,7 @@ impl State {
         self.restore_foreground_if_ours(&mut session);
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
+        let place = self.place;
         let hide_one = |w: &mut super::Window| {
             // The highlight layer shows nothing and keeps no memory until the next line.
             let _ = w.stack.hide_highlight();
@@ -377,6 +395,12 @@ impl State {
             }
             // Reset style bits while hidden so the next focused `show_with()` starts clean.
             super::set_ex_style(w.hwnd, false, false);
+            // Made a pixel shorter by the hand-back: whole again while hidden, off the next
+            // show's way.
+            let b = w.monitor.bounds;
+            if w.placed.is_some_and(|p| p != b) && place(w.hwnd, b, RESIZE_FLAGS) {
+                w.placed = Some(b);
+            }
         };
         for (i, w) in self.windows.iter_mut().enumerate() {
             if Some(i) != fg_index {
@@ -508,13 +532,26 @@ impl State {
         if !std::mem::take(&mut self.hand_back_due) {
             return;
         }
-        let Some(exit) = &self.exit else {
+        if self.exit.is_none() {
             return;
-        };
-        for w in &self.windows {
-            super::set_ex_style(w.hwnd, true, true);
         }
-        self.hand_back_if_ours(&exit.session);
+        // A window covering its monitor is a full-screen program to Windows, which holds the
+        // notification back (`QUNS_BUSY`): in real use it stayed busy through the whole
+        // fade with the foreground handed back (2026-12-11). A pixel shorter, the fading
+        // window is not one. The row it uncovers, at the monitor's bottom edge, shows the
+        // desktop undimmed for the rest of the fade.
+        let shrink = self.hand_back_shrink;
+        let place = self.place;
+        for w in &mut self.windows {
+            super::set_ex_style(w.hwnd, true, true);
+            let short = short_of(w.monitor.bounds);
+            if shrink && w.placed != Some(short) && place(w.hwnd, short, RESIZE_FLAGS) {
+                w.placed = Some(short);
+            }
+        }
+        if let Some(exit) = &self.exit {
+            self.hand_back_if_ours(&exit.session);
+        }
     }
 
     /// Paints the exit's frame on each window whose display can take it now.
