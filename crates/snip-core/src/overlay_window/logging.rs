@@ -309,7 +309,7 @@ impl Window {
     /// [`diag_zone`] for this window's highlight layer as `event` happens to it for
     /// `reason`, logged only while the layer shows a line (or is to repaint one).
     pub(super) fn diag_line(&self, event: &str, reason: &str) {
-        if self.highlight_shown.is_none() && !self.highlight_repaint {
+        if self.line.shown().is_none() && !self.line.repaints() {
             return;
         }
         diag_zone(
@@ -317,7 +317,7 @@ impl Window {
             reason,
             "highlight",
             Some(self.monitor.bounds),
-            self.highlight_shown.map(|(r, _)| r),
+            self.line.shown().map(|(r, _)| r),
             None,
             None,
             None,

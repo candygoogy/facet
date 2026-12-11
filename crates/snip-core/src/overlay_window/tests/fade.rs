@@ -169,7 +169,7 @@ fn a_highlight_coming_in_under_a_still_pointer_asks_for_no_frames() {
         .show(frozen, vec![info], Mode::Window, true)
         .unwrap();
     overlay.state.borrow_mut().on_move(at(300, 300), false);
-    let shown = |o: &Overlay| o.state.borrow().windows[0].highlight_shown.map(|(r, _)| r);
+    let shown = |o: &Overlay| o.state.borrow().windows[0].line.shown().map(|(r, _)| r);
     assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
         shown(o) == Some(window)
     }));

@@ -399,15 +399,16 @@ impl State {
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
         let place = self.place;
+        let renderer = &self.renderer;
         let hide_one = |w: &mut super::Window| {
             // The highlight layer shows nothing and keeps no memory until the next line.
-            w.diag_line("hidden", "overlay_hide");
-            let _ = w.stack.hide_highlight();
+            let _ = w.put_line(
+                renderer,
+                super::line::LineTo::Hidden,
+                super::line::LineLook::default(),
+                super::line::LineDiag::default(),
+            );
             let _ = w.stack.show_light_cover(None);
-            w.highlight_shown = None;
-            if let Some(t) = &w.highlight {
-                let _ = t.trim_surface(&[]);
-            }
             w.image = None;
             w.backdrop.clear();
             w.stale = false;
