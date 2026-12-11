@@ -70,6 +70,11 @@ pub struct Readback {
     tap: Option<Box<dyn Tap>>,
     /// Called once the copy thread is done ([`Readback::wake_with`]).
     wake: Option<Wake>,
+    /// Allocated lazily when the first part maps so `start_read` never zero-faults a 4K buffer
+    /// on the UI thread before the GPU finishes copying.
+    out: Option<Bitmap>,
+    /// A pixel taken so far is not black.
+    lit: bool,
 }
 
 /// Has the graphics card copy the pixels under `region` out of `frozen`, and returns without
@@ -97,10 +102,19 @@ pub fn start_read(frozen: &Frozen, region: &Region) -> Result<Readback, CaptureE
         copy: None,
         tap: None,
         wake: None,
+        out: None,
+        lit: false,
     })
 }
 
 impl Readback {
+    /// Whether the picture is copied on the copy thread (from [`OFF_THREAD_MIN`] bytes), so
+    /// that a [`Tap`] and a wake ([`Readback::wake_with`]) have a use; a smaller one is copied
+    /// on the thread that polls.
+    pub fn off_thread(&self) -> bool {
+        byte_len(self.bounds) >= OFF_THREAD_MIN
+    }
+
     /// Has `wake` called on the copy thread once it has copied the picture (or given up), so
     /// the thread waiting for it can sleep until then instead of looking again and again.
     pub fn wake_with(&mut self, wake: Wake) {
@@ -153,34 +167,66 @@ impl Readback {
             self.mapped.clear();
             return got.map(Some).ok_or(CaptureError::Unsupported);
         }
-        // Every part mapped first (they stay mapped across turns until copied), so a tap
-        // gets the whole picture in one pass.
-        while let Some((_, staged)) = self.parts.last() {
+        if !wait && self.out.is_none() && byte_len(self.bounds) >= OFF_THREAD_MIN {
+            return self.hand_over();
+        }
+        // Copied on this thread: no tap (see `Tap`).
+        if let Some(tap) = self.tap.take() {
+            tap.done(false);
+        }
+        // Parts mapped for a copy thread that was not asked after all (a wait came first).
+        for (part, mapped) in std::mem::take(&mut self.mapped) {
+            self.paste_part(part, mapped.data(), mapped.pitch());
+        }
+        while let Some((part, staged)) = self.parts.last() {
+            let part = *part;
             let Some(mapped) = staged.map(wait)? else {
+                return Ok(None);
+            };
+            self.paste_part(part, mapped.data(), mapped.pitch());
+            drop(mapped);
+            self.parts.pop();
+        }
+        Ok(Some(finish(
+            self.bounds,
+            &self.region,
+            self.out.take(),
+            self.lit,
+        )))
+    }
+
+    /// Copies one part's rows into the picture, on this thread.
+    fn paste_part(&mut self, part: Rect, data: &[u8], pitch: usize) {
+        let bounds = self.bounds;
+        let lit = if self.out.is_none() && part == bounds {
+            paste_direct(bounds, data, pitch, &never).map(|(bitmap, lit)| {
+                self.out = Some(bitmap);
+                lit
+            })
+        } else {
+            let dst = self.out.get_or_insert_with(|| Bitmap::new(bounds.size()));
+            paste(dst, bounds, part, data, pitch, &never)
+        };
+        self.lit |= lit.unwrap_or(false);
+    }
+
+    /// Maps every part the graphics card is done with; once all are, hands them to the copy
+    /// thread. Never waits.
+    fn hand_over(&mut self) -> Result<Option<Picture>, CaptureError> {
+        while let Some((_, staged)) = self.parts.last() {
+            let Some(mapped) = staged.map(false)? else {
                 return Ok(None);
             };
             if let Some((part, _)) = self.parts.pop() {
                 self.mapped.push((part, mapped));
             }
         }
-        if !wait && !self.mapped.is_empty() && byte_len(self.bounds) >= OFF_THREAD_MIN {
-            return self.hand_over();
+        if self.mapped.is_empty() {
+            if let Some(tap) = self.tap.take() {
+                tap.done(false);
+            }
+            return Ok(Some(finish(self.bounds, &self.region, None, false)));
         }
-        let parts: Vec<Part<'_>> = self
-            .mapped
-            .iter()
-            .map(|(part, m)| (*part, m.data(), m.pitch()))
-            .collect();
-        if let Some(tap) = self.tap.take() {
-            tap.done(false);
-        }
-        let picture = assemble(self.bounds, &self.region, &parts);
-        self.mapped.clear();
-        picture.map(Some).ok_or(CaptureError::Unsupported)
-    }
-
-    /// Hands the mapped parts to the copy thread. Never waits.
-    fn hand_over(&mut self) -> Result<Option<Picture>, CaptureError> {
         let parts: Vec<(Rect, MappedRows)> =
             self.mapped.iter().map(|(p, m)| (*p, m.rows())).collect();
         let (bounds, region, tap) = (self.bounds, self.region.clone(), self.tap.take());
@@ -227,23 +273,6 @@ fn never() -> bool {
 
 /// A monitor's part of the selection, its mapped rows and their pitch.
 type Part<'a> = (Rect, &'a [u8], usize);
-
-/// The picture of `parts` (each a monitor's part of `bounds`), on this thread.
-fn assemble(bounds: Rect, region: &Region, parts: &[Part<'_>]) -> Option<Picture> {
-    let mut out: Option<Bitmap> = None;
-    let mut lit = false;
-    for &(part, data, pitch) in parts {
-        if out.is_none() && part == bounds {
-            let (bitmap, l) = paste_direct(bounds, data, pitch, &never)?;
-            out = Some(bitmap);
-            lit |= l;
-        } else {
-            let dst = out.get_or_insert_with(|| Bitmap::new(bounds.size()));
-            lit |= paste(dst, bounds, part, data, pitch, &never)?;
-        }
-    }
-    Some(finish(bounds, region, out, lit))
-}
 
 /// Memory several threads write disjoint rows of.
 #[derive(Clone, Copy)]

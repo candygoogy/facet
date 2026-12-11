@@ -185,6 +185,16 @@ impl<T> Drop for CopyJob<T> {
     }
 }
 
+/// Starts the copy thread and [`split`]'s helpers now, at an idle moment, rather than inside
+/// the first large copy: a thread's start in a process with the graphics drivers loaded
+/// is slow (each loaded DLL is told of it), and on the first whole-screen copy it showed.
+/// They then wait for work, at no cost. Call it on any thread; it returns once they are
+/// started.
+pub fn start_copy_threads() {
+    let _ = worker(Lane::Copy);
+    let _ = helpers();
+}
+
 /// The inbox of `lane`'s thread, started on first use; `None` if it could not start.
 fn worker(lane: Lane) -> Option<&'static Sender<Work>> {
     static COPY: OnceLock<Option<Sender<Work>>> = OnceLock::new();
@@ -419,6 +429,15 @@ mod tests {
         });
         assert!(!all);
         assert_eq!(done.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn the_copy_threads_start_ahead_of_the_first_copy() {
+        start_copy_threads();
+        // Already running: the first copy and the first split start no thread.
+        assert!(worker(Lane::Copy).is_some());
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(helpers().len(), HELPERS.min(cores - 1));
     }
 
     #[test]
