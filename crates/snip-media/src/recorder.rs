@@ -40,7 +40,7 @@ use crate::audio::{
 };
 use crate::device::{GraphicsDevice, MediaError, SourceFrame, dev_err};
 use crate::encoder::{EncoderKind, MfRuntime, VideoWriter};
-use crate::remux::remux_unless;
+use crate::remux::{InPlaceOutcome, copy_unless};
 use crate::source::{Interrupter, Source, SourceEvent};
 use crate::timeline::{
     PauseClock, TICKS_PER_SECOND, TOO_SHORT, Ticks, frame_duration, last_time_of,
@@ -1344,17 +1344,28 @@ enum Remux {
     Failed,
 }
 
-/// Rewrites the clip as a plain MP4, unless its disk lacks room for the copy the remux
-/// writes beside it (the clip's size plus [`MIN_FREE_BYTES`]): after a `DiskFull` stop the
-/// copy would fill the disk to the last byte.
+/// Room the in-place finish leaves free beyond its index.
+const INDEX_MARGIN: u64 = 16 * 1024 * 1024;
+
+/// Rewrites the clip as a plain MP4: in place when it can (it needs room only for the index),
+/// else by a copy, unless its disk lacks room for the copy the remux writes beside it (the
+/// clip's size plus [`MIN_FREE_BYTES`]): after a `DiskFull` stop the copy would fill the disk
+/// to the last byte.
 /// Given up at once when `cancelled` returns true.
 fn remux_if_room(
     path: &Path,
     free_bytes: &dyn Fn(&Path) -> u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Remux {
-    let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
     let folder = path.parent().unwrap_or(Path::new(""));
+    let room = |index: u64| free_bytes(folder) >= index.saturating_add(INDEX_MARGIN);
+    match crate::remux::in_place(path, &room, cancelled) {
+        InPlaceOutcome::Done(Ok(())) => return Remux::Done,
+        InPlaceOutcome::Done(Err(MediaError::Cancelled)) => return Remux::Cancelled,
+        InPlaceOutcome::Done(Err(_)) => return Remux::Failed,
+        InPlaceOutcome::Copy => {}
+    }
+    let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
     let free = free_bytes(folder);
     if free < bytes.saturating_add(MIN_FREE_BYTES) {
         tracing::warn!(
@@ -1364,7 +1375,7 @@ fn remux_if_room(
         );
         return Remux::Skipped;
     }
-    match remux_unless(path, remux_timeout(bytes), cancelled) {
+    match copy_unless(path, remux_timeout(bytes), cancelled) {
         Ok(()) => Remux::Done,
         Err(MediaError::Cancelled) => Remux::Cancelled,
         Err(e) => {
@@ -2528,6 +2539,31 @@ mod tests {
             "the closed source was polled {} times",
             calls.load(Ordering::SeqCst)
         );
+    }
+
+    /// Too little room for a copy, enough for the index: the clip is finished in place.
+    #[test]
+    #[ignore = "media: needs the GPU encoder; run with --ignored"]
+    fn finishing_in_place_needs_room_only_for_the_index() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let clip = dir.join(format!("in-place-room-{}.mp4", std::process::id()));
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _gone = Gone(clip.clone());
+        let device = crate::GraphicsDevice::new().unwrap();
+        let size = Size { w: 640, h: 360 };
+        crate::write_pattern_clip(&clip, size, 30, 45, &device).unwrap();
+        let low = INDEX_MARGIN + 64 * 1024;
+        assert_eq!(remux_if_room(&clip, &move |_| low, &|| false), Remux::Done);
+        assert!(!crate::clip_is_fragmented(&clip).unwrap());
     }
 
     #[test]

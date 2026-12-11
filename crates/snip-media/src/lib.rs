@@ -8,6 +8,7 @@ pub mod audio;
 mod convert;
 mod device;
 mod encoder;
+mod finish;
 mod gif_export;
 pub mod marks;
 mod player;
@@ -26,12 +27,14 @@ pub use device::{GraphicsDevice, MediaError, PrewarmedRecorder, SourceFrame, war
 pub use encoder::{
     AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,
 };
+#[doc(hidden)]
+pub use finish::{FinishStep, TableSample, TableTrack, finish_in_place_until, plain_tables};
 pub use gif_export::{
     GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif, strip_thumbnails,
 };
 pub use player::{Player, PlayerSnapshot};
 pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
-pub use remux::{remux_to_plain, remux_unless};
+pub use remux::{remux_by_copy, remux_to_plain, remux_unless};
 pub use source::{Source, SourceEvent};
 pub use timeline::*;
 pub use trim::{trim, trimmed_name};

@@ -1,5 +1,7 @@
 //! At Stop: the fragmented MP4 rewritten as a plain MP4 (D6). Only the container changes; the
-//! encoded video and sound are copied as they are.
+//! encoded video and sound stay as they are. The file is finished in place when it is one
+//! Facet's recorder wrote ([`crate::finish`]: the index only, the samples never move), else
+//! copied whole through Media Foundation into a new file.
 
 #![allow(unsafe_code)]
 
@@ -20,6 +22,7 @@ use windows::core::HSTRING;
 
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, mf};
+use crate::finish::{InPlace, finish_in_place};
 
 /// A temporary beside `path`, named as `snip-output` names its temporaries:
 /// `~<name>.<pid>-<n>.facet-tmp`.
@@ -33,10 +36,10 @@ pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("~{name}.{}-{n}.facet-tmp", std::process::id()))
 }
 
-/// Rewrites the fragmented MP4 at `fragmented` as a plain MP4, without re-encoding, into a
-/// temporary file in the same folder that then replaces it. On failure or after `timeout`
-/// the fragmented file stays as it is (it plays), the temporary is removed and the error is
-/// logged and returned.
+/// Rewrites the fragmented MP4 at `fragmented` as a plain MP4, without re-encoding: in place
+/// when it can ([`crate::finish`]), else into a temporary file in the same folder that then
+/// replaces it. On failure or after `timeout` (which bounds the copy) the fragmented file
+/// stays as it is (it plays), the temporary is removed and the error is logged and returned.
 pub fn remux_to_plain(fragmented: &Path, timeout: Duration) -> Result<(), MediaError> {
     remux_unless(fragmented, timeout, &|| false)
 }
@@ -47,6 +50,59 @@ const CANCEL_CHECK: Duration = Duration::from_millis(20);
 /// [`remux_to_plain`], given up (`Err(Cancelled)`, the file as it was, no temporary) as soon
 /// as `cancelled` returns true; it is asked every 20 ms while the copy runs.
 pub fn remux_unless(
+    fragmented: &Path,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), MediaError> {
+    match in_place(fragmented, &|_| true, cancelled) {
+        InPlaceOutcome::Copy => copy_unless(fragmented, timeout, cancelled),
+        InPlaceOutcome::Done(r) => r,
+    }
+}
+
+/// The copy through Media Foundation alone, never in place: the reference the in-place pass is
+/// tested against.
+#[doc(hidden)]
+pub fn remux_by_copy(fragmented: &Path, timeout: Duration) -> Result<(), MediaError> {
+    copy_unless(fragmented, timeout, &|| false)
+}
+
+/// What [`in_place`] leaves to its caller.
+pub(crate) enum InPlaceOutcome {
+    /// Finished, cancelled, or failed after its commit (the file plays as a plain MP4).
+    Done(Result<(), MediaError>),
+    /// Refused or failed before its commit, the file as it was: copy it instead.
+    Copy,
+}
+
+/// The in-place pass ([`crate::finish`]), with its log lines.
+pub(crate) fn in_place(
+    path: &Path,
+    room: &dyn Fn(u64) -> bool,
+    cancelled: &dyn Fn() -> bool,
+) -> InPlaceOutcome {
+    match finish_in_place(path, room, cancelled) {
+        Ok(()) => InPlaceOutcome::Done(Ok(())),
+        Err(InPlace::Cancelled) => InPlaceOutcome::Done(Err(MediaError::Cancelled)),
+        Err(InPlace::Failed {
+            error,
+            committed: true,
+        }) => {
+            tracing::warn!("finish in place failed after its commit (the clip plays): {error}");
+            InPlaceOutcome::Done(Err(MediaError::Disk(format!(
+                "finish in place of {}: {error}",
+                path.display()
+            ))))
+        }
+        Err(e) => {
+            tracing::info!("finish in place not done ({e}); copying instead");
+            InPlaceOutcome::Copy
+        }
+    }
+}
+
+/// The copy through Media Foundation: [`remux_unless`] without the in-place pass.
+pub(crate) fn copy_unless(
     fragmented: &Path,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
@@ -225,7 +281,7 @@ fn keep_key_flag_on_idr_only(s: &IMFSample) -> Result<(), MediaError> {
 }
 
 /// NAL unit type of a slice of an IDR picture.
-const IDR_SLICE: u8 = 5;
+pub(crate) const IDR_SLICE: u8 = 5;
 
 /// The NAL unit type of the first slice (type 1 to 5) in an H.264 sample, start-code
 /// delimited (Annex B) or with 4-byte lengths. Stops there: the units before it (delimiter,
