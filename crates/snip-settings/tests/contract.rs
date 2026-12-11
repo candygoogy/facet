@@ -9,7 +9,7 @@
 use snip_settings::{
     AfterStop, FirstRun, GameHudMode, General, ImageFormat, MagnifierMode, ModeName, Notification,
     PickerCopyFormat, Recording, RectangleZones, Screenshots, Settings, Shortcut, Shortcuts,
-    StartTool, TextRecognition, ToolName, first_run, parse, to_toml,
+    StartTool, TextRecognition, ToolName, ZonesLight, first_run, parse, to_toml,
 };
 
 #[test]
@@ -125,6 +125,7 @@ extractor_remove_line_breaks = false
             unified_overlay: true,
             magnetic_edges: true,
             rectangle_zones: RectangleZones::Parts,
+            zones_light: ZonesLight::Settled,
             zones_hint_shown: 2,
             pin_hint_shown: 1,
             pins: true,

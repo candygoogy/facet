@@ -153,6 +153,9 @@ pub struct Selection {
     /// nothing selected; a press holds it until it is taken or let go. `None` in other
     /// modes and phases.
     zone: Option<Rect>,
+    /// How far, in pixels, a press on a lit zone may move on either axis and still click
+    /// it ([`Selection::set_zone_slop`]); [`MIN_DRAG_PX`] until set.
+    zone_slop: u32,
     /// The bounds of the freeform shape selected or being drawn, kept as it grows.
     freeform_bounds: Option<Rect>,
     /// Counts the changes to what the selection draws ([`Selection::revision`]).
@@ -174,6 +177,7 @@ impl Selection {
             picked: None,
             pointer: None,
             zone: None,
+            zone_slop: MIN_DRAG_PX.unsigned_abs(),
             freeform_bounds: None,
             revision: 0,
         }
@@ -365,8 +369,8 @@ impl Selection {
                     // past the drag threshold from the press is a drag, the zone let go.
                     Pointer::Up(_)
                         if self.zone.is_some()
-                            && anchor.x.abs_diff(current.x) < MIN_DRAG_PX.unsigned_abs()
-                            && anchor.y.abs_diff(current.y) < MIN_DRAG_PX.unsigned_abs() =>
+                            && anchor.x.abs_diff(current.x) < self.zone_slop
+                            && anchor.y.abs_diff(current.y) < self.zone_slop =>
                     {
                         match self.zone.take() {
                             Some(zone) => self.select(Region::Rect(zone)),
@@ -737,6 +741,33 @@ impl Selection {
         }
         self.revision += 1;
         true
+    }
+
+    /// A press that lit nothing is a click on `zone` (clipped to the virtual bounds), as the
+    /// overlay decided: the release that comes next takes it as a click on a lit zone
+    /// would, wherever the drag's start was snapped. True when it holds it now; only while
+    /// a press in Rectangle mode holds no zone.
+    pub fn hold_zone(&mut self, zone: Rect) -> bool {
+        let Phase::Dragging { anchor, current } = &mut self.phase else {
+            return false;
+        };
+        if self.mode != Mode::Rectangle || self.region.is_some() || self.zone.is_some() {
+            return false;
+        }
+        let Some(zone) = zone.intersect(&self.layout.virtual_bounds()) else {
+            return false;
+        };
+        *anchor = *current;
+        self.zone = Some(zone);
+        self.revision += 1;
+        true
+    }
+
+    /// How far, in pixels, the press on a lit zone may move on either axis and still click
+    /// it (the overlay's slop in DIPs, at the pointer's monitor), never under
+    /// [`MIN_DRAG_PX`].
+    pub fn set_zone_slop(&mut self, px: u32) {
+        self.zone_slop = px.max(MIN_DRAG_PX.unsigned_abs());
     }
 
     /// The zone lit in Rectangle mode, held by a press or not.

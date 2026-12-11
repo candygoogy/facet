@@ -6,9 +6,12 @@ use std::collections::HashMap;
 
 use snip_capture::Wake;
 use snip_geometry::{Zone, ZoneKind, ZoneTree};
-use snip_settings::RectangleZones;
+use snip_settings::{RectangleZones, ZonesLight};
 
-use super::super::zones::{CRUMB_SHOWS, ZONES_HINT, ZONES_HINT_REST, ZONES_HINT_TIMES, breadcrumb};
+use super::super::zones::{
+    CLICK_SLOP_DIP, CRUMB_SHOWS, ZONES_HINT, ZONES_HINT_REST, ZONES_HINT_TIMES, breadcrumb,
+    click_slop_px,
+};
 use super::*;
 
 struct FakeZones {
@@ -16,6 +19,8 @@ struct FakeZones {
     trees: HashMap<u64, ZoneTree>,
     /// The shell's desktop windows among `windows`.
     desktop: Vec<u64>,
+    /// A tree a worker delivers at the next poll.
+    later: Option<(u64, ZoneTree)>,
 }
 
 impl ZoneProvider for FakeZones {
@@ -30,7 +35,10 @@ impl ZoneProvider for FakeZones {
     }
     fn request(&mut self, _id: u64, _window: Rect, _parts: bool) {}
     fn poll(&mut self) -> bool {
-        false
+        self.later
+            .take()
+            .map(|(id, tree)| self.trees.insert(id, tree))
+            .is_some()
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         self.trees.get(&id)
@@ -56,48 +64,61 @@ const ON_BUTTON: Point = Point { x: 250, y: 230 };
 const DESKTOP: u64 = 1;
 
 /// A hidden overlay in Rectangle mode, opened as Core opens it (no window list), with the
-/// stand-in's zones and the setting as `setting`.
+/// stand-in's zones and the setting as `setting`; zones light under every move
+/// ([`ZonesLight::Always`]).
 fn overlay_with_zones(quick_markup: bool, setting: RectangleZones) -> Overlay {
     overlay_with(quick_markup, setting, false)
 }
 
 /// [`overlay_with_zones`], with magnetic edges on when `magnetic` is set.
 fn overlay_with(quick_markup: bool, setting: RectangleZones, magnetic: bool) -> Overlay {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay_lit(quick_markup, setting, magnetic, ZonesLight::Always)
+}
+
+/// [`overlay_with_zones`] with parts, zones lighting once the pointer settles (the
+/// default), opened with the pointer nowhere known.
+fn settled_overlay(quick_markup: bool) -> Overlay {
+    settled_overlay_at(quick_markup, || None)
+}
+
+/// [`settled_overlay`], opened with the pointer where `pointer` says.
+fn settled_overlay_at(quick_markup: bool, pointer: fn() -> Option<Point>) -> Overlay {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.state.borrow_mut().pointer_now = pointer;
+    zones_shown(
+        overlay,
+        layout,
+        quick_markup,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+    )
+}
+
+fn overlay_lit(
+    quick_markup: bool,
+    setting: RectangleZones,
+    magnetic: bool,
+    light: ZonesLight,
+) -> Overlay {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    zones_shown(overlay, layout, quick_markup, setting, magnetic, light)
+}
+
+fn zones_shown(
+    mut overlay: Overlay,
+    layout: Layout,
+    quick_markup: bool,
+    setting: RectangleZones,
+    magnetic: bool,
+    light: ZonesLight,
+) -> Overlay {
     overlay.set_magnetic_edges(magnetic);
-    let zone = |rect, kind, control| Zone {
-        rect,
-        kind,
-        depth: 0,
-        control,
-    };
-    let tree = ZoneTree::new(
-        window(),
-        [
-            zone(pane(), ZoneKind::Child, 0),
-            // UIA_ImageControlTypeId: not a leaf control, large enough to be the default.
-            zone(button(), ZoneKind::Part, 50_006),
-        ],
-    );
+    overlay.set_zones_light(light);
     {
         let mut state = overlay.state.borrow_mut();
         state.rectangle_zones = setting;
-        state.zone_source = Some(Box::new(FakeZones {
-            windows: vec![
-                WindowInfo {
-                    id: 77,
-                    bounds: window(),
-                    title: "App".into(),
-                },
-                WindowInfo {
-                    id: DESKTOP,
-                    bounds: rect(0, 0, 1280, 720),
-                    title: "Program Manager".into(),
-                },
-            ],
-            trees: HashMap::from([(77, tree)]),
-            desktop: vec![DESKTOP],
-        }));
+        state.zone_source = Some(Box::new(app_zones(app_tree(true), None)));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
@@ -105,6 +126,46 @@ fn overlay_with(quick_markup: bool, setting: RectangleZones, magnetic: bool) -> 
         .unwrap();
     settle_frames(&mut overlay);
     overlay
+}
+
+/// The app's tree: the window, the pane, and the button when `button`.
+fn app_tree(button: bool) -> ZoneTree {
+    let zone = |rect, kind, control| Zone {
+        rect,
+        kind,
+        depth: 0,
+        control,
+    };
+    let pane = zone(pane(), ZoneKind::Child, 0);
+    // UIA_ImageControlTypeId: not a leaf control, large enough to be the default.
+    let part = zone(self::button(), ZoneKind::Part, 50_006);
+    if button {
+        ZoneTree::new(window(), [pane, part])
+    } else {
+        ZoneTree::new(window(), [pane])
+    }
+}
+
+/// The stand-in's zones: the app (window 77) with `tree`, over the shell's desktop, and
+/// `later` delivered at the next poll.
+fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
+    FakeZones {
+        windows: vec![
+            WindowInfo {
+                id: 77,
+                bounds: window(),
+                title: "App".into(),
+            },
+            WindowInfo {
+                id: DESKTOP,
+                bounds: rect(0, 0, 1280, 720),
+                title: "Program Manager".into(),
+            },
+        ],
+        trees: HashMap::from([(77, tree)]),
+        desktop: vec![DESKTOP],
+        later: later.map(|t| (77, t)),
+    }
 }
 
 /// What the highlight lights.
@@ -146,15 +207,35 @@ fn zone_press_that_moves_less_than_the_drag_threshold_is_a_click() {
 }
 
 #[test]
+fn zone_press_slips_4_dip_and_still_clicks() {
+    assert_eq!(
+        [100, 125, 150, 200].map(click_slop_px),
+        [4, 5, 6, 8],
+        "4 DIP at each scale"
+    );
+    // At 100 %, 3 px on one axis was a drag before; it is a click now.
+    let overlay = overlay_with_zones(true, RectangleZones::Parts);
+    let slipped = at(ON_BUTTON.x + MIN_DRAG_PX, ON_BUTTON.y);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_move(slipped, true);
+    assert_eq!(lit(&overlay), Some(button()), "still lit while a click");
+    overlay.state.borrow_mut().on_up(slipped);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(region, Some(Region::Rect(button())));
+}
+
+#[test]
 fn zone_drag_past_the_threshold_draws_a_rectangle_from_the_press() {
     let overlay = overlay_with_zones(true, RectangleZones::Parts);
     let end = at(400, 400);
+    let slop = i32::try_from(CLICK_SLOP_DIP).unwrap();
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
     overlay.state.borrow_mut().on_down(ON_BUTTON);
     overlay
         .state
         .borrow_mut()
-        .on_move(at(ON_BUTTON.x + MIN_DRAG_PX, ON_BUTTON.y), true);
+        .on_move(at(ON_BUTTON.x + slop, ON_BUTTON.y), true);
     assert_eq!(lit(&overlay), None, "the zone goes once it is a drag");
     overlay.state.borrow_mut().on_move(end, true);
     overlay.state.borrow_mut().on_up(end);
@@ -258,6 +339,19 @@ fn zone_goes_while_ctrl_places_by_hand() {
     CTRL_HELD.set(false);
     overlay.state.borrow_mut().on_ctrl(false);
     assert_eq!(lit(&overlay), Some(button()));
+}
+
+#[test]
+fn zone_space_mutes_zones_for_the_capture_and_space_again_brings_them_back() {
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), None, "muted");
+    overlay.state.borrow_mut().on_move(at(400, 400), false);
+    assert_eq!(lit(&overlay), None, "still muted on a move");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), Some(pane()), "back where the pointer is");
 }
 
 /// The hint beside the pointer: its text and its semibold run's text.
@@ -364,6 +458,7 @@ fn zone_scroll_hint_shows_on_a_rest_three_times_and_never_after_a_wheel_step() {
 #[test]
 fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_zones_light(ZonesLight::Always);
     let back = rect(100, 100, 900, 600);
     let front = rect(500, 50, 1100, 650);
     let row = rect(150, 200, 850, 260);
@@ -400,6 +495,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             ],
             trees: HashMap::from([(99, front_tree), (77, back_tree)]),
             desktop: vec![DESKTOP],
+            later: None,
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -422,6 +518,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
 #[test]
 fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_zones_light(ZonesLight::Always);
     let back = rect(100, 100, 900, 600);
     // Covers x = 300..900 of `back`, leaving only 200/800 (25% < 1/3) uncovered on the left.
     let front = rect(300, 50, 1100, 650);
@@ -470,6 +567,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             ],
             trees: HashMap::from([(99, front_tree), (77, back_tree)]),
             desktop: vec![DESKTOP],
+            later: None,
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -488,4 +586,179 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     assert_eq!(lit(&overlay), Some(small_btn));
     assert!(overlay.state.borrow_mut().zone_wheel(120));
     assert_eq!(lit(&overlay), Some(strip));
+}
+
+/// Hover moves along a row from `from`, one every 8 ms (a 125 Hz mouse) from `t0` + `start`
+/// ms, `step` px apart: what lights after each.
+fn glide(
+    overlay: &Overlay,
+    t0: Instant,
+    start: u64,
+    from: Point,
+    step: i32,
+    moves: i32,
+) -> Vec<Option<Rect>> {
+    (0..moves)
+        .map(|i| {
+            let ms = start + 8 * u64::try_from(i).unwrap();
+            let p = at(from.x + step * i, from.y);
+            overlay
+                .state
+                .borrow_mut()
+                .hover_zone_at(p, t0 + Duration::from_millis(ms));
+            lit(overlay)
+        })
+        .collect()
+}
+
+#[test]
+fn zone_settled_lights_nothing_while_travelling_and_lights_once_the_pointer_settles() {
+    let overlay = settled_overlay(false);
+    let t0 = Instant::now();
+    // 4 px a report at 100 % is 500 DIP/s: travelling across the pane and the button.
+    let travel = glide(&overlay, t0, 0, at(160, 230), 4, 25);
+    assert!(travel.iter().all(Option::is_none), "{travel:?}");
+    // 1 px a report (125 DIP/s) on the button: lit once slow (from the fourth slow
+    // report, 32 ms of them) for the dwell (110 ms).
+    let slow = glide(&overlay, t0, 200, at(250, 230), 1, 20);
+    let first = slow.iter().position(Option::is_some);
+    assert_eq!(first, Some(18), "{slow:?}");
+    assert_eq!(slow.last(), Some(&Some(button())));
+    // Away fast (40 px a report): the zone goes as the pointer leaves it, and nothing
+    // else lights on the way.
+    let away = glide(&overlay, t0, 360, at(290, 230), 40, 8);
+    assert_eq!(away[0], Some(button()), "kept while the pointer is in it");
+    assert!(away[1..].iter().all(Option::is_none), "{away:?}");
+    // A rest lights where the pointer stopped (in the window, past the pane), by the
+    // lens's timer alone.
+    let last = t0 + Duration::from_millis(360 + 8 * 7);
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(last + Duration::from_millis(140));
+    assert_eq!(lit(&overlay), Some(window()));
+}
+
+#[test]
+fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_stands() {
+    // Quick markup: a click on an unlit button takes it; a drag from there draws.
+    let overlay = settled_overlay(true);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), None, "not settled yet");
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_up(ON_BUTTON);
+    let (region, strip, _) = selection_and_strip(&overlay);
+    assert_eq!(region, Some(Region::Rect(button())));
+    assert_eq!(strip, Some(button()), "standing, with its toolbar");
+    let overlay = settled_overlay(true);
+    let end = at(400, 400);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_move(end, true);
+    assert_eq!(lit(&overlay), None, "a drag never shows the zone");
+    overlay.state.borrow_mut().on_up(end);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(
+        region,
+        Some(Region::Rect(Rect::from_points(ON_BUTTON, end)))
+    );
+    // Without Quick markup the click would capture at once what never showed: a plain
+    // click, which takes nothing.
+    let mut plain = settled_overlay(false);
+    plain.state.borrow_mut().on_move(ON_BUTTON, false);
+    click_at(&mut plain, ON_BUTTON);
+    assert!(plain.take_result().is_none());
+}
+
+#[test]
+fn zone_settled_changes_nothing_under_a_resting_pointer() {
+    let after = |o: &Overlay, ms: u64| {
+        o.state
+            .borrow_mut()
+            .on_loupe_timer(Instant::now() + Duration::from_millis(ms));
+    };
+    // Opened with the pointer on the button: nothing lights until it moves, a move message
+    // where it opened included.
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    // From here on the moves' own positions count, not a read of the pointer.
+    overlay.state.borrow_mut().pointer_now = || None;
+    after(&overlay, 1000);
+    assert_eq!(lit(&overlay), None, "nothing at the open");
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    after(&overlay, 1000);
+    assert_eq!(lit(&overlay), None, "no move yet");
+    // The button's part still on its way: the pane lights once the pointer rests.
+    overlay.state.borrow_mut().zone_source =
+        Some(Box::new(app_zones(app_tree(false), Some(app_tree(true)))));
+    overlay.state.borrow_mut().on_move(at(251, 230), false);
+    after(&overlay, 1000);
+    assert_eq!(lit(&overlay), Some(pane()));
+    // The part comes in under the resting pointer: nothing changes; the next move picks
+    // with it.
+    overlay.state.borrow_mut().take_zones();
+    assert_eq!(lit(&overlay), Some(pane()), "nothing changes at rest");
+    overlay.state.borrow_mut().on_move(at(252, 230), false);
+    assert_eq!(lit(&overlay), Some(button()));
+}
+
+/// The cost of one hover move over zones, as the move handler pays it (the clock read
+/// included): a zigzag across the window, the pane and the button, many rounds, the median
+/// printed, and a crawl over the pane's and the button's edge at 125 DIP/s; each with zones
+/// lighting under every move and settled (the zigzag travels, the crawl lights once
+/// settled). Moves are
+/// 8 ms apart on the pace's clock. A release build only: `cargo nextest run --release -p
+/// snip-core -E 'test(zones_bench_hover_per_move)' --run-ignored only --no-capture`.
+#[test]
+#[ignore = "micro-bench: run in release with --run-ignored only"]
+fn zones_bench_hover_per_move() {
+    let zigzag: Vec<Point> = (0..400)
+        .map(|i| {
+            let t = i % 200;
+            at(110 + t * 4, 110 + (t * 7) % 480)
+        })
+        .collect();
+    let crawl: Vec<Point> = (0..400)
+        .map(|i| {
+            let t = i % 200;
+            at(160 + if t < 100 { t } else { 200 - t }, 230)
+        })
+        .collect();
+    let runs = [
+        ("always, zigzag", ZonesLight::Always, &zigzag),
+        ("settled, zigzag (travelling)", ZonesLight::Settled, &zigzag),
+        ("always, crawl", ZonesLight::Always, &crawl),
+        ("settled, crawl (slow, lit)", ZonesLight::Settled, &crawl),
+    ];
+    let reps = 25;
+    let mut medians = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let overlays: Vec<Overlay> = runs
+        .iter()
+        .map(|(_, light, _)| overlay_lit(false, RectangleZones::Parts, false, *light))
+        .collect();
+    let t0 = Instant::now();
+    let mut tick = 0u64;
+    // Interleaved rounds, so a busy moment of the PC falls on all of them alike.
+    for _ in 0..41 {
+        for (k, (_, _, path)) in runs.iter().enumerate() {
+            let mut state = overlays[k].state.borrow_mut();
+            let start = Instant::now();
+            for _ in 0..reps {
+                for &p in path.iter() {
+                    tick += 8;
+                    std::hint::black_box(Instant::now());
+                    let now = t0 + Duration::from_millis(tick);
+                    std::hint::black_box(state.hover_zone_at(std::hint::black_box(p), now));
+                }
+            }
+            medians[k].push(start.elapsed().as_nanos() as f64 / (reps * path.len()) as f64);
+        }
+    }
+    for (k, (name, _, _)) in runs.iter().enumerate() {
+        let m = &mut medians[k];
+        m.sort_by(f64::total_cmp);
+        eprintln!(
+            "zones hover, {name}: median {:.1} ns/move (p10 {:.1}, p90 {:.1})",
+            m[20], m[4], m[36]
+        );
+    }
 }

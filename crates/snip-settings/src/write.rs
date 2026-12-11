@@ -247,6 +247,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         unified_overlay => toml_bool,
         magnetic_edges => toml_bool,
         rectangle_zones => |v: &crate::RectangleZones| toml_quoted(v.as_str()),
+        zones_light => |v: &crate::ZonesLight| toml_quoted(v.as_str()),
         zones_hint_shown => toml_u8,
         pin_hint_shown => toml_u8,
         pins => toml_bool,
@@ -505,6 +506,7 @@ mod tests {
         new.screenshots.unified_overlay = !old.screenshots.unified_overlay;
         new.screenshots.magnetic_edges = !old.screenshots.magnetic_edges;
         new.screenshots.rectangle_zones = crate::RectangleZones::Off;
+        new.screenshots.zones_light = crate::ZonesLight::Always;
         new.screenshots.zones_hint_shown = 3;
         new.screenshots.pin_hint_shown = 3;
         new.screenshots.pins = !old.screenshots.pins;

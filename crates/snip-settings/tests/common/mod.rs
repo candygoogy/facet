@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use snip_settings::{
     AfterStop, GameHudMode, General, ImageFormat, Key, MagnifierMode, ModeName, Notification,
     PickerCopyFormat, Recording, RectangleZones, Screenshots, Settings, Shortcut, Shortcuts,
-    StartTool, TextRecognition, ToolName,
+    StartTool, TextRecognition, ToolName, ZonesLight,
 };
 
 pub fn key() -> impl Strategy<Value = Key> {
@@ -117,6 +117,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 Just(RectangleZones::Windows),
                 Just(RectangleZones::Off),
             ],
+            prop_oneof![Just(ZonesLight::Settled), Just(ZonesLight::Always)],
             any::<u8>(),
             any::<u8>(),
         ),
@@ -144,7 +145,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 format,
                 preview_seconds,
                 (start_tool, last_tool),
-                (notification, rectangle_zones, zones_hint_shown, pin_hint_shown),
+                (notification, rectangle_zones, zones_light, zones_hint_shown, pin_hint_shown),
             )| Screenshots {
                 quick_markup,
                 mode,
@@ -168,6 +169,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 unified_overlay,
                 magnetic_edges,
                 rectangle_zones,
+                zones_light,
                 zones_hint_shown,
                 pin_hint_shown,
                 pins,
