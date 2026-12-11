@@ -1,0 +1,95 @@
+//! When the Win+Shift prefix also warms the overlay's first frame (`Overlay::prefix_warm`).
+//!
+//! Real use holds Win+Shift 51 to 500 ms (p50 179) before S, and an open after a pause is
+//! slower: past the idle trim the first frame finds Direct2D's caches and the driver's
+//! buffers given back and the graphics card asleep (real use, 2026-12-10, by time since
+//! the previous capture: `total_ms` p50 6.7 under 15 s, 7.9 from 15 s to 2 min, 14.7 past
+//! 10 min). So at the prefix, when nothing has drawn for [`QUIET`], Core paints the marks
+//! layer's first frame off-screen once. Nothing is shown, and Win+Shift held again soon
+//! after (it starts Windows' own shortcuts too) does nothing more.
+//!
+//! [`PrefixWarm`] applies these rules; it knows nothing of Direct3D, so they are tested
+//! with plain values. On by default; `SNIP_PREFIX_WARM=0` (`off`, `false`) turns it off.
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// The environment variable that turns the warm-up off: `0`, `off` or `false`.
+const SWITCH_VAR: &str = "SNIP_PREFIX_WARM";
+
+/// Whether the prefix warms the first frame ([`SWITCH_VAR`]); read once.
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(SWITCH_VAR).ok().as_deref()))
+}
+
+/// How long nothing must have drawn before the prefix warms: the first gap at which real
+/// opens get slower (from 15 s on), past the idle trim's 10 s ([`crate::idle_trim::DELAY`]).
+pub(crate) const QUIET: Duration = Duration::from_secs(15);
+
+/// When the renderer last drew: a window that draws closed, or the last warm-up.
+#[derive(Debug, Default)]
+pub(crate) struct PrefixWarm {
+    /// Something that draws is open or under way now.
+    in_use: bool,
+    /// When that last ended, or the last warm-up ran; `None` before either.
+    last: Option<Instant>,
+}
+
+impl PrefixWarm {
+    /// After each turn of Core's loop, as [`crate::idle_trim::IdleTrim::on_turn`] sees it.
+    pub(crate) fn on_turn(&mut self, in_use: bool, now: impl FnOnce() -> Instant) {
+        if self.in_use && !in_use {
+            self.last = Some(now());
+        }
+        self.in_use = in_use;
+    }
+
+    /// The prefix came at `now`: true when the warm-up is to run now, which counts as
+    /// drawing. Not while something draws, nor within [`QUIET`] of the last drawing.
+    pub(crate) fn on_prefix(&mut self, now: Instant) -> bool {
+        if self.in_use
+            || self
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) < QUIET)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: u64) -> Instant {
+        static BASE: OnceLock<Instant> = OnceLock::new();
+        *BASE.get_or_init(Instant::now) + Duration::from_secs(s)
+    }
+
+    #[test]
+    fn the_prefix_warms_after_a_quiet_spell_and_not_again_soon_after() {
+        let mut w = PrefixWarm::default();
+        // Nothing drawn since Core started (its own warm-up was long ago): warm.
+        assert!(w.on_prefix(at(0)));
+        // Win+Shift again (or auto-repeat), within 15 s: nothing more.
+        assert!(!w.on_prefix(at(1)));
+        assert!(!w.on_prefix(at(14)));
+        assert!(w.on_prefix(at(15)));
+    }
+
+    #[test]
+    fn a_capture_counts_as_drawing_until_it_ends() {
+        let mut w = PrefixWarm::default();
+        w.on_turn(true, || at(100));
+        // The overlay (or an editor, the toast...) is up: never warm.
+        assert!(!w.on_prefix(at(200)));
+        // Closed at 300 s: the next capture within 15 s finds everything warm.
+        w.on_turn(false, || at(300));
+        w.on_turn(false, || at(301));
+        assert!(!w.on_prefix(at(310)));
+        assert!(w.on_prefix(at(316)));
+    }
+}

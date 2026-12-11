@@ -1874,6 +1874,28 @@ fn the_warm_up_leaves_the_bars_shadows_made() {
 }
 
 #[test]
+fn the_prefix_warm_up_paints_the_bars_first_frame_unseen_with_the_windows_backdrop() {
+    // At the Win+Shift prefix after an idle spell, the marks layer's first frame is
+    // painted off-screen with the window's backdrop: the capture's first frame then makes
+    // no shadow, and the warm-up's grey backdrop is gone.
+    let (monitor, layout, bar) = scene(0, 0, 150, Mode::Rectangle);
+    let r = Renderer::new(Backend::Software).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    snip_render::warm_marks(&r, &bar, false, design_accent(false), true, &backdrop).unwrap();
+    let made = backdrop.shadows_made();
+    assert!(made > 0);
+    let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
+    let image = r.image(&pattern()).unwrap();
+    let v = view(&selection, &bar, &monitor, &backdrop, None);
+    let first = paint(&r, v.monitor, |p| paint_marks(p, &image, &v));
+    assert_eq!(backdrop.shadows_made(), made);
+    // The same frame as without the warm-up: nothing of the grey picture is kept.
+    let cold = Backdrop::new(0.6);
+    let v = view(&selection, &bar, &monitor, &cold, None);
+    assert_eq!(first.bgra, paint(&r, v.monitor, |p| paint_marks(p, &image, &v)).bgra);
+}
+
+#[test]
 fn the_warm_up_and_each_opening_make_the_magnifiers_shadow() {
     // The magnifier while selecting shows from the overlay's opening on: its
     // shadow is made with the bars', in the warm-up and in each opening's preparation, so

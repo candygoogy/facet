@@ -91,6 +91,7 @@ mod nudge;
 mod paint;
 use paint::frame_drawn;
 mod picker;
+mod prefix;
 mod record;
 mod scan;
 mod shell;

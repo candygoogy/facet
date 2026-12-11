@@ -103,6 +103,7 @@ use crate::overlay_window::{
     paints_first,
 };
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
+use crate::prefix_warm::{self, PrefixWarm};
 use crate::preview_window::Preview;
 use crate::record_flow::{
     ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
@@ -1805,6 +1806,8 @@ pub struct App {
     warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
     /// When the renderer gives back the memory it keeps between drawings.
     idle_trim: IdleTrim,
+    /// When the Win+Shift prefix warms the overlay's first frame.
+    prefix_warm: PrefixWarm,
     /// The open editor windows, each on its own picture ("Mark up").
     editors: Vec<Editor>,
     /// The pictures pinned to the screen.
@@ -2044,6 +2047,7 @@ impl App {
             warm: Warm::default(),
             warm_fs_check: None,
             idle_trim: IdleTrim::default(),
+            prefix_warm: PrefixWarm::default(),
             editors: Vec::new(),
             pins,
             pin_delivery: None,
@@ -2206,7 +2210,9 @@ impl App {
     /// Desktop Duplication sessions for every monitor are made now, on this thread, which
     /// owns the device; no frame is taken, so the freeze at S still gets the screen as it is
     /// then. Not while a capture is under way or Core is paused, not on the lock screen,
-    /// not over a full-screen app, and not with `SNIP_WARM_DUPLICATION=0`.
+    /// not over a full-screen app, and not with `SNIP_WARM_DUPLICATION=0`. Under the same
+    /// rules, after a quiet spell, the overlay's first frame is painted ahead off-screen
+    /// ([`prefix_warm`]; not with `SNIP_PREFIX_WARM=0`).
     fn on_prefix(&mut self, held: bool) {
         if !held {
             self.drop_warm(DropReason::Released);
@@ -2221,7 +2227,8 @@ impl App {
             // SAFETY: plain Win32 query returning the current foreground HWND (or null).
             unsafe { GetForegroundWindow() }.0 as isize
         };
-        let check = (env_enabled && ready).then(self.full_screen_check);
+        let warm_paint = prefix_warm::enabled();
+        let check = ((env_enabled || warm_paint) && ready).then(self.full_screen_check);
         let full_screen_app = check
             .as_ref()
             .is_some_and(FullScreenCheck::is_full_screen_app);
@@ -2229,6 +2236,8 @@ impl App {
             debug!("warm duplication skipped: full-screen app in front");
         }
         let allowed = ready && should_warm_duplication(env_enabled, full_screen_app);
+        let paint =
+            warm_paint && ready && !full_screen_app && self.prefix_warm.on_prefix(Instant::now());
         let overlay = &mut self.overlay;
         let made = self.warm.on_held(allowed, Instant::now(), || {
             let layout = snip_win::monitors().ok()?;
@@ -2242,6 +2251,18 @@ impl App {
             );
             (!warm.is_empty()).then_some(warm)
         });
+        // After the sessions, which the freeze needs first: the first frame's painting.
+        if paint && let Some(overlay) = self.overlay.as_mut() {
+            match overlay.prefix_warm() {
+                Ok(ms) => {
+                    info!(ms, "warm-up: first frame painted ahead at the prefix");
+                    // What it made again is given back after the idle delay if no capture
+                    // follows (Win+Shift starts Windows' own shortcuts too).
+                    self.idle_trim.mark_used();
+                }
+                Err(why) => debug!(why, "warm-up: first frame not painted at the prefix"),
+            }
+        }
         self.warm_fs_check = if allowed && let Some(c) = check {
             Some((Instant::now(), fg_now, c))
         } else {
@@ -3102,10 +3123,11 @@ impl App {
     /// Sets or kills [`IDLE_TRIM_TIMER`] as [`IdleTrim::on_turn`] says. Only a few fields
     /// are read here, after every message.
     fn schedule_idle_trim(&mut self) {
+        let in_use = self.renderer_in_use();
+        self.prefix_warm.on_turn(in_use, Instant::now);
         if self.renderer.is_none() || !idle_trim::enabled() {
             return;
         }
-        let in_use = self.renderer_in_use();
         match self.idle_trim.on_turn(in_use) {
             // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
             // it. If it fails, the memory is only kept until the next idle turn's timer.
