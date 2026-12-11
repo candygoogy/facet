@@ -235,10 +235,10 @@ const WARM_FPS: u8 = 60;
 /// encoder with its driver are loaded and set up, so the recording's own writer finds them
 /// loaded. Nothing is written to disk. Whether the writer loaded the hardware encoder.
 ///
-/// With `keep` (the size and rate the recording is expected at) and [`reuse_on`], the
-/// writer is kept, begun, over a stream that holds its few bytes in memory
-/// ([`Deferred`]), for the recording to take if its size and rate match ([`take_warm`]):
-/// its writer then exists already. Otherwise it is made at 1920 x 1080, up to its streams'
+/// With `keep` (the size and rate the recording is expected at), the writer is kept,
+/// begun, over a stream that holds its few bytes in memory ([`Deferred`]), for the
+/// recording to take if its size and rate match ([`take_warm`]): its writer then exists
+/// already (writer creation 685 -> 0.6 ms on a size match, 2026-12-11). Otherwise it is made at 1920 x 1080, up to its streams'
 /// types, and let go at once. With `keep`, nothing is made once a recording has made its
 /// writer.
 pub(crate) fn warm_writer(
@@ -246,7 +246,7 @@ pub(crate) fn warm_writer(
     keep: Option<(Size, u8)>,
 ) -> Result<bool, MediaError> {
     let runtime = MfRuntime::start()?;
-    if let Some((size, fps)) = keep.filter(|_| reuse_on()) {
+    if let Some((size, fps)) = keep {
         if matches!(*warm_slot(), WarmSlot::Closed) {
             // A recording is making its writer already: warming now would only slow it.
             tracing::info!("encoder: no warm-up, a recording's writer is made already");
@@ -269,13 +269,6 @@ pub(crate) fn warm_writer(
     let hardware = loaded_hardware_encoder(&w, video);
     drop(w);
     Ok(hardware)
-}
-
-/// `SNIP_ENCODER_REUSE=0` (read once): the warm-up's writer is let go at once and every
-/// recording makes its own, as before.
-fn reuse_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SNIP_ENCODER_REUSE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// A begun writer made ahead of a recording ([`warm_writer`] with `keep`), waiting for it.

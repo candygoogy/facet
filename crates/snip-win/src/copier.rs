@@ -329,18 +329,13 @@ pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
 }
 
 /// The helpers' inboxes, started on first use (fewer if the PC has fewer cores, or a
-/// thread could not start). None with `SNIP_SPLIT_COPY=0` (read once), which has every
-/// [`split`] run on its calling thread alone, for the screen comparison.
+/// thread could not start). Splitting cut a full-screen PrtScn's confirm-to-clipboard from
+/// 24 to 21 ms on the screen (2026-12-11).
 fn helpers() -> &'static [Sender<Arc<Split>>] {
     static HELPERS_INBOXES: OnceLock<Vec<Sender<Arc<Split>>>> = OnceLock::new();
     HELPERS_INBOXES.get_or_init(|| {
-        let on = std::env::var("SNIP_SPLIT_COPY").map_or(true, |v| v.trim() != "0");
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let count = if on {
-            HELPERS.min(cores.saturating_sub(1))
-        } else {
-            0
-        };
+        let count = HELPERS.min(cores.saturating_sub(1));
         (0..count)
             .filter_map(|n| {
                 let (tx, rx) = mpsc::channel::<Arc<Split>>();

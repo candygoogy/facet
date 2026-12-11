@@ -1608,13 +1608,6 @@ impl Delivery {
     }
 }
 
-/// `SNIP_TOAST_STAGE=0` (read once): a screenshot's toast is placed and painted when the
-/// clipboard answers, as before, rather than while the copy runs ([`App::stage_toast`]).
-fn toast_stage_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::warm::switch_on(std::env::var("SNIP_TOAST_STAGE").ok().as_deref()))
-}
-
 /// What the last capture still shows once the copy has answered ([`next_show`]).
 #[derive(Default)]
 struct Waiting {
@@ -3206,9 +3199,9 @@ impl App {
     /// calls wait for the same window manager's lock as window calls (staging with them cost
     /// the copy 0.4 ms on the screen, 2026-12-11). The clipboard's answer then names, places
     /// and shows the window in one go. Only when no toast shows (one that
-    /// does may take the new one's place: [`Toast::show`]). `SNIP_TOAST_STAGE=0` turns it
-    /// off ([`toast_stage_on`]). A staged toast no longer wanted (another capture, a failed
-    /// copy, a different text) goes back to its slot, hidden.
+    /// does may take the new one's place: [`Toast::show`]). On the screen it shows the toast
+    /// ~0.9 ms sooner with the clipboard unchanged (2026-12-11). A staged toast no longer
+    /// wanted (another capture, a failed copy, a different text) goes back to its slot, hidden.
     fn stage_toast(&mut self) {
         let capture = self.waiting.timing.as_ref().map(|d| d.capture);
         let wanted = self.waiting.toast.zip(capture);
@@ -3229,7 +3222,6 @@ impl App {
             || busy
             || !self.stage.holds_windows()
             || self.toast.is_some()
-            || !toast_stage_on()
         {
             return;
         }

@@ -496,7 +496,6 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         }
     };
     link::init(core_pipe);
-    let _ = prepare_delay();
     // A recording helper warms the recorder's device on its own thread first, so it is
     // made at the same time as the UI renderer's below; the encoder warms once the renderer
     // is there, so loading its DLLs does not hold up the helper's ready time.
@@ -540,7 +539,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         // The media device and the encoder warming since the start,
         // during the 3-4 s `ahead` window while Core waits for the user to click Start.
         app.prewarmed = prewarm;
-        app.warm_due = countdown_warm();
+        app.warm_due = true;
     }
     // Deferred past `open_clip` so clip cold open does not contend with the leftover sweep.
     sweep_leftovers();
@@ -649,36 +648,6 @@ fn remember_record_size(job: &RecordJob) {
     if let Err(e) = std::fs::write(dir.join(RECORD_SIZE_FILE), record_size_text(size, fps)) {
         warn!("cannot keep the recording's size for the next warm-up: {e}");
     }
-}
-
-/// `SNIP_PREPARE_DELAY_MS=<ms>` (up to 1500, read once): a recording with a countdown starts
-/// its prepare that much later, so a screen run tells whether the countdown's early hole
-/// moves with the prepare (the capture's or the encoder's start) or stays with the windows'
-/// first frames. A diagnostic for that one session, removed after it.
-fn prepare_delay() -> Option<Duration> {
-    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *DELAY.get_or_init(|| prepare_delay_of(std::env::var("SNIP_PREPARE_DELAY_MS").ok()))
-}
-
-/// [`prepare_delay`] from the variable's value: whole ms above 0, at most 1500.
-fn prepare_delay_of(value: Option<String>) -> Option<Duration> {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map(|ms| Duration::from_millis(ms.min(1500)))
-}
-
-/// `SNIP_COUNTDOWN_WARM=0` (read once): the countdown starts as before, for the screen's
-/// A/B: no warm-up while a helper started ahead waits ([`App::warm_ahead`]), and its first
-/// frame painted with the border's and the record bar's first ([`App::begin`]).
-fn countdown_warm() -> bool {
-    static WARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WARM.get_or_init(|| countdown_warm_of(std::env::var("SNIP_COUNTDOWN_WARM").ok()))
-}
-
-/// [`countdown_warm`] from the variable's value: on unless it is `0`.
-fn countdown_warm_of(value: Option<String>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// A loop turn longer than this during the countdown's first [`SLOW_TURN_WINDOW`] is logged
@@ -1494,7 +1463,6 @@ impl App {
         self.away = false;
         // The count begins once the border and the record bar have had their first frame
         // ([`App::start_count`]).
-        let late_count = job.countdown && countdown_warm();
         if job.quiet_game {
             self.geo = geo_of(&job);
             self.follow = None;
@@ -1556,12 +1524,7 @@ impl App {
                 }
                 if job.countdown {
                     match Countdown::new(&self.renderer, g.zone, scale, self.look.animate) {
-                        Ok(mut c) => {
-                            if !late_count {
-                                c.start(now);
-                            }
-                            self.countdown = Some(c);
-                        }
+                        Ok(c) => self.countdown = Some(c),
                         Err(e) => warn!("no countdown: {e}"),
                     }
                 }
@@ -1590,8 +1553,8 @@ impl App {
                 }
             }
         }
-        let quiet_game = job.quiet_game;
-        self.count_start = job.countdown.then_some(now);
+        let (quiet_game, counting) = (job.quiet_game, job.countdown);
+        self.count_start = counting.then_some(now);
         self.slow_turns = 0;
         self.ticks = 0;
         self.job_id += 1;
@@ -1604,13 +1567,9 @@ impl App {
         // it drops no frame either way and submits as fast as on a device of its own.
         let prewarmed = self.prewarmed.take();
         let (tx, waker) = (self.tx.clone(), self.waker);
-        let hold = prepare_delay().filter(|_| job.countdown);
         let spawned = std::thread::Builder::new()
             .name("facet-video-prepare".into())
             .spawn(move || {
-                if let Some(hold) = hold {
-                    std::thread::sleep(hold);
-                }
                 let t0 = Instant::now();
                 let ready = prewarmed.and_then(|rx| rx.recv().ok()).and_then(Result::ok);
                 let r = ready.map_or_else(media_device, Ok).and_then(|media| {
@@ -1642,7 +1601,7 @@ impl App {
         if framing {
             self.frame();
         }
-        if late_count {
+        if counting {
             self.start_count(framing);
         }
         follow_up
@@ -1652,7 +1611,8 @@ impl App {
     /// first in the same turn, their windows new): the countdown's first frame, painted
     /// with `paint`, comes last in the turn, so nothing after it holds its next frame up
     /// (2026-12-11: they held it up 22-28 ms on a cold helper). The seconds Core hears
-    /// count from here too.
+    /// count from here too. With the warm-up ([`App::warm_ahead`]) the countdown's early
+    /// hole went from 37-59 to 15-25 ms on the screen (2026-12-11).
     fn start_count(&mut self, paint: bool) {
         let Some(c) = &mut self.countdown else {
             return;
@@ -2649,21 +2609,6 @@ mod tests {
     }
 
     #[test]
-    fn the_prepare_delay_switch_takes_whole_ms_up_to_one_and_a_half_seconds() {
-        assert_eq!(prepare_delay_of(None), None);
-        assert_eq!(prepare_delay_of(Some("0".into())), None);
-        assert_eq!(prepare_delay_of(Some("x".into())), None);
-        assert_eq!(
-            prepare_delay_of(Some("600".into())),
-            Some(Duration::from_millis(600))
-        );
-        assert_eq!(
-            prepare_delay_of(Some("9000".into())),
-            Some(Duration::from_millis(1500))
-        );
-    }
-
-    #[test]
     fn should_run_frame_gates_win32_message_wakeups_while_animating() {
         use windows::Win32::Foundation::WAIT_OBJECT_0;
 
@@ -2714,14 +2659,6 @@ mod tests {
         ] {
             assert_eq!(parse_record_size(bad), None, "{bad:?}");
         }
-    }
-
-    #[test]
-    fn the_countdown_warm_switch_is_on_unless_zero() {
-        assert!(countdown_warm_of(None));
-        assert!(countdown_warm_of(Some("1".into())));
-        assert!(!countdown_warm_of(Some("0".into())));
-        assert!(!countdown_warm_of(Some(" 0 ".into())));
     }
 
     /// By hand, one cold process a run, release build (`SNIP_TEST_WARM=1` for a warmed
