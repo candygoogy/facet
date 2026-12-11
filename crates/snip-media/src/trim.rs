@@ -100,7 +100,7 @@ pub fn trim_by(
     // Keep one Media Foundation session alive across the stream-copy probe and transcode so
     // a non-IDR fallback never pays an `MFShutdown` + `MFStartup` cycle.
     let _mf = MfRuntime::start()?;
-    let temp = temporary_path(dst);
+    let mut temp = temporary_path(dst);
     let mut done = None;
     if mp4_might_have_keyframe_at(src, range.first) {
         match try_stream_copy(src, range, &temp, &progress) {
@@ -111,17 +111,19 @@ pub fn trim_by(
             }
         }
     }
+    // A smart trim given up may leave its output open in Media Foundation for a moment: the
+    // whole encode then writes to a fresh temporary, and the old one goes at the end.
+    let mut given_up = None;
     if done.is_none() && smart {
         match smart::try_smart(src, range, &temp, &progress) {
             Ok(true) => done = Some(Ok(TrimRoute::Smart)),
             Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
-            Ok(false) => {
-                let _ = std::fs::remove_file(&temp);
-            }
-            Err(e) => {
-                tracing::warn!("trim: copying past the next key frame failed ({e})");
-                let _ = std::fs::remove_file(&temp);
-            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("trim: copying past the next key frame failed ({e})"),
+        }
+        if done.is_none() {
+            let _ = std::fs::remove_file(&temp);
+            given_up = Some(std::mem::replace(&mut temp, temporary_path(dst)));
         }
     }
     let mut result = match done {
@@ -142,6 +144,9 @@ pub fn trim_by(
         if !matches!(e, MediaError::Cancelled) {
             tracing::warn!("trim of {} failed: {e}", src.display());
         }
+    }
+    if let Some(old) = given_up {
+        let _ = std::fs::remove_file(old);
     }
     result
 }

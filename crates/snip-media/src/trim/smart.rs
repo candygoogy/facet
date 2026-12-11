@@ -112,7 +112,6 @@ fn join(
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<bool, MediaError> {
-    let span = t1 - t0;
     let head = only_stream(&HSTRING::from(head_path.as_os_str()), VIDEO)?;
     let Some((head_type, _, _)) = stored_h264(&head)? else {
         return Ok(false);
@@ -123,20 +122,60 @@ fn join(
         return Ok(false);
     }
 
+    // Every check that can run before the output exists runs here: the head is whole, in
+    // order, starts at the cut and ends before the key frame.
+    let key_at = tail.key.0 - t0;
+    let mut head_frames = Vec::new();
+    while let Some(f) = read_stored(&head)? {
+        head_frames.push(f);
+    }
+    let whole = head_frames.len() as u64 == tail.head_frames
+        && head_frames.first().map(|f| f.0) == Some(0)
+        && head_frames.windows(2).all(|w| w[0].0 < w[1].0)
+        && head_frames.last().is_some_and(|f| f.0 < key_at);
+    if !whole {
+        tracing::info!("trim: the encoded head is not whole; encoding it all");
+        return Ok(false);
+    }
+
     let mut audio = AudioIn::open(url, t0)?;
     let mut writer = Writer::open_passthrough(out, native, audio.as_ref())?;
+    let written = write_frames(
+        &mut writer,
+        &mut audio,
+        head_frames,
+        tail,
+        (t0, t1),
+        progress,
+    );
+    if !matches!(written, Ok(true)) {
+        // Close the file now (Media Foundation would otherwise keep it open for a while);
+        // the caller deletes it and encodes the whole range into a fresh temporary.
+        let _ = writer.finalize();
+    }
+    written
+}
+
+/// Writes the head's frames, then the tail's from the key frame, with the sound; `Ok(false)`
+/// when the tail turns out reordered (B-frames).
+fn write_frames(
+    writer: &mut Writer,
+    audio: &mut Option<AudioIn>,
+    head_frames: Vec<(Ticks, IMFSample)>,
+    tail: Tail<'_>,
+    (t0, t1): (Ticks, Ticks),
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<bool, MediaError> {
+    let span = t1 - t0;
     let key_at = tail.key.0 - t0;
+    let mut head = head_frames.into_iter();
     let mut key = Some(tail.key);
-    let mut head_done = false;
     // The frames in order, at times from the cut: the head's own (it starts at 0), then the
     // tail's. `None` at the end of the range; `continues` when the source goes on past it.
     let continues = std::cell::Cell::new(false);
     let mut following = || -> Result<Option<(Ticks, IMFSample)>, MediaError> {
-        if !head_done {
-            match read_stored(&head)? {
-                Some((t, s)) if t < key_at => return Ok(Some((t, s))),
-                _ => head_done = true,
-            }
+        if let Some(f) = head.next() {
+            return Ok(Some(f));
         }
         let next = match key.take() {
             Some(k) => Some(k),
@@ -154,15 +193,11 @@ fn join(
 
     let mut cur = following()?;
     let mut before = Ticks::MIN;
-    let mut written = 0u64;
     while let Some((at, sample)) = cur.take() {
-        // In order, the head from the cut on and whole up to the key frame.
-        let whole_head = at != key_at || written == tail.head_frames;
-        if at <= before || (written == 0 && at != 0) || !whole_head {
+        if at <= before || failed_late_for_tests(at > key_at) {
             return Ok(false);
         }
         before = at;
-        written += 1;
         // SAFETY: plain getter on a live sample.
         let own = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
         let next = following()?;
@@ -172,8 +207,8 @@ fn join(
             None => (at + own).min(span),
         };
         writer.video(&sample, at, (until - at).max(1))?;
-        if let Some(a) = &mut audio {
-            a.copy_until(&mut writer, until.min(span), t0, t1)?;
+        if let Some(a) = audio {
+            a.copy_until(writer, until.min(span), t0, t1)?;
         }
         // The head's share was shown while it was encoded: the bar does not step back.
         let done = until.max(key_at) as f64 / span as f64;
@@ -182,11 +217,29 @@ fn join(
         }
         cur = next;
     }
-    if let Some(a) = &mut audio {
-        a.copy_until(&mut writer, span, t0, t1)?;
+    if let Some(a) = audio {
+        a.copy_until(writer, span, t0, t1)?;
     }
     writer.finalize()?;
     Ok(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the tail's order check fail once the copy has begun, once (tests of the
+    /// fallback); cleared when it fired.
+    static FAIL_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test asked the check in the copied part to fail.
+#[cfg(test)]
+fn failed_late_for_tests(in_tail: bool) -> bool {
+    in_tail && FAIL_LATE.with(|f| f.replace(false))
+}
+
+#[cfg(not(test))]
+fn failed_late_for_tests(_: bool) -> bool {
+    false
 }
 
 /// The stream's SPS and PPS (Annex B) and its frame size; `None` without them.
@@ -199,5 +252,75 @@ fn parameter_sets(t: &IMFMediaType) -> Option<(Vec<u8>, u64)> {
         t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None)
             .ok()?;
         (!blob.is_empty()).then_some((blob, size))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use snip_geometry::Size;
+
+    use super::FAIL_LATE;
+    use crate::timeline::TrimRange;
+    use crate::{GraphicsDevice, TrimRoute, inspect, remux_to_plain, trim_by, write_pattern_clip};
+
+    /// A smart trim given up after its output was opened (the copied part found out of
+    /// order) still ends as the whole range encoded again, with no temporary left behind.
+    #[test]
+    #[ignore = "media: encodes; run with --ignored"]
+    fn a_late_failed_check_falls_back_to_the_whole_encode() {
+        let dir = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = std::process::id();
+        let (src, dst) = (
+            dir.join(format!("smart-late-src-{id}.mp4")),
+            dir.join(format!("smart-late-dst-{id}.mp4")),
+        );
+        let device = GraphicsDevice::new().unwrap();
+        write_pattern_clip(&src, Size { w: 960, h: 540 }, 60, 180, &device).unwrap();
+        remux_to_plain(&src, Duration::from_secs(30)).unwrap();
+
+        FAIL_LATE.with(|f| f.set(true));
+        let route = trim_by(
+            &src,
+            TrimRange {
+                first: 37,
+                last: 150,
+            },
+            &dst,
+            |_| true,
+            true,
+        );
+        // Cleared: the check failed in the copied part, after the output was opened.
+        let fired = !FAIL_LATE.with(|f| f.replace(false));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("~smart-late-dst-{id}"))
+            })
+            .map(|e| e.path())
+            .collect();
+        let report = route.as_ref().ok().map(|_| inspect(&dst).unwrap());
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+        assert!(fired);
+        assert_eq!(route.unwrap(), TrimRoute::Encoded);
+        let r = report.unwrap();
+        assert_eq!(
+            (r.frames, r.first_counter, r.last_counter),
+            (114, Some(37), Some(150)),
+            "{r:?}"
+        );
+        assert_eq!(r.counter_gaps, 0, "{r:?}");
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }
