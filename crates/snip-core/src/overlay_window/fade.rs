@@ -359,6 +359,9 @@ impl State {
                 let _ = KillTimer(Some(w.hwnd), SHELL_TIMER);
             }
         }
+        if let Some(clock) = &mut self.lens_clock {
+            clock.disarm();
+        }
         // SAFETY: plain call; releasing a capture we do not hold does nothing.
         unsafe {
             let _ = ReleaseCapture();

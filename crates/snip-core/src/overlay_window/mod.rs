@@ -2104,6 +2104,11 @@ struct State {
     retire_noted: bool,
     /// Late latching of drags.
     latch: LateLatch,
+    /// The lens's moments ([`State::lens_due`]: its dwells, Ctrl's hold, the zones' light
+    /// under a settled pointer) as a high resolution timer the loop waits on beside the
+    /// messages, so each comes on time and not up to a system tick (~15.6 ms) late as a
+    /// `SetTimer` does. `None` (then [`LOUPE_TIMER`] does it) where Windows cannot make one.
+    lens_clock: Option<LatchTimer>,
     /// While a pointer move is handled: when its handling began ([`State::on_move`]).
     move_at: Option<Instant>,
     /// While a pointer move is handled: the compositor's clock caught it, not a message.
@@ -2380,6 +2385,7 @@ impl Overlay {
             show_chrome: snip_win::demo_show_chrome(),
             retire_noted: false,
             latch: LateLatch::new(),
+            lens_clock: LatchTimer::new(),
             move_at: None,
             move_by_clock: false,
             hover_watch: None,
@@ -3212,6 +3218,11 @@ impl Overlay {
     /// targets). Lets the main loop reuse one `Vec<HANDLE>` across 240 Hz frames.
     pub(crate) fn push_frame_waits(&self, waits: &mut Vec<HANDLE>) -> bool {
         let state = self.state.borrow();
+        // The lens's next moment comes in the same wait, whatever else animates (with
+        // nothing, [`Overlay::lens_clock`] has the loop's wait take it).
+        if let Some(h) = state.lens_clock_wait() {
+            waits.push(h);
+        }
         let latch_active = state.latch_active();
         let watching = state.watching();
         let polling = state.catches_up();
@@ -3257,6 +3268,18 @@ impl Overlay {
             }
         }
         true
+    }
+
+    /// The lens's clock while it is set ([`State::arm_lens_timer`]): a wait of the loop
+    /// with nothing animating waits on it beside the messages, and calls
+    /// [`Overlay::on_lens_clock`] when it signals. `None` while nothing is due.
+    pub(crate) fn lens_clock(&self) -> Option<HANDLE> {
+        self.state.try_borrow().ok()?.lens_clock_wait()
+    }
+
+    /// The loop's wait took the lens's clock signal ([`Overlay::lens_clock`]).
+    pub(crate) fn on_lens_clock(&mut self) {
+        self.state.borrow_mut().on_lens_clock(Instant::now());
     }
 
     /// Paints the next animation frame of each window that can show one: the window whose
@@ -7884,6 +7907,12 @@ impl State {
     /// frames make their refreshes, which widens or narrows the margin, or gives up late
     /// latching for the rest of the drag ([`Margin::observe`]).
     fn on_frame(&mut self, signalled: Option<HANDLE>) {
+        // The lens's clock, waited on with the frame signals while something animates: its
+        // moment, and nothing else of a frame's turn.
+        if signalled.is_some() && signalled == self.lens_clock_wait() {
+            self.on_lens_clock(Instant::now());
+            return;
+        }
         // The Text extractor's next step, at the first frame it is due.
         self.extractor_due(Instant::now());
         let frame_driven = self.frame_driven();

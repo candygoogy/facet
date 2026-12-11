@@ -237,6 +237,9 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.open_address = record_open;
     // Frames as their signals come: the compositor's timing is the real display's.
     state.latch.timer = None;
+    // The lens's moments come when a test says ([`State::on_loupe_timer`]), not in the
+    // frames' waits.
+    state.lens_clock = None;
     // The watch timer still runs. No foreground window (a switch under way) keeps the
     // overlay as it is, on an input desktop the user has, with no full-screen program.
     state.foreground = || 0;

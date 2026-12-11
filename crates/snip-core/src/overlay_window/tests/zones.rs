@@ -640,6 +640,34 @@ fn zone_settled_lights_nothing_while_travelling_and_lights_once_the_pointer_sett
 }
 
 #[test]
+fn zone_settled_lens_clock_is_set_for_the_dwell_itself() {
+    use super::super::loupe::REST_DWELL;
+    let armed = |o: &Overlay| {
+        o.state
+            .borrow()
+            .lens_clock
+            .as_ref()
+            .and_then(crate::late_latch::LatchTimer::armed)
+    };
+    let overlay = settled_overlay(false);
+    overlay.state.borrow_mut().lens_clock = crate::late_latch::LatchTimer::new();
+    let t0 = Instant::now();
+    // Travel: the clock is set once, for the first move's rest dwell; the moves after it
+    // only move the deadline, set nothing.
+    let travel = glide(&overlay, t0, 0, at(160, 230), 4, 25);
+    assert!(travel.iter().all(Option::is_none), "{travel:?}");
+    assert_eq!(armed(&overlay), Some(t0 + REST_DWELL));
+    // It fires early: set again for the last move's dwell to the instant, not a tick on.
+    let last = t0 + Duration::from_millis(8 * 24);
+    overlay.state.borrow_mut().on_lens_clock(t0 + REST_DWELL);
+    assert_eq!(lit(&overlay), None);
+    assert_eq!(armed(&overlay), Some(last + REST_DWELL));
+    // At that instant the zone under the resting pointer lights.
+    overlay.state.borrow_mut().on_lens_clock(last + REST_DWELL);
+    assert_eq!(lit(&overlay), Some(button()));
+}
+
+#[test]
 fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_stands() {
     // Quick markup: a click on an unlit button takes it; a drag from there draws.
     let overlay = settled_overlay(true);

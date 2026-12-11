@@ -26,10 +26,12 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::{Handle, Layout, Mode, Point, Rect, Region};
 use snip_settings::MagnifierMode;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::misclick::press_starts_selection;
 use super::{Activation, HINT_SHOWS, LOUPE_TIMER, Press, State, over_controls};
+use crate::late_latch::LatchTimer;
 
 /// How long Ctrl is held before the lens shows, unless the pointer moves first: a tap, or
 /// Ctrl on its way to a shortcut, shows nothing.
@@ -680,9 +682,13 @@ impl State {
         true
     }
 
-    /// Sets [`LOUPE_TIMER`] for the lens's next moment ([`State::lens_due`]), unless it is
-    /// set for that or earlier already (it then fires early and is set again,
-    /// [`State::on_loupe_timer`]): so a drag's moves do not set it again and again.
+    /// Sets the lens's clock ([`State::lens_clock`], or [`LOUPE_TIMER`] without one) for
+    /// the lens's next moment ([`State::lens_due`]), unless it is set for that or earlier
+    /// already (it then fires early and is set again, [`State::on_lens_clock`]): so a move
+    /// only moves the deadline in memory, and a drag's or a hover's moves do not set it
+    /// again and again. The clock fires at the moment itself, and the frame it brings
+    /// presents at once ([`State::redraw`]): the compositor shows it at its first frame
+    /// after the moment.
     pub(super) fn arm_lens_timer(&mut self, now: Instant) {
         let Some(due) = self.lens_due(now) else {
             return;
@@ -692,6 +698,13 @@ impl State {
             return;
         }
         s.lens_timer = Some(due);
+        // It needs no window: a test that gives the overlay one reads it.
+        if let Some(clock) = &mut self.lens_clock {
+            clock.arm(due);
+            if clock.armed().is_some() {
+                return;
+            }
+        }
         if self.test_mode {
             return;
         }
@@ -734,14 +747,37 @@ impl State {
         .min()
     }
 
-    /// [`LOUPE_TIMER`] at `now`: the pace, Ctrl's hold, a nudge's linger and the hint
-    /// about Ctrl look again; the frame shows the lens as it is now, and the timer is set
-    /// for what comes next.
+    /// The lens's clock while it is set, to wait on ([`State::arm_lens_timer`]).
+    pub(super) fn lens_clock_wait(&self) -> Option<HANDLE> {
+        self.lens_clock
+            .as_ref()
+            .filter(|c| c.armed().is_some())
+            .map(LatchTimer::handle)
+    }
+
+    /// The lens's clock signalled at `now` (the loop's wait took the signal): the lens's
+    /// moment ([`State::lens_moment`]).
+    pub(super) fn on_lens_clock(&mut self, now: Instant) {
+        if let Some(clock) = &mut self.lens_clock {
+            clock.fired();
+        }
+        self.lens_moment(now);
+    }
+
+    /// [`LOUPE_TIMER`] at `now`, where the lens has no clock: the lens's moment
+    /// ([`State::lens_moment`]).
     pub(super) fn on_loupe_timer(&mut self, now: Instant) {
         if let Some(first) = self.windows.first() {
             // SAFETY: our own window; killing a timer it does not have fails harmlessly.
             let _ = unsafe { KillTimer(Some(first.hwnd), LOUPE_TIMER) };
         }
+        self.lens_moment(now);
+    }
+
+    /// The lens's clock (or [`LOUPE_TIMER`]) at `now`: the pace, Ctrl's hold, a nudge's
+    /// linger, the hint about Ctrl and the zones' light look again; the frame shows the
+    /// lens as it is now, and the clock is set for what comes next.
+    fn lens_moment(&mut self, now: Instant) {
         let unfocused = self
             .session
             .as_ref()
