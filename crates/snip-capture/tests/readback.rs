@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use snip_capture::{Frozen, Picture, read_region, start_read};
+use snip_capture::{Frozen, Picture, read_region, start_luma_read, start_read};
 use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Rect, Region};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -170,6 +170,56 @@ fn a_large_selection_is_copied_on_the_copy_thread() {
     }
     drop(cut_short);
     assert_eq!(read(&frozen).0, picture);
+}
+
+/// Magnetic edges' luma of a desktop over `OFF_THREAD_MIN` bytes is converted on the copy
+/// thread, the same grid a waited read gives; one dropped mid-pass stops it.
+#[test]
+fn a_large_luma_read_is_converted_on_the_copy_thread() {
+    let monitor = |id, bounds| Monitor {
+        id: MonitorId(id),
+        bounds,
+        scale_percent: 100,
+        hdr: false,
+    };
+    let layout = Layout::new(vec![
+        monitor(1, rect(0, 0, 1024, 768)),
+        monitor(2, rect(1024, 0, 1600, 512)),
+    ])
+    .unwrap();
+    let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let bounds = layout.virtual_bounds();
+    let mut readback = start_luma_read(&frozen, bounds, Vec::new()).unwrap();
+    let mut copying = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let grid = loop {
+        if let Some(grid) = readback.poll().unwrap() {
+            break grid;
+        }
+        copying |= readback.copying();
+        assert!(Instant::now() < deadline, "the luma never became ready");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(copying, "converted on the copy thread");
+    let waited = start_luma_read(&frozen, bounds, Vec::new())
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(grid, waited);
+    assert_eq!(
+        grid.sample(1000, 700),
+        Some(snip_geometry::luma_bgra([232, 188, 50, 0]))
+    );
+
+    let mut cut_short = start_luma_read(&frozen, bounds, grid.luma).unwrap();
+    while !cut_short.copying() {
+        assert!(cut_short.poll().unwrap().is_none(), "came back too soon");
+        assert!(Instant::now() < deadline, "never handed to the copy thread");
+    }
+    assert!(
+        cut_short.into_buffer().is_empty(),
+        "the stopped pass keeps its buffer"
+    );
 }
 
 #[test]
