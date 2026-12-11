@@ -19,8 +19,8 @@ use snip_ipc::{
     VideoRequest, clip_path_allowed, validate, video_pipe_name,
 };
 use snip_media::{
-    Armed, GraphicsDevice, MediaError, PrewarmedRecorder, Recorder, RecorderHooks, Summary,
-    TICKS_PER_SECOND, TOO_SHORT, Ticks, warm_encoder,
+    Armed, GraphicsDevice, MediaDevice, MediaError, Recorder, RecorderHooks, Summary,
+    TICKS_PER_SECOND, TOO_SHORT, Ticks, media_device, warm_encoder, warm_player,
 };
 use snip_render::window::transient;
 use snip_render::{Backend, GameHudOutcome, RecordBarState, Renderer};
@@ -536,7 +536,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         let answer = app.open_clip(path);
         info!(?answer, "clip launch");
     } else {
-        // The isolated (MfRuntime, GraphicsDevice) and the encoder warming since the start,
+        // The media device and the encoder warming since the start,
         // during the 3-4 s `ahead` window while Core waits for the user to click Start.
         app.prewarmed = prewarm;
     }
@@ -549,43 +549,60 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     0
 }
 
-/// A thread that makes the recorder's isolated `(MfRuntime, GraphicsDevice)`, hands it over
-/// at once (the receiver returned; `None` without a thread), then warms the encoder on the
-/// same device ([`warm_encoder`]) once `ui_ready` says the UI renderer is made (or is
-/// dropped; at most [`PREWARM_UI_WAIT`] later). A prepare that comes meanwhile does not
-/// wait for the warm-up.
+/// A thread that makes the process's media device ([`media_device`]: the recorder's, kept
+/// afterwards for the clip player and the trim strip), hands it over at once (the receiver
+/// returned; `None` without a thread), then warms the encoder on the same device
+/// ([`warm_encoder`]) once `ui_ready` says the UI renderer is made (or is dropped; at most
+/// [`PREWARM_UI_WAIT`] later). A prepare that comes meanwhile does not wait for the warm-up.
 fn spawn_prewarm_thread(
     ui_ready: Option<Receiver<()>>,
-) -> Option<Receiver<Result<PrewarmedRecorder, MediaError>>> {
+) -> Option<Receiver<Result<Arc<MediaDevice>, MediaError>>> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("facet-rec-prewarm".into())
         .spawn(move || {
             let t0 = Instant::now();
-            let r = PrewarmedRecorder::new();
+            let r = media_device();
             info!(
                 ms = t0.elapsed().as_millis() as u64,
                 ok = r.is_ok(),
                 "recorder device pre-warmed"
             );
-            let device = r.as_ref().ok().map(|p| p.device().device().clone());
+            let media = r.as_ref().ok().map(Arc::clone);
             let _ = tx.send(r);
-            let Some(device) = device else {
+            let Some(media) = media else {
                 return;
             };
             if let Some(ui) = ui_ready {
                 let _ = ui.recv_timeout(PREWARM_UI_WAIT);
             }
             let t = Instant::now();
-            let warm = GraphicsDevice::on(&device).and_then(|g| warm_encoder(&g));
+            let warm = warm_encoder(media.device());
             info!(
                 ms = t.elapsed().as_millis() as u64,
                 hardware = warm.as_ref().is_ok_and(|h| *h),
                 error = warm.as_ref().err().map(ToString::to_string),
                 "recorder encoder warmed"
             );
+            if warm_player_wanted() {
+                let t = Instant::now();
+                let warm = warm_player(media.device());
+                info!(
+                    ms = t.elapsed().as_millis() as u64,
+                    error = warm.as_ref().err().map(ToString::to_string),
+                    "clip player warmed"
+                );
+            }
         });
     spawned.ok().map(|_| rx)
+}
+
+/// `SNIP_WARM_PLAYER=1`: the pre-warm also warms the clip player ([`warm_player`]) after the
+/// encoder, so the first review's player opens about 75 ms sooner; off until the screen
+/// session has checked that the extra work ahead of Start costs Core's overlay nothing.
+fn warm_player_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("SNIP_WARM_PLAYER").is_some_and(|v| v == "1"))
 }
 
 /// How long the pre-warm waits for the UI renderer before it warms the encoder anyway.
@@ -652,10 +669,10 @@ struct App {
     /// back-to-back present in the same turn.
     framed: bool,
     cold_start_logged: bool,
-    /// Isolated `(MfRuntime, GraphicsDevice)` pre-warmed ahead of `Start` so `begin_prepare`
-    /// skips cold D3D11 + Media Foundation setup while keeping the recorder decoupled from
-    /// the UI renderer.
-    prewarmed: Option<Receiver<Result<PrewarmedRecorder, MediaError>>>,
+    /// The media device ([`media_device`]) being made at a recording launch, ahead of
+    /// `Start`, so the prepare skips cold D3D11 + Media Foundation setup while keeping the
+    /// recorder decoupled from the UI renderer.
+    prewarmed: Option<Receiver<Result<Arc<MediaDevice>, MediaError>>>,
     quit: bool,
 }
 
@@ -712,15 +729,6 @@ impl App {
             prewarmed: None,
             quit: false,
         }
-    }
-
-    /// Spawns a background pre-warm thread to create an isolated `(MfRuntime, GraphicsDevice)`
-    /// and warm the encoder ahead of the next recording if one is not already warming/ready.
-    fn spawn_prewarm(&mut self) {
-        if self.prewarmed.is_some() || self.quitting.waiting() {
-            return;
-        }
-        self.prewarmed = spawn_prewarm_thread(None);
     }
 
     fn run(&mut self) {
@@ -1296,11 +1304,9 @@ impl App {
             }
             _ => None,
         };
-        // Replenish the pre-warmed isolated recorder device if the helper stays alive for
-        // open clip windows so a subsequent recording starts just as fast.
-        if self.session.is_over() && !self.clips.is_empty() {
-            self.spawn_prewarm();
-        }
+        // Nothing is made for the next recording here: the device this one ran on stays
+        // kept ([`media_device`]) for the review and for the next prepare, and making a
+        // spare during the clip window's open held up its motion (75-190 ms).
         follow_up
     }
 
@@ -1407,7 +1413,7 @@ impl App {
         self.ticks = 0;
         self.job_id += 1;
         let id = self.job_id;
-        // The recorder is prepared on a worker with its own dedicated D3D11 device so WGC,
+        // The recorder is prepared on a worker on the media device (not the UI's) so WGC,
         // shader conversion, VideoProcessorBlt, and Media Foundation's hardware encoder MFT
         // never share an immediate context with the UI thread's Direct2D renderer.
         let prewarmed = self.prewarmed.take();
@@ -1417,11 +1423,9 @@ impl App {
             .spawn(move || {
                 let t0 = Instant::now();
                 let ready = prewarmed.and_then(|rx| rx.recv().ok()).and_then(Result::ok);
-                let r = match ready {
-                    Some(pre) => Recorder::prepare(&job, pre.device(), RecorderHooks::default()),
-                    None => GraphicsDevice::new()
-                        .and_then(|g| Recorder::prepare(&job, &g, RecorderHooks::default())),
-                };
+                let r = ready.map_or_else(media_device, Ok).and_then(|media| {
+                    Recorder::prepare(&job, media.device(), RecorderHooks::default())
+                });
                 info!(
                     ms = t0.elapsed().as_millis() as u64,
                     ok = r.is_ok(),

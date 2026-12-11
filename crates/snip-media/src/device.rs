@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use snip_geometry::Size;
 use windows::Win32::Foundation::HMODULE;
@@ -153,34 +154,63 @@ impl GraphicsDevice {
 }
 
 /// An isolated [`GraphicsDevice`] paired with a process-wide Media Foundation startup token
-/// (`MFStartup`/`MFShutdown`), created ahead of a recording on a background thread so
-/// `Recorder::prepare` skips cold D3D11 + MF initialization while remaining completely
-/// decoupled from the UI thread's Direct2D renderer.
-pub struct PrewarmedRecorder {
+/// (`MFStartup`/`MFShutdown`), kept apart from the UI thread's Direct2D renderer. One is
+/// kept per process ([`media_device`]) and shared by the recorder, the clip player and the
+/// trim strip, so neither a Stop nor a clip load makes a device of its own.
+pub struct MediaDevice {
     device: GraphicsDevice,
     // Declared after `device` so `IMFDXGIDeviceManager` releases before `MFShutdown`.
     _mf: crate::encoder::MfRuntime,
 }
 
-// SAFETY: `GraphicsDevice` holds a multithread-protected `ID3D11Device` and a free-threaded
-// `IMFDXGIDeviceManager`; `MfRuntime` is a process-wide reference-counted `MFStartup`/
-// `MFShutdown` token. `PrewarmedRecorder` is moved once from the pre-warm thread to the
-// prepare thread and never accessed concurrently.
-unsafe impl Send for PrewarmedRecorder {}
+// SAFETY: `GraphicsDevice` holds a multithread-protected `ID3D11Device` (its immediate
+// context locks itself) and a free-threaded `IMFDXGIDeviceManager`; `MfRuntime` is a
+// process-wide reference-counted `MFStartup`/`MFShutdown` token with no state of the thread
+// that made it. Every user (the recorder's threads, the player's worker, the strip's worker)
+// only calls the device and the manager, which are made to be called from any thread.
+unsafe impl Send for MediaDevice {}
+// SAFETY: as above; nothing in it has interior state outside the free-threaded COM objects.
+unsafe impl Sync for MediaDevice {}
 
-impl PrewarmedRecorder {
+impl MediaDevice {
     /// Initializes Media Foundation and creates a fresh isolated hardware (or WARP) D3D11
     /// video device. Call on a worker thread, never on a single-threaded UI COM thread.
-    pub fn new() -> Result<PrewarmedRecorder, MediaError> {
+    pub fn new() -> Result<MediaDevice, MediaError> {
         let mf = crate::encoder::MfRuntime::start()?;
         let device = GraphicsDevice::new()?;
-        Ok(PrewarmedRecorder { device, _mf: mf })
+        Ok(MediaDevice { device, _mf: mf })
     }
 
-    /// The pre-warmed isolated graphics device.
+    /// The isolated graphics device.
     pub fn device(&self) -> &GraphicsDevice {
         &self.device
     }
+
+    /// Whether the device still works (not removed by a driver reset or a lost adapter).
+    pub fn is_alive(&self) -> bool {
+        // SAFETY: plain getter on a live device.
+        unsafe { self.device.device().GetDeviceRemovedReason() }.is_ok()
+    }
+}
+
+/// The process's kept [`MediaDevice`]; see [`media_device`].
+static MEDIA: Mutex<Option<Arc<MediaDevice>>> = Mutex::new(None);
+
+/// The process's one media device: the kept one while it works, else a new one, kept. A
+/// second caller while one is being made waits for it rather than making another. The
+/// recorder of one recording, the clip player and the trim strip that follow all run on it,
+/// so a Stop leaves its device to the review and nothing is made after it. Call on a worker
+/// thread, never on a single-threaded UI COM thread.
+pub fn media_device() -> Result<Arc<MediaDevice>, MediaError> {
+    let mut slot = MEDIA.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(kept) = slot.as_ref().filter(|k| k.is_alive()) {
+        return Ok(Arc::clone(kept));
+    }
+    // A lost one goes before its replacement is made.
+    drop(slot.take());
+    let made = Arc::new(MediaDevice::new()?);
+    *slot = Some(Arc::clone(&made));
+    Ok(made)
 }
 
 /// Warms the recorder's encoder ahead of a recording: a writer as the recording's, on
@@ -220,12 +250,20 @@ mod tests {
     }
 
     #[test]
-    fn prewarmed_recorder_creates_isolated_video_device_across_threads() {
+    fn media_device_is_isolated_and_kept_across_threads() {
         let ui = GraphicsDevice::new().expect("UI device");
-        let pre = std::thread::spawn(PrewarmedRecorder::new)
+        let pre = std::thread::spawn(media_device)
             .join()
             .expect("prewarm thread panicked")
-            .expect("PrewarmedRecorder::new");
+            .expect("media_device");
+        let again = std::thread::spawn(media_device)
+            .join()
+            .expect("second thread panicked")
+            .expect("media_device again");
+        assert!(
+            Arc::ptr_eq(&pre, &again),
+            "a second caller must get the kept device, not a new one"
+        );
         assert_ne!(
             ui.device().as_raw(),
             pre.device().device().as_raw(),
@@ -241,7 +279,7 @@ mod tests {
     #[test]
     fn the_warm_up_loads_the_hardware_encoder_when_there_is_one() {
         let (warm, listed) = std::thread::spawn(|| {
-            let pre = PrewarmedRecorder::new().expect("PrewarmedRecorder::new");
+            let pre = MediaDevice::new().expect("MediaDevice::new");
             let warm = warm_encoder(pre.device()).expect("warm_encoder");
             (warm, hardware_h264_encoders())
         })

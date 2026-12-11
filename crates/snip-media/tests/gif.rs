@@ -444,7 +444,14 @@ fn thirty_seconds_high_at_640_exports_in_under_20_seconds() {
 #[ignore = "media: needs the GPU's video engine"]
 fn strip_thumbnails_decodes_opaque_frames_and_respects_cancel() {
     let clip = make_clip("strip", Size { w: 640, h: 360 }, 2, Pattern::Stripes);
-    let thumbs = strip_thumbnails(&clip.0, &[0, 30, 60, 90], 48, &|| false).unwrap();
+    let thumbs = strip_thumbnails(
+        &clip.0,
+        media_device().unwrap().device(),
+        &[0, 30, 60, 90],
+        48,
+        &|| false,
+    )
+    .unwrap();
     assert_eq!(thumbs.len(), 4);
     for bmp in &thumbs {
         assert_eq!(bmp.size.h, 48);
@@ -452,6 +459,12 @@ fn strip_thumbnails_decodes_opaque_frames_and_respects_cancel() {
         assert_eq!(bmp.bgra.len(), (bmp.size.w * bmp.size.h * 4) as usize);
         assert!(bmp.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
-    let cancelled = strip_thumbnails(&clip.0, &[0, 30, 60, 90], 48, &|| true);
+    let cancelled = strip_thumbnails(
+        &clip.0,
+        media_device().unwrap().device(),
+        &[0, 30, 60, 90],
+        48,
+        &|| true,
+    );
     assert!(matches!(cancelled, Err(MediaError::Cancelled)));
 }

@@ -435,7 +435,12 @@ fn a_step_after_playing_and_pausing_shows_the_next_frame() {
 fn open_isolated_delivers_frames_to_separate_display_device() {
     let display = GraphicsDevice::new().unwrap();
     let clip = make_clip(&display, true);
-    let mut p = Player::open_isolated(&clip.0, display.device()).unwrap();
+    let mut p = Player::open_isolated(
+        &clip.0,
+        Some(media_device().unwrap().device()),
+        display.device(),
+    )
+    .unwrap();
     p.set_muted(true);
     let first = next_frame(&mut p);
     assert_eq!(counter(&display, &first), Some(0));
@@ -446,4 +451,19 @@ fn open_isolated_delivers_frames_to_separate_display_device() {
     let advanced = pump(&mut p, &display, Duration::from_millis(300), Some(240));
     p.pause();
     assert!(advanced.is_some_and(|n| n > 240), "advanced: {advanced:?}");
+}
+
+/// The player's warm-up plays its in-memory clip to a frame on the media device, and a clip
+/// opened after it on the same device still shows its own first frame.
+#[test]
+#[ignore = "media: needs the GPU's video engine"]
+fn the_warm_up_plays_its_own_clip_and_leaves_the_device_to_the_next() {
+    let display = GraphicsDevice::new().unwrap();
+    let clip = make_clip(&display, true);
+    let media = media_device().unwrap();
+    warm_player(media.device()).unwrap();
+    let mut p = Player::open_isolated(&clip.0, Some(media.device()), display.device()).unwrap();
+    p.set_muted(true);
+    let first = next_frame(&mut p);
+    assert_eq!(counter(&display, &first), Some(0));
 }

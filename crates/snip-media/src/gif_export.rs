@@ -916,11 +916,13 @@ fn write_frames<W: Write>(
 }
 
 /// Decodes and downscales `frames` (frame indices at the clip's frame rate) from `path`
-/// into opaque BGRA bitmaps of height `height` (preserving aspect ratio) on an isolated
-/// D3D11 device (`GraphicsDevice::new()`), completely off the UI thread so trim-strip
-/// loading never creates a second `IMFMediaEngine` or contends with UI Direct2D.
+/// into opaque BGRA bitmaps of height `height` (preserving aspect ratio) on the isolated
+/// D3D11 device `device` (the process's kept one, [`crate::media_device`]), completely off
+/// the UI thread so trim-strip loading never creates a second `IMFMediaEngine` or contends
+/// with UI Direct2D.
 pub fn strip_thumbnails(
     path: &Path,
+    device: &GraphicsDevice,
     frames: &[u64],
     height: u32,
     cancelled: &dyn Fn() -> bool,
@@ -929,8 +931,7 @@ pub fn strip_thumbnails(
         return Ok(Vec::new());
     }
     let _mf = MfRuntime::start()?;
-    let device = GraphicsDevice::new()?;
-    let mut video = Video::open(path, &device, false)?;
+    let mut video = Video::open(path, device, false)?;
     let h = height.max(1);
     let w = (u64::from(h) * u64::from(video.shown.w) / u64::from(video.shown.h.max(1)))
         .clamp(1, 4096) as u32;

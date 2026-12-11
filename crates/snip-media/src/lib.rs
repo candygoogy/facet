@@ -24,7 +24,9 @@ mod trim;
 mod verify;
 
 pub use convert::hdr_to_sdr;
-pub use device::{GraphicsDevice, MediaError, PrewarmedRecorder, SourceFrame, warm_encoder};
+pub use device::{
+    GraphicsDevice, MediaDevice, MediaError, SourceFrame, media_device, warm_encoder,
+};
 pub use encoder::{
     AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,
 };
@@ -34,7 +36,7 @@ pub use gif_export::{
     GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif, release_gif_device,
     strip_thumbnails,
 };
-pub use player::{Player, PlayerSnapshot};
+pub use player::{Player, PlayerSnapshot, warm_player};
 pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
 pub use remux::{remux_by_copy, remux_to_plain, remux_unless};
 pub use source::{Source, SourceEvent};
