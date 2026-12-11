@@ -345,6 +345,10 @@ pub fn decodable(w: u32, h: u32) -> bool {
 }
 
 /// A PNG of any colour type, as a premultiplied bitmap. `None` if it does not decode.
+///
+/// One buffer, one pass: the rows are decoded straight into the bitmap's own buffer and
+/// turned into premultiplied BGRA where they lie (backwards for fewer than 4 bytes a pixel,
+/// so no pixel is overwritten before it is read); opaque pixels only swap red and blue.
 pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
     // The default limit (64 MiB) is below a picture spanning several 4K monitors.
     let limits = png::Limits { bytes: 1 << 30 };
@@ -357,30 +361,85 @@ pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
     if !decodable(w, h) || len as u64 > MAX_DECODED_BYTES {
         return None;
     }
-    let mut buf = vec![0; len];
-    let info = reader.next_frame(&mut buf).ok()?;
+    // Zeroed by the system as it is first touched, not by a pass of its own.
+    let mut bgra = vec![0; (w as usize * h as usize * 4).max(len)];
+    let info = reader.next_frame(&mut bgra).ok()?;
     let samples = info.color_type.samples();
     let size = Size {
         w: info.width,
         h: info.height,
     };
-    let mut bgra = Vec::with_capacity(size.w as usize * size.h as usize * 4);
-    for y in 0..info.height as usize {
-        let row = buf
-            .get(y * info.line_size..)?
-            .get(..info.width as usize * samples)?;
-        for s in row.chunks_exact(samples) {
-            let (r, g, b, a) = match *s {
-                [v] => (v, v, v, 255),
-                [v, a] => (v, v, v, a),
-                [r, g, b] => (r, g, b, 255),
-                [r, g, b, a] => (r, g, b, a),
-                _ => return None,
-            };
-            bgra.extend_from_slice(&premultiply([b, g, r, a]));
-        }
+    let pixels = size.w as usize * size.h as usize;
+    if info.bit_depth != png::BitDepth::Eight
+        || !(1..=4).contains(&samples)
+        || info.line_size != size.w as usize * samples
+        || pixels * 4 > bgra.len()
+    {
+        return None;
+    }
+    bgra.truncate(pixels * 4);
+    match samples {
+        4 => rgba_to_bgra_in_place(&mut bgra),
+        3 => rgb_to_bgra_in_place(&mut bgra),
+        _ => grey_to_bgra_in_place(&mut bgra, samples),
     }
     Some(Bitmap { size, bgra })
+}
+
+/// Straight RGBA pixels into premultiplied BGRA, in place; four opaque pixels in a row
+/// only swap red and blue.
+fn rgba_to_bgra_in_place(px: &mut [u8]) {
+    let (quads, rest) = px.as_chunks_mut::<16>();
+    for q in quads {
+        let s = *q;
+        if s[3] & s[7] & s[11] & s[15] == 255 {
+            *q = [
+                s[2], s[1], s[0], 255, s[6], s[5], s[4], 255, s[10], s[9], s[8], 255, s[14], s[13],
+                s[12], 255,
+            ];
+        } else {
+            for p in q.as_chunks_mut::<4>().0 {
+                *p = premultiply([p[2], p[1], p[0], p[3]]);
+            }
+        }
+    }
+    for p in rest.as_chunks_mut::<4>().0 {
+        *p = premultiply([p[2], p[1], p[0], p[3]]);
+    }
+}
+
+/// RGB pixels packed at the start of `px` into opaque BGRA filling all of it, in place:
+/// from the last pixel back, as pixel `i` lands at `4 i`, never below its own `3 i`.
+fn rgb_to_bgra_in_place(px: &mut [u8]) {
+    let mut i = px.len() / 4;
+    while !i.is_multiple_of(4) {
+        i -= 1;
+        let [r, g, b] = [px[3 * i], px[3 * i + 1], px[3 * i + 2]];
+        px[4 * i..4 * i + 4].copy_from_slice(&[b, g, r, 255]);
+    }
+    while i > 0 {
+        i -= 4;
+        let mut s = [0; 12];
+        s.copy_from_slice(&px[3 * i..3 * i + 12]);
+        px[4 * i..4 * i + 16].copy_from_slice(&[
+            s[2], s[1], s[0], 255, s[5], s[4], s[3], 255, s[8], s[7], s[6], 255, s[11], s[10],
+            s[9], 255,
+        ]);
+    }
+}
+
+/// Grey (1 sample) or grey and alpha (2) pixels packed at the start of `px` into
+/// premultiplied BGRA filling all of it, in place, from the last pixel back.
+fn grey_to_bgra_in_place(px: &mut [u8], samples: usize) {
+    for i in (0..px.len() / 4).rev() {
+        let v = px[samples * i];
+        let a = if samples == 2 {
+            px[samples * i + 1]
+        } else {
+            255
+        };
+        px[4 * i..4 * i + 4].copy_from_slice(&premultiply([v, v, v, a]));
+    }
 }
 
 /// `b` as a baseline JPEG with `quality` from 0 to 100 (higher is better; above 100 counts as
@@ -700,6 +759,130 @@ pub(crate) mod tests {
         for bytes in [encode_png(&b), encode_png_fast(&b, || false).unwrap()] {
             assert_eq!(colour_of(&bytes), png::ColorType::Rgba);
             assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
+        }
+    }
+
+    /// The decoder as it was (a second full-size buffer, pixel by pixel): what
+    /// [`decode_png`] must give, and its time before.
+    fn decode_png_two_pass(bytes: &[u8]) -> Option<Bitmap> {
+        // The default limit (64 MiB) is below a picture spanning several 4K monitors.
+        let limits = png::Limits { bytes: 1 << 30 };
+        let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = decoder.read_info().ok()?;
+        // png's limits leave out the output buffer, sized from the header alone.
+        let (w, h) = (reader.info().width, reader.info().height);
+        let len = reader.output_buffer_size()?;
+        if !decodable(w, h) || len as u64 > MAX_DECODED_BYTES {
+            return None;
+        }
+        let mut buf = vec![0; len];
+        let info = reader.next_frame(&mut buf).ok()?;
+        let samples = info.color_type.samples();
+        let size = Size {
+            w: info.width,
+            h: info.height,
+        };
+        let mut bgra = Vec::with_capacity(size.w as usize * size.h as usize * 4);
+        for y in 0..info.height as usize {
+            let row = buf
+                .get(y * info.line_size..)?
+                .get(..info.width as usize * samples)?;
+            for s in row.chunks_exact(samples) {
+                let (r, g, b, a) = match *s {
+                    [v] => (v, v, v, 255),
+                    [v, a] => (v, v, v, a),
+                    [r, g, b] => (r, g, b, 255),
+                    [r, g, b, a] => (r, g, b, a),
+                    _ => return None,
+                };
+                bgra.extend_from_slice(&premultiply([b, g, r, a]));
+            }
+        }
+        Some(Bitmap { size, bgra })
+    }
+
+    /// Every colour type and bit depth, widths not a multiple of 4: the
+    /// one-pass decoder gives what the two-pass one gave.
+    #[test]
+    fn decode_matches_the_two_pass_decoder_for_every_colour_type() {
+        use png::{BitDepth, ColorType};
+        let (w, h) = (13u32, 7u32);
+        let kinds = [
+            (ColorType::Grayscale, BitDepth::Eight, 1),
+            (ColorType::Grayscale, BitDepth::Sixteen, 2),
+            (ColorType::GrayscaleAlpha, BitDepth::Eight, 2),
+            (ColorType::Rgb, BitDepth::Eight, 3),
+            (ColorType::Rgb, BitDepth::Sixteen, 6),
+            (ColorType::Rgba, BitDepth::Eight, 4),
+            (ColorType::Rgba, BitDepth::Sixteen, 8),
+        ];
+        for (colour, depth, bytes_pp) in kinds {
+            let data: Vec<u8> = (0..w * h * bytes_pp)
+                .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+                .collect();
+            let mut png_bytes = Vec::new();
+            {
+                let mut e = png::Encoder::new(&mut png_bytes, w, h);
+                e.set_color(colour);
+                e.set_depth(depth);
+                let mut wr = e.write_header().unwrap();
+                wr.write_image_data(&data).unwrap();
+            }
+            let want = decode_png_two_pass(&png_bytes);
+            assert!(want.is_some(), "{colour:?} {depth:?}");
+            assert_eq!(decode_png(&png_bytes), want, "{colour:?} {depth:?}");
+        }
+        // Opaque and partly transparent pictures of odd widths, through the encoders.
+        for w in [1, 3, 5, 6, 7, 9] {
+            for b in [opaque(w, 5), pattern(w, 5)] {
+                let bytes = encode_png(&b);
+                assert_eq!(decode_png(&bytes), decode_png_two_pass(&bytes));
+                assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
+            }
+        }
+    }
+
+    /// Provisional timing of the decode of a 4K picture, opaque (RGB) and with one
+    /// transparent pixel (RGBA), the two-pass decoder (before) and the one-pass one, in
+    /// interleaved rounds. Release: `cargo nextest run -p snip-output --cargo-profile release
+    /// --run-ignored only --no-capture png_4k_decode`
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn png_4k_decode_timing() {
+        use std::time::Instant;
+        let mut b = opaque(3840, 2160);
+        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = ((i % 3840) as u32, (i / 3840) as u32);
+            let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) >> 24;
+            px[0] = if (y / 270) % 3 == 1 {
+                noise as u8
+            } else {
+                px[0]
+            };
+        }
+        let mut cut = b.clone();
+        cut.bgra[..4].fill(0);
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        for (name, pic) in [("opaque, RGB", &b), ("one transparent pixel, RGBA", &cut)] {
+            let bytes = encode_png(pic);
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            for _ in 0..9 {
+                let t = Instant::now();
+                assert!(decode_png_two_pass(&bytes).is_some());
+                before.push(t.elapsed().as_secs_f64() * 1000.0);
+                let t = Instant::now();
+                assert!(decode_png(&bytes).is_some());
+                after.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            println!(
+                "decode_png {name}: before {:.1} ms, after {:.1} ms (medians of 9)",
+                median(before),
+                median(after)
+            );
         }
     }
 
