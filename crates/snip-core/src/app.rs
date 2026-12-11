@@ -5256,7 +5256,8 @@ impl App {
         }
         self.stage = self.stage.read(id);
         self.waiting.toast = None;
-        self.preview = None;
+        // A card still leaving over the overlay plays its leave to the end.
+        self.preview = Preview::rest(self.preview.take());
         self.last = Some(LastCapture::new(
             id,
             Arc::new(card),
@@ -5328,11 +5329,12 @@ impl App {
             r.bounds,
             ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
         ));
-        // After an overlay the old card goes; PrtScn's leaves it for the new card to take
-        // its place ([`App::show_card`]): a click on it meanwhile is for the old capture,
-        // which `on_preview` ignores.
+        // After an overlay the old card goes (one still leaving over it plays its leave to
+        // the end); PrtScn's leaves it for the new card to take its place
+        // ([`App::show_card`]): a click on it meanwhile is for the old capture, which
+        // `on_preview` ignores.
         if !r.instant {
-            self.preview = None;
+            self.preview = Preview::rest(self.preview.take());
         }
         let format = self.settings.screenshots.format;
         let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
@@ -5543,7 +5545,8 @@ impl App {
     /// copy has answered and the overlay does not need the UI thread (`show_waiting`). A
     /// card still showing then gives it its place: "Save elsewhere"
     /// coming to a capture's card does not enter again, nor does PrtScn's. A capture through
-    /// the overlay drops the card at once before this (`on_read`, `withhold`).
+    /// the overlay drops the card before this (`on_read`, `withhold`), one still leaving
+    /// over the overlay once its leave ends.
     fn show_preview(&mut self) {
         self.waiting.card = true;
     }
@@ -5563,20 +5566,23 @@ impl App {
             return self.notify_last();
         }
         // A card still showing gives its place to this one ([`Preview::show`]); without a
-        // new card it goes at once.
+        // new card it goes at once, unless it is leaving ([`Preview::rest`]).
         let old = self.preview.take();
         let (Some(last), Some(overlay)) = (self.last.as_mut(), self.overlay.as_mut()) else {
+            self.preview = Preview::rest(old);
             return false;
         };
         self.clip_card = None;
         let note = last.note();
         if !last.corner_card || !preview_wanted(&note, &self.settings.screenshots) {
             last.preview_open = false;
+            self.preview = Preview::rest(old);
             return false;
         }
         if let Err(e) = overlay.device() {
             warn!("preview: the renderer is lost: {e}");
             last.preview_open = false;
+            self.preview = Preview::rest(old);
             return false;
         }
         let mb = self.mailbox.clone();
@@ -5616,7 +5622,7 @@ impl App {
     /// notification. Unlike the card, it is shown for a game's instant capture too: Windows
     /// holds it back while a full-screen game runs and leaves it in the notification centre.
     fn notify_last(&mut self) -> bool {
-        self.preview = None;
+        self.preview = Preview::rest(self.preview.take());
         let (Some(last), Some(notifier)) = (self.last.as_mut(), self.notifier.as_mut()) else {
             return false;
         };

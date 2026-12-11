@@ -20,8 +20,9 @@
 //! A newer card takes the place of one still showing ([`Preview::show`] with the old one):
 //! the window stays where it is (its bottom edge, should its height change), at the opacity
 //! it has, with no second entrance; once the new picture is made the content cross-fades
-//! over 83 ms on decelerate, and the stay starts again (PrtScn's card too). A capture
-//! through the overlay drops the old card instead, at once. While it moves or has something to repaint,
+//! over 83 ms on decelerate, and the stay starts again (PrtScn's card too). A card that is
+//! leaving (clicked, or lent to a capture's overlay) is not taken: it plays its leave to the
+//! end under the new card, which enters in another window. While it moves or has something to repaint,
 //! [`Preview::frame_waits`] gives the compositor clock's handle ([`transient::FrameClock`])
 //! for the owner's message loop to wait on, and [`Preview::on_frame`] makes the frame. It
 //! lives on the thread that made it, which must run a message loop.
@@ -234,6 +235,9 @@ struct Shared {
 /// [`Preview::frame_waits`] gives `Some`, call [`Preview::on_frame`].
 pub struct Preview {
     shared: Rc<Shared>,
+    /// The card this one took the place of while it was leaving (clicked, or lent to a
+    /// capture's overlay), kept until its leave ends ([`Preview::show`]).
+    gone: RefCell<Option<Box<Preview>>>,
 }
 
 impl Preview {
@@ -264,7 +268,8 @@ impl Preview {
     /// ends.
     ///
     /// `old`, a card still showing, gives up its place: the new card takes its window where
-    /// it is, without a second entrance (see the module's documentation).
+    /// it is, without a second entrance (see the module's documentation). One that is
+    /// leaving plays its leave to the end, under the new card.
     #[allow(clippy::too_many_arguments, reason = "one card's full description")]
     pub(crate) fn show(
         renderer: &Renderer,
@@ -359,8 +364,7 @@ impl Preview {
         };
         let layout = preview_layout(local, scale, &note);
         let animate = animations_enabled();
-        // The old card goes at once unless it can give its window up.
-        let carry = old.and_then(|o| o.give_up(scale));
+        let (carry, gone) = hand_over(old, scale);
         // Without an entrance there are no nearly transparent frames to hide the picture's
         // arrival in: make it now.
         let room = layout.media.size();
@@ -381,7 +385,10 @@ impl Preview {
                 dark,
                 stay: Duration::from_secs(u64::from(seconds)),
             };
-            return Self::take_place(carry, state, card, scale, name, animate, slot, on_action);
+            let preview =
+                Self::take_place(carry, state, card, scale, name, animate, slot, on_action)?;
+            *preview.gone.borrow_mut() = gone;
+            return Ok(preview);
         }
         let phase = Phase::enter(&CARD_MOTION, now);
         let first = transient::frame(&CARD_MOTION, phase, now, animate);
@@ -446,7 +453,10 @@ impl Preview {
         // SAFETY: our window, on this thread; `raw` stays valid until `detach` (or, should
         // the window be destroyed first, WM_NCDESTROY) takes it back.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
-        let preview = Preview { shared };
+        let preview = Preview {
+            shared,
+            gone: RefCell::new(gone),
+        };
 
         if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
             if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
@@ -571,7 +581,7 @@ impl Preview {
         // SAFETY: our window, on this thread; `raw` stays valid until `detach` (or
         // WM_NCDESTROY) takes it back. The old card cleared its own pointer first.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
-        let preview = Preview { shared };
+        let preview = Preview::of(shared);
         if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
             if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
                 let _ = target.frame_ready();
@@ -636,9 +646,49 @@ impl Preview {
         })
     }
 
-    /// Whether the window is still there.
+    /// The handle of a card on `shared`, holding no other card.
+    fn of(shared: Rc<Shared>) -> Preview {
+        Preview {
+            shared,
+            gone: RefCell::new(None),
+        }
+    }
+
+    /// Whether the card plays its leave: clicked, or lent to a capture's overlay.
+    fn leaving(&self) -> bool {
+        self.shared.done.get()
+            && self.shared.hwnd.get().is_some()
+            && self
+                .shared
+                .inner
+                .try_borrow()
+                .is_ok_and(|i| matches!(i.phase, Phase::Leaving { .. }))
+    }
+
+    /// What stays of `card` when it ends now with no newer card in its place: the card
+    /// itself while it plays its leave, else the card it took the place of while that one
+    /// does; `None` when neither does. The rest goes at once. The owner keeps what stays,
+    /// with its frames, until [`Preview::is_open`] is false.
+    pub(crate) fn rest(card: Option<Preview>) -> Option<Preview> {
+        let card = card?;
+        if card.leaving() {
+            return Some(card);
+        }
+        let gone = *card.gone.take()?;
+        gone.is_open().then_some(gone)
+    }
+
+    /// Whether the window is still there, or that of the card it took the place of, still
+    /// leaving.
     pub fn is_open(&self) -> bool {
-        self.shared.hwnd.get().is_some()
+        self.shared.hwnd.get().is_some() || self.gone_open()
+    }
+
+    /// Whether the card this one took the place of is still leaving.
+    fn gone_open(&self) -> bool {
+        self.gone
+            .try_borrow()
+            .is_ok_and(|g| g.as_ref().is_some_and(|g| g.is_open()))
     }
 
     /// A capture's overlay is about to show over the card, whose frozen picture leaves it
@@ -646,9 +696,15 @@ impl Preview {
     /// with its monitor's bounds; [`Host::lend`]) to stay above it, and the card ends as a
     /// click on its close button does: `Dismissed` at once, then its own leave with the
     /// pointer going through it ([`clicked`]), so nothing brings it back should the capture
-    /// be cancelled. Nothing when it has ended already.
+    /// be cancelled. A card leaving already (clicked, or the one it took the place of) is
+    /// lent and goes on leaving. Nothing when it has ended.
     pub(crate) fn cover(&self, owners: &[(isize, Rect)]) {
-        if self.shared.done.get() {
+        if let Ok(gone) = self.gone.try_borrow()
+            && let Some(g) = gone.as_ref()
+        {
+            g.cover(owners);
+        }
+        if self.shared.hwnd.get().is_none() {
             return;
         }
         if let Ok(inner) = self.shared.inner.try_borrow()
@@ -667,10 +723,22 @@ impl Preview {
     /// empty without one, then wait a short while); `None` when it is still. Wait on them
     /// with the message queue, then call [`Preview::on_frame`].
     pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+        self.frame_due().then(transient::request_frame)
+    }
+
+    /// Whether this card, or the one it took the place of, needs a frame.
+    fn frame_due(&self) -> bool {
         // Reported but still attached: a clicked card's leave.
-        self.shared.hwnd.get()?;
-        let inner = self.shared.inner.try_borrow().ok()?;
-        needs_frame(&inner).then(transient::request_frame)
+        let own = self.shared.hwnd.get().is_some()
+            && self
+                .shared
+                .inner
+                .try_borrow()
+                .is_ok_and(|inner| needs_frame(&inner));
+        own || self
+            .gone
+            .try_borrow()
+            .is_ok_and(|g| g.as_ref().is_some_and(|g| g.frame_due()))
     }
 
     /// Makes the next frame when `signalled` is the frame clock's handle from
@@ -678,6 +746,14 @@ impl Preview {
     /// and repaints it if something changed. `renderer`, the one that showed the card,
     /// makes the picture once it has arrived. May end the card and report its action.
     pub fn on_frame(&self, signalled: Option<HANDLE>, renderer: Option<&Renderer>) {
+        if let Ok(mut gone) = self.gone.try_borrow_mut()
+            && let Some(g) = gone.as_ref()
+        {
+            g.on_frame(signalled, renderer);
+            if !g.is_open() {
+                *gone = None;
+            }
+        }
         let Some(hwnd) = self.shared.hwnd.get() else {
             return;
         };
@@ -696,6 +772,21 @@ impl Preview {
         if let Some(action) = finished {
             finish(&self.shared, action);
         }
+    }
+}
+
+/// What a newer card at `scale` gets of `old`: its window ([`Preview::give_up`]; else it goes
+/// at once), and the card to keep until its leave ends. One leaving (clicked, or lent to a
+/// capture's overlay) keeps its window until then, the new card entering in another; the
+/// card it took the place of, leaving still, goes to the new card.
+fn hand_over(old: Option<Preview>, scale: u32) -> (Option<Carry>, Option<Box<Preview>>) {
+    match old {
+        Some(o) if o.leaving() => (None, Some(Box::new(o))),
+        Some(o) => {
+            let gone = o.gone.take();
+            (o.give_up(scale), gone)
+        }
+        None => (None, None),
     }
 }
 
@@ -1655,9 +1746,7 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
         let (shared, got) = hidden_card(true, None);
         let hwnd = shared.hwnd.get().unwrap();
-        let preview = Preview {
-            shared: Rc::clone(&shared),
-        };
+        let preview = Preview::of(Rc::clone(&shared));
         clicked(&shared, PreviewAction::Open);
         assert_eq!(*got.borrow(), vec![PreviewAction::Open]);
         assert!(matches!(
@@ -1695,6 +1784,45 @@ mod tests {
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
+    /// A card still playing its leave (clicked, or lent to a capture's overlay) is not cut off
+    /// in one frame: a newer card neither takes its window nor drops it but keeps it, with
+    /// its frames, until the leave ends; with no newer card it stays the same way.
+    #[test]
+    fn a_leaving_card_plays_its_leave_to_the_end() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let (shared, got) = hidden_card(true, None);
+        let hwnd = shared.hwnd.get().unwrap();
+        clicked(&shared, PreviewAction::Open);
+        let leaving = Preview::of(Rc::clone(&shared));
+        let (carry, gone) = hand_over(Some(leaving), 100);
+        assert!(carry.is_none(), "its window is not taken");
+        let gone = gone.expect("kept by the newer card");
+        assert_eq!(shared.hwnd.get(), Some(hwnd), "still showing");
+
+        let (newer_shared, _) = hidden_card(true, None);
+        let newer_hwnd = newer_shared.hwnd.get().unwrap();
+        let newer = Preview::of(Rc::clone(&newer_shared));
+        *newer.gone.borrow_mut() = Some(gone);
+        // The newer card goes at once (a capture through the overlay, say): the leaving one
+        // stays for the rest of its leave.
+        let kept = Preview::rest(Some(newer)).expect("the leave goes on");
+        assert!(newer_shared.hwnd.get().is_none(), "the newer card went");
+        assert!(kept.is_open());
+        assert!(kept.frame_waits().is_some(), "its leave needs frames");
+        kept.on_frame(None, None);
+        assert!(kept.is_open(), "still leaving");
+        began(&shared, CARD_MOTION.leave);
+        kept.on_frame(None, None);
+        assert!(!kept.is_open(), "gone once its leave ends");
+        assert!(Preview::rest(Some(kept)).is_none());
+        assert_eq!(*got.borrow(), vec![PreviewAction::Open], "reported once");
+        // SAFETY: our windows, on this thread.
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+            DestroyWindow(newer_hwnd).unwrap();
+        }
+    }
+
     /// A capture's overlay about to show over the card holds its window above its own (its
     /// frozen picture leaves the card out) while the card leaves for good: `Dismissed` at
     /// once, the pointer going through it, nothing more at the leave's end, and the window
@@ -1727,9 +1855,7 @@ mod tests {
         .unwrap();
         // SAFETY: a plain query of our window; an unowned one gives an error.
         let owner = |h: HWND| unsafe { GetWindow(h, GW_OWNER) }.ok();
-        let preview = Preview {
-            shared: Rc::clone(&shared),
-        };
+        let preview = Preview::of(Rc::clone(&shared));
         let bounds = Rect {
             left: -10,
             top: -10,
