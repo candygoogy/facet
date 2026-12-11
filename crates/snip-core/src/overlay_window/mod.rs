@@ -290,6 +290,75 @@ impl FirstFrame {
     }
 }
 
+/// The environment variable that activates a focused open's window inside its show
+/// (`1`, `on` or `true`), the order before 2026-12-11, for an on-screen A/B
+/// ([`show_flags`]); read once, as the overlay is made.
+pub const SHOW_ACTIVATE_VAR: &str = "SNIP_SHOW_ACTIVATE";
+
+/// The environment variable that takes the foreground after an early first frame on a
+/// helper thread (`1`, `on` or `true`; off by default) so the UI thread keeps painting
+/// during the switch ([`snip_win::take_foreground_on_helper`]); read once, as the overlay
+/// is made.
+pub const FG_THREAD_VAR: &str = "SNIP_FG_THREAD";
+
+/// Whether a switch variable's value (`None` when unset) says `1`, `on` or `true`.
+fn switch_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// How a show places one window. Only the focused open's own window, when its first frame
+/// is not early ([`FirstFrame`]) or [`SHOW_ACTIVATE_VAR`] asks for it, is activated inside
+/// the show; every other window, and that one when its frame is early, shows without
+/// activation, and [`snip_win::take_foreground`] after the first frame does the switch. In
+/// real use Windows mostly lets the show activate the window, which put the switch (and the
+/// program in front letting go) before the early frame.
+fn show_flags(focus: bool, early: bool, show_activate: bool) -> SET_WINDOW_POS_FLAGS {
+    if focus && (!early || show_activate) {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_SHOWWINDOW | SWP_NOACTIVATE
+    }
+}
+
+/// How long the watch leaves the foreground to the helper thread's switch before it looks
+/// again itself: past it, a lost answer cannot keep the overlay from noticing.
+const FOREGROUND_HELPER_WAIT: Duration = Duration::from_millis(500);
+
+/// Arms the shell-surface check on `target` (the foreground was refused: a shell surface,
+/// Start or Search, may be up above the overlay); the timer's first tick looks, off the
+/// first frame's path. False, and no check, when the timer cannot be set: the overlay stays
+/// as before, its keys from the hook.
+fn arm_shell_check(s: &mut Session, target: HWND) -> bool {
+    s.shell = ShellCheck::Pending {
+        target: target.0 as isize,
+    };
+    // SAFETY: our own window; no callback, so WM_TIMER is posted to it.
+    if unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) } == 0 {
+        s.shell = ShellCheck::Idle;
+        false
+    } else {
+        true
+    }
+}
+
+/// A foreground switch handed to the helper thread ([`FG_THREAD_VAR`]), until its
+/// [`WM_OVERLAY_FOREGROUND`] comes back.
+#[derive(Debug, Clone, Copy)]
+struct ForegroundPending {
+    /// Sent back as the message's `wparam`: an older show's answer is told apart.
+    generation: usize,
+    /// The window that takes the foreground.
+    target: HWND,
+    /// The program the overlay opened over, for the focus to go back to when the session
+    /// ended before the answer came.
+    shown_over: isize,
+    /// When the switch was handed over.
+    since: Instant,
+}
+
 /// The environment variable that says how [`Overlay::warm_up`] shows the windows
 /// ([`WarmShow::from_env`]).
 pub const WARM_SHOW_VAR: &str = "SNIP_WARM_OVERLAY";
@@ -356,7 +425,9 @@ pub(crate) struct ShowSteps {
     pub(crate) setup_ms: f64,
     /// Showing the windows (`SetWindowPos`).
     pub(crate) show_windows_ms: f64,
-    /// Taking the foreground and the focus ([`snip_win::take_foreground`]).
+    /// Taking the foreground and the focus ([`snip_win::take_foreground`]). With
+    /// [`FG_THREAD_VAR`] only handing it to the helper thread; the switch itself is logged
+    /// as "overlay: foreground taken on the helper thread".
     pub(crate) take_foreground_ms: f64,
     /// Painting the first visible frame (with the selection placed at the pointer), its
     /// presents left out.
@@ -444,6 +515,9 @@ const WM_OVERLAY_HIDDEN: u32 = WM_APP + 0x44;
 /// Posted to the first window after Frame 1 so bar shadow/backdrop warm-up and deferred
 /// magnetic window-rect collection run off the hotkey-to-overlay critical path.
 const WM_OVERLAY_PREPARE_BARS: u32 = WM_APP + 0x46;
+/// Posted to the focus window by the foreground helper thread ([`FG_THREAD_VAR`]): the
+/// switch is done ([`State::on_foreground_done`]).
+const WM_OVERLAY_FOREGROUND: u32 = WM_APP + 0x48;
 
 /// Job sent to the persistent background hidden-window scanner thread.
 struct HiddenScanJob {
@@ -1841,6 +1915,18 @@ struct State {
     show_steps: Option<ShowSteps>,
     /// When a focused open paints its first visible frame ([`FIRST_FRAME_VAR`]).
     first_frame: FirstFrame,
+    /// A focused open's window is activated inside its show ([`SHOW_ACTIVATE_VAR`]).
+    show_activate: bool,
+    /// After an early first frame the foreground is taken on a helper thread
+    /// ([`FG_THREAD_VAR`]).
+    fg_thread: bool,
+    /// Hands a foreground switch to the helper thread
+    /// ([`snip_win::take_foreground_on_helper`]; tests replace it).
+    take_foreground_on_helper: fn(isize, u32, usize) -> bool,
+    /// The switch handed to the helper thread, until its answer comes.
+    foreground_pending: Option<ForegroundPending>,
+    /// Counts the switches handed to the helper thread ([`ForegroundPending::generation`]).
+    foreground_generation: usize,
     /// The pointer shape the overlay last set, so a redraw that leaves it as it is skips
     /// asking Windows what is under the pointer.
     cursor_set: Cell<Option<Shape>>,
@@ -2127,6 +2213,11 @@ impl Overlay {
             frame_drawn,
             show_steps: None,
             first_frame: FirstFrame::from_env(),
+            show_activate: switch_on(std::env::var(SHOW_ACTIVATE_VAR).ok().as_deref()),
+            fg_thread: switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
+            take_foreground_on_helper: snip_win::take_foreground_on_helper,
+            foreground_pending: None,
+            foreground_generation: 0,
             pointer_now: cursor_pos,
             move_cursor: nudge::move_cursor,
             move_history: snip_win::move_history,
@@ -3847,11 +3938,8 @@ impl State {
             for w in &mut self.windows {
                 set_ex_style(w.hwnd, unfocused, false);
                 let b = w.monitor.bounds;
-                let mut show_flags = if unfocused || Some(w.hwnd) != focus_window {
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE
-                } else {
-                    SWP_SHOWWINDOW
-                };
+                let focus = !unfocused && Some(w.hwnd) == focus_window;
+                let mut show_flags = show_flags(focus, early, self.show_activate);
                 if w.placed == Some(b) {
                     show_flags |= SWP_NOMOVE | SWP_NOSIZE;
                 }
@@ -3892,10 +3980,16 @@ impl State {
                 }
             }
             switch_at = Instant::now();
+            // After an early frame the switch may go to the helper thread
+            // ([`FG_THREAD_VAR`]); its answer finishes it ([`State::on_foreground_done`]).
+            let on_helper = early
+                && self.fg_thread
+                && focus_window.is_some_and(|t| self.foreground_on_helper(t, previous_foreground));
             // Over a full-screen program the focus stays with it: taking it would minimise it.
-            let had_focus = focus_window
-                .filter(|_| !unfocused)
-                .is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
+            let had_focus = !on_helper
+                && focus_window
+                    .filter(|_| !unfocused)
+                    .is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
             if had_focus {
                 // Free any cursor clip rectangle left by a full-screen game only when we
                 // actually obtained foreground, so a refused focus attempt never disrupts an
@@ -3908,22 +4002,13 @@ impl State {
                 // Refused the foreground it asked for: a shell surface (Start...) may be up,
                 // above the overlay. The timer's first tick looks, off the first frame's path.
                 if !had_focus
+                    && !on_helper
                     && !unfocused
                     && !self.test_mode
                     && let Some(target) = focus_window
                 {
-                    s.shell = ShellCheck::Pending {
-                        target: target.0 as isize,
-                    };
-                    s.shell_anim = shell_anim.take();
-                    // SAFETY: our own window; no callback, so WM_TIMER is posted to it. If it
-                    // fails, the overlay stays as before, its keys from the hook.
-                    if unsafe { SetTimer(Some(target), SHELL_TIMER, shell::DISMISS_EVERY_MS, None) }
-                        == 0
-                    {
-                        s.shell = ShellCheck::Idle;
-                        s.shell_anim = None;
-                    } else {
+                    if arm_shell_check(s, target) {
+                        s.shell_anim = shell_anim.take();
                         hold_entrance = defer_entrance;
                     }
                 } else if let Some(mut hold) = shell_anim.take()
@@ -4486,6 +4571,13 @@ impl State {
         else {
             return;
         };
+        // The helper thread is taking the foreground ([`FG_THREAD_VAR`]): its answer decides.
+        if self
+            .foreground_pending
+            .is_some_and(|p| p.since.elapsed() < FOREGROUND_HELPER_WAIT)
+        {
+            return;
+        }
         // A shell surface is being dismissed: the foreground is that dismissal's until it
         // ends ([`State::on_shell_timer`]), the surface going away among it.
         if shell != ShellCheck::Idle {
@@ -4666,6 +4758,67 @@ impl State {
         if triggered {
             self.promote_to_focused();
         }
+    }
+
+    /// Hands the foreground switch for `target` to the helper thread ([`FG_THREAD_VAR`]).
+    /// False when it could not be handed over: the caller switches as before.
+    fn foreground_on_helper(&mut self, target: HWND, shown_over: isize) -> bool {
+        self.foreground_generation = self.foreground_generation.wrapping_add(1);
+        let generation = self.foreground_generation;
+        if !(self.take_foreground_on_helper)(target.0 as isize, WM_OVERLAY_FOREGROUND, generation) {
+            return false;
+        }
+        self.foreground_pending = Some(ForegroundPending {
+            generation,
+            target,
+            shown_over,
+            since: Instant::now(),
+        });
+        true
+    }
+
+    /// The helper thread's foreground switch numbered `generation` is done (`set`: its
+    /// `SetForegroundWindow` reported success). [`snip_win::take_foreground`] finishes it
+    /// on this thread: at once with the focus when the switch went through, else it tries
+    /// itself, as a show without the helper does; refused, the shell-surface check starts.
+    /// A session that ended before the answer gives the foreground back to the program it
+    /// opened over, should the switch have brought a hidden overlay window in front.
+    fn on_foreground_done(&mut self, generation: usize, set: bool) {
+        let Some(p) = self
+            .foreground_pending
+            .filter(|p| p.generation == generation)
+        else {
+            return;
+        };
+        self.foreground_pending = None;
+        let waited_ms = snip_capture::ms(p.since.elapsed());
+        if self.session.is_none() {
+            let current = (self.foreground)();
+            let ours = |hwnd: isize| self.windows.iter().any(|w| w.hwnd.0 as isize == hwnd);
+            if ours(current) && p.shown_over != 0 && !ours(p.shown_over) {
+                (self.restore_foreground)(p.shown_over);
+            }
+            info!(
+                waited_ms,
+                set, "overlay: the session ended before the helper's foreground switch"
+            );
+            return;
+        }
+        let had_focus = (self.take_foreground)(p.target.0 as isize);
+        if had_focus {
+            (self.free_clip)();
+        }
+        let test_mode = self.test_mode;
+        if let Some(s) = self.session.as_mut() {
+            s.had_focus |= had_focus;
+            if !had_focus && !test_mode && s.activation == Activation::Focused {
+                arm_shell_check(s, p.target);
+            }
+        }
+        info!(
+            waited_ms,
+            set, had_focus, "overlay: foreground taken on the helper thread"
+        );
     }
 
     /// Restores foreground to `session.shown_over` if this session took focus, `shown_over`
@@ -5507,6 +5660,10 @@ impl State {
             }
             WM_OVERLAY_ZONES => {
                 self.take_zones();
+                return Some(LRESULT(0));
+            }
+            WM_OVERLAY_FOREGROUND => {
+                self.on_foreground_done(wp.0, lp.0 != 0);
                 return Some(LRESULT(0));
             }
             _ => {}

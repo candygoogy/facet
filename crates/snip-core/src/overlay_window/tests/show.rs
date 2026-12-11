@@ -209,6 +209,96 @@ fn the_first_frame_goes_before_the_foreground_switch_unless_asked_otherwise() {
     }
 }
 
+/// A focused open whose first frame comes early shows its window without activation, as
+/// every other window, so the foreground switch comes after that frame; a frame after the
+/// switch, or `SNIP_SHOW_ACTIVATE=1`, activates it inside the show as before.
+#[test]
+fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {
+    let activates = |focus, early, show_activate| {
+        let flags = show_flags(focus, early, show_activate);
+        assert!(has(flags, SWP_SHOWWINDOW));
+        !has(flags, SWP_NOACTIVATE)
+    };
+    assert!(!activates(true, true, false));
+    assert!(activates(true, true, true));
+    assert!(activates(true, false, false));
+    assert!(!activates(false, true, true));
+    assert!(!activates(false, false, false));
+    assert!(switch_on(Some(" 1 ")) && switch_on(Some("On")) && switch_on(Some("true")));
+    assert!(!switch_on(None) && !switch_on(Some("0")) && !switch_on(Some("off")));
+}
+
+/// With `SNIP_FG_THREAD=1` the switch after an early frame goes to the helper thread: the
+/// watch leaves the overlay as it is until the answer, which finishes the switch on the UI
+/// thread (an older show's answer does nothing). A session that ended first gives the
+/// foreground back to the program it opened over.
+#[test]
+fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static HANDED: Cell<Option<usize>> = const { Cell::new(None) };
+        static TAKEN: Cell<usize> = const { Cell::new(0) };
+        static RESTORED: Cell<isize> = const { Cell::new(0) };
+    }
+    fn hand(_: isize, msg: u32, generation: usize) -> bool {
+        assert_eq!(msg, WM_OVERLAY_FOREGROUND);
+        HANDED.set(Some(generation));
+        true
+    }
+    fn take(hwnd: isize) -> bool {
+        TAKEN.set(TAKEN.get() + 1);
+        FG.set(hwnd);
+        true
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.fg_thread = true;
+        state.take_foreground_on_helper = hand;
+        state.take_foreground = take;
+        state.foreground = || FG.get();
+        state.restore_foreground = |hwnd| {
+            RESTORED.set(hwnd);
+            FG.set(hwnd);
+        };
+    }
+    let hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+    for ends_first in [false, true] {
+        FG.set(GAME);
+        TAKEN.set(0);
+        RESTORED.set(0);
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show(frozen, Vec::new(), Mode::Rectangle, true)
+            .unwrap();
+        let generation = HANDED.take().expect("handed to the helper");
+        let mut state = overlay.state.borrow_mut();
+        assert_eq!(
+            TAKEN.get(),
+            0,
+            "not taken on the UI thread before the answer"
+        );
+        state.focus_moved(GAME, true);
+        let s = state.session.as_ref().unwrap();
+        assert_eq!((s.activation, s.had_focus), (Activation::Focused, false));
+        if ends_first {
+            state.close();
+            FG.set(hwnd);
+            state.on_foreground_done(generation, true);
+            assert_eq!((TAKEN.get(), RESTORED.get()), (0, GAME));
+        } else {
+            state.on_foreground_done(generation.wrapping_add(1), true);
+            assert_eq!(TAKEN.get(), 0, "an older show's answer");
+            state.on_foreground_done(generation, true);
+            assert_eq!(TAKEN.get(), 1);
+            assert!(state.session.as_ref().unwrap().had_focus);
+            state.close();
+        }
+        drop(state);
+        settle_frames(&mut overlay);
+    }
+}
+
 /// The real foreground window as it may be under load: another one at every look.
 fn foreground_switching() -> isize {
     use std::sync::atomic::{AtomicIsize, Ordering};

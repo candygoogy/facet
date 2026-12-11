@@ -20,7 +20,7 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME,
-    HANDLE, HWND, LPARAM, RECT, WIN32_ERROR,
+    HANDLE, HWND, LPARAM, RECT, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_3DFACE, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
@@ -68,11 +68,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
     GetClipCursor, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, RegisterClassW,
-    SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SW_RESTORE,
-    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, PostMessageW,
+    RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME,
+    SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, w};
 
@@ -1278,6 +1279,59 @@ pub fn try_foreground(hwnd: isize) -> ForegroundTry {
             ours: GetForegroundWindow() == target,
         }
     }
+}
+
+/// The foreground switch of [`try_foreground`] without its `SetFocus`, done on a helper
+/// thread so the thread that owns `hwnd` keeps painting while the program in front lets
+/// go. Windows grants the foreground per process, so the helper has the UI thread's right.
+/// When done it posts `msg` to `hwnd` with `wparam`, and an `lparam` of 1 when
+/// `SetForegroundWindow` reported success; the owner then calls [`take_foreground`], which
+/// returns at once when the switch went through and sets the focus on its own thread.
+/// False when the helper thread cannot be started: nothing is posted then.
+pub fn take_foreground_on_helper(hwnd: isize, msg: u32, wparam: usize) -> bool {
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{Sender, channel};
+    /// A window, the message posted to it when done, and its `wparam`.
+    type Job = (isize, u32, usize);
+    static HELPER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    let helper = HELPER.get_or_init(|| {
+        let (send, jobs) = channel::<Job>();
+        std::thread::Builder::new()
+            .name("snip-foreground".into())
+            .spawn(move || {
+                for (hwnd, msg, wparam) in jobs {
+                    let target = HWND(hwnd as *mut _);
+                    // SAFETY: plain calls; an invalid window handle makes them fail, not
+                    // misbehave. The input attachment is undone before the post.
+                    let set = unsafe {
+                        let foreground = GetForegroundWindow();
+                        if foreground == target {
+                            true
+                        } else {
+                            let their_thread = GetWindowThreadProcessId(foreground, None);
+                            let our_thread = GetCurrentThreadId();
+                            let attached = their_thread != 0
+                                && their_thread != our_thread
+                                && AttachThreadInput(our_thread, their_thread, true).as_bool();
+                            let set = SetForegroundWindow(target).as_bool();
+                            if attached {
+                                let _ = AttachThreadInput(our_thread, their_thread, false);
+                            }
+                            set
+                        }
+                    };
+                    // SAFETY: posting to a window handle; a vanished one fails harmlessly.
+                    let _ = unsafe {
+                        PostMessageW(Some(target), msg, WPARAM(wparam), LPARAM(isize::from(set)))
+                    };
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    helper
+        .as_ref()
+        .is_some_and(|send| crate::lock(send).send((hwnd, msg, wparam)).is_ok())
 }
 
 /// Lets the process `pid` bring a window to the front, as a launch that hands work to it
