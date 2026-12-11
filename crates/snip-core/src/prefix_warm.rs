@@ -23,16 +23,6 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| crate::warm::switch_on(std::env::var(SWITCH_VAR).ok().as_deref()))
 }
 
-/// The environment variable that turns off the same warm-up for opens without the prefix
-/// ([`cold_open_overlaps`]): `0`, `off` or `false`.
-const COLD_SWITCH_VAR: &str = "SNIP_COLD_OPEN_WARM";
-
-/// Whether opens without the prefix warm the first frame ([`COLD_SWITCH_VAR`]); read once.
-pub(crate) fn cold_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(COLD_SWITCH_VAR).ok().as_deref()))
-}
-
 /// Whether an open the prefix did not lead (PrtScn, the tray, Home, a delayed snip) makes
 /// its Desktop Duplication sessions first and paints the first frame ahead
 /// ([`crate::overlay_window::Overlay::prefix_warm`]) while the sessions wait for the
@@ -40,6 +30,8 @@ pub(crate) fn cold_enabled() -> bool {
 /// Only for an open that shows the overlay, after the full-screen check found no
 /// full-screen program in front (as the prefix's sessions), and only when the warm-ups are
 /// on; [`PrefixWarm::on_prefix`] then says whether the renderer was quiet long enough.
+/// The user's screen session of 2026-12-11 (`--trigger uri --pause-s 20`, 2x2 interleaved,
+/// 8 runs each): Core's `shown_ms` p50 7.39 / 7.79 ms this way against 8.28 / 8.73 ms.
 pub(crate) fn cold_open_overlaps(
     enabled: bool,
     made_at_prefix: bool,
@@ -109,7 +101,7 @@ mod tests {
     #[test]
     fn only_an_overlay_open_without_the_prefixs_sessions_overlaps_the_freeze() {
         assert!(cold_open_overlaps(true, false, true, false));
-        // Switched off, sessions from the prefix, PrtScn taking the whole screen at once
+        // The warm-ups switched off, sessions from the prefix, PrtScn taking the whole screen at once
         // (no overlay), or a full-screen program in front: as before.
         assert!(!cold_open_overlaps(false, false, true, false));
         assert!(!cold_open_overlaps(true, true, true, false));

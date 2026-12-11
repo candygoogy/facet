@@ -4233,7 +4233,7 @@ impl App {
         // menus), and the first frame is painted ahead while they wait for the compositor's
         // first frame; the freeze then takes it from them ([`prefix_warm::cold_open_overlaps`]).
         let overlap = prefix_warm::cold_open_overlaps(
-            prefix_warm::cold_enabled() && prefix_warm::enabled() && warm::enabled(),
+            prefix_warm::enabled() && warm::enabled(),
             warm.is_some(),
             check.is_some(),
             check
