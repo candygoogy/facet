@@ -60,7 +60,8 @@ pub fn flyout_opening(elapsed: Duration, enabled: bool) -> Option<f32> {
 /// How long a bar takes to slide in (the Quick markup toolbar, the colour picker's bar, the
 /// capture bar): Windows' popup entrance (`TAS_SHOWPOPUP`, read from uxtheme's animation
 /// data, which WinUI's `PopupThemeTransition` plays): a translate over 367 ms on
-/// `cubic-bezier(0.1, 0.9, 0.2, 1)` ([`popup_slide`]).
+/// `cubic-bezier(0.1, 0.9, 0.2, 1)` ([`popup_slide`]). A bar's slide lands sooner, aimed past
+/// its place ([`BAR`]).
 pub const TOOLBAR_SLIDE: Duration = Duration::from_millis(367);
 /// How long a bar takes to fade in, linear: the popup entrance's opacity step, 83 ms.
 /// Windows starts it 83 ms in; snip starts it at once, so the bar shows from its first
@@ -69,6 +70,8 @@ pub(crate) const TOOLBAR_FADE: Duration = Duration::from_millis(table::FASTER_MS
 /// How far a bar slides while it enters or leaves, in DIPs: the toolbar from the
 /// selection's side, the capture bar and the picker's bar from above.
 pub const TOOLBAR_SLIDE_DIP: f32 = 8.0;
+/// How far past its place a bar's slide aims as it enters, in DIPs ([`Category::land`]).
+const BAR_LAND_DIP: f32 = 5.0;
 
 /// Windows' popup entrance curve, `cubic-bezier(0.1, 0.9, 0.2, 1)`.
 pub(crate) fn popup_slide(t: f32) -> f32 {
@@ -126,6 +129,12 @@ pub struct Category {
     /// Each part's closing (opacity, slide, reveal): [`LEAVE`] but for [`BLEND`] and
     /// [`TIP`].
     close: [Opening; 3],
+    /// How far past its place its slide aims as it opens, as a share of the slide's length:
+    /// it stops in place, which it reaches at a steady pace. Drawn on whole pixels, a slide
+    /// eased all the way in takes its last 1-pixel step long after the one before, a tick
+    /// into place: on Windows' popup curve 16 or 17 refreshes (70 ms at 240 Hz). 0.0: it
+    /// eases all the way in.
+    land: f32,
 }
 
 /// A drop-down menu (the mode menu, More tools, the picker's format menu): revealed from
@@ -144,6 +153,7 @@ pub const MENU: Category = Category {
     ],
     close_to: [Some(0.0), None, None],
     close: LEAVE,
+    land: 0.0,
 };
 
 /// A flyout (tools, colours, "…", the text menu): fades in and slides from its button's
@@ -161,11 +171,13 @@ pub const FLYOUT: Category = Category {
     ],
     close_to: [Some(0.0), Some(0.0), None],
     close: LEAVE,
+    land: 0.0,
 };
 
 /// A bar (the capture bar, the Quick markup toolbar, the colour picker's bar, the crop
-/// bar): Windows' popup entrance, fading in over 83 ms and sliding over 367 ms; it fades
-/// out and slides back over [`CLOSE`].
+/// bar): Windows' popup entrance, fading in over 83 ms and sliding on its 367 ms curve, aimed
+/// 5 DIPs past its place so it lands on whole pixels at a steady pace, within the fade; it
+/// fades out and slides back over [`CLOSE`].
 pub const BAR: Category = Category {
     start: Appear {
         opacity: 0.0,
@@ -179,6 +191,7 @@ pub const BAR: Category = Category {
     ],
     close_to: [Some(0.0), Some(0.0), None],
     close: LEAVE,
+    land: BAR_LAND_DIP / TOOLBAR_SLIDE_DIP,
 };
 
 /// The magnifier while selecting: it fades in over 83 ms as a bar does (the
@@ -196,6 +209,7 @@ pub const LOUPE: Category = Category {
     ],
     close_to: [Some(0.0), None, None],
     close: LEAVE,
+    land: 0.0,
 };
 
 /// The lens while selecting: it grows out of the pixels
@@ -215,6 +229,7 @@ pub const LENS: Category = Category {
     ],
     close_to: [Some(0.0), None, None],
     close: LEAVE,
+    land: 0.0,
 };
 
 /// A row whose buttons change in place (the editor's command row turning into the crop
@@ -233,6 +248,7 @@ pub const BLEND: Category = Category {
     ],
     close_to: [Some(0.0), None, None],
     close: [(STATE_BLEND, decelerate); 3],
+    land: 0.0,
 };
 
 /// A tooltip, or a hint beside the pointer: it fades in and out over [`HINT_FADE`],
@@ -251,6 +267,7 @@ pub const TIP: Category = Category {
     ],
     close_to: [Some(0.0), None, None],
     close: [(HINT_FADE, linear); 3],
+    land: 0.0,
 };
 
 /// How long the bars take to fade out where something takes their place at once: the Text
@@ -344,6 +361,15 @@ impl Presence {
                     continue;
                 }
                 let t = progress(elapsed, length, true, curve);
+                let land = if i == 1 { self.category.land } else { 0.0 };
+                if land > 0.0 {
+                    // What is left of the way, aimed `land` past its place, stops there.
+                    let way = 1.0 - f;
+                    let left = ((1.0 - t) * (way + land) - land).max(0.0);
+                    done &= left == 0.0;
+                    a.set(i, 1.0 - left);
+                    continue;
+                }
                 done &= t >= 1.0;
                 a.set(i, f + (1.0 - f) * t);
             }
@@ -1855,7 +1881,8 @@ mod tests {
     #[test]
     fn the_bar_enters_with_its_first_frame_as_a_popup() {
         // Every element that appears animates: the bar fades in over 83 ms and slides down
-        // over 367 ms (Windows' popup entrance), usable from the first frame.
+        // on Windows' popup curve, landing on whole pixels within the fade, usable from the
+        // first frame.
         let now = Instant::now();
         let mut a = BarAnimations::new(true);
         a.update(&bar(), None, now);
@@ -1867,12 +1894,43 @@ mod tests {
                 slide: 0.0
             })
         );
+        assert!(at(20).is_some_and(|e| e.slide > 0.6 && e.slide < 1.0));
         assert!(at(41).is_some_and(|e| (e.opacity - 41.0 / 83.0).abs() < 0.01));
-        assert!(at(83).is_some_and(|e| e.opacity == 1.0 && e.slide > 0.6 && e.slide < 1.0));
-        assert_eq!(at(367), None);
-        assert!(a.running(now + Duration::from_millis(366)));
-        assert_eq!(a.motion(now + Duration::from_millis(367)), Motion::SETTLED);
-        assert!(!a.running(now + Duration::from_millis(367)));
+        // In place and opaque at 83 ms: nothing is left to paint, though the curve runs on.
+        assert!(at(82).is_some_and(|e| e.slide == 1.0));
+        assert!(a.running(now + Duration::from_millis(82)));
+        assert_eq!(a.motion(now + Duration::from_millis(83)), Motion::SETTLED);
+        assert!(!a.running(now + Duration::from_millis(83)));
+    }
+
+    #[test]
+    fn the_bar_lands_on_whole_pixels_without_a_late_last_step() {
+        // The refreshes (240 Hz) at which the bar, drawn on whole pixels, shows somewhere
+        // new: its last two steps come at most two refreshes apart, at any scale.
+        let frame = Duration::from_nanos(1_000_000_000 / 240);
+        for scale in [100, 125, 150, 200, 250] {
+            let mut b = bar();
+            b.scale_percent = scale;
+            let px = snip_geometry::dip_to_px(TOOLBAR_SLIDE_DIP, scale) as f32;
+            let now = Instant::now();
+            let mut a = BarAnimations::new(true);
+            a.update(&b, None, now);
+            let mut shown = None;
+            let mut steps = Vec::new();
+            for n in 0..100u32 {
+                let e = a.motion(now + frame * n).bar_entrance;
+                let dy = e.map_or(0.0, |e| ((1.0 - e.slide) * px).round());
+                if shown != Some(dy) {
+                    steps.push(n);
+                    shown = Some(dy);
+                }
+            }
+            let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(
+                gaps.len() >= 2 && gaps[gaps.len() - 2..].iter().all(|g| *g <= 2),
+                "{scale} %: steps at {steps:?}"
+            );
+        }
     }
 
     #[test]
@@ -1926,7 +1984,7 @@ mod tests {
         );
         assert_eq!(a.motion(now + CLOSE).bar_ghost, None);
         // Back to the capture bar halfway: it comes back from where it got to, while the
-        // picker's bar, halfway into its entrance, goes from there.
+        // picker's bar, in place by then (its entrance over: `None`), goes from there.
         let back = now + CLOSE / 2;
         let picker_then = a.motion(back).bar_entrance;
         a.update(&capture, None, back);
@@ -1934,7 +1992,7 @@ mod tests {
         assert_eq!(m.bar_entrance, half);
         assert_eq!(
             m.bar_ghost.map(|(b, e)| (b.rect, Some(e))),
-            Some((picker.rect, picker_then))
+            Some((picker.rect, picker_then.or(Some(Appear::IN.into()))))
         );
     }
 
@@ -2325,14 +2383,14 @@ mod tests {
                 .map(|e| (e.opacity, e.slide))
         };
         assert_eq!(at(&a, 0), Some((0.0, 0.0)));
-        // Linear fade over 83 ms; the slide on cubic-bezier(0.1, 0.9, 0.2, 1), mostly done
-        // by then, settles at 367 ms.
+        // Linear fade over 83 ms; the slide on cubic-bezier(0.1, 0.9, 0.2, 1) over 367 ms,
+        // aimed past its place: in place before the fade is over, and then it is done.
+        assert!(at(&a, 20).is_some_and(|(_, s)| s > 0.6 && s < 1.0));
         assert!(at(&a, 41).is_some_and(|(o, _)| (o - 41.0 / 83.0).abs() < 0.01));
-        assert!(at(&a, 83).is_some_and(|(o, s)| o == 1.0 && s > 0.6 && s < 1.0));
-        assert!(at(&a, 366).is_some());
-        assert_eq!(at(&a, 367), None);
-        assert!(a.running(now + Duration::from_millis(366)));
-        assert!(!a.running(now + Duration::from_millis(367)));
+        assert!(at(&a, 82).is_some_and(|(o, s)| o < 1.0 && s == 1.0));
+        assert_eq!(at(&a, 83), None);
+        assert!(a.running(now + Duration::from_millis(82)));
+        assert!(!a.running(now + Duration::from_millis(83)));
         // Told again while shown, it does not start over; hidden, it fades out and slides
         // back; shown once gone, it enters again.
         a.set_toolbar(Some(&strip), now + Duration::from_millis(400));
