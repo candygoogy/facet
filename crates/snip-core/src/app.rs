@@ -2226,13 +2226,14 @@ impl App {
             if self.pins.lent_ahead() {
                 self.pins.uncover();
             }
-            // And the overlay's hidden windows go back where they were.
+            // And the overlay's hidden windows go back where they were, with its priorities.
             if let Some(o) = self
                 .overlay
                 .as_mut()
                 .filter(|o| !o.is_open() && !o.is_fading())
             {
                 o.undo_raise_ahead();
+                o.drop_boost_ahead();
             }
             return;
         }
@@ -2294,9 +2295,11 @@ impl App {
                 .filter(|o| !o.is_open() && !o.is_fading())
         {
             let raised = o.raise_ahead();
+            // And the priorities its show would take on the way to the first frame.
+            let boosted = Overlay::boost_ahead_enabled() && o.boost_ahead();
             debug!(
                 raised,
-                "warm-up: the overlay's hidden windows raised at the prefix"
+                boosted, "warm-up: the overlay's hidden windows raised at the prefix"
             );
         }
         // The pins' chromes lent to the overlay's hidden windows now, off the open's path.

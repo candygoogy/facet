@@ -629,3 +629,29 @@ fn opening_in_dark_vs_light_applies_matching_theme_dim() {
     }
     overlay.state.borrow_mut().close();
 }
+
+/// The priorities taken at the prefix go to the show that follows; with no show they go
+/// back, the device's GPU priority as it was. None are taken while the overlay is open.
+#[test]
+fn priorities_taken_at_the_prefix_go_to_the_show_or_back() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let before = overlay.state.borrow().renderer.gpu_priority();
+    assert!(overlay.boost_ahead());
+    assert!(!overlay.boost_ahead(), "taken already");
+    assert!(overlay.drop_boost_ahead());
+    assert_eq!(overlay.state.borrow().renderer.gpu_priority(), before);
+    assert!(!overlay.drop_boost_ahead(), "nothing left to give back");
+    assert!(overlay.boost_ahead());
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    assert!(
+        overlay.state.borrow().boost_ahead.is_none(),
+        "the show took them"
+    );
+    assert!(!overlay.boost_ahead(), "the overlay is open");
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+    assert_eq!(overlay.state.borrow().renderer.gpu_priority(), before);
+}

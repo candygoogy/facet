@@ -1,6 +1,7 @@
 //! The Win+Shift prefix's warm-up of the first frame ([`crate::prefix_warm`] says when), and
 //! the raise of the hidden windows to the top of the Z order ahead of the show.
 
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -11,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use snip_geometry::Mode;
 use snip_render::{capture_bar, warm_marks};
 
-use super::{Overlay, State, SystemLook};
+use super::{Boost, GPU_PRIORITY, Overlay, State, SystemLook};
 
 /// Flags of a Z-order move that neither shows, moves, sizes nor activates.
 const Z_ONLY: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS =
@@ -36,6 +37,42 @@ impl Overlay {
         self.state.borrow_mut().undo_raise_ahead()
     }
 
+    /// At the capture key's prefix: the priorities the overlay raises while it is open (the
+    /// process's, the UI thread's with its MMCSS task, the device's GPU priority) are taken
+    /// now, so the show that follows does not take them on its way to the first frame
+    /// (about 0.06 ms, 2026-12-11, provisional). Call it on the UI thread. Nothing while the
+    /// overlay is open or fading out, or when they are taken already. Whether it took them.
+    pub fn boost_ahead(&mut self) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.session.is_some() || state.exit.is_some() || state.boost_ahead.is_some() {
+            return false;
+        }
+        state.boost_ahead = Some(state.boost());
+        true
+    }
+
+    /// Whether the prefix takes the priorities ahead ([`Overlay::boost_ahead`]): on unless
+    /// `SNIP_BOOST_AHEAD=0` (read once) leaves them to the show, for the screen's A/B.
+    pub fn boost_ahead_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            crate::warm::switch_on(std::env::var("SNIP_BOOST_AHEAD").ok().as_deref())
+        })
+    }
+
+    /// No capture followed the prefix: the priorities [`Overlay::boost_ahead`] took go back.
+    /// Whether there were any.
+    pub fn drop_boost_ahead(&mut self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(boost) = state.boost_ahead.take() else {
+            return false;
+        };
+        if let Some(before) = boost.gpu_priority_before {
+            state.renderer.set_gpu_priority(before);
+        }
+        true
+    }
+
     /// Paints, off-screen and unseen, the marks layer's first frame of a capture on the
     /// monitor under the pointer (its capture bar as the last capture left it), so the
     /// capture the prefix leads to finds what an idle spell let go made again and the
@@ -47,6 +84,23 @@ impl Overlay {
 }
 
 impl State {
+    /// Raises what the overlay raises while it is open ([`Boost`]): the overlay's frames
+    /// should not wait behind a busy game.
+    pub(super) fn boost(&self) -> Boost {
+        let priority = snip_win::raise_priority();
+        let gpu_priority_before = self.renderer.gpu_priority();
+        let gpu_priority = gpu_priority_before.and_then(|_| {
+            (1..=GPU_PRIORITY)
+                .rev()
+                .find(|p| self.renderer.set_gpu_priority(*p))
+        });
+        Boost {
+            priority,
+            gpu_priority_before,
+            gpu_priority,
+        }
+    }
+
     /// [`Overlay::raise_ahead`].
     fn raise_ahead(&mut self) -> usize {
         self.raised_ahead.clear();
