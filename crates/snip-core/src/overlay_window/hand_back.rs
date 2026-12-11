@@ -45,7 +45,7 @@ fn keeps(value: Option<&str>) -> bool {
 static HIDES: AtomicU64 = AtomicU64::new(0);
 
 /// The overlay's windows hid (or are about to): hand-backs not done yet are dropped; the
-/// hide gives the foreground back itself.
+/// hide gives the foreground back itself while it is still the overlay's.
 pub(super) fn windows_hidden() {
     HIDES.fetch_add(1, Ordering::Relaxed);
 }
@@ -69,7 +69,7 @@ pub(super) fn hand_back(target: isize, ours: Vec<isize>) {
         hides: HIDES.load(Ordering::Relaxed),
         asked: Instant::now(),
     };
-    // Without the helper the hide gives the foreground back, as before.
+    // Without the helper the hide gives the foreground back.
     if let Some(tx) = helper() {
         let _ = tx.send(job);
     }
@@ -126,7 +126,7 @@ fn run(job: &Job) {
             return;
         }
         // A topmost window brought to the front now would cover the fade where it lies:
-        // the hide gives it the foreground at the fade's end instead, as before.
+        // the hide gives it the foreground at the fade's end instead.
         if GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 {
             info!(
                 waited_ms,
