@@ -47,8 +47,10 @@ use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
     GetPriorityClass, GetProcessTimes, GetThreadPriority, IDLE_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass,
-    SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling,
+    QueryFullProcessImageNameW, SetPriorityClass, SetProcessInformation, SetThreadPriority,
+    THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{
@@ -1345,6 +1347,32 @@ impl PriorityBoost {
     }
 }
 
+/// Opts this process out of execution-speed power throttling (EcoQoS): `SetProcessInformation`
+/// with `ProcessPowerThrottling`, control mask `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` and
+/// state mask 0, Microsoft's "HighQoS" example. Without it Windows infers the level, and a
+/// process with no visible window (Core between captures) may be classed as background work:
+/// on a hybrid processor on battery, efficiency cores and a lower clock for the key's hand-off,
+/// the freeze and the first frame. Core idles in blocking waits, so asking for full speed
+/// costs no power. Only an error to log if Windows refuses.
+pub fn opt_out_of_power_throttling() -> Result<(), WinError> {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the pseudo handle of this process (full access); `state` is a live local of the
+    // size passed.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+    .map_err(|e| WinError::from_win("SetProcessInformation(ProcessPowerThrottling)", &e))
+}
+
 /// Raises the process to Above Normal and the calling thread to Highest, so the overlay's
 /// frames are not held up behind a busy full-screen game. Neither needs a privilege. A
 /// process already above Above Normal (or a thread already at Highest or above) is left
@@ -1492,6 +1520,12 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn windows_takes_the_power_throttling_opt_out() {
+        // A refusal would mean the structure or its size is wrong.
+        opt_out_of_power_throttling().unwrap();
+    }
 
     #[test]
     fn recordings_folder_default_is_videos_screen_recordings() {
