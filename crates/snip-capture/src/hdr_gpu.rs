@@ -1,16 +1,21 @@
 //! GPU-side HDR (`DXGI_FORMAT_R16G16B16A16_FLOAT`) to SDR (`DXGI_FORMAT_B8G8R8A8_UNORM`)
-//! tone-mapping on an isolated Direct3D 11 device.
+//! tone-mapping on the caller's own Direct3D 11 device and immediate context.
 //!
 //! Converting 4K HDR captures on the CPU requires a 66.4 MB staging readback, a synchronous
 //! GPU stall, a 33.2 MB buffer allocation, an 8.3M-pixel scalar loop, and a 33.2 MB upload.
-//! Running the conversion on an isolated D3D11 device on the same adapter keeps the entire
-//! pipeline in VRAM (~0.3 ms) while guaranteeing that caller's Direct2D/D3D11 immediate
-//! context never has its shaders, render targets, or blend state touched (only pure
-//! `CopySubresourceRegion` runs on the caller's context, which is safe across threads under
-//! `SetMultithreadProtected`).
+//! One full-screen draw on the graphics card does the same in VRAM. The draw runs on the
+//! caller's immediate context inside its own `ID3DDeviceContextState`
+//! (`ID3D11DeviceContext1::SwapDeviceContextState`, Direct3D 11.1 device sharing), under the
+//! device's `ID3D11Multithread` lock, so the caller's Direct2D / Direct3D state is put back
+//! exactly as it was. It reads the captured frame through a shader view and writes straight
+//! into the texture the shot keeps: no second device, no shared textures, no copies, and no
+//! CPU wait unless the caller asks for one (as the SDR copy). It once ran on a second device
+//! with a shared texture pair and two CPU waits; on a 4K source that cost ~150 ms and ~28 MB
+//! private for the first conversion, ~8 ms after each idle trim (the pair rebuilt) and
+//! ~0.7 ms warm, against ~3 ms, ~0.25 ms and ~0.2 ms now (2026-12-11, provisional).
 //!
-//! If any GPU step fails (e.g., software WARP device without shared-resource support), callers
-//! fall back transparently to [`crate::hdr::HalfToSrgb8`].
+//! If any GPU step fails (no Direct3D 11.1 context state), callers fall back transparently to
+//! [`crate::hdr::HalfToSrgb8`].
 //!
 //! ## HLSL source (compiled with Windows SDK `fxc.exe /nologo /Gis /O3`)
 //!
@@ -44,31 +49,22 @@
 //! ```
 
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, LUID};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BUFFER_DESC, D3D11_CREATE_DEVICE_FLAG, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11PixelShader, ID3D11Query, ID3D11RenderTargetView, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device,
+    ID3D11Device1, ID3D11DeviceContext1, ID3D11Multithread, ID3D11PixelShader,
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    ID3DDeviceContextState,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource};
 use windows::core::Interface;
 
 use crate::freeze::{Gpu, Use};
 use crate::hdr::white_scale;
-
-const GPU_WAIT: Duration = Duration::from_secs(1);
 
 const VS_DXBC: &[u8] = &[
     0x44, 0x58, 0x42, 0x43, 0x1A, 0xF8, 0xFF, 0x52, 0xFF, 0x40, 0x83, 0x83, 0xE3, 0x40, 0x4E, 0x5D,
@@ -199,263 +195,181 @@ const PS_DXBC: &[u8] = &[
     0x00, 0x00, 0x00, 0x00,
 ];
 
-/// Cached shared-texture pair for one `(caller_device_ptr, w, h)` to avoid reallocating
-/// 66 MB + 33 MB VRAM textures and per-call event queries on repeated HDR freezes.
-struct SharedPair {
-    caller_dev: usize,
-    w: u32,
-    h: u32,
-    /// Owned by caller's device; written via `CopySubresourceRegion` only.
-    caller_hdr: ID3D11Texture2D,
-    /// Reusable event query on caller's device for synchronizing VRAM copies.
-    caller_query: ID3D11Query,
-    /// Opened on the isolated converter device from `caller_hdr`'s shared handle.
-    iso_srv: ID3D11ShaderResourceView,
-    /// Owned by the isolated converter device; rendered into by `ps_main`.
-    _iso_dst: ID3D11Texture2D,
-    iso_rtv: ID3D11RenderTargetView,
-    /// Opened on caller's device from `_iso_dst`'s shared handle.
-    caller_dst: ID3D11Texture2D,
-}
-
-/// Isolated D3D11 device + compiled shaders dedicated solely to HDR-to-SDR conversion.
+/// The conversion's shaders and pipeline state on one caller device. Its pipeline lives in
+/// `state`, swapped in around each draw, so the caller's own state is never touched.
 struct HdrConverter {
-    adapter_luid: (u32, i32),
+    /// The caller device these objects belong to.
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    vs: ID3D11VertexShader,
-    ps: ID3D11PixelShader,
+    context1: ID3D11DeviceContext1,
+    multithread: Option<ID3D11Multithread>,
+    state: ID3DDeviceContextState,
     params: ID3D11Buffer,
-    query: ID3D11Query,
-    pair: Option<SharedPair>,
+    /// The white scale `params` holds, to skip the upload when it has not changed.
+    inv_white: Option<f32>,
+    _vs: ID3D11VertexShader,
+    _ps: ID3D11PixelShader,
 }
 
-// SAFETY: `HdrConverter` is only ever accessed while holding `CONVERTER`'s `Mutex`, and
-// D3D11 devices/contexts/resources are safe to use from any thread under external mutual
-// exclusion.
+// SAFETY: `HdrConverter` is only ever accessed while holding `CONVERTER`'s `Mutex`, and the
+// immediate context only inside `ContextScope` (the device's multithread lock), and D3D11
+// devices/contexts/resources are safe to use from any thread under external mutual exclusion.
 unsafe impl Send for HdrConverter {}
 
 static CONVERTER: Mutex<Option<HdrConverter>> = Mutex::new(None);
 
-fn adapter_luid(device: &ID3D11Device) -> Option<(u32, i32)> {
-    let dxgi: IDXGIDevice = device.cast().ok()?;
-    // SAFETY: plain COM queries on a live device.
-    let desc = unsafe { dxgi.GetAdapter().ok()?.GetDesc().ok()? };
-    let LUID { LowPart, HighPart } = desc.AdapterLuid;
-    Some((LowPart, HighPart))
+/// Holds the device's `ID3D11Multithread` lock and swaps in the converter's context state;
+/// swaps the caller's state back and releases the lock on drop (early returns included).
+struct ContextScope<'a> {
+    multithread: Option<&'a ID3D11Multithread>,
+    context1: &'a ID3D11DeviceContext1,
+    previous: Option<ID3DDeviceContextState>,
+}
+
+impl<'a> ContextScope<'a> {
+    fn enter(
+        multithread: Option<&'a ID3D11Multithread>,
+        context1: &'a ID3D11DeviceContext1,
+        state: &ID3DDeviceContextState,
+    ) -> ContextScope<'a> {
+        if let Some(mt) = multithread {
+            // SAFETY: a live interface on the device's immediate context; paired with `Leave`
+            // in `Drop`.
+            unsafe { mt.Enter() };
+        }
+        let mut previous = None;
+        // SAFETY: `context1` and `state` belong to the same device; `previous` is a valid out
+        // pointer, swapped back in `Drop` under the same lock.
+        unsafe { context1.SwapDeviceContextState(state, Some(&mut previous)) };
+        ContextScope {
+            multithread,
+            context1,
+            previous,
+        }
+    }
+}
+
+impl Drop for ContextScope<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.previous.take() {
+            // SAFETY: `prev` came from `SwapDeviceContextState` on this context under the same
+            // lock; restoring it returns the caller's state as it was.
+            unsafe { self.context1.SwapDeviceContextState(&prev, None) };
+        }
+        if let Some(mt) = self.multithread {
+            // SAFETY: matches `Enter` in `ContextScope::enter`.
+            unsafe { mt.Leave() };
+        }
+    }
 }
 
 impl HdrConverter {
-    fn create_for(caller: &ID3D11Device) -> Option<Self> {
-        let dxgi: IDXGIDevice = caller.cast().ok()?;
-        // SAFETY: plain COM queries on a live caller device.
-        let adapter = unsafe { dxgi.GetAdapter().ok()? };
-        // SAFETY: plain query on a live adapter.
-        let desc = unsafe { adapter.GetDesc().ok()? };
-        let adapter_luid = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
-        let levels = [
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-        ];
-        let mut device = None;
-        let mut context = None;
-        // SAFETY: `adapter` is live; output pointers are valid locals.
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                Default::default(),
-                D3D11_CREATE_DEVICE_FLAG(0),
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .ok()?;
-        }
-        let device = device?;
-        let context = context?;
-        let mut vs = None;
-        let mut ps = None;
-        let mut params = None;
-        let mut query = None;
+    /// Shaders, constant buffer and a context state with the fixed pipeline bound, on
+    /// `gpu.device`. `None` without Direct3D 11.1 (`ID3D11Device1`, `ID3D11DeviceContext1`).
+    fn create_for(gpu: &Gpu<'_>) -> Option<Self> {
+        let device1: ID3D11Device1 = gpu.device.cast().ok()?;
+        let context1: ID3D11DeviceContext1 = gpu.context.cast().ok()?;
+        let multithread = gpu.context.cast::<ID3D11Multithread>().ok();
+        let (mut vs, mut ps, mut params, mut state) = (None, None, None, None);
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: 16,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
         };
-        let q_desc = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_EVENT,
-            MiscFlags: 0,
-        };
-        // SAFETY: `VS_DXBC`, `PS_DXBC`, and descriptors are valid; output pointers are live locals.
+        // SAFETY: a plain getter on a live device.
+        let level = unsafe { gpu.device.GetFeatureLevel() };
+        // SAFETY: `VS_DXBC`, `PS_DXBC` and the descriptions are valid; the out pointers are
+        // live locals; `level` is the device's own feature level and `ID3D11Device::IID` the
+        // interface it is used through.
         unsafe {
-            device
+            gpu.device
                 .CreateVertexShader(VS_DXBC, None, Some(&mut vs))
                 .ok()?;
-            device
+            gpu.device
                 .CreatePixelShader(PS_DXBC, None, Some(&mut ps))
                 .ok()?;
-            device
+            gpu.device
                 .CreateBuffer(&cb_desc, None, Some(&mut params))
                 .ok()?;
-            device.CreateQuery(&q_desc, Some(&mut query)).ok()?;
+            device1
+                .CreateDeviceContextState(
+                    0,
+                    &[level],
+                    D3D11_SDK_VERSION,
+                    &ID3D11Device::IID,
+                    None,
+                    Some(&mut state),
+                )
+                .ok()?;
+        }
+        let (vs, ps, params, state) = (vs?, ps?, params?, state?);
+        {
+            let _scope = ContextScope::enter(multithread.as_ref(), &context1, &state);
+            // SAFETY: every object is live on this device; the bindings stay in `state`, which
+            // starts out with default state, for every later draw.
+            unsafe {
+                let c = gpu.context;
+                c.IASetInputLayout(None);
+                c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                c.VSSetShader(&vs, None);
+                c.PSSetShader(&ps, None);
+                c.PSSetConstantBuffers(0, Some(&[Some(params.clone())]));
+            }
         }
         Some(HdrConverter {
-            adapter_luid,
-            device,
-            context,
-            vs: vs?,
-            ps: ps?,
-            params: params?,
-            query: query?,
-            pair: None,
+            device: gpu.device.clone(),
+            context1,
+            multithread,
+            state,
+            params,
+            inv_white: None,
+            _vs: vs,
+            _ps: ps,
         })
-    }
-
-    fn ensure_pair(&mut self, caller: &ID3D11Device, w: u32, h: u32) -> Option<()> {
-        let caller_dev = caller.as_raw() as usize;
-        let reuse = self
-            .pair
-            .as_ref()
-            .is_some_and(|p| p.caller_dev == caller_dev && p.w == w && p.h == h);
-        if !reuse {
-            self.pair = None;
-            let hdr_desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
-            };
-            let dst_desc = D3D11_TEXTURE2D_DESC {
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-                ..hdr_desc
-            };
-            let mut caller_hdr = None;
-            let mut iso_dst = None;
-            // SAFETY: valid descriptors and live devices.
-            unsafe {
-                caller
-                    .CreateTexture2D(&hdr_desc, None, Some(&mut caller_hdr))
-                    .ok()?;
-                self.device
-                    .CreateTexture2D(&dst_desc, None, Some(&mut iso_dst))
-                    .ok()?;
-            }
-            let caller_hdr = caller_hdr?;
-            let iso_dst = iso_dst?;
-            let hdr_res: IDXGIResource = caller_hdr.cast().ok()?;
-            let dst_res: IDXGIResource = iso_dst.cast().ok()?;
-            // SAFETY: both resources were created with `D3D11_RESOURCE_MISC_SHARED`.
-            let (hdr_handle, dst_handle): (HANDLE, HANDLE) = unsafe {
-                (
-                    hdr_res.GetSharedHandle().ok()?,
-                    dst_res.GetSharedHandle().ok()?,
-                )
-            };
-            let mut iso_hdr: Option<ID3D11Texture2D> = None;
-            let mut caller_dst: Option<ID3D11Texture2D> = None;
-            // SAFETY: `hdr_handle` and `dst_handle` are valid shared handles on the same adapter.
-            unsafe {
-                self.device
-                    .OpenSharedResource(hdr_handle, &mut iso_hdr)
-                    .ok()?;
-                caller
-                    .OpenSharedResource(dst_handle, &mut caller_dst)
-                    .ok()?;
-            }
-            let iso_hdr = iso_hdr?;
-            let caller_dst = caller_dst?;
-            let mut caller_query = None;
-            let q_desc = D3D11_QUERY_DESC {
-                Query: D3D11_QUERY_EVENT,
-                MiscFlags: 0,
-            };
-            // SAFETY: live caller device and valid event query descriptor.
-            unsafe {
-                caller.CreateQuery(&q_desc, Some(&mut caller_query)).ok()?;
-            }
-            let caller_query = caller_query?;
-            let mut iso_srv = None;
-            let mut iso_rtv = None;
-            // SAFETY: live textures on `self.device` with matching SRV/RTV bind flags.
-            unsafe {
-                self.device
-                    .CreateShaderResourceView(&iso_hdr, None, Some(&mut iso_srv))
-                    .ok()?;
-                self.device
-                    .CreateRenderTargetView(&iso_dst, None, Some(&mut iso_rtv))
-                    .ok()?;
-            }
-            self.pair = Some(SharedPair {
-                caller_dev,
-                w,
-                h,
-                caller_hdr,
-                caller_query,
-                iso_srv: iso_srv?,
-                _iso_dst: iso_dst,
-                iso_rtv: iso_rtv?,
-                caller_dst,
-            });
-        }
-        Some(())
-    }
-
-    fn wait_isolated(&self) -> bool {
-        wait_event(&self.context, &self.query)
     }
 }
 
-/// Flushes `context` and waits for `query` (`D3D11_QUERY_EVENT`) to signal, using a brief
-/// spin before yielding so sub-millisecond VRAM copies avoid OS scheduling stalls.
-fn wait_event(context: &ID3D11DeviceContext, query: &ID3D11Query) -> bool {
-    const SPIN_POLLS: u32 = 64;
-    // SAFETY: `query` is a live `D3D11_QUERY_EVENT` created on `context`'s device.
+/// A shader view of `src` for the draw. A frame without shader-resource binding is first
+/// copied into a texture of its own (released once the card is done with it).
+fn source_view(gpu: &Gpu<'_>, src: &ID3D11Texture2D) -> Option<ID3D11ShaderResourceView> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` is a valid out pointer.
+    unsafe { src.GetDesc(&mut desc) };
+    let readable = if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
+        src.clone()
+    } else {
+        let copy = gpu
+            .texture(
+                desc.Width,
+                desc.Height,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                Use::Shown,
+                None,
+            )
+            .ok()?;
+        // SAFETY: both textures are on `gpu.device` with the same size and format.
+        unsafe {
+            gpu.context
+                .CopySubresourceRegion(&copy, 0, 0, 0, 0, src, 0, None)
+        };
+        copy
+    };
+    let mut view = None;
+    // SAFETY: `readable` is a live shader-resource texture on `gpu.device`; a default view.
     unsafe {
-        context.End(query);
-        context.Flush();
-        let mut done = 0i32;
-        let size = size_of::<i32>() as u32;
-        let deadline = Instant::now() + GPU_WAIT;
-        let mut spins = 0u32;
-        loop {
-            match context.GetData(query, Some((&raw mut done).cast()), size, 0) {
-                Ok(()) if done != 0 => return true,
-                Ok(()) => {}
-                Err(_) => return false,
-            }
-            if spins < SPIN_POLLS {
-                spins += 1;
-                std::hint::spin_loop();
-                continue;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::yield_now();
-        }
+        gpu.device
+            .CreateShaderResourceView(&readable, None, Some(&mut view))
+            .ok()?;
     }
+    view
 }
 
 /// Converts `src` (`DXGI_FORMAT_R16G16B16A16_FLOAT`, `w` x `h`) into a new
-/// `DXGI_FORMAT_B8G8R8A8_UNORM` texture on `gpu.device` using an isolated D3D11 device so
-/// `gpu.context` only executes `CopySubresourceRegion`. Returns `None` if GPU conversion is
-/// unavailable (caller falls back to CPU [`crate::hdr::HalfToSrgb8`]).
+/// `DXGI_FORMAT_B8G8R8A8_UNORM` texture on `gpu.device` with one draw on `gpu.context`,
+/// isolated from the caller's state (see the module notes). With `wait`, the graphics card
+/// has finished when this returns; otherwise the draw is only sent (`Flush`), as the SDR
+/// copy in `freeze::keep`. Returns `None` if GPU conversion is unavailable (caller falls back
+/// to CPU [`crate::hdr::HalfToSrgb8`]).
 pub(crate) fn convert_hdr_to_sdr(
     gpu: &Gpu<'_>,
     src: &ID3D11Texture2D,
@@ -467,31 +381,27 @@ pub(crate) fn convert_hdr_to_sdr(
     if w == 0 || h == 0 {
         return None;
     }
-    let luid = adapter_luid(gpu.device)?;
     let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
-    if !guard.as_ref().is_some_and(|c| {
-        // SAFETY: plain getter on a live D3D11 device held under `CONVERTER`'s mutex.
-        c.adapter_luid == luid && unsafe { c.device.GetDeviceRemovedReason() }.is_ok()
-    }) {
-        *guard = HdrConverter::create_for(gpu.device);
+    if !guard
+        .as_ref()
+        .is_some_and(|c| c.device.as_raw() == gpu.device.as_raw())
+    {
+        *guard = None;
+        *guard = HdrConverter::create_for(gpu);
     }
     let conv = guard.as_mut()?;
-    conv.ensure_pair(gpu.device, w, h)?;
-    let pair = conv.pair.as_ref()?;
-
-    // Step 1: pure VRAM copy on caller's device (`CopySubresourceRegion` touches no D2D state).
-    // SAFETY: both textures belong to `gpu.device` with identical size and `R16G16B16A16_FLOAT`.
+    let out = gpu
+        .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Target, None)
+        .ok()?;
+    let mut rtv: Option<ID3D11RenderTargetView> = None;
+    // SAFETY: `out` is a live render-target texture on `gpu.device`; a default view.
     unsafe {
-        gpu.context
-            .CopySubresourceRegion(&pair.caller_hdr, 0, 0, 0, 0, src, 0, None);
+        gpu.device
+            .CreateRenderTargetView(&out, None, Some(&mut rtv))
+            .ok()?;
     }
-    if !wait_event(gpu.context, &pair.caller_query) {
-        return None;
-    }
-
-    // Step 2: run fullscreen-triangle HDR->SDR pixel shader on the isolated device.
+    let rtv = rtv?;
     let inv_white = 1.0 / white_scale(sdr_white_nits);
-    let cb_data: [f32; 4] = [inv_white, 0.0, 0.0, 0.0];
     let viewport = D3D11_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,
@@ -500,59 +410,48 @@ pub(crate) fn convert_hdr_to_sdr(
         MinDepth: 0.0,
         MaxDepth: 1.0,
     };
-    let rtv = [Some(pair.iso_rtv.clone())];
-    let srv = [Some(pair.iso_srv.clone())];
-    let cb = [Some(conv.params.clone())];
-    let caller_dst = pair.caller_dst.clone();
-    let caller_query = pair.caller_query.clone();
-    // SAFETY: all objects live on `conv.device`; `cb_data` is 16 bytes matching `conv.params`.
-    unsafe {
-        conv.context
-            .UpdateSubresource(&conv.params, 0, None, cb_data.as_ptr().cast(), 0, 0);
-        conv.context.OMSetRenderTargets(Some(&rtv), None);
-        conv.context.RSSetViewports(Some(&[viewport]));
-        conv.context.IASetInputLayout(None);
-        conv.context
-            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        conv.context.VSSetShader(&conv.vs, None);
-        conv.context.PSSetShader(&conv.ps, None);
-        conv.context.PSSetShaderResources(0, Some(&srv));
-        conv.context.PSSetConstantBuffers(0, Some(&cb));
-        conv.context.Draw(3, 0);
-        // Unbind SRV/RTV so no references linger across calls or trim.
-        conv.context.OMSetRenderTargets(None, None);
-        conv.context.PSSetShaderResources(0, Some(&[None]));
-    }
-    if !conv.wait_isolated() {
-        conv.pair = None;
-        return None;
-    }
-
-    // Step 3: copy the shared SDR output into a standard caller-owned `Use::Shown` texture.
-    let out = gpu
-        .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)
-        .ok()?;
-    // SAFETY: both textures live on `gpu.device` with identical size and `B8G8R8A8_UNORM`.
-    unsafe {
-        gpu.context
-            .CopySubresourceRegion(&out, 0, 0, 0, 0, &caller_dst, 0, None);
+    {
+        // The copy of a frame without shader binding, if any, runs under the same lock.
+        let _scope = ContextScope::enter(conv.multithread.as_ref(), &conv.context1, &conv.state);
+        let srv = source_view(gpu, src)?;
+        // SAFETY: every object is live on `gpu.device`; the constant data is the 16 bytes of
+        // `params`; the views are unbound again before `_scope` restores the caller's state.
+        unsafe {
+            let c = gpu.context;
+            if conv.inv_white != Some(inv_white) {
+                let cb_data: [f32; 4] = [inv_white, 0.0, 0.0, 0.0];
+                c.UpdateSubresource(&conv.params, 0, None, cb_data.as_ptr().cast(), 0, 0);
+                conv.inv_white = Some(inv_white);
+            }
+            c.PSSetShaderResources(0, Some(&[Some(srv)]));
+            c.RSSetViewports(Some(&[viewport]));
+            c.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            c.Draw(3, 0);
+            c.OMSetRenderTargets(Some(&[None]), None);
+            c.PSSetShaderResources(0, Some(&[None]));
+        }
     }
     if wait {
-        if !wait_event(gpu.context, &caller_query) {
-            return None;
-        }
+        gpu.wait().ok()?;
     } else {
-        // SAFETY: plain call on immediate context.
+        // SAFETY: a plain call on the immediate context (protected for use from more than one
+        // thread where that happens).
         unsafe { gpu.context.Flush() };
     }
     Some(out)
 }
 
-/// Releases cached shared HDR/SDR conversion textures when idle so zero VRAM stays resident.
+/// Drops the converter when its device was removed, so a lost device is not kept alive until
+/// the next HDR capture. The converter on a live device holds only shaders and a 16-byte
+/// buffer, so it stays.
 pub(crate) fn trim_idle() {
     let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(conv) = guard.as_mut() {
-        conv.pair = None;
+    // SAFETY: a plain getter on a live device.
+    let removed = guard
+        .as_ref()
+        .is_some_and(|c| unsafe { c.device.GetDeviceRemovedReason() }.is_err());
+    if removed {
+        *guard = None;
     }
 }
 
@@ -560,8 +459,48 @@ pub(crate) fn trim_idle() {
 mod tests {
     use super::*;
     use crate::hdr::HalfToSrgb8;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-    use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_SUBRESOURCE_DATA, D3D11CreateDevice, ID3D11DeviceContext,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    /// A hardware device as the renderer makes it (BGRA support, multithread protected), or
+    /// `None` without a hardware adapter.
+    fn hardware_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let levels = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+        let (mut dev, mut ctx) = (None, None);
+        // SAFETY: plain device creation; the out pointers are live locals.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+        }
+        .ok()?;
+        let (dev, ctx) = (dev?, ctx?);
+        if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
+            // SAFETY: a plain setter on a live context.
+            let _ = unsafe { mt.SetMultithreadProtected(true) };
+        }
+        Some((dev, ctx))
+    }
 
     fn f32_to_half_bits(v: f32) -> u16 {
         let bits = v.to_bits();
@@ -585,34 +524,11 @@ mod tests {
         sign | ((half_exp as u16) << 10) | ((frac >> 13) as u16)
     }
 
+    /// The picture matches the CPU conversion, read through a shader view of the frame and
+    /// through the copy made for a frame without shader binding.
     #[test]
     fn gpu_hdr_to_sdr_matches_cpu_within_one_lsb() {
-        let levels = [
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-        ];
-        let mut dev = None;
-        let mut ctx = None;
-        // SAFETY: plain device creation for hardware test; skips if no hardware adapter exists.
-        let created = unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                D3D11_CREATE_DEVICE_FLAG(0),
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            )
-        };
-        if created.is_err() {
-            return;
-        }
-        let (Some(dev), Some(ctx)) = (dev, ctx) else {
+        let Some((dev, ctx)) = hardware_device() else {
             return;
         };
         let gpu = Gpu {
@@ -667,15 +583,29 @@ mod tests {
             SysMemPitch: w * 8,
             SysMemSlicePitch: 0,
         };
-        let mut src = None;
+        let mut readable = None;
+        let mut unbound = None;
+        let unbound_desc = D3D11_TEXTURE2D_DESC {
+            BindFlags: 0,
+            ..desc
+        };
         // SAFETY: `half_bytes` has `h` rows of `w * 8` bytes.
-        unsafe { dev.CreateTexture2D(&desc, Some(&init), Some(&mut src)) }.unwrap();
-        let src = src.unwrap();
+        unsafe {
+            dev.CreateTexture2D(&desc, Some(&init), Some(&mut readable))
+                .unwrap();
+            dev.CreateTexture2D(&unbound_desc, Some(&init), Some(&mut unbound))
+                .unwrap();
+        }
 
-        for nits in [80.0_f32, 200.0, 240.0, 400.0] {
-            let out = convert_hdr_to_sdr(&gpu, &src, w, h, nits, true)
+        for (src, nits) in [
+            (readable.as_ref().unwrap(), 80.0_f32),
+            (readable.as_ref().unwrap(), 200.0),
+            (unbound.as_ref().unwrap(), 240.0),
+            (readable.as_ref().unwrap(), 400.0),
+        ] {
+            let out = convert_hdr_to_sdr(&gpu, src, w, h, nits, true)
                 .expect("hardware HDR-to-SDR conversion should succeed");
-            let area = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
+            let area = D3D11_BOX {
                 left: 0,
                 top: 0,
                 front: 0,
@@ -716,5 +646,104 @@ mod tests {
             }
         }
         trim_idle();
+    }
+
+    /// The conversion runs on the caller's immediate context and leaves its pipeline state as
+    /// it found it: what Direct2D bound before is still bound after.
+    #[test]
+    fn conversion_keeps_the_callers_context_state() {
+        let Some((dev, ctx)) = hardware_device() else {
+            return;
+        };
+        let gpu = Gpu {
+            device: &dev,
+            context: &ctx,
+        };
+        let desc = |format, bind: u32| D3D11_TEXTURE2D_DESC {
+            Width: 32,
+            Height: 8,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind,
+            ..Default::default()
+        };
+        let both = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32;
+        let (mut src, mut shown, mut target) = (None, None, None);
+        let (mut my_srv, mut my_rtv) = (None, None);
+        // SAFETY: valid descriptions on a live device; the out pointers are live locals.
+        unsafe {
+            dev.CreateTexture2D(
+                &desc(
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ),
+                None,
+                Some(&mut src),
+            )
+            .unwrap();
+            for t in [&mut shown, &mut target] {
+                dev.CreateTexture2D(&desc(DXGI_FORMAT_B8G8R8A8_UNORM, both), None, Some(t))
+                    .unwrap();
+            }
+            dev.CreateShaderResourceView(shown.as_ref().unwrap(), None, Some(&mut my_srv))
+                .unwrap();
+            dev.CreateRenderTargetView(target.as_ref().unwrap(), None, Some(&mut my_rtv))
+                .unwrap();
+        }
+        let (my_srv, my_rtv) = (my_srv.unwrap(), my_rtv.unwrap());
+        let my_viewport = D3D11_VIEWPORT {
+            TopLeftX: 3.0,
+            TopLeftY: 5.0,
+            Width: 7.0,
+            Height: 2.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        // SAFETY: live objects of this device, bound as the caller would.
+        unsafe {
+            ctx.PSSetShaderResources(1, Some(&[Some(my_srv.clone())]));
+            ctx.OMSetRenderTargets(Some(&[Some(my_rtv.clone())]), None);
+            ctx.RSSetViewports(Some(&[my_viewport]));
+        }
+
+        let out = convert_hdr_to_sdr(&gpu, src.as_ref().unwrap(), 32, 8, 200.0, false);
+        assert!(
+            out.is_some(),
+            "the conversion should run on the caller's device"
+        );
+
+        let mut srvs = [None, None];
+        let mut rtvs = [None];
+        let mut count = 1u32;
+        let mut viewports = [D3D11_VIEWPORT::default()];
+        // SAFETY: plain getters on a live context into arrays of the sizes given.
+        unsafe {
+            ctx.PSGetShaderResources(0, Some(&mut srvs));
+            ctx.OMGetRenderTargets(Some(&mut rtvs), None);
+            ctx.RSGetViewports(&mut count, Some(viewports.as_mut_ptr()));
+        }
+        assert!(srvs[0].is_none(), "slot 0 was empty before");
+        assert_eq!(
+            srvs[1].as_ref().map(Interface::as_raw),
+            Some(my_srv.as_raw())
+        );
+        assert_eq!(
+            rtvs[0].as_ref().map(Interface::as_raw),
+            Some(my_rtv.as_raw())
+        );
+        assert_eq!((count, viewports[0]), (1, my_viewport));
+        let mut ps = None;
+        // SAFETY: a plain getter on a live context.
+        unsafe { ctx.PSGetShader(&mut ps, None, None) };
+        assert!(
+            ps.is_none(),
+            "the converter's pixel shader must not stay bound"
+        );
     }
 }

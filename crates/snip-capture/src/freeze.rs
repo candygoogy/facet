@@ -31,10 +31,10 @@ use windows::Win32::Foundation::{
     E_ACCESSDENIED, E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, POINT,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -130,6 +130,8 @@ pub struct FreezeTiming {
     pub first_frame: Option<Duration>,
     /// Copying Desktop Duplication's frame into the kept texture (and converting HDR).
     pub copy: Option<Duration>,
+    /// Desktop Duplication's frame was HDR (half-float) and converted to normal colours.
+    pub hdr: bool,
     /// Graphics Capture, whole, when it ran here rather than on the worker.
     pub graphics_capture: Option<Duration>,
     /// The screen copy, whole.
@@ -1064,6 +1066,7 @@ fn first_frame(
                 let shot = keep(gpu, &texture, screen, bounds, keep_waits());
                 add(&mut timing.copy, copying.elapsed());
                 let mut shot = shot?;
+                timing.hdr = shot.hdr;
                 shot.pointer = Some(pointer);
                 return Ok(shot);
             }
@@ -1431,8 +1434,9 @@ fn blit(gpu: &Gpu<'_>, screen: HDC, bounds: Rect) -> Result<Shot, CaptureError> 
 /// work on the texture comes after the copy on the same immediate context. For the source,
 /// a Desktop Duplication frame, this relies on DXGI ordering what Windows writes into the
 /// frame after `ReleaseFrame` behind the work sent before it, as for any surface shared
-/// across processes; the HDR conversion always waits, as the CPU reads the pixels.
-/// [`KEEP_WAIT_VAR`] brings the wait back.
+/// across processes. The same holds for an HDR frame converted on the graphics card; only the
+/// CPU fallback for HDR waits, as the CPU reads the pixels. [`KEEP_WAIT_VAR`] brings the wait
+/// back.
 fn keep(
     gpu: &Gpu<'_>,
     src: &ID3D11Texture2D,
@@ -1686,6 +1690,9 @@ fn same_name(a: &[u16], b: &[u16]) -> bool {
 pub(crate) enum Use {
     /// Kept and drawn: default usage, shader-resource binding.
     Shown,
+    /// Kept and drawn, and drawn into on the graphics card: shader-resource and render-target
+    /// binding.
+    Target,
     /// Read back by the CPU.
     Staging,
 }
@@ -1713,6 +1720,11 @@ impl Gpu<'_> {
         }
         let (usage, bind, cpu) = match usage {
             Use::Shown => (D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0),
+            Use::Target => (
+                D3D11_USAGE_DEFAULT,
+                (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+                0,
+            ),
             Use::Staging => (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32),
         };
         let desc = D3D11_TEXTURE2D_DESC {
