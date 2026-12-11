@@ -83,6 +83,7 @@ mod cursor_trap;
 mod extractor;
 mod fade;
 mod hand_back;
+mod hug;
 mod keyboard;
 mod logging;
 mod loupe;
@@ -1594,6 +1595,9 @@ struct Session {
     /// (`mode != Mode::Window && !magnetic_edges`) and will be snapshotted lazily if the user
     /// switches to Window mode.
     windows_deferred: bool,
+    /// The answer of Window mode's look at what frameless popups show, while it runs
+    /// ([`Overlay::hug_later`]).
+    hug: Option<std::sync::mpsc::Receiver<snip_capture::Hugged>>,
     /// `Some(monitor)` when the overlay opened over a full-screen app/game (with the app's
     /// monitor rect if known); `None` on the normal desktop. Used to mark recordings started
     /// over that monitor with `quiet_game = true`.
@@ -4093,6 +4097,7 @@ impl State {
             cursor_trap: (activation == Activation::Unfocused).then(cursor_trap::CursorTrap::new),
             last_pointer: cursor,
             windows_deferred,
+            hug: None,
             full_screen_app,
             clock_boost: None,
         });
@@ -6007,6 +6012,10 @@ impl State {
             WM_OVERLAY_ZONES => {
                 self.entrance_pointer_first();
                 self.take_zones();
+                return Some(LRESULT(0));
+            }
+            hug::WM_OVERLAY_HUGGED => {
+                self.take_hug();
                 return Some(LRESULT(0));
             }
             WM_OVERLAY_FOREGROUND => {

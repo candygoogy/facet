@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use snip_capture::{
     CaptureError, FreezeTiming, Frozen, Picture, Readback, WarmDuplication, start_read,
-    window_snapshot,
+    window_snapshot_quick,
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
@@ -4589,8 +4589,16 @@ impl App {
         } else if start == Start::ColorPicker {
             overlay.show_picker_checked(frozen, activation)
         } else if mode == Mode::Window {
-            let windows = window_snapshot();
-            overlay.show_with_checked(frozen, windows, mode, quick_markup, activation)
+            // Frameless popups show with their own bounds; what they show is looked at off
+            // the open's path, and narrows them when it comes.
+            let (windows, hug) = window_snapshot_quick();
+            let shown = overlay.show_with_checked(frozen, windows, mode, quick_markup, activation);
+            if shown.is_ok()
+                && let Some(hug) = hug
+            {
+                overlay.hug_later(hug);
+            }
+            shown
         } else {
             overlay.show_with_lazy_windows(frozen, mode, quick_markup, activation)
         };

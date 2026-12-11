@@ -32,7 +32,7 @@ pub use read::{
 };
 pub use uia::{DEADLINE as PARTS_DEADLINE, MAX_ELEMENTS as MAX_PARTS, MIN_PART_PX};
 pub use warm::WarmDuplication;
-pub use windows::{window_rects_snapshot, window_snapshot};
+pub use windows::{Hug, Hugged, window_rects_snapshot, window_snapshot, window_snapshot_quick};
 pub use zones::{MIN_CHILD_PX, Wake, ZoneSource, child_zones};
 
 /// Why a capture failed.

@@ -35,6 +35,18 @@ struct CollectRectsState {
 /// Windows 11 XAML flyouts) is narrowed to what it shows, as its UI Automation parts give it
 /// ([`hug_shown_parts`]); only such windows cost that look.
 pub fn window_snapshot() -> Vec<WindowInfo> {
+    let (mut windows, hug) = window_snapshot_quick();
+    if let Some(hug) = hug {
+        hug.run().apply(&mut windows);
+    }
+    windows
+}
+
+/// [`window_snapshot`] without its look at what frameless popups show: such a window keeps
+/// its own bounds, and the [`Hug`] that narrows it comes along (`None` when there is none),
+/// to be run off the caller's thread so the look (up to 150 ms per window, from other
+/// processes) holds up nothing.
+pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
     let mut state = CollectState {
         virtual_screen: virtual_screen_bounds(),
         windows: Vec::with_capacity(32),
@@ -43,10 +55,61 @@ pub fn window_snapshot() -> Vec<WindowInfo> {
     // SAFETY: the callback only accesses `state`, which outlives the call. A failed
     // enumeration leaves what was collected so far.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut state) as isize)) };
-    if !state.clear_margin.is_empty() {
-        hug_shown_parts(&mut state.windows, &state.clear_margin);
+    let asked: Vec<(u64, Rect)> = state
+        .clear_margin
+        .iter()
+        .filter_map(|&i| state.windows.get(i).map(|w| (w.id, w.bounds)))
+        .collect();
+    let hug = (!asked.is_empty()).then_some(Hug { asked });
+    (state.windows, hug)
+}
+
+/// The frameless popups of a [`window_snapshot_quick`] that may show less than their bounds
+/// (each by id, with those bounds), for [`Hug::run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hug {
+    asked: Vec<(u64, Rect)>,
+}
+
+/// What [`Hug::run`] found: the windows narrowed to what they show, by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hugged(pub Vec<(u64, Rect)>);
+
+impl Hug {
+    /// Looks at what each window shows through UI Automation. Blocks, for up to 150 ms per
+    /// window: call it off the UI thread.
+    pub fn run(self) -> Hugged {
+        let mut windows: Vec<WindowInfo> = self
+            .asked
+            .iter()
+            .map(|&(id, bounds)| WindowInfo {
+                id,
+                bounds,
+                title: String::new(),
+            })
+            .collect();
+        let all: Vec<usize> = (0..windows.len()).collect();
+        hug_shown_parts(&mut windows, &all);
+        Hugged(
+            windows
+                .into_iter()
+                .zip(self.asked)
+                .filter(|(w, (_, before))| w.bounds != *before)
+                .map(|(w, _)| (w.id, w.bounds))
+                .collect(),
+        )
     }
-    state.windows
+}
+
+impl Hugged {
+    /// Narrows the windows of `windows` it names to what they show.
+    pub fn apply(&self, windows: &mut [WindowInfo]) {
+        for w in windows.iter_mut() {
+            if let Some(&(_, shown)) = self.0.iter().find(|(id, _)| *id == w.id) {
+                w.bounds = shown;
+            }
+        }
+    }
 }
 
 /// Like [`window_snapshot`], returning only visible frame bounds without querying window

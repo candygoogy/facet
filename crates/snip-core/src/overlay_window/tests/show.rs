@@ -694,3 +694,54 @@ fn windows_made_ahead_for_a_new_layout_are_the_ones_that_show() {
     );
     overlay.state.borrow_mut().close();
 }
+
+/// Window mode's look at what frameless popups show ends after the show (off the open's
+/// path): the popup it narrows is narrowed in the selection, and the pointer in its clear
+/// margin now finds the window under it.
+#[test]
+fn popups_narrowed_after_the_show_are_hovered_by_what_they_show() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let windows = vec![
+        WindowInfo {
+            id: 7,
+            bounds: rect(100, 100, 600, 600),
+            title: "Flyout".into(),
+        },
+        WindowInfo {
+            id: 8,
+            bounds: rect(0, 0, 1280, 720),
+            title: "Under".into(),
+        },
+    ];
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay.show(frozen, windows, Mode::Window, false).unwrap();
+    let hovered = |o: &Overlay| {
+        let state = o.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        s.selection.hover_window().map(|w| w.id)
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut state = overlay.state.borrow_mut();
+        let s = state.session.as_mut().unwrap();
+        s.selection
+            .on_pointer(Pointer::Move(Point { x: 150, y: 150 }));
+        s.hug = Some(rx);
+    }
+    assert_eq!(hovered(&overlay), Some(7));
+    tx.send(snip_capture::Hugged(vec![(7, rect(200, 200, 500, 500))]))
+        .unwrap();
+    overlay.state.borrow_mut().take_hug();
+    assert_eq!(hovered(&overlay), Some(8), "the pointer is in the margin");
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .hug
+            .is_none()
+    );
+    overlay.state.borrow_mut().close();
+}
