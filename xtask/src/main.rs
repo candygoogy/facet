@@ -20,6 +20,8 @@
 //! registry values snip can touch (`regsnap.rs`).
 //! `cargo xtask smooth --help` and `cargo xtask rec-test --help` describe what they run and
 //! their pass marks.
+//! `cargo xtask uselog [--since <date>] [--log <path>]` (`uselog.rs`) reads the installed
+//! Facet's own logs (read only) and prints how real opens went.
 //! `cargo xtask demo` (`demo.rs`) films the README's takes; it takes over the screen too
 //! (`cargo xtask demo --help`).
 
@@ -35,9 +37,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use xtask::{bench_diff, boundaries, licences, paths, regsnap};
+use xtask::{bench_diff, boundaries, licences, paths, regsnap, uselog};
 
-const USAGE: &str = "usage: cargo xtask check | licences | boundaries | paths | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N] [--region full] [--out <file>] [--dir <folder>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
+const USAGE: &str = "usage: cargo xtask check | licences | boundaries | paths | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--region full] 
+                     [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
                      | demo [--only <take,...>] [--out <folder>] [--dir <folder>] [--help]";
@@ -99,6 +102,7 @@ fn main() -> ExitCode {
         }
         ["regsnap", rest @ ..] => report(regsnap::regsnap(&to_strings(rest))),
         ["regdiff", rest @ ..] => report(regsnap::regdiff(&to_strings(rest))),
+        ["uselog", rest @ ..] => report(uselog::run(&to_strings(rest))),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

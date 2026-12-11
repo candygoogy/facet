@@ -5,6 +5,7 @@ pub mod boundaries;
 pub mod licences;
 pub mod paths;
 pub mod regsnap;
+pub mod uselog;
 
 /// The folder for measurement reports written without `--out`: `SNIP_RESULTS_DIR` when it
 /// is set, otherwise the workspace's `target\results`.
