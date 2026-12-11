@@ -42,9 +42,10 @@ pub use controls::preview::{
     CLIP_COPY, CLIP_FOLDER, CLIP_OPEN, CLIP_SAVED_LINE, CLIP_SAVED_TITLE, CLOSE_NAME, ClipWarning,
     MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PREVIEW_BLEND, PreviewAction, PreviewBlend,
     PreviewButton, PreviewLayout, PreviewLooks, PreviewNote, PreviewView, SAVE_ELSEWHERE, Surface,
-    clip_saved_lines, cover, fit_clip_lines, message_lines, paint_preview, paint_preview_replacing,
-    preview_announcement, preview_layout, preview_lines, preview_rect, preview_text_fits,
-    replace_progress, tallest_preview_rect, thumbnail,
+    clip_saved_lines, cover, fit_clip_lines, message_lines, paint_preview,
+    paint_preview_picture_in, paint_preview_replacing, preview_announcement, preview_layout,
+    preview_lines, preview_rect, preview_text_fits, replace_progress, tallest_preview_rect,
+    thumbnail,
 };
 pub use controls::toast::{
     BAR_TOAST_GAP_DIP, BarToast, HIDES_ITSELF_TEXT, NO_WINDOWS_TEXT, TOAST_ENTER_DIP,

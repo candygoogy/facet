@@ -39,12 +39,12 @@
 //! compositor's own clock ([`FrameClock`]), on a small thread of its own as its
 //! documentation asks, so the card and the toast move on the same frames.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use snip_geometry::{Rect, Size, dip_to_px};
+use snip_geometry::{Point, Rect, Size, dip_to_px};
 use snip_win::{WinError, on_top};
 use tracing::warn;
 use windows::Win32::Foundation::{
@@ -69,14 +69,14 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HTCLIENT,
-    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WNDCLASSEXW, WNDPROC, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT,
+    GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WNDCLASSEXW, WNDPROC,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use windows::core::{BOOL, Interface, PCWSTR};
@@ -522,6 +522,29 @@ pub struct Host {
     dark: bool,
     /// Windows' backdrop could be set (see [`apply_material`]).
     backdrop: bool,
+    /// Owned by a capture's overlay window ([`Host::lend`]) until it hides.
+    lent: Cell<bool>,
+}
+
+thread_local! {
+    /// This thread's windows lent to an overlay window ([`Host::lend`]).
+    static LENT: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether `hwnd` is a transient window lent to an overlay window ([`Host::lend`]): the
+/// overlay lets go of it before it destroys that window, which would destroy it too.
+pub fn is_lent(hwnd: HWND) -> bool {
+    LENT.with(|l| l.borrow().contains(&(hwnd.0 as isize)))
+}
+
+/// Of a capture's overlay windows `owners` (each with its monitor's bounds), the one on the
+/// monitor that holds `at`, or the first; `None` without any.
+pub fn owner_for(owners: &[(isize, Rect)], at: Point) -> Option<HWND> {
+    owners
+        .iter()
+        .find(|(_, bounds)| bounds.contains(at))
+        .or(owners.first())
+        .map(|&(h, _)| HWND(h as *mut core::ffi::c_void))
 }
 
 impl Host {
@@ -555,7 +578,30 @@ impl Host {
             device: renderer.device().as_raw() as usize,
             dark,
             backdrop,
+            lent: Cell::new(false),
         })
+    }
+
+    /// Lends the window to `owner`, a capture's overlay window about to show over it: an
+    /// owned window stays above its owner however that is raised or activated, so the
+    /// window can leave there rather than vanish under the overlay, whose frozen picture
+    /// leaves it out. Given back when it hides ([`Host::hide`]). One window call.
+    pub fn lend(&self, owner: HWND) {
+        // SAFETY: our window, on this thread; a popup's "parent" slot is its owner.
+        unsafe { SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, owner.0 as isize) };
+        if !self.lent.replace(true) {
+            LENT.with(|l| l.borrow_mut().push(self.hwnd.0 as isize));
+        }
+    }
+
+    /// Owned by no window again, if lent ([`Host::lend`]).
+    fn give_back(&self) {
+        if self.lent.replace(false) {
+            // SAFETY: as in `lend`.
+            unsafe { SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, 0) };
+            let raw = self.hwnd.0 as isize;
+            LENT.with(|l| l.borrow_mut().retain(|&h| h != raw));
+        }
     }
 
     /// Takes the host waiting in `slot` if it still works with `renderer`, else makes one
@@ -640,12 +686,13 @@ impl Host {
         self.target = None;
     }
 
-    /// Hides the window, for its next use.
+    /// Hides the window, for its next use; one lent to an overlay window is given back.
     pub fn hide(&self) {
         on_top::hidden(self.hwnd);
         // SAFETY: our window, on this thread.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         set_opacity(self.hwnd, 0.0);
+        self.give_back();
     }
 
     /// Puts the hidden host back in `slot` for the next use; a host whose swap chain failed
@@ -661,6 +708,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         on_top::hidden(self.hwnd);
+        self.give_back();
         // The swap chain first, while the window still exists.
         self.target = None;
         // SAFETY: our window, on the thread that made it (a `Host` is neither Send nor
