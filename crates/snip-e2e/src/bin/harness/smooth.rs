@@ -2549,8 +2549,8 @@ fn attach_logs(dir: &Path, outcomes: &mut [Outcome]) {
             }
             let wanted = l.contains("frames=") || l.contains(" WARN ") || l.contains(" ERROR ");
             if let (true, Some(t)) = (wanted, an::log_time(l)) {
-                // A drag's line whole: its worst gap's parts are at the end.
-                let keep = if l.contains("overlay drag ") {
+                // A drag's line whole, and a fade's: their worst gap's parts are at the end.
+                let keep = if l.contains("overlay drag ") || l.contains("overlay animation ") {
                     4000
                 } else {
                     300

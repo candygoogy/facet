@@ -65,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, w};
 
-use crate::frame_pacing::{DragFrames, FramePacing, HighlightTiming};
+use crate::frame_pacing::{DragFrames, FadeFrames, HighlightTiming};
 use crate::frame_trace::{self, FrameTrace, GuardLook};
 use crate::late_latch::{self, LatchTimer, Margin, Plan};
 use crate::markup::{InkTrail, Markup, PointerKind, Route, StripStep, strip_step, text_tools_for};
@@ -1423,7 +1423,7 @@ struct Session {
     /// The frames painted during the entrance's fade, then the exit's (only those input or
     /// the bars' own animations ask for: the compositor fades the dim by itself); `None`
     /// once logged.
-    pacing: Option<FramePacing>,
+    pacing: Option<FadeFrames>,
     /// The frames of the drag of the selection under way, logged when it ends.
     drag: Option<DragFrames>,
     /// The frame trace of this session's presses, while it is on ([`frame_trace`]).
@@ -3151,6 +3151,20 @@ fn register_class() {
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Timed while an entrance is watched ([`crate::turn_watch`]), `DefWindowProcW` included.
+    let entered = crate::turn_watch::proc_enters();
+    // SAFETY: as in `handle_window_message`, which this only times.
+    let result = unsafe { handle_window_message(hwnd, msg, wp, lp) };
+    crate::turn_watch::proc_leaves(entered, msg, wp.0);
+    result
+}
+
+/// [`window_proc`]'s work.
+///
+/// # Safety
+///
+/// Called only by the overlay's window procedure, on the thread that owns `hwnd`.
+unsafe fn handle_window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: GWLP_USERDATA is 0 or the pointer `Overlay` stored: its `RefCell<State>`, which
     // outlives the window (the pointer is cleared and the window destroyed before the state
     // is freed). All of this runs on the thread that owns the window and the state.
@@ -3817,7 +3831,7 @@ impl State {
             markup_at: None,
             ink: None,
             bar_window,
-            pacing: Some(FramePacing::default()),
+            pacing: Some(FadeFrames::default()),
             drag: None,
             trace: FrameTrace::for_session(vblank_guard::qpc_freq()),
             highlight: DragFrames::default(),
@@ -3889,7 +3903,11 @@ impl State {
         // its first frame is painted once the windows are visible.
         self.paint_hidden()?;
         if let Some(s) = &mut self.session {
-            s.pacing = animating.then(FramePacing::default);
+            s.pacing = animating.then(|| FadeFrames::shown_at(started));
+            // What the thread does between the entrance's frames, for its log.
+            if animating {
+                crate::turn_watch::start();
+            }
         }
         let focus_window = self
             .windows

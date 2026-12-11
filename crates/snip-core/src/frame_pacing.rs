@@ -9,6 +9,7 @@ use snip_render::SwapSample;
 use tracing::info;
 
 use crate::compositor_stats::CompositorSample;
+use crate::turn_watch::Activity;
 
 /// The frames presented on one window, as they come.
 #[derive(Debug, Clone, Default)]
@@ -73,6 +74,134 @@ pub(crate) fn log_entrance_frames(what: &'static str, frames: &[Instant]) {
         pacing.record(at);
     }
     log_entrance(what, &pacing);
+}
+
+/// The frames the overlay painted on the bar's window while the compositor faded its dim
+/// in or out ([`FramePacing`], as logged since the first such counts), with what made up
+/// the longest gap between two of them and the gap after the frame that started the fade
+/// (not counted in [`FramePacing`]), and the display's refreshes those frames showed on.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FadeFrames {
+    pacing: FramePacing,
+    /// When the overlay's show began, for [`FadeGap::since_show`].
+    shown: Option<Instant>,
+    /// The last frame, counted or the fade's first.
+    last: Option<FrameMark>,
+    counted: u32,
+    first_gap: Option<FadeGap>,
+    worst: Option<FadeGap>,
+    refreshes: RefreshTally,
+}
+
+/// One frame of a fade, as [`FadeFrames`] keeps it.
+#[derive(Debug, Clone, Copy)]
+struct FrameMark {
+    /// The start of its turn's painting.
+    at: Instant,
+    times: FrameTimes,
+    /// From `at` to the end of its commit.
+    busy: Duration,
+}
+
+/// What made up one gap between two frames of a fade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FadeGap {
+    /// The frame that closed it: 1 the first after the one that started the fade.
+    pub index: u32,
+    /// From the show's start to that frame's painting; `None` when the show is unknown.
+    pub since_show: Option<Duration>,
+    pub gap: GapBreakdown,
+    /// The previous frame, from its painting to the end of its commit (inside the gap).
+    pub prev_busy: Duration,
+    /// What the UI thread did after the previous frame ([`crate::turn_watch`]).
+    pub activity: Activity,
+}
+
+impl FadeGap {
+    /// The gap's time left after the previous frame's work, the loop's wait, the overlay's
+    /// messages and Core's drain: other windows' messages and frames, the loop itself.
+    pub(crate) fn other(&self) -> Duration {
+        self.gap
+            .gap
+            .saturating_sub(self.prev_busy)
+            .saturating_sub(self.activity.waited)
+            .saturating_sub(self.activity.procs)
+            .saturating_sub(self.activity.drain)
+    }
+}
+
+impl FadeFrames {
+    /// The frames of an entrance whose show began at `shown`.
+    pub(crate) fn shown_at(shown: Instant) -> FadeFrames {
+        FadeFrames {
+            shown: Some(shown),
+            ..FadeFrames::default()
+        }
+    }
+
+    /// The frame that started the fade, painted from `at` with `times`, its commit ending
+    /// `busy` after `at`; `sample` its swap chain's statistics after it. Not counted.
+    pub(crate) fn started(
+        &mut self,
+        at: Instant,
+        times: FrameTimes,
+        busy: Duration,
+        sample: Option<SwapSample>,
+    ) {
+        self.last = Some(FrameMark { at, times, busy });
+        self.refreshes.push(sample);
+    }
+
+    /// Counts a frame painted during the fade, as [`FadeFrames::started`], with what the UI
+    /// thread did since the frame before (`activity`).
+    pub(crate) fn record(
+        &mut self,
+        at: Instant,
+        times: FrameTimes,
+        busy: Duration,
+        activity: Activity,
+        sample: Option<SwapSample>,
+    ) {
+        let first = self.counted == 0;
+        self.counted = self.counted.saturating_add(1);
+        self.pacing.record(at);
+        self.refreshes.push(sample);
+        if let Some(prev) = self.last {
+            let gap = FadeGap {
+                index: self.counted,
+                since_show: self.shown.map(|s| at.saturating_duration_since(s)),
+                gap: GapBreakdown::between(prev.at, &prev.times, at, &times),
+                prev_busy: prev.busy,
+                activity,
+            };
+            if first {
+                self.first_gap = Some(gap);
+            } else if self.worst.is_none_or(|w| gap.gap.gap > w.gap.gap) {
+                self.worst = Some(gap);
+            }
+        }
+        self.last = Some(FrameMark { at, times, busy });
+    }
+
+    /// The counted frames so far; `None` before the first.
+    pub(crate) fn summary(&self) -> Option<PacingSummary> {
+        self.pacing.summary()
+    }
+
+    /// The longest gap between two counted frames (`longest_gap` of [`FadeFrames::summary`]).
+    pub(crate) fn worst_gap(&self) -> Option<FadeGap> {
+        self.worst
+    }
+
+    /// The gap from the frame that started the fade to the first counted.
+    pub(crate) fn first_gap(&self) -> Option<FadeGap> {
+        self.first_gap
+    }
+
+    /// The refreshes the frames showed on, from their swap chain's statistics.
+    pub(crate) fn refreshes(&self) -> RefreshCount {
+        self.refreshes.count()
+    }
 }
 
 /// The frames presented during one drag of the selection (button down to up), with what
@@ -928,5 +1057,72 @@ mod tests {
         let s = p.summary();
         assert_eq!(s.map(|s| s.longest_gap), Some(Duration::ZERO));
         assert_eq!(s.map(|s| s.span), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_fade_keeps_its_first_gap_apart_and_breaks_down_the_longest() {
+        let t0 = Instant::now();
+        let us = |n: u64| t0 + Duration::from_micros(n);
+        let busy = Duration::from_micros(500);
+        let idle = |waited_us: u64, procs_us: u64| {
+            let mut a = Activity::ZERO;
+            a.waited = Duration::from_micros(waited_us);
+            if procs_us > 0 {
+                a.message(0x8046, Duration::from_micros(procs_us));
+            }
+            a
+        };
+        let mut f = FadeFrames::shown_at(t0);
+        // The frame that starts the fade at 1 ms, then a 9 ms first gap (the bars' warm-up),
+        // then frames every 4.2 ms but one painted 2.5 ms after its signal (a message first).
+        f.started(us(1_000), times(Some(us(900)), 0, 0), busy, None);
+        f.record(
+            us(10_000),
+            times(Some(us(9_900)), 0, 0),
+            busy,
+            idle(1_000, 7_400),
+            None,
+        );
+        f.record(
+            us(14_200),
+            times(Some(us(14_100)), 0, 0),
+            busy,
+            idle(3_600, 0),
+            None,
+        );
+        f.record(
+            us(20_900),
+            times(Some(us(18_300)), 1, 2_500),
+            busy,
+            idle(3_600, 2_500),
+            None,
+        );
+        f.record(
+            us(22_500),
+            times(Some(us(22_400)), 0, 0),
+            busy,
+            idle(1_000, 0),
+            None,
+        );
+        let s = f.summary().unwrap();
+        // The first gap is not the fade's longest, as before it was counted.
+        assert_eq!(s.frames, 4);
+        assert_eq!(s.longest_gap, Duration::from_micros(6_700));
+        let first = f.first_gap().unwrap();
+        assert_eq!(
+            (first.index, first.gap.gap),
+            (1, Duration::from_micros(9_000))
+        );
+        assert_eq!(first.activity.procs, Duration::from_micros(7_400));
+        let g = f.worst_gap().unwrap();
+        assert_eq!(g.index, 3);
+        assert_eq!(g.since_show, Some(Duration::from_micros(20_900)));
+        assert_eq!(g.gap.gap, Duration::from_micros(6_700));
+        assert_eq!(g.gap.wait, Some(Duration::from_micros(2_600)));
+        assert_eq!(g.prev_busy, busy);
+        assert_eq!(g.activity.messages, 1);
+        // 6.7 ms = 0.5 the frame before + 3.6 waiting + 2.5 the message + 0.1 the rest.
+        assert_eq!(g.other(), Duration::from_micros(100));
+        assert_eq!(f.refreshes().refreshes, 0);
     }
 }

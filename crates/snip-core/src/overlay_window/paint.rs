@@ -115,6 +115,12 @@ impl State {
     ) -> Result<(), WinError> {
         self.prepare_flyout();
         let now = Instant::now();
+        // What the thread did since the last frame of a fade counted, while that is watched.
+        let activity = if crate::turn_watch::on() {
+            crate::turn_watch::peek()
+        } else {
+            crate::turn_watch::Activity::ZERO
+        };
         self.messages_give_way(now);
         let frame_driven = self.frame_driven();
         let latch_active = self.latch_active();
@@ -523,6 +529,9 @@ impl State {
             };
             // A drag's frame painted here, recorded once the bands are committed.
             let mut drag_frame: Option<(Duration, u64, FrameTimes)> = None;
+            // A frame of the bar's window painted while the compositor fades the dim (true),
+            // or before it (false: it may start the fade), recorded once committed.
+            let mut fade_frame: Option<(bool, FrameTimes)> = None;
             // Its times for the frame trace, while that is on ([`crate::frame_trace`]).
             let mut traced: Option<TraceRow> = None;
             // Whether this window's marks layer presented a frame on this pass.
@@ -809,13 +818,23 @@ impl State {
                             "overlay highlight change"
                         );
                     }
-                    // Frames painted while the compositor fades: input, or the bars' own
-                    // animations.
-                    if index == s.bar_window
-                        && w.fade.is_some()
-                        && let Some(pacing) = &mut s.pacing
-                    {
-                        pacing.record(now);
+                    // Frames painted while the compositor fades (input, or the bars' own
+                    // animations), and the one that starts the fade.
+                    if index == s.bar_window && s.pacing.is_some() {
+                        let presented = marks_presented.unwrap_or(painting);
+                        fade_frame = Some((
+                            w.fade.is_some(),
+                            FrameTimes {
+                                signal: w.signal_seen,
+                                messages: turn.map_or(0, |t| t.messages),
+                                handling: turn.map_or(Duration::ZERO, |t| t.handling),
+                                paint: presented.saturating_duration_since(painting),
+                                present: present_returned.map_or(Duration::ZERO, |r| {
+                                    r.saturating_duration_since(presented)
+                                }),
+                                commit: Duration::ZERO,
+                            },
+                        ));
                     }
                 }
             }
@@ -900,15 +919,36 @@ impl State {
                 w.fade = Some(started);
                 fades_started = Some(started);
             }
+            let mut commit_took = Duration::ZERO;
             if commit {
                 let committing = Instant::now();
                 w.stack.commit()?;
+                commit_took = committing.elapsed();
                 if let Some((_, _, times)) = &mut drag_frame {
-                    times.commit = committing.elapsed();
+                    times.commit = commit_took;
                 }
                 if let Some(t) = &mut traced {
                     t.commit_done_qpc = Some(vblank_guard::qpc_now());
                 }
+            }
+            // A frame of the fade, with its swap chain's statistics, or the one that started
+            // it (not sampled: it is the show's first frame, whose time counts); what the
+            // thread did before it goes with it.
+            let mut fade_sample = None;
+            if let Some((counted, mut times)) = fade_frame
+                && (counted || w.fade.is_some())
+                && let Some(pacing) = &mut s.pacing
+            {
+                times.commit = commit_took;
+                let busy = now.elapsed();
+                if counted {
+                    let sample = w.marks.target.swap_sample();
+                    fade_sample = Some(sample);
+                    pacing.record(now, times, busy, activity, sample);
+                } else {
+                    pacing.started(now, times, busy, None);
+                }
+                crate::turn_watch::reset();
             }
             // A drag of the selection's frame, and any frame traced (while a button is held).
             let drag = drag_frame.zip(s.drag.as_mut());
@@ -923,7 +963,7 @@ impl State {
                 drag
             });
             // After the present and the commit, off the frame's way to the screen.
-            let sample = w.marks.target.swap_sample();
+            let sample = fade_sample.unwrap_or_else(|| w.marks.target.swap_sample());
             if let (Some(trace), Some(mut row)) = (&mut s.trace, traced) {
                 let freq = vblank_guard::qpc_freq();
                 row.window = index;
