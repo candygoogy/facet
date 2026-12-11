@@ -40,7 +40,7 @@ pub use capture_exclusion::{
 pub use clipboard_watch::{
     active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture, listen_to_clipboard,
 };
-pub use cloak::{cloak_window, wait_for_composition};
+pub use cloak::{cloak_window, reveal_window, wait_for_composition};
 pub use cover_window::{COVER_STYLE, hidden_caption};
 pub use cursor::{CursorState, cursor_state};
 pub use dialog::{
