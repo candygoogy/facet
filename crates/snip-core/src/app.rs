@@ -1930,6 +1930,9 @@ pub struct App {
     /// The next [`App::deliver`] is PrtScn's, with no overlay: a toast and a card still
     /// showing stay for the new ones to take their places. Set just before it.
     instant_delivery: bool,
+    /// A wake message ([`Mailbox::waker`]) was handled on this turn of [`App::run`]: what it
+    /// woke the loop for may be done, so the loop looks again instead of waiting.
+    woken: bool,
     /// Pictures pinned from an editor, on their way back from the graphics card for the
     /// pin's PNG ([`App::poll_pin_flattens`]), with when each started.
     pin_flattens: Vec<(PinId, Flattening, Instant)>,
@@ -2169,6 +2172,7 @@ impl App {
             pins,
             pin_delivery: None,
             instant_delivery: false,
+            woken: false,
             pin_flattens: Vec::new(),
             pin_saves: Vec::new(),
             next_pin_save: 0,
@@ -2843,6 +2847,7 @@ impl App {
         let mut msg = MSG::default();
         let mut waits = Vec::new();
         while !self.quit {
+            self.woken = false;
             self.poll_reading(false);
             self.poll_pin_flattens();
             // Scan text's pixels, read back the same way, go to the recogniser.
@@ -2870,6 +2875,9 @@ impl App {
                 match read_poll_mode(elapsed, copying) {
                     ReadPoll::Yield => std::thread::yield_now(),
                     ReadPoll::Sleep(d) => std::thread::sleep(d),
+                    // A wake (the copy thread's, perhaps) was taken by `pump` after this
+                    // turn's look: a wait would not see it again, so look once more.
+                    ReadPoll::Wait(_) if self.woken => {}
                     ReadPoll::Wait(ms) => {
                         let waiting = crate::turn_watch::wait_begins();
                         // SAFETY: no handles; a plain wait for messages with a time limit. A
@@ -3246,6 +3254,7 @@ impl App {
     fn dispatch_message(&mut self, msg: &MSG) {
         let ours = msg.hwnd == self.hwnd;
         let wake = ours && msg.message == WM_SNIP_WAKE;
+        self.woken |= wake;
         if ours && msg.message == WM_TIMER && msg.wParam.0 == WARM_TIMER {
             self.on_warm_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == LAYOUT_TIMER {
@@ -9257,6 +9266,26 @@ mod tests {
         assert!(flush_settings_for_session_end());
         let written = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.screenshots.zones_hint_shown, 3);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wake from the copy thread that `pump` takes after the loop's look is not lost: the
+    /// loop sees it was woken and looks again instead of waiting up to 20 ms.
+    #[test]
+    fn a_wake_taken_by_pump_is_remembered() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-wake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.run_pending();
+        app.woken = false;
+        (app.mailbox.waker())();
+        assert!(app.pump());
+        assert!(app.woken);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
