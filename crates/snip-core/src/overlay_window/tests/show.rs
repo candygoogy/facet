@@ -271,6 +271,12 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
             .show(frozen, Vec::new(), Mode::Rectangle, true)
             .unwrap();
         let generation = HANDED.take().expect("handed to the helper");
+        let steps = overlay.show_steps().unwrap();
+        assert_eq!(
+            (steps.activated_in_show, steps.foreground_on_helper),
+            (false, true),
+            "the log tells a hand-off from an activation"
+        );
         let mut state = overlay.state.borrow_mut();
         assert_eq!(
             TAKEN.get(),
@@ -312,6 +318,7 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
         .unwrap();
+    assert!(!overlay.show_steps().unwrap().foreground_on_helper);
     let mut state = overlay.state.borrow_mut();
     assert!(
         state.foreground_pending.is_none(),

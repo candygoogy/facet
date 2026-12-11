@@ -14,9 +14,39 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: cargo xtask uselog [--since <YYYY-MM-DD>] [--log <file or folder>]";
 
-/// A `take_foreground_ms` under this means the overlay found itself in front already: the
-/// switch happened inside the show's `SetWindowPos`.
+/// For a step line without `activated_in_show` (Facet before 2026-12-11): a
+/// `take_foreground_ms` under this means the overlay found itself in front already, the
+/// switch having happened inside the show's `SetWindowPos`. Newer lines say so in their
+/// fields: a switch handed to the helper thread is short too, and is no activation.
 const ACTIVATED_IN_SHOW_MS: f64 = 0.5;
+
+/// Where an open's foreground switch happened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activated {
+    InShow,
+    OnHelper,
+    InTakeForeground,
+}
+
+/// The path of the step line `line`: from its `activated_in_show` and
+/// `foreground_on_helper` fields, or for an older line from `take_foreground_ms`.
+fn activation_path(line: &str) -> Option<Activated> {
+    match (
+        word(line, "activated_in_show"),
+        word(line, "foreground_on_helper"),
+    ) {
+        (Some("true"), _) => Some(Activated::InShow),
+        (Some(_), Some("true")) => Some(Activated::OnHelper),
+        (Some(_), _) => Some(Activated::InTakeForeground),
+        (None, _) => number(line, "take_foreground_ms").map(|t| {
+            if t < ACTIVATED_IN_SHOW_MS {
+                Activated::InShow
+            } else {
+                Activated::InTakeForeground
+            }
+        }),
+    }
+}
 
 /// The duplication sessions made at the prefix live this long (`snip-core`'s `warm::LIFE`):
 /// a prefix older than this cannot be the one a trigger used.
@@ -121,6 +151,8 @@ struct Open {
     focused: bool,
     shown_ms: f64,
     steps: [Option<f64>; STEPS.len()],
+    /// Where the foreground switch happened.
+    path: Option<Activated>,
     /// Win+Shift held before the letter, when the prefix made the sessions this open used.
     prefix_lead_ms: Option<f64>,
 }
@@ -149,7 +181,7 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
     let (mut toast_gaps, mut toast_frames, mut hold_warnings) = (Vec::new(), Vec::new(), 0usize);
     for text in core {
         // A pending step line, with its capture's span (`capture{id=3}`).
-        let mut steps: Option<(String, [Option<f64>; STEPS.len()])> = None;
+        let mut steps: Option<(String, [Option<f64>; STEPS.len()], Option<Activated>)> = None;
         for line in text.lines().filter(keep) {
             let Some(t) = seconds(line) else { continue };
             if let Some(day) = line.get(..10) {
@@ -161,7 +193,11 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
                 prefix_made.push(made);
                 prefix_at = Some(t - made / 1000.0);
             } else if line.contains("overlay: shown, step by step") {
-                steps = Some((span(line), STEPS.map(|(k, _)| number(line, k))));
+                steps = Some((
+                    span(line),
+                    STEPS.map(|(k, _)| number(line, k)),
+                    activation_path(line),
+                ));
             } else if line.contains("capture: overlay shown") {
                 let Some(shown_ms) = number(line, "shown_ms") else {
                     continue;
@@ -173,13 +209,16 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
                     .filter(|&lead| warm && lead > 0.0 && lead <= PREFIX_LIFE_MS);
                 // A trigger takes or drops the sessions: the next one needs a new prefix.
                 prefix_at = None;
-                let paired = steps.take().filter(|(s, _)| *s == span(line));
-                let Some((_, steps)) = paired else { continue };
+                let paired = steps.take().filter(|(s, _, _)| *s == span(line));
+                let Some((_, steps, path)) = paired else {
+                    continue;
+                };
                 opens.push(Open {
                     trigger_s,
                     focused: line.contains("activation=Focused"),
                     shown_ms,
                     steps,
+                    path,
                     prefix_lead_ms,
                 });
             } else if line.contains("notification: shown") {
@@ -257,8 +296,8 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
     // Where the foreground switch was paid.
     let _ = writeln!(
         out,
-        "\nfocused opens by where the window was activated (take_fg < {ACTIVATED_IN_SHOW_MS} ms: \
-         inside the show), ms p50/p90/max"
+        "\nfocused opens by where the window was activated (the step line's fields; older lines: \
+         take_fg < {ACTIVATED_IN_SHOW_MS} ms is inside the show), ms p50/p90/max"
     );
     let _ = writeln!(
         out,
@@ -266,11 +305,12 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
         "path", "n", "show_windows", "take_fg", "first_frame", "total"
     );
     let focused: Vec<&Open> = opens.iter().filter(|o| o.focused).collect();
-    for (name, in_show) in [("activated_in_show", true), ("activated_in_take_fg", false)] {
-        let rows: Vec<&&Open> = focused
-            .iter()
-            .filter(|o| o.steps[TAKE_FG].is_some_and(|t| (t < ACTIVATED_IN_SHOW_MS) == in_show))
-            .collect();
+    for (name, path) in [
+        ("activated_in_show", Activated::InShow),
+        ("activated_on_helper", Activated::OnHelper),
+        ("activated_in_take_fg", Activated::InTakeForeground),
+    ] {
+        let rows: Vec<&&Open> = focused.iter().filter(|o| o.path == Some(path)).collect();
         let col = |i: usize| triple(&rows.iter().filter_map(|o| o.steps[i]).collect::<Vec<_>>());
         let _ = writeln!(
             out,
@@ -375,6 +415,13 @@ fn number(line: &str, key: &str) -> Option<f64> {
     let rest = &line[at..];
     let end = rest.find([' ', ',']).unwrap_or(rest.len());
     rest[..end].parse().ok()
+}
+
+/// The word after ` key=` in a line (`activated_in_show=true`).
+fn word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let at = line.find(&format!(" {key}="))? + key.len() + 2;
+    let rest = &line[at..];
+    Some(&rest[..rest.find([' ', ',']).unwrap_or(rest.len())])
 }
 
 /// The line's time stamp (`2026-12-10T12:22:06.259018Z`) in seconds from an arbitrary origin.
@@ -501,5 +548,22 @@ mod tests {
             r.contains("stop_to_playable_ms 370.00/370.00/370.00"),
             "{r}"
         );
+        assert_eq!(row("activated_on_helper")[1], "0");
+
+        // A newer line says where the switch went: a quick hand-off to the helper thread is
+        // not an activation in the show, whatever `take_foreground_ms` says.
+        let newer = "\
+2026-12-11T12:00:00.000000Z  INFO capture{id=1}: overlay: shown, step by step setup_ms=0.7 show_windows_ms=1.0 take_foreground_ms=0.05 paint_ms=1.0 present_ms=0.3 total_ms=3.5 first_frame_ms=3.0 first_frame_early=true activated_in_show=false foreground_on_helper=true activation=Focused
+2026-12-11T12:00:00.000100Z  INFO capture{id=1}: capture: overlay shown shown_ms=5.0 warm_sessions=0 activation=Focused
+";
+        let r = report(&[newer.to_owned()], &[], None);
+        let n = |name: &str| {
+            r.lines()
+                .find(|l| l.starts_with(name))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .map(str::to_owned)
+        };
+        assert_eq!(n("activated_on_helper").as_deref(), Some("1"), "{r}");
+        assert_eq!(n("activated_in_show").as_deref(), Some("0"), "{r}");
     }
 }
