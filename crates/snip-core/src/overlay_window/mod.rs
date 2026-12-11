@@ -327,13 +327,55 @@ pub const FOCUS_BY_ACTIVATION_VAR: &str = "SNIP_FOCUS_BY_ACTIVATION";
 /// as the overlay is made. Removed after the user's screen check.
 pub const ENTRANCE_POINTER_VAR: &str = "SNIP_ENTRANCE_POINTER";
 
-/// The highlight's flight in Window mode and over Rectangle mode's zones paints each frame
-/// [`HOVER_LATCH_MARGIN`] before the compositor's next one ([`State::hover_latches`]). This
-/// environment variable set to `0` (`off`, `false`) paints them at their frame signal, as
-/// every other animation and drag does: the flights' frames were the only ones that missed
-/// refreshes mid-flight in `xtask smooth` (2026-12-11, `zones hover`, `window sweep`); read
-/// once, as the overlay is made. Removed after the user's screen check.
+/// Which frames of the highlight's flight (Window mode, Rectangle mode's zones) are late
+/// latched, painted [`HOVER_LATCH_MARGIN`] before the compositor's next frame
+/// ([`State::hover_latches`]): unset, only those the pointer may change the highlight's target
+/// before ([`HoverLatch::Ahead`]); `1` (`on`, `true`, `always`) every one; `0` (`off`,
+/// `false`) none. The user's screen session 7 (2026-12-11): every frame latched missed
+/// refreshes mid-flight (`zones hover`, `window sweep`: 1 to 8 late frames), none latched
+/// showed a new target 1 to 2 ms later (the frame slot was taken by a flight's frame when
+/// the pointer crossed). Read once, as the overlay is made. Removed after the user's screen
+/// check.
 pub const HOVER_LATCH_VAR: &str = "SNIP_HOVER_LATCH";
+
+/// How far ahead the pointer is looked for a new highlight target ([`HoverLatch::Ahead`]):
+/// up to the latched frame (one refresh, 4.2 ms at 240 Hz) and as far again for the
+/// pointer's changes of speed; 1.4 refreshes at 144 Hz.
+const HOVER_AHEAD: Duration = Duration::from_millis(10);
+
+/// Which frames of the highlight's flight are late latched ([`HOVER_LATCH_VAR`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoverLatch {
+    /// None: each paints at its frame signal, as other animations do.
+    Never,
+    /// Those after which the pointer, at the speed it has, may leave the lit window or zone
+    /// within [`HOVER_AHEAD`]: the frame slot stays free until shortly before the refresh,
+    /// so a new target the pointer reaches meanwhile shows at that refresh. The others paint
+    /// at their frame signal.
+    Ahead,
+    /// Every one.
+    Always,
+}
+
+impl HoverLatch {
+    /// From [`HOVER_LATCH_VAR`]'s value.
+    fn parse(value: Option<&str>) -> HoverLatch {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "never") => HoverLatch::Never,
+            Some("1" | "on" | "true" | "always") => HoverLatch::Always,
+            _ => HoverLatch::Ahead,
+        }
+    }
+
+    /// For the log.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            HoverLatch::Never => "never",
+            HoverLatch::Ahead => "ahead",
+            HoverLatch::Always => "always",
+        }
+    }
+}
 
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
@@ -870,6 +912,14 @@ struct Deferral {
     /// The move was caught by reading the pointer on the compositor's clock, not by a
     /// move message ([`State::hover_watch`]).
     by_clock: bool,
+}
+
+/// Whether the pointer, at the speed it has, may change the highlight's target `lit` (the
+/// window or zone it lights, `None` for none) within [`HOVER_AHEAD`]: it may leave it. With
+/// none lit any window it reaches is new. A smaller zone inside the lit one is not looked
+/// for: its frame shows a refresh later, as without the latch.
+fn target_may_change(lit: Option<Rect>, watch: &PointerWatch) -> bool {
+    lit.is_none_or(|r| !r.contains(watch.ahead(HOVER_AHEAD)))
 }
 
 /// The late latch of a drag's frame on `w`, whose frame signal was just taken
@@ -1990,7 +2040,7 @@ struct State {
     /// ([`ENTRANCE_POINTER_VAR`]).
     entrance_pointer: bool,
     /// The highlight's flight is late latched ([`HOVER_LATCH_VAR`]).
-    hover_latch: bool,
+    hover_latch: HoverLatch,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
     focus_now: fn() -> isize,
     /// Sets the keyboard focus on one of the overlay's windows (`SetFocus`; tests replace it).
@@ -2306,7 +2356,7 @@ impl Overlay {
             entrance_pointer: crate::warm::switch_on(
                 std::env::var(ENTRANCE_POINTER_VAR).ok().as_deref(),
             ),
-            hover_latch: crate::warm::switch_on(std::env::var(HOVER_LATCH_VAR).ok().as_deref()),
+            hover_latch: HoverLatch::parse(std::env::var(HOVER_LATCH_VAR).ok().as_deref()),
             focus_now,
             set_focus,
             input_waiting,
@@ -5628,14 +5678,18 @@ impl State {
         // frames miss refreshes (`xtask smooth` 2026-12-11: signal to paint 2.5 ms, a missed
         // refresh in 38 of 49 entrances). Not during the entrance either: the compositor,
         // fading the dim in, takes a frame earlier than 2 ms before its own.
-        self.hover_latch
-            && self.hover_watch.as_ref().is_some_and(PointerWatch::moved)
+        let Some(watch) = self.hover_watch.as_ref().filter(|w| w.moved()) else {
+            return false;
+        };
+        self.hover_latch != HoverLatch::Never
             && self.session.as_ref().is_some_and(|s| {
                 !matches!(s.stage, Stage::Entering { .. })
                     && s.press.is_none()
                     && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
                     && !s.is_picker()
                     && s.highlight_shown == Some(s.selection.hover_rect())
+                    && (self.hover_latch == HoverLatch::Always
+                        || target_may_change(s.selection.hover_rect(), watch))
             })
     }
 
