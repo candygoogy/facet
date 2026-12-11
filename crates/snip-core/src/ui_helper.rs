@@ -7,7 +7,8 @@
 //! runs, or the running one cannot be reached.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, PoisonError};
 
 use snip_win::WinError;
 use tracing::{debug, warn};
@@ -30,22 +31,12 @@ pub fn helper_path() -> Option<PathBuf> {
 /// `facet-ui.exe <word>` from facet.exe's folder, detached. The helper is single-instance
 /// per window: when it already shows that window, it brings it forward.
 ///
-/// [`UiWindow::Warm`] starts the helper only when none runs, on a thread of its own, so the
-/// caller (the tray menu opening) never waits for the process to start.
+/// [`UiWindow::Warm`] and [`UiWindow::Cool`] (the tray menu opening and closing) are handed
+/// on in order on a thread of their own ([`ahead`]), so the caller never waits for the helper.
 pub fn start_ui(window: UiWindow) -> Result<(), WinError> {
     let instance = snip_ipc::ui_instance(data_dir().as_deref());
-    if window == UiWindow::Warm {
-        let started = std::thread::Builder::new()
-            .name("facet-ui-warm".into())
-            .spawn(move || {
-                let running = || !snip_win::wait_for_instance_free(&instance, Duration::ZERO);
-                if let Err(e) = warm(running, spawn) {
-                    warn!("facet-ui: cannot start it ahead: {e}");
-                }
-            });
-        return started
-            .map(drop)
-            .map_err(|_| WinError::new("facet-ui: start the warm-up thread", E_FAIL.0));
+    if matches!(window, UiWindow::Warm | UiWindow::Cool) {
+        return ahead(window, instance);
     }
     let words = [window.word().to_owned()];
     open(
@@ -68,17 +59,53 @@ fn in_front<T>(grant: impl FnOnce(), start: impl FnOnce() -> T) -> T {
     start()
 }
 
-/// `warm`: starts the helper with `spawn` unless `running` says a copy runs, which needs no
-/// warming.
-fn warm(
-    running: impl FnOnce() -> bool,
-    spawn: impl FnOnce(UiWindow) -> Result<(), WinError>,
+/// The thread that hands `warm` and `cool` on, started with the first; it then waits for
+/// the next word (no wake while none comes).
+static AHEAD: Mutex<Option<Sender<(UiWindow, String)>>> = Mutex::new(None);
+
+/// Queues `word` for the helper of single instance `instance` on [`AHEAD`]'s thread, in
+/// the order asked: a `cool` never overtakes the `warm` it answers.
+fn ahead(word: UiWindow, instance: String) -> Result<(), WinError> {
+    let mut sender = AHEAD.lock().unwrap_or_else(PoisonError::into_inner);
+    let queued = match sender.as_ref() {
+        Some(tx) => tx.send((word, instance)).map_err(|e| e.0),
+        None => Err((word, instance)),
+    };
+    let Err(job) = queued else {
+        return Ok(());
+    };
+    let (tx, rx) = mpsc::channel::<(UiWindow, String)>();
+    std::thread::Builder::new()
+        .name("facet-ui-ahead".into())
+        .spawn(move || {
+            while let Ok((word, instance)) = rx.recv() {
+                let words = [word.word().to_owned()];
+                let forward = || snip_win::forward_to_running(&instance, &words);
+                if let Err(e) = hand_on(word, forward, || spawn(word)) {
+                    warn!(?word, "facet-ui: cannot hand it on: {e}");
+                }
+            }
+        })
+        .map_err(|_| WinError::new("facet-ui: start the warm-up thread", E_FAIL.0))?;
+    let _ = tx.send(job);
+    *sender = Some(tx);
+    Ok(())
+}
+
+/// `warm` and `cool`: `forward` hands the word to the running helper. `warm` starts one
+/// with `spawn` when none runs (or it is not reached); `cool` never starts one, since a
+/// helper that does not run holds no GPU.
+fn hand_on(
+    word: UiWindow,
+    forward: impl FnOnce() -> Result<bool, WinError>,
+    spawn: impl FnOnce() -> Result<(), WinError>,
 ) -> Result<(), WinError> {
-    if running() {
-        debug!("facet-ui: runs already, nothing to warm");
+    if word == UiWindow::Cool {
+        let reached = forward()?;
+        debug!(reached, "facet-ui: cool");
         return Ok(());
     }
-    spawn(UiWindow::Warm)
+    open(forward, spawn)
 }
 
 /// Opens a window: `forward` hands it to the running helper (`Ok(false)` when none runs),
@@ -162,15 +189,32 @@ mod tests {
     }
 
     #[test]
-    fn warm_starts_the_helper_only_when_none_runs() {
-        let asked = Cell::new(None);
-        let spawn = |w| {
-            asked.set(Some(w));
-            Ok(())
-        };
-        assert!(warm(|| true, spawn).is_ok());
-        assert_eq!(asked.get(), None, "a running copy is left alone");
-        assert!(warm(|| false, spawn).is_ok());
-        assert_eq!(asked.get(), Some(UiWindow::Warm));
+    fn warm_reaches_a_running_helper_or_starts_one_and_cool_never_starts_one() {
+        for (word, runs, starts) in [
+            (UiWindow::Warm, true, false),
+            (UiWindow::Warm, false, true),
+            (UiWindow::Cool, true, false),
+            (UiWindow::Cool, false, false),
+        ] {
+            let forwarded = Cell::new(false);
+            let spawned = Cell::new(false);
+            let handed = hand_on(
+                word,
+                || {
+                    forwarded.set(true);
+                    Ok(runs)
+                },
+                || {
+                    spawned.set(true);
+                    Ok(())
+                },
+            );
+            assert!(handed.is_ok());
+            assert!(
+                forwarded.get(),
+                "{word:?} is offered to a running copy first"
+            );
+            assert_eq!(spawned.get(), starts, "{word:?}, running: {runs}");
+        }
     }
 }

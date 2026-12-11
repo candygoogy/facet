@@ -6,7 +6,10 @@
 //! With no window open the program is idle: it has let the GPU go (GPUI's headless mode:
 //! no Direct3D devices, no vsync thread) and counts down to its end. A window asked for
 //! meanwhile stops the count, takes the GPU back, reads Windows' look again and opens; each
-//! window reads the settings file as it opens.
+//! window reads the settings file as it opens. `warm` (Core's tray menu opened) takes the
+//! GPU back ahead of the window, and `cool` (the menu closed) or [`WARM_LINGER`] lets it go
+//! again if none came: GPUI 0.3.15 runs its vsync thread (a wake per vblank) whenever it
+//! holds the GPU, so the GPU is held for no window only while the menu shows.
 //!
 //! A new window stays cloaked until its first frame has been presented, then comes on the
 //! screen with Windows' open animation over that frame: no empty Mica window is ever seen
@@ -69,6 +72,11 @@ struct State {
     /// Whether the platform holds the GPU, as snip last asked (GPUI's test platform cannot
     /// switch, so this is snip's own record).
     windowed: bool,
+    /// `warm` takes the GPU ahead of a window (off with `SNIP_UI_WARM_HEADLESS=1`).
+    warm_ahead: bool,
+    /// Lets the GPU taken by a `warm` go after [`WARM_LINGER`] if no window came; dropping it
+    /// stops it.
+    cooling: Option<Task<()>>,
     /// The count to the program's end while no window is open; dropping it stops it.
     idle: Option<Task<()>>,
     /// The count ran out: the program is ending.
@@ -197,10 +205,16 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
     let app = gpui_platform::application();
     // A warm start (the tray menu opened) makes the GPU's device now, so the click that
     // follows within WARM_LINGER opens its window without making one; it is let go once a
-    // window has opened and closed, or the program ends with the count.
+    // window has opened and closed, at `cool`, or the program ends with the count.
     // `SNIP_UI_WARM_HEADLESS=1` starts headless as before, for an A/B of the open.
-    let warm_headless = ask == Ask::Warm && warm_starts_headless();
-    let app = if warm_headless {
+    let warm_ahead = !warm_starts_headless();
+    let headless = match ask {
+        Ask::Open(_) => false,
+        Ask::Warm => !warm_ahead,
+        // Not started for (`main` ends first); nothing to hold the GPU for.
+        Ask::Cool => true,
+    };
+    let app = if headless {
         app.with_windowing(WindowingRequest::Headless)
     } else {
         app
@@ -212,7 +226,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         let reads = ahead.join();
         theme::apply(reads.theme, cx);
         measure::stamp("theme_applied");
-        install(reads.theme, reads.core, linger, !warm_headless, cx);
+        install(reads.theme, reads.core, linger, !headless, warm_ahead, cx);
         // The colour watch starts off this thread, so the first window does not wait for
         // it (its first start takes a few milliseconds). As before, a change between the
         // theme's read and the watch's start is seen only at the next one (dark and light
@@ -221,7 +235,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         match ask {
             Ask::Open(open) => show(open, measure, reads.settings, cx),
             // The GPU stays for the count: the window it is warm for may come any moment.
-            Ask::Warm => count_down(WARM_LINGER, cx),
+            Ask::Warm | Ask::Cool => count_down(WARM_LINGER, cx),
         }
         cx.spawn(async move |cx| {
             // Kept, and so watching, for as long as the program runs.
@@ -286,9 +300,16 @@ fn linger_from_env() -> Duration {
 }
 
 /// Sets up the program's state with `theme` applied, staying `linger` once its last window
-/// has closed; `windowed` when the platform started with the GPU. The program ends only by
-/// [`end_if_idle`].
-fn install(theme: Theme, core: Arc<CoreClient>, linger: Duration, windowed: bool, cx: &mut App) {
+/// has closed; `windowed` when the platform started with the GPU, `warm_ahead` when `warm`
+/// takes it ahead of a window. The program ends only by [`end_if_idle`].
+fn install(
+    theme: Theme,
+    core: Arc<CoreClient>,
+    linger: Duration,
+    windowed: bool,
+    warm_ahead: bool,
+    cx: &mut App,
+) {
     cx.set_quit_mode(QuitMode::Explicit);
     cx.set_global(State {
         windows: HashMap::new(),
@@ -296,6 +317,8 @@ fn install(theme: Theme, core: Arc<CoreClient>, linger: Duration, windowed: bool
         core,
         linger,
         windowed,
+        warm_ahead,
+        cooling: None,
         idle: None,
         ending: false,
         check_welcome_on_status: false,
@@ -320,6 +343,17 @@ fn go_idle(after: Duration, cx: &mut App) {
     if !cx.windows().is_empty() || cx.global::<State>().ending {
         return;
     }
+    cx.global_mut::<State>().cooling = None;
+    let_gpu_go(cx);
+    count_down(after, cx);
+}
+
+/// Lets the GPU go (its device and GPUI's vsync thread) if the platform holds it and no
+/// window is open; the idle count is left as it is.
+fn let_gpu_go(cx: &mut App) {
+    if !cx.windows().is_empty() {
+        return;
+    }
     if std::mem::take(&mut cx.global_mut::<State>().windowed) {
         let release = cx.request_windowing(WindowingRequest::Headless);
         cx.foreground_executor()
@@ -330,7 +364,35 @@ fn go_idle(after: Duration, cx: &mut App) {
             })
             .detach();
     }
-    count_down(after, cx);
+}
+
+/// `warm` to the running program (Core's tray menu opened, Open Facet and Settings a click
+/// away): an idle program takes the GPU back now, so the window that may follow opens
+/// without making the device after the click. Without a window the GPU goes again at
+/// `cool` ([`let_gpu_go`]) or after [`WARM_LINGER`]; the idle count goes on as it was.
+fn warm(cx: &mut App) {
+    let state = cx.global::<State>();
+    if !state.warm_ahead || state.ending || !cx.windows().is_empty() {
+        return;
+    }
+    if !std::mem::replace(&mut cx.global_mut::<State>().windowed, true) {
+        // As [`wake`] would, which finds the GPU held then and reads nothing.
+        read_look_again(cx);
+        let attach =
+            cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()));
+        cx.foreground_executor()
+            .spawn(async move {
+                if let Err(e) = attach.await {
+                    warn!("warm: cannot take the GPU: {e:#}");
+                }
+            })
+            .detach();
+    }
+    let cooling = cx.spawn(async move |cx| {
+        cx.background_executor().timer(WARM_LINGER).await;
+        cx.update(let_gpu_go);
+    });
+    cx.global_mut::<State>().cooling = Some(cooling);
 }
 
 /// Ends the program `after` this unless a window is asked for meanwhile ([`wake`]); the GPU
@@ -354,12 +416,20 @@ fn end_if_idle(cx: &mut App) {
     }
 }
 
-/// What a later launch's `ask` does at once: `warm` nothing, since this copy runs already;
-/// a window [`wake`]s the program. The window to open, and the GPU request to wait for
-/// before it opens.
+/// What a later launch's `ask` does at once: `warm` takes the GPU ahead ([`warm`]), `cool`
+/// lets a GPU held for no window go ([`let_gpu_go`]), a window [`wake`]s the program. The
+/// window to open, and the GPU request to wait for before it opens.
 fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()>>>)> {
     match ask {
-        Ask::Warm => None,
+        Ask::Warm => {
+            warm(cx);
+            None
+        }
+        Ask::Cool => {
+            cx.global_mut::<State>().cooling = None;
+            let_gpu_go(cx);
+            None
+        }
         Ask::Open(open) => Some((open, wake(cx))),
     }
 }
@@ -369,13 +439,21 @@ fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()
 fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
     let state = cx.global_mut::<State>();
     state.idle = None;
+    // The GPU stays for the window; it goes once the last window has closed.
+    state.cooling = None;
     if std::mem::replace(&mut state.windowed, true) {
         return None;
     }
+    read_look_again(cx);
+    Some(cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())))
+}
+
+/// An idle program takes the GPU back: Windows' look, "Animation effects" and the tooltip
+/// delay are read again for the window to come.
+fn read_look_again(cx: &mut App) {
     follow_theme_on_activate(cx);
     crate::widgets::motion::apply_system_reduce_motion(cx);
     crate::widgets::tooltip::refresh_tip_delay();
-    Some(cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())))
 }
 
 /// Watches Windows' colours, each change sent as [`Event::Colours`]. `None` when it cannot:
@@ -791,7 +869,7 @@ mod tests {
     /// the GPU, staying [`STAY`] after its last window.
     fn start(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            install(theme_from_system(), test_core(), STAY, true, cx);
+            install(theme_from_system(), test_core(), STAY, true, true, cx);
         });
     }
 
@@ -858,10 +936,11 @@ mod tests {
     }
 
     #[gpui::test]
-    fn warm_to_a_running_copy_changes_nothing(cx: &mut TestAppContext) {
+    fn warm_takes_the_gpu_ahead_until_cool_and_the_idle_count_goes_on(cx: &mut TestAppContext) {
         start(cx);
         let window = cx.add_window(|_, _| Blank);
         assert!(cx.update(|cx| take_ask(Ask::Warm, cx)).is_none());
+        assert!(cx.update(|cx| take_ask(Ask::Cool, cx)).is_none());
         assert_eq!(
             state(cx),
             (true, false, false),
@@ -869,15 +948,42 @@ mod tests {
         );
 
         close(cx, window);
+        assert_eq!(state(cx), (false, true, false), "idle, headless");
         assert!(cx.update(|cx| take_ask(Ask::Warm, cx)).is_none());
-        assert_eq!(state(cx), (false, true, false), "idle: the count goes on");
-        cx.executor().advance_clock(STAY);
-        cx.run_until_parked();
         assert_eq!(
             state(cx),
-            (false, true, true),
-            "and ends the program as before"
+            (true, true, false),
+            "the GPU ahead, still counting"
         );
+        assert!(cx.update(|cx| take_ask(Ask::Cool, cx)).is_none());
+        assert_eq!(
+            state(cx),
+            (false, true, false),
+            "the menu closed: the GPU goes"
+        );
+
+        // No `cool`: the GPU goes after WARM_LINGER; the program stays its whole count.
+        cx.update(|cx| take_ask(Ask::Warm, cx));
+        cx.executor().advance_clock(WARM_LINGER);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, true, false));
+        cx.executor().advance_clock(STAY - WARM_LINGER);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, true, true), "and ends as before");
+    }
+
+    #[gpui::test]
+    fn a_window_after_warm_finds_the_gpu_and_keeps_it(cx: &mut TestAppContext) {
+        start(cx);
+        let first = cx.add_window(|_, _| Blank);
+        close(cx, first);
+        cx.update(|cx| take_ask(Ask::Warm, cx));
+        let (_, attach) = cx.update(|cx| take_ask(Ask::Open(Open::Home), cx)).unwrap();
+        assert!(attach.is_none(), "nothing to make after the click");
+        let _window = cx.add_window(|_, _| Blank);
+        cx.executor().advance_clock(WARM_LINGER);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (true, false, false), "kept for the window");
     }
 
     /// Holds `window` back as a new window is ([`reveal_after_first_frame`]), counting the
@@ -964,7 +1070,7 @@ mod tests {
     #[gpui::test]
     fn a_warm_start_keeps_the_gpu_for_its_count(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            install(theme_from_system(), test_core(), STAY, true, cx);
+            install(theme_from_system(), test_core(), STAY, true, true, cx);
             count_down(WARM_LINGER, cx);
         });
         assert_eq!(
@@ -984,7 +1090,7 @@ mod tests {
     #[gpui::test]
     fn a_warm_start_waits_headless_for_its_first_window(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            install(theme_from_system(), test_core(), STAY, false, cx);
+            install(theme_from_system(), test_core(), STAY, false, true, cx);
             go_idle(WARM_LINGER, cx);
         });
         assert_eq!(state(cx), (false, true, false));
@@ -997,7 +1103,7 @@ mod tests {
     fn activate_skips_uisettings_when_colour_watch_is_alive(cx: &mut TestAppContext) {
         let sentinel = Theme::standard(true, [0x12, 0x34, 0x56]);
         cx.update(|cx| {
-            install(sentinel, test_core(), STAY, true, cx);
+            install(sentinel, test_core(), STAY, true, true, cx);
             cx.global_mut::<State>().colour_watch_alive = true;
             follow_theme_on_activate(cx);
         });

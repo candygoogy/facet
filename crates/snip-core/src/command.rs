@@ -57,8 +57,12 @@ pub enum UiWindow {
     /// is not done; no `facet.exe` word asks for it.
     FirstRun,
     /// No window: `facet-ui.exe warm` starts the helper ahead of a likely window (the tray
-    /// menu opened), when it does not run. Core asks for it itself; no `facet.exe` word does.
+    /// menu opened), when it does not run; a running one takes the GPU ahead. Core asks for
+    /// it itself; no `facet.exe` word does.
     Warm,
+    /// No window: `cool`, the tray menu closed; a running helper lets the GPU it took for
+    /// `warm` go if no window came. Never starts the helper. Core's own, as `Warm`.
+    Cool,
 }
 
 impl UiWindow {
@@ -69,6 +73,7 @@ impl UiWindow {
             UiWindow::Settings => "settings",
             UiWindow::FirstRun => "first-run",
             UiWindow::Warm => "warm",
+            UiWindow::Cool => "cool",
         }
     }
 }
@@ -280,6 +285,7 @@ mod tests {
         assert_eq!(UiWindow::Settings.word(), "settings");
         assert_eq!(UiWindow::FirstRun.word(), "first-run");
         assert_eq!(UiWindow::Warm.word(), "warm");
+        assert_eq!(UiWindow::Cool.word(), "cool");
     }
 
     #[test]

@@ -1737,6 +1737,8 @@ pub struct App {
     tray: Option<Box<dyn TrayIcon>>,
     /// The tray icon's menu, while it is open or closing.
     tray_menu: Option<TrayMenuWindow>,
+    /// The windows helper was warmed as the tray menu opened; told `cool` once it closes.
+    ui_warmed: bool,
     /// A pin's right-click menu, while open: the pin, and the menu (the tray menu's window
     /// and design).
     pin_menu: Option<(PinId, TrayMenuWindow)>,
@@ -2011,6 +2013,7 @@ impl App {
             tray_factory,
             tray: None,
             tray_menu: None,
+            ui_warmed: false,
             tray_menu_slot: HostSlot::default(),
             pin_menu: None,
             pin_menu_slot: HostSlot::default(),
@@ -3101,7 +3104,18 @@ impl App {
         self.follow_device();
         self.renew_retired_overlay();
         self.schedule_tool_write();
+        self.cool_ui_after_menu();
         self.schedule_idle_trim();
+    }
+
+    /// The tray menu that warmed the windows helper has closed: `cool` lets the GPU it took
+    /// go (a window opened from the menu keeps it; the helper's vsync thread wakes on every
+    /// vblank while it holds the GPU).
+    fn cool_ui_after_menu(&mut self) {
+        if self.ui_warmed && !self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open) {
+            self.ui_warmed = false;
+            self.open_ui(UiWindow::Cool);
+        }
     }
 
     /// Whether a window that draws with the renderer is open, or a capture or recording is
@@ -6555,6 +6569,7 @@ impl App {
                 // Open Facet and Settings are a click away: the windows helper starts now
                 // if it does not run, so it is ready by then (it leaves by itself if not).
                 self.open_ui(UiWindow::Warm);
+                self.ui_warmed = true;
             }
             Err(e) => warn!("tray menu: cannot open: {e}"),
         }

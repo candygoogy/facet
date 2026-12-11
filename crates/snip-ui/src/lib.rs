@@ -4,13 +4,14 @@
 //! exits.
 //!
 //! `snip-ui [home | settings [general|shortcuts|screenshots|recording|text|about] |
-//! first-run | warm]`; no word opens the home window. `warm` opens nothing: Core starts the
-//! helper so when its tray menu opens, and that copy exits after [`WARM_LINGER`] unless a
+//! first-run | warm | cool]`; no word opens the home window. `warm` opens nothing: Core starts
+//! the helper so when its tray menu opens, and that copy exits after [`WARM_LINGER`] unless a
 //! window is asked for. One copy runs per data folder (Core's `SNIP_DATA_DIR` rule): a
 //! later launch hands its words to it and exits (Core hands them over itself when a copy
 //! runs), and the copy that runs brings that window forward (turned to the view asked
-//! for), or opens it. So each window exists once; `warm` to a copy that runs changes
-//! nothing.
+//! for), or opens it. So each window exists once; `warm` to an idle copy that runs takes
+//! the GPU back ahead of the window, for at most [`WARM_LINGER`]. `cool` (Core: the tray
+//! menu closed) lets a GPU held for no window go at once; it starts no copy.
 //!
 //! With `SNIP_UI_MEASURE=<ms>` set, each window asked for prints, with its first two frames,
 //! whether it opened cold or warm and the times of its phases (see [`measure`]), ending with
@@ -123,17 +124,20 @@ pub enum Ask {
     Open(Open),
     /// `warm`: no window; be ready for one.
     Warm,
+    /// `cool`: no window came of the last `warm`; the GPU held for it may go.
+    Cool,
 }
 
 /// The usage line shown for a command line that cannot be read.
 pub const USAGE: &str = "usage: facet-ui [home | settings \
                          [general|shortcuts|screenshots|recording|text|about] | first-run \
-                         | warm]";
+                         | warm | cool]";
 
-/// Reads the arguments after the program name, `warm` included.
+/// Reads the arguments after the program name, `warm` and `cool` included.
 pub fn parse_ask(args: &[String]) -> Result<Ask, String> {
     match args {
         [word] if word == "warm" => Ok(Ask::Warm),
+        [word] if word == "cool" => Ok(Ask::Cool),
         _ => parse_args(args).map(Ask::Open),
     }
 }
@@ -189,6 +193,7 @@ mod tests {
     #[test]
     fn warm_is_read_beside_the_windows() {
         assert_eq!(parse_ask(&args("warm")), Ok(Ask::Warm));
+        assert_eq!(parse_ask(&args("cool")), Ok(Ask::Cool));
         assert_eq!(parse_ask(&args("home")), Ok(Ask::Open(Open::Home)));
         assert_eq!(parse_ask(&[]), Ok(Ask::Open(Open::Home)));
         assert!(parse_ask(&args("warm home")).is_err());
