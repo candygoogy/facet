@@ -335,6 +335,9 @@ fn no_key_is_registered_until_first_run_is_done() {
     app.on_command(snip_core::Command::Pause);
     app.on_command(snip_core::Command::Resume);
     assert_eq!(app.key_registrations(), 0);
+    // Pause and Resume remember `paused` on the settings writer: on disk before the file
+    // is replaced, as the first-run page writes it after the user has read it.
+    app.run_pending();
 
     sb.write(&file(true));
     app.on_settings_file_changed();
