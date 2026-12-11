@@ -83,10 +83,10 @@ pub fn encode_png(b: &Bitmap) -> Vec<u8> {
         return Vec::new();
     }
     let never = || false;
-    match encode_png_with(b, None, png::ColorType::Rgb, &never) {
+    match encode_png_with(b, false, png::ColorType::Rgb, &never) {
         Ok(out) => out,
         Err(Halt::NotOpaque) => {
-            encode_png_with(b, None, png::ColorType::Rgba, &never).unwrap_or_default()
+            encode_png_with(b, false, png::ColorType::Rgba, &never).unwrap_or_default()
         }
         Err(Halt::Nothing) => Vec::new(),
     }
@@ -222,9 +222,9 @@ fn with_band_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 }
 
 /// `b` as a PNG for the clipboard (and for the captures Core keeps for older notifications):
-/// as [`encode_png`] but with the png crate's fast compression, several times quicker for a
-/// somewhat larger file. Converts and encodes a band of rows at a time (no full-size copy of
-/// the picture) and asks `stop` before each band: `None` as soon as it returns true, and
+/// as [`encode_png`] but with fdeflate's fast compression after the Paeth filter, several
+/// times quicker for a larger file. Converts and encodes a band of rows at a time (no
+/// full-size copy of the picture) and asks `stop` before each band: `None` as soon as it returns true, and
 /// when `b` is not valid.
 ///
 /// It starts as RGB, since the colour type goes in the header before any pixel; at the first
@@ -234,10 +234,9 @@ pub fn encode_png_fast(b: &Bitmap, stop: impl Fn() -> bool) -> Option<Vec<u8>> {
     if !is_valid(b) {
         return None;
     }
-    let fast = Some(png::Compression::Fast);
-    match encode_png_with(b, fast, png::ColorType::Rgb, &stop) {
+    match encode_png_with(b, true, png::ColorType::Rgb, &stop) {
         Ok(out) => Some(out),
-        Err(Halt::NotOpaque) => encode_png_with(b, fast, png::ColorType::Rgba, &stop).ok(),
+        Err(Halt::NotOpaque) => encode_png_with(b, true, png::ColorType::Rgba, &stop).ok(),
         Err(Halt::Nothing) => None,
     }
 }
@@ -262,11 +261,17 @@ impl From<std::io::Error> for Halt {
     }
 }
 
-/// Shared banded PNG encoder for [`encode_png`] (`compression: None`, crate default) and
-/// [`encode_png_fast`] (`compression: Some(png::Compression::Fast)`).
+/// Shared banded PNG encoder for [`encode_png`] (`fast` false: the crate's default zlib
+/// level and adaptive filter) and [`encode_png_fast`] (`fast`: fdeflate after the Paeth filter).
+///
+/// Why Paeth for the fast one (perf3, 2026-12-11, headless bench over plain UI, text, photo,
+/// mixed and transparent pictures): fdeflate after Paeth alone was no slower than after the
+/// adaptive filter on every picture (median 7 % less time, 0 to 23 %), as it skips trying
+/// five filters per row, for files 1 to 13 % larger. Up was quicker still but made files up to
+/// 2.7 times as large; zlib level 1 is quicker on text but five times slower on photos.
 fn encode_png_with(
     b: &Bitmap,
-    compression: Option<png::Compression>,
+    fast: bool,
     colour: png::ColorType,
     stop: &impl Fn() -> bool,
 ) -> Result<Vec<u8>, Halt> {
@@ -284,8 +289,9 @@ fn encode_png_with(
     let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
     encoder.set_color(colour);
     encoder.set_depth(png::BitDepth::Eight);
-    if let Some(level) = compression {
-        encoder.set_compression(level);
+    if fast {
+        encoder.set_deflate_compression(png::DeflateCompression::FdeflateUltraFast);
+        encoder.set_filter(png::Filter::Paeth);
     }
     let mut writer = encoder.write_header()?;
     let mut stream = writer.stream_writer_with_size(CHUNK_BYTES)?;
@@ -317,7 +323,7 @@ fn encode_png_with(
     writer.finish()?;
     // Kept until a program asks for it, maybe for hours: trim large excess capacity without
     // triggering a second buffer allocation when spare capacity is already small.
-    if compression.is_some() {
+    if fast {
         let spare = out.capacity().saturating_sub(out.len());
         if spare > (out.len() / 4).max(64 * 1024) {
             out.shrink_to_fit();
@@ -604,6 +610,33 @@ pub(crate) mod tests {
                 assert_eq!(buf[at..at + 4], [sr, sg, sb, a], "pixel {x},{y}");
             }
         }
+    }
+
+    /// The clipboard's PNG filters every row with Paeth (one filter, no per-row search): its
+    /// zlib stream, inflated, starts each row with filter type 4.
+    #[test]
+    fn a_fast_png_filters_every_row_with_paeth() {
+        use std::io::Read;
+        let b = pattern(64, BAND_ROWS as u32 * 2 + 3);
+        let png = encode_png_fast(&b, || false).unwrap();
+        let (mut at, mut idat) = (8, Vec::new());
+        while at + 12 <= png.len() {
+            let n = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            if &png[at + 4..at + 8] == b"IDAT" {
+                idat.extend_from_slice(&png[at + 8..at + 8 + n]);
+            }
+            at += 12 + n;
+        }
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(&idat[..])
+            .read_to_end(&mut raw)
+            .unwrap();
+        let row = 1 + 64 * 4;
+        assert_eq!(raw.len(), row * b.size.h as usize);
+        assert!(
+            raw.chunks(row).all(|r| r[0] == 4),
+            "a row not filtered with Paeth"
+        );
     }
 
     #[test]
