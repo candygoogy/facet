@@ -13,9 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SW_HIDE, SetTimer, Show
 
 use super::logging::{log_fade, log_highlight};
 use super::{
-    Cancel, Closing, DIM_TIME, EXIT_TIME, EXTRACT_TIMER, Exit, FADE_TIMER, Go, HINT_TIMER,
-    LOUPE_TIMER, OverlayResult, SHELL_TIMER, Session, SessionMode, Stage, State, TOOLTIP_TIMER,
-    Taker, WATCH_TIMER,
+    Activation, Cancel, Closing, DIM_TIME, EXIT_TIME, EXTRACT_TIMER, Exit, FADE_TIMER, Go,
+    HINT_TIMER, LOUPE_TIMER, OverlayResult, SHELL_TIMER, Session, SessionMode, Stage, State,
+    TOOLTIP_TIMER, Taker, WATCH_TIMER,
 };
 use crate::frame_pacing::FramePacing;
 
@@ -329,6 +329,8 @@ impl State {
         if let Some(before) = session.gpu_priority_before {
             self.renderer.set_gpu_priority(before);
         }
+        // A hand-back not done yet would take the foreground from what comes next.
+        super::hand_back::windows_hidden();
         self.stop_fade_timer();
         // On multi-monitor setups, add `WS_EX_NOACTIVATE` to every window before hiding so
         // hiding `windows[0]` never transiently activates `windows[1]`.
@@ -407,15 +409,23 @@ impl State {
         session.pacing = Some(FramePacing::default());
         // For cancels and recording handoffs (`restore_now`), make every overlay window
         // click-through and non-activating immediately at 0 ms and restore foreground to the
-        // window underneath. For screenshot/colour/text copy fades (`!restore_now`), set only
-        // `WS_EX_TRANSPARENT` so clicks pass straight through and activate the clicked app
-        // natively, and clear `shown_over` so `ShowWindow(SW_HIDE)` returns foreground cleanly
-        // when the fade ends without toggling `WS_EX_NOACTIVATE` or calling `SetForegroundWindow`.
+        // window underneath. Screenshot/colour/text copy fades (`!restore_now`) do the same,
+        // but `SetForegroundWindow` runs on a helper thread ([`super::hand_back`]), off the
+        // UI thread and the clipboard's way: the program underneath gets the keys, and
+        // Windows its notification, while the fade plays. With `SNIP_KEEP_FG=1` they set only
+        // `WS_EX_TRANSPARENT` (clicks pass straight through and activate the clicked app
+        // natively) and clear `shown_over`, so `ShowWindow(SW_HIDE)` returns the foreground
+        // when the fade ends.
         if restore_now {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, true, true);
             }
             self.restore_foreground_if_ours(&mut session);
+        } else if !self.keep_foreground {
+            for w in &self.windows {
+                super::set_ex_style(w.hwnd, true, true);
+            }
+            self.hand_back_if_ours(&mut session);
         } else {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, false, true);
@@ -448,6 +458,25 @@ impl State {
         }
         if self.paint_exit().is_err() {
             self.end_exit(false);
+        }
+    }
+
+    /// A confirm's [`State::restore_foreground_if_ours`]: when this session took the focus
+    /// and the foreground is still on one of the overlay's windows, the helper thread gives
+    /// it back to `session.shown_over` ([`super::hand_back`]), checking that again first.
+    /// `shown_over` is cleared either way, so the hide never gives it back a second time.
+    fn hand_back_if_ours(&self, session: &mut Session) {
+        let target = std::mem::take(&mut session.shown_over);
+        if session.activation != Activation::Focused && !session.had_focus {
+            return;
+        }
+        let ours: Vec<isize> = self.windows.iter().map(|w| w.hwnd.0 as isize).collect();
+        if target == 0 || ours.contains(&target) {
+            return;
+        }
+        let current = (self.foreground)();
+        if current == 0 || ours.contains(&current) {
+            (self.hand_back)(target, ours);
         }
     }
 

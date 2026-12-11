@@ -889,8 +889,12 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
     settle_frames(&mut overlay);
 }
 
+/// A confirmed screenshot gives the foreground back to the program it opened over at once,
+/// from the helper thread ([`hand_back`]), non-activating and click-through while it fades;
+/// with `SNIP_KEEP_FG=1` (`keep_foreground`) it only goes click-through and lets
+/// `ShowWindow(SW_HIDE)` return the foreground when the fade ends, as before.
 #[test]
-fn screenshot_confirm_sets_click_through_only_and_lets_hide_restore_foreground() {
+fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
@@ -898,6 +902,7 @@ fn screenshot_confirm_sets_click_through_only_and_lets_hide_restore_foreground()
     thread_local! {
         static FG: Cell<isize> = const { Cell::new(0) };
         static RESTORED: Cell<isize> = const { Cell::new(0) };
+        static HANDED: RefCell<Option<(isize, Vec<isize>)>> = const { RefCell::new(None) };
     }
     fn current_fg() -> isize {
         FG.get()
@@ -910,66 +915,77 @@ fn screenshot_confirm_sets_click_through_only_and_lets_hide_restore_foreground()
         RESTORED.set(hwnd);
         FG.set(hwnd);
     }
-
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.foreground = current_fg;
-        state.take_foreground = take_fg_ok;
-        state.restore_foreground = record_restore;
+    fn record_hand_back(target: isize, ours: Vec<isize>) {
+        HANDED.set(Some((target, ours)));
     }
 
-    FG.set(GAME);
-    RESTORED.set(0);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
-    settle_frames(&mut overlay);
-    let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
+    for keep in [false, true] {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.foreground = current_fg;
+            state.take_foreground = take_fg_ok;
+            state.restore_foreground = record_restore;
+            state.hand_back = record_hand_back;
+            state.keep_foreground = keep;
+        }
+        FG.set(GAME);
+        RESTORED.set(0);
+        HANDED.set(None);
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                false,
+                Activation::Focused,
+            )
+            .unwrap();
+        settle_frames(&mut overlay);
+        let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
 
-    // Confirming a screenshot drag makes the fading overlay click-through immediately via
-    // `WS_EX_TRANSPARENT` only, without toggling `WS_EX_NOACTIVATE` or calling synchronous
-    // `SetForegroundWindow` (letting `ShowWindow(SW_HIDE)` return foreground natively).
-    overlay.state.borrow_mut().on_down(at(100, 100));
-    overlay.state.borrow_mut().on_move(at(500, 400), true);
-    overlay.state.borrow_mut().on_up(at(500, 400));
-    assert!(matches!(
-        overlay.take_result(),
-        Some((OverlayResult::Copy(..), _))
-    ));
-    // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
-    let style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
-    assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0);
-    assert_eq!(
-        style & WS_EX_NOACTIVATE.0 as isize,
-        0,
-        "copy fade must not set WS_EX_NOACTIVATE"
-    );
-    assert_eq!(
-        RESTORED.get(),
-        0,
-        "copy fade must not call synchronous SetForegroundWindow"
-    );
+        overlay.state.borrow_mut().on_down(at(100, 100));
+        overlay.state.borrow_mut().on_move(at(500, 400), true);
+        overlay.state.borrow_mut().on_up(at(500, 400));
+        assert!(matches!(
+            overlay.take_result(),
+            Some((OverlayResult::Copy(..), _))
+        ));
+        assert!(overlay.state.borrow().exit.is_some(), "keep={keep}: fading");
+        // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
+        let style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
+        assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0, "keep={keep}");
+        assert_eq!(
+            style & WS_EX_NOACTIVATE.0 as isize != 0,
+            !keep,
+            "keep={keep}: non-activating only while handing back"
+        );
+        let handed = HANDED.take();
+        if keep {
+            assert_eq!(handed, None, "a kept foreground is not handed back");
+        } else {
+            assert_eq!(
+                handed,
+                Some((GAME, vec![overlay_hwnd.0 as isize])),
+                "the confirm hands the foreground back to the program it opened over"
+            );
+        }
+        assert_eq!(
+            RESTORED.get(),
+            0,
+            "keep={keep}: no synchronous SetForegroundWindow on the UI thread"
+        );
 
-    // Ending the exit fade still avoids synchronous SetForegroundWindow and clears
-    // WS_EX_TRANSPARENT while hidden.
-    overlay.end_exit();
-    assert_eq!(
-        RESTORED.get(),
-        0,
-        "ending a copy fade must let ShowWindow(SW_HIDE) restore foreground natively"
-    );
-    // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
-    let hidden_style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
-    assert_eq!(hidden_style & WS_EX_TRANSPARENT.0 as isize, 0);
-    assert_eq!(hidden_style & WS_EX_NOACTIVATE.0 as isize, 0);
+        // The fade's end gives nothing back a second time and clears the styles.
+        overlay.end_exit();
+        assert_eq!(RESTORED.get(), 0, "keep={keep}");
+        assert_eq!(HANDED.take(), None, "keep={keep}");
+        // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
+        let hidden_style = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
+        assert_eq!(hidden_style & WS_EX_TRANSPARENT.0 as isize, 0);
+        assert_eq!(hidden_style & WS_EX_NOACTIVATE.0 as isize, 0);
+    }
 }
 
 #[test]

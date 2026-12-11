@@ -18,6 +18,7 @@ mod overlay_window;
 mod picker;
 mod pin;
 mod pointer_watch;
+mod prefix_warm;
 mod preview_window;
 mod record_flow;
 mod scan_state;

@@ -82,6 +82,7 @@ use crate::win_input::{
 mod cursor_trap;
 mod extractor;
 mod fade;
+mod hand_back;
 mod keyboard;
 mod logging;
 mod loupe;
@@ -91,6 +92,7 @@ mod nudge;
 mod paint;
 use paint::frame_drawn;
 mod picker;
+mod prefix;
 mod record;
 mod scan;
 mod shell;
@@ -1812,6 +1814,12 @@ struct State {
     /// Restores foreground to the previous non-overlay window when closing or handing off
     /// ([`restore_foreground_window`]; tests replace it so nothing touches the live desktop).
     restore_foreground: fn(isize),
+    /// Gives the foreground back to a window from a helper thread at a confirm, if it is
+    /// still on one of the overlay's windows ([`hand_back::hand_back`]; tests replace it).
+    hand_back: fn(isize, Vec<isize>),
+    /// A confirm keeps the foreground on the fading overlay until it hides
+    /// (`SNIP_KEEP_FG=1`, [`hand_back::keep_from_env`]).
+    keep_foreground: bool,
     /// Releases any active cursor clip rectangle ([`release_cursor_clip`]; tests replace it).
     free_clip: fn(),
     /// Called whenever an open session's [`Activation`] changes (`Unfocused` <-> `Focused`),
@@ -2118,6 +2126,8 @@ impl Overlay {
             full_screen_check: full_screen_now,
             take_foreground: snip_win::take_foreground,
             restore_foreground: restore_foreground_window,
+            hand_back: hand_back::hand_back,
+            keep_foreground: hand_back::keep_from_env(),
             free_clip: release_cursor_clip,
             on_activation_change: None,
             place: place_window,
@@ -3392,6 +3402,9 @@ impl State {
         // until a Windows broadcast invalidates it.
         let look = SystemLook::query();
         self.system_look = Some(look);
+        if !self.keep_foreground {
+            hand_back::start();
+        }
         drop(snip_win::raise_priority());
         if let Some(p) = self.renderer.gpu_priority() {
             let _ = self.renderer.set_gpu_priority(p);

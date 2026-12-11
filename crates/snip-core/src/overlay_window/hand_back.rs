@@ -1,0 +1,167 @@
+//! Giving the foreground back at a confirm (Copy, Pin, a colour or text copied), while the
+//! overlay still fades out: the Windows notification no longer waits for the fade (a
+//! full-screen window in front made Windows report "busy" for its 350 ms), and keys typed
+//! right after a capture reach the program underneath. `SetForegroundWindow` runs on a
+//! helper thread, which waits for the other program's activation; the UI thread only
+//! answers its own windows' deactivation messages, so the fade's frames are not held up
+//! (on the UI thread the call stalled it for 4 to 5 ms, `b7143c8`). The process owns the
+//! foreground window, so any of its threads may set it.
+//!
+//! On by default; `SNIP_KEEP_FG=1` keeps the foreground on the fading overlay until it
+//! hides, as before (for the on-screen A/B).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::time::Instant;
+
+use tracing::{info, warn};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindow, SetForegroundWindow,
+    WS_EX_TOPMOST,
+};
+
+/// The environment variable that keeps the foreground on the fading overlay: `1`, `on`
+/// or `true`.
+const KEEP_VAR: &str = "SNIP_KEEP_FG";
+
+/// Whether the fading overlay keeps the foreground until it hides ([`KEEP_VAR`]); read once.
+pub(super) fn keep_from_env() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| keeps(std::env::var(KEEP_VAR).ok().as_deref()))
+}
+
+/// Off unless the variable says on.
+fn keeps(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Counts the overlay's hides: a hand-back asked for before the windows hid is dropped,
+/// so it never takes the foreground from the next capture (the windows are the same).
+static HIDES: AtomicU64 = AtomicU64::new(0);
+
+/// The overlay's windows hid (or are about to): hand-backs not done yet are dropped; the
+/// hide gives the foreground back itself.
+pub(super) fn windows_hidden() {
+    HIDES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One hand-back: give the foreground to `target` if it is still on one of `ours`.
+struct Job {
+    target: isize,
+    ours: Vec<isize>,
+    hides: u64,
+    asked: Instant,
+}
+
+/// Asks the helper thread to give the foreground to `target`, the window it was taken
+/// from, if it is still on one of the overlay's windows `ours` when the helper gets to
+/// it (a click the user made elsewhere wins) and the overlay has not hidden since. The
+/// default [`super::State`] hook; tests replace it.
+pub(super) fn hand_back(target: isize, ours: Vec<isize>) {
+    let job = Job {
+        target,
+        ours,
+        hides: HIDES.load(Ordering::Relaxed),
+        asked: Instant::now(),
+    };
+    // Without the helper the hide gives the foreground back, as before.
+    if let Some(tx) = helper() {
+        let _ = tx.send(job);
+    }
+}
+
+/// Starts the helper thread ahead, off the first confirm's way (the overlay's warm-up).
+pub(super) fn start() {
+    helper();
+}
+
+/// The helper thread's queue, the thread started the first time.
+fn helper() -> Option<&'static Sender<Job>> {
+    static HELPER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("facet-foreground".into())
+                .spawn(move || {
+                    for job in rx {
+                        run(&job);
+                    }
+                })
+                .map_err(|e| warn!("overlay: no foreground helper thread: {e}"))
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// On the helper thread: [`hand_back`]'s checks, then `SetForegroundWindow`.
+fn run(job: &Job) {
+    let waited_ms = ms_since(job.asked);
+    if HIDES.load(Ordering::Relaxed) != job.hides {
+        info!(
+            waited_ms,
+            "overlay: foreground hand-back dropped, the windows hid first"
+        );
+        return;
+    }
+    let target = HWND(job.target as *mut core::ffi::c_void);
+    // SAFETY: plain Win32 queries and the foreground call; invalid or vanished handles fail
+    // harmlessly.
+    unsafe {
+        let fg = GetForegroundWindow().0 as isize;
+        if fg == 0 || !job.ours.contains(&fg) {
+            info!(
+                waited_ms,
+                "overlay: foreground hand-back skipped, the foreground moved"
+            );
+            return;
+        }
+        if !IsWindow(Some(target)).as_bool() || IsIconic(target).as_bool() {
+            return;
+        }
+        // A topmost window brought to the front now would cover the fade where it lies:
+        // the hide gives it the foreground at the fade's end instead, as before.
+        if GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 {
+            info!(
+                waited_ms,
+                "overlay: foreground hand-back left to the hide, the window is topmost"
+            );
+            return;
+        }
+        let started = Instant::now();
+        let set = SetForegroundWindow(target).as_bool();
+        let ours = GetForegroundWindow() == target;
+        info!(
+            waited_ms,
+            set_ms = ms_since(started),
+            after_confirm_ms = ms_since(job.asked),
+            set,
+            handed = ours,
+            "overlay: foreground handed back"
+        );
+    }
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hand_back_is_on_unless_the_switch_keeps_the_foreground() {
+        assert!(!keeps(None));
+        assert!(!keeps(Some("0")));
+        assert!(keeps(Some("1")));
+        assert!(keeps(Some(" on ")));
+        assert!(keeps(Some("TRUE")));
+    }
+}

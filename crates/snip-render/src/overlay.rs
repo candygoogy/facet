@@ -3510,6 +3510,76 @@ pub fn warm_up(
     done
 }
 
+/// Paints the marks layer's first frame (`bar` over an empty selection, acrylic when
+/// `transparency`) off-screen in a target just round the bar, then sends the work to the
+/// graphics card without waiting for it. For the Win+Shift prefix after a long idle: it
+/// makes again what the idle trim gave back (Direct2D's glyph and effect caches, the
+/// driver's buffers, `backdrop`'s recycled surface of the bar's size) and wakes the card,
+/// so the first frame of the capture that follows does not. Nothing is shown.
+pub fn warm_marks(
+    renderer: &Renderer,
+    bar: &Bar,
+    dark: bool,
+    accent: [u8; 4],
+    transparency: bool,
+    backdrop: &Backdrop,
+) -> Result<(), WinError> {
+    // Room for the bar's shadow on every side.
+    let margin = dip_to_px(24.0, bar.scale_percent).max(1);
+    let r = bar.rect;
+    let bounds = Rect {
+        left: 0,
+        top: 0,
+        right: r.right - r.left + 2 * margin,
+        bottom: r.bottom - r.top + 2 * margin,
+    };
+    let bar = bar.translate(margin - r.left, margin - r.top);
+    let monitor = Monitor {
+        id: MonitorId(0),
+        bounds,
+        scale_percent: bar.scale_percent,
+        hdr: false,
+    };
+    let layout = Layout::new(vec![monitor])
+        .map_err(|_| WinError::new("render: marks warm-up layout", E_INVALIDARG))?;
+    let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 0);
+    let size = bounds.size();
+    let mut picture = Bitmap::new(size);
+    picture.bgra.fill(0x80);
+    let image = renderer.image(&picture)?;
+    let mut target = renderer.offscreen(size)?;
+    let view = OverlayView {
+        selection: &selection,
+        bar: &bar,
+        strip: None,
+        focus: None,
+        monitor: bounds,
+        dim: dim_for_theme(dark),
+        size_label: None,
+        dark,
+        accent,
+        motion: &Motion::SETTLED,
+        backdrop,
+        transparency,
+        exiting: false,
+        markup: MarkupView::default(),
+    };
+    let mut p = target.begin()?;
+    paint_marks(&mut p, &image, &view);
+    let done = p.finish();
+    // The bar's blurred backdrop of the grey picture goes back to the pool, where the
+    // capture's first frame finds a surface of its size.
+    backdrop.clear();
+    let dev = renderer.dev();
+    // SAFETY: a live device of this thread; plain calls that only submit queued work.
+    unsafe {
+        if let Ok(context) = dev.d3d.GetImmediateContext() {
+            context.Flush();
+        }
+    }
+    done
+}
+
 const E_INVALIDARG: i32 = windows::Win32::Foundation::E_INVALIDARG.0;
 
 /// `r` moved in by `d` on every side, never turned inside out.
