@@ -160,7 +160,7 @@ enum Trigger {
     /// `facet.exe --uri ms-screenclip:///?source=PrintScreen`, as Windows runs it for a
     /// link (no Default apps setting involved: the harness runs it): Core opens the
     /// overlay as for PrtScn, with no prefix, so a pause of 15 s or more before it makes a
-    /// cold open (`SNIP_COLD_OPEN_WARM`). Timed from the launch, so `key_to_overlay_ms`
+    /// cold open (its sessions and warm paint made at the freeze). Timed from the launch, so `key_to_overlay_ms`
     /// includes starting that process; `shown_ms` is Core's own time from the request.
     Uri,
 }
