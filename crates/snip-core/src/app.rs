@@ -2302,7 +2302,7 @@ impl App {
         {
             let raised = o.raise_ahead();
             // And the priorities its show would take on the way to the first frame.
-            let boosted = Overlay::boost_ahead_enabled() && o.boost_ahead();
+            let boosted = o.boost_ahead();
             debug!(
                 raised,
                 boosted, "warm-up: the overlay's hidden windows raised at the prefix"
@@ -4268,13 +4268,9 @@ impl App {
             None
         };
         // The toast would sit over the capture bar, which takes the same place: it leaves
-        // over the overlay as that shows (below), or goes now with `SNIP_TRANSIENT_COVER=0`.
-        // Plain PrtScn opens no overlay ([`instant_region`]): the toast stays, left out of the
-        // capture, and the new one takes its place ([`App::show_toast`]). An open tray menu
-        // goes at once.
-        if start != Start::FullScreenNow && !crate::preview_window::cover_on() {
-            self.toast = None;
-        }
+        // over the overlay as that shows (below). Plain PrtScn opens no overlay
+        // ([`instant_region`]): the toast stays, left out of the capture, and the new one
+        // takes its place ([`App::show_toast`]). An open tray menu goes at once.
         self.tray_menu = None;
         self.pin_menu = None;
         self.waiting.toast = None;
@@ -4453,10 +4449,9 @@ impl App {
         }
         // So are the toast and the corner card: lent the same way, they leave there (the
         // toast over 83 ms as the capture bar takes its place, the card over 167 ms), the
-        // card for good, so a cancelled capture does not bring it back.
-        if crate::preview_window::cover_on()
-            && (self.toast.is_some() || self.preview.as_ref().is_some_and(Preview::is_open))
-        {
+        // card for good, so a cancelled capture does not bring it back (screen session 13,
+        // 2026-12-11: the open no slower, confirm to clipboard 1.88-1.97 ms against 2.47-2.71).
+        if self.toast.is_some() || self.preview.as_ref().is_some_and(Preview::is_open) {
             let started = Instant::now();
             let owners = overlay.windows_for(frozen.layout());
             let toast = self.toast.as_mut().map(|t| t.cover(&owners)).is_some();

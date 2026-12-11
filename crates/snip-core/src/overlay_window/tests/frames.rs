@@ -902,8 +902,7 @@ fn hover_latch_holds_only_frames_the_pointer_may_change_the_target_before() {
 }
 
 /// A bar's blend (a button the pointer crosses) shows time, not the pointer: while one
-/// runs, no frame is held for the hover latch; `SNIP_HOVER_UNLATCH_BARS=0` holds them as
-/// before.
+/// runs, no frame is held for the hover latch.
 #[test]
 fn hover_latch_holds_no_frame_while_the_bars_animate() {
     let bounds = rect(0, 0, 1280, 720);
@@ -934,8 +933,6 @@ fn hover_latch_holds_no_frame_while_the_bars_animate() {
     }
     assert!(!state.hover_latches());
     assert!(state.latch_margin().is_none());
-    state.hover_unlatch_bars = false;
-    assert!(state.hover_latches());
 }
 
 /// A pointer watch that leaves any window of these tests within [`HOVER_AHEAD`]: at 1000 px
