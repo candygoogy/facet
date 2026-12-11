@@ -985,13 +985,32 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
         assert_eq!(RESIZED.take(), vec![], "keep={keep}: nor a resize");
         // On the clipboard: Core says so. The window is a pixel shorter, so Windows no
         // longer takes it for a full-screen program, before the foreground goes back.
+        // The edge strip shows the row it gives up first, its dim on the window's.
         overlay.hand_back_now();
+        let strip = overlay.state.borrow().windows[0].strip.unwrap();
         let shrunk = if keep {
             vec![]
         } else {
-            vec![(overlay_hwnd.0 as isize, rect(0, 0, 1280, 719))]
+            vec![
+                (strip.0 as isize, rect(0, 719, 1280, 720)),
+                (overlay_hwnd.0 as isize, rect(0, 0, 1280, 719)),
+            ]
         };
         assert_eq!(RESIZED.take(), shrunk, "keep={keep}");
+        {
+            let st = overlay.state.borrow();
+            let w = &st.windows[0];
+            assert_eq!(w.strip_shown, !keep, "keep={keep}");
+            if keep {
+                assert_eq!(w.stack.strip_dim(), None);
+            } else {
+                assert!(
+                    matches!(w.stack.dim_set(), snip_render::DimSet::Fading { .. }),
+                    "the dim fades out"
+                );
+                assert_eq!(w.stack.strip_dim(), Some(w.stack.dim_set()));
+            }
+        }
         let style = style_of();
         assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0, "keep={keep}");
         assert_eq!(
@@ -1028,7 +1047,9 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading_unless_kept() {
             "keep={keep} helper_hands={helper_hands}"
         );
         assert_eq!(HANDED.take(), None, "keep={keep}");
-        // Whole again once hidden, off the next show's way.
+        // The strip goes with the hide; the window is whole again once hidden, off the next
+        // show's way.
+        assert!(!overlay.state.borrow().windows[0].strip_shown);
         let whole = if keep {
             vec![]
         } else {

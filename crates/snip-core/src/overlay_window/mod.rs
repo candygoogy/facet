@@ -699,6 +699,12 @@ struct Window {
     /// Last bounds applied to `hwnd` so subsequent `SetWindowPos` calls pass
     /// `SWP_NOMOVE | SWP_NOSIZE` when the window's geometry has not changed.
     placed: Option<Rect>,
+    /// A window one row tall over this one's bottom row, made ahead and hidden: shown at
+    /// the hand-back, when this one is made a row shorter, it shows that row as before
+    /// ([`snip_render::Layers::make_strip`]). `None` when it could not be made.
+    strip: Option<HWND>,
+    /// The strip is shown.
+    strip_shown: bool,
 }
 
 /// A late-latched frame of a drag, waiting for its time.
@@ -3447,6 +3453,7 @@ impl State {
                 }
             };
             info!(multiply = stack.multiplies(), picture = ?kind, "overlay layers");
+            let strip = hand_back::make_strip(&stack, b);
             // SAFETY: `ptr` points to the state that owns this window (see `window_proc`).
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
             self.windows.push(Window {
@@ -3483,6 +3490,8 @@ impl State {
                 guard_look: None,
                 commit_pending: false,
                 placed: Some(b),
+                strip,
+                strip_shown: false,
             });
         }
         self.built_on = self.renderer.generation();
@@ -3524,9 +3533,15 @@ impl State {
                 picture,
                 marks,
                 stack,
+                strip,
                 ..
             } = w;
             drop(stack);
+            if let Some(strip) = strip {
+                // SAFETY: our own window, on its own thread; its composition target went
+                // with `stack`.
+                let _ = unsafe { DestroyWindow(strip) };
+            }
             drop(marks);
             drop(picture);
             self.uia.forget(hwnd);

@@ -16,12 +16,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
+use snip_geometry::Rect;
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindow, SetForegroundWindow,
-    WS_EX_TOPMOST,
+    CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, IsIconic,
+    IsWindow, SetForegroundWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+use windows::core::w;
+
+use super::fade;
 
 /// The environment variable that keeps the foreground on the fading overlay: `1`, `on`
 /// or `true`.
@@ -42,6 +48,47 @@ const SHRINK_VAR: &str = "SNIP_HANDBACK_SHRINK";
 pub(super) fn shrink_from_env() -> bool {
     static SHRINK: OnceLock<bool> = OnceLock::new();
     *SHRINK.get_or_init(|| crate::warm::switch_on(std::env::var(SHRINK_VAR).ok().as_deref()))
+}
+
+/// Makes, hidden, the edge strip of an overlay window over `monitor` with its layers
+/// `stack` ([`snip_render::Layers::make_strip`]): a window one row tall over the monitor's
+/// bottom row, topmost, a tool window, never activated and click-through, which can never
+/// cover the monitor. `None` (logged) when it cannot be made: the hand-back then leaves the
+/// overlay's size alone.
+pub(super) fn make_strip(stack: &snip_render::Layers, monitor: Rect) -> Option<HWND> {
+    let row = fade::strip_of(monitor);
+    // SAFETY: plain calls; the class is the overlay's, registered with this module's
+    // instance (its procedure leaves a window without a state pointer to Windows). The
+    // window is destroyed with the overlay's (`destroy_windows`) or here on failure.
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        CreateWindowExW(
+            WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_NOACTIVATE
+                | WS_EX_TRANSPARENT,
+            super::CLASS,
+            w!(""),
+            WS_POPUP,
+            row.left,
+            row.top,
+            row.right - row.left,
+            row.bottom - row.top,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?
+    };
+    if let Err(e) = stack.make_strip(hwnd.0 as isize) {
+        warn!("overlay: no edge strip: {e}");
+        // SAFETY: the window made above, with no other user.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return None;
+    }
+    Some(hwnd)
 }
 
 /// Off unless the variable says on.
